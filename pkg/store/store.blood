@@ -6,8 +6,9 @@ pub struct Identity {
     pub network: str
     pub magic: u32
     pub genesis: Vec<[u8; 32]>
-    /// How many of the newest blocks can be undone: the security parameter k of the profile,
-    /// plus any margin for entries that share a block number. Older blocks are immutable.
+    /// How far back a rollback may go, in block numbers: the security parameter k of the
+    /// profile. Blocks further back are immutable. A Byron boundary block repeats the number
+    /// before it, so it never shortens the window.
     pub rollback_window: u64
 }
 
@@ -20,7 +21,8 @@ pub enum Write {
 /// A validated block to append.
 pub struct Block {
     pub slot: u64
-    /// Block number from the header, for the tip reported to peers.
+    /// Block number from the header: the previous block's plus one, or the same number for a
+    /// Byron boundary block.
     pub number: u64
     pub hash: [u8; 32]
     /// Must equal the hash of the block before it; ignored after origin.
@@ -170,7 +172,7 @@ pub fn Store.commit(
     }
     if target < s.immutable { fail .BeyondRollback }
     let height = target + blocks.len()
-    let immutable = std.num.max(s.immutable, height.saturating_sub(s.window))
+    let immutable = immutable_after(s, target, blocks)?
 
     let batch = Native.batch_create(0, 1)
     defer Native.batch_destroy(batch)
@@ -239,12 +241,12 @@ pub fn Store.verify(s: Store) -> Report needs { Native } fails { Error } {
     let .Some(head) = db_get(s.db, s.read, KEY_HEAD)? else { fail corrupt("head record is missing") }
     let (height, immutable) = decode_head(head)?
     if height != s.height || immutable != s.immutable { fail corrupt("head record changed") }
-    if height - immutable > s.window { fail corrupt("undo window is too large") }
     let chain: u64 = 0
     let blocks: u64 = 0
     let hashes: u64 = 0
     let undo: u64 = 0
     let state: u64 = 0
+    let previous: Option<u64> = .None
     let from: Vec<u8> = []
     loop {
         let page = raw_scan(s, from, .None, 64)?
@@ -269,6 +271,10 @@ pub fn Store.verify(s: Store) -> Report needs { Native } fails { Error } {
                     }
                     if decode_height(index)? != at { fail corrupt("hash index points elsewhere") }
                     chain += 1
+                    if previous is .Some(number) && chained.number != number && chained.number != number.saturating_add(1) {
+                        fail corrupt("block numbers do not follow")
+                    }
+                    previous = .Some(chained.number)
                 },
                 KIND_BLOCK => {
                     let at = decode_height(suffix)?
@@ -298,6 +304,10 @@ pub fn Store.verify(s: Store) -> Report needs { Native } fails { Error } {
     }
     if chain != height || blocks != height || hashes != height { fail corrupt("chain records are incomplete") }
     if undo != height - immutable { fail corrupt("undo records are incomplete") }
+    if height > 0 {
+        let edge = chain_at(s.db, s.read, std.num.max(immutable, 1))?.number
+        if !within_window(immutable, edge, s.tip.number, s.window) { fail corrupt("undo window is too large") }
+    }
     Report { height, immutable, undo_records: undo, state_entries: state }
 }
 
@@ -329,6 +339,8 @@ priv fn binding(db: DbRef, read: ReadRef, expected: [u8]) -> Binding needs { Nat
 priv fn check_existing(path: str, expected: [u8], create: bool) needs { Native } fails { Error } {
     let options = new_options(false)
     defer Native.options_destroy(options)
+    // A read-write open of a database with other column families fails only after writing to it.
+    if family_count(options, path)? > 1 { fail .Foreign { reason: "not a Marrow store" } }
     let db = open_db(options, path, true)?
     defer Native.close(db)
     let read = Native.read_options_create()
@@ -384,6 +396,36 @@ priv fn tip_at(db: DbRef, read: ReadRef, height: u64) -> wire.Tip needs { Native
     wire.Tip { point: .At { slot: entry.slot, hash: entry.hash }, number: entry.number }
 }
 
+/// The block number at `height` of the chain that a change produces.
+priv fn number_at(s: Store, target: u64, blocks: Vec<Block>, height: u64) -> u64 needs { Native } fails { Error } {
+    if height > target { return blocks[height - target - 1].number }
+    chain_at(s.db, s.read, height)?.number
+}
+
+/// Whether rolling back to `height` removes at most `window` block numbers from a tip numbered
+/// `tip`. `number` is the block number at `height`; for origin, that of the first block.
+priv fn within_window(height: u64, number: u64, tip: u64, window: u64) -> bool {
+    let reach = number.saturating_add(window)
+    if height == 0 { tip < reach } else { tip <= reach }
+}
+
+/// The immutable height after a change: the lowest one that the new tip can still roll back to,
+/// and never below the current one. Block numbers never fall along the chain, so the heights
+/// within the window form one range that ends at the tip.
+priv fn immutable_after(s: Store, target: u64, blocks: Vec<Block>) -> u64 needs { Native } fails { Error } {
+    let height = target + blocks.len()
+    if height == 0 { return 0 }
+    let tip = number_at(s, target, blocks, height)?
+    let low = s.immutable
+    let high = height
+    while low < high {
+        let middle = low + (high - low) / 2
+        let number = number_at(s, target, blocks, std.num.max(middle, 1))?
+        if within_window(middle, number, tip, s.window) { high = middle } else { low = middle + 1 }
+    }
+    low
+}
+
 /// Restores the state of every block above `target`, newest first, and drops their records.
 priv fn undo_above(s: Store, batch: BatchRef, target: u64) needs { Native } fails { Error } {
     loop (height: u64 = s.height) {
@@ -421,7 +463,8 @@ priv fn apply(
     for i in 0..blocks.len() {
         let height = target + i + 1
         if tip.point is .At { hash, .. } {
-            if !std.bytes.eq(blocks[i].parent, hash) { fail .BrokenLink { height } }
+            let follows = blocks[i].number == tip.number || blocks[i].number == tip.number.saturating_add(1)
+            if !follows || !std.bytes.eq(blocks[i].parent, hash) { fail .BrokenLink { height } }
         }
         let index = prefixed_key(KIND_HASH, blocks[i].hash)
         if batch_read(batch, s.db, s.read, index)? is .Some(_) { fail .DuplicateBlock { height } }

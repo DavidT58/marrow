@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Crash, fault and refusal checks for the Blood store proof executable.
+"""Crash, fault and refusal checks for the Blood store, through its proof program storecheck.
 
-usage: python3 tests/store.py PATH-TO-STORE-BINARY [--keep]
+usage: python3 tests/store.py PATH-TO-STORECHECK-BINARY [--keep]
 
 The unmodified binary runs under a seccomp filter that reports its file-changing calls
 here. Each call then runs, fails with a chosen errno, or never runs because the process is
@@ -272,13 +272,36 @@ def log_records(data):
 
 
 def database_files(db):
-    """Contents of every database file; RocksDB's own info logs (LOG*) excluded."""
+    """Contents of every file in a database directory, RocksDB's info logs included."""
     result = {}
     for name in sorted(os.listdir(db)):
-        if not name.startswith("LOG"):
-            with open(os.path.join(db, name), "rb") as handle:
-                result[name] = hashlib.sha256(handle.read()).hexdigest()
+        with open(os.path.join(db, name), "rb") as handle:
+            result[name] = hashlib.sha256(handle.read()).hexdigest()
     return result
+
+
+def foreign_families(path):
+    """Another program's RocksDB with a second column family, made in a child process: RocksDB
+    starts threads, and this process still has to fork."""
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            rocksdb = ctypes.CDLL("librocksdb.so.8.9")
+            for function in ("rocksdb_options_create", "rocksdb_open", "rocksdb_create_column_family"):
+                getattr(rocksdb, function).restype = ctypes.c_void_p
+            error = ctypes.c_char_p()
+            options = ctypes.c_void_p(rocksdb.rocksdb_options_create())
+            rocksdb.rocksdb_options_set_create_if_missing(options, 1)
+            db = ctypes.c_void_p(rocksdb.rocksdb_open(options, path.encode(), ctypes.byref(error)))
+            family = rocksdb.rocksdb_create_column_family(db, options, b"other", ctypes.byref(error))
+            if family and not error.value:
+                rocksdb.rocksdb_column_family_handle_destroy(ctypes.c_void_p(family))
+                rocksdb.rocksdb_close(db)
+                code = 0
+        finally:
+            os._exit(code)
+    expect(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0, "no foreign database")
 
 
 def demo(h):
@@ -321,6 +344,35 @@ def foreign_and_missing_refused(h):
     volume = h.path("new-volume")
     os.makedirs(os.path.join(volume, "lost+found"))
     h.ok(volume, "init", "lab-a")
+    families = h.path("foreign-families")
+    foreign_families(families)
+    files = database_files(families)
+    for verb in ("open", "init"):
+        code, _, err = h.run(families, verb, "lab-a")
+        expect(code == 3 and "not a Marrow store" in err, f"foreign column families, {verb}: {code} {err}")
+    expect(database_files(families) == files, "a foreign database was written to")
+
+
+def unreadable_or_missing_files(h):
+    """A read-only directory or a missing file fails the open and leaves the chain as it was."""
+    db = h.fresh("files", "A1", "A2")
+    h.ok(db, "apply", "lab-a", "A3")  # a table file now holds A1 and A2
+    state = h.dump(db)
+    if os.geteuid() != 0:
+        os.chmod(db, 0o500)
+        code, _, err = h.run(db, "open", "lab-a")
+        os.chmod(db, 0o700)
+        expect(code == 5 and "Permission denied" in err, f"read-only directory: {code} {err}")
+        expect(h.dump(db) == state, "a read-only open attempt changed the chain")
+    for part, codes in (("CURRENT", (3,)), ("MANIFEST-", (5,)), (".sst", (6,))):
+        broken = h.copy(db, "missing")
+        names = [n for n in os.listdir(broken) if n == part or n.startswith(part) or n.endswith(part)]
+        os.remove(os.path.join(broken, sorted(names)[-1]))
+        files = database_files(broken)
+        for verb in ("open", "init"):
+            code, _, err = h.run(broken, verb, "lab-a")
+            expect(code in codes + (3,), f"missing {part}, {verb}: {code} {err}")
+        expect(database_files(broken) == files, f"missing {part}: the database was written to")
 
 
 def acknowledged_survives_kill(h):
@@ -568,6 +620,7 @@ def main():
         step("demo", demo)
         step("branch switch equals a direct build; window refusals", switch_equals_direct_build)
         step("foreign profile and missing database refused, files unchanged", foreign_and_missing_refused)
+        step("read-only directory and missing files refused", unreadable_or_missing_files)
         step("acknowledged writes survive SIGKILL", acknowledged_survives_kill)
         try:
             switch = Switch(h)

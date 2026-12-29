@@ -1,0 +1,226 @@
+// The lifecycle of one session, as `MiniProtocol/LocalStateQuery/Server.hs` of
+// ouroboros-consensus 88ae3dbc203891130b77247d9efd0f5606da1533 runs it: MsgReAcquire releases the
+// old state before it selects the new one, and MsgRelease releases it. The session holds the
+// caller's pin from `acquired` until the step that returns it, so a state is pinned exactly while
+// its queries can run. Later blocks and rollbacks do not change the view or the pin.
+namespace acquire
+
+/// Bounds of one session. Connections and the pins across them are the caller's to bound.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_addresses: u64 = 4096
+    pub max_address_bytes: u64 = 1024
+    pub max_inputs: u64 = 4096
+    pub max_credentials: u64 = 4096
+    /// Largest ledger result that `answer` sends.
+    pub max_result_bytes: u64 = 16_777_216
+}
+
+/// A failure that ends the session, as `cbor.Error` and `localquery.Error` do: close the
+/// connection and release what `close` returns.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A query that the server does not answer: `LedgerConfig`, or a form that `localquery`
+    /// does not know.
+    Unsupported
+    /// A query parameter or a ledger result past its limit.
+    TooLarge
+    /// The caller answered out of turn, or refused a tip target.
+    Contract
+}
+
+/// What the caller does after a client message.
+pub enum Step<P> {
+    /// The reply is in `out`.
+    Reply
+    /// Release `released`, the pin that MsgReAcquire gives up, then select the state of `target`
+    /// on the validated chain, and call `acquired` with its pin or `unavailable`.
+    Select { target: localquery.Target, released: Option<P> }
+    /// Compute the result of `request` on the pinned state, then call `answer`.
+    Ledger { request: LedgerRequest }
+    /// MsgRelease: release the pin.
+    Release { pin: P }
+    /// MsgDone: the client ended the session.
+    Done
+}
+
+priv struct Held<P> {
+    view: localquery.View
+    pin: P
+}
+
+/// One session. `P` is the caller's handle of a pinned ledger state; a linear `P` makes the
+/// compiler check that every pin is released.
+pub struct Server<P> {
+    priv version: localquery.Version
+    priv limits: Limits
+    priv state: localquery.State
+    /// The target of the acquisition in progress.
+    priv target: localquery.Target
+    priv held: Option<Held<P>>
+}
+
+pub fn Server.new<P: ?Discard>(version: localquery.Version, limits: Limits) -> Server<P> {
+    Server { version, limits, state: localquery.State.new(), target: .VolatileTip, held: .None }
+}
+
+pub fn Server.state<P: ?Discard>(server: Server<P>) -> localquery.State { server.state }
+
+/// The pinned state, from `acquired` to the step that returns it.
+pub fn Server.pin<P: ?Discard>(server: Server<P>) -> Option<view P> {
+    if server.held is .Some(held) { .Some(held.pin) } else { .None }
+}
+
+/// The view of the pinned state.
+pub fn Server.acquired_view<P: ?Discard>(server: Server<P>) -> Option<view localquery.View> {
+    if server.held is .Some(held) { .Some(held.view) } else { .None }
+}
+
+/// Takes one complete client message, appends the reply to `out` when the view decides it, and
+/// tells what the caller does next. A ledger request borrows from `message`.
+pub fn Server.receive<P: ?Discard>(mut server: Server<P>, message: [u8], mut out: cbor.Encoder) -> Step<P> from { server, message }
+    fails { cbor.Error, localquery.Error, Error } {
+    let request = localquery.Request.decode(message)?
+    server.state = server.state.request(request)?
+    match request {
+        .Acquire { target } => {
+            server.target = target
+            .Select { target, released: .None }
+        },
+        .ReAcquire { target } => {
+            server.target = target
+            .Select { target, released: server.unpin() }
+        },
+        .Release => match move server.unpin() {
+            .Some(pin) => .Release { pin },
+            // The states allow Release only while a state is held.
+            .None => fail localquery.Error.Unexpected,
+        },
+        .Query { query } => server.query(query, mut out)?,
+        .Done => .Done,
+    }
+}
+
+/// Takes the pin of the state that the last `Select` asked for, with `view` its view, and
+/// appends MsgAcquired. It returns the pin, with nothing written, when no selection is due or
+/// the view is not at the point of a specific target: release it then and close the session.
+pub fn Server.acquired<P: ?Discard>(
+    mut server: Server<P>, move view: localquery.View, move pin: P, mut out: cbor.Encoder,
+) -> Option<P> {
+    let fits = server.state == .Acquiring && match server.target {
+        .SpecificPoint { point } => view.tip.point == point,
+        .VolatileTip | .ImmutableTip => true,
+    }
+    if !fits { return .Some(pin) }
+    match move server.held {
+        // A selection is due only after the previous state is released.
+        .Some(state) => {
+            server.held = .Some(state)
+            .Some(pin)
+        },
+        .None => {
+            server.held = .Some(Held { view, pin })
+            server.state = .Acquired
+            let reply: localquery.Reply = .Acquired
+            reply.put(mut out)
+            .None
+        },
+    }
+}
+
+/// Refuses the specific point of the last `Select`; `failure` gives the reference reason. The
+/// volatile and the immutable tip cannot fail: without a state for them, close the session.
+pub fn Server.unavailable<P: ?Discard>(
+    mut server: Server<P>, reason: localquery.AcquireFailure, mut out: cbor.Encoder,
+) fails { Error } {
+    if server.state != .Acquiring || !(server.target is .SpecificPoint { .. }) { fail .Contract }
+    server.state = .Idle
+    let reply: localquery.Reply = .Failure { reason }
+    reply.put(mut out)
+}
+
+/// Sends the result of the last `Ledger` request: one CBOR item in the form of the reference,
+/// without the success wrapper.
+pub fn Server.answer<P: ?Discard>(mut server: Server<P>, result: [u8], mut out: cbor.Encoder)
+    fails { cbor.Error, Error } {
+    if server.state != .Querying { fail Error.Contract }
+    if result.len() > server.limits.max_result_bytes { fail Error.TooLarge }
+    // Another number of items would break the message for the client.
+    let d = reader(result)?
+    d.skip(result)?
+    d.expect_end()?
+    put_result_header(mut out)
+    let answer: localquery.Answer = .Ledger { result }
+    answer.put(mut out, server.version)
+    server.state = .Acquired
+}
+
+/// Ends the session: release the pin that it returns. Call it on every exit, also after a
+/// failure.
+pub fn Server.close<P: ?Discard>(move server: Server<P>) -> Option<P> {
+    let Server { held, .. } = server
+    match move held {
+        .Some(state) => {
+            let Held { pin, .. } = state
+            .Some(pin)
+        },
+        .None => .None,
+    }
+}
+
+priv fn Server.unpin<P: ?Discard>(mut server: Server<P>) -> Option<P> {
+    let held = move server.held
+    server.held = .None
+    match move held {
+        .Some(state) => {
+            let Held { pin, .. } = state
+            .Some(pin)
+        },
+        .None => .None,
+    }
+}
+
+priv fn Server.query<P: ?Discard>(mut server: Server<P>, payload: [u8], mut out: cbor.Encoder) -> Step<P> from { payload }
+    fails { cbor.Error, localquery.Error, Error } {
+    let query = localquery.Query.decode(payload, server.version)?
+    if query is .LedgerConfig | .Other { .. } { fail Error.Unsupported }
+    // A ledger query is read also for another era than the acquired one: as in the reference, a
+    // malformed query ends the session.
+    let ledger: Option<LedgerRequest> = if query is .Ledger { era, raw } {
+        read_ledger_query(era, raw, server.limits)?
+    } else {
+        .None
+    }
+    // The states allow a query only while a state is held.
+    let .Some(held) = server.held else { fail localquery.Error.Unexpected }
+    if held.view.answer(query) is .Some(answer) {
+        put_result_header(mut out)
+        answer.put(mut out, server.version)
+    } else if ledger is .Some(request) {
+        return .Ledger { request }
+    } else {
+        // GetLedgerTip of the acquired era: the point of the view.
+        let point = cbor.Encoder.new()
+        wire.put_point(mut point, held.view.tip.point)
+        put_result_header(mut out)
+        let answer: localquery.Answer = .Ledger { result: point.view_of() }
+        answer.put(mut out, server.version)
+    }
+    server.state = .Acquired
+    .Reply
+}
+
+// The header of MsgResult: the codec writes it around an empty result, the result item follows.
+priv fn put_result_header(mut out: cbor.Encoder) {
+    let header: localquery.Reply = .Result { result: NOTHING[..] }
+    header.put(mut out)
+}
+
+priv const NOTHING: [u8; 0] = []
+
+// Ledger values nest deeper than the default of 64; the skip keeps an explicit stack.
+priv fn reader(data: [u8]) -> cbor.Decoder fails { cbor.Error } {
+    cbor.Decoder.new(data, cbor.Options {
+        max_bytes: data.len(), max_depth: 1_048_576, max_items: std.u64.MAX, max_string_bytes: data.len(),
+    })?
+}

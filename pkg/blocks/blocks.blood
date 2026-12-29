@@ -1,0 +1,269 @@
+namespace blocks
+
+// The first element of a stored block `[kind, block]`, as in the chain database. The
+// ChainSync era index is 0 for Byron (both kinds) and `kind - 1` from Shelley on.
+pub const BYRON_BOUNDARY: u8 = 0
+pub const BYRON_MAIN: u8 = 1
+pub const SHELLEY: u8 = 2
+pub const ALLEGRA: u8 = 3
+pub const MARY: u8 = 4
+pub const ALONZO: u8 = 5
+pub const BABBAGE: u8 = 6
+pub const CONWAY: u8 = 7
+
+// Far above any nesting a block can carry (datums nest past the CBOR default of 64), and it
+// bounds the memory that skipping a hostile input can take.
+priv const MAX_DEPTH: u64 = 1_048_576
+
+@derive(Copy, Eq)
+pub struct Header {
+    pub kind: u8
+    pub slot: u64
+    pub number: u64
+    /// `.None` when the parent is the genesis hash.
+    pub previous: Option<[u8; 32]>
+}
+
+/// A header and its exact bytes `data[start..end]` in the inspected input. The header hash is
+/// Blake2b-256 of those bytes; a Byron hash covers `[0x82, kind]` first, then the bytes.
+@derive(Eq)
+pub struct Block {
+    pub header: Header
+    pub start: u64
+    pub end: u64
+}
+
+/// Reads one block `[kind, block]`: a chain database entry or a BlockFetch block payload. It
+/// must be the whole of `data`. `epoch_slots` is the Byron epoch length of the network.
+pub fn inspect(data: [u8], epoch_slots: u64) -> Block fails { cbor.Error } {
+    let d = decoder(data)?
+    fixed(mut d, data, 2)?
+    let at = d.at()
+    let code = d.u64(data)?
+    if code > CONWAY.to_u64() { fail wire.invalid(at) }
+    let kind = code.to_u8()
+    // Byron holds [header, body, extra]. Shelley to Mary hold [header, bodies, witnesses,
+    // auxiliary]; Alonzo adds the invalid transaction indices.
+    let parts: u64 = match kind {
+        BYRON_BOUNDARY | BYRON_MAIN => 3,
+        SHELLEY | ALLEGRA | MARY => 4,
+        _ => 5,
+    }
+    let indefinite = if kind <= BYRON_MAIN {
+        fixed(mut d, data, parts)?
+        false
+    } else {
+        begin_record(mut d, data, parts)?
+    }
+    let start = d.at()
+    let header = read_header(mut d, data, kind, epoch_slots)?
+    let end = d.at()
+    for _ in 1..parts { d.skip(data)? }
+    end_record(mut d, data, indefinite)?
+    d.expect_end()?
+    Block { header, start, end }
+}
+
+/// Reads the header bytes of a block of `kind`, without the Byron `[0x82, kind]` prefix.
+pub fn inspect_header(kind: u8, header: [u8], epoch_slots: u64) -> Header fails { cbor.Error } {
+    let d = decoder(header)?
+    let result = read_header(mut d, header, kind, epoch_slots)?
+    d.expect_end()?
+    result
+}
+
+/// Reads the header field of a node-to-node ChainSync `MsgRollForward`:
+/// `[0, [[kind, size], #6.24(header)]]` for Byron, `[kind - 1, #6.24(header)]` from Shelley on.
+pub fn from_chain_sync(data: [u8], epoch_slots: u64) -> Block fails { cbor.Error } {
+    let d = decoder(data)?
+    fixed(mut d, data, 2)?
+    let at = d.at()
+    let era = d.u64(data)?
+    // Era indices end with Conway at 6, one below its block kind.
+    if era >= CONWAY.to_u64() { fail wire.invalid(at) }
+    let kind: u8 = if era == 0 {
+        fixed(mut d, data, 2)?
+        fixed(mut d, data, 2)?
+        let code_at = d.at()
+        let code = d.u64(data)?
+        if code > BYRON_MAIN.to_u64() { fail wire.invalid(code_at) }
+        // The block size hint is a Word32. Nothing here depends on it.
+        let size_at = d.at()
+        if d.u64(data)? > std.u32.MAX.to_u64() { fail wire.invalid(size_at) }
+        code.to_u8()
+    } else {
+        era.to_u8() + 1
+    }
+    let bytes = wire.embedded(mut d, data)?
+    let end = d.at()
+    let start = end - bytes.len()
+    d.expect_end()?
+    let header = try { inspect_header(kind, bytes, epoch_slots)? } catch {
+        cbor.Error { at, fault } => fail cbor.Error { at: start + at, fault },
+    }
+    Block { header, start, end }
+}
+
+/// Appends the header field of a ChainSync `MsgRollForward` for `data`, the raw block that
+/// [[blocks.inspect]] described as `block`, with the reference node's encoding.
+pub fn put_chain_sync(mut e: cbor.Encoder, data: [u8], block: Block) {
+    let kind = block.header.kind
+    e.array(2)
+    if kind <= BYRON_MAIN {
+        e.u64(0)
+        e.array(2)
+        e.array(2)
+        e.u64(kind.to_u64())
+        // The reference's block size hint: the stored bytes plus 7 for CBOR-in-CBOR.
+        e.u64(data.len() + 7)
+    } else {
+        e.u64(kind.to_u64() - 1)
+    }
+    e.tag(cbor.TAG_ENCODED_CBOR)
+    e.bytes(data[block.start..block.end])
+}
+
+priv fn decoder(data: [u8]) -> cbor.Decoder fails { cbor.Error } {
+    cbor.Decoder.new(data, cbor.Options { max_depth: MAX_DEPTH, max_items: data.len() })?
+}
+
+priv fn read_header(
+    mut d: cbor.Decoder, data: [u8], kind: u8, epoch_slots: u64,
+) -> Header fails { cbor.Error } {
+    match kind {
+        BYRON_BOUNDARY => read_boundary(mut d, data, epoch_slots)?,
+        BYRON_MAIN => read_byron(mut d, data, epoch_slots)?,
+        // TPraos header bodies have 15 fields, Praos bodies 10.
+        SHELLEY | ALLEGRA | MARY | ALONZO => read_shelley(mut d, data, kind, 15)?,
+        BABBAGE | CONWAY => read_shelley(mut d, data, kind, 10)?,
+        _ => fail wire.invalid(d.at()),
+    }
+}
+
+// [protocolMagic, prevHash, bodyProof, [epoch, [difficulty]], [attributes]]
+priv fn read_boundary(
+    mut d: cbor.Decoder, data: [u8], epoch_slots: u64,
+) -> Header fails { cbor.Error } {
+    fixed(mut d, data, 5)?
+    d.skip(data)?
+    let parent = read_hash(mut d, data)?
+    d.skip(data)?
+    fixed(mut d, data, 2)?
+    let at = d.at()
+    let epoch = d.u64(data)?
+    let number = read_difficulty(mut d, data)?
+    let genesis_tag = read_genesis_tag(mut d, data)?
+    // The first boundary block points at the genesis hash. So does a tagged one.
+    let previous: Option<[u8; 32]> = if epoch == 0 || genesis_tag { .None } else { .Some(parent) }
+    let slot = byron_slot(at, epoch, 0, epoch_slots)?
+    Header { kind: BYRON_BOUNDARY, slot, number, previous }
+}
+
+// [protocolMagic, prevHash, bodyProof, [[epoch, slot], issuer, [difficulty], signature], extra]
+priv fn read_byron(
+    mut d: cbor.Decoder, data: [u8], epoch_slots: u64,
+) -> Header fails { cbor.Error } {
+    fixed(mut d, data, 5)?
+    d.skip(data)?
+    let parent = read_hash(mut d, data)?
+    d.skip(data)?
+    fixed(mut d, data, 4)?
+    fixed(mut d, data, 2)?
+    let at = d.at()
+    let epoch = d.u64(data)?
+    let slot_in_epoch = d.u64(data)?
+    d.skip(data)?
+    let number = read_difficulty(mut d, data)?
+    d.skip(data)?
+    d.skip(data)?
+    let slot = byron_slot(at, epoch, slot_in_epoch, epoch_slots)?
+    Header { kind: BYRON_MAIN, slot, number, previous: .Some(parent) }
+}
+
+// [[blockNumber, slot, prevHash, ...], kesSignature]
+priv fn read_shelley(
+    mut d: cbor.Decoder, data: [u8], kind: u8, fields: u64,
+) -> Header fails { cbor.Error } {
+    let header = begin_record(mut d, data, 2)?
+    let body = begin_record(mut d, data, fields)?
+    let number = d.u64(data)?
+    let slot = d.u64(data)?
+    let previous: Option<[u8; 32]> = if d.peek_kind(data)? is .Null {
+        d.null(data)?
+        .None
+    } else {
+        .Some(read_hash(mut d, data)?)
+    }
+    for _ in 3..fields { d.skip(data)? }
+    end_record(mut d, data, body)?
+    d.skip(data)?
+    end_record(mut d, data, header)?
+    Header { kind, slot, number, previous }
+}
+
+// The reference flattens any slot number. A canonical chain never has one at or past the epoch
+// length, so such a number means a wrong `epoch_slots` or a forged block.
+priv fn byron_slot(
+    at: u64, epoch: u64, slot: u64, epoch_slots: u64,
+) -> u64 fails { cbor.Error } {
+    if slot >= epoch_slots { fail wire.invalid(at) }
+    if epoch > (std.u64.MAX - slot) / epoch_slots { fail cbor.Error { at, fault: .IntegerOverflow } }
+    epoch * epoch_slots + slot
+}
+
+priv fn read_difficulty(mut d: cbor.Decoder, data: [u8]) -> u64 fails { cbor.Error } {
+    fixed(mut d, data, 1)?
+    d.u64(data)?
+}
+
+// Chains that start after epoch 0 mark their boundary block with attribute 255 = "Genesis".
+priv fn read_genesis_tag(mut d: cbor.Decoder, data: [u8]) -> bool fails { cbor.Error } {
+    fixed(mut d, data, 1)?
+    let entries = d.map(data)?
+    let tagged = false
+    loop (i: u64 = 0) {
+        let done = match entries {
+            .Some(n) => i == n,
+            .None => d.peek_kind(data)? is .Break,
+        }
+        if done { break }
+        let at = d.at()
+        let key = d.u64(data)?
+        if key > 255 { fail wire.invalid(at) }
+        let value = d.bytes_slice(data)?
+        if key == 255 { tagged = std.bytes.cmp(value, b"Genesis") is .Equal }
+        continue(i + 1)
+    }
+    if entries is .None { d.break_code(data)? }
+    tagged
+}
+
+priv fn read_hash(mut d: cbor.Decoder, data: [u8]) -> [u8; 32] fails { cbor.Error } {
+    let at = d.at()
+    let bytes = d.bytes_slice(data)?
+    if bytes.len() != 32 { fail wire.invalid(at) }
+    wire.digest(bytes)?
+}
+
+// Byron arrays have a definite length.
+priv fn fixed(mut d: cbor.Decoder, data: [u8], len: u64) fails { cbor.Error } {
+    let at = d.at()
+    if d.array(data)? != .Some(len) { fail wire.invalid(at) }
+}
+
+// Shelley-family records also accept the indefinite form, as the reference decoder does. The
+// result says whether a break must close the record.
+priv fn begin_record(mut d: cbor.Decoder, data: [u8], len: u64) -> bool fails { cbor.Error } {
+    let at = d.at()
+    match d.array(data)? {
+        .None => true,
+        .Some(n) => {
+            if n != len { fail wire.invalid(at) }
+            false
+        },
+    }
+}
+
+priv fn end_record(mut d: cbor.Decoder, data: [u8], indefinite: bool) fails { cbor.Error } {
+    if indefinite { d.break_code(data)? }
+}

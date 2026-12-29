@@ -1,0 +1,125 @@
+namespace bearer
+
+// The socket belongs to the caller. Each link watches exactly one socket for its lifetime.
+pub struct Link {
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    priv writing: bool = false
+    priv rx: std.bytes.Bytes
+    priv start: u64 = 0
+    priv tx: std.bytes.Bytes
+}
+
+@derive(Copy)
+pub struct Packet {
+    pub header: wire.Segment
+    pub payload: [u8]
+}
+
+priv const SOCKET: std.sys.Token = std.sys.Token { raw: 1 }
+priv const READ_BATCH: u64 = 131072
+priv const SEND_SEGMENT: u64 = 12288
+priv const SEND_LIMIT: u64 = 1048576
+
+pub fn Link.open(socket: std.os.Fd) -> Link needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(socket, true)?
+    let poll = std.sys.Poll.open()?
+    try {
+        std.sys.Poll.register_fd(mut poll, socket.borrow(), SOCKET, std.sys.Interest.of(.Readable))?
+    } catch {
+        e => {
+            std.sys.Poll.close(mut poll)?
+            fail e
+        },
+    }
+    Link { poll, events: Vec.new(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+}
+
+pub fn Link.close(move link: Link) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.close(mut link.poll)?
+}
+
+pub fn after_ms(ms: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_add(ms.saturating_mul(1_000_000))
+}
+
+priv fn remaining(deadline: u64) -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail std.sys.IoError { path: "peer", kind: .TimedOut } }
+    deadline - now
+}
+
+priv fn wait_ready(mut link: Link, socket: std.os.Fd, writing: bool, deadline: u64)
+    needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if link.writing != writing {
+        let interest = std.sys.Interest.of(if writing { .Writable } else { .Readable })
+        std.sys.Poll.modify_fd(mut link.poll, socket.borrow(), SOCKET, interest)?
+        link.writing = writing
+    }
+    let timeout = remaining(deadline)?
+    if std.sys.Poll.wait(mut link.poll, mut link.events, .Some(timeout))? == 0 {
+        fail std.sys.IoError { path: "peer", kind: .TimedOut }
+    }
+}
+
+/// The returned bytes live until the next link mutation. Idle and trickling peers share
+/// the same absolute deadline; another read does not start a new timeout.
+pub fn Link.receive(mut link: Link, socket: std.os.Fd, deadline: u64) -> Packet from { link }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, cbor.Error } {
+    loop {
+        let _ = remaining(deadline)?
+        if wire.segment(link.rx.view_of()[link.start..])? is .Some(header) {
+            let from_byte = link.start + wire.PREFIX
+            link.start = from_byte + header.length
+            break Packet { header, payload: link.rx.view_range(from_byte, link.start) }
+        }
+        if link.start > 0 {
+            link.rx.consume(link.start)
+            link.start = 0
+        }
+        let room = READ_BATCH - link.rx.len()
+        try {
+            if std.sys.Net.recv_upto(socket, mut link.rx, room)? == 0 {
+                fail std.sys.IoError { path: "peer", kind: .UnexpectedEof }
+            }
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => wait_ready(mut link, socket, false, deadline)?,
+            _ => ?,
+        }
+        continue
+    }
+}
+
+/// Queue one complete protocol message. Split large payloads without changing the
+/// inner CBOR. Check capacity for the whole message before changing the queue.
+pub fn Link.queue(mut link: Link, protocol: u16, responder: bool, data: [u8])
+    needs { std.sys.Clock } fails { cbor.Error } {
+    if data.len() == 0 || data.len() > SEND_LIMIT { fail wire.invalid(0) }
+    let count = (data.len() + SEND_SEGMENT - 1) / SEND_SEGMENT
+    if data.len() + count * wire.PREFIX > SEND_LIMIT - link.tx.len() { fail wire.invalid(link.tx.len()) }
+    let stamp = (std.sys.Clock.now() / 1000).to_u32()
+    let at: u64 = 0
+    while at < data.len() {
+        let stop = std.num.min(at + SEND_SEGMENT, data.len())
+        wire.frame(mut link.tx, stamp, protocol, responder, data[at..stop])?
+        at = stop
+    }
+}
+
+/// A failed write ends the session. Never retry a partially transmitted batch.
+pub fn Link.flush(mut link: Link, socket: std.os.Fd, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < link.tx.len() {
+        let _ = remaining(deadline)?
+        try {
+            let sent = std.sys.Net.send_from(socket, link.tx, at)?
+            if sent == 0 { fail std.sys.IoError { path: "peer", kind: .BrokenPipe } }
+            at += sent
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => wait_ready(mut link, socket, true, deadline)?,
+            _ => ?,
+        }
+    }
+    link.tx.clear()
+}

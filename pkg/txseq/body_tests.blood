@@ -1,0 +1,256 @@
+namespace txseq
+
+// Samples: real blocks and the facts that fixtures/txseq/fetch.py reads from them, without this
+// package.
+
+@derive(std.Json)
+priv struct Facts {
+    kind: u8
+    block_hash: str
+    tx_ids: Vec<str>
+    aux_txs: Vec<u64>
+    invalid_txs: Vec<u64>
+    segments_digest: str
+}
+
+priv fn load(name: str) -> (Vec<u8>, Facts) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let data = std.sys.Fs.read("fixtures/txseq/$name.cbor")?
+    let facts = std.json.decode<Facts>(std.sys.Fs.read_text("fixtures/txseq/$name.json")?)?
+    (data, facts)
+}
+
+/// What the header decoder of a caller gives [[parse]].
+priv struct Commitment {
+    body_start: u64
+    body_size: u64
+    body_hash: [u8; 32]
+    block_hash: [u8; 32]
+}
+
+/// Reads the commitment from the header of a wrapped block.
+priv fn commitment(data: [u8]) -> Commitment needs { headers.Native } fails { cbor.Error, headers.NativeFault } {
+    let d = cbor.Decoder.standard(data)?
+    let _ = d.array(data)?
+    let kind = d.u64(data)?
+    let _ = d.array(data)?
+    let header = wire.raw(mut d, data)?
+    let block_hash: [u8; 32] = [0; 32]
+    headers.blake2b(header, mut block_hash)?
+
+    let h = cbor.Decoder.standard(header)?
+    let _ = h.array(header)?
+    let _ = h.array(header)?
+    // Block number, slot, previous hash, two keys, then two VRF results before Babbage, one after.
+    let before: u64 = if kind <= 5 { 7 } else { 6 }
+    for _ in 0..before { h.skip(header)? }
+    let body_size = h.u64(header)?
+    let body_hash = wire.digest(h.bytes_slice(header)?)?
+    Commitment { body_start: d.at(), body_size, body_hash, block_hash }
+}
+
+/// Parses a sample and compares every transaction with the recorded facts.
+priv fn check_sample(name: str) -> u64 needs { std.sys.Fs, headers.Native } fails {
+    std.sys.IoError, std.Malformed, std.json.Bad, cbor.Error, Malformed, Mismatch, headers.NativeFault
+} {
+    let (data, facts) = load(name)?
+    let c = commitment(data)?
+    assert std.enc.hex_str(c.block_hash) == facts.block_hash
+    let txs = parse(data, facts.kind, c.body_start, c.body_size, c.body_hash)?
+    assert txs.len() == facts.tx_ids.len()
+    let parts = std.bytes.Bytes.new()
+    for i in 0..txs.len() {
+        let id: [u8; 32] = [0; 32]
+        headers.blake2b(txs[i].body, mut id)?
+        assert std.enc.hex_str(id) == facts.tx_ids[i]
+        assert txs[i].auxiliary.is_some() == facts.aux_txs.contains(i)
+        assert txs[i].phase2_valid == !facts.invalid_txs.contains(i)
+
+        let witnesses: [u8; 32] = [0; 32]
+        headers.blake2b(txs[i].witnesses, mut witnesses)?
+        let auxiliary: [u8; 32] = [0; 32]
+        headers.blake2b(txs[i].auxiliary ?? data[0..0], mut auxiliary)?
+        parts.push_bytes(id)
+        parts.push_bytes(witnesses)
+        parts.push_bytes(auxiliary)
+        parts.push_byte(if txs[i].phase2_valid { 1 } else { 0 })
+    }
+    let digest: [u8; 32] = [0; 32]
+    headers.blake2b(parts.view_of(), mut digest)?
+    assert std.enc.hex_str(digest) == facts.segments_digest
+    txs.len()
+}
+
+test "the first Shelley block of Vector testnet has no transactions" {
+    provide { std.sys.Host, headers.Native } {
+        assert check_sample("vector-testnet-shelley-43200")? == 0
+    }
+}
+
+test "real blocks of every era from Shelley to Conway split into their transactions" {
+    provide { std.sys.Host, headers.Native } {
+        assert check_sample("vector-testnet-shelley-43352")? == 1
+        assert check_sample("vector-testnet-allegra-160836")? == 1
+        assert check_sample("vector-testnet-mary-216084")? == 1
+        assert check_sample("vector-testnet-alonzo-307784")? == 1
+        // Only the second transaction of each has auxiliary data.
+        assert check_sample("vector-testnet-babbage-13223208")? == 2
+        assert check_sample("vector-testnet-conway-38586337")? == 2
+    }
+}
+
+test "a block of more than 23 transactions, written with indefinite arrays, splits" {
+    provide { std.sys.Host, headers.Native } {
+        assert check_sample("vector-testnet-conway-21244087")? == 25
+    }
+}
+
+test "a preview block whose metadata nests 16,057 levels deep splits" {
+    provide { std.sys.Host, headers.Native } {
+        assert check_sample("preview-conway-4821137")? == 9
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Verdict {
+    Accepted { txs: u64 }
+    Malformed
+    Size
+    Hash
+}
+
+priv fn verdict(data: [u8], kind: u8, c: Commitment) -> Verdict needs { headers.Native } fails { headers.NativeFault } {
+    try {
+        let txs = parse(data, kind, c.body_start, c.body_size, c.body_hash)?
+        Verdict.Accepted { txs: txs.len() }
+    } catch {
+        Malformed { .. } => .Malformed,
+        Mismatch.BodySize { .. } => .Size,
+        Mismatch.BodyHash => .Hash,
+        _ => ?,
+    }
+}
+
+test "a changed transaction body, witness set or auxiliary datum fails the body hash" {
+    provide { std.sys.Host, headers.Native } {
+        let (data, facts) = load("vector-testnet-conway-38586337")?
+        let c = commitment(data)?
+        assert verdict(data, facts.kind, c)? == .Accepted(2)
+
+        // The last byte of each part of the second transaction, one at a time.
+        let ends: [u64; 3] = [0; 3]
+        {
+            let txs = parse(data, facts.kind, c.body_start, c.body_size, c.body_hash)?
+            let parts: [[u8]; 3] = [txs[1].body, txs[1].witnesses, txs[1].auxiliary ?? data[0..0]]
+            for i in 0..3u64 {
+                let at = std.bytes.find(data, c.body_start, data.len(), parts[i])
+                assert at < data.len() && !parts[i].is_empty()
+                ends[i] = at + parts[i].len() - 1
+            }
+        }
+        for at in ends {
+            let changed = data.clone()
+            changed[at] ^= 1
+            assert verdict(changed, facts.kind, c)? == .Hash
+        }
+    }
+}
+
+test "a header commitment of another size, offset or era is refused" {
+    provide { std.sys.Host, headers.Native } {
+        let (data, facts) = load("vector-testnet-conway-38586337")?
+        let c = commitment(data)?
+        assert verdict(data, facts.kind, Commitment { body_size: c.body_size + 1, ..c })? == .Size
+        assert verdict(data, facts.kind, Commitment { body_start: c.body_start + 1, ..c })? == .Malformed
+        assert verdict(data, 6, c)? == .Malformed
+
+        assert verdict(data.view_of()[0..data.len() - 1], facts.kind, c)? == .Malformed
+        let trailing = data.clone()
+        trailing.push(0)
+        assert verdict(trailing, facts.kind, c)? == .Malformed
+    }
+}
+
+/// A block of era `kind` with these segments as written, and the commitment of a header to them.
+/// The header is a placeholder item: parse() does not read it.
+priv fn built(kind: u8, segments: Vec<Vec<u8>>, indefinite: bool) -> (Vec<u8>, Commitment)
+    needs { headers.Native }
+    fails { headers.NativeFault }
+{
+    let data: Vec<u8> = [0x82, kind, if indefinite { 0x9f } else { 0x81 + segments.len().to_u8() }, 0x80]
+    let body_start = data.len()
+    let hashes = std.bytes.Bytes.new()
+    for segment in segments {
+        data.push_bytes(segment)
+        let hash: [u8; 32] = [0; 32]
+        headers.blake2b(segment, mut hash)?
+        hashes.push_bytes(hash)
+    }
+    let body_size = data.len() - body_start
+    if indefinite { data.push(0xff) }
+    let body_hash: [u8; 32] = [0; 32]
+    headers.blake2b(hashes.view_of(), mut body_hash)?
+    (data, Commitment { body_start, body_size, body_hash, block_hash: [0; 32] })
+}
+
+priv fn judge(kind: u8, segments: Vec<Vec<u8>>) -> Verdict needs { headers.Native } fails { headers.NativeFault } {
+    let (data, c) = built(kind, segments, false)?
+    verdict(data, kind, c)?
+}
+
+/// Two empty transaction bodies or witness sets.
+priv fn two() -> Vec<u8> { b"\x82\xa0\xa0" }
+
+test "witness sets and indices that do not match the bodies are refused" {
+    provide { headers.Native } {
+        assert judge(7, [two(), two(), b"\xa0", b"\x80"])? == .Accepted(2)
+        assert judge(4, [two(), two(), b"\xa0"])? == .Accepted(2)
+
+        assert judge(7, [two(), b"\x81\xa0", b"\xa0", b"\x80"])? == .Malformed
+        assert judge(7, [two(), b"\x83\xa0\xa0\xa0", b"\xa0", b"\x80"])? == .Malformed
+        // Auxiliary data of transaction 2 of 2, and of transaction -1.
+        assert judge(7, [two(), two(), b"\xa1\x02\xa0", b"\x80"])? == .Malformed
+        assert judge(7, [two(), two(), b"\xa1\x20\xa0", b"\x80"])? == .Malformed
+        // Invalid indices out of range, repeated and descending.
+        assert judge(7, [two(), two(), b"\xa0", b"\x81\x02"])? == .Malformed
+        assert judge(7, [two(), two(), b"\xa0", b"\x82\x00\x00"])? == .Malformed
+        assert judge(7, [two(), two(), b"\xa0", b"\x82\x01\x00"])? == .Malformed
+    }
+}
+
+test "a block of the wrong shape for its era is refused" {
+    provide { headers.Native } {
+        assert judge(5, [two(), two(), b"\xa0"])? == .Malformed
+        assert judge(2, [two(), two(), b"\xa0", b"\x80"])? == .Malformed
+        assert judge(1, [two(), two(), b"\xa0"])? == .Malformed
+        assert judge(8, [two(), two(), b"\xa0", b"\x80"])? == .Malformed
+
+        let (data, c) = built(7, [two(), two(), b"\xa0", b"\x80"], true)?
+        assert verdict(data.view_of()[0..data.len() - 1], 7, c)? == .Malformed
+    }
+}
+
+test "a repeated auxiliary index is refused from Conway and replaced before" {
+    provide { headers.Native } {
+        let repeated: Vec<u8> = b"\xa2\x00\xa0\x00\xa1\x01\x02"
+        assert judge(7, [two(), two(), repeated.clone(), b"\x80"])? == .Malformed
+
+        let (data, c) = built(6, [two(), two(), move repeated, b"\x80"], false)?
+        let txs = parse(data, 6, c.body_start, c.body_size, c.body_hash)?
+        assert std.bytes.cmp(txs[0].auxiliary ?? data[0..0], b"\xa1\x01\x02") is .Equal
+    }
+}
+
+test "indefinite containers and wide integers are read and hashed as written" {
+    provide { headers.Native } {
+        // Indefinite block, segments and witnesses; index 1 as `18 01`.
+        let bodies: Vec<u8> = b"\x9f\xa0\xbf\xff\xff"
+        let auxiliary: Vec<u8> = b"\xbf\x18\x01\x9f\xff\xff"
+        let (data, c) = built(7, [move bodies, b"\x9f\xa0\xa0\xff", move auxiliary, b"\x9f\x18\x01\xff"], true)?
+        let txs = parse(data, 7, c.body_start, c.body_size, c.body_hash)?
+        assert txs.len() == 2
+        assert std.bytes.cmp(txs[1].body, b"\xbf\xff") is .Equal
+        assert txs[0].auxiliary.is_none()
+        assert std.bytes.cmp(txs[1].auxiliary ?? data[0..0], b"\x9f\xff") is .Equal
+        assert txs[0].phase2_valid && !txs[1].phase2_valid
+    }
+}

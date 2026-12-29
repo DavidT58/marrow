@@ -1,0 +1,168 @@
+namespace txseq
+
+/// One transaction of a block, as views into the block bytes. The body, the witness set and the
+/// auxiliary data are the CBOR items as the block writes them.
+@derive(Copy)
+pub struct Tx {
+    /// The BLAKE2b-256 digest of these bytes is the transaction id.
+    pub body: [u8]
+    pub witnesses: [u8]
+    pub auxiliary: Option<[u8]>
+    /// The claim of the block, not checked here: false for a transaction that the block lists
+    /// as invalid because a script failed in phase 2.
+    pub phase2_valid: bool
+}
+
+/// The bytes are not a segmented block of the named era: `what` was wrong at byte `at`.
+pub struct Malformed {
+    pub at: u64
+    pub what: str
+}
+
+/// The block body does not match the header.
+@derive(Copy, Eq, Show)
+pub enum Mismatch {
+    BodySize { expected: u64, found: u64 }
+    BodyHash
+}
+
+/// Splits the block `data` into its transactions, in block order.
+///
+/// `data` is one whole wrapped block `[kind, block]`, as an ImmutableDB chunk stores it, of an
+/// era `kind` from 2 (Shelley) to 7 (Conway). The header decoder gives the other arguments:
+/// `body_start` is the offset in `data` of the first byte after the header, `body_size` and
+/// `body_hash` are the header's commitments to the body. The segments are hashed as written, so
+/// any well-formed CBOR encoding of them is accepted.
+pub fn parse(data: [u8], kind: u8, body_start: u64, body_size: u64, body_hash: [u8; 32]) -> Vec<Tx> from { data }
+    needs { headers.Native }
+    fails { Malformed, Mismatch, headers.NativeFault }
+{
+    try {
+        split(data, kind, body_start, body_size, body_hash)?
+    } catch {
+        cbor.Error { at, fault } => fail Malformed { at, what: "$fault" },
+        _ => ?,
+    }
+}
+
+priv fn split(data: [u8], kind: u8, body_start: u64, body_size: u64, body_hash: [u8; 32]) -> Vec<Tx> from { data }
+    needs { headers.Native }
+    fails { cbor.Error, Malformed, Mismatch, headers.NativeFault }
+{
+    // Every item and nesting level takes at least one byte, so the input length bounds them all.
+    // Real blocks nest metadata and native scripts more than 10,000 levels deep.
+    let n = data.len()
+    let d = cbor.Decoder.new(data, cbor.Options { max_bytes: n, max_depth: n, max_items: n, max_string_bytes: n })?
+    let at = d.at()
+    if d.array(data)? != .Some(2) { fail Malformed { at, what: "expected the [era, block] wrapper" } }
+    let at = d.at()
+    if d.u64(data)? != kind.to_u64() { fail Malformed { at, what: "expected era tag $kind" } }
+    // Alonzo adds the list of invalid transactions.
+    let has_invalid = match kind {
+        2 | 3 | 4 => false,
+        5 | 6 | 7 => true,
+        _ => fail Malformed { at, what: "era $kind has no segmented block body" },
+    }
+    let at = d.at()
+    let length = d.array(data)?
+    let elements: u64 = if has_invalid { 5 } else { 4 }
+    if length is .Some(found) && found != elements {
+        fail Malformed { at, what: "expected a block of $elements items" }
+    }
+    let at = d.at()
+    d.skip(data)?
+    if d.at() != body_start { fail Malformed { at, what: "the header does not end at byte $body_start" } }
+
+    let txs = bodies(mut d, data)?
+    let witnesses_start = d.at()
+    witness_sets(mut d, data, mut txs)?
+    let auxiliary_start = d.at()
+    // The Conway decoder refuses a repeated index, earlier eras keep the last entry.
+    auxiliary_data(mut d, data, mut txs, kind >= 7)?
+    let invalid_start = d.at()
+    if has_invalid { invalid_indices(mut d, data, mut txs)? }
+    let end = d.at()
+    if length is .None { d.break_code(data)? }
+    d.expect_end()?
+
+    if end - body_start != body_size {
+        fail Mismatch.BodySize { expected: body_size, found: end - body_start }
+    }
+    // The body hash is the hash of the concatenated hashes of the segments.
+    let hashes: [u8; 128] = [0; 128]
+    headers.blake2b(data[body_start..witnesses_start], mut hashes[0..32])?
+    headers.blake2b(data[witnesses_start..auxiliary_start], mut hashes[32..64])?
+    headers.blake2b(data[auxiliary_start..invalid_start], mut hashes[64..96])?
+    let used: u64 = 96
+    if has_invalid {
+        headers.blake2b(data[invalid_start..end], mut hashes[96..128])?
+        used = 128
+    }
+    let digest: [u8; 32] = [0; 32]
+    headers.blake2b(hashes[0..used], mut digest)?
+    if digest != body_hash { fail Mismatch.BodyHash }
+    txs
+}
+
+/// Whether the array or map of `length` entries, `read` of them done, has one more. Consumes the
+/// break of an indefinite one.
+priv fn more(mut d: cbor.Decoder, data: [u8], length: Option<u64>, read: u64) -> bool fails { cbor.Error } {
+    if length is .Some(count) { return read < count }
+    if !(d.peek_kind(data)? is .Break) { return true }
+    d.break_code(data)?
+    false
+}
+
+priv fn bodies(mut d: cbor.Decoder, data: [u8]) -> Vec<Tx> from { data } fails { cbor.Error } {
+    let length = d.array(data)?
+    let txs = Vec.with_capacity<Tx>(length ?? 0)
+    while more(mut d, data, length, txs.len())? {
+        let body = wire.raw(mut d, data)?
+        txs.push(Tx { body, witnesses: data[0..0], auxiliary: .None, phase2_valid: true })
+    }
+    txs
+}
+
+priv fn witness_sets(mut d: cbor.Decoder, data: [u8], mut txs: Vec<Tx>) fails { cbor.Error, Malformed } {
+    let at = d.at()
+    let length = d.array(data)?
+    let read: u64 = 0
+    while more(mut d, data, length, read)? {
+        if read == txs.len() { fail Malformed { at, what: "more witness sets than transaction bodies" } }
+        txs[read].witnesses = wire.raw(mut d, data)?
+        read += 1
+    }
+    if read != txs.len() { fail Malformed { at, what: "fewer witness sets than transaction bodies" } }
+}
+
+/// A map from transaction index to auxiliary data, for the transactions that have any.
+priv fn auxiliary_data(mut d: cbor.Decoder, data: [u8], mut txs: Vec<Tx>, unique: bool) fails { cbor.Error, Malformed } {
+    let length = d.map(data)?
+    let read: u64 = 0
+    while more(mut d, data, length, read)? {
+        let at = d.at()
+        let index = d.u64(data)?
+        if index >= txs.len() { fail Malformed { at, what: "auxiliary data for missing transaction $index" } }
+        if unique && txs[index].auxiliary.is_some() {
+            fail Malformed { at, what: "auxiliary data listed twice for transaction $index" }
+        }
+        txs[index].auxiliary = .Some(wire.raw(mut d, data)?)
+        read += 1
+    }
+}
+
+/// The indices of the invalid transactions, strictly ascending.
+priv fn invalid_indices(mut d: cbor.Decoder, data: [u8], mut txs: Vec<Tx>) fails { cbor.Error, Malformed } {
+    let length = d.array(data)?
+    let read: u64 = 0
+    let next: u64 = 0
+    while more(mut d, data, length, read)? {
+        let at = d.at()
+        let index = d.u64(data)?
+        if index >= txs.len() { fail Malformed { at, what: "invalid-transaction index $index is out of range" } }
+        if index < next { fail Malformed { at, what: "invalid-transaction index $index is not in ascending order" } }
+        txs[index].phase2_valid = false
+        next = index + 1
+        read += 1
+    }
+}

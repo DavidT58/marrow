@@ -1,0 +1,334 @@
+/// Native tests of the reactor over real loopback TCP and Unix sockets. The test turns the reactor
+/// itself and drives non-blocking clients between turns, so each step is ordered.
+namespace transport
+
+priv const PATIENCE_NS: u64 = 5_000_000_000
+
+priv fn frame(len: u64, seed: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(HEADER + len)
+    b.push_u32_be(0)
+    b.push_u16_be(2)
+    b.push_u16_be(len.to_u16())
+    for i in 0..len {
+        b.push_byte((seed + i).to_u8())
+    }
+    b
+}
+
+/// A non-blocking client of `127.0.0.1:port`.
+priv fn dial_tcp(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// A non-blocking client of the Unix socket at `path`.
+priv fn dial_unix(path: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Unix.connect(path)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+priv fn echo_turn(mut r: Reactor, mut events: Vec<Event>) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    r.turn(.Some(1_000_000), mut events) { _, input, mut out => echo(input, mut out, 65_535) }?
+}
+
+/// Writes what the socket takes of `tx[from..]` and answers where the rest starts.
+priv fn offer(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    match (try std.sys.Net.send_from(fd, tx, from)) {
+        .Ok(n) => from + n,
+        .Err(e) => if e.kind is .WouldBlock { from } else { fail e },
+    }
+}
+
+/// Appends what `fd` holds to `into`. `false` at the end of the stream.
+priv fn pull(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    match (try std.sys.Net.recv(fd, mut into)) {
+        .Ok(n) => n > 0,
+        .Err(e) => if e.kind is .WouldBlock { true } else { fail e },
+    }
+}
+
+/// Sends `bytes` on `fd`, turns `r` until as many bytes came back and checks that they are equal.
+priv fn echoed(mut r: Reactor, fd: std.os.Fd, bytes: std.bytes.Bytes, mut events: Vec<Event>)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+    let sent: u64 = 0
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    while got.len() < bytes.len() {
+        assert std.perf.now_ns() < deadline
+        sent = offer(fd, bytes, sent)?
+        echo_turn(mut r, mut events)?
+        let _ = pull(fd, mut got)?
+    }
+    assert got.view_of().eq(bytes.view_of())
+}
+
+/// Turns `r` until `count` connections closed for `why`.
+priv fn until_closed(mut r: Reactor, why: CloseReason, count: u64, mut events: Vec<Event>)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+    while closed_with(events, why) < count {
+        assert std.perf.now_ns() < deadline
+        echo_turn(mut r, mut events)?
+    }
+}
+
+priv fn closed_with(events: Vec<Event>, why: CloseReason) -> u64 {
+    let n: u64 = 0
+    for e in events {
+        if e is .Closed { why: reason, .. } && reason == why {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn accepted(events: Vec<Event>) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for e in events {
+        if e is .Accepted(id) {
+            ids.push(id)
+        }
+    }
+    ids
+}
+
+priv fn refusal(mut r: Reactor, path: str) -> Option<Refusal>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } fails { std.sys.IoError }
+{
+    try {
+        r.listen_unix(path, 384)?
+        .None
+    } catch {
+        ClaimError { why, .. } => .Some(why),
+        e => fail e,
+    }
+}
+
+@timeout(ms: 20000)
+test "echoes split and coalesced frames on TCP and Unix and gives back every descriptor" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "mt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = tmp.join("s")?
+        let before: u64 = open_fds()?
+        let events: Vec<Event> = []
+        let r = Reactor.open(Limits {})?
+        errdefer { let _ = r.shutdown(0, mut events) }
+        let port: u16 = r.listen_tcp(std.sys.SocketAddr.localhost(0))?
+        r.listen_unix(path, 384)?
+        let tcp = dial_tcp(port)?
+        defer std.sys.Net.close_quiet(move tcp)
+        let unix = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move unix)
+
+        // One frame in three pieces, each read by the reactor before the next one is sent.
+        let whole = frame(300, 1)
+        for from_to in [(0u64, 1u64), (1u64, 9u64), (9u64, whole.len())] {
+            let seen: u64 = r.stats.split_frames
+            std.sys.Net.send(tcp, whole.view_of()[from_to.0..from_to.1])?
+            let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+            while from_to.1 < whole.len() && r.stats.split_frames == seen {
+                assert std.perf.now_ns() < deadline
+                echo_turn(mut r, mut events)?
+            }
+        }
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+        while got.len() < whole.len() {
+            assert std.perf.now_ns() < deadline
+            echo_turn(mut r, mut events)?
+            let _ = pull(tcp, mut got)?
+        }
+        assert got.view_of().eq(whole.view_of())
+
+        // Many frames in one write, on both socket kinds.
+        let batch: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0..40u64 {
+            batch.push_bytes(frame(i * 137 % 2_000, i).view_of())
+        }
+        echoed(mut r, tcp, batch, mut events)?
+        echoed(mut r, unix, batch, mut events)?
+        std.sys.Net.shutdown_write(tcp)?
+        std.sys.Net.shutdown_write(unix)?
+        until_closed(mut r, .Eof, 2, mut events)?
+        let drain: Drain = r.shutdown(1_000_000_000, mut events)
+        assert drain.drained == 0 && drain.forced == 0
+        // Both clients are still open.
+        assert (open_fds() ?? 0) == before + 2
+    }
+}
+
+@timeout(ms: 20000)
+test "a peer that does not read is paused, another goes on, shutdown forces it at the deadline" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "mt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = tmp.join("s")?
+        let events: Vec<Event> = []
+        let r = Reactor.open(Limits { out_high: 32_768, out_low: 8_192 })?
+        errdefer { let _ = r.shutdown(0, mut events) }
+        r.listen_unix(path, 384)?
+        let slow = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move slow)
+        let fast = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move fast)
+
+        // Fill the peer that never reads until it takes nothing more for eight turns.
+        let chunk = frame(60_000, 7)
+        let at: u64 = 0
+        let stuck: u64 = 0
+        let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+        while stuck < 8 {
+            assert std.perf.now_ns() < deadline
+            let next: u64 = offer(slow, chunk, at)?
+            stuck = if next == at { stuck + 1 } else { 0 }
+            at = if next == chunk.len() { 0 } else { next }
+            echo_turn(mut r, mut events)?
+        }
+        let ids: Vec<u64> = accepted(events)
+        assert ids.len() == 2
+        assert r.stats.pauses > 0
+        echoed(mut r, fast, frame(100, 3), mut events)?
+
+        events.clear()
+        let drain: Drain = r.shutdown(200_000_000, mut events)
+        assert drain.forced == 1 && drain.drained == 1
+        assert drain.elapsed_ns >= 200_000_000 && drain.elapsed_ns < 1_000_000_000
+        assert drain.stats.peak_in <= 131_072
+        assert drain.stats.peak_out <= 32_768 + HEADER + 60_000
+        for e in events {
+            if e is .Closed { conn, why } {
+                assert why == if conn == ids[0] { .Deadline } else { .Shutdown }
+            }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a Unix path has one owner: live claims refuse, stale sockets are reclaimed, files stay" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "mt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = tmp.join("s")?
+        let foreign: str = tmp.join("g")?
+        let file: str = tmp.join("f")?
+        std.sys.write_text(file, "keep")?
+        let events: Vec<Event> = []
+        let owner = Reactor.open(Limits {})?
+        defer { let _ = owner.shutdown(0, mut events) }
+        owner.listen_unix(path, 384)?
+
+        let other = Reactor.open(Limits {})?
+        defer { let _ = other.shutdown(0, mut events) }
+        assert refusal(mut other, path)? == .Some(.Locked)
+        let listener = std.sys.Unix.listen(foreign, 4)?
+        let listening = try refusal(mut other, foreign)
+        std.sys.Net.close_quiet(move listener)
+        assert listening? == .Some(.Listening)
+        // The socket file stays when the listener closes, and nothing serves it then.
+        assert std.sys.Fs.exists(foreign)?
+        assert refusal(mut other, foreign)? == .None
+        assert refusal(mut other, file)? == .Some(.NotSocket)
+        assert std.sys.Fs.read_text(file)? == "keep"
+    }
+}
+
+@timeout(ms: 20000)
+test "a frame longer than max_in and a truncated frame close only their own connection" {
+    provide { std.sys.Host } {
+        let events: Vec<Event> = []
+        let r = Reactor.open(Limits { max_in: 64 })?
+        errdefer { let _ = r.shutdown(0, mut events) }
+        let port: u16 = r.listen_tcp(std.sys.SocketAddr.localhost(0))?
+        let long = dial_tcp(port)?
+        defer std.sys.Net.close_quiet(move long)
+        let short = dial_tcp(port)?
+        defer std.sys.Net.close_quiet(move short)
+        let good = dial_tcp(port)?
+        defer std.sys.Net.close_quiet(move good)
+
+        std.sys.Net.send(long, frame(100, 1).view_of())?
+        std.sys.Net.send(short, frame(10, 2).view_of()[0u64..5u64])?
+        std.sys.Net.shutdown_write(short)?
+        until_closed(mut r, .Rejected, 1, mut events)?
+        until_closed(mut r, .Truncated, 1, mut events)?
+        echoed(mut r, good, frame(40, 3), mut events)?
+        let drain: Drain = r.shutdown(1_000_000_000, mut events)
+        assert drain.drained == 1 && drain.forced == 0
+    }
+}
+
+@timeout(ms: 20000)
+test "an adopted outbound connection sends, receives and drops" {
+    provide { std.sys.Host } {
+        let events: Vec<Event> = []
+        let server = Reactor.open(Limits {})?
+        defer { let _ = server.shutdown(0, mut events) }
+        let port: u16 = server.listen_tcp(std.sys.SocketAddr.localhost(0))?
+        let client = Reactor.open(Limits {})?
+        defer { let _ = client.shutdown(0, mut events) }
+        let id: u64 = client.adopt(move std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)?
+
+        let message = frame(5_000, 9)
+        assert client.send(id, message.view_of())?
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+        while got.len() < message.len() {
+            assert std.perf.now_ns() < deadline
+            echo_turn(mut server, mut events)?
+            client.turn(.Some(1_000_000), mut events) { _, input, _ =>
+                got.push_bytes(input)
+                .Took(input.len())
+            }?
+        }
+        assert got.view_of().eq(message.view_of())
+        assert client.drop_conn(id, mut events)
+        assert !client.send(id, message.view_of())?
+        until_closed(mut server, .Eof, 1, mut events)?
+    }
+}
+
+@timeout(ms: 20000)
+test "a cancelled task scope ends a wait with idle peers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let events: Vec<Event> = []
+        let r = Reactor.open(Limits {})?
+        defer { let _ = r.shutdown(0, mut events) }
+        let port: u16 = r.listen_tcp(std.sys.SocketAddr.localhost(0))?
+        let idle = dial_tcp(port)?
+        defer std.sys.Net.close_quiet(move idle)
+        let cancelled_at: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        scope {
+            let stop: std.tasks.CancelToken = std.tasks.scope_token()
+            let peer = fork {
+                // The echo shows that the loop serves. It then waits with nothing to do.
+                let done: Result<(), std.sys.IoError> = try {
+                    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    std.sys.Net.send(fd, frame(8, 4).view_of())?
+                    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+                    while got.len() < HEADER + 8 {
+                        let _ = std.sys.Net.recv(fd, mut got)?
+                    }
+                }
+                cancelled_at.store(std.perf.now_ns(), .Release)
+                stop.cancel()
+                done
+            }
+            let served: Result<(), std.sys.IoError> = try {
+                while !stop.is_cancelled() {
+                    r.turn(.None, mut events) { _, input, mut out => echo(input, mut out, 65_535) }?
+                }
+            }
+            peer.join_ok()?
+            served?
+        }
+        assert std.perf.now_ns() - cancelled_at.load(.Acquire) < 1_000_000_000
+    }
+}

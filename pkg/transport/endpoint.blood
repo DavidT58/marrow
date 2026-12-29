@@ -1,0 +1,93 @@
+/// Ownership of a Unix socket path, so a server neither steals a live socket nor fails on a stale
+/// one after a crash.
+namespace transport
+
+/// Why a Unix socket path cannot be claimed.
+@derive(Copy, Eq)
+pub enum Refusal {
+    /// Another process holds the path's lock.
+    Locked,
+    /// A process without the lock listens on the path.
+    Listening,
+    /// The path holds something that is not a socket. It is left alone.
+    NotSocket,
+}
+
+pub fn Refusal.text(why: Refusal) -> str {
+    match why {
+        .Locked => "another process holds its lock",
+        .Listening => "a process is listening on it",
+        .NotSocket => "it is not a socket",
+    }
+}
+
+pub struct ClaimError {
+    pub why: Refusal,
+    pub path: str,
+}
+
+/// An exclusive lock on `<path>.lock`, held as long as the listener, and the identity of the socket
+/// file this process published. The lock file stays on disk; only the lock is released.
+pub linear struct UnixClaim {
+    priv path: str,
+    priv lock: std.os.Fd,
+    priv socket: Option<std.sys.FileId>,
+}
+
+/// `S_IFMT` and `S_IFSOCK` of POSIX `<sys/stat.h>`.
+priv const S_IFMT: u16 = 61_440
+priv const S_IFSOCK: u16 = 49_152
+
+/// Locks `path`, removes a stale socket file, and listens with exact permission bits `mode`. A held
+/// lock, a live listener or a file that is not a socket refuses the claim and stays in place.
+pub fn UnixClaim.listen(path: str, backlog: i32, mode: u32) -> (UnixClaim, std.os.Fd)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, ClaimError }
+{
+    let lock_path: str = "$path.lock"
+    let lock: std.os.Fd = try { std.os.lock_file(lock_path)? } catch {
+        std.os.Errno { code } => if code == std.os.EAGAIN {
+            fail ClaimError { why: .Locked, path: path.clone() }
+        } else {
+            fail std.sys.io_of(code, lock_path)
+        },
+    }
+    errdefer std.sys.Fs.close_quiet(move lock)
+    remove_stale(path)?
+    let listener: std.os.Fd = std.sys.Unix.listen_with_mode(path, backlog, mode)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let socket: std.sys.Stat = std.sys.Fs.stat(path)?
+    (UnixClaim { path: path.clone(), lock: move lock, socket: socket.file_id() }, move listener)
+}
+
+/// Removes the socket file if it is still the one this claim published, then releases the lock.
+pub fn UnixClaim.release(move claim: UnixClaim) needs { std.sys.Fs } {
+    let UnixClaim { path, lock, socket } = move claim
+    if (try std.sys.Fs.stat(path)) is .Ok(found) && found.file_id() == socket {
+        let _ = try std.sys.Fs.remove(path)
+    }
+    std.sys.Fs.close_quiet(move lock)
+}
+
+/// Removes a socket file at `path` that no process serves. The caller holds the path's lock.
+priv fn remove_stale(path: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, ClaimError } {
+    let found: std.sys.Stat = match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st,
+        .Err(e) => if e.kind is .NotFound { return } else { fail e },
+    }
+    if found.mode & S_IFMT != S_IFSOCK {
+        fail ClaimError { why: .NotSocket, path: path.clone() }
+    }
+    // A non-blocking dial: a live listener with a full backlog answers `EAGAIN` instead of waiting.
+    let dialed: Result<(), std.os.Errno> = try { std.os.close_quiet(std.os.unix_connect_nonblocking(path)?) }
+    match dialed {
+        .Ok(_) => fail ClaimError { why: .Listening, path: path.clone() },
+        .Err(e) => if e.code == std.os.ECONNREFUSED {
+            std.sys.Fs.remove(path)?
+        } else if e.code == std.os.EAGAIN || e.code == std.os.EINPROGRESS {
+            fail ClaimError { why: .Listening, path: path.clone() }
+        } else {
+            fail std.sys.io_of(e.code, path)
+        },
+    }
+}

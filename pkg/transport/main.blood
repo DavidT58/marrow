@@ -1,0 +1,249 @@
+/// M0 transport proof server: echoes frames over TCP and a Unix socket on a task of its own, cancels
+/// that task on SIGTERM or SIGINT, drains within a declared deadline, checks that no descriptor
+/// leaked and binds its endpoints again. A frame is an 8-byte header with the layout of the
+/// Ouroboros mux SDU header (payload length big-endian in bytes 6 and 7) and the payload. Nothing
+/// else in the header is read.
+///
+///     transport [--tcp PORT] [--unix PATH] [--deadline-ms N] [--max-conns N] [--max-payload N]
+///
+/// Stdout has one line per event (`ready`, `accept`, `pause`, `resume`, `close`), then `stopped`,
+/// `rebound` and `descriptors`. The exit status is 0 only if the endpoints bound again and every
+/// descriptor came back.
+namespace transport
+
+priv const HEADER: u64 = 8
+/// `0o660`: the owner and group of the Unix socket, such as a sidecar, may connect.
+priv const SOCKET_MODE: u32 = 432
+
+priv struct Options {
+    tcp: Option<u16> = .None,
+    unix: str = "",
+    deadline_ms: u64 = 1_000,
+    max_conns: u64 = 64,
+    max_payload: u64 = 65_535,
+}
+
+priv struct Usage {
+    message: str,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.tasks.PoolTasks } {
+                try { run(parse(std.os.args())?)? } catch {
+                    Usage { message } => {
+                        std.sys.Stdio.eprintln("transport: $message")
+                        2
+                    },
+                    std.sys.IoError { kind, path } => {
+                        std.sys.Stdio.eprintln("transport: $path: $kind")
+                        1
+                    },
+                }
+            }
+        }
+    }
+}
+
+priv fn parse(args: Vec<str>) -> Options fails { Usage } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        if i + 1 == args.len() {
+            fail Usage { message: "${args[i]} needs a value" }
+        }
+        let value: view str = args[i + 1]
+        if args[i] == "--tcp" {
+            o.tcp = .Some(number(value, 0, 65_535)?.to_u16())
+        } else if args[i] == "--unix" {
+            o.unix = value.to_owned()
+        } else if args[i] == "--deadline-ms" {
+            o.deadline_ms = number(value, 0, 60_000)?
+        } else if args[i] == "--max-conns" {
+            o.max_conns = number(value, 1, 65_536)?
+        } else if args[i] == "--max-payload" {
+            o.max_payload = number(value, 0, 65_535)?
+        } else {
+            fail Usage { message: "unknown option ${args[i]}" }
+        }
+        i += 2
+    }
+    if o.tcp is .None && o.unix.is_empty() {
+        fail Usage { message: "give --tcp PORT or --unix PATH" }
+    }
+    o
+}
+
+priv fn number(text: str, low: u64, high: u64) -> u64 fails { Usage } {
+    let n: u64 = std.num.parse_u64(text) ?? std.u64.MAX
+    if n < low || n > high {
+        fail Usage { message: "$text is not a number from $low to $high" }
+    }
+    n
+}
+
+priv fn run(o: Options) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    // Block the stop signals before any worker thread starts, and read them from a descriptor.
+    let watcher = std.sys.Signals.open([.Term, .Int])?
+    defer { let _ = try std.sys.Signals.close(move watcher) }
+    let before: u64 = open_fds()?
+    let served: Result<(u16, Drain), str> = supervise(o, watcher)
+    let (port, drain) = match served {
+        .Ok(done) => done,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("transport: $message")
+            return 1
+        },
+    }
+    let s: Stats = drain.stats
+    say("stopped drained=${drain.drained} forced=${drain.forced} ms=${drain.elapsed_ns / 1_000_000} conns=${s.conns} pauses=${s.pauses} split_frames=${s.split_frames} short_writes=${s.short_writes} peak_in=${s.peak_in} peak_out=${s.peak_out}")?
+    let after: u64 = open_fds()?
+
+    // The same endpoints must be free again at once.
+    let again = Reactor.open(Limits {})?
+    let rebound: Result<u16, str> = listen(mut again, if o.tcp is .Some(_) { .Some(port) } else { .None }, o.unix)
+    let events: Vec<Event> = []
+    let _ = again.shutdown(0, mut events)
+    if rebound is .Err(message) {
+        std.sys.Stdio.eprintln("transport: rebind: $message")
+        return 1
+    }
+    say("rebound tcp=$port unix=${o.unix}")?
+    let end: u64 = open_fds()?
+    say("descriptors before=$before after=$after end=$end")?
+    if after == before && end == before { 0 } else { 1 }
+}
+
+/// Serves on a task of its own. The first stop signal cancels that task. A server that ends on its
+/// own ends the wait for a signal.
+priv fn supervise(o: Options, watcher: std.sys.SignalWatcher) -> Result<(u16, Drain), str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.os.Libc, std.tasks.Tasks }
+{
+    scope {
+        let stop: std.tasks.CancelToken = std.tasks.scope_token()
+        let server = fork {
+            let served: Result<(u16, Drain), str> = serve(o, stop)
+            stop.cancel()
+            served
+        }
+        let waited: Result<(), std.sys.IoError> = try { wait_signal(watcher, stop)? }
+        stop.cancel()
+        let served = server.join_ok()
+        match waited {
+            .Ok(_) => served,
+            .Err(e) => .Err("${e.path}: ${e.kind}"),
+        }
+    }
+}
+
+/// The whole life of the server's reactor: listen, echo until `stop`, drain and close. Answers the
+/// TCP port and what the shutdown did.
+priv fn serve(o: Options, stop: std.tasks.CancelToken) -> Result<(u16, Drain), str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio, std.os.Libc, std.tasks.Tasks }
+{
+    try {
+        let r = Reactor.open(Limits { max_conns: o.max_conns })?
+        let served: Result<u16, str> = listen_and_echo(mut r, o, stop)
+        let events: Vec<Event> = []
+        let drain: Drain = r.shutdown(o.deadline_ms * 1_000_000, mut events)
+        report(events)?
+        match served {
+            .Ok(port) => .Ok((port, drain)),
+            .Err(message) => .Err(message.clone()),
+        }
+    } catch {
+        std.sys.IoError { kind, path } => .Err("$path: $kind"),
+    }
+}
+
+priv fn listen_and_echo(mut r: Reactor, o: Options, stop: std.tasks.CancelToken) -> Result<u16, str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio, std.os.Libc, std.tasks.Tasks }
+{
+    let port: u16 = match listen(mut r, o.tcp, o.unix) {
+        .Ok(p) => p,
+        .Err(message) => return .Err(message.clone()),
+    }
+    try {
+        say("ready tcp=$port unix=${o.unix}")?
+        let events: Vec<Event> = []
+        while !stop.is_cancelled() {
+            r.turn(.None, mut events) { _, input, mut out => echo(input, mut out, o.max_payload) }?
+            report(events)?
+            events.clear()
+        }
+        .Ok(port)
+    } catch {
+        std.sys.IoError { kind, path } => .Err("$path: $kind"),
+    }
+}
+
+/// Listens on the given endpoints. Answers the bound TCP port, or `0` without TCP.
+priv fn listen(mut r: Reactor, tcp: Option<u16>, unix: str) -> Result<u16, str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc }
+{
+    try {
+        let port: u16 = if tcp is .Some(wanted) { r.listen_tcp(std.sys.SocketAddr.localhost(wanted))? } else { 0 }
+        if !unix.is_empty() {
+            r.listen_unix(unix, SOCKET_MODE)?
+        }
+        .Ok(port)
+    } catch {
+        std.sys.IoError { kind, path } => .Err("$path: $kind"),
+        ClaimError { why, path } => .Err("$path: ${why.text()}"),
+    }
+}
+
+/// Returns when a watched signal arrives or `stop` is cancelled.
+priv fn wait_signal(watcher: std.sys.SignalWatcher, stop: std.tasks.CancelToken)
+    needs { std.sys.Signals, std.sys.Poll, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    }
+    let ready: Vec<std.sys.PollEvent> = []
+    while std.sys.Signals.try_recv(watcher)? is .None && !stop.is_cancelled() {
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .None)?
+    }
+}
+
+priv fn echo(input: [u8], mut out: std.bytes.Bytes, max_payload: u64) -> Step {
+    if input.len() < HEADER {
+        return .More
+    }
+    let len: u64 = (input[6].to_u64() << 8) | input[7].to_u64()
+    if len > max_payload {
+        return .Reject
+    }
+    let end: u64 = HEADER + len
+    if input.len() < end {
+        return .More
+    }
+    out.push_bytes(input[0..end])
+    .Took(end)
+}
+
+priv fn report(events: Vec<Event>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for e in events {
+        match e {
+            .Accepted(conn) => say("accept conn=$conn")?,
+            .Paused(conn) => say("pause conn=$conn")?,
+            .Resumed(conn) => say("resume conn=$conn")?,
+            .Closed { conn, why } => say("close conn=$conn why=${why.name()}")?,
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn open_fds() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list("/proc/self/fd")?.len()
+}

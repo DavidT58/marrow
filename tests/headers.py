@@ -3,6 +3,7 @@
 
     python3 tests/headers.py <headercheck-binary>
 """
+import hashlib
 import json
 import subprocess
 import sys
@@ -18,11 +19,31 @@ VRF_PROOF = (183, b"\x58\x50")
 OPCERT_SIGNATURE = (341, b"\x58\x40")
 KES_SIGNATURE = (411, b"\x59\x01\xc0")
 
+# Definite arrays (start, end, head) in both vectors.
+HEADER_BODY = (1, 408, 0x8A)
+VRF_CERTIFICATE = (114, 263, 0x82)
+OPERATIONAL_CERTIFICATE = (300, 405, 0x84)
+PROTOCOL_VERSION = (405, 408, 0x82)
+
 
 def flip(header, field):
     offset, head = field
     assert header[offset - len(head):offset] == head, "the vector layout changed"
     return header[:offset] + bytes([header[offset] ^ 1]) + header[offset + 1:]
+
+
+def indefinite(header, span):
+    start, end, head = span
+    assert header[start] == head, "the vector layout changed"
+    return header[:start] + b"\x9f" + header[start + 1:end] + b"\xff" + header[end:]
+
+
+def accepted(context, block_hash):
+    return (
+        f"accepted block={context['block_number']} slot={context['slot']} "
+        f"protocol={context['protocol_version']} opcert_counter={context['opcert_counter']} "
+        f"kes_evolution={context['kes_evolution']} hash={block_hash}\n"
+    )
 
 
 class Harness:
@@ -64,12 +85,15 @@ def main():
         harness = Harness(sys.argv[1], directory)
         for name, (header, context) in vectors.items():
             other = vectors[NAMES[1] if name == NAMES[0] else NAMES[0]][1]
-            harness.run(
-                f"{name}: the accepted mainnet header", header, context, 0,
-                f"accepted block={context['block_number']} slot={context['slot']} "
-                f"protocol={context['protocol_version']} opcert_counter={context['opcert_counter']} "
-                f"kes_evolution={context['kes_evolution']} hash={context['header_hash']}\n",
-            )
+            harness.run(f"{name}: the accepted mainnet header", header, context, 0, accepted(context, context["header_hash"]))
+            # The reference reads these two arrays with its record decoder, so it also accepts an
+            # indefinite length. The signature covers the canonical body, the hash these bytes.
+            for label, changed in (
+                ("indefinite operational certificate", indefinite(header, OPERATIONAL_CERTIFICATE)),
+                ("indefinite protocol version", indefinite(header, PROTOCOL_VERSION)),
+            ):
+                block_hash = hashlib.blake2b(changed, digest_size=32).hexdigest()
+                harness.run(f"{name}: {label}", changed, context, 0, accepted(context, block_hash))
             for label, changed, refusal in (
                 ("changed signed message", flip(header, BODY_HASH), "BadKesSignature"),
                 ("changed VRF proof in the signed body", flip(header, VRF_PROOF), "BadKesSignature"),
@@ -87,11 +111,16 @@ def main():
                 ("wrong KES period length", {"slots_per_kes_period": 129_000}, "BadKesSignature"),
             ):
                 harness.run(f"{name}: {label}", header, context | changes, 1, f"refused Refusal.{refusal}\n")
+            certificate = indefinite(header, OPERATIONAL_CERTIFICATE)
             for label, malformed in (
                 ("truncated", header[:-1]),
                 ("trailing byte", header + b"\x00"),
                 ("outer array of three", b"\x83" + header[1:]),
-                ("indefinite array", b"\x9f" + header[1:] + b"\xff"),
+                ("indefinite outer array", b"\x9f" + header[1:] + b"\xff"),
+                ("indefinite header body", indefinite(header, HEADER_BODY)),
+                ("indefinite VRF certificate", indefinite(header, VRF_CERTIFICATE)),
+                ("indefinite certificate without a break", header[:300] + b"\x9f" + header[301:]),
+                ("indefinite certificate with five items", certificate[:405] + b"\x00" + certificate[405:]),
                 ("447-byte KES signature", header[:408] + b"\x59\x01\xbf" + header[411:-1]),
                 ("not CBOR for a header", b"marrow"),
                 ("empty", b""),

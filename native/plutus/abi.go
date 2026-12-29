@@ -1,0 +1,78 @@
+// Command plutus builds libmarrow_plutus_go, the Go side of libmarrow_plutus:
+// the C ABI of Marrow over the pinned plutigo CEK machine. marrow_plutus.h is
+// the contract; loader/loader.c is the library that hosts link.
+package main
+
+/*
+#include "marrow_plutus.h"
+
+// The loader calls this export with the public signature; the compiler checks it.
+extern __typeof__(marrow_plutus_eval) marrow_plutus_go_eval;
+*/
+import "C"
+
+import (
+	"math"
+	"unsafe"
+
+	"github.com/blinklabs-io/plutigo/cek"
+)
+
+// Status values, defined once in marrow_plutus.h.
+const (
+	statusOK              int32 = C.MARROW_PLUTUS_OK
+	statusBudgetExhausted int32 = C.MARROW_PLUTUS_BUDGET_EXHAUSTED
+	statusScriptFailure   int32 = C.MARROW_PLUTUS_SCRIPT_FAILURE
+	statusBadCostModel    int32 = C.MARROW_PLUTUS_BAD_COST_MODEL
+	statusInterrupted     int32 = C.MARROW_PLUTUS_INTERRUPTED
+	statusMalformedInput  int32 = C.MARROW_PLUTUS_MALFORMED_INPUT
+	statusEngineFault     int32 = C.MARROW_PLUTUS_ENGINE_FAULT
+)
+
+//export marrow_plutus_go_eval
+func marrow_plutus_go_eval(
+	language, protocolMajor C.uint32_t,
+	program *C.marrow_plutus_byte, programLen C.size_t,
+	arguments *C.marrow_plutus_byte, argumentsLen C.size_t,
+	costs *C.marrow_plutus_byte, costsLen C.size_t,
+	cpu, memory, timeoutMs C.int64_t,
+	usedCPU, usedMemory *C.int64_t,
+) C.int32_t {
+	if usedCPU == nil || usedMemory == nil {
+		return C.int32_t(statusMalformedInput)
+	}
+	*usedCPU, *usedMemory = 0, 0
+
+	programBytes, programOK := copyBytes(program, programLen)
+	argumentBytes, argumentsOK := copyBytes(arguments, argumentsLen)
+	costBytes, costsOK := copyBytes(costs, costsLen)
+	if !programOK || !argumentsOK || !costsOK {
+		return C.int32_t(statusMalformedInput)
+	}
+	res := evaluate(request{
+		language:      uint32(language),
+		protocolMajor: uint32(protocolMajor),
+		program:       programBytes,
+		arguments:     argumentBytes,
+		costs:         costBytes,
+		budget:        cek.ExBudget{Cpu: int64(cpu), Mem: int64(memory)},
+		timeoutMs:     int64(timeoutMs),
+	})
+	*usedCPU = C.int64_t(res.used.Cpu)
+	*usedMemory = C.int64_t(res.used.Mem)
+	return C.int32_t(res.status)
+}
+
+// copyBytes copies a caller buffer into Go memory, so that nothing in Go can
+// refer to C memory after the call, whatever the evaluator retains.
+func copyBytes(p *C.marrow_plutus_byte, n C.size_t) ([]byte, bool) {
+	switch {
+	case n == 0:
+		return nil, true
+	case p == nil || uint64(n) > math.MaxInt32:
+		return nil, false
+	}
+	return C.GoBytes(unsafe.Pointer(p), C.int(n)), true
+}
+
+func main() {}

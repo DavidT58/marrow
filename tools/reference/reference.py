@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """Run a command against a private, loopback-only reference peer: the stock cardano-node
-of the network (10.5.3 for Vector, 10.1.4 for Prime), or Dingo 0.103.3 with --node dingo
-(Vector only).
+of the network (10.5.3 for Vector, 10.1.4 for Prime, 11.2.4 for Cardano), or Dingo
+0.103.3 with --node dingo (Vector only).
 
-    reference.py --network NAME --source DIR [--node NODE] [--chunks N] [--port P] [--keep]
-                 -- COMMAND [ARG]...
+    reference.py --network NAME [--source DIR] [--node NODE] [--chunks N] [--port P]
+                 [--keep] -- COMMAND [ARG]...
     reference.py --fetch
 
-NAME is vector-mainnet, vector-testnet, prime-mainnet or prime-testnet. The peer serves
-the first N chunks of the closed ImmutableDB at --source (a database directory or its
-immutable/ folder; only read). cardano-node opens a copy of these chunks; Dingo imports
-the copy with `dingo load`. COMMAND runs in the private network namespace of the peer:
-loopback only, no route to another host. It starts after the peer serves the last block of
-the prefix over node-to-client and node-to-node, with:
+NAME is vector-mainnet, vector-testnet, prime-mainnet, prime-testnet, cardano-mainnet or
+cardano-preprod. The peer serves the first N chunks of the closed ImmutableDB at --source
+(a database directory or its immutable/ folder; only read). Without --source, a Cardano
+network uses its pinned public prefix (prefixes.json). cardano-node opens a copy of these
+chunks; Dingo imports the copy with `dingo load`. For Cardano, the stock db-analyser first
+validates every block of the copy from genesis. COMMAND runs in the private network
+namespace of the peer: loopback only, no route to another host. It starts after the peer
+serves the last block of the prefix over node-to-client and node-to-node, with:
 
     REFERENCE_HOST REFERENCE_PORT      node-to-node listener (TCP on 127.0.0.1)
     REFERENCE_SOCKET REFERENCE_CLI     node-to-client socket and a cardano-cli for it
@@ -23,16 +25,17 @@ the prefix over node-to-client and node-to-node, with:
     REFERENCE_READY                    JSON file with these facts, the node and the times
 
 node_to_node_version in REFERENCE_READY is what a client that offers versions 14 and 15
-negotiates: 14 with cardano-node, 15 with Dingo. With Dingo the readiness check also
-compares the first and last blocks of each chunk with the stock bytes over BlockFetch, and
-the network's stock cardano-cli reads the tip over node-to-node. REFERENCE_CLI is 11.7
-with Dingo: older releases cannot decode its local state query replies.
+negotiates: 14 with cardano-node 10, 15 with cardano-node 11 and with Dingo. With Dingo
+the readiness check also compares the first and last blocks of each chunk with the stock
+bytes over BlockFetch, and the network's stock cardano-cli reads the tip over
+node-to-node. REFERENCE_CLI is 11.7 with Dingo: older releases cannot decode its local
+state query replies.
 
-The pins are fixtures/profiles/manifest.json and the Dingo archive below. Verified files
-come from $MARROW_CACHE/profiles when present, else they are fetched once into
-$MARROW_CACHE/reference (default ~/.cache/marrow/m0). The first cardano-node run of a
-prefix replays it from genesis; later runs load the node's own ledger snapshot. Exit
-status: that of COMMAND, or 125 if the reference failed.
+The pins are fixtures/profiles/manifest.json, prefixes.json and the Dingo archive below.
+Verified files come from $MARROW_CACHE/profiles when present, else they are fetched once
+into $MARROW_CACHE/reference (default ~/.cache/marrow/m0). Except for Cardano, the first
+cardano-node run of a prefix replays it from genesis and later runs load the node's own
+ledger snapshot. Exit status: that of COMMAND, or 125 if the reference failed.
 """
 
 import argparse
@@ -59,11 +62,20 @@ MANIFEST = Path(__file__).resolve().parents[2] / "fixtures/profiles/manifest.jso
 # The stock node of each network. Vector testnet publishes node 10.4.1; the lab runs it
 # with 10.5.3, the release of Vector mainnet.
 NODE_RELEASES = {"vector-mainnet": "10.5.3", "vector-testnet": "10.5.3",
-                 "prime-mainnet": "10.1.4", "prime-testnet": "10.1.4"}
+                 "prime-mainnet": "10.1.4", "prime-testnet": "10.1.4",
+                 "cardano-mainnet": "11.2.4", "cardano-preprod": "11.2.4"}
 # Chunks that reach past the first Shelley block. Prime testnet starts in Babbage; Prime
-# mainnet leaves Byron in chunk 2 (first Babbage block: chunk 762).
+# mainnet leaves Byron in chunk 2 (first Babbage block: chunk 762); preprod in chunk 4.
+# The pinned Cardano mainnet prefix is Byron only: Shelley starts at chunk 208, after
+# 1.7 GB of compressed archives.
 DEFAULT_CHUNKS = {"vector-mainnet": 5, "vector-testnet": 3,
-                  "prime-mainnet": 3, "prime-testnet": 1}
+                  "prime-mainnet": 3, "prime-testnet": 1,
+                  "cardano-mainnet": 2, "cardano-preprod": 5}
+# Networks with a pinned public prefix in prefixes.json. Their blocks did not come from a
+# node of ours, so db-analyser validates them from genesis before the node opens them.
+CARDANO_NETWORKS = ("cardano-mainnet", "cardano-preprod")
+PREFIXES = Path(__file__).with_name("prefixes.json")
+ARCHIVE_LIMIT = 64 << 20  # bytes of one compressed archive or one immutable file
 DINGO_NETWORKS = ("vector-mainnet", "vector-testnet")
 CLI_RELEASE = "11.2.4"  # cardano-cli 11.7, which can query Dingo
 DINGO_URL = ("https://github.com/blinklabs-io/dingo/releases/download/"
@@ -87,6 +99,9 @@ TraceOptions:
     backends: ["Stdout HumanFormatUncoloured"]
     severity: Notice
 """
+# The same for the configuration envelope of node 11.
+LAB_TRACING = {"TraceOptions": {"": {"backends": ["Stdout HumanFormatUncoloured"],
+                                     "severity": "Notice"}}}
 # Dingo opens three APIs by default; the lab serves the peer protocols only.
 DINGO_CONFIG = """\
 plugins:
@@ -177,30 +192,69 @@ def release(manifest, version):
 
 
 def profile_files(root, profile):
-    """(relative path, verified file) of the configuration and genesis files."""
+    """(relative path, verified file) of the configuration, genesis and checkpoint files."""
     source = profile["source"]
     repository = source["repository"].removeprefix("https://github.com/")
     base = (f"https://raw.githubusercontent.com/{repository}/{source['commit']}/"
             f"{source['directory']}/")
     cached = root / "reference/config" / f"{profile['name']}-{source['commit'][:8]}"
+    pins = [profile["config"], *profile["genesis"].values()]
+    if "checkpoints" in profile:
+        pins.append(profile["checkpoints"])
     return [(pin["path"], pinned(base + pin["path"], pin["sha256"], cached / pin["path"],
                                  root / "profiles" / profile["name"] / pin["path"]))
-            for pin in (profile["config"], *profile["genesis"].values())]
+            for pin in pins]
 
 
-def inputs(root, manifest, node, profile):
+def public_prefix(root, name):
+    """The pinned prefix of a Cardano network: raw ImmutableDB files from the public
+    Mithril CardanoDatabase archives, each verified against its digest."""
+    pin = json.loads(PREFIXES.read_bytes())[name]
+    folder = root / "reference/immutable" / name / "immutable"
+    folder.mkdir(parents=True, exist_ok=True)
+    wanted = {file: digest for file, digest in pin["sha256"].items()
+              if not ((folder / file).is_file() and sha256(folder / file) == digest)}
+    for chunk in sorted({file.split(".")[0] for file in wanted}):
+        url = pin["url"].replace("{chunk}", chunk)
+        log(f"fetch {url}")
+        with tempfile.TemporaryFile(dir=folder) as archive:
+            with urllib.request.urlopen(url, timeout=120) as response:
+                archive.write(response.read(ARCHIVE_LIMIT))
+            archive.seek(0)
+            with subprocess.Popen(["zstd", "-dc"], stdin=archive,
+                                  stdout=subprocess.PIPE) as unzstd:
+                with tarfile.open(fileobj=unzstd.stdout, mode="r|") as tar:
+                    for member in tar:
+                        file = member.name.removeprefix("immutable/")
+                        if file not in wanted or member.size > ARCHIVE_LIMIT:
+                            continue
+                        data = tar.extractfile(member).read()
+                        if hashlib.sha256(data).hexdigest() == wanted[file]:
+                            (folder / f"{file}.part").write_bytes(data)
+                            (folder / f"{file}.part").replace(folder / file)
+                            del wanted[file]
+    if wanted:
+        raise Failure(f"no verified download of {sorted(wanted)}")
+    return folder.parent
+
+
+def inputs(root, manifest, node, profile, source):
     """Fetch and verify the node, the CLIs and the network files. This needs the network.
 
     "node" is the peer, "cli" the CLI for its socket (REFERENCE_CLI), "stock_cli" the CLI
-    of the network's stock release.
+    of the network's stock release. Without a source, the pinned prefix of a Cardano
+    network becomes the source.
     """
+    name = profile["name"]
     (root / "reference").mkdir(parents=True, exist_ok=True)
     with open(root / "reference/lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        version = NODE_RELEASES[profile["name"]]
+        version = NODE_RELEASES[name]
         pin = release(manifest, version)
-        stock = unpacked(root, f"cardano-node-{version}", pin["url"], pin["sha256"],
-                         ["./bin/cardano-node", "./bin/cardano-cli"])
+        members = ["./bin/cardano-node", "./bin/cardano-cli"]
+        if name in CARDANO_NETWORKS:
+            members.append("./bin/db-analyser")
+        stock = unpacked(root, f"cardano-node-{version}", pin["url"], pin["sha256"], members)
         if node == "dingo":
             pin = release(manifest, CLI_RELEASE)
             newer = unpacked(root, f"cardano-cli-{CLI_RELEASE}", pin["url"], pin["sha256"],
@@ -208,9 +262,12 @@ def inputs(root, manifest, node, profile):
             dingo = unpacked(root, "dingo-0.103.3", DINGO_URL, DINGO_SHA256, ["dingo"])
             tools = {"node": dingo / "dingo", "cli": newer / "cardano-cli"}
         else:
-            tools = {"node": stock / "cardano-node", "cli": stock / "cardano-cli"}
+            tools = {"node": stock / "cardano-node", "cli": stock / "cardano-cli",
+                     "analyser": stock / "db-analyser"}
         tools["stock_cli"] = stock / "cardano-cli"
-        return tools, profile_files(root, profile)
+        if source is None and name in CARDANO_NETWORKS:
+            source = public_prefix(root, name)
+        return tools, profile_files(root, profile), source
 
 
 def index_entries(immutable, chunk):
@@ -285,6 +342,10 @@ def copy_chunks(immutable, target, chunks):
 
 
 def lab_config(text):
+    if text.lstrip().startswith("{"):  # the configuration envelope of node 11
+        config = json.loads(text)
+        config["Configuration"]["HermodTracing"] = LAB_TRACING
+        return json.dumps(config, indent=1) + "\n"
     out, skip = [], False
     for line in text.splitlines():
         key = re.match(r"([A-Za-z_][A-Za-z0-9_-]*)\s*:", line)
@@ -386,7 +447,7 @@ class Peer:
 
     def __init__(self, run, tools, port, profile, files, chunks, tip):
         self.run, self.binary, self.cli = run, tools["node"], tools["cli"]
-        self.stock_cli = tools["stock_cli"]
+        self.tools = tools
         self.port, self.profile, self.files = port, profile, files
         self.chunks, self.tip = chunks, tip
         self.magic = profile["network_magic"]
@@ -449,7 +510,7 @@ class Peer:
 class CardanoNode(Peer):
     """The stock node opens a copy of the chunks and replays them, or loads its snapshot."""
 
-    logs = ("node.log",)
+    logs = ("validate.log", "node.log")
     ipc = None
     ready = False
 
@@ -457,19 +518,24 @@ class CardanoNode(Peer):
         super().__init__(*args)
         self.name = f"cardano-node {NODE_RELEASES[self.profile['name']]}"
         self.immutable = self.run / "db" / "immutable"
+        self.validate = self.profile["name"] in CARDANO_NETWORKS
         self.snapshot = (root / "reference/snapshots" /
                          f"{self.profile['name']}-{self.profile['source']['commit'][:8]}-"
                          f"{self.binary.parent.name.rsplit('-', 1)[1]}-{self.tip[1].hex()}")
 
     def start(self, immutable, timeout):
         database = self.run / "db"
-        cached = self.snapshot.is_dir()
+        cached = not self.validate and self.snapshot.is_dir()
         copy_chunks(immutable, self.immutable, self.chunks)
         (database / "protocolMagicId").write_text(str(self.magic))
         if cached:
             shutil.copytree(self.snapshot, database / "ledger")
         self.copy_config()
         self.config.write_text(lab_config(self.config.read_text()))
+        facts = {"ledger": "cached snapshot" if cached else "replayed from genesis"}
+        if self.validate:
+            facts["validation"] = "db-analyser, full ledger validation from genesis"
+            facts["validation_seconds"] = self.validate_from_genesis(database, timeout)
         topology = EMPTY_TOPOLOGY if self.profile["peers"] == "p2p" else {"Producers": []}
         (self.run / "topology.json").write_text(json.dumps(topology) + "\n")
         reader, self.ipc = os.pipe()  # the node shuts down cleanly when ipc closes
@@ -486,8 +552,25 @@ class CardanoNode(Peer):
             client.find_intersect(self.tip)
             version = client.version
         self.ready = True
-        return local, version, {"ledger": "cached snapshot" if cached else
-                                "replayed from genesis"}
+        return local, version, facts
+
+    def validate_from_genesis(self, database, timeout):
+        """The stock db-analyser applies each block of the copy with full ledger
+        validation; the node's own replay of its ImmutableDB skips these checks."""
+        started = time.monotonic()
+        with open(self.run / "validate.log", "wb") as out:
+            subprocess.run(
+                ["setpriv", "--pdeathsig", "KILL", "--", self.tools["analyser"],
+                 "--db", database, "--config", self.config,
+                 "--db-validation", "validate-all-blocks",
+                 "--store-ledger", str(self.tip[0]), "--full-ledger-validation"],
+                cwd=self.run, stdin=subprocess.DEVNULL, stdout=out,
+                stderr=subprocess.STDOUT, timeout=timeout, check=True)
+        # db-analyser exits 0 at an invalid block: it stores the state before that block.
+        if not (database / "ledger" / f"{self.tip[0]}_db-analyser").is_dir():
+            raise Failure(f"db-analyser did not validate the blocks up to slot {self.tip[0]}")
+        shutil.rmtree(database / "ledger")  # the node replays from genesis itself
+        return round(time.monotonic() - started, 2)
 
     def stop(self):
         if self.process is None:
@@ -502,7 +585,7 @@ class CardanoNode(Peer):
             self.process.wait()
         log(f"{self.name} stopped with status {self.process.returncode} "
             f"after {time.monotonic() - started:.1f} s")
-        if self.ready and self.process.returncode == 0:
+        if self.ready and self.process.returncode == 0 and not self.validate:
             self.save_snapshot()
 
     def save_snapshot(self):
@@ -580,7 +663,7 @@ class Dingo(Peer):
         # cardano-cli 11.7 prints hash bytes below 0x10 without the zero, so ask the stock
         # release. Its ping takes 5 s.
         result = subprocess.run(
-            [self.stock_cli, "ping", "--host", "127.0.0.1", "--port", str(self.port),
+            [self.tools["stock_cli"], "ping", "--host", "127.0.0.1", "--port", str(self.port),
              "--magic", str(self.magic), "--count", "1", "--tip", "--json"],
             capture_output=True, text=True, timeout=30, check=True)
         # Several JSON objects, some behind an address prefix.
@@ -713,7 +796,8 @@ def parse_args(argv):
     parser.add_argument("--node", choices=sorted(PEERS), default="cardano-node")
     parser.add_argument("--network", choices=sorted(NODE_RELEASES))
     parser.add_argument("--source", type=Path,
-                        help="closed ImmutableDB, or a database directory with immutable/")
+                        help="closed ImmutableDB, or a database directory with immutable/ "
+                             "(default for cardano-*: the pinned public prefix)")
     parser.add_argument("--chunks", type=int,
                         help="prefix chunks to serve (default: past the first Shelley block)")
     parser.add_argument("--port", type=int, default=3001)
@@ -725,8 +809,10 @@ def parse_args(argv):
     if args.command[:1] == ["--"]:
         args.command = args.command[1:]
     if not args.fetch:
-        if not (args.network and args.source and args.command):
-            parser.error("--network, --source and a command after -- are required")
+        if not (args.network and args.command):
+            parser.error("--network and a command after -- are required")
+        if args.source is None and args.network not in CARDANO_NETWORKS:
+            parser.error(f"--source is required for {args.network}")
         if args.node == "dingo" and args.network not in DINGO_NETWORKS:
             parser.error("--node dingo serves the Vector networks only")
         if args.chunks is None:
@@ -746,10 +832,11 @@ def main(argv):
             for network in NODE_RELEASES:
                 for node in PEERS:
                     if node != "dingo" or network in DINGO_NETWORKS:
-                        inputs(root, manifest, node, profiles[network])
+                        inputs(root, manifest, node, profiles[network], None)
             log(f"inputs verified in {root}")
             return 0
-        tools, files = inputs(root, manifest, args.node, profiles[args.network])
+        tools, files, source = inputs(root, manifest, args.node, profiles[args.network],
+                                      args.source)
         if os.environ.get(NETNS_MARK) != "1":
             if subprocess.run([*UNSHARE, "true"]).returncode:
                 raise Failure("cannot make a private user and network namespace")
@@ -757,9 +844,10 @@ def main(argv):
                                    os.path.abspath(__file__), *argv],
                        dict(os.environ, **{NETNS_MARK: "1"}))
         del os.environ[NETNS_MARK]
-        args.source = args.source.resolve()
+        args.source = source.resolve()
         return serve(args, root, profiles[args.network], tools, files)
-    except (Failure, OSError, subprocess.SubprocessError, KeyError, ValueError) as error:
+    except (Failure, OSError, subprocess.SubprocessError, KeyError, ValueError,
+            tarfile.TarError) as error:
         log(f"failed: {error}")
         return 125
 

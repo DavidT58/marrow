@@ -1,0 +1,398 @@
+// The rules follow cardano-ledger 8af7a3a915a28ddfb091948dadc90b5609376a07: the `TxWits` decoders
+// of `eras/shelley/impl` and `eras/alonzo/impl`, `BootstrapWitness` and `WitVKey` of
+// `libs/cardano-ledger-core`, and `decodeSet`/`decodeList` of `libs/cardano-ledger-binary`. A node
+// decodes a block of an era with the lowest protocol version of that era: 2 to 5 for Shelley to
+// Alonzo, 7 for Babbage and 9 for Conway. So a byte string is definite in every era here, and only
+// Conway permits the set tag 258, refuses an empty field and refuses a repeated Plutus script.
+namespace witnesses
+
+// The era of a witness set uses the numbers of the chain database, as [[blocks.SHELLEY]] does.
+priv const SHELLEY: u8 = 2
+priv const ALONZO: u8 = 5
+priv const BABBAGE: u8 = 6
+priv const CONWAY: u8 = 7
+
+/// Far above the size of a transaction on any network (16 KiB on mainnet). It bounds the memory
+/// that a hostile witness set can take.
+pub const MAX_BYTES: u64 = 1_048_576
+
+priv const SET_TAG: u64 = 258
+
+/// A verification-key witness, as views into the witness set.
+@derive(Copy)
+pub struct KeyWitness {
+    /// 32 bytes.
+    pub key: [u8]
+    /// 64 bytes.
+    pub signature: [u8]
+}
+
+/// A bootstrap witness, for an input at a Byron address.
+@derive(Copy)
+pub struct BootstrapWitness {
+    /// 32 bytes.
+    pub key: [u8]
+    /// 64 bytes.
+    pub signature: [u8]
+    /// The ledger accepts any length here before protocol version 12.
+    pub chain_code: [u8]
+    pub attributes: [u8]
+}
+
+/// A Plutus script of the witness set.
+@derive(Copy)
+pub struct PlutusScript {
+    /// 1 to 3 for Plutus V1 to V3: the byte that the script hash puts before `bytes`.
+    pub language: u8
+    /// The serialized program.
+    pub bytes: [u8]
+}
+
+/// One redeemer.
+@derive(Copy)
+pub struct Redeemer {
+    /// 0 spend, 1 mint, 2 certificate, 3 withdrawal, and in Conway 4 vote and 5 proposal.
+    pub purpose: u8
+    /// The position of the item that the redeemer is for, in the ledger order of its purpose.
+    pub index: u32
+    /// One Plutus data item, as written.
+    pub data: [u8]
+    /// The declared budget. Both values are at most `i64::MAX`.
+    pub memory: u64
+    pub steps: u64
+}
+
+/// The witness set of one transaction, as views into its bytes.
+pub struct Witnesses {
+    /// In the order written.
+    pub keys: Vec<KeyWitness>
+    /// In the order written. The ledger keeps one witness for each address root, the last one
+    /// written; the others are not here.
+    pub bootstraps: Vec<BootstrapWitness>
+    /// Each script as written. [[nativescript.check]] accepts it.
+    pub native_scripts: Vec<[u8]>
+    /// Field by field, in the order written.
+    pub plutus_scripts: Vec<PlutusScript>
+    /// Each datum as written. [[outputs.check_data]] accepts it.
+    pub data: Vec<[u8]>
+    /// In the order of (purpose, index), without repeats: of a repeated pointer the last one stays,
+    /// as in the map of the ledger.
+    pub redeemers: Vec<Redeemer>
+    /// The whole value of the datum field, with its tag, as written: the script data hash covers
+    /// these bytes.
+    pub data_field: Option<[u8]>
+    /// The whole value of the redeemer field, as written: the script data hash covers these bytes.
+    pub redeemers_field: Option<[u8]>
+}
+
+/// Reads the witness set of a transaction of `kind` (2 Shelley to 7 Conway). `data` must be exactly
+/// that map, as the block holds it ([[txseq.Tx]] `witnesses`). It fails on a repeated or unknown
+/// field, on a value that the decoder of the era refuses and on trailing bytes.
+pub fn parse(kind: u8, data: [u8]) -> Witnesses from { data } fails { cbor.Error } {
+    if kind < SHELLEY || kind > CONWAY { fail wire.invalid(0) }
+    let d = decoder(data)?
+    let found = Witnesses {
+        keys: [],
+        bootstraps: [],
+        native_scripts: [],
+        plutus_scripts: [],
+        data: [],
+        redeemers: [],
+        data_field: .None,
+        redeemers_field: .None,
+    }
+    let conway = kind == CONWAY
+    // Shelley to Mary have keys 0 to 2. Alonzo adds 3 to 7, and each language from the era that
+    // introduces it.
+    let last: u64 = if kind >= ALONZO { 7 } else { 2 }
+    let fields = d.map(data)?
+    let seen: u64 = 0
+    let read: u64 = 0
+    while more(mut d, data, fields, read)? {
+        let at = d.at()
+        let key = d.u64(data)?
+        if key > last { fail wire.invalid(at) }
+        let one: u64 = 1
+        if seen & (one << key) != 0 { fail cbor.Error { at, fault: .DuplicateMapKey } }
+        seen |= one << key
+        let start = d.at()
+        match key {
+            0 => read_keys(mut d, data, conway, mut found.keys)?,
+            1 => read_native_scripts(mut d, data, kind, mut found.native_scripts)?,
+            2 => read_bootstraps(mut d, data, conway, mut found.bootstraps)?,
+            3 => read_plutus_scripts(mut d, data, kind, 1, mut found.plutus_scripts)?,
+            4 => {
+                read_data(mut d, data, conway, mut found.data)?
+                found.data_field = .Some(data[start..d.at()])
+            },
+            5 => {
+                read_redeemers(mut d, data, conway, mut found.redeemers)?
+                found.redeemers_field = .Some(data[start..d.at()])
+            },
+            6 => read_plutus_scripts(mut d, data, kind, 2, mut found.plutus_scripts)?,
+            _ => read_plutus_scripts(mut d, data, kind, 3, mut found.plutus_scripts)?,
+        }
+        read += 1
+    }
+    d.expect_end()?
+    keep_last_bootstraps(mut found.bootstraps)
+    found
+}
+
+priv fn decoder(data: [u8]) -> cbor.Decoder fails { cbor.Error } {
+    // Every item and nesting level takes at least one byte, so the length bounds both.
+    cbor.Decoder.new(data, cbor.Options { max_bytes: MAX_BYTES, max_depth: data.len(), max_items: data.len() })?
+}
+
+// Whether the array or map of `length` entries, `read` of them done, has one more. It consumes the
+// break of an indefinite one.
+priv fn more(mut d: cbor.Decoder, data: [u8], length: Option<u64>, read: u64) -> bool fails { cbor.Error } {
+    if length is .Some(count) { return read < count }
+    if !(d.peek_kind(data)? is .Break) { return true }
+    d.break_code(data)?
+    false
+}
+
+// The head of the list of a field. Conway permits the set tag and refuses an empty list.
+priv fn list_head(mut d: cbor.Decoder, data: [u8], conway: bool) -> Option<u64> fails { cbor.Error } {
+    if conway && d.peek_kind(data)? is .Tag {
+        let at = d.at()
+        if d.tag(data)? != SET_TAG { fail wire.invalid(at) }
+    }
+    let at = d.at()
+    let length = d.array(data)?
+    if conway { refuse_empty(d, data, length, at)? }
+    length
+}
+
+// Fails if the collection whose head was just read, at `at`, has nothing in it.
+priv fn refuse_empty(d: cbor.Decoder, data: [u8], length: Option<u64>, at: u64) fails { cbor.Error } {
+    let empty = match length {
+        .Some(count) => count == 0,
+        .None => d.peek_kind(data)? is .Break,
+    }
+    if empty { fail wire.invalid(at) }
+}
+
+// The head of an array of `size` items. An indefinite one, for which this gives `true`, ends with a
+// break after the items: [[end_record]] reads it.
+priv fn record(mut d: cbor.Decoder, data: [u8], size: u64) -> bool fails { cbor.Error } {
+    let at = d.at()
+    let length = d.array(data)?
+    if length is .Some(count) && count != size { fail wire.invalid(at) }
+    length is .None
+}
+
+priv fn end_record(mut d: cbor.Decoder, data: [u8], indefinite: bool) fails { cbor.Error } {
+    if indefinite { d.break_code(data)? }
+}
+
+// A definite byte string of `size` bytes.
+priv fn sized_bytes(mut d: cbor.Decoder, data: [u8], size: u64) -> [u8] from { data } fails { cbor.Error } {
+    let at = d.at()
+    let bytes = d.bytes_slice(data)?
+    if bytes.len() != size { fail wire.invalid(at) }
+    bytes
+}
+
+priv fn read_keys(
+    mut d: cbor.Decoder, data: [u8], conway: bool, mut keys: Vec<KeyWitness>,
+) fails { cbor.Error } {
+    let length = list_head(mut d, data, conway)?
+    let read: u64 = 0
+    while more(mut d, data, length, read)? {
+        let open = record(mut d, data, 2)?
+        let key = sized_bytes(mut d, data, 32)?
+        let signature = sized_bytes(mut d, data, 64)?
+        end_record(mut d, data, open)?
+        keys.push(KeyWitness { key, signature })
+        read += 1
+    }
+}
+
+priv fn read_bootstraps(
+    mut d: cbor.Decoder, data: [u8], conway: bool, mut bootstraps: Vec<BootstrapWitness>,
+) fails { cbor.Error } {
+    let length = list_head(mut d, data, conway)?
+    let read: u64 = 0
+    while more(mut d, data, length, read)? {
+        let open = record(mut d, data, 4)?
+        let key = sized_bytes(mut d, data, 32)?
+        let signature = sized_bytes(mut d, data, 64)?
+        let chain_code = d.bytes_slice(data)?
+        let attributes = d.bytes_slice(data)?
+        end_record(mut d, data, open)?
+        bootstraps.push(BootstrapWitness { key, signature, chain_code, attributes })
+        read += 1
+    }
+}
+
+priv fn read_native_scripts(
+    mut d: cbor.Decoder, data: [u8], kind: u8, mut scripts: Vec<[u8]>,
+) fails { cbor.Error } {
+    let length = list_head(mut d, data, kind == CONWAY)?
+    let read: u64 = 0
+    while more(mut d, data, length, read)? {
+        let start = d.at()
+        let script = wire.raw(mut d, data)?
+        try { nativescript.check(kind, script)? } catch {
+            cbor.Error { at, fault } => fail cbor.Error { at: start + at, fault },
+        }
+        scripts.push(script)
+        read += 1
+    }
+}
+
+priv fn read_plutus_scripts(
+    mut d: cbor.Decoder, data: [u8], kind: u8, language: u8, mut scripts: Vec<PlutusScript>,
+) fails { cbor.Error } {
+    let conway = kind == CONWAY
+    // A list of a language that the era does not have decodes only if it is empty.
+    let supported = match language {
+        1 => true,
+        2 => kind >= BABBAGE,
+        _ => conway,
+    }
+    let at = d.at()
+    let length = list_head(mut d, data, conway)?
+    let first = scripts.len()
+    let read: u64 = 0
+    while more(mut d, data, length, read)? {
+        let item = d.at()
+        let bytes = d.bytes_slice(data)?
+        if !supported { fail wire.invalid(item) }
+        scripts.push(PlutusScript { language, bytes })
+        read += 1
+    }
+    if conway && repeated(scripts, first) { fail wire.invalid(at) }
+}
+
+// Whether two of `scripts[first..]` are the same bytes. They have one language, so the same hash.
+priv fn repeated(scripts: Vec<PlutusScript>, first: u64) -> bool {
+    if scripts.len() - first < 2 { return false }
+    let sorted: Vec<[u8]> = []
+    for i in first..scripts.len() {
+        let bytes: [u8] = scripts[i].bytes
+        sorted.push(bytes)
+    }
+    sorted.sort_by { a, b => std.bytes.cmp(a, b) }
+    for i in 1..sorted.len() {
+        if std.bytes.eq(sorted[i - 1], sorted[i]) { return true }
+    }
+    false
+}
+
+priv fn read_data(mut d: cbor.Decoder, data: [u8], conway: bool, mut items: Vec<[u8]>) fails { cbor.Error } {
+    let length = list_head(mut d, data, conway)?
+    let read: u64 = 0
+    while more(mut d, data, length, read)? {
+        items.push(read_datum(mut d, data)?)
+        read += 1
+    }
+}
+
+priv fn read_datum(mut d: cbor.Decoder, data: [u8]) -> [u8] from { data } fails { cbor.Error } {
+    let start = d.at()
+    let item = wire.raw(mut d, data)?
+    try { outputs.check_data(item)? } catch {
+        cbor.Error { at, fault } => fail cbor.Error { at: start + at, fault },
+    }
+    item
+}
+
+// Before Conway an array of `[purpose, index, data, units]`, which may be empty. Conway also has a
+// map from `[purpose, index]` to `[data, units]`, and refuses an empty array or map.
+priv fn read_redeemers(
+    mut d: cbor.Decoder, data: [u8], conway: bool, mut redeemers: Vec<Redeemer>,
+) fails { cbor.Error } {
+    let at = d.at()
+    // The reference takes a map head with an eight-byte length (0xbb) for the array form.
+    let map = conway && d.peek_kind(data)? is .Map && data[at] != 0xbb
+    let length = if map { d.map(data)? } else { d.array(data)? }
+    if conway { refuse_empty(d, data, length, at)? }
+    let read: u64 = 0
+    while more(mut d, data, length, read)? {
+        let outer = if map { record(mut d, data, 2)? } else { record(mut d, data, 4)? }
+        let pointer_at = d.at()
+        let purpose = d.u64(data)?
+        let index = d.u64(data)?
+        if purpose > (if conway { 5 } else { 3 }) || index > std.u32.MAX.to_u64() {
+            fail wire.invalid(pointer_at)
+        }
+        let inner = false
+        if map {
+            end_record(mut d, data, outer)?
+            inner = record(mut d, data, 2)?
+        }
+        let item = read_datum(mut d, data)?
+        let units = record(mut d, data, 2)?
+        let memory = read_unit(mut d, data)?
+        let steps = read_unit(mut d, data)?
+        end_record(mut d, data, units)?
+        end_record(mut d, data, if map { inner } else { outer })?
+        redeemers.push(Redeemer {
+            purpose: purpose.to_u8(), index: index.to_u32(), data: item, memory, steps,
+        })
+        read += 1
+    }
+    keep_last_redeemers(mut redeemers)
+}
+
+priv fn read_unit(mut d: cbor.Decoder, data: [u8]) -> u64 fails { cbor.Error } {
+    let at = d.at()
+    let value = d.u64(data)?
+    if value > std.i64.MAX.to_u64() { fail wire.invalid(at) }
+    value
+}
+
+priv fn pointer(r: Redeemer) -> u64 { (r.purpose.to_u64() << 32) | r.index.to_u64() }
+
+// The reference builds a map from the list: in key order, with the last of a repeated pointer.
+priv fn keep_last_redeemers(mut redeemers: Vec<Redeemer>) {
+    // Reversed and then sorted stably, the last written of a repeated pointer leads its run.
+    redeemers.reverse()
+    redeemers.sort_by { a, b => std.Ord.cmp(pointer(a), pointer(b)) }
+    redeemers.dedup_by { a, b => pointer(a) == pointer(b) }
+}
+
+// The bytes that the address root hashes: `[0, [0, key ++ chain code], attributes]`, which the
+// reference writes with the constant head of a 64-byte string, whatever the chain code length.
+priv fn root_preimage(witness: BootstrapWitness) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(38 + witness.chain_code.len() + witness.attributes.len())
+    let head: [u8; 6] = [0x83, 0x00, 0x82, 0x00, 0x58, 0x40]
+    out.push_bytes(head)
+    out.push_bytes(witness.key)
+    out.push_bytes(witness.chain_code)
+    out.push_bytes(witness.attributes)
+    out
+}
+
+priv struct Root {
+    priv preimage: std.bytes.Bytes
+    priv position: u64
+}
+
+// The reference keeps a set of bootstrap witnesses ordered by address root alone, so of those with
+// one root only the last written counts. Equal preimages give equal roots.
+priv fn keep_last_bootstraps(mut bootstraps: Vec<BootstrapWitness>) {
+    if bootstraps.len() < 2 { return }
+    let roots = [
+        Root { preimage: root_preimage(bootstraps[i]), position: i }
+        for i in 0..bootstraps.len()
+    ]
+    // The sort keeps the written order of equal preimages.
+    roots.sort_by { a, b => std.bytes.cmp(a.preimage.view_of(), b.preimage.view_of()) }
+    let dropped = Vec.filled<bool>(bootstraps.len(), false)
+    for i in 1..roots.len() {
+        if std.bytes.eq(roots[i - 1].preimage.view_of(), roots[i].preimage.view_of()) {
+            dropped[roots[i - 1].position] = true
+        }
+    }
+    let kept: u64 = 0
+    for i in 0..bootstraps.len() {
+        if dropped[i] { continue }
+        bootstraps.swap(kept, i)
+        kept += 1
+    }
+    bootstraps.truncate(kept)
+}

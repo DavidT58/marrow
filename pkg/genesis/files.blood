@@ -1,0 +1,326 @@
+namespace genesis
+
+/// The constants of a Byron genesis, and its reference hash.
+@derive(Copy)
+priv struct Byron {
+    priv protocol_magic: u32
+    priv security_param: u64
+    priv start_time: u64
+    priv slot_ms: u64
+    priv hash: [u8; 32]
+}
+
+/// The constants of a Shelley genesis.
+priv struct Shelley {
+    priv network_magic: u32
+    priv network_id: profiles.NetworkId
+    priv system_start: std.time.Timestamp
+    priv security_param: u64
+    priv epoch_length: u64
+    priv slot_ms: u64
+    priv slots_per_kes_period: u64
+    priv max_kes_evolutions: u64
+    priv active_slots: Ratio
+}
+
+/// A member of a JSON object.
+priv struct Member {
+    priv key: str
+    priv value: std.json.DocNode
+}
+
+/// Genesis files nest a few levels.
+priv const MAX_JSON_DEPTH: u64 = 64
+
+/// Byron hashes the canonical JSON of the file, so its spacing and member order do not change the
+/// chain. The canonical reader accepts only the `\"` and `\\` escapes and integers.
+priv fn read_byron(path: str, bytes: [u8]) -> Byron
+    needs { headers.Native }
+    fails { Error, headers.NativeFault }
+{
+    check_escapes(path, bytes)?
+    let doc = parse_json(path, bytes)?
+    let root = doc.root()
+    let rendered = std.bytes.Bytes.with_capacity(bytes.len())
+    canonical(path, root, mut rendered)?
+    let constants = member(path, root, "protocolConsts")?
+    let version = member(path, root, "blockVersionData")?
+    let security_param = positive(path, constants, "k")?
+    if security_param > std.u32.MAX.to_u64() { fail Error.Value { path: path.clone(), field: "k" } }
+    Byron {
+        protocol_magic: magic(path, constants, "protocolMagic")?,
+        security_param,
+        start_time: natural(path, root, "startTime")?,
+        slot_ms: byron_slot_ms(path, version)?,
+        hash: digest(rendered.view_of())?,
+    }
+}
+
+priv fn read_shelley(path: str, bytes: [u8]) -> Shelley fails { Error } {
+    let doc = parse_json(path, bytes)?
+    let root = doc.root()
+    if !root.is_object() { fail Error.Value { path: path.clone(), field: "genesis" } }
+    unique_keys(path, root)?
+    let network_id = match string(path, root, "networkId")? {
+        "Mainnet" => profiles.NetworkId.Mainnet,
+        "Testnet" => profiles.NetworkId.Testnet,
+        _ => fail Error.Value { path: path.clone(), field: "networkId" },
+    }
+    let start = string(path, root, "systemStart")?
+    let system_start = try {
+        std.time.parse_rfc3339(start)?
+    } catch {
+        std.Malformed { .. } => fail Error.Value { path: path.clone(), field: "systemStart" },
+    }
+    Shelley {
+        network_magic: magic(path, root, "networkMagic")?,
+        network_id,
+        system_start,
+        security_param: positive(path, root, "securityParam")?,
+        epoch_length: positive(path, root, "epochLength")?,
+        slot_ms: slot_ms(path, root)?,
+        slots_per_kes_period: positive(path, root, "slotsPerKESPeriod")?,
+        max_kes_evolutions: positive(path, root, "maxKESEvolutions")?,
+        active_slots: active_slots(path, root)?,
+    }
+}
+
+/// Checks a genesis file of which only the bytes matter here: one JSON object, no repeated key.
+priv fn check_object(path: str, bytes: [u8]) fails { Error } {
+    let doc = parse_json(path, bytes)?
+    let root = doc.root()
+    if !root.is_object() { fail Error.Value { path: path.clone(), field: "genesis" } }
+    unique_keys(path, root)?
+}
+
+priv fn parse_json(path: str, bytes: [u8]) -> std.json.Doc from { bytes } fails { Error } {
+    let options = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH, surrogates: .Reject }
+    try {
+        std.json.Doc.parse_bytes_with(bytes, options)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail Error.Syntax { path: path.clone(), at: "byte $at: expected $expected" },
+    }
+}
+
+/// The members of an object in the byte order of their keys. An object with a repeated key has no
+/// single meaning.
+priv fn members(path: str, node: std.json.DocNode) -> Vec<Member> from { node } fails { Error } {
+    let out: Vec<Member> = Vec.with_capacity(node.len())
+    let cursor = node.fields()
+    while cursor.next(node) is .Some(field) {
+        out.push(Member { key: field.key_str(), value: field.value })
+    }
+    out.sort_by { a, b => std.bytes.cmp(a.key, b.key) }
+    for i in 1..out.len() {
+        if out[i - 1].key == out[i].key { fail Error.Duplicate { path: path.clone(), key: out[i].key.clone() } }
+    }
+    out
+}
+
+priv fn unique_keys(path: str, node: std.json.DocNode) fails { Error } {
+    if node.is_object() {
+        for child in members(path, node)? {
+            unique_keys(path, child.value)?
+        }
+    } else if node.is_array() {
+        let cursor = node.elems()
+        while cursor.next(node) is .Some(element) {
+            unique_keys(path, element)?
+        }
+    }
+}
+
+/// The only escapes that the canonical JSON reader of cardano-ledger accepts.
+priv fn check_escapes(path: str, bytes: [u8]) fails { Error } {
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '\\' {
+            if i + 1 >= bytes.len() || (bytes[i + 1] != '"' && bytes[i + 1] != '\\') {
+                fail Error.Value { path: path.clone(), field: "escape" }
+            }
+            i += 1
+        }
+        i += 1
+    }
+}
+
+/// Appends the canonical JSON of `node`: no white space, members in byte order of their keys,
+/// integers only, and only `"` and `\` escaped in strings.
+priv fn canonical(path: str, node: std.json.DocNode, mut out: std.bytes.Bytes) fails { Error } {
+    match node.kind() {
+        .Null | .Bool => out.push_bytes(node.raw_bytes()),
+        .Number => {
+            let text = node.raw_bytes()
+            for i in 0..text.len() {
+                if text[i] == '.' || text[i] == 'e' || text[i] == 'E' {
+                    fail Error.Value { path: path.clone(), field: "a number that is not an integer" }
+                }
+            }
+            if text.len() == 2 && text[0] == '-' && text[1] == '0' {
+                out.push_byte('0')
+            } else {
+                out.push_bytes(text)
+            }
+        }
+        .Str => {
+            if node.as_str_bytes() is .Some(text) { quote(text, mut out) }
+        }
+        .Array => {
+            out.push_byte('[')
+            let cursor = node.elems()
+            let first = true
+            while cursor.next(node) is .Some(element) {
+                if !first { out.push_byte(',') }
+                first = false
+                canonical(path, element, mut out)?
+            }
+            out.push_byte(']')
+        }
+        .Object => {
+            out.push_byte('{')
+            let sorted = members(path, node)?
+            for i in 0..sorted.len() {
+                if i > 0 { out.push_byte(',') }
+                quote(sorted[i].key, mut out)
+                out.push_byte(':')
+                canonical(path, sorted[i].value, mut out)?
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn quote(text: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    for i in 0..text.len() {
+        if text[i] == '"' || text[i] == '\\' { out.push_byte('\\') }
+        out.push_byte(text[i])
+    }
+    out.push_byte('"')
+}
+
+priv fn member(path: str, node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { Error } {
+    let .Some(value) = node.get(name) else { fail Error.Missing { path: path.clone(), field: name.clone() } }
+    value
+}
+
+priv fn natural(path: str, node: std.json.DocNode, name: str) -> u64 fails { Error } {
+    let value = member(path, node, name)?
+    let .Some(number) = value.as_u64() else { fail Error.Value { path: path.clone(), field: name.clone() } }
+    number
+}
+
+priv fn positive(path: str, node: std.json.DocNode, name: str) -> u64 fails { Error } {
+    let number = natural(path, node, name)?
+    if number == 0 { fail Error.Value { path: path.clone(), field: name.clone() } }
+    number
+}
+
+priv fn magic(path: str, node: std.json.DocNode, name: str) -> u32 fails { Error } {
+    let number = natural(path, node, name)?
+    if number > std.u32.MAX.to_u64() { fail Error.Value { path: path.clone(), field: name.clone() } }
+    number.to_u32()
+}
+
+priv fn string(path: str, node: std.json.DocNode, name: str) -> str fails { Error } {
+    let value = member(path, node, name)?
+    let .Some(text) = value.as_str() else { fail Error.Value { path: path.clone(), field: name.clone() } }
+    text
+}
+
+/// Byron writes its slot duration in milliseconds, as a number or as a string of digits.
+priv fn byron_slot_ms(path: str, data: std.json.DocNode) -> u64 fails { Error } {
+    let value = member(path, data, "slotDuration")?
+    let ms = if value.as_str() is .Some(text) {
+        if is_decimal(text) { std.num.parse_u64(text) ?? 0 } else { 0 }
+    } else {
+        value.as_u64() ?? 0
+    }
+    if ms == 0 { fail Error.Value { path: path.clone(), field: "slotDuration" } }
+    ms
+}
+
+/// Shelley writes its slot length in seconds.
+priv fn slot_ms(path: str, root: std.json.DocNode) -> u64 fails { Error } {
+    let value = member(path, root, "slotLength")?
+    if value.is_number() && decimal(value.raw_bytes()) is .Some(length) {
+        if length.numerator > 0 && length.numerator <= 1000000000 && 1000 % length.denominator == 0 {
+            return length.numerator * (1000 / length.denominator)
+        }
+    }
+    fail Error.Value { path: path.clone(), field: "slotLength" }
+}
+
+priv fn active_slots(path: str, root: std.json.DocNode) -> Ratio fails { Error } {
+    let value = member(path, root, "activeSlotsCoeff")?
+    if value.is_number() && decimal(value.raw_bytes()) is .Some(f) {
+        if f.numerator > 0 && f.numerator <= f.denominator { return f }
+    }
+    fail Error.Value { path: path.clone(), field: "activeSlotsCoeff" }
+}
+
+/// The exact value of a JSON number that is not negative, as a fraction in lowest terms. `.None`
+/// for a negative number or for more than 18 digits before or after the point.
+priv fn decimal(text: [u8]) -> Option<Ratio> {
+    let i: u64 = 0
+    let digits: u64 = 0
+    let value: u64 = 0
+    let places: u64 = 0
+    let point = false
+    while i < text.len() {
+        let c = text[i]
+        if c >= '0' && c <= '9' {
+            if digits > 0 || c != '0' { digits += 1 }
+            if digits > 18 { return .None }
+            value = value * 10 + (c - '0').to_u64()
+            if point { places += 1 }
+        } else if c == '.' && !point {
+            point = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    if i == 0 { return .None }
+    let exponent: u64 = 0
+    let negative = false
+    if i < text.len() {
+        if text[i] != 'e' && text[i] != 'E' { return .None }
+        i += 1
+        if i < text.len() && (text[i] == '+' || text[i] == '-') {
+            negative = text[i] == '-'
+            i += 1
+        }
+        if i == text.len() { return .None }
+        while i < text.len() {
+            let c = text[i]
+            if c < '0' || c > '9' { return .None }
+            exponent = exponent * 10 + (c - '0').to_u64()
+            if exponent > 18 { return .None }
+            i += 1
+        }
+    }
+    // The value is value / 10^places, scaled by the exponent.
+    if negative { places += exponent }
+    let scale = if negative { 0 } else { exponent }
+    let cancelled = std.num.min(places, scale)
+    places -= cancelled
+    scale -= cancelled
+    if places > 18 { return .None }
+    for _ in 0..scale {
+        if value > 100000000000000000 { return .None }
+        value *= 10
+    }
+    let denominator: u64 = 1
+    for _ in 0..places {
+        denominator *= 10
+    }
+    let a = value
+    let b = denominator
+    while b != 0 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    .Some(Ratio { numerator: value / a, denominator: denominator / a })
+}

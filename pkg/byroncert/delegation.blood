@@ -1,0 +1,267 @@
+namespace byroncert
+
+// The heavyweight delegation state of a Byron chain, as cardano-ledger
+// 8af7a3a915a28ddfb091948dadc90b5609376a07 keeps it (`Delegation.Validation.Interface`,
+// `Scheduling` and `Activation`) and as ouroboros-consensus
+// 88ae3dbc203891130b77247d9efd0f5606da1533 applies a block to it: a chain tick at the block's
+// slot (`Byron.API.Validation.applyChainTick`), then the block's delegation payload.
+// - A tick at slot s activates, in scheduling order, every certificate due by s, then drops the
+//   due ones and the delegated epochs before the epoch of s.
+// - A certificate in a block at slot s takes effect at slot s + 2k, unless its delegate then
+//   already signs for a genesis key.
+// - Only genesis keys delegate, for the current or the next epoch, once per epoch and once per
+//   activation slot, with a valid signature.
+// An epoch has 10k slots. Keys are compared as full extended keys, where the reference compares
+// their hashes.
+
+/// The largest delegation payload or block that is read: the genesis `maxBlockSize` of every
+/// Marrow profile.
+pub const MAX_BLOCK_BYTES: u64 = 2_000_000
+
+/// The delegation state after the blocks applied to it.
+pub struct DelegationState {
+    priv protocol_magic: u32
+    /// The security parameter k.
+    priv security: u64
+    /// The slot that the state has ticked to.
+    priv slot: u64
+    priv book: Book
+    /// The id of the latest change, and the last id given out. Ids are never reused.
+    priv head: u64
+    priv issued: u64
+}
+
+/// Reverses one change of a [[DelegationState]].
+pub struct DelegationUndo {
+    priv id: u64
+    priv head: u64
+    priv slot: u64
+    /// `.None` when only the slot moved.
+    priv book: Option<Book>
+}
+
+/// Why the delegation rules refuse a request. `index` is the position of the certificate in the
+/// payload.
+@derive(Copy, Eq, Show)
+pub enum DelegationError {
+    /// `slot` is before `current`, the slot of the state.
+    SlotInPast { slot: u64, current: u64 }
+    /// The issuer is not a genesis key (`NonGenesisDelegator`).
+    NotGenesisKey { index: u64 }
+    /// The certificate is for `epoch`, not the `current` or the next one (`WrongEpoch`).
+    WrongEpoch { index: u64, epoch: u64, current: u64 }
+    /// The issuer already delegated for that epoch (`MultipleDelegationsForEpoch`).
+    DelegatedForEpoch { index: u64 }
+    /// The issuer already delegated in this slot (`MultipleDelegationsForSlot`).
+    DelegatedInSlot { index: u64 }
+    /// The issuer did not sign the certificate (`InvalidCertificate`).
+    BadCertificate { index: u64 }
+    /// The undo record is not for the latest change.
+    NotLatest
+}
+
+/// The parts of the state that a change can touch.
+priv struct Book {
+    /// The delegation map: one entry for each genesis key, in key hash order.
+    priv map: Vec<Delegation>
+    /// The activation slot of the latest change of each entry.
+    priv since: Vec<u64>
+    /// Certificates that wait for their activation slot, in scheduling order.
+    priv scheduled: Vec<Scheduled>
+    /// The epochs that genesis keys delegated for.
+    priv used: Vec<EpochUse>
+}
+
+priv struct Scheduled {
+    priv slot: u64
+    /// The index of the genesis key in the map.
+    priv key: u64
+    priv delegate: [u8; 64]
+}
+
+@derive(Copy, Eq)
+priv struct EpochUse {
+    priv epoch: u64
+    priv key: u64
+}
+
+/// The state at genesis: the initial delegation map, nothing scheduled, and the epochs that the
+/// genesis certificates took. `k` is the security parameter of the same genesis.
+pub fn DelegationState.new(genesis: GenesisDelegation, k: u64) -> DelegationState
+    requires k > 0 && k <= std.u64.MAX / 10
+{
+    let since: Vec<u64> = []
+    for _ in 0..genesis.delegation.len() { since.push(0) }
+    let used: Vec<EpochUse> = []
+    for i in 0..genesis.certificates.len() {
+        if key_index(genesis.delegation, genesis.certificates[i].issuer) is .Some(key) {
+            used.push(EpochUse { epoch: genesis.certificates[i].epoch, key })
+        }
+    }
+    DelegationState {
+        protocol_magic: genesis.protocol_magic,
+        security: k,
+        slot: 0,
+        book: Book { map: genesis.delegation.clone(), since, scheduled: [], used },
+        head: 0,
+        issued: 0,
+    }
+}
+
+/// The delegation map at the slot of the state: after a tick to a block's slot, the map that its
+/// header must be signed under.
+pub fn DelegationState.map(state: DelegationState) -> [Delegation] from { state } {
+    state.book.map.view_of()
+}
+
+/// The map that a header at `slot` must be signed under, without a change to the state
+/// (`previewDelegationMap`). The reference forecasts fewer than 2k slots past its last block;
+/// this function does not limit the forecast.
+pub fn DelegationState.map_at(state: DelegationState, slot: u64) -> Vec<Delegation> fails { DelegationError } {
+    if slot < state.slot { fail .SlotInPast { slot, current: state.slot } }
+    let map = state.book.map.clone()
+    let since = state.book.since.clone()
+    activate_due(mut map, mut since, state.book.scheduled, slot)
+    map
+}
+
+/// Moves the state to `slot`, as the reference ticks its ledger before a block there. An epoch
+/// boundary block needs no more than this.
+pub fn DelegationState.tick(mut state: DelegationState, slot: u64) -> DelegationUndo fails { DelegationError } {
+    if slot < state.slot { fail .SlotInPast { slot, current: state.slot } }
+    let epoch = slot / (10 * state.security)
+    let changes = false
+    for item in state.book.scheduled { if item.slot <= slot { changes = true } }
+    for item in state.book.used { if item.epoch < epoch { changes = true } }
+    let previous: Option<Book> = .None
+    if changes {
+        let book = state.book.clone()
+        advance(mut book, slot, epoch)
+        previous = .Some(std.mem.replace(mut state.book, book))
+    }
+    commit(mut state, slot, previous)
+}
+
+/// Applies the delegation part of the main block at `slot`: ticks to `slot`, then checks and
+/// schedules every certificate of `payload`, the block's delegation payload item. On a failure
+/// the state does not change. Header and body proof checks are separate.
+pub fn DelegationState.apply(mut state: DelegationState, slot: u64, payload: [u8]) -> DelegationUndo needs { headers.Native } fails { Malformed, DelegationError, headers.NativeFault } {
+    if slot < state.slot { fail .SlotInPast { slot, current: state.slot } }
+    // As the reference decodes the whole block first, every certificate decodes before any rule.
+    let certificates = read_payload(payload)?
+    if certificates.len() == 0 { return state.tick(slot)? }
+    let epoch = slot / (10 * state.security)
+    let book = state.book.clone()
+    advance(mut book, slot, epoch)
+    for i in 0..certificates.len() {
+        let item = certificates[i]
+        let .Some(key) = key_index(book.map, item.certificate.issuer) else { fail .NotGenesisKey { index: i } }
+        let target = item.certificate.epoch
+        if target < epoch || target > epoch + 1 { fail .WrongEpoch { index: i, epoch: target, current: epoch } }
+        let use_ = EpochUse { epoch: target, key }
+        if book.used.contains(use_) { fail .DelegatedForEpoch { index: i } }
+        let activation = slot.saturating_add(2 * state.security)
+        for waiting in book.scheduled {
+            if waiting.slot == activation && waiting.key == key { fail .DelegatedInSlot { index: i } }
+        }
+        let epoch_item = payload[item.epoch_item.start..item.epoch_item.end]
+        if !certificate_is_signed(item.certificate, epoch_item, item.signature, state.protocol_magic)? {
+            fail .BadCertificate { index: i }
+        }
+        book.scheduled.push(Scheduled { slot: activation, key, delegate: item.certificate.delegate })
+        book.used.push(use_)
+    }
+    // The reference ticks again here; with k > 0 nothing new is due or stale.
+    let previous = std.mem.replace(mut state.book, book)
+    commit(mut state, slot, .Some(previous))
+}
+
+/// Reverses the latest change. Undo records apply newest first.
+pub fn DelegationState.rollback(mut state: DelegationState, undo: DelegationUndo) fails { DelegationError } {
+    if undo.id != state.head { fail .NotLatest }
+    state.head = undo.head
+    state.slot = undo.slot
+    if undo.book is .Some(book) { state.book = book.clone() }
+}
+
+/// The delegation payload item of a stored Byron main block `[1, [header, [transactions, ssc,
+/// delegation, update], extra]]`, as [[DelegationState.apply]] takes it. It checks only that
+/// the block has this outer shape and is one complete CBOR item.
+pub fn delegation_payload(block: [u8]) -> [u8] from { block } fails { Malformed } {
+    try {
+        let d = cbor.Decoder.new(block, cbor.Options { max_bytes: MAX_BLOCK_BYTES, max_items: block.len() })?
+        array(mut d, block, 2)?
+        let at = d.at()
+        if d.u64(block)? != 1 { fail Malformed { at, what: "not a Byron main block" } }
+        array(mut d, block, 3)?
+        d.skip(block)?
+        array(mut d, block, 4)?
+        d.skip(block)?
+        d.skip(block)?
+        let start = d.at()
+        d.skip(block)?
+        let end = d.at()
+        d.skip(block)?
+        d.skip(block)?
+        d.expect_end()?
+        block[start..end]
+    } catch {
+        cbor.Error { at, fault } => fail Malformed { at, what: "$fault" },
+        _ => ?,
+    }
+}
+
+/// The certificates of a delegation payload. The reference reads a Byron list only with an
+/// indefinite length.
+priv fn read_payload(data: [u8]) -> Vec<SignedCertificate> fails { Malformed } {
+    try {
+        let d = cbor.Decoder.new(data, cbor.Options { max_bytes: MAX_BLOCK_BYTES })?
+        if d.array(data)? is .Some(_) { fail Malformed { at: 0, what: "expected a list of indefinite length" } }
+        let out: Vec<SignedCertificate> = []
+        while !(d.peek_kind(data)? is .Break) {
+            out.push(read_certificate(mut d, data)?)
+        }
+        d.break_code(data)?
+        d.expect_end()?
+        out
+    } catch {
+        cbor.Error { at, fault } => fail Malformed { at, what: "$fault" },
+        _ => ?,
+    }
+}
+
+/// Records one change and gives its undo record.
+priv fn commit(mut state: DelegationState, slot: u64, move book: Option<Book>) -> DelegationUndo {
+    state.issued += 1
+    let undo = DelegationUndo { id: state.issued, head: state.head, slot: state.slot, book }
+    state.head = state.issued
+    state.slot = slot
+    undo
+}
+
+/// `tickDelegation`: activates what is due by `slot`, then drops it and the epochs before
+/// `epoch`.
+priv fn advance(mut book: Book, slot: u64, epoch: u64) {
+    activate_due(mut book.map, mut book.since, book.scheduled, slot)
+    book.scheduled.retain { item => item.slot > slot }
+    book.used.retain { item => item.epoch >= epoch }
+}
+
+/// `activateDelegation` for every certificate due by `slot`, in scheduling order.
+priv fn activate_due(mut map: [Delegation], mut since: [u64], scheduled: [Scheduled], slot: u64) {
+    for item in scheduled {
+        if item.slot > slot { continue }
+        let taken = false
+        for entry in map { if std.bytes.eq(entry.delegate, item.delegate) { taken = true } }
+        if taken || !(since[item.key] < item.slot || item.slot == 0) { continue }
+        map[item.key].delegate = item.delegate
+        since[item.key] = item.slot
+    }
+}
+
+priv fn key_index(map: [Delegation], genesis: [u8; 64]) -> Option<u64> {
+    for i in 0..map.len() {
+        if std.bytes.eq(map[i].genesis, genesis) { return .Some(i) }
+    }
+    .None
+}

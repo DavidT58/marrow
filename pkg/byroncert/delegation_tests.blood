@@ -1,0 +1,215 @@
+namespace byroncert
+
+// The certificates in these tests are the real, signed `heavyDelegation` certificates of the
+// pinned Vector Byron genesis files (fixtures/byroncert/), placed in a delegation payload. No
+// public chain that Marrow reads holds a certificate in a block body: the Vector mainnet and
+// testnet and the Prime mainnet Byron chains replay through this state with empty payloads.
+
+priv const K: u64 = 2160
+
+// The certificate items of a genesis file, in the order of its keys (key hash order).
+priv fn certificate_items(name: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let text = genesis_bytes(name)?
+    let entries = std.json.Cursor.new(text.view_of()).field("heavyDelegation")?
+    let out: Vec<Vec<u8>> = []
+    loop {
+        let .Some(entry) = entries.next_field()? else { break }
+        let e = cbor.Encoder.new()
+        e.array(4)
+        e.u64(entry.value.field("omega")?.as_u64()?)
+        for field in ["issuerPk", "delegatePk"] {
+            let key = std.bytes.of_str(entry.value.field(field)?.as_str()?)
+            e.bytes(std.enc.base64_decode_vec(key.view_of(), .Standard)?.view_of())
+        }
+        e.bytes(std.enc.hex_decode_vec(entry.value.field("cert")?.as_str()?)?.view_of())
+        out.push(e.finish())
+    }
+    out
+}
+
+// A delegation payload: a list of indefinite length.
+priv fn payload(items: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte(0x9f)
+    for item in items { out.push_bytes(item) }
+    out.push_byte(0xff)
+    out
+}
+
+priv fn mainnet_genesis() -> GenesisDelegation needs { std.sys.Fs, headers.Native } fails { std.sys.IoError, GenesisError, headers.NativeFault } {
+    genesis_delegation(genesis_bytes("vector-mainnet-byron-genesis")?.view_of())?
+}
+
+// The map before any certificate: every genesis key delegates to itself.
+priv fn own_keys(delegation: [Delegation]) -> Vec<Delegation> {
+    let out: Vec<Delegation> = []
+    for entry in delegation { out.push(Delegation { genesis: entry.genesis, delegate: entry.genesis }) }
+    out
+}
+
+priv fn state_with(map: [Delegation], magic: u32) -> DelegationState {
+    let delegation: Vec<Delegation> = []
+    for entry in map { delegation.push(Delegation { genesis: entry.genesis, delegate: entry.delegate }) }
+    DelegationState.new(GenesisDelegation { protocol_magic: magic, delegation, certificates: [] }, K)
+}
+
+priv fn same(a: [Delegation], b: [Delegation]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn refused(mut state: DelegationState, slot: u64, data: [u8]) -> Option<DelegationError> needs { headers.Native } fails { Malformed, headers.NativeFault } {
+    try {
+        let _ = state.apply(slot, data)?
+        .None
+    } catch {
+        Malformed { at, what } => fail Malformed { at, what },
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        e => .Some(e),
+    }
+}
+
+priv fn unreadable(data: [u8]) -> bool needs { std.sys.Fs, headers.Native } fails { std.sys.IoError, GenesisError, headers.NativeFault } {
+    let state = DelegationState.new(mainnet_genesis()?, K)
+    try {
+        let _ = refused(mut state, 100, data)?
+        false
+    } catch {
+        Malformed { .. } => true,
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+    }
+}
+
+test "a certificate takes effect 2k slots after its block and only then changes who signs" {
+    provide { std.sys.Host } {
+        provide { headers.Native } {
+            let genesis = mainnet_genesis()?
+            let own = own_keys(genesis.delegation)
+            let state = state_with(own, genesis.protocol_magic)
+            let block_1 = mainnet("byron")?
+            let data = payload(certificate_items("vector-mainnet-byron-genesis")?)
+            let _ = state.apply(100, data.view_of())?
+            let _ = state.tick(100 + 2 * K - 1)?
+            assert same(state.map(), own)
+            assert refusal(block_1.view_of(), genesis.protocol_magic, state.map())? == .Some(.NotDelegate)
+            // The preview sees the certificates and leaves the state alone.
+            assert same(state.map_at(100 + 2 * K)?, genesis.delegation)
+            assert same(state.map(), own)
+            let _ = state.tick(100 + 2 * K)?
+            assert same(state.map(), genesis.delegation)
+            assert refusal(block_1.view_of(), genesis.protocol_magic, state.map())? is .None
+        }
+    }
+}
+
+test "the schedule refuses a certificate and then keeps the state" {
+    provide { std.sys.Host } {
+        provide { headers.Native } {
+            let genesis = mainnet_genesis()?
+            let items = certificate_items("vector-mainnet-byron-genesis")?
+            let one = payload([items[0].clone()])
+            // The genesis certificate already used epoch 0 for its key.
+            let state = DelegationState.new(genesis, K)
+            assert refused(mut state, 100, one.view_of())? == .Some(.DelegatedForEpoch { index: 0 })
+            assert refused(mut state, 10 * K, one.view_of())? == .Some(.WrongEpoch { index: 0, epoch: 0, current: 1 })
+            let own = own_keys(genesis.delegation)
+            let fresh = state_with(own, genesis.protocol_magic)
+            let testnet = certificate_items("vector-testnet-byron-genesis")?
+            assert refused(mut fresh, 100, payload([testnet[0].clone()]).view_of())? == .Some(.NotGenesisKey { index: 0 })
+            // Byte 1 of an item is its epoch. The epoch rule comes before the signature: the next
+            // epoch passes it, the one after does not.
+            let later = payload([splice(items[0], 1, 1, [2])])
+            assert refused(mut fresh, 100, later.view_of())? == .Some(.WrongEpoch { index: 0, epoch: 2, current: 0 })
+            let next = payload([splice(items[0], 1, 1, [1])])
+            assert refused(mut fresh, 100, next.view_of())? == .Some(.BadCertificate { index: 0 })
+            let altered = splice(items[1], items[1].len() - 1, 1, [items[1][items[1].len() - 1] ^ 1])
+            let mixed = payload([items[0].clone(), altered])
+            assert refused(mut fresh, 100, mixed.view_of())? == .Some(.BadCertificate { index: 1 })
+            let twice = payload([items[0].clone(), items[0].clone()])
+            assert refused(mut fresh, 100, twice.view_of())? == .Some(.DelegatedForEpoch { index: 1 })
+            // Nothing was scheduled by a refused block, so the first certificate still applies.
+            assert same(fresh.map_at(100 + 2 * K)?, own)
+            assert refused(mut fresh, 100, one.view_of())? is .None
+            // With the epoch use removed, the same issuer is still held to one certificate a slot.
+            fresh.book.used.clear()
+            assert refused(mut fresh, 100, one.view_of())? == .Some(.DelegatedInSlot { index: 0 })
+            assert refused(mut fresh, 99, one.view_of())? == .Some(.SlotInPast { slot: 99, current: 100 })
+        }
+    }
+}
+
+test "a delegate that already signs for a genesis key does not take over" {
+    provide { std.sys.Host } {
+        provide { headers.Native } {
+            let genesis = mainnet_genesis()?
+            let map = own_keys(genesis.delegation)
+            // The second key already delegates to the key that the first certificate names.
+            map[1].delegate = genesis.delegation[0].delegate
+            let state = state_with(map, genesis.protocol_magic)
+            let items = certificate_items("vector-mainnet-byron-genesis")?
+            let _ = state.apply(100, payload([items[0].clone()]).view_of())?
+            let _ = state.tick(100 + 2 * K)?
+            assert same(state.map(), map)
+        }
+    }
+}
+
+test "rollback restores the map, the schedule and the used epochs, newest first" {
+    provide { std.sys.Host } {
+        provide { headers.Native } {
+            let genesis = mainnet_genesis()?
+            let own = own_keys(genesis.delegation)
+            let state = state_with(own, genesis.protocol_magic)
+            let data = payload(certificate_items("vector-mainnet-byron-genesis")?)
+            let applied = state.apply(100, data.view_of())?
+            let ticked = state.tick(100 + 2 * K)?
+            let early = try state.rollback(applied)
+            assert early is .Err(.NotLatest)
+            state.rollback(ticked)?
+            assert same(state.map(), own)
+            assert same(state.map_at(100 + 2 * K)?, genesis.delegation)
+            state.rollback(applied)?
+            assert same(state.map_at(100 + 2 * K)?, own)
+            let again = try state.rollback(applied)
+            assert again is .Err(.NotLatest)
+            // The epochs are free again, and the state is back at slot 0.
+            assert refused(mut state, 100, data.view_of())? is .None
+        }
+    }
+}
+
+test "a delegation payload is a list of indefinite length, decoded before any rule" {
+    provide { std.sys.Host } {
+        provide { headers.Native } {
+            let items = certificate_items("vector-mainnet-byron-genesis")?
+            let one = payload([items[0].clone()])
+            let empty: [u8; 2] = [0x9f, 0xff]
+            assert refused(mut DelegationState.new(mainnet_genesis()?, K), 100, empty)? is .None
+            let definite: [u8; 1] = [0x80]
+            assert unreadable(definite)?
+            assert unreadable(one[0..one.len() - 1])?
+            assert unreadable(splice(one, one.len(), 0, [0]).view_of())?
+            // The second certificate is cut short, although the first one is refused by a rule.
+            let cut = payload([items[0].clone(), splice(items[1], 0, items[1].len(), [0x84, 0x00])])
+            assert unreadable(cut.view_of())?
+        }
+    }
+}
+
+test "a stored main block gives its delegation payload" {
+    provide { std.sys.Host } {
+        provide { headers.Native } {
+            let block = read("fixtures/blocks/vector-mainnet-byron.block")?
+            let data = delegation_payload(block.view_of())?
+            assert std.bytes.eq(data, [0x9f, 0xff])
+            let boundary = read("fixtures/blocks/vector-mainnet-ebb.block")?
+            for bad in [boundary, splice(block, block.len(), 0, [0])] {
+                let result = try delegation_payload(bad.view_of())
+                assert result is .Err(_)
+            }
+        }
+    }
+}

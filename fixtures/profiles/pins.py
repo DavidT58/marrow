@@ -13,17 +13,18 @@ the network):
 
   fetch         download every pinned file into $MARROW_CACHE/profiles/<name>/ and verify it
   check         offline: verify the cached files, recompute the reference hashes and compare them,
-                and the settings, with the manifest and with each node configuration
+                and the settings, with the manifest and with each node configuration and topology
   reference     recompute every genesis hash with the cardano-cli of the pinned cardano-node
                 release of each profile (downloads the releases first)
-  claim NAME    print the claim that the cached files of one profile make (input of profiles-proof)
+  claim NAME    print the claim that the cached files of one profile make (input of profilecheck)
   capture NAME  download the files of one profile at its pinned commit and print the observed
                 length, SHA-256 and reference hash of each
 
 Reference capture procedure, for a new profile or a new upstream revision:
 
   1. In manifest.json set source.repository, source.commit (a full commit id, never a branch or a
-     tag), source.directory and the path of each file that the node configuration names.
+     tag), source.directory and the path of each file that the node configuration names, and of
+     the peer snapshot that the topology names (`peer_snapshot`).
   2. Run `capture NAME` and copy the printed values into the entry.
   3. Set the magic, network id, network-magic rule, forced hard forks and consensus mode from the
      Shelley genesis and the node configuration. Pin the node release, CLI and client versions.
@@ -72,8 +73,9 @@ def artifacts(entry):
     yield from entry["genesis"].values()
     yield entry["config"]
     yield entry["topology"]
-    if "checkpoints" in entry:
-        yield entry["checkpoints"]
+    for optional in ("checkpoints", "peer_snapshot"):
+        if optional in entry:
+            yield entry[optional]
 
 
 def origin(entry, pin):
@@ -143,7 +145,7 @@ def declared(config):
     """The keys that a node configuration declares: flat YAML, or the JSON envelope of 11.x."""
     if config.lstrip().startswith(b"{"):
         configuration = json.loads(config)["Configuration"]
-        return {**configuration["Protocol"], **configuration["Consensus"]}
+        return {**configuration["Protocol"], **configuration["Consensus"], **configuration.get("Testing", {})}
     # The Apex files are flat YAML: identity keys are unindented `Key: value` lines.
     return dict(re.findall(r"^([A-Za-z][\w-]*):[ \t]+([^#\n]*?)[ \t]*(?:#.*)?$", config.decode(), re.M))
 
@@ -220,6 +222,14 @@ def check(manifest):
         topology = json.loads((root / entry["topology"]["path"]).read_bytes())
         if entry["peers"] != ("legacy-producers" if "Producers" in topology else "p2p"):
             raise Failure(f"{name}: peers differs from the topology format")
+        snapshot = entry.get("peer_snapshot")
+        named, pinned_path = topology.get("peerSnapshotFile"), snapshot and snapshot["path"]
+        if named != pinned_path:
+            raise Failure(f"{name}: the topology names peer snapshot {named}, the manifest pins {pinned_path}")
+        if snapshot:
+            magic = json.loads((root / pinned_path).read_bytes())["NetworkMagic"]
+            if magic != entry["network_magic"]:
+                raise Failure(f"{name}: the pinned peer snapshot is of network magic {magic}")
         count = sum(1 for _ in artifacts(entry))
         print(f"checked {name}: {count} files, 4 reference hashes, {declared_hashes} declared hashes agree")
 
@@ -276,7 +286,7 @@ def capture(entry):
         return seen
 
     seen = {"genesis": {era: observe(entry["genesis"][era], era) for era in ERAS}}
-    for key in ("config", "topology", "checkpoints"):
+    for key in ("config", "topology", "checkpoints", "peer_snapshot"):
         if key in entry:
             seen[key] = observe(entry[key])
     return seen

@@ -3,15 +3,20 @@
 
 From the repository root, after `bash scripts/profiles.sh fetch`:
 
-    blood --frozen build profiles.main -o OUT
+    blood --frozen build profilecheck.main -o OUT
     python3 tests/profiles.py OUT
 
 The harness checks the cached public inputs (fixtures/profiles/pins.py), then asks the executable
-about claims made from their real bytes. It alters those bytes for each refused case. It needs
-$MARROW_CACHE and no network.
+about claims made from their real bytes. It alters those bytes for each refused case, and it
+checks that `pins.py check` refuses damaged copies of the inputs. It needs $MARROW_CACHE and no
+network.
 """
+import contextlib
+import io
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,7 +52,7 @@ def override_changed(config):
     """Drop one forced hard fork, or force one where there is none."""
     if config.lstrip().startswith(b"{"):
         document = json.loads(config)
-        document["Configuration"]["Protocol"]["TestShelleyHardForkAtEpoch"] = 0
+        document["Configuration"].setdefault("Testing", {})["TestShelleyHardForkAtEpoch"] = 0
         return json.dumps(document).encode()
     dropped, count = re.subn(rb"(?m)^TestBabbageHardForkAtEpoch:.*\n", b"", config)
     return dropped if count else config + b"\nTestShelleyHardForkAtEpoch: 0\n"
@@ -96,11 +101,53 @@ def invalid_manifests(manifest):
     misspelled = json.loads(json.dumps(manifest))
     misspelled["profiles"][0]["network_magik"] = 1
     yield "unknown manifest key", misspelled, "network_magik"
+    short = json.loads(json.dumps(manifest))
+    pins.profile(short, "cardano-preprod")["peer_snapshot"]["sha256"] = "00"
+    yield "malformed peer snapshot digest", short, "Digest"
+
+
+def damaged_inputs(manifest):
+    """(label, manifest, damage to a copy of the cache, text `pins.py check` must refuse with)."""
+    snapshot = Path("cardano-mainnet") / pins.profile(manifest, "cardano-mainnet")["peer_snapshot"]["path"]
+    other = Path("cardano-preprod") / pins.profile(manifest, "cardano-preprod")["peer_snapshot"]["path"]
+
+    def change_a_byte(root):
+        data = (root / snapshot).read_bytes()
+        (root / snapshot).write_bytes(data.replace(b"1", b"2", 1))
+
+    yield "changed peer snapshot", manifest, change_a_byte, "peer-snapshot.json is missing or changed"
+    swapped = json.loads(json.dumps(manifest))
+    pins.profile(swapped, "cardano-mainnet")["peer_snapshot"] = pins.profile(swapped, "cardano-preprod")["peer_snapshot"]
+    yield ("peer snapshot of another network", swapped, lambda root: shutil.copy(root / other, root / snapshot),
+           "peer snapshot is of network magic 1")
+    unpinned = json.loads(json.dumps(manifest))
+    del pins.profile(unpinned, "cardano-mainnet")["peer_snapshot"]
+    yield "unpinned peer snapshot", unpinned, lambda root: None, "the manifest pins None"
+
+
+def check_refusal(manifest, damage):
+    """What `pins.py check` says about a damaged copy of the cached inputs; `.None` if it passes."""
+    cache = os.environ["MARROW_CACHE"]
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory) / "profiles"
+        # Only the profile folders: the cache can also hold large release archives.
+        for entry in manifest["profiles"]:
+            shutil.copytree(pins.cache_root() / entry["name"], root / entry["name"])
+        damage(root)
+        os.environ["MARROW_CACHE"] = directory
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                pins.check(manifest)
+        except pins.Failure as failure:
+            return str(failure)
+        finally:
+            os.environ["MARROW_CACHE"] = cache
+    return None
 
 
 def main(argv):
     if len(argv) != 1:
-        sys.exit("usage: tests/profiles.py PATH_TO_PROFILES_PROOF")
+        sys.exit("usage: tests/profiles.py PATH_TO_PROFILECHECK")
     binary = str(Path(argv[0]).resolve())
     manifest = pins.load_manifest()
     pins.check(manifest)
@@ -133,6 +180,13 @@ def main(argv):
                 failures.append(f"{label}: status {result.returncode} {result.stdout!r} {result.stderr!r}")
             else:
                 refused += 1
+
+    for label, changed, damage, text in damaged_inputs(manifest):
+        refusal = check_refusal(changed, damage)
+        if refusal is None or text not in refusal:
+            failures.append(f"{label}: want a refusal with {text!r}, got {refusal!r}")
+        else:
+            refused += 1
 
     for failure in failures:
         print(f"FAIL {failure}", file=sys.stderr)

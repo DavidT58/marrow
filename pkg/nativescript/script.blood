@@ -1,0 +1,168 @@
+// The rules follow cardano-ledger 8af7a3a915a28ddfb091948dadc90b5609376a07: the decoders of
+// `MultiSig` (eras/shelley/impl) and `Timelock` (eras/allegra/impl), `evalMultiSig`,
+// `evalTimelock` and `validateTimelock`. The ledger decodes a script with the lowest protocol
+// version of its era, which is below 12 for all eras here, so a key hash is a definite byte string.
+namespace nativescript
+
+// The era of a script uses the numbers of the chain database, as [[blocks.SHELLEY]] does.
+priv const SHELLEY: u8 = 2
+priv const ALLEGRA: u8 = 3
+priv const CONWAY: u8 = 7
+
+/// Far above the size of any transaction or reference script that a network admits. It bounds the
+/// work stack, which holds one frame for each open `all`, `any` or `mOf` script: at least three
+/// bytes of the script each.
+pub const MAX_SCRIPT_BYTES: u64 = 1_048_576
+
+/// The validity interval of a transaction body, keys 8 and 3. A multisig script ignores it.
+@derive(Copy, Eq, Show)
+pub struct Interval {
+    /// The first slot of the interval.
+    pub invalid_before: Option<u64>
+    /// The first slot after the interval.
+    pub invalid_hereafter: Option<u64>
+}
+
+/// The key hashes that sign a transaction: those of its verification-key witnesses. Bootstrap
+/// witnesses and the `required_signers` field of the body give a native script nothing.
+pub struct Signers {
+    // Sorted, so that a script with many signature leaves costs a search for each.
+    priv hashes: Vec<KeyHash>
+}
+
+@derive(Copy, Eq, Ord)
+priv struct KeyHash {
+    priv bytes: [u8; 28]
+}
+
+/// The signers with these key hashes, in any order, with any repeats. The caller must check the
+/// signatures of the witnesses; this package does not.
+pub fn Signers.new(hashes: [[u8; 28]]) -> Signers {
+    let sorted = [KeyHash { bytes } for bytes in hashes]
+    sorted.sort_unstable()
+    sorted.dedup()
+    Signers { hashes: sorted }
+}
+
+pub fn Signers.contains(signers: Signers, hash: [u8; 28]) -> bool {
+    (try signers.hashes.binary_search(KeyHash { bytes: hash })).is_ok()
+}
+
+/// The script hash: BLAKE2b-224 of the native-script prefix `0x00` and `script`, the bytes exactly
+/// as the witness set or the reference script holds them.
+pub fn script_hash(script: [u8]) -> [u8; 28] needs { headers.Native } fails { headers.NativeFault } {
+    let prefixed = Vec.with_capacity<u8>(script.len() + 1)
+    prefixed.push(0)
+    prefixed.push_bytes(script)
+    let hash: [u8; 28] = [0; 28]
+    headers.blake2b(prefixed, mut hash)?
+    hash
+}
+
+/// Fails unless `script` is one native script that the ledger of era `kind` decodes: 2 Shelley to
+/// 7 Conway. The decoder reads the whole script before the ledger evaluates it, so a caller can
+/// use this where the ledger reads a witness set or a reference script.
+pub fn check(kind: u8, script: [u8]) fails { cbor.Error } {
+    let unbounded = Interval { invalid_before: .None, invalid_hereafter: .None }
+    let _ = evaluate(kind, script, Signers { hashes: [] }, unbounded)?
+}
+
+// An `all`, `any` or `mOf` script whose list of scripts is not yet read to its end.
+@derive(Copy)
+priv struct Gate {
+    // How many of the scripts must hold; `.None` for all of them.
+    priv need: Option<i64>
+    // Scripts left in a definite list; `.None` for an indefinite one.
+    priv left: Option<u64>
+    // Whether the record of this script is indefinite, so a break follows the list.
+    priv open_record: bool
+    priv scripts: u64
+    priv passed: u64
+}
+
+/// Whether `script` holds for a transaction with these `signers` and validity `interval`, in era
+/// `kind` (2 Shelley to 7 Conway). `script` is one native script: it fails on anything that the
+/// ledger of that era does not decode, also in a part that cannot change the result.
+///
+/// A time lock holds when the interval of the transaction lies wholly on the permitted side of
+/// its slot: `invalidBefore s` needs `invalid_before >= s`, and `invalidHereafter s` needs
+/// `invalid_hereafter <= s`. An interval without that bound does not hold.
+pub fn evaluate(
+    kind: u8, script: [u8], signers: Signers, interval: Interval,
+) -> bool fails { cbor.Error } {
+    if kind < SHELLEY || kind > CONWAY { fail wire.invalid(0) }
+    let timelock = kind >= ALLEGRA
+    let d = cbor.Decoder.new(
+        script,
+        cbor.Options { max_bytes: MAX_SCRIPT_BYTES, max_items: MAX_SCRIPT_BYTES },
+    )?
+    // The scripts that enclose the next one, outermost first: an explicit stack, because valid
+    // scripts nest far deeper than any call stack allows.
+    let gates: Vec<Gate> = []
+    loop {
+        let holds = false
+        let open_record = false
+        if gates.len() > 0 && !more_scripts(mut d, script, gates[gates.len() - 1])? {
+            let gate = gates[gates.len() - 1]
+            gates.truncate(gates.len() - 1)
+            let need = gate.need ?? gate.scripts.to_i64()
+            holds = need <= 0 || gate.passed >= need.to_u64()
+            open_record = gate.open_record
+        } else {
+            let at = d.at()
+            let record = d.array(script)?
+            open_record = record is .None
+            let constructor = d.u64(script)?
+            let size: u64 = if constructor == 3 { 3 } else { 2 }
+            if record is .Some(found) && found != size { fail wire.invalid(at) }
+            match constructor {
+                0 => holds = signers.contains(read_key_hash(mut d, script)?),
+                1 | 2 | 3 => {
+                    let need: Option<i64> = match constructor {
+                        1 => .None,
+                        2 => .Some(1),
+                        _ => .Some(d.i64(script)?),
+                    }
+                    let left = d.array(script)?
+                    gates.push(Gate { need, left, open_record, scripts: 0, passed: 0 })
+                    continue
+                },
+                4 if timelock => {
+                    let slot = d.u64(script)?
+                    holds = interval.invalid_before is .Some(first) && slot <= first
+                },
+                5 if timelock => {
+                    let slot = d.u64(script)?
+                    holds = interval.invalid_hereafter is .Some(end) && end <= slot
+                },
+                _ => fail wire.invalid(at),
+            }
+        }
+        if open_record { d.break_code(script)? }
+        if gates.len() == 0 {
+            d.expect_end()?
+            return holds
+        }
+        let top = gates.len() - 1
+        gates[top].scripts += 1
+        if holds { gates[top].passed += 1 }
+        if gates[top].left is .Some(n) { gates[top].left = .Some(n - 1) }
+    }
+}
+
+// Whether the list of `gate` has another script. Consumes the break of an indefinite list.
+priv fn more_scripts(mut d: cbor.Decoder, data: [u8], gate: Gate) -> bool fails { cbor.Error } {
+    if gate.left is .Some(n) { return n > 0 }
+    if !(d.peek_kind(data)? is .Break) { return true }
+    d.break_code(data)?
+    false
+}
+
+priv fn read_key_hash(mut d: cbor.Decoder, data: [u8]) -> [u8; 28] fails { cbor.Error } {
+    let at = d.at()
+    let bytes = d.bytes_slice(data)?
+    if bytes.len() != 28 { fail wire.invalid(at) }
+    let hash: [u8; 28] = [0; 28]
+    let _ = std.slice.copy_bytes(mut hash, bytes)
+    hash
+}

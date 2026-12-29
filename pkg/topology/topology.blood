@@ -1,0 +1,331 @@
+namespace topology
+
+/// The longest topology file that is read. Longer input is refused before anything is parsed.
+pub const MAX_BYTES: u64 = 1 << 20
+
+/// The file format. The launch decides it; the file does not declare it.
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    /// `{"Producers": [...]}`: node 10.x with `EnableP2P: False`.
+    Legacy
+    /// Root groups: node 10.x with `EnableP2P: True`.
+    P2p
+    /// Root groups of node 11.x: names are fully qualified, an access point without a port is an
+    /// SRV name, and `behindFirewall` marks a local root that connects only inbound.
+    P2pNode11
+}
+
+/// A relay as a file names it. The caller resolves names.
+@derive(Eq, Show)
+pub enum Endpoint {
+    /// A literal address: no DNS lookup.
+    Address { ip: std.sys.IpAddr, port: u16 }
+    /// A host name. Every address that it resolves to takes `port`.
+    Name { name: str, port: u16 }
+    /// A name whose SRV records give the hosts and ports (node 11.x, CIP-0155).
+    Srv { name: str }
+}
+
+/// How the node connects to a local root.
+@derive(Copy, Eq, Show)
+pub enum Diffusion {
+    InitiatorOnly
+    InitiatorAndResponder
+}
+
+/// A static group with its own connection targets.
+@derive(Eq, Show)
+pub struct LocalRoot {
+    pub peers: Vec<Endpoint>
+    /// Target of active connections, never above `warm`. After DNS resolution the reference
+    /// lowers both targets to the number of addresses that no earlier group has (one name can
+    /// give several), and it ignores a group that then has a zero target.
+    pub hot: u32
+    /// Target of established connections.
+    pub warm: u32
+    /// Trusted as a source in bootstrap mode.
+    pub trustable: bool
+    /// Shared with other peers through peer sharing.
+    pub advertise: bool
+    pub diffusion: Diffusion
+    /// The peer connects to this node and the node does not dial it (node 11.x).
+    pub behind_firewall: bool
+}
+
+/// A static group without targets of its own.
+@derive(Eq, Show)
+pub struct PublicRoot {
+    pub peers: Vec<Endpoint>
+    pub advertise: bool
+    /// The Prime files set it. cardano-node ignores it; Dingo uses it as the group target.
+    pub valency: Option<u32>
+}
+
+/// `useLedgerAfterSlot`: when the node may take peers from the ledger.
+@derive(Copy, Eq, Show)
+pub enum LedgerPeers {
+    Disabled
+    Always
+    After { slot: u64 }
+}
+
+/// The peer sources of one node.
+@derive(Eq, Show)
+pub struct Topology {
+    pub dialect: Dialect
+    /// Local root groups in file order. Each legacy producer is one group.
+    pub local_roots: Vec<LocalRoot>
+    pub public_roots: Vec<PublicRoot>
+    /// `.None`: bootstrap peers are off. `.Some` of an empty list: on, with trusted local roots
+    /// only. In Genesis mode the reference turns bootstrap peers off; the caller applies that.
+    pub bootstrap_peers: Option<Vec<Endpoint>>
+    pub ledger_peers: LedgerPeers
+    /// The big ledger peer snapshot (see [[load_snapshot]]). `load` takes a relative path from
+    /// the folder of the topology file, as the reference does; `parse` keeps it as written.
+    pub peer_snapshot_file: Option<str>
+}
+
+/// Why a topology or a snapshot is refused. `path` names the item, for example
+/// `localRoots[0].accessPoints[1].port`.
+@derive(Eq, Show)
+pub enum Error {
+    /// Longer than the limit. Nothing was parsed.
+    TooLarge { bytes: u64, limit: u64 }
+    /// No JSON value at all.
+    Empty
+    /// Not one well-formed JSON document; `at` is a byte offset.
+    Syntax { at: u64 }
+    /// A top-level `key` of the other format: a mixed file or the wrong launch mode.
+    WrongDialect { key: str }
+    Missing { path: str }
+    /// A key that neither the reference nor a deployed file has, so probably a typing error.
+    UnknownKey { path: str }
+    DuplicateKey { path: str }
+    /// A value of another JSON type.
+    WrongType { path: str, expected: str }
+    /// A value of the right type that cannot be used.
+    BadValue { path: str, reason: str }
+    /// Bootstrap peers are on with an empty list, and no local root with peers is trustable.
+    NoTrustedPeers
+    /// The snapshot has another format version.
+    SnapshotVersion { found: u64 }
+    /// The snapshot is of another network.
+    SnapshotNetwork { expected: u32, found: u32 }
+    /// The snapshot is older than `useLedgerAfterSlot`.
+    SnapshotTooOld { after: u64, found: u64 }
+}
+
+/// Parses one topology file in the `dialect` of the launch. A valid file may name no peer at all,
+/// for example `{"localRoots": [], "publicRoots": []}`; a missing list is refused, so a file of
+/// the other format never becomes an empty topology.
+pub fn parse(data: [u8], dialect: Dialect) -> Topology fails { Error } {
+    let doc = document(data, MAX_BYTES)?
+    let root = doc.root()
+    let top = TOP
+    if root.kind() != .Object { fail Error.WrongType { path: locate(top, ""), expected: "object" } }
+    check_dialect(root, dialect)?
+    if dialect == .Legacy { legacy(root)? } else { roots(root, dialect)? }
+}
+
+/// Reads and parses one topology file. A file that is too long is refused by its size, before it
+/// is read.
+pub fn load(path: str, dialect: Dialect) -> Topology needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let data = read(path, MAX_BYTES)?
+    let t = parse(data.view_of(), dialect)?
+    if t.peer_snapshot_file is .Some(file) {
+        t.peer_snapshot_file = .Some(std.path.join(std.path.parent(path) ?? "", file))
+    }
+    t
+}
+
+priv fn read(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if size > limit { fail Error.TooLarge { bytes: size, limit } }
+    let data = std.bytes.Bytes.with_capacity(size)
+    let _ = std.sys.Fs.read_at(fd, 0, limit + 1, mut data)?
+    if data.len() > limit { fail Error.TooLarge { bytes: data.len(), limit } }
+    data
+}
+
+/// A file of the other format would otherwise pass for an empty one, or lose half of its peers.
+priv fn check_dialect(root: std.json.DocNode, dialect: Dialect) fails { Error } {
+    let it = root.fields()
+    while it.next(root) is .Some(field) {
+        let foreign = if dialect == .Legacy {
+            field.key_eq("localRoots") || field.key_eq("publicRoots") || field.key_eq("bootstrapPeers")
+                || field.key_eq("useLedgerAfterSlot") || field.key_eq("peerSnapshotFile")
+        } else {
+            field.key_eq("Producers")
+        }
+        if foreign { fail Error.WrongDialect { key: field.key_str() } }
+    }
+}
+
+priv fn legacy(root: std.json.DocNode) -> Topology fails { Error } {
+    let top = TOP
+    object(root, top, ["Producers"], true)?
+    let list = array(required(root, top, "Producers")?, top, "Producers")?
+    let groups = Vec.with_capacity<LocalRoot>(list.len())
+    let it = list.elems()
+    while it.next(list) is .Some(node) {
+        let at = At { list: .Producers, index: groups.len(), point: .None }
+        object(node, at, ["addr", "port", "valency"], true)?
+        let address = string(required(node, at, "addr")?, at, "addr")?
+        let number = port(required(node, at, "port")?, at, "port")?
+        let valency = target(required(node, at, "valency")?, at, "valency")?
+        let peer = endpoint(address, number, at, "addr", .Legacy)?
+        // A literal address is one connection; `valency` counts resolved addresses of a name.
+        let count = if peer is .Address { ip: _, port: _ } { std.num.min(valency, 1) } else { valency }
+        groups.push(LocalRoot {
+            peers: [peer],
+            hot: count,
+            warm: count,
+            trustable: false,
+            advertise: false,
+            diffusion: .InitiatorAndResponder,
+            behind_firewall: false,
+        })
+    }
+    Topology {
+        dialect: .Legacy,
+        local_roots: groups,
+        public_roots: [],
+        bootstrap_peers: .None,
+        ledger_peers: .Disabled,
+        peer_snapshot_file: .None,
+    }
+}
+
+priv fn roots(root: std.json.DocNode, dialect: Dialect) -> Topology fails { Error } {
+    let top = TOP
+    object(root, top, ["localRoots", "publicRoots", "useLedgerAfterSlot", "bootstrapPeers", "peerSnapshotFile"], true)?
+
+    let list = array(required(root, top, "localRoots")?, top, "localRoots")?
+    let local_roots = Vec.with_capacity<LocalRoot>(list.len())
+    let it = list.elems()
+    while it.next(list) is .Some(node) {
+        let at = At { list: .LocalRoots, index: local_roots.len(), point: .None }
+        local_roots.push(local_root(node, at, dialect)?)
+    }
+
+    let list = array(required(root, top, "publicRoots")?, top, "publicRoots")?
+    let public_roots = Vec.with_capacity<PublicRoot>(list.len())
+    let it = list.elems()
+    while it.next(list) is .Some(node) {
+        let at = At { list: .PublicRoots, index: public_roots.len(), point: .None }
+        public_roots.push(public_root(node, at, dialect)?)
+    }
+
+    let bootstrap_peers: Option<Vec<Endpoint>> = .None
+    if optional(root, "bootstrapPeers") is .Some(node) {
+        let at = At { list: .Bootstrap, index: 0, point: .None }
+        bootstrap_peers = .Some(endpoints(array(node, top, "bootstrapPeers")?, at, dialect)?)
+    }
+    // Bootstrap mode can only progress through a bootstrap peer or a trusted local root.
+    if bootstrap_peers is .Some(peers) && peers.is_empty() {
+        let trusted = false
+        for i in 0..local_roots.len() {
+            if local_roots[i].trustable && !local_roots[i].peers.is_empty() { trusted = true }
+        }
+        if !trusted { fail Error.NoTrustedPeers }
+    }
+
+    let ledger: LedgerPeers = .Disabled
+    if optional(root, "useLedgerAfterSlot") is .Some(node) { ledger = ledger_peers(node, top)? }
+
+    let snapshot: Option<str> = .None
+    if optional(root, "peerSnapshotFile") is .Some(node) {
+        let file = string(node, top, "peerSnapshotFile")?
+        if file.is_empty() { fail Error.BadValue { path: "peerSnapshotFile", reason: "empty path" } }
+        snapshot = .Some(file)
+    }
+
+    Topology {
+        dialect,
+        local_roots,
+        public_roots,
+        bootstrap_peers,
+        ledger_peers: ledger,
+        peer_snapshot_file: snapshot,
+    }
+}
+
+priv fn local_root(node: std.json.DocNode, at: At, dialect: Dialect) -> LocalRoot fails { Error } {
+    let keys = ["accessPoints", "advertise", "valency", "hotValency", "warmValency", "trustable", "diffusionMode",
+        "behindFirewall"]
+    // Only node 11.x reads `behindFirewall`.
+    let known = if dialect == .P2pNode11 { keys.len() } else { keys.len() - 1 }
+    object(node, at, keys[0..known], true)?
+
+    let valency = optional_target(node, at, "valency")?
+    let hot_valency = optional_target(node, at, "hotValency")?
+    let hot = match (valency, hot_valency) {
+        (.Some(a), .Some(b)) if a != b =>
+            fail Error.BadValue { path: locate(at, "hotValency"), reason: "differs from valency" },
+        (.Some(a), _) => a,
+        (.None, .Some(b)) => b,
+        (.None, .None) => fail Error.Missing { path: locate(at, "valency") },
+    }
+    let warm = optional_target(node, at, "warmValency")? ?? hot
+
+    let diffusion: Diffusion = .InitiatorAndResponder
+    if optional(node, "diffusionMode") is .Some(value) {
+        let mode = string(value, at, "diffusionMode")?
+        if mode == "InitiatorOnly" {
+            diffusion = .InitiatorOnly
+        } else if mode != "InitiatorAndResponder" {
+            fail Error.BadValue { path: locate(at, "diffusionMode"), reason: "unknown mode" }
+        }
+    }
+
+    LocalRoot {
+        peers: access_points(node, at, dialect)?,
+        hot: std.num.min(hot, warm),
+        warm,
+        trustable: flag(node, at, "trustable")?,
+        advertise: flag(node, at, "advertise")?,
+        diffusion,
+        behind_firewall: flag(node, at, "behindFirewall")?,
+    }
+}
+
+priv fn public_root(node: std.json.DocNode, at: At, dialect: Dialect) -> PublicRoot fails { Error } {
+    object(node, at, ["accessPoints", "advertise", "valency"], true)?
+    PublicRoot {
+        peers: access_points(node, at, dialect)?,
+        advertise: flag(node, at, "advertise")?,
+        valency: optional_target(node, at, "valency")?,
+    }
+}
+
+priv fn access_points(node: std.json.DocNode, at: At, dialect: Dialect) -> Vec<Endpoint> fails { Error } {
+    endpoints(array(required(node, at, "accessPoints")?, at, "accessPoints")?, at, dialect)?
+}
+
+/// The access points of `list`; `at` names the group that holds it.
+priv fn endpoints(list: std.json.DocNode, at: At, dialect: Dialect) -> Vec<Endpoint> fails { Error } {
+    let out = Vec.with_capacity<Endpoint>(list.len())
+    let it = list.elems()
+    while it.next(list) is .Some(node) {
+        let here = At { list: at.list, index: at.index, point: .Some(out.len()) }
+        object(node, here, ["address", "port"], true)?
+        let address = string(required(node, here, "address")?, here, "address")?
+        if node.get("port") is .Some(value) {
+            out.push(endpoint(address, port(value, here, "port")?, here, "address", dialect)?)
+        } else if dialect == .P2pNode11 {
+            out.push(srv(address, here)?)
+        } else {
+            fail Error.Missing { path: locate(here, "port") }
+        }
+    }
+    out
+}
+
+priv fn ledger_peers(node: std.json.DocNode, at: At) -> LedgerPeers fails { Error } {
+    if node.as_i64() is .Some(slot) && slot <= 0 {
+        return if slot == 0 { .Always } else { .Disabled }
+    }
+    .After { slot: natural(node, at, "useLedgerAfterSlot", std.u64.MAX)? }
+}

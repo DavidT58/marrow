@@ -1,0 +1,276 @@
+// The decoding rules follow cardano-ledger 526942ec923cff341ade0560740e5f2834e582ee: the
+// `TxBody` decoders of each era under `eras/*/impl/src`, and `decodeSet` in
+// `libs/cardano-ledger-binary`. A node decodes a block of an era with the lowest protocol
+// version of that era, so Conway always has the version 9 set rules. Ledger sources of late 2024
+// read coins before Conway as any integer, and input indexes as u64. This package, like the pinned
+// revision, reads unsigned 64-bit coins and u16 indexes in every era.
+namespace transaction
+
+// The era of a body uses the numbers of the chain database, as [[blocks.SHELLEY]] does.
+priv const SHELLEY: u8 = 2
+priv const ALLEGRA: u8 = 3
+priv const MARY: u8 = 4
+priv const ALONZO: u8 = 5
+priv const BABBAGE: u8 = 6
+priv const CONWAY: u8 = 7
+
+/// Far above the size of a transaction on any network (16 KiB on mainnet). It bounds the memory
+/// that a hostile body can take.
+pub const MAX_BODY_BYTES: u64 = 1_048_576
+
+priv const SET_TAG: u64 = 258
+
+// The fewest bytes of one `[id, index]` input. It bounds the memory reserved from a length header.
+priv const MIN_INPUT_BYTES: u64 = 36
+
+/// A reference to an output: the ID of the transaction that made it, and its position there.
+/// The derived order is the ledger order of a set of inputs.
+@derive(Copy, Eq, Ord, Show)
+pub struct Input {
+    pub id: [u8; 32]
+    pub index: u16
+}
+
+/// The bytes `data[start..end]` of the body that was parsed.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Span.of(span: Span, data: [u8]) -> [u8] from { data } { data[span.start..span.end] }
+
+/// A transaction body. A span holds one whole field value as it stands in the body, with its
+/// set tag if it has one; the decoder of that field must still check what is inside.
+@derive(Eq)
+pub struct Body {
+    pub kind: u8
+    /// The set that the ledger keeps: ordered, without repeats. Redeemers index this order.
+    pub inputs: Vec<Input>
+    pub collateral: Vec<Input>
+    pub reference_inputs: Vec<Input>
+    /// One span for each output, in body order: an [[Input]] index points into this.
+    pub outputs: Vec<Span>
+    pub fee: u64
+    /// The first slot in which the transaction is valid.
+    pub invalid_before: Option<u64>
+    /// Shelley's TTL is the last valid slot. From Allegra on it is the first invalid slot.
+    pub invalid_hereafter: Option<u64>
+    pub certificates: Option<Span>
+    pub withdrawals: Option<Span>
+    /// The protocol parameter update proposal of the eras before Conway.
+    pub update: Option<Span>
+    pub auxiliary_data_hash: Option<[u8; 32]>
+    pub mint: Option<Span>
+    pub script_data_hash: Option<[u8; 32]>
+    pub required_signers: Option<Span>
+    /// 0 is a test network, 1 is mainnet.
+    pub network_id: Option<u8>
+    pub collateral_return: Option<Span>
+    pub total_collateral: Option<u64>
+    pub voting_procedures: Option<Span>
+    pub proposal_procedures: Option<Span>
+    pub current_treasury: Option<u64>
+    pub donation: Option<u64>
+}
+
+/// Reads the body map of a transaction of `kind` (2 Shelley to 7 Conway). `data` must be exactly
+/// that map, in the bytes that were signed. It fails on a repeated, unknown or missing field, a
+/// field that the era does not have, a value of the wrong type or out of range, and, in Conway,
+/// on a repeated input or an empty collection that the ledger refuses.
+pub fn parse_body(kind: u8, data: [u8]) -> Body fails { cbor.Error } {
+    if kind < SHELLEY || kind > CONWAY { fail wire.invalid(0) }
+    let d = cbor.Decoder.new(
+        data,
+        cbor.Options { max_bytes: MAX_BODY_BYTES, max_items: data.len() },
+    )?
+    let body = empty_body(kind)
+    let entries = d.map(data)?
+    let seen: u64 = 0
+    let one: u64 = 1
+    loop (i: u64 = 0) {
+        if at_end(d, data, entries, i)? { break }
+        let at = d.at()
+        let key = d.u64(data)?
+        // Every known key is below 64, so the mask holds it; [[read_field]] refuses the others.
+        if key < 64 && seen & (one << key) != 0 { fail cbor.Error { at, fault: .DuplicateMapKey } }
+        read_field(mut d, data, mut body, key, at)?
+        seen |= one << key
+        continue(i + 1)
+    }
+    if entries is .None { d.break_code(data)? }
+    d.expect_end()?
+    // Inputs, outputs and fee; Shelley also requires the TTL.
+    let required: u64 = if kind == SHELLEY { 0b1111 } else { 0b111 }
+    if seen & required != required { fail wire.invalid(d.at()) }
+    body
+}
+
+// Reads the value of the field `key`, which is at offset `at`. It fails on a key that the era
+// does not have. Only Conway tags sets and refuses repeats and empty collections.
+priv fn read_field(
+    mut d: cbor.Decoder, data: [u8], mut body: Body, key: u64, at: u64,
+) fails { cbor.Error } {
+    let kind = body.kind
+    let conway = kind == CONWAY
+    match key {
+        0 => body.inputs = read_inputs(mut d, data, conway, false)?,
+        1 => body.outputs = read_outputs(mut d, data)?,
+        2 => body.fee = d.u64(data)?,
+        3 => body.invalid_hereafter = .Some(d.u64(data)?),
+        4 => body.certificates = .Some(read_collection(mut d, data, .Array, conway, conway)?),
+        5 => body.withdrawals = .Some(read_collection(mut d, data, .Map, false, conway)?),
+        6 if !conway => body.update = .Some(read_collection(mut d, data, .Array, false, false)?),
+        7 => body.auxiliary_data_hash = .Some(read_hash(mut d, data)?),
+        8 if kind >= ALLEGRA => body.invalid_before = .Some(d.u64(data)?),
+        // Allegra has no mint and reads the field only as `null`.
+        9 if kind == ALLEGRA => d.null(data)?,
+        9 if kind >= MARY => body.mint = .Some(read_collection(mut d, data, .Map, false, conway)?),
+        11 if kind >= ALONZO => body.script_data_hash = .Some(read_hash(mut d, data)?),
+        13 if kind >= ALONZO => body.collateral = read_inputs(mut d, data, conway, conway)?,
+        14 if kind >= ALONZO => body.required_signers = .Some(
+            read_collection(mut d, data, .Array, conway, conway)?),
+        15 if kind >= ALONZO => body.network_id = .Some(read_network(mut d, data)?),
+        16 if kind >= BABBAGE => body.collateral_return = .Some(read_item(mut d, data)?),
+        17 if kind >= BABBAGE => body.total_collateral = .Some(d.u64(data)?),
+        18 if kind >= BABBAGE => body.reference_inputs = read_inputs(mut d, data, conway, conway)?,
+        19 if conway => body.voting_procedures = .Some(
+            read_collection(mut d, data, .Map, false, true)?),
+        20 if conway => body.proposal_procedures = .Some(
+            read_collection(mut d, data, .Array, true, true)?),
+        21 if conway => body.current_treasury = .Some(d.u64(data)?),
+        22 if conway => body.donation = .Some(read_positive(mut d, data)?),
+        _ => fail wire.invalid(at),
+    }
+}
+
+// An array of `[id, index]`, which Conway may tag as a set. Earlier eras keep one of repeated
+// inputs; Conway refuses the body.
+priv fn read_inputs(
+    mut d: cbor.Decoder, data: [u8], conway: bool, non_empty: bool,
+) -> Vec<Input> fails { cbor.Error } {
+    let start = d.at()
+    if conway { read_set_tag(mut d, data)? }
+    let len = d.array(data)?
+    let inputs: Vec<Input> = Vec.with_capacity(
+        std.num.min(len ?? 0, d.remaining() / MIN_INPUT_BYTES))
+    loop (i: u64 = 0) {
+        if at_end(d, data, len, i)? { break }
+        inputs.push(read_input(mut d, data)?)
+        continue(i + 1)
+    }
+    if len is .None { d.break_code(data)? }
+    let count = inputs.len()
+    if non_empty && count == 0 { fail wire.invalid(start) }
+    inputs.sort()
+    inputs.dedup()
+    if conway && inputs.len() != count { fail wire.invalid(start) }
+    inputs
+}
+
+priv fn read_input(mut d: cbor.Decoder, data: [u8]) -> Input fails { cbor.Error } {
+    let at = d.at()
+    let len = d.array(data)?
+    if len is .Some(n) && n != 2 { fail wire.invalid(at) }
+    let id = read_hash(mut d, data)?
+    let index_at = d.at()
+    let index = d.u64(data)?
+    if index > std.u16.MAX.to_u64() { fail cbor.Error { at: index_at, fault: .IntegerOverflow } }
+    if len is .None { d.break_code(data)? }
+    Input { id, index: index.to_u16() }
+}
+
+priv fn read_outputs(mut d: cbor.Decoder, data: [u8]) -> Vec<Span> fails { cbor.Error } {
+    let len = d.array(data)?
+    let outputs: Vec<Span> = []
+    loop (i: u64 = 0) {
+        if at_end(d, data, len, i)? { break }
+        outputs.push(read_item(mut d, data)?)
+        continue(i + 1)
+    }
+    if len is .None { d.break_code(data)? }
+    outputs
+}
+
+// A whole array or map field. `set` permits the tag 258 before the array.
+priv fn read_collection(
+    mut d: cbor.Decoder, data: [u8], kind: cbor.Kind, set: bool, non_empty: bool,
+) -> Span fails { cbor.Error } {
+    let header = d
+    if set { read_set_tag(mut header, data)? }
+    let at = header.at()
+    let len = if kind is .Map { header.map(data)? } else { header.array(data)? }
+    if non_empty && at_end(header, data, len, 0)? { fail wire.invalid(at) }
+    read_item(mut d, data)?
+}
+
+priv fn read_item(mut d: cbor.Decoder, data: [u8]) -> Span fails { cbor.Error } {
+    let start = d.at()
+    d.skip(data)?
+    Span { start, end: d.at() }
+}
+
+priv fn read_set_tag(mut d: cbor.Decoder, data: [u8]) fails { cbor.Error } {
+    if d.peek_kind(data)? is .Tag {
+        let at = d.at()
+        if d.tag(data)? != SET_TAG { fail wire.invalid(at) }
+    }
+}
+
+// Whether a collection of `len` items, or an indefinite one, ends after `count` items.
+priv fn at_end(
+    d: cbor.Decoder, data: [u8], len: Option<u64>, count: u64,
+) -> bool fails { cbor.Error } {
+    match len {
+        .Some(n) => count == n,
+        .None => d.peek_kind(data)? is .Break,
+    }
+}
+
+priv fn read_hash(mut d: cbor.Decoder, data: [u8]) -> [u8; 32] fails { cbor.Error } {
+    let at = d.at()
+    let bytes = d.bytes_slice(data)?
+    if bytes.len() != 32 { fail wire.invalid(at) }
+    wire.digest(bytes)?
+}
+
+priv fn read_network(mut d: cbor.Decoder, data: [u8]) -> u8 fails { cbor.Error } {
+    let at = d.at()
+    let network = d.u64(data)?
+    if network > 1 { fail wire.invalid(at) }
+    network.to_u8()
+}
+
+priv fn read_positive(mut d: cbor.Decoder, data: [u8]) -> u64 fails { cbor.Error } {
+    let at = d.at()
+    let amount = d.u64(data)?
+    if amount == 0 { fail wire.invalid(at) }
+    amount
+}
+
+priv fn empty_body(kind: u8) -> Body {
+    Body {
+        kind,
+        inputs: [],
+        collateral: [],
+        reference_inputs: [],
+        outputs: [],
+        fee: 0,
+        invalid_before: .None,
+        invalid_hereafter: .None,
+        certificates: .None,
+        withdrawals: .None,
+        update: .None,
+        auxiliary_data_hash: .None,
+        mint: .None,
+        script_data_hash: .None,
+        required_signers: .None,
+        network_id: .None,
+        collateral_return: .None,
+        total_collateral: .None,
+        voting_procedures: .None,
+        proposal_procedures: .None,
+        current_treasury: .None,
+        donation: .None,
+    }
+}

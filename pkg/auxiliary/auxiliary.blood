@@ -1,0 +1,266 @@
+// The rules follow cardano-ledger 8af7a3a915a28ddfb091948dadc90b5609376a07, the release of
+// cardano-node 11.2.4: `Cardano.Ledger.Metadata`, the `TxAuxData` decoders of the Allegra and
+// Alonzo eras (Babbage and Conway use the Alonzo one) and `validateMetadata` of the Shelley UTXOW
+// rule. A node decodes a block of an era with the lowest protocol version of that era, so a Plutus
+// script is a definite byte string and only Conway refuses a repeated label. The releases of
+// cardano-node 10 check the 64-byte limit in the UTXOW rule instead of the decoder (ledger
+// df07b600c3f5dd8462f27450d59405b1cab6dc62, of node 10.1.4); [[validate]] follows them where the
+// two differ.
+namespace auxiliary
+
+// The era of the data uses the numbers of the chain database, as [[blocks.SHELLEY]] does.
+priv const SHELLEY: u8 = 2
+priv const ALLEGRA: u8 = 3
+priv const ALONZO: u8 = 5
+priv const BABBAGE: u8 = 6
+priv const CONWAY: u8 = 7
+
+/// Far above the size of a transaction on any network (16 KiB on mainnet). It bounds the memory
+/// that hostile data can take.
+pub const MAX_BYTES: u64 = 1_048_576
+
+/// The longest byte string or text of a metadatum, in bytes, where [[validate]] limits it.
+pub const MAX_STRING_BYTES: u64 = 64
+
+// The tag of the map form of Alonzo and later.
+priv const MAP_FORM_TAG: u64 = 259
+
+/// One label of the transaction metadata and its value.
+@derive(Copy)
+pub struct Entry {
+    pub label: u64
+    /// The metadatum as written.
+    pub value: [u8]
+    // The offset of the label, and of the first string of the value over MAX_STRING_BYTES.
+    priv at: u64
+    priv long: Option<u64>
+}
+
+/// The auxiliary data of one transaction, as views into its bytes.
+pub struct Auxiliary {
+    /// In the order of the labels, one for each, as in the map of the ledger. Before Conway the
+    /// last of a repeated label stays.
+    pub metadata: Vec<Entry>
+    /// Each script as written. [[nativescript.check]] accepts it.
+    pub native_scripts: Vec<[u8]>
+    /// Field by field, in the order written. Not checked to be Plutus programs: the ledger also
+    /// requires each to deserialize at the protocol version, as it does for a witness script.
+    pub plutus_scripts: Vec<witnesses.PlutusScript>
+}
+
+/// Reads the auxiliary data of a transaction of `kind` (2 Shelley to 7 Conway) as the decoder of
+/// that era does. `data` must be exactly one item, as the block holds it ([[txseq.Tx]]
+/// `auxiliary`): a metadata map; from Allegra also `[metadata, native scripts]`; from Alonzo also
+/// tag 259 on a map of metadata (0), native scripts (1) and, from their eras, Plutus V1 (2), V2 (3)
+/// and V3 (4) scripts. It fails on any other form, on a repeated or unknown field, on a metadatum
+/// that is not an integer, byte string, text, list or map, on a native script that the era does not
+/// decode, on trailing bytes and, in Conway, on a repeated label. It accepts metadata strings of any
+/// length: [[validate]] limits them.
+pub fn parse(kind: u8, data: [u8]) -> Auxiliary from { data } fails { cbor.Error } {
+    if kind < SHELLEY || kind > CONWAY { fail wire.invalid(0) }
+    // Every item and nesting level takes at least one byte, so the length bounds both. Metadata of
+    // real transactions nests thousands of levels deep.
+    let d = cbor.Decoder.new(data, cbor.Options {
+        max_bytes: MAX_BYTES, max_depth: data.len(), max_items: data.len(), max_string_bytes: data.len(),
+    })?
+    let found = Auxiliary { metadata: [], native_scripts: [], plutus_scripts: [] }
+    match d.peek_kind(data)? {
+        .Map => read_metadata(mut d, data, kind, mut found.metadata)?,
+        .Array if kind >= ALLEGRA => {
+            let at = d.at()
+            let length = d.array(data)?
+            if length is .Some(count) && count != 2 { fail wire.invalid(at) }
+            read_metadata(mut d, data, kind, mut found.metadata)?
+            read_native_scripts(mut d, data, kind, mut found.native_scripts)?
+            if length is .None { d.break_code(data)? }
+        },
+        .Tag if kind >= ALONZO => read_map_form(mut d, data, kind, mut found)?,
+        _ => fail wire.invalid(0),
+    }
+    d.expect_end()?
+    found
+}
+
+/// Why the ledger refuses a transaction for its auxiliary data: `MissingTxMetadata`,
+/// `MissingTxBodyMetadataHash`, `ConflictingMetadataHash` and `InvalidMetadata` of the UTXOW rule.
+@derive(Copy, Eq, Show)
+pub enum Rejection {
+    /// The body has the hash `claimed`, and the transaction has no auxiliary data.
+    MissingData { claimed: [u8; 32] }
+    /// The transaction has auxiliary data with the hash `actual`, and the body has no hash.
+    MissingHash { actual: [u8; 32] }
+    HashMismatch { claimed: [u8; 32], actual: [u8; 32] }
+    /// The byte string or text at byte `at` of the data is longer than [[MAX_STRING_BYTES]].
+    LongString { at: u64 }
+}
+
+/// Checks the auxiliary data of one transaction, decoded as [[parse]] does, against its body.
+/// `kind` is the era of the block, `version` the protocol version of the ledger state that the
+/// block applies to, `auxiliary` the data as the block holds it ([[txseq.Tx]] `auxiliary`) and
+/// `claimed` the hash in the body ([[transaction.Body]] `auxiliary_data_hash`). The two must be
+/// present together, and `claimed` must be the BLAKE2b-256 of the data as written. Above protocol
+/// version 2.0 a metadata byte string or text has at most 64 bytes, counted over its chunks. The
+/// rule holds for every transaction of a block, also one that fails phase 2.
+pub fn validate(
+    kind: u8, version: updates.Version, auxiliary: Option<[u8]>, claimed: Option<[u8; 32]>,
+) -> Option<Auxiliary> from { auxiliary }
+    needs { headers.Native }
+    fails { cbor.Error, Rejection, headers.NativeFault }
+{
+    let .Some(data) = auxiliary else {
+        if claimed is .Some(hash) { fail Rejection.MissingData { claimed: hash } }
+        return .None
+    }
+    let found = parse(kind, data)?
+    let actual: [u8; 32] = [0; 32]
+    headers.blake2b(data, mut actual)?
+    let .Some(hash) = claimed else { fail Rejection.MissingHash { actual } }
+    if hash != actual { fail Rejection.HashMismatch { claimed: hash, actual } }
+    // The protocol version of a block of a later era is above 2.0. The limit applies to the
+    // metadata that the ledger keeps, so a value under a repeated label does not count.
+    if kind >= ALLEGRA || version.major > 2 || (version.major == 2 && version.minor > 0) {
+        for i in 0..found.metadata.len() {
+            if found.metadata[i].long is .Some(at) { fail Rejection.LongString { at } }
+        }
+    }
+    .Some(found)
+}
+
+// Whether the array or map of `length` entries, `read` of them done, has one more. It consumes the
+// break of an indefinite one.
+priv fn more(mut d: cbor.Decoder, data: [u8], length: Option<u64>, read: u64) -> bool fails { cbor.Error } {
+    if length is .Some(count) { return read < count }
+    if !(d.peek_kind(data)? is .Break) { return true }
+    d.break_code(data)?
+    false
+}
+
+// The metadata map: a label is an unsigned integer of any width.
+priv fn read_metadata(
+    mut d: cbor.Decoder, data: [u8], kind: u8, mut entries: Vec<Entry>,
+) fails { cbor.Error } {
+    let length = d.map(data)?
+    let read: u64 = 0
+    let ascending = true
+    while more(mut d, data, length, read)? {
+        let at = d.at()
+        let label = d.u64(data)?
+        let start = d.at()
+        let long = read_metadatum(mut d, data)?
+        if entries.len() > 0 && entries[entries.len() - 1].label >= label { ascending = false }
+        entries.push(Entry { label, value: data[start..d.at()], at, long })
+        read += 1
+    }
+    if !ascending { order(mut entries, kind == CONWAY)? }
+}
+
+// Puts the entries in the order of their labels and keeps the last written of a repeated one, or
+// fails on a repeat if `unique`.
+priv fn order(mut entries: Vec<Entry>, unique: bool) fails { cbor.Error } {
+    // Reversed and then sorted stably, the last written of a repeated label leads its run.
+    entries.reverse()
+    entries.sort_by { a, b => std.Ord.cmp(a.label, b.label) }
+    if unique {
+        for i in 1..entries.len() {
+            if entries[i - 1].label == entries[i].label {
+                fail cbor.Error { at: entries[i - 1].at, fault: .DuplicateMapKey }
+            }
+        }
+    }
+    entries.dedup_by { a, b => a.label == b.label }
+}
+
+// Reads one metadatum: an integer of any width, a byte string, a text, or an array or map of
+// metadata, with no tag and no other value. Returns the offset of its first byte string or text of
+// more than MAX_STRING_BYTES bytes, counted over all chunks of an indefinite one.
+priv fn read_metadatum(mut d: cbor.Decoder, data: [u8]) -> Option<u64> fails { cbor.Error } {
+    let items = d
+    // Checks the structure at any depth: chunk types, breaks, map pairs and UTF-8.
+    d.skip(data)?
+    let end = d.at()
+    let long: Option<u64> = .None
+    // Each item of the tree is allowed or not by itself, so one pass over its items checks all.
+    while items.at() < end {
+        let at = items.at()
+        let length: u64 = match items.next(data)? {
+            .Unsigned { .. } | .Negative { .. } | .Array { .. } | .Map { .. } | .Break => 0,
+            .Bytes { len, .. } => len,
+            .Text { len, .. } => len,
+            .BytesIndef | .TextIndef => chunked_length(mut items, data)?,
+            _ => fail wire.invalid(at),
+        }
+        if length > MAX_STRING_BYTES && long is .None { long = .Some(at) }
+    }
+    long
+}
+
+// The length of the chunks up to the break of an indefinite string, which `skip` has checked.
+priv fn chunked_length(mut d: cbor.Decoder, data: [u8]) -> u64 fails { cbor.Error } {
+    let total: u64 = 0
+    loop {
+        match d.next(data)? {
+            .Bytes { len, .. } => total += len,
+            .Text { len, .. } => total += len,
+            _ => break,
+        }
+    }
+    total
+}
+
+// An array of native scripts, definite or not, which may be empty.
+priv fn read_native_scripts(
+    mut d: cbor.Decoder, data: [u8], kind: u8, mut scripts: Vec<[u8]>,
+) fails { cbor.Error } {
+    let length = d.array(data)?
+    let read: u64 = 0
+    while more(mut d, data, length, read)? {
+        let start = d.at()
+        let script = wire.raw(mut d, data)?
+        try { nativescript.check(kind, script)? } catch {
+            cbor.Error { at, fault } => fail cbor.Error { at: start + at, fault },
+        }
+        scripts.push(script)
+        read += 1
+    }
+}
+
+// Tag 259 on a map, definite or not, of the fields of the era: each at most once.
+priv fn read_map_form(
+    mut d: cbor.Decoder, data: [u8], kind: u8, mut found: Auxiliary,
+) fails { cbor.Error } {
+    let at = d.at()
+    if d.tag(data)? != MAP_FORM_TAG { fail wire.invalid(at) }
+    // The last field of the era: 2 is Plutus V1, 3 is V2 and 4 is V3.
+    let last: u64 = if kind >= CONWAY { 4 } else if kind >= BABBAGE { 3 } else { 2 }
+    let fields = d.map(data)?
+    let seen: u64 = 0
+    let one: u64 = 1
+    let read: u64 = 0
+    while more(mut d, data, fields, read)? {
+        let key_at = d.at()
+        let key = d.u64(data)?
+        if key > last { fail wire.invalid(key_at) }
+        if seen & (one << key) != 0 { fail cbor.Error { at: key_at, fault: .DuplicateMapKey } }
+        seen |= one << key
+        match key {
+            0 => read_metadata(mut d, data, kind, mut found.metadata)?,
+            1 => read_native_scripts(mut d, data, kind, mut found.native_scripts)?,
+            _ => read_plutus_scripts(mut d, data, (key - 1).to_u8(), mut found.plutus_scripts)?,
+        }
+        read += 1
+    }
+}
+
+// The scripts of one Plutus language: an array, definite or not, which may be empty, of definite
+// byte strings.
+priv fn read_plutus_scripts(
+    mut d: cbor.Decoder, data: [u8], language: u8, mut scripts: Vec<witnesses.PlutusScript>,
+) fails { cbor.Error } {
+    let length = d.array(data)?
+    let read: u64 = 0
+    while more(mut d, data, length, read)? {
+        let bytes = d.bytes_slice(data)?
+        scripts.push(witnesses.PlutusScript { language, bytes })
+        read += 1
+    }
+}

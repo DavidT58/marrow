@@ -355,6 +355,9 @@ def duplicates_and_bounds(harness, launches):
     checkpoints.files[path] += b"\n"
     harness.refused("altered checkpoints", checkpoints,
                     r"declared-hash path=\S+ field=CheckpointsFileHash declared=\S+ computed=\S+")
+    checkpoints.redeclare()
+    harness.refused("altered checkpoints and matching declaration", checkpoints,
+                    r"conflict field=CheckpointsFileHash")
 
 
 def formats(harness, launches):

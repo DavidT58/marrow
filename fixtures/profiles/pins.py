@@ -210,8 +210,9 @@ def check(manifest):
         if "checkpoints" in entry:
             declared_hashes += 1
             data = (root / entry["checkpoints"]["path"]).read_bytes()
+            computed = reference_hash("checkpoints", data)
             if (keys["CheckpointsFile"] != entry["checkpoints"]["path"]
-                    or keys["CheckpointsFileHash"] != hashlib.blake2b(data, digest_size=32).hexdigest()):
+                    or keys["CheckpointsFileHash"] != computed or computed != entry["checkpoints"]["hash"]):
                 raise Failure(f"{name}: the configuration declares another checkpoints file")
         observed = claim(files)["observed"]
         for field in ("network_magic", "network_id", "requires_network_magic", "hard_fork_epochs"):
@@ -288,7 +289,7 @@ def capture(entry):
     seen = {"genesis": {era: observe(entry["genesis"][era], era) for era in ERAS}}
     for key in ("config", "topology", "checkpoints", "peer_snapshot"):
         if key in entry:
-            seen[key] = observe(entry[key])
+            seen[key] = observe(entry[key], key if key == "checkpoints" else None)
     return seen
 
 

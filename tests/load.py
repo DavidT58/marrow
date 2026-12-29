@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zlib
 
 from follow import compare, run
 
@@ -39,18 +40,20 @@ def exercise(binary, work):
     for ext in ("chunk", "primary", "secondary"):
         shutil.copyfile(src / f"00000.{ext}", sliced / f"00000.{ext}")
     db = work / "import"
-    a = load(binary, name, sliced, db, "--max-blocks", "129")
-    assert a["height"] == a["received"] == 129 and a["version"] is None, a
+    batch = min(129, (sliced / "00000.secondary").stat().st_size // (2 * 56))
+    a = load(binary, name, sliced, db, "--max-blocks", str(batch))
+    assert a["height"] == a["received"] == batch and a["version"] is None, a
     b = load(binary, name, sliced, db)
     assert b["height"] == (sliced / "00000.secondary").stat().st_size // 56, b
-    assert b["received"] == b["height"] - 129 and b["intersection"]["hash"] == a["tip"]["hash"], b
+    assert b["received"] == b["height"] - batch and b["intersection"]["hash"] == a["tip"]["hash"], b
     c = run(binary, ref, db, name)
     assert c["intersection"]["hash"] == b["tip"]["hash"], c
     assert c["tip"]["hash"] == ref["tip"]["hash"], c
     imported = load(binary, name, src, work / "full")
     assert imported["tip"] == c["tip"] and imported["height"] == c["height"], imported
     assert compare(binary, src, db, name)["height"] == imported["height"]
-    assert "DifferentLength" in compare(binary, sliced, db, name, expect=1)
+    if imported["height"] > b["height"]:
+        assert "DifferentLength" in compare(binary, sliced, db, name, expect=1)
     assert "no database" in compare(binary, src, work / "missing", name, expect=1)
     assert not (work / "missing").exists()
     assert load(binary, name, src, db)["received"] == 0
@@ -69,6 +72,16 @@ def exercise(binary, work):
     assert "Missing" in load(binary, name, sliced, damaged, status=1)
     secondary.write_bytes(original)
     assert load(binary, name, sliced, damaged, "--max-blocks", "1")["height"] == 1
+    # Keep the point and index intact. A different body with a matching CRC
+    # must not pass a byte comparison against the stored blocks.
+    chunk = sliced / "00000.chunk"
+    data = bytearray(chunk.read_bytes())
+    size = int.from_bytes(original[56:64])
+    assert 0 < size < len(data)
+    data[size - 1] ^= 1
+    chunk.write_bytes(data)
+    secondary.write_bytes(original[:12] + zlib.crc32(data[:size]).to_bytes(4) + original[16:])
+    assert "DifferentBlock" in compare(binary, sliced, db, name, expect=1)
     print(f"{name}: {imported['height']} immutable blocks, restart, peer handover and damage checks passed")
 
 

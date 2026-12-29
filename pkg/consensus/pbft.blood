@@ -1,0 +1,183 @@
+namespace consensus
+
+// Byron PBFT (permissive BFT), as `Ouroboros.Consensus.Protocol.PBFT` and `.PBFT.State` of
+// ouroboros-consensus 88ae3dbc203891130b77247d9efd0f5606da1533 apply a regular header after its
+// signature and delegation checks (`byroncert.verify`). Boundary blocks are unsigned and do not
+// touch this state, and Shelley headers do not use it: keep it while a rollback into Byron is
+// possible.
+
+/// The signature window, Byron's security parameter k, and the most blocks that one genesis key
+/// may sign in it.
+@derive(Copy, Eq, Show)
+pub struct PbftParams {
+    priv window: u64
+    priv max_signed: u64
+}
+
+/// `k` is the genesis `protocolConsts.k`. `threshold` is the node's `PBftSignatureThreshold`:
+/// 0.22 when the configuration does not set it (Cardano), 0.6 in the Apex configurations. The
+/// limit is floor(threshold * k) in IEEE doubles, as the reference computes it.
+pub fn PbftParams.new(k: u64, threshold: f64) -> PbftParams fails { PbftError } {
+    if k == 0 || !(threshold >= 0.0) { fail .BadParams }
+    PbftParams { window: k, max_signed: (threshold * k.to_f64()).to_u64() }
+}
+
+pub fn PbftParams.window(p: PbftParams) -> u64 { p.window }
+
+pub fn PbftParams.max_signed(p: PbftParams) -> u64 { p.max_signed }
+
+/// One signature in the window: the slot of a regular block and the genesis key that it counts
+/// for (`byroncert.Verified.genesis`).
+@derive(Eq, Show)
+pub struct Signer {
+    pub slot: u64
+    pub genesis: [u8; 64]
+}
+
+/// The change of one [[PbftState.apply]].
+@derive(Eq, Show)
+pub struct PbftDelta {
+    pub signer: Signer
+    /// The oldest signature, which left the full window.
+    pub dropped: Option<Signer>
+}
+
+@derive(Copy, Eq, Show)
+pub enum PbftError {
+    /// k is 0, or the threshold is negative or not a number.
+    BadParams
+    /// The slot is before that of the last signed block (`PBftInvalidSlot`). The same slot is
+    /// accepted: a boundary block shares it with the next block.
+    SlotBeforeLast { last: u64, slot: u64 }
+    /// With this block the key would sign `signed` blocks of the window
+    /// (`PBftExceededSignThreshold`).
+    ThresholdExceeded { signed: u64, max: u64 }
+    /// A snapshot longer than the window or with a slot before its predecessor.
+    BadSnapshot
+    /// The delta is not the last one that the state applied.
+    NotNewest
+}
+
+priv struct Tally {
+    genesis: [u8; 64]
+    signed: u64
+}
+
+/// The PBFT chain state: the last k signatures (`PBftState`). Copy it with `.clone()`, or take it
+/// back with [[PbftState.revert]].
+pub struct PbftState {
+    priv params: PbftParams
+    // A ring once it holds `window` signatures, with the oldest at `first`; before that
+    // `first` is 0.
+    priv signers: Vec<Signer>
+    priv first: u64
+    /// Signatures of each genesis key in the window.
+    priv tallies: Vec<Tally>
+}
+
+/// The state before the first Byron block.
+pub fn PbftState.new(params: PbftParams) -> PbftState {
+    PbftState { params, signers: [], first: 0, tallies: [] }
+}
+
+/// The state that holds `signers`, oldest first, as [[PbftState.snapshot]] gave them.
+pub fn PbftState.restore(params: PbftParams, signers: [Signer]) -> PbftState fails { PbftError } {
+    if signers.len() > params.window { fail .BadSnapshot }
+    let state = PbftState.new(params)
+    for i in 0..signers.len() {
+        if i > 0 && signers[i].slot < signers[i - 1].slot { fail .BadSnapshot }
+        state.signers.push(signers[i].clone())
+        add(mut state.tallies, signers[i].genesis)
+    }
+    state
+}
+
+/// The signatures of the window, oldest first.
+pub fn PbftState.snapshot(s: PbftState) -> Vec<Signer> {
+    let len = s.signers.len()
+    let out: Vec<Signer> = Vec.with_capacity(len)
+    for i in 0..len { out.push(s.signers[(s.first + i) % len].clone()) }
+    out
+}
+
+pub fn PbftState.params(s: PbftState) -> PbftParams { s.params }
+
+/// The signatures in the window: k except near genesis.
+pub fn PbftState.len(s: PbftState) -> u64 { s.signers.len() }
+
+/// The blocks of the window that `genesis` signed.
+pub fn PbftState.signed_by(s: PbftState, genesis: [u8; 64]) -> u64 {
+    for tally in s.tallies {
+        if tally.genesis == genesis { return tally.signed }
+    }
+    0
+}
+
+/// The slot of the last signed block, `.None` before the first.
+pub fn PbftState.last_slot(s: PbftState) -> Option<u64> {
+    let len = s.signers.len()
+    if len == 0 { return .None }
+    .Some(s.signers[(s.first + len - 1) % len].slot)
+}
+
+/// Appends the signature of one regular block, with the reference's slot and threshold checks.
+/// The count includes the new block, after the oldest one has left a full window. A refused
+/// block leaves the state as it is.
+pub fn PbftState.apply(mut s: PbftState, signer: Signer) -> PbftDelta fails { PbftError } {
+    if s.last_slot() is .Some(last) && signer.slot < last { fail .SlotBeforeLast { last, slot: signer.slot } }
+    let dropped: Option<Signer> = if s.signers.len() == s.params.window { .Some(s.signers[s.first].clone()) } else { .None }
+    let leaving: u64 = if dropped is .Some(old) && old.genesis == signer.genesis { 1 } else { 0 }
+    let signed = s.signed_by(signer.genesis) + 1 - leaving
+    if signed > s.params.max_signed { fail .ThresholdExceeded { signed, max: s.params.max_signed } }
+    match dropped {
+        .Some(old) => {
+            s.signers[s.first] = signer.clone()
+            s.first = (s.first + 1) % s.params.window
+            subtract(mut s.tallies, old.genesis)
+        },
+        .None => s.signers.push(signer.clone()),
+    }
+    add(mut s.tallies, signer.genesis)
+    PbftDelta { signer: signer.clone(), dropped }
+}
+
+/// Takes back the newest [[PbftState.apply]]; revert deltas in the reverse order of their blocks.
+pub fn PbftState.revert(mut s: PbftState, delta: PbftDelta) fails { PbftError } {
+    let len = s.signers.len()
+    if len == 0 { fail .NotNewest }
+    let newest = (s.first + len - 1) % len
+    if s.signers[newest] != delta.signer { fail .NotNewest }
+    match delta.dropped {
+        .Some(old) => {
+            if len != s.params.window { fail .NotNewest }
+            s.signers[newest] = old.clone()
+            s.first = newest
+            add(mut s.tallies, old.genesis)
+        },
+        .None => {
+            if s.first != 0 { fail .NotNewest }
+            s.signers.truncate(len - 1)
+        },
+    }
+    subtract(mut s.tallies, delta.signer.genesis)
+}
+
+priv fn add(mut tallies: Vec<Tally>, genesis: [u8; 64]) {
+    for tally in mut tallies {
+        if tally.genesis == genesis {
+            tally.signed += 1
+            return
+        }
+    }
+    tallies.push(Tally { genesis, signed: 1 })
+}
+
+/// Only for a signature that `tallies` counts.
+priv fn subtract(mut tallies: Vec<Tally>, genesis: [u8; 64]) {
+    for tally in mut tallies {
+        if tally.genesis == genesis {
+            tally.signed -= 1
+            return
+        }
+    }
+}

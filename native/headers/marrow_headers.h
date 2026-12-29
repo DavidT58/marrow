@@ -41,4 +41,8 @@ int32_t marrow_ed25519_verify(const uint8_t *key, size_t key_len,
 int32_t marrow_blake2b(const uint8_t *message, size_t message_len,
                        uint8_t *out, size_t out_len);
 
+/* FIPS 202 SHA3-256 for Byron address roots. out_len must equal 32. */
+int32_t marrow_sha3_256(const uint8_t *message, size_t message_len,
+                        uint8_t *out, size_t out_len);
+
 #endif

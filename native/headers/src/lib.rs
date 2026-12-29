@@ -213,3 +213,26 @@ pub unsafe extern "C" fn marrow_blake2b(
     );
     if status == 0 { VALID } else { ERROR }
 }
+
+/// FIPS 202 SHA3-256. Byron uses this before BLAKE2b-224 for an address root.
+///
+/// # Safety
+/// The message must be readable and the output writable for their lengths.
+#[no_mangle]
+pub unsafe extern "C" fn marrow_sha3_256(
+    message: *const u8,
+    message_len: usize,
+    out: *mut u8,
+    out_len: usize,
+) -> i32 {
+    use sha3::{Digest, Sha3_256};
+    let Some(message) = bytes(message, message_len) else {
+        return ERROR;
+    };
+    if out.is_null() || out_len != 32 {
+        return ERROR;
+    }
+    let digest = Sha3_256::digest(message);
+    std::ptr::copy_nonoverlapping(digest.as_ptr(), out, digest.len());
+    VALID
+}

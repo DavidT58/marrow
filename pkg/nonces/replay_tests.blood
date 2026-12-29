@@ -1,0 +1,376 @@
+namespace nonces
+
+// Real Vector headers. A computed epoch nonce is right when the VRF proofs of a real header of that
+// epoch verify with it: only its producer could make them, over the nonce that its node computed.
+// The epoch 2 and 5 nonces of testnet and the epoch 4 and 19 nonces of mainnet are also the Koios
+// values in fixtures/headers/tpraos/.
+//
+// fixtures/nonces/vector-<network>.cbor holds windows around epoch boundaries, cut from a stopped
+// ImmutableDB: [name, state snapshot, [[kind, header]] around the freeze slot (contiguous),
+// [[kind, header]] the last blocks of the epoch and the first block of the next (contiguous)]. A
+// kind is the block kind of `blocks`: 2 to 5 TPraos, 6 Babbage, 7 Conway.
+//
+// MARROW_NONCE_IMMUTABLE=<immutable directory of a stopped Vector node> replays that whole store
+// from the Shelley start instead, checks the first header of every epoch, and checks that the
+// windows of its network are in it. `blood test -k "real Vector" --show-output pkg/nonces` prints
+// the last epoch.
+
+priv const CHUNK_SLOTS: u64 = 21_600
+priv const EPOCH_SLOTS: u64 = 86_400
+priv const K: u64 = 2_160
+
+priv struct Network {
+    name: str
+    shelley_slot: u64
+    shelley_epoch: u64
+    /// The fixtures/headers/tpraos vectors with a Koios epoch nonce; the first is the first
+    /// Shelley block.
+    references: Vec<str>
+}
+
+priv fn network(name: str) -> Network {
+    if name == "testnet" {
+        return Network {
+            name: name.clone(),
+            shelley_slot: 43_200,
+            shelley_epoch: 2,
+            references: ["vector-testnet-shelley-43200", "vector-testnet-alonzo-302400"],
+        }
+    }
+    Network {
+        name: name.clone(),
+        shelley_slot: 86_400,
+        shelley_epoch: 4,
+        references: ["vector-mainnet-shelley-86412", "vector-mainnet-alonzo-1382400"],
+    }
+}
+
+@derive(std.Json)
+priv struct Reference {
+    slot: u64
+    epoch: u64
+    header_hash: str
+    epoch_nonce: str
+}
+
+priv struct Stored {
+    kind: u8
+    header: Vec<u8>
+}
+
+priv struct Window {
+    name: str
+    checkpoint: State
+    freeze: Vec<Stored>
+    boundary: Vec<Stored>
+}
+
+priv fn reference(name: str) -> Reference needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Reference>(std.sys.Fs.read_text("fixtures/headers/tpraos/$name.json")?)?
+}
+
+/// The state before the first Shelley block: the initial nonce is the hash of the genesis file.
+priv fn genesis_state(n: Network) -> State
+    needs { std.sys.Fs, headers.Native } fails { std.sys.IoError, headers.NativeFault }
+{
+    let genesis = std.sys.Fs.read("fixtures/headers/tpraos/vector-${n.name}-shelley-genesis.json")?
+    let nonce: [u8; 32] = [0; 32]
+    headers.blake2b(genesis, mut nonce)?
+    State.initial(nonce, n.shelley_epoch - 1)
+}
+
+priv fn windows(n: Network) -> Vec<Window> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("fixtures/nonces/vector-${n.name}.cbor")?
+    let d = cbor.Decoder.new(data, cbor.Options {})?
+    let out: Vec<Window> = []
+    for _ in 0..d.array(data)? ?? 0 {
+        let _ = d.array(data)?
+        let name = d.text(data)?
+        let checkpoint = State.decode(mut d, data)?
+        out.push(Window { name, checkpoint, freeze: stored(mut d, data)?, boundary: stored(mut d, data)? })
+    }
+    d.expect_end()?
+    assert out.len() > 0
+    out
+}
+
+priv fn stored(mut d: cbor.Decoder, data: [u8]) -> Vec<Stored> fails { cbor.Error } {
+    let out: Vec<Stored> = []
+    for _ in 0..d.array(data)? ?? 0 {
+        let _ = d.array(data)?
+        let kind = d.u64(data)?.to_u8()
+        out.push(Stored { kind, header: d.bytes(data)? })
+    }
+    out
+}
+
+/// Vector runs Shelley and later eras with 86,400-slot epochs, k = 2160 and f = 1/4.
+priv fn context(n: Network, slot: u64, kind: u8) -> Context {
+    let index = (slot - n.shelley_slot) / EPOCH_SLOTS
+    let f = headers.Ratio { num: 1, den: 4 }
+    Context {
+        epoch: n.shelley_epoch + index,
+        next_epoch_first_slot: n.shelley_slot + (index + 1) * EPOCH_SLOTS,
+        freeze_window: if kind >= 7 { randomness_window(K, f) } else { stability_window(K, f) },
+    }
+}
+
+priv fn input(kind: u8, header: [u8]) -> HeaderInput fails { headers.Malformed } {
+    if kind >= 6 { return HeaderInput.praos(headers.parse(header)?) }
+    let parsed = headers.parse_tpraos(header)?
+    HeaderInput.tpraos(parsed.header, parsed.nonce_vrf_output)
+}
+
+/// The full header checks with `nonce` as the epoch nonce. The issuer and keys come from the header
+/// itself, so only the VRF proofs depend on the replay.
+priv fn check_proofs(kind: u8, header: [u8], nonce: Nonce)
+    needs { headers.Native } fails { headers.Malformed, headers.Refusal, headers.NativeFault }
+{
+    let issuer_vkey: [u8; 32] = [0; 32]
+    let vrf_vkey: [u8; 32] = [0; 32]
+    if kind >= 6 {
+        let parsed = headers.parse(header)?
+        issuer_vkey = parsed.issuer_vkey
+        vrf_vkey = parsed.vrf_vkey
+    } else {
+        let parsed = headers.parse_tpraos(header)?
+        issuer_vkey = parsed.header.issuer_vkey
+        vrf_vkey = parsed.header.vrf_vkey
+    }
+    let pool_id: [u8; 28] = [0; 28]
+    headers.blake2b(issuer_vkey, mut pool_id)?
+    let vrf_key_hash: [u8; 32] = [0; 32]
+    headers.blake2b(vrf_vkey, mut vrf_key_hash)?
+    // A neutral epoch nonce has no VRF input; no proof verifies with zeros either.
+    let epoch_nonce: [u8; 32] = match nonce {
+        .Hash { bytes } => bytes,
+        .Neutral => [0; 32],
+    }
+    let public = headers.Context { epoch_nonce, slots_per_kes_period: 129_600, max_kes_evolutions: 62, pool_id, vrf_key_hash }
+    if kind >= 6 {
+        let _ = headers.verify(header, public)?
+    } else {
+        let _ = headers.verify_tpraos(header, public)?
+    }
+}
+
+priv fn hex_of(nonce: Nonce) -> str {
+    match nonce {
+        .Hash { bytes } => std.enc.hex_32(bytes),
+        .Neutral => "neutral",
+    }
+}
+
+/// Applies one block. The first block of a later epoch is checked against the new epoch nonce, which
+/// must also be the Koios value when a reference covers that epoch. Returns whether it was checked.
+priv fn replay(mut state: State, n: Network, kind: u8, header: [u8], references: Vec<Reference>) -> bool
+    needs { headers.Native }
+    fails { headers.Malformed, headers.Refusal, headers.NativeFault }
+{
+    let next = input(kind, header)?
+    let context = context(n, next.slot, kind)
+    let new_epoch = context.epoch > state.epoch
+    if new_epoch {
+        let nonce = state.tick(next.protocol, context)?.epoch_nonce
+        check_proofs(kind, header, nonce)?
+        for r in references {
+            if r.epoch == context.epoch { assert hex_of(nonce) == r.epoch_nonce }
+        }
+    }
+    state = state.apply(next, context)?
+    new_epoch
+}
+
+priv fn header_hash(header: [u8]) -> [u8; 32] needs { headers.Native } fails { headers.NativeFault } {
+    let hash: [u8; 32] = [0; 32]
+    headers.blake2b(header, mut hash)?
+    hash
+}
+
+/// Replays contiguous blocks, checking that each one extends the one before. Returns the number of
+/// epochs checked.
+priv fn replay_segment(mut state: State, n: Network, blocks: Vec<Stored>, references: Vec<Reference>) -> u64
+    needs { headers.Native }
+    fails { headers.Malformed, headers.Refusal, headers.NativeFault }
+{
+    let checked: u64 = 0
+    let previous: Option<[u8; 32]> = .None
+    for block in blocks {
+        let next = input(block.kind, block.header)?
+        if previous is .Some(hash) { assert next.prev_hash == .Some(hash) }
+        previous = .Some(header_hash(block.header)?)
+        if replay(mut state, n, block.kind, block.header, references)? { checked += 1 }
+    }
+    checked
+}
+
+priv fn references_of(n: Network) -> Vec<Reference>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let out: Vec<Reference> = []
+    for name in n.references { out.push(reference(name)?) }
+    out
+}
+
+priv fn replay_windows(n: Network)
+    needs { std.sys.Fs, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, cbor.Error, headers.Malformed, headers.Refusal, headers.NativeFault }
+{
+    let references = references_of(n)?
+    // The first Shelley block is checked with the initial nonce, the reference's Byron translation.
+    let first = std.sys.Fs.read("fixtures/headers/tpraos/${n.references[0]}.cbor")?
+    let state = genesis_state(n)?
+    assert replay(mut state, n, 2, first, references)?
+
+    let previous: Option<State> = .None
+    for w in windows(n)? {
+        // Consecutive windows agree on what carries over an epoch boundary.
+        if previous is .Some(end) && end.epoch == w.checkpoint.epoch {
+            assert end.epoch_nonce == w.checkpoint.epoch_nonce
+            assert end.previous_epoch_nonce == w.checkpoint.previous_epoch_nonce
+            assert end.last_epoch_block == w.checkpoint.last_epoch_block
+        }
+        let state = w.checkpoint.clone()
+        assert replay_segment(mut state, n, w.freeze, references)? == 0
+        assert replay_segment(mut state, n, w.boundary, references)? == 1
+        previous = .Some(state)
+    }
+}
+
+/// Replays the whole store from the first Shelley block.
+priv fn replay_store(dir: str)
+    needs { std.sys.Fs, std.sys.Stdio, headers.Native }
+    fails { immutable.Error, std.sys.IoError, std.Malformed, std.json.Bad, cbor.Error, headers.Malformed, headers.Refusal, headers.NativeFault }
+{
+    let store = immutable.Store.open(dir, .{ chunk_slots: CHUNK_SLOTS })?
+    let n = network_of(store)?
+    let references = references_of(n)?
+    // The windows cut from this store: the state before the first block of each, and every block.
+    let checkpoints: Map<str, State> = Map.new()
+    let expected: Set<str> = Set.new()
+    for w in windows(n)? {
+        checkpoints.insert(std.enc.hex_32(header_hash(w.freeze[0].header)?), w.checkpoint.clone())
+        for block in w.freeze { expected.insert(std.enc.hex_32(header_hash(block.header)?)) }
+        for block in w.boundary { expected.insert(std.enc.hex_32(header_hash(block.header)?)) }
+    }
+
+    let state = genesis_state(n)?
+    let previous: Option<[u8; 32]> = .None
+    let blocks: u64 = 0
+    let epochs: u64 = 0
+    for number in n.shelley_slot / CHUNK_SLOTS..store.len() {
+        let chunk = store.chunk(number)?
+        for at in 0..chunk.len() {
+            let entry = chunk.entry(at)
+            let kind = chunk.block(at)[1]
+            let header = chunk.header(at)
+            // Every block contributes to the nonces, so the replay must miss none.
+            let next = input(kind, header)?
+            if previous is .Some(hash) { assert next.prev_hash == .Some(hash) }
+            previous = .Some(entry.hash)
+            let name = std.enc.hex_32(entry.hash)
+            if expected.remove(name) {
+                if checkpoints.lookup(name) is .Some(checkpoint) { assert state == checkpoint }
+            }
+            if replay(mut state, n, kind, header, references)? { epochs += 1 }
+            blocks += 1
+        }
+    }
+    assert expected.len() == 0
+    assert state.epoch > references[references.len() - 1].epoch
+    std.sys.Stdio.eprintln(
+        "${n.name}: $blocks headers, $epochs epochs checked, to epoch ${state.epoch} slot ${state.slot ?? 0}",
+    )
+}
+
+priv fn holds_first_block(store: immutable.Store, n: Network) -> bool
+    needs { std.sys.Fs } fails { immutable.Error, std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let first = reference(n.references[0])?
+    let hash: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode(first.header_hash, mut hash)?
+    let chunk = store.chunk_of(first.slot)
+    chunk < store.len() && store.index(chunk)?.find(first.slot, hash) is .Some(_)
+}
+
+/// The network whose first Shelley block the store holds.
+priv fn network_of(store: immutable.Store) -> Network
+    needs { std.sys.Fs } fails { immutable.Error, std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let testnet = network("testnet")
+    if holds_first_block(store, testnet)? { return testnet }
+    let mainnet = network("mainnet")
+    assert holds_first_block(store, mainnet)?
+    mainnet
+}
+
+@timeout(ms: 1_800_000)
+test "the epoch nonces of a real Vector chain verify its VRF proofs" {
+    provide { std.sys.Host, headers.Native } {
+        match std.sys.Env.var("MARROW_NONCE_IMMUTABLE") {
+            .Some(dir) => replay_store(dir)?,
+            .None => for name in ["testnet", "mainnet"] { replay_windows(network(name))? },
+        }
+    }
+}
+
+test "a restored snapshot replays the real chain and another branch gives other nonces" {
+    provide { std.sys.Host, headers.Native } {
+        let n = network("testnet")
+        // The last window of TPraos: epoch 4 to 5, with the Koios epoch 5 nonce.
+        for w in windows(n)? {
+            if w.name != "mary-alonzo" { continue }
+            let first = w.boundary[w.boundary.len() - 1]
+            let next = input(first.kind, first.header)?
+            let context = context(n, next.slot, first.kind)
+
+            let end = w.checkpoint.clone()
+            for block in w.freeze { let _ = replay(mut end, n, block.kind, block.header, [])? }
+            let tail = end.clone()
+            for i in 0..w.boundary.len() - 1 {
+                let _ = replay(mut tail, n, w.boundary[i].kind, w.boundary[i].header, [])?
+            }
+            let after = tail.apply(next, context)?
+
+            // Roll back across the boundary to a saved snapshot and apply the same blocks again.
+            let e = cbor.Encoder.with_capacity(256)
+            tail.encode(mut e)
+            let snapshot = e.finish()
+            let d = cbor.Decoder.new(snapshot, cbor.Options {})?
+            let restored = State.decode(mut d, snapshot)?
+            d.expect_end()?
+            assert restored == tail && restored.apply(next, context)? == after
+
+            // A branch whose epoch 4 ends one block earlier keeps the epoch 5 nonce, but carries
+            // another block hash into epoch 6.
+            let shorter = end.clone()
+            for i in 0..w.boundary.len() - 2 {
+                let _ = replay(mut shorter, n, w.boundary[i].kind, w.boundary[i].header, [])?
+            }
+            let forked = shorter.apply(next, context)?
+            assert forked.epoch_nonce == after.epoch_nonce && forked.last_epoch_block != after.last_epoch_block
+
+            // A branch without a block from before the freeze slot has another candidate nonce, so
+            // the real proof refuses its epoch nonce.
+            let other = w.checkpoint.clone()
+            for i in 1..w.freeze.len() { let _ = replay(mut other, n, w.freeze[i].kind, w.freeze[i].header, [])? }
+            let nonce = other.tick(next.protocol, context)?.epoch_nonce
+            assert proof_refusal(first.kind, first.header, nonce)? == .Some(.BadNonceVrfProof)
+            return
+        }
+        std.test.fail_msg("no mary-alonzo window")
+    }
+}
+
+priv fn proof_refusal(kind: u8, header: [u8], nonce: Nonce) -> Option<headers.Refusal>
+    needs { headers.Native } fails { headers.Malformed, headers.NativeFault }
+{
+    try {
+        check_proofs(kind, header, nonce)?
+        .None
+    } catch {
+        headers.Malformed { at, what } => fail headers.Malformed { at, what },
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        refusal => .Some(refusal),
+    }
+}

@@ -1,0 +1,165 @@
+// The `result` item of MsgResult. Results do not describe themselves: the query selects the form.
+// Forms follow ouroboros-consensus 88ae3dbc203891130b77247d9efd0f5606da1533 (`Ledger/Query.hs`,
+// `HardFork/Combinator/Serialisation/Common.hs`) with `cardano-base` for the start time and the
+// block number. A ledger query of one era answers `[result]`, or an era mismatch
+// `[[era, name], [era, name]]` with the era of the query first.
+namespace localquery
+
+/// The start of the chain in the reference form of a UTC time.
+@derive(Copy, Eq, Show)
+pub struct SystemStart {
+    pub year: i64
+    /// From 1 for January 1.
+    pub day_of_year: u16
+    /// Picoseconds since midnight.
+    pub picos_of_day: u64
+}
+
+/// The answer of one query. Encoded parts borrow from the message.
+pub enum Answer {
+    SystemStart { start: SystemStart }
+    /// `.None` on a chain without blocks.
+    ChainBlockNo { number: Option<u64> }
+    ChainPoint { point: wire.Point }
+    /// Nodes up to 10.5.3 write one `TriggerHardFork` of it one element short: their result is
+    /// not one CBOR item, so no inbox completes it.
+    LedgerConfig { config: [u8] }
+    CurrentEra { era: Era }
+    /// The history from the first era. The last entry is the current era, or the next one when
+    /// its start is known.
+    EraHistory { eras: Vec<EraSummary> }
+    /// `.None` when the start of the era is not known yet.
+    EraStart { start: Option<Bound> }
+    /// The encoded result of a ledger query of the current era.
+    Ledger { result: [u8] }
+    /// The ledger query names another era than the era of the ledger.
+    EraMismatch { query: Era, ledger: Era }
+    /// The encoded result of a query of kind `Other`.
+    Other { result: [u8] }
+}
+
+/// The `SystemStart` of a genesis time in milliseconds since 1970-01-01T00:00:00Z.
+pub fn SystemStart.from_unix_ms(ms: u64) -> SystemStart {
+    let date = std.time.civil_from_days((ms / 86_400_000).to_i64())
+    let month_of_date: u8 = date.month
+    let day_of_month: u8 = date.day
+    let day = day_of_month.to_u16()
+    for month in 1..month_of_date {
+        day += std.time.days_in_month(date.year, std.time.Month(month)).to_u16()
+    }
+    SystemStart { year: date.year.to_i64(), day_of_year: day, picos_of_day: (ms % 86_400_000) * 1_000_000_000 }
+}
+
+/// Decodes the `result` item that answers `query` under the negotiated version.
+pub fn Answer.decode(query: Query, version: Version, data: [u8]) -> Answer from { data } fails { cbor.Error } {
+    let d = reader(data, data.len())?
+    let answer: Answer = match query {
+        .SystemStart => .SystemStart { start: read_system_start(mut d, data)? },
+        // `WithOrigin BlockNo`: [0] at the origin, [1, number] after it.
+        .ChainBlockNo => match envelope(mut d, data)? {
+            (0, 1) => .ChainBlockNo { number: .None },
+            (1, 2) => .ChainBlockNo { number: .Some(d.u64(data)?) },
+            _ => fail wire.invalid(0),
+        },
+        .ChainPoint => .ChainPoint { point: wire.read_point(mut d, data)? },
+        .LedgerConfig => .LedgerConfig { config: wire.raw(mut d, data)? },
+        .CurrentEra => .CurrentEra { era: read_era(mut d, data)? },
+        .EraHistory => .EraHistory { eras: read_history(mut d, data, version)? },
+        // `Maybe Bound`: [] or [bound].
+        .EraStart { .. } => match list(mut d, data)? {
+            0 => .EraStart { start: .None },
+            1 => .EraStart { start: .Some(read_bound(mut d, data, version)?) },
+            _ => fail wire.invalid(0),
+        },
+        .Ledger { era, .. } => read_if_current(mut d, data, era)?,
+        .Other { .. } => .Other { result: wire.raw(mut d, data)? },
+    }
+    d.expect_end()?
+    answer
+}
+
+/// Appends the `result` item as a node of the negotiated version writes it. Encoded parts must be
+/// one item.
+pub fn Answer.put(answer: Answer, mut e: cbor.Encoder, version: Version) {
+    match answer {
+        .SystemStart { start } => {
+            e.array(3)
+            e.i64(start.year)
+            e.u64(start.day_of_year.to_u64())
+            e.u64(start.picos_of_day)
+        },
+        .ChainBlockNo { number } => match number {
+            .Some(block) => {
+                put_envelope(mut e, 2, 1)
+                e.u64(block)
+            },
+            .None => put_envelope(mut e, 1, 0),
+        },
+        .ChainPoint { point } => wire.put_point(mut e, point),
+        .LedgerConfig { config } => e.raw(config),
+        .CurrentEra { era } => e.u64(era.index()),
+        .EraHistory { eras } => put_history(mut e, eras, version),
+        .EraStart { start } => match start {
+            .Some(bound) => {
+                e.array(1)
+                put_bound(mut e, bound, version)
+            },
+            .None => e.array(0),
+        },
+        .Ledger { result } => {
+            e.array(1)
+            e.raw(result)
+        },
+        .EraMismatch { query, ledger } => {
+            e.array(2)
+            for era in [query, ledger] {
+                e.array(2)
+                e.u64(era.index())
+                e.text(era.name())
+            }
+        },
+        .Other { result } => e.raw(result),
+    }
+}
+
+priv fn read_if_current(mut d: cbor.Decoder, data: [u8], queried: Era) -> Answer from { data } fails { cbor.Error } {
+    let at = d.at()
+    match list(mut d, data)? {
+        1 => .Ledger { result: wire.raw(mut d, data)? },
+        2 => {
+            let query = read_mismatch_era(mut d, data)?
+            let ledger = read_mismatch_era(mut d, data)?
+            if query != queried || ledger == queried { fail wire.invalid(at) }
+            .EraMismatch { query, ledger }
+        },
+        _ => fail wire.invalid(at),
+    }
+}
+
+priv fn read_mismatch_era(mut d: cbor.Decoder, data: [u8]) -> Era fails { cbor.Error } {
+    let at = d.at()
+    record(mut d, data, 2)?
+    let era = read_era(mut d, data)?
+    if d.text(data)? != era.name() { fail wire.invalid(at) }
+    era
+}
+
+priv fn read_era(mut d: cbor.Decoder, data: [u8]) -> Era fails { cbor.Error } {
+    let at = d.at()
+    let .Some(era) = Era.from_index(d.u64(data)?) else { fail wire.invalid(at) }
+    era
+}
+
+// `UTCTime` of `cardano-binary`: [year, day of year, picoseconds of the day]. A day has a leap
+// second at most.
+priv fn read_system_start(mut d: cbor.Decoder, data: [u8]) -> SystemStart fails { cbor.Error } {
+    record(mut d, data, 3)?
+    let year = d.i64(data)?
+    let at = d.at()
+    let day = d.u64(data)?
+    if day == 0 || day > 366 { fail wire.invalid(at) }
+    let after = d.at()
+    let picos_of_day = d.u64(data)?
+    if picos_of_day >= 86_401_000_000_000_000 { fail wire.invalid(after) }
+    SystemStart { year, day_of_year: day.to_u16(), picos_of_day }
+}

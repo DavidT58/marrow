@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the built `plutus` proof executable against the reference vectors.
+"""Check the built `plutuscheck` proof executable against the reference vectors.
 
 usage: LD_LIBRARY_PATH=pkg/plutus/lib:$LD_LIBRARY_PATH python3 tests/plutus.py BINARY
 
@@ -19,7 +19,8 @@ VECTORS = Path("fixtures/plutus/vectors.json")
 # The one unbounded script must stop at its deadline, long before this.
 PROCESS_TIMEOUT_S = 300
 # Refusals and local faults report no consumed units.
-NO_UNITS = {"MissingCostModel", "Interrupted", "MalformedInput", "EngineFault"}
+NO_UNITS = {"Status.MissingCostModel", "Status.Interrupted", "Status.MalformedInput",
+            "Status.EngineFault", "MalformedArgument"}
 
 
 def mismatch(run, result):
@@ -27,11 +28,12 @@ def mismatch(run, result):
     used = [result["cpu"], result["memory"]]
     if result["script"] != run["script"]:
         return f"result for {result['script']}"
-    if result["status"] != f"Status.{run['status']}":
+    if result["status"] != run["status"]:
         return f"status {result['status']}, want {run['status']}"
     if run["used"] and used != run["used"]:
         return f"units {used}, reference {run['used']}"
-    if run["status"] == "BudgetExhausted" and used[0] <= run["cpu"] and used[1] <= run["memory"]:
+    exhausted = run["status"] == "Status.BudgetExhausted"
+    if exhausted and used[0] <= run["cpu"] and used[1] <= run["memory"]:
         return f"exhausted with units {used} within the limit"
     if run["status"] in NO_UNITS and used != [0, 0]:
         return f"units {used} for an evaluation that did not complete"
@@ -77,7 +79,7 @@ def main():
     basis = Counter(run["basis"] for run in runs)
     print(f"plutus: {len(runs)} runs of {len(vectors['scripts'])} scripts match "
           f"({basis['node']} node-recorded, {basis['derived']} derived, "
-          f"{basis['contract']} ABI contract)")
+          f"{basis['contract']} contract)")
 
 
 if __name__ == "__main__":

@@ -7,9 +7,11 @@ MODULE_DIR is the "Dir" field of
 
 Each run records the basis of its expected result:
   node      the status, and the units when listed, were recorded from cardano-node
-  derived   follows from a node result: a recorded exact cost minus one unit must
-            exhaust the budget, and a non-terminating script can only exhaust it
-  contract  behavior of the libmarrow_plutus ABI (absent model, interruption)
+  derived   follows from a node result and a ledger rule: a recorded exact cost minus
+            one unit must exhaust the budget, a non-terminating script can only
+            exhaust it, and parameters a short cost model lacks cost maxBound
+  contract  behavior of the plutus library (absent model, interruption, refusal of
+            an argument that is not one CBOR item)
 """
 
 import gzip
@@ -36,7 +38,7 @@ FAILURE_CASES = [
     "B-mixv1-exact", "B-mixv1-cpu-1", "B-mixv1-mem-1", "B-mixv1-e23-step6x18-cpu",
     "B-mixv2-exact", "B-mixv2-cpu-1", "B-mixv2-mem-1",
     "B-mix20-exact", "B-mix20-cpu-1", "B-mix20-mem-1", "B-mix20-e27-builtin-cpu",
-    "B2-div0-after-overspend", "B2-err-startup-only",
+    "B2-div0-after-overspend", "B2-err-startup-only", "B-droplist-exact",
 ]
 # Real-node verdicts: argument count per language and purpose, the V3 unit result
 # rule, a script the ledger refuses to decode, and a non-terminating script.
@@ -75,13 +77,14 @@ def script_hash(language, flat):
 
 
 def run(script, model, cpu, memory, status, basis, used=(), timeout_ms=TIMEOUT_MS):
+    """One run. `status` is an evaluation status, or `MalformedArgument`."""
     return {
         "script": script,
         "cost_model": model,
         "cpu": cpu,
         "memory": memory,
         "timeout_ms": timeout_ms,
-        "status": status,
+        "status": status if status == "MalformedArgument" else f"Status.{status}",
         "used": list(used),
         "basis": basis,
     }
@@ -108,6 +111,12 @@ class Vectors:
         if self.scripts.setdefault(name, entry) != entry:
             raise SystemExit(f"two different scripts named {name}")
         return name
+
+    def prefix_model(self, name, length):
+        """Name of the first `length` parameters of the cost model `name`."""
+        short = f"{name}-first{length}"
+        self.cost_models[short] = self.cost_models[name][:length]
+        return short
 
 
 def mainnet_runs(vectors, corpus):
@@ -214,6 +223,31 @@ def contract_runs(vectors):
     vectors.runs.append(first)
 
 
+def short_model_runs(vectors):
+    """A cost model shorter than the newest one. The ledger charges maxBound for each
+    missing parameter (plutus `tagWithParamNames`), never a default value."""
+    valid = vectors.runs[0]
+    # V1 had 166 parameters at first, and this mainnet script needs no later one.
+    vectors.runs.append(run(valid["script"], vectors.prefix_model(valid["cost_model"], 166),
+                            valid["cpu"], valid["memory"], "Valid", "derived", valid["used"]))
+    # V3 had 297 parameters before dropList came: no limit covers its cost.
+    droplist = next(r for r in vectors.runs if r["script"] == "node-B-droplist")
+    vectors.runs.append(run(droplist["script"],
+                            vectors.prefix_model(droplist["cost_model"], 297),
+                            *TX_LIMIT, "BudgetExhausted", "derived"))
+
+
+def joined_argument_run(vectors):
+    """Two items in one argument. Framed as one list, these strings read as three
+    unit arguments, and the script then succeeds."""
+    source = "node-R-int42-V2-spend"
+    reference = next(r for r in vectors.runs if r["script"] == source)
+    name = vectors.script(f"{source}-joined-argument", dict(
+        vectors.scripts[source], arguments=[UNIT_ARGUMENT * 2, "", UNIT_ARGUMENT]))
+    vectors.runs.append(run(name, reference["cost_model"], reference["cpu"], reference["memory"],
+                            "MalformedArgument", "contract"))
+
+
 def write(path, vectors, provenance):
     def compact(value):
         return json.dumps(value, separators=(",", ":"))
@@ -241,6 +275,8 @@ def main():
     mainnet_runs(vectors, corpus)
     failure_runs(vectors, failures)
     truth_runs(vectors, truth)
+    short_model_runs(vectors)
+    joined_argument_run(vectors)
     contract_runs(vectors)
     write(Path(__file__).with_name("vectors.json"), vectors, {
         "module": MODULE,
@@ -253,6 +289,9 @@ def main():
                    "Ogmios evaluateTransaction, 2026-07-28, with the embedded PV11 cost models.",
         "node_budget_failures": failures["provenance"],
         "node_ground_truth": truth["provenance"],
+        "short_cost_models": "plutus 261766ad1d582bce8c86bad1af7a3b0e5355b21c, "
+                             "PlutusLedgerApi.Common.ParamName.tagWithParamNames: "
+                             "missing parameters are maxBound.",
     })
     print(f"{len(vectors.scripts)} scripts, {len(vectors.runs)} runs, "
           f"cost models {sorted(vectors.cost_models)}")

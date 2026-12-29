@@ -1,0 +1,540 @@
+/// Native tests of the ingress: exact protocol bytes, split and joined messages, every rejection,
+/// the deadlines, and a run over the real reactor on a Unix socket and TCP.
+///
+/// Handshake bytes are the reference vectors of the `handshake` tests. LocalStateQuery and
+/// LocalTxSubmission bytes are those of the `localquery` and `localtx` tests.
+namespace ingress
+
+// Vector, Prime mainnet and Cardano mainnet share this magic.
+priv const MAGIC: u32 = 764824073
+priv const SECOND: u64 = 1_000_000_000
+
+/// MsgProposeVersions of a node-to-client client with versions 22 and 23.
+priv fn local_proposal() -> Vec<u8> {
+    b"\x82\x00\xa2\x19\x80\x16\x82\x1a\x2d\x96\x4a\x09\xf4\x19\x80\x17\x82\x1a\x2d\x96\x4a\x09\xf4"
+}
+
+/// MsgAcceptVersion of version 23.
+priv fn local_accept() -> Vec<u8> {
+    b"\x83\x01\x19\x80\x17\x82\x1a\x2d\x96\x4a\x09\xf4"
+}
+
+/// MsgProposeVersions of a node-to-node peer with versions 14 and 15.
+priv fn peer_proposal() -> Vec<u8> {
+    b"\x82\x00\xa2\x0e\x84\x1a\x2d\x96\x4a\x09\xf4\x00\xf4\x0f\x84\x1a\x2d\x96\x4a\x09\xf4\x00\xf4"
+}
+
+/// MsgSubmitTx with a Conway transaction.
+priv fn submit_tx() -> Vec<u8> {
+    b"\x82\x00\x82\x06\xd8\x18\x4e\x84\xa3\x00\xd9\x01\x02\x80\x01\x80\x02\x00\xa0\xf5\xf6"
+}
+
+/// Profile 0 serves local programs (chain sync, submission, state query, monitor), profile 1 peers
+/// (chain sync and keep alive, and a keep alive that this side starts).
+priv fn profiles(limit: u64) -> Vec<Profile> fails { handshake.Error } {
+    let local = Profile {
+        offer: handshake.Offer.local([16, 17, 18, 19, 20, 21, 22, 23], MAGIC)?,
+        protocols: [Protocol { number: 5, limit }, Protocol { number: 6, limit }, Protocol { number: 7, limit }, Protocol { number: 9, limit }],
+    }
+    let peer = Profile {
+        offer: handshake.Offer.peer([14, 15], MAGIC, false)?,
+        protocols: [Protocol { number: 2, limit }, Protocol { number: 8, limit }, Protocol { number: 8, ours: true, limit }],
+    }
+    [local, peer]
+}
+
+priv struct Seen {
+    protocol: u16,
+    ours: bool,
+    version: u16,
+    bytes: Vec<u8>,
+}
+
+/// Appends `chunk` to `rx` and runs the ingress over it as the reactor does: `Took` uses bytes up,
+/// `More` waits. Records each message; `answer` writes its reply. `false` on a rejection.
+priv fn arrive(
+    mut g: Ingress,
+    conn: u64,
+    mut rx: std.bytes.Bytes,
+    chunk: [u8],
+    now: u64,
+    mut out: std.bytes.Bytes,
+    mut seen: Vec<Seen>,
+    answer: (Message, mut std.bytes.Bytes) -> Verdict,
+) -> bool {
+    rx.push_bytes(chunk)
+    let used: u64 = 0
+    while used < rx.len() {
+        let step = g.input(conn, rx.view_of()[used..], mut out, now) { message, mut reply =>
+            seen.push(Seen { protocol: message.protocol, ours: message.ours, version: message.version, bytes: message.bytes.to_vec() })
+            answer(message, mut reply)
+        }
+        match step {
+            .Took(n) => used += n,
+            .More => break,
+            .Reject => return false,
+        }
+    }
+    rx.consume(used)
+    true
+}
+
+priv fn silent(_: Message, mut _reply: std.bytes.Bytes) -> Verdict {
+    .Continue
+}
+
+/// One SDU with `payload`.
+priv fn sdu(protocol: u16, responder: bool, payload: [u8]) -> std.bytes.Bytes fails { cbor.Error } {
+    let b = std.bytes.Bytes.new()
+    wire.frame(mut b, 0, protocol, responder, payload)?
+    b
+}
+
+/// The SDUs of `out` as protocol, responder bit and payload.
+priv fn cut(out: std.bytes.Bytes) -> Vec<(u16, bool, Vec<u8>)> fails { cbor.Error } {
+    let at: u64 = 0
+    let found: Vec<(u16, bool, Vec<u8>)> = []
+    while at < out.len() {
+        let .Some(header) = wire.segment(out.view_of()[at..])? else { fail wire.invalid(at) }
+        let start: u64 = at + wire.PREFIX
+        found.push((header.protocol, header.responder, out.view_of()[start..start + header.length].to_vec()))
+        at = start + header.length
+    }
+    found
+}
+
+/// Opens `conn` at `now` on `profile` and completes its handshake with `proposal`.
+priv fn connect(mut g: Ingress, conn: u64, profile: u64, proposal: [u8], now: u64) fails { cbor.Error } {
+    assert g.open(conn, profile, now)
+    let rx = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let seen: Vec<Seen> = []
+    assert arrive(mut g, conn, mut rx, sdu(0, false, proposal)?.view_of(), now, mut out, mut seen, silent)
+    assert seen.is_empty() && g.negotiated(conn) is .Some(_)
+}
+
+priv fn closed(conn: u64) -> transport.Event {
+    .Closed { conn, why: .Rejected }
+}
+
+test "the local handshake answers the reference bytes and picks the highest common version" {
+    let g = Ingress.new(profiles(65_536)?, Limits {})
+    assert g.open(1, 0, 0) && !g.open(1, 0, 0)
+    let out = std.bytes.Bytes.new()
+    let step = g.input(1, sdu(0, false, local_proposal())?.view_of(), mut out, 0) { _, _ => .Continue }
+    assert step is .Took(n) && n == wire.PREFIX + local_proposal().len()
+    let sent = cut(out)?
+    assert sent.len() == 1 && sent[0].0 == 0 && sent[0].1 && sent[0].2 == local_accept()
+    assert g.negotiated(1) == .Some((23, handshake.Data { magic: MAGIC }))
+    assert g.deadline() == .None && g.take_finished().is_empty()
+}
+
+test "mixed local protocols deliver whole messages in order, at every split of the stream" {
+    let tx = submit_tx()
+    let stream = std.bytes.Bytes.new()
+    // A submission starts, a state query and two monitor requests pass it, then it ends with
+    // MsgDone in the same SDU. A chain sync request is split in two SDUs.
+    wire.frame(mut stream, 0, 6, false, tx[..7])?
+    wire.frame(mut stream, 0, 7, false, b"\x81\x08")?
+    wire.frame(mut stream, 0, 9, false, b"\x81\x01\x81\x05")?
+    let rest = Vec.new<u8>()
+    rest.push_bytes(tx[7..])
+    rest.push_bytes(b"\x81\x03")
+    wire.frame(mut stream, 0, 6, false, rest.view_of())?
+    wire.frame(mut stream, 0, 5, false, b"\x81")?
+    wire.frame(mut stream, 0, 5, false, b"\x00")?
+
+    let expected: Vec<(u16, Vec<u8>)> = [(7, b"\x81\x08"), (9, b"\x81\x01"), (9, b"\x81\x05"), (6, submit_tx()), (6, b"\x81\x03"), (5, b"\x81\x00")]
+    let steps: Vec<u64> = [1, 3, 9, 4_096]
+    for step in steps {
+        let g = Ingress.new(profiles(65_536)?, Limits {})
+        connect(mut g, 1, 0, local_proposal().view_of(), 0)?
+        let rx = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let seen: Vec<Seen> = []
+        let at: u64 = 0
+        while at < stream.len() {
+            let stop: u64 = std.num.min(at + step, stream.len())
+            assert arrive(mut g, 1, mut rx, stream.view_of()[at..stop], 0, mut out, mut seen, silent)
+            at = stop
+        }
+        assert rx.is_empty() && out.is_empty() && seen.len() == expected.len()
+        for i in 0..seen.len() {
+            assert seen[i].protocol == expected[i].0 && seen[i].bytes == expected[i].1
+            assert !seen[i].ours && seen[i].version == 23
+        }
+        // Nothing is unfinished, so no clock runs.
+        assert g.deadline() == .None
+    }
+}
+
+test "replies leave on their protocol in request order, a large one in several SDUs" {
+    let g = Ingress.new(profiles(65_536)?, Limits {})
+    connect(mut g, 1, 0, local_proposal().view_of(), 0)?
+    let large = Vec.filled<u8>(30_000, 7)
+    let e = cbor.Encoder.new()
+    e.bytes(large.view_of())
+    let big: Vec<u8> = e.finish()
+    let stream = std.bytes.Bytes.new()
+    // MsgAcquire of the volatile tip, MsgSubmitTx and MsgQuery.
+    wire.frame(mut stream, 0, 7, false, b"\x81\x08")?
+    wire.frame(mut stream, 0, 6, false, submit_tx().view_of())?
+    wire.frame(mut stream, 0, 7, false, b"\x82\x03\x81\x01")?
+    let rx = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let seen: Vec<Seen> = []
+    assert arrive(mut g, 1, mut rx, stream.view_of(), 0, mut out, mut seen) { message, mut reply =>
+        if message.protocol == 7 && message.bytes.eq(b"\x81\x08") {
+            reply.push_bytes(b"\x81\x01")   // MsgAcquired
+        } else if message.protocol == 6 {
+            reply.push_bytes(b"\x81\x01")   // MsgAcceptTx
+        } else {
+            reply.push_bytes(big.view_of())
+        }
+        .Continue
+    }
+    let sent = cut(out)?
+    assert sent.len() == 5
+    assert sent[0].0 == 7 && sent[0].1 && sent[0].2 == b"\x81\x01"
+    assert sent[1].0 == 6 && sent[1].1 && sent[1].2 == b"\x81\x01"
+    let joined = Vec.new<u8>()
+    for i in 2..5u64 {
+        assert sent[i].0 == 7 && sent[i].1
+        joined.push_bytes(sent[i].2.view_of())
+    }
+    assert sent[2].2.len() == SDU && sent[3].2.len() == SDU && joined == big
+}
+
+test "the peer profile keeps this side's protocols apart from the peer's" {
+    let g = Ingress.new(profiles(65_536)?, Limits {})
+    assert g.open(2, 1, 0)
+    let rx = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let seen: Vec<Seen> = []
+    assert arrive(mut g, 2, mut rx, sdu(0, false, peer_proposal().view_of())?.view_of(), 0, mut out, mut seen, silent)
+    let sent = cut(out)?
+    let accept: Vec<u8> = b"\x83\x01\x0f\x84\x1a\x2d\x96\x4a\x09\xf4\x00\xf4"
+    assert sent.len() == 1 && sent[0].2 == accept
+    out.clear()
+    // The peer's MsgKeepAlive, and its answer to ours.
+    assert arrive(mut g, 2, mut rx, sdu(8, false, b"\x82\x00\x19\xab\xcd")?.view_of(), 0, mut out, mut seen) { _, mut reply =>
+        reply.push_bytes(b"\x82\x01\x19\xab\xcd")
+        .Continue
+    }
+    assert arrive(mut g, 2, mut rx, sdu(8, true, b"\x82\x01\x19\x00\x07")?.view_of(), 0, mut out, mut seen, silent)
+    assert seen.len() == 2 && !seen[0].ours && seen[1].ours && seen[1].version == 15
+    let replies = cut(out)?
+    assert replies.len() == 1 && replies[0].0 == 8 && replies[0].1 && replies[0].2 == b"\x82\x01\x19\xab\xcd"
+    // A later request of ours goes out as initiator.
+    let own = std.bytes.Bytes.new()
+    segments(mut own, 0, 8, true, b"\x82\x00\x19\x00\x08")?
+    let request = cut(own)?
+    assert request.len() == 1 && request[0].0 == 8 && !request[0].1
+}
+
+test "a refusal or a version query is answered, the rest is discarded and the connection finishes" {
+    let g = Ingress.new(profiles(65_536)?, Limits {})
+    // Magic 3311 (Prime testnet) instead of the offered one.
+    let other = handshake.Offer.local([23], 3311)?
+    let queries = handshake.Offer.local([23], MAGIC)?
+    let proposals: Vec<Vec<u8>> = [other.propose(false), queries.propose(true)]
+    for conn in 0..2u64 {
+        assert g.open(conn, 0, 0)
+        let rx = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let seen: Vec<Seen> = []
+        assert arrive(mut g, conn, mut rx, sdu(0, false, proposals[conn].view_of())?.view_of(), 0, mut out, mut seen, silent)
+        let sent = cut(out)?
+        assert sent.len() == 1 && sent[0].0 == 0 && sent[0].1
+        if conn == 0 {
+            assert other.verify(false, sent[0].2.view_of())? is .Refused { .. }
+        } else {
+            assert queries.verify(true, sent[0].2.view_of())? is .Table { .. }
+        }
+        assert arrive(mut g, conn, mut rx, sdu(7, false, b"\x81\x08")?.view_of(), 0, mut out, mut seen, silent)
+        assert rx.is_empty() && seen.is_empty() && g.negotiated(conn) == .None
+        assert cut(out)?.len() == 1
+    }
+    assert g.take_finished() == [0, 1]
+    assert g.take_finished().is_empty()
+    // Forgotten: the reactor closes them and reports it.
+    assert g.event(.Closed { conn: 0, why: .Dropped }, 0) == .None
+}
+
+test "anything outside the rules rejects the connection with its cause" {
+    let p = local_proposal()
+    let trailing = Vec.new<u8>()
+    trailing.push_bytes(p.view_of())
+    trailing.push_byte(0)
+    let split = std.bytes.Bytes.new()
+    wire.frame(mut split, 0, 0, false, p[..5])?
+    wire.frame(mut split, 0, 0, false, p[5..])?
+    let first: Vec<std.bytes.Bytes> = [
+        sdu(7, false, b"\x81\x08")?,
+        sdu(0, true, p.view_of())?,
+        split,
+        sdu(0, false, trailing.view_of())?,
+    ]
+    for stream in first {
+        let g = Ingress.new(profiles(65_536)?, Limits {})
+        assert g.open(1, 0, 0)
+        let out = std.bytes.Bytes.new()
+        let seen: Vec<Seen> = []
+        let rx = std.bytes.Bytes.new()
+        assert !arrive(mut g, 1, mut rx, stream.view_of(), 0, mut out, mut seen, silent)
+        assert out.is_empty() && g.event(closed(1), 0) == .Some(.Handshake)
+    }
+
+    let empty = std.bytes.Bytes.new()
+    empty.push_bytes(b"\x00\x00\x00\x00\x00\x07\x00\x00")
+    let later: Vec<(std.bytes.Bytes, Fault)> = [
+        (sdu(0, false, p.view_of())?, .Handshake),
+        (empty, .Framing),
+        (sdu(2, false, b"\x81\x00")?, .Disabled { protocol: 2, ours: false }),
+        (sdu(7, true, b"\x81\x08")?, .Disabled { protocol: 7, ours: true }),
+        (sdu(7, false, b"\xff")?, .Malformed { protocol: 7 }),
+        (sdu(7, false, b"\x81\x07")?, .Caller { protocol: 7 }),
+    ]
+    for case in later {
+        let g = Ingress.new(profiles(65_536)?, Limits {})
+        connect(mut g, 1, 0, p.view_of(), 0)?
+        let out = std.bytes.Bytes.new()
+        let seen: Vec<Seen> = []
+        let rx = std.bytes.Bytes.new()
+        assert !arrive(mut g, 1, mut rx, case.0.view_of(), 0, mut out, mut seen, { _, _ => .Reject })
+        assert g.event(closed(1), 0) == .Some(case.1)
+    }
+
+    // No open: rejected.
+    let g = Ingress.new(profiles(65_536)?, Limits {})
+    let out = std.bytes.Bytes.new()
+    let step = g.input(9, sdu(0, false, p.view_of())?.view_of(), mut out, 0) { _, _ => .Continue }
+    assert step is .Reject
+}
+
+test "unfinished input is capped for each protocol and for the connection, and released" {
+    let g = Ingress.new(profiles(64)?, Limits { conn_bytes: 100 })
+    let part = Vec.filled<u8>(40, 0)
+    part[0] = 0x98     // an array of 200 items, so no SDU here completes it
+    part[1] = 200
+
+    connect(mut g, 1, 0, local_proposal().view_of(), 0)?
+    let rx = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let seen: Vec<Seen> = []
+    assert arrive(mut g, 1, mut rx, sdu(7, false, part.view_of())?.view_of(), 0, mut out, mut seen, silent)
+    assert !arrive(mut g, 1, mut rx, sdu(7, false, part.view_of())?.view_of(), 0, mut out, mut seen, silent)
+    assert g.event(closed(1), 0) == .Some(.Overflow { protocol: 7 })
+
+    // Each protocol below its limit of 64, together above 100.
+    connect(mut g, 2, 0, local_proposal().view_of(), 0)?
+    let rx2 = std.bytes.Bytes.new()
+    assert arrive(mut g, 2, mut rx2, sdu(7, false, part.view_of())?.view_of(), 0, mut out, mut seen, silent)
+    assert arrive(mut g, 2, mut rx2, sdu(9, false, part.view_of())?.view_of(), 0, mut out, mut seen, silent)
+    assert !arrive(mut g, 2, mut rx2, sdu(6, false, part.view_of())?.view_of(), 0, mut out, mut seen, silent)
+    assert g.event(closed(2), 0) == .Some(.Overflow { protocol: 6 })
+
+    // A string that alone is above the limit is refused at its header.
+    connect(mut g, 4, 0, local_proposal().view_of(), 0)?
+    let rx4 = std.bytes.Bytes.new()
+    assert !arrive(mut g, 4, mut rx4, sdu(7, false, b"\x58\xc8")?.view_of(), 0, mut out, mut seen, silent)
+    assert g.event(closed(4), 0) == .Some(.Overflow { protocol: 7 })
+
+    // Finished messages give their charge back.
+    connect(mut g, 3, 0, local_proposal().view_of(), 0)?
+    let rx3 = std.bytes.Bytes.new()
+    for _ in 0..50u64 {
+        assert arrive(mut g, 3, mut rx3, sdu(7, false, b"\x58\x20")?.view_of(), 0, mut out, mut seen, silent)
+        let tail = Vec.filled<u8>(32, 1)
+        tail.push_bytes(b"\x81\x08\x58")
+        assert arrive(mut g, 3, mut rx3, sdu(7, false, tail.view_of())?.view_of(), 0, mut out, mut seen, silent)
+        assert arrive(mut g, 3, mut rx3, sdu(7, false, b"\x00")?.view_of(), 0, mut out, mut seen, silent)
+    }
+    assert seen.len() == 150 && g.deadline() == .None
+}
+
+test "deadlines cover the handshake, unfinished input and a paused connection" {
+    let limits = Limits { handshake_ns: 10 * SECOND, stall_ns: 30 * SECOND }
+    let g = Ingress.new(profiles(65_536)?, limits)
+    assert g.open(1, 0, 0)
+    assert g.deadline() == .Some(10 * SECOND)
+    assert g.expired(10 * SECOND - 1).is_empty()
+    assert g.expired(10 * SECOND) == [1]
+    assert g.expired(10 * SECOND).is_empty() && g.negotiated(1) == .None
+
+    connect(mut g, 2, 0, local_proposal().view_of(), 0)?
+    assert g.deadline() == .None
+    let rx = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let seen: Vec<Seen> = []
+    // An SDU header without its payload.
+    let whole = sdu(7, false, b"\x81\x08")?
+    assert arrive(mut g, 2, mut rx, whole.view_of()[..8], SECOND, mut out, mut seen, silent)
+    assert g.deadline() == .Some(31 * SECOND)
+    assert arrive(mut g, 2, mut rx, whole.view_of()[8..], 2 * SECOND, mut out, mut seen, silent)
+    assert g.deadline() == .None
+
+    // A message across SDUs keeps its first time; the next one starts a new clock.
+    assert arrive(mut g, 2, mut rx, sdu(7, false, b"\x82")?.view_of(), 3 * SECOND, mut out, mut seen, silent)
+    assert arrive(mut g, 2, mut rx, sdu(7, false, b"\x03")?.view_of(), 4 * SECOND, mut out, mut seen, silent)
+    assert g.deadline() == .Some(33 * SECOND)
+    assert arrive(mut g, 2, mut rx, sdu(7, false, b"\x00\x81")?.view_of(), 5 * SECOND, mut out, mut seen, silent)
+    assert g.deadline() == .Some(35 * SECOND)
+    assert arrive(mut g, 2, mut rx, sdu(7, false, b"\x08")?.view_of(), 6 * SECOND, mut out, mut seen, silent)
+    assert seen.len() == 3 && g.deadline() == .None
+
+    // Each delivery is progress, so a slow reader of a long pipeline is not stalled.
+    let pipeline = sdu(7, false, b"\x81\x08\x81\x05\x81\x07")?
+    let first = g.input(2, pipeline.view_of(), mut out, 9 * SECOND) { _, _ => .Continue }
+    assert first is .Took(n) && n == 10 && g.deadline() == .Some(39 * SECOND)
+    let second = g.input(2, pipeline.view_of()[10..], mut out, 20 * SECOND) { _, _ => .Continue }
+    assert second is .Took(two) && two == 2 && g.deadline() == .Some(50 * SECOND)
+    let third = g.input(2, pipeline.view_of()[12..], mut out, 40 * SECOND) { _, _ => .Continue }
+    assert third is .Took(last) && last == 2 && g.deadline() == .None
+
+    assert g.event(.Paused(2), 7 * SECOND) == .None
+    assert g.deadline() == .Some(37 * SECOND)
+    assert g.event(.Resumed(2), 8 * SECOND) == .None
+    assert g.deadline() == .None
+}
+
+@derive(Copy)
+priv struct Run {
+    delivered: u64,
+    paused: u64,
+    /// The connection of the Unix listener.
+    local: u64,
+}
+
+/// One turn of a server that answers chain sync requests with `block` and everything else with
+/// nothing, then does the bookkeeping that the ingress asks for.
+priv fn serve(mut r: transport.Reactor, mut g: Ingress, mut events: Vec<transport.Event>, mut run: Run, block: [u8])
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    events.clear()
+    r.turn(.Some(1_000_000), mut events) { conn, input, mut out =>
+        g.input(conn, input, mut out, std.perf.now_ns()) { message, mut reply =>
+            if message.protocol == 5 {
+                run.delivered += 1
+                reply.push_bytes(block)
+            }
+            .Continue
+        }
+    }?
+    for event in events {
+        if event is .Accepted(conn) {
+            let listener = r.listener(conn)
+            assert listener is .Some(_)
+            if listener == .Some(0) {
+                run.local = conn
+            }
+            let _ = g.open(conn, if listener == .Some(0) { 0 } else { 1 }, std.perf.now_ns())
+        } else {
+            if event is .Paused(_) {
+                run.paused += 1
+            }
+            assert g.event(event, std.perf.now_ns()) == .None
+        }
+    }
+    for conn in g.take_finished() {
+        let _ = r.finish(conn, mut events)
+    }
+    for conn in g.expired(std.perf.now_ns()) {
+        let _ = r.drop_conn(conn, mut events)
+    }
+}
+
+/// Writes all of `bytes`, which fit in the socket buffer.
+priv fn write_all(fd: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        at += std.sys.Net.send_from(fd, bytes, at)?
+    }
+}
+
+/// Appends what `fd` holds to `into`. `false` at the end of the stream.
+priv fn pull(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    match (try std.sys.Net.recv(fd, mut into)) {
+        .Ok(n) => n > 0,
+        .Err(e) => if e.kind is .WouldBlock { true } else { fail e },
+    }
+}
+
+@timeout(ms: 20000)
+test "over the reactor: each listener has its profile, requests pause and resume, a refusal ends" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "mt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = tmp.join("s")?
+        let events: Vec<transport.Event> = []
+        let r = transport.Reactor.open(transport.Limits { out_high: 32_768, out_low: 8_192 })?
+        errdefer { let _ = r.shutdown(0, mut events) }
+        r.listen_unix(path, 384)?
+        let port: u16 = r.listen_tcp(std.sys.SocketAddr.localhost(0))?
+        let g = Ingress.new(profiles(65_536)?, Limits {})
+
+        // Both requests are on their way before the reactor accepts.
+        let local = std.sys.Unix.connect(path)?
+        defer std.sys.Net.close_quiet(move local)
+        std.sys.Net.set_nonblocking(local, true)?
+        write_all(local, sdu(0, false, local_proposal().view_of())?)?
+        let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        let other = handshake.Offer.peer([15], 3311, false)?
+        write_all(peer, sdu(0, false, other.propose(false).view_of())?)?
+        std.sys.Net.set_nonblocking(peer, true)?
+
+        let e = cbor.Encoder.new()
+        e.bytes(Vec.filled<u8>(2_000, 9).view_of())
+        let block: Vec<u8> = e.finish()
+        let run = Run { delivered: 0, paused: 0, local: 0 }
+        let deadline: u64 = std.perf.now_ns() + 10 * SECOND
+        let accepted = std.bytes.Bytes.new()
+        let refused = std.bytes.Bytes.new()
+        let open: bool = true
+        while accepted.len() < wire.PREFIX + local_accept().len() || open {
+            assert std.perf.now_ns() < deadline
+            serve(mut r, mut g, mut events, mut run, block.view_of())?
+            let _ = pull(local, mut accepted)?
+            if open {
+                open = pull(peer, mut refused)?
+            }
+        }
+        assert cut(accepted)?[0].2 == local_accept()
+        assert other.verify(false, cut(refused)?[0].2.view_of())? is .Refused { .. }
+
+        // 200 pipelined MsgRequestNext in one SDU: the replies exceed out_high many times.
+        let requests = Vec.new<u8>()
+        for _ in 0..200u64 {
+            requests.push_bytes(b"\x81\x00")
+        }
+        write_all(local, sdu(5, false, requests.view_of())?)?
+        let got = std.bytes.Bytes.new()
+        let total: u64 = 200 * (wire.PREFIX + block.len())
+        while got.len() < total {
+            assert std.perf.now_ns() < deadline
+            serve(mut r, mut g, mut events, mut run, block.view_of())?
+            assert pull(local, mut got)?
+        }
+        assert run.delivered == 200 && run.paused > 0
+        let replies = cut(got)?
+        assert replies.len() == 200
+        for reply in replies {
+            assert reply.0 == 5 && reply.1 && reply.2 == block
+        }
+
+        // A reply that comes later, outside a turn.
+        let later = std.bytes.Bytes.new()
+        segments(mut later, std.perf.now_ns(), 5, false, b"\x81\x01")?
+        assert r.send(run.local, later.view_of())?
+        got.clear()
+        while got.len() < later.len() {
+            assert std.perf.now_ns() < deadline
+            serve(mut r, mut g, mut events, mut run, block.view_of())?
+            assert pull(local, mut got)?
+        }
+        assert got.view_of().eq(later.view_of())
+        let drain = r.shutdown(1_000_000_000, mut events)
+        assert drain.forced == 0 && drain.cleanup_failures == 0
+    }
+}

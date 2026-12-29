@@ -1,0 +1,526 @@
+/// Demultiplexer and reply framing for inbound mux connections on a `transport` reactor:
+/// node-to-node peers over TCP and node-to-client programs over a Unix socket. Pure: it opens no
+/// socket and reads no clock. Each call gets the time from the caller.
+///
+/// The first SDU of a connection is one whole `MsgProposeVersions` on protocol 0, and the offer of
+/// the connection's profile answers it. After an acceptance the mini-protocols of the profile get
+/// whole messages, split or joined across SDUs, as their original CBOR bytes. Anything else rejects
+/// the connection.
+///
+/// The reactor needs `max_in` of at least 65,543 bytes (the largest SDU). After each turn, call
+/// [[Ingress.open]] for every `.Accepted` connection (the profile follows
+/// [[transport.Reactor.listener]]), give every event to [[Ingress.event]], finish the connections of
+/// [[Ingress.take_finished]] and drop those of [[Ingress.expired]].
+namespace ingress
+
+/// Payload bytes of one output SDU: the size of the reference socket bearer. The length field
+/// allows 65,535.
+pub const SDU: u64 = 12_288
+
+/// One enabled mini-protocol of a profile.
+@derive(Copy)
+pub struct Protocol {
+    pub number: u16,
+    /// This side started it (duplex node-to-node): the peer's SDUs carry the responder bit.
+    pub ours: bool = false,
+    /// Input of this protocol that may wait for delivery, SDU headers included (the `wire.Inbox`
+    /// limit). It bounds its largest message; keep it above the peer's largest SDU.
+    pub limit: u64,
+}
+
+/// How to serve one kind of connection. The caller selects the versions and the magic.
+pub struct Profile {
+    pub offer: handshake.Offer,
+    pub protocols: Vec<Protocol>,
+}
+
+@derive(Copy)
+pub struct Limits {
+    /// Input of one connection that may wait for delivery, all protocols together, SDU headers
+    /// included.
+    pub conn_bytes: u64 = 4_194_304,
+    /// From [[Ingress.open]] to the accepted handshake, or to the end after a refusal.
+    pub handshake_ns: u64 = 10_000_000_000,
+    /// One unfinished SDU or message, or a paused connection.
+    pub stall_ns: u64 = 30_000_000_000,
+}
+
+/// One whole message. `bytes` are its CBOR bytes as they arrived. They stay valid until the next
+/// call on the ingress: copy what you keep.
+@derive(Copy)
+pub struct Message {
+    pub conn: u64,
+    pub protocol: u16,
+    pub ours: bool,
+    /// The negotiated version, without bit 15.
+    pub version: u16,
+    pub bytes: [u8],
+}
+
+@derive(Copy, Eq)
+pub enum Verdict {
+    Continue,
+    /// Close the connection, for example for a message that the protocol state does not allow.
+    Reject,
+}
+
+/// Why the ingress rejected a connection.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// The first SDU is not one whole proposal on protocol 0, or protocol 0 came again.
+    Handshake,
+    /// An SDU with an empty payload.
+    Framing,
+    /// A protocol or a direction that the profile does not enable.
+    Disabled { protocol: u16, ours: bool },
+    /// Input above a limit: of the protocol or of the connection, or a string or a nesting depth
+    /// (64) above what `wire.Inbox` reads.
+    Overflow { protocol: u16 },
+    /// A message that is not well-formed CBOR.
+    Malformed { protocol: u16 },
+    /// The caller's `deliver` answered `.Reject`.
+    Caller { protocol: u16 },
+}
+
+@derive(Copy)
+priv enum Phase {
+    Proposing,
+    Ready { version: u16, data: handshake.Data },
+    /// A refusal or a version table is on its way. Input is discarded.
+    Closing,
+}
+
+priv struct Channel {
+    spec: Protocol,
+    inbox: wire.Inbox,
+    /// Mirrors what the inbox charges: unfinished bytes plus one header for each SDU.
+    charged: u64 = 0,
+    /// Payload bytes that the inbox holds and has not delivered.
+    buffered: u64 = 0,
+    /// When the unfinished message started, while `buffered > 0`.
+    since: u64 = 0,
+}
+
+/// The SDU whose messages are being delivered. Its payload stays in the reactor's input until each
+/// message is delivered, so the reactor can pause the connection between two of them.
+@derive(Copy)
+priv struct Current {
+    channel: u64,
+    version: u16,
+    /// Payload bytes that are still in the input.
+    left: u64,
+    /// Bytes of the first message that came in earlier SDUs.
+    carried: u64,
+    delivered: bool,
+}
+
+priv struct Conn {
+    id: u64,
+    profile: u64,
+    phase: Phase,
+    channels: Vec<Channel>,
+    /// The sum of `charged`.
+    held: u64,
+    current: Option<Current>,
+    opened: u64,
+    /// When the unfinished SDU started to arrive.
+    sdu_since: Option<u64>,
+    paused_since: Option<u64>,
+    fault: Option<Fault>,
+}
+
+/// The mux state of the connections of one reactor.
+pub struct Ingress {
+    priv profiles: Vec<Profile>,
+    priv limits: Limits,
+    /// Connection id to its place in `conns`.
+    priv index: Map<u64, u64>,
+    priv conns: Vec<Conn>,
+    priv finishing: Vec<u64>,
+    /// The reply of the current message, before it is cut into SDUs.
+    priv reply: std.bytes.Bytes,
+}
+
+/// `profiles[i]` is the profile that [[Ingress.open]] takes by index. Each protocol number is 1 to
+/// 0x7fff, no protocol repeats and each limit holds at least one byte.
+pub fn Ingress.new(move profiles: Vec<Profile>, limits: Limits) -> Ingress
+    requires valid(profiles) && limits.conn_bytes > wire.PREFIX && limits.handshake_ns > 0 && limits.stall_ns > 0
+{
+    Ingress { profiles, limits, index: Map.new(), conns: [], finishing: [], reply: std.bytes.Bytes.new() }
+}
+
+priv fn valid(profiles: [Profile]) -> bool {
+    for profile in profiles {
+        for i in 0..profile.protocols.len() {
+            let spec: Protocol = profile.protocols[i]
+            if spec.number == 0 || spec.number >= 0x8000 || spec.limit <= wire.PREFIX {
+                return false
+            }
+            for j in 0..i {
+                if profile.protocols[j].number == spec.number && profile.protocols[j].ours == spec.ours {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Starts `conn` with `profiles[profile]`. Call it after the turn that reported `.Accepted(conn)`,
+/// or after `adopt`, before the next turn. `false` when `conn` is already open.
+pub fn Ingress.open(mut g: Ingress, conn: u64, profile: u64, now_ns: u64) -> bool
+    requires profile < g.profiles.len()
+{
+    if g.index.contains(conn) {
+        return false
+    }
+    let channels: Vec<Channel> = [Channel { spec, inbox: wire.Inbox.new(spec.limit) } for spec in g.profiles[profile].protocols]
+    g.index.insert(conn, g.conns.len())
+    g.conns.push(Conn {
+        id: conn,
+        profile,
+        phase: .Proposing,
+        channels,
+        held: 0,
+        current: .None,
+        opened: now_ns,
+        sdu_since: .None,
+        paused_since: .None,
+        fault: .None,
+    })
+    true
+}
+
+/// The `on_input` handler of [[transport.Reactor.turn]]. Reads the SDUs of `conn` from `input`,
+/// calls `deliver` once for each whole message and cuts what it appends to its reply into SDUs in
+/// `out`. The reactor pauses the connection between two messages while `out` is full. `.Reject`
+/// closes the connection; [[Ingress.event]] then answers why. A connection without
+/// [[Ingress.open]] is rejected.
+pub fn Ingress.input(
+    mut g: Ingress,
+    conn: u64,
+    input: [u8],
+    mut out: std.bytes.Bytes,
+    now_ns: u64,
+    deliver: (Message, mut std.bytes.Bytes) -> Verdict,
+) -> transport.Step {
+    let .Some(i) = g.index.lookup(conn) else {
+        return .Reject
+    }
+    try {
+        g.read(i, input, mut out, now_ns, deliver)?
+    } catch {
+        fault => {
+            g.conns[i].fault = .Some(fault)
+            .Reject
+        },
+    }
+}
+
+/// Follows the reactor: give it every event of every turn. For a connection that closed, answers
+/// why the ingress rejected it.
+pub fn Ingress.event(mut g: Ingress, event: transport.Event, now_ns: u64) -> Option<Fault> {
+    match event {
+        .Accepted(_) => .None,
+        .Paused(conn) => {
+            if g.index.lookup(conn) is .Some(i) {
+                g.conns[i].paused_since = .Some(now_ns)
+            }
+            .None
+        },
+        .Resumed(conn) => {
+            if g.index.lookup(conn) is .Some(i) {
+                g.conns[i].paused_since = .None
+            }
+            .None
+        },
+        .Closed { conn, .. } => g.forget(conn),
+    }
+}
+
+/// The accepted version of `conn`, without bit 15, and its data.
+pub fn Ingress.negotiated(g: Ingress, conn: u64) -> Option<(u16, handshake.Data)> {
+    let .Some(i) = g.index.lookup(conn) else {
+        return .None
+    }
+    match g.conns[i].phase {
+        .Ready { version, data } => .Some((version, data)),
+        _ => .None,
+    }
+}
+
+/// The connections whose proposal got a refusal or a version table. Close each one with
+/// [[transport.Reactor.finish]], which sends the answer first. The ingress forgets them now.
+pub fn Ingress.take_finished(mut g: Ingress) -> Vec<u64> {
+    let ids = std.mem.replace<Vec<u64>>(mut g.finishing, [])
+    for id in ids {
+        let _ = g.forget(id)
+    }
+    ids
+}
+
+/// The earliest time at which [[Ingress.expired]] answers a connection, for the `turn` timeout.
+pub fn Ingress.deadline(g: Ingress) -> Option<u64> {
+    let best: Option<u64> = .None
+    for conn in g.conns {
+        if conn.deadline(g.limits) is .Some(at) {
+            best = sooner(best, at)
+        }
+    }
+    best
+}
+
+/// The connections past a deadline at `now_ns`. Drop each one with
+/// [[transport.Reactor.drop_conn]]. The ingress forgets them now.
+pub fn Ingress.expired(mut g: Ingress, now_ns: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for conn in g.conns {
+        if conn.deadline(g.limits) is .Some(at) && at <= now_ns {
+            ids.push(conn.id)
+        }
+    }
+    for id in ids {
+        let _ = g.forget(id)
+    }
+    ids
+}
+
+/// Appends `message` to `out` as SDUs of at most `SDU` payload bytes on mini-protocol `protocol`;
+/// `ours` as in [[Protocol]]. For replies that you send later with [[transport.Reactor.send]] or
+/// [[transport.Control.send]].
+pub fn segments(mut out: std.bytes.Bytes, now_ns: u64, protocol: u16, ours: bool, message: [u8])
+    fails { cbor.Error }
+{
+    // The timestamp is the low 32 bits of the monotonic clock in microseconds.
+    let stamp: u32 = ((now_ns / 1000) & 0xffff_ffff).to_u32()
+    let at: u64 = 0
+    while at < message.len() {
+        let stop: u64 = std.num.min(at + SDU, message.len())
+        wire.frame(mut out, stamp, protocol, !ours, message[at..stop])?
+        at = stop
+    }
+}
+
+priv fn Ingress.read(
+    mut g: Ingress,
+    i: u64,
+    input: [u8],
+    mut out: std.bytes.Bytes,
+    now_ns: u64,
+    deliver: (Message, mut std.bytes.Bytes) -> Verdict,
+) -> transport.Step fails { Fault } {
+    if g.conns[i].phase is .Closing {
+        // The answer is on its way; the rest has no use.
+        return .Took(input.len())
+    }
+    if g.conns[i].current is .Some(sdu) {
+        return .Took(g.drain(i, sdu, mut out, now_ns, deliver)?)
+    }
+    let parsed: Result<Option<wire.Segment>, cbor.Error> = try wire.segment(input)
+    let .Ok(found) = parsed else {
+        fail .Framing
+    }
+    let .Some(header) = found else {
+        if g.conns[i].sdu_since is .None {
+            g.conns[i].sdu_since = .Some(now_ns)
+        }
+        return .More
+    }
+    g.conns[i].sdu_since = .None
+    let end: u64 = wire.PREFIX + header.length
+    let payload: [u8] = input[wire.PREFIX..end]
+    let phase: Phase = g.conns[i].phase
+    match phase {
+        .Ready { version, .. } => {
+            let sdu: Current = g.receive(i, header, payload, version, now_ns)?
+            .Took(wire.PREFIX + g.drain(i, sdu, mut out, now_ns, deliver)?)
+        },
+        _ => {
+            g.negotiate(i, header, payload, mut out, now_ns)?
+            .Took(end)
+        },
+    }
+}
+
+/// Answers the proposal, which is the whole payload of a protocol 0 SDU from the initiator.
+priv fn Ingress.negotiate(
+    mut g: Ingress,
+    i: u64,
+    header: wire.Segment,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+    now_ns: u64,
+) fails { Fault } {
+    if header.protocol != 0 || header.responder {
+        fail .Handshake
+    }
+    let profile: u64 = g.conns[i].profile
+    let answer = try g.profiles[profile].offer.respond(payload)
+    let .Ok(response) = move answer else {
+        fail .Handshake
+    }
+    if (try segments(mut out, now_ns, 0, false, response.message.view_of())) is .Err(_) {
+        fail .Framing
+    }
+    match response.outcome {
+        .Accepted { version, data } => g.conns[i].phase = .Ready { version, data },
+        _ => {
+            g.conns[i].phase = .Closing
+            g.finishing.push(g.conns[i].id)
+        },
+    }
+}
+
+/// Gives the payload of one SDU to the inbox of its mini-protocol.
+priv fn Ingress.receive(
+    mut g: Ingress,
+    i: u64,
+    header: wire.Segment,
+    payload: [u8],
+    version: u16,
+    now_ns: u64,
+) -> Current fails { Fault } {
+    let protocol: u16 = header.protocol
+    if protocol == 0 {
+        fail .Handshake
+    }
+    let .Some(c) = g.channel(i, protocol, header.responder) else {
+        fail .Disabled { protocol, ours: header.responder }
+    }
+    let size: u64 = wire.PREFIX + payload.len()
+    if g.conns[i].held + size > g.limits.conn_bytes {
+        fail .Overflow { protocol }
+    }
+    if (try g.conns[i].channels[c].inbox.push(payload)) is .Err(e) {
+        fail inbox_fault(protocol, e)
+    }
+    let carried: u64 = g.conns[i].channels[c].buffered
+    if carried == 0 {
+        g.conns[i].channels[c].since = now_ns
+    }
+    g.conns[i].channels[c].buffered += payload.len()
+    g.conns[i].channels[c].charged += size
+    g.conns[i].held += size
+    Current { channel: c, version, left: payload.len(), carried, delivered: false }
+}
+
+priv fn inbox_fault(protocol: u16, e: cbor.Error) -> Fault {
+    match e.fault {
+        .InputTooLarge { .. } | .DepthLimit { .. } | .ItemLimit { .. } | .StringTooLarge { .. } | .BufferTooLarge { .. } =>
+            .Overflow { protocol },
+        _ => .Malformed { protocol },
+    }
+}
+
+priv fn Ingress.channel(g: Ingress, i: u64, protocol: u16, ours: bool) -> Option<u64> {
+    for c in 0..g.conns[i].channels.len() {
+        let spec: Protocol = g.conns[i].channels[c].spec
+        if spec.number == protocol && spec.ours == ours {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+/// Delivers the next whole message of the SDU `sdu` and answers how many of its payload bytes are
+/// used up.
+priv fn Ingress.drain(
+    mut g: Ingress,
+    i: u64,
+    sdu: Current,
+    mut out: std.bytes.Bytes,
+    now_ns: u64,
+    deliver: (Message, mut std.bytes.Bytes) -> Verdict,
+) -> u64 fails { Fault } {
+    let c: u64 = sdu.channel
+    let spec: Protocol = g.conns[i].channels[c].spec
+    let protocol: u16 = spec.number
+    let next = try {
+        g.conns[i].channels[c].inbox.next()?
+    } catch {
+        e => fail inbox_fault(protocol, e),
+    }
+    let .Some(bytes) = next else {
+        // The rest of the payload starts a message; the inbox holds it.
+        g.end_sdu(i, sdu)
+        return sdu.left
+    }
+    let size: u64 = bytes.len()
+    let used: u64 = size - sdu.carried
+    g.reply.clear()
+    let verdict: Verdict = deliver(Message { conn: g.conns[i].id, protocol, ours: spec.ours, version: sdu.version, bytes }, mut g.reply)
+    if verdict == .Reject {
+        fail .Caller { protocol }
+    }
+    if (try segments(mut out, now_ns, protocol, spec.ours, g.reply.view_of())) is .Err(_) {
+        fail .Framing
+    }
+    g.conns[i].channels[c].buffered -= size
+    // A delivery is progress: what is still unfinished gets a new stall clock.
+    g.conns[i].channels[c].since = now_ns
+    let rest = Current { channel: c, version: sdu.version, left: sdu.left - used, carried: 0, delivered: true }
+    if rest.left > 0 {
+        g.conns[i].current = .Some(rest)
+        return used
+    }
+    // Every byte went into messages: `next` has no more and ends the drain before the next `push`.
+    let _ = try {
+        g.conns[i].channels[c].inbox.next()?
+    } catch {
+        e => fail inbox_fault(protocol, e),
+    }
+    g.end_sdu(i, rest)
+    used
+}
+
+/// Every whole message of the SDU is delivered: updates the charge for the unfinished rest.
+priv fn Ingress.end_sdu(mut g: Ingress, i: u64, sdu: Current) {
+    let c: u64 = sdu.channel
+    if sdu.delivered {
+        let buffered: u64 = g.conns[i].channels[c].buffered
+        let charged: u64 = if buffered == 0 { 0 } else { wire.PREFIX + buffered }
+        g.conns[i].held = g.conns[i].held + charged - g.conns[i].channels[c].charged
+        g.conns[i].channels[c].charged = charged
+    }
+    g.conns[i].current = .None
+}
+
+priv fn Ingress.forget(mut g: Ingress, conn: u64) -> Option<Fault> {
+    let .Some(i) = g.index.remove(conn) else {
+        return .None
+    }
+    let gone = (try g.conns.swap_remove(i)).ok()
+    if i < g.conns.len() {
+        g.index.insert(g.conns[i].id, i)
+    }
+    match gone {
+        .Some(c) => c.fault,
+        .None => .None,
+    }
+}
+
+priv fn Conn.deadline(c: Conn, limits: Limits) -> Option<u64> {
+    let best: Option<u64> = .None
+    if !(c.phase is .Ready { .. }) {
+        best = sooner(best, c.opened.saturating_add(limits.handshake_ns))
+    }
+    if c.sdu_since is .Some(t) {
+        best = sooner(best, t.saturating_add(limits.stall_ns))
+    }
+    if c.paused_since is .Some(t) {
+        best = sooner(best, t.saturating_add(limits.stall_ns))
+    }
+    for channel in c.channels {
+        if channel.buffered > 0 {
+            best = sooner(best, channel.since.saturating_add(limits.stall_ns))
+        }
+    }
+    best
+}
+
+priv fn sooner(best: Option<u64>, at: u64) -> Option<u64> {
+    match best {
+        .Some(b) if b <= at => .Some(b),
+        _ => .Some(at),
+    }
+}

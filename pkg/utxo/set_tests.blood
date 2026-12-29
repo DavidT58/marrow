@@ -1,0 +1,148 @@
+namespace utxo
+
+priv fn key(n: u8) -> transaction.Input { transaction.Input { id: [n; 32], index: 0 } }
+
+priv fn account(network: u8) -> Vec<u8> {
+    let address: [u8; 29] = [7; 29]
+    address[0] = 0x60 | network
+    address.to_vec()
+}
+
+priv fn start() -> Utxo {
+    let genesis = origin.Utxo {
+        outputs: [
+            origin.Output { input: key(1), lovelace: 100, address: account(1), source: .InitialFunds },
+            origin.Output { input: key(2), lovelace: 50, address: account(1), source: .InitialFunds },
+        ],
+        total: 150, max_supply: 200, unapplied_funds: 0,
+    }
+    Utxo.start(move genesis)
+}
+
+priv fn created(n: u8, amount: u64) -> Entry {
+    Entry { input: key(n), cell: Cell.coin_only(account(1), amount) }
+}
+
+test "a later transaction can spend its predecessor, and rollback restores both" {
+    let s = start()
+    let first = s.replace([key(1)], [created(3, 99)])?
+    let second = s.replace([key(2), key(3)], [created(4, 140)])?
+    assert s.total() == 140 && s.len() == 1
+    assert (try s.revert(first.clone())).err() == .Some(Error.StaleUndo)
+    assert s.lookup(key(4))?.output()?.value.coin == 140
+    s.revert(move second)?
+    assert s.total() == 149 && s.lookup(key(3))?.coin == 99
+    s.revert(move first)?
+    assert s.total() == 150 && s.len() == 2 && !s.contains(key(4))
+    assert s.contains(key(1)) && s.contains(key(2))
+}
+
+test "a late failure changes neither the input set nor the supply" {
+    let s = start()
+    assert (try s.replace([key(1), key(3)], [])).err() == .Some(Error.Missing(key(3)))
+    assert (try s.replace([key(1), key(1)], [])).err() == .Some(Error.OutOfOrder)
+    assert (try s.replace([key(1)], [created(2, 99)])).err() == .Some(Error.Duplicate(key(2)))
+    assert (try s.replace([key(1)], [created(3, 100), created(4, std.u64.MAX)])).err() == .Some(Error.Supply)
+    assert s.contains(key(1)) && s.contains(key(2)) && !s.contains(key(3)) && s.total() == 150
+}
+
+priv fn put_input(mut e: cbor.Encoder, n: u8) {
+    e.array(1)
+    e.array(2)
+    e.bytes(key(n).id)
+    e.u64(0)
+}
+
+priv fn put_output(mut e: cbor.Encoder, amount: u64, network: u8) {
+    e.array(2)
+    e.bytes(account(network))
+    e.u64(amount)
+}
+
+priv fn payment(amount: u64, network: u8, total_collateral: Option<u64>) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.map(if total_collateral.is_some() { 7 } else { 4 })
+    e.u64(0)
+    put_input(mut e, 1)
+    e.u64(1)
+    e.array(1)
+    put_output(mut e, amount, network)
+    e.u64(2)
+    e.u64(10)
+    e.u64(3)
+    e.u64(1000)
+    if total_collateral is .Some(declared) {
+        e.u64(13)
+        put_input(mut e, 2)
+        e.u64(16)
+        put_output(mut e, 35, 1)
+        e.u64(17)
+        e.u64(declared)
+    }
+    e.finish()
+}
+
+priv fn context() -> Context {
+    Context { slot: 999, network: .Mainnet, protocol_major: 7, has_redeemers: true, phase2_valid: true }
+}
+
+test "Shelley TTL includes the bound, Allegra excludes it and the network is checked" {
+    let s = start()
+    let ctx = Context { slot: 1000, has_redeemers: false, ..context() }
+    let bytes = payment(90, 1, .None)
+    let allegra = transaction.parse_body(3, bytes)?
+    assert (try check_inputs(s, allegra, ctx)).err() == .Some(Error.BadInterval)
+    let shelley = transaction.parse_body(2, bytes)?
+    let wrong = Context { network: .Testnet, ..ctx }
+    let denied = try {
+        let _ = s.apply(key(3).id, shelley, bytes, wrong, Accounting {})?
+        false
+    } catch { Error.WrongNetwork => true, _ => ? }
+    assert denied && s.contains(key(1))
+    let ok = s.apply(key(3).id, shelley, bytes, ctx, Accounting {})?
+    assert ok.fee == 10 && s.total() == 140 && s.lookup(key(3))?.coin == 90
+}
+
+test "valid scripts spend ordinary inputs, failed scripts spend only collateral and pay the delta" {
+    let s = start()
+    let bytes = payment(90, 1, .Some(15))
+    let body = transaction.parse_body(6, bytes)?
+    let ok = s.apply(key(5).id, body, bytes, context(), Accounting {})?
+    assert ok.fee == 10 && s.total() == 140 && s.contains(key(5)) && s.contains(key(2))
+    let returned = transaction.Input { id: key(5).id, index: 1 }
+    assert !s.contains(key(1)) && !s.contains(returned)
+    s.revert(move ok.undo)?
+    let invalid = Context { phase2_valid: false, ..context() }
+    let result = s.apply(key(5).id, body, bytes, invalid, Accounting {})?
+    assert result.fee == 15 && s.total() == 135 && s.contains(key(1)) && s.lookup(returned)?.coin == 35
+    assert !s.contains(key(2)) && !s.contains(key(5))
+    s.revert(move result.undo)?
+    assert s.total() == 150 && s.contains(key(1)) && s.contains(key(2))
+}
+
+test "invalid scripts cannot excuse an unbalanced body or a false total collateral" {
+    let invalid = Context { phase2_valid: false, ..context() }
+    let s = start()
+    for bytes in [payment(91, 1, .Some(15)), payment(90, 1, .Some(16))] {
+        let body = transaction.parse_body(6, bytes)?
+        let refused = try {
+            let _ = s.apply(key(5).id, body, bytes, invalid, Accounting {})?
+            false
+        } catch {
+            Error.CollateralReturn => body.total_collateral == .Some(16),
+            Error.Unbalanced => body.total_collateral == .Some(15),
+            _ => ?,
+        }
+        assert refused && s.contains(key(1)) && s.contains(key(2)) && s.total() == 150
+    }
+}
+
+test "payments can draw rewards and refundable deposits, but not manufacture a difference" {
+    let s = start()
+    let bytes = payment(101, 1, .None)
+    let body = transaction.parse_body(6, bytes)?
+    let ctx = Context { has_redeemers: false, ..context() }
+    let flow = Accounting { withdrawals: 10, refunds: 3, deposits: 2 }
+    let _ = s.apply(key(6).id, body, bytes, ctx, flow)?
+    assert s.lookup(key(6))?.coin == 101 && s.total() == 151
+}

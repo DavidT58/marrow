@@ -1,0 +1,154 @@
+namespace utxo
+
+/// Each cell owns one output, not the block that contained it. Preserve the original
+/// encoding for size rules, inline data and reference scripts. Keep coin readily
+/// available for stake and supply accounting.
+pub struct Cell {
+    pub kind: u8
+    pub coin: u64
+    priv raw: Vec<u8>
+}
+
+pub fn Cell.bytes(c: Cell) -> [u8] from { c } { c.raw.view_of() }
+
+pub fn Cell.output(c: Cell) -> outputs.Output from { c } fails { cbor.Error } {
+    outputs.parse(c.kind, c.raw)?
+}
+
+/// Store the original Byron address, including its CRC, in the coin-only Shelley
+/// representation. There is no transaction output encoding to keep at genesis.
+pub fn Cell.coin_only(bytes: [u8], coin: u64) -> Cell {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.bytes(bytes)
+    e.u64(coin)
+    Cell { kind: 2, coin, raw: e.finish() }
+}
+
+pub struct Entry {
+    pub input: transaction.Input
+    pub cell: Cell
+}
+
+/// One transaction or era translation. Keep changes with the branch that owns them,
+/// and apply them newest first on rollback.
+pub struct Undo {
+    pub spent: Vec<Entry>
+    pub created: Vec<transaction.Input>
+    priv before: u64
+    priv token: u64
+    priv parent: u64
+}
+
+pub struct Utxo {
+    priv entries: std.BTreeMap<transaction.Input, Cell>
+    priv balance: u64
+    priv maximum: u64
+    priv revision: u64 = 0
+    priv sequence: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Missing(transaction.Input)
+    Duplicate(transaction.Input)
+    OutOfOrder
+    Supply
+    StaleUndo
+    EmptyInputs
+    BadInterval
+    WrongNetwork
+    BootstrapAttributes
+    TooManyOutputs
+    Unbalanced
+    MissingCollateral
+    BadCollateral
+    CollateralReturn
+    SharedReference(transaction.Input)
+}
+
+/// Takes the already-checked and unique set from the origin loader.
+pub fn Utxo.start(move genesis: origin.Utxo) -> Utxo {
+    let entries = std.BTreeMap.new<transaction.Input, Cell>()
+    for entry in move genesis.outputs {
+        entries.insert(entry.input, Cell.coin_only(entry.address, entry.lovelace))
+    }
+    Utxo { entries, balance: genesis.total, maximum: genesis.max_supply }
+}
+
+pub fn Utxo.len(s: Utxo) -> u64 { s.entries.len() }
+pub fn Utxo.total(s: Utxo) -> u64 { s.balance }
+pub fn Utxo.contains(s: Utxo, input: transaction.Input) -> bool { s.entries.contains(input) }
+
+pub fn Utxo.lookup(s: Utxo, input: transaction.Input) -> view Cell from { s } fails { Error } {
+    let .Some(cell) = s.entries.get_view(input) else { fail .Missing(input) }
+    cell
+}
+
+/// Iterate in ascending transaction hash and numeric output index. Borrow the rows,
+/// so that exporting or taking a stake snapshot does not duplicate the UTxO set.
+@inline
+pub fn Utxo.for_each(s: Utxo, f: |transaction.Input, Cell| -> () fails E) fails E {
+    s.entries.for_each(f)?
+}
+
+/// The decoder orders and deduplicates Shelley inputs. Byron callers sort their
+/// inputs after checking the witnesses in the order of the original transaction.
+/// All output keys must be distinct and in ascending order. Check before mutation.
+pub fn Utxo.replace(mut s: Utxo, spent: [transaction.Input], move made: Vec<Entry>) -> Undo fails { Error } {
+    let total = s.balance
+    for i in 0..spent.len() {
+        if i > 0 && spent[i - 1].cmp(spent[i]) != .Less { fail .OutOfOrder }
+        total -= s.lookup(spent[i])?.coin
+    }
+    for i in 0..made.len() {
+        let added = made[i]
+        if i > 0 && made[i - 1].input.cmp(added.input) != .Less { fail .OutOfOrder }
+        if s.contains(added.input) { fail .Duplicate(added.input) }
+        if added.cell.coin > s.maximum - total { fail .Supply }
+        total += added.cell.coin
+    }
+    let removed = Vec.with_capacity<Entry>(spent.len())
+    for input in spent {
+        let .Some(cell) = s.entries.remove(input) else { fail .Missing(input) }
+        removed.push(Entry { input, cell })
+    }
+    let created = Vec.with_capacity<transaction.Input>(made.len())
+    for entry in move made {
+        created.push(entry.input)
+        s.entries.insert(entry.input, move entry.cell)
+    }
+    s.sequence += 1
+    let undo = Undo { spent: removed, created, before: s.balance, token: s.sequence, parent: s.revision }
+    s.revision = s.sequence
+    s.balance = total
+    undo
+}
+
+pub fn Utxo.revert(mut s: Utxo, move undo: Undo) fails { Error } {
+    if s.revision != undo.token { fail .StaleUndo }
+    for key in undo.created { let _ = s.entries.remove(key) }
+    for old in move undo.spent { s.entries.insert(old.input, move old.cell) }
+    s.balance = undo.before
+    s.revision = undo.parent
+}
+
+/// The Byron-to-Shelley translation removes outputs of zero value. At Allegra
+/// unspent AVVM vouchers return to the reserves. The caller credits the difference
+/// between the total before and after the translation.
+pub fn Utxo.translate(mut s: Utxo, to: u8) -> Undo fails { Error, cbor.Error, address.Error }
+    requires to == 2 || to == 3
+{
+    let retired = Vec.new<transaction.Input>()
+    s.entries.for_each { key, cell =>
+        if to == 2 {
+            if cell.coin == 0 { retired.push(key) }
+        } else {
+            let value = cell.output()?
+            if address.parse(cell.kind, value.address)? is .Byron(bootstrap) && bootstrap.kind == .Redeem {
+                retired.push(key)
+            }
+        }
+    }
+    s.replace(retired, [])?
+}

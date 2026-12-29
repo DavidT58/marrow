@@ -1,0 +1,131 @@
+namespace utxo
+
+/// Accounting supplied by the certificate, reward and governance rules. Those rules
+/// must authorize each debit before the transaction can enter the selected ledger.
+@derive(Copy)
+pub struct Accounting {
+    pub withdrawals: u64 = 0
+    pub refunds: u64 = 0
+    pub deposits: u64 = 0
+    pub proposals: u64 = 0
+}
+
+@derive(Copy)
+pub struct Context {
+    pub slot: u64
+    pub network: address.Network
+    pub protocol_major: u64
+    pub has_redeemers: bool
+    pub phase2_valid: bool
+}
+
+pub struct Applied {
+    pub undo: Undo
+    /// For an invalid script transaction, the net coin removed from collateral.
+    pub fee: u64
+}
+
+/// Check the shape, spend interval, network and availability of all three input
+/// sets, including those not consumed when phase 2 fails.
+pub fn check_inputs(s: Utxo, body: transaction.Body, ctx: Context) fails { Error } {
+    if body.inputs.is_empty() { fail .EmptyInputs }
+    if body.network_id is .Some(id) && id != ctx.network.id() { fail .WrongNetwork }
+    if body.invalid_before is .Some(lower) && ctx.slot < lower { fail .BadInterval }
+    if body.invalid_hereafter is .Some(upper) && (ctx.slot > upper || (body.kind > 2 && ctx.slot == upper)) {
+        fail .BadInterval
+    }
+    if body.outputs.len() > 65_536 || (body.collateral_return.is_some() && body.outputs.len() == 65_536) {
+        fail .TooManyOutputs
+    }
+    for key in body.inputs { if !s.contains(key) { fail .Missing(key) } }
+    for key in body.collateral { if !s.contains(key) { fail .Missing(key) } }
+    let next: u64 = 0
+    for key in body.reference_inputs {
+        if !s.contains(key) { fail .Missing(key) }
+        if ctx.protocol_major >= 9 {
+            while next < body.inputs.len() && body.inputs[next].cmp(key) == .Less { next += 1 }
+            if next < body.inputs.len() && body.inputs[next] == key { fail .SharedReference(key) }
+        }
+    }
+}
+
+priv fn read_output(kind: u8, raw: [u8], network: address.Network) -> outputs.Output from { raw }
+    fails { Error, cbor.Error, address.Error } {
+    let parsed = outputs.parse(kind, raw)?
+    let addr = address.parse(kind, parsed.address)?
+    if addr.network() != network { fail .WrongNetwork }
+    if addr is .Byron(bootstrap) && bootstrap.attributes_size() > 64 { fail .BootstrapAttributes }
+    if parsed.script is .Some(script) && script.language == 0 { nativescript.check(kind, script.bytes)? }
+    parsed
+}
+
+priv fn produced(id: [u8; 32], index: u64, kind: u8, coin: u64, raw: [u8]) -> Entry {
+    Entry {
+        input: transaction.Input { id, index: index.to_u16() },
+        cell: Cell { kind, coin, raw: raw.to_vec() },
+    }
+}
+
+/// Check collateral ownership and conservation. Tokens may occur only when the
+/// return gives them all back. Fee limits and collateral percentage are checked
+/// separately, with the active cost parameters.
+priv fn collateral(s: Utxo, body: transaction.Body, returned: Option<outputs.Output>) -> u64
+    fails { Error, cbor.Error, address.Error } {
+    if body.collateral.is_empty() { fail .MissingCollateral }
+    let amounts = outputs.Balance.new()
+    let total: u64 = 0
+    for key in body.collateral {
+        let cell = s.lookup(key)?
+        let output = cell.output()?
+        if !(address.parse(cell.kind, output.address)?.payment() is .Key { .. }) { fail .BadCollateral }
+        amounts.add(output.value)
+        total += output.value.coin
+    }
+    if returned is .Some(output) {
+        if output.value.coin > total { fail .CollateralReturn }
+        amounts.subtract(output.value)
+        total -= output.value.coin
+    }
+    if body.total_collateral is .Some(declared) && declared != total { fail .CollateralReturn }
+    amounts.subtract_coin(total)
+    if !amounts.is_zero() { fail .BadCollateral }
+    total
+}
+
+/// Apply the UTxO effect of one transaction. Both phase-2 branches must pass the
+/// ordinary conservation check. A failed script consumes only collateral, and any
+/// collateral return takes the index after *all* the ordinary outputs.
+pub fn Utxo.apply(mut s: Utxo, id: [u8; 32], body: transaction.Body, raw: [u8], ctx: Context, accounting: Accounting)
+    -> Applied fails { Error, cbor.Error, address.Error } {
+    check_inputs(s, body, ctx)?
+    let balance = outputs.Balance.new()
+    let made = Vec.with_capacity<Entry>(if ctx.phase2_valid { body.outputs.len() } else { 1 })
+    for input in body.inputs { balance.add(s.lookup(input)?.output()?.value) }
+    balance.add_coin(accounting.withdrawals)
+    balance.add_coin(accounting.refunds)
+    balance.subtract_coin(body.fee)
+    balance.subtract_coin(accounting.deposits)
+    balance.subtract_coin(accounting.proposals)
+    balance.subtract_coin(body.donation ?? 0)
+    if body.mint is .Some(span) { balance.mint(outputs.parse_mint(body.kind, span.of(raw))?) }
+    for at in 0..body.outputs.len() {
+        let bytes = body.outputs[at].of(raw)
+        let out = read_output(body.kind, bytes, ctx.network)?
+        balance.subtract(out.value)
+        if ctx.phase2_valid { made.push(produced(id, at, body.kind, out.value.coin, bytes)) }
+    }
+    if !balance.is_zero() { fail .Unbalanced }
+    let returned: Option<outputs.Output> = if body.collateral_return is .Some(span) {
+        let bytes = span.of(raw)
+        let out = read_output(body.kind, bytes, ctx.network)?
+        if !ctx.phase2_valid { made.push(produced(id, body.outputs.len(), body.kind, out.value.coin, bytes)) }
+        .Some(out)
+    } else { .None }
+    let fees = if ctx.has_redeemers { collateral(s, body, returned)? } else { 0u64 }
+    if ctx.phase2_valid {
+        Applied { undo: s.replace(body.inputs, move made)?, fee: body.fee }
+    } else {
+        if !ctx.has_redeemers { fail .MissingCollateral }
+        Applied { undo: s.replace(body.collateral, move made)?, fee: fees }
+    }
+}

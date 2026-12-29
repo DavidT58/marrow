@@ -1,0 +1,278 @@
+// The decoding rules follow cardano-ledger 8af7a3a915a28ddfb091948dadc90b5609376a07: `Mary/Value.hs`,
+// the `TxOut` decoder of each era, `Plutus/Data.hs`, the native and Plutus script decoders, and the
+// containers of `libs/cardano-ledger-binary`. A node decodes a block of an era with a protocol
+// version of that era, so Shelley to Babbage have the rules before version 9 and Conway the rules
+// of versions 9 to 11.
+namespace outputs
+
+// The eras use the numbers of the chain database, as `blocks` does.
+priv const SHELLEY: u8 = 2
+priv const MARY: u8 = 4
+priv const ALONZO: u8 = 5
+priv const BABBAGE: u8 = 6
+priv const CONWAY: u8 = 7
+
+/// Far above the size of a transaction on any network. It bounds the memory that a hostile input
+/// can take.
+pub const MAX_BYTES: u64 = 1_048_576
+
+// The reference refuses a multiasset that does not fit its compact form: 44 bytes for each asset
+// and 28 for each policy, at most 65,535 bytes.
+priv const COMPACT_LIMIT: u64 = 65_535
+
+/// A native asset. The derived order is the ledger's: the policy, then the name as a byte string.
+@derive(Copy, Eq, Ord, Show)
+pub struct AssetId {
+    pub policy: [u8; 28]
+    /// The first `name_len` bytes are the name; the other bytes are zero.
+    pub name: [u8; 32]
+    pub name_len: u8
+}
+
+/// An amount of one asset.
+@derive(Eq, Show)
+pub struct Asset {
+    pub id: AssetId
+    pub quantity: u64
+}
+
+/// A change of the supply of one asset: positive mints, negative burns.
+@derive(Eq, Show)
+pub struct Minted {
+    pub id: AssetId
+    pub quantity: i64
+}
+
+/// Coin and native assets. The assets are in [[AssetId]] order, each once, and none is zero.
+@derive(Eq, Show)
+pub struct Value {
+    pub coin: u64
+    pub assets: Vec<Asset>
+}
+
+/// Reads a value of `kind` (2 Shelley to 7 Conway); `data` must be exactly that value. Before Mary a
+/// value is a coin; from Mary on it can also be `[coin, multiasset]`.
+pub fn parse_value(kind: u8, data: [u8]) -> Value fails { cbor.Error } {
+    if kind < SHELLEY || kind > CONWAY { fail wire.invalid(0) }
+    let d = decoder(data)?
+    let value = read_value(mut d, data, kind)?
+    d.expect_end()?
+    value
+}
+
+/// Reads a mint field of `kind` (4 Mary to 7 Conway); `data` must be exactly its multiasset map.
+/// The changes are in [[AssetId]] order and none is zero. Conway refuses an empty mint.
+pub fn parse_mint(kind: u8, data: [u8]) -> Vec<Minted> fails { cbor.Error } {
+    if kind < MARY || kind > CONWAY { fail wire.invalid(0) }
+    let d = decoder(data)?
+    let entries = read_multiasset(mut d, data, kind, true)?
+    d.expect_end()?
+    if kind == CONWAY && entries.is_empty() { fail wire.invalid(0) }
+    let mint = Vec.with_capacity<Minted>(entries.len())
+    for entry in entries {
+        let magnitude = entry.magnitude.to_i64()
+        let quantity = if entry.negative { -1 - magnitude } else { magnitude }
+        mint.push(Minted { id: entry.id, quantity })
+    }
+    mint
+}
+
+// A signed 128-bit number in two's complement: a sum of fewer than 2^63 amounts always fits.
+@derive(Copy)
+priv struct Total {
+    high: i64
+    low: u64
+}
+
+priv fn Total.add(mut t: Total, amount: u64) {
+    t.low = t.low.wrapping_add(amount)
+    if t.low < amount { t.high += 1 }
+}
+
+priv fn Total.subtract(mut t: Total, amount: u64) {
+    if t.low < amount { t.high -= 1 }
+    t.low = t.low.wrapping_sub(amount)
+}
+
+priv fn Total.is_zero(t: Total) -> bool { t.high == 0 && t.low == 0 }
+
+priv struct Movement {
+    id: AssetId
+    produced: bool
+    amount: u64
+}
+
+/// The difference between what a transaction consumes and what it produces, exact for any 64-bit
+/// amounts. Add what it consumes (spent values, withdrawals, refunds) and its mint, subtract what
+/// it produces (outputs, fee, deposits, donation). It conserves value when [[Balance.is_zero]].
+pub struct Balance {
+    priv coin: Total
+    priv movements: Vec<Movement>
+}
+
+pub fn Balance.new() -> Balance { Balance { coin: Total { high: 0, low: 0 }, movements: [] } }
+
+pub fn Balance.add(mut b: Balance, value: Value) {
+    b.add_coin(value.coin)
+    for asset in value.assets {
+        b.movements.push(Movement { id: asset.id, produced: false, amount: asset.quantity })
+    }
+}
+
+pub fn Balance.subtract(mut b: Balance, value: Value) {
+    b.subtract_coin(value.coin)
+    for asset in value.assets {
+        b.movements.push(Movement { id: asset.id, produced: true, amount: asset.quantity })
+    }
+}
+
+pub fn Balance.add_coin(mut b: Balance, coin: u64) { b.coin.add(coin) }
+
+pub fn Balance.subtract_coin(mut b: Balance, coin: u64) { b.coin.subtract(coin) }
+
+pub fn Balance.mint(mut b: Balance, mint: [Minted]) {
+    for change in mint {
+        let produced = change.quantity < 0
+        let bits = change.quantity.to_u64()
+        let amount = if produced { 0u64.wrapping_sub(bits) } else { bits }
+        b.movements.push(Movement { id: change.id, produced, amount })
+    }
+}
+
+/// Whether the consumed and the produced amounts are equal, for the coin and for each asset.
+pub fn Balance.is_zero(mut b: Balance) -> bool {
+    if !b.coin.is_zero() { return false }
+    b.movements.sort_by { x, y => x.id.cmp(y.id) }
+    let total = Total { high: 0, low: 0 }
+    for i in 0..b.movements.len() {
+        let movement = b.movements[i]
+        if movement.produced { total.subtract(movement.amount) } else { total.add(movement.amount) }
+        // Each asset starts from the zero that the one before it left.
+        let last = i + 1 == b.movements.len() || b.movements[i + 1].id != movement.id
+        if last && !total.is_zero() { return false }
+    }
+    true
+}
+
+priv fn decoder(data: [u8]) -> cbor.Decoder fails { cbor.Error } {
+    // Every item and nesting level takes at least one byte, so the length bounds both.
+    cbor.Decoder.new(data, cbor.Options { max_bytes: MAX_BYTES, max_depth: data.len(), max_items: data.len() })?
+}
+
+// Whether the array or map of `length` entries, `read` of them done, has one more. It consumes the
+// break of an indefinite one.
+priv fn more(mut d: cbor.Decoder, data: [u8], length: Option<u64>, read: u64) -> bool fails { cbor.Error } {
+    if length is .Some(count) { return read < count }
+    if !(d.peek_kind(data)? is .Break) { return true }
+    d.break_code(data)?
+    false
+}
+
+priv fn read_value(mut d: cbor.Decoder, data: [u8], kind: u8) -> Value fails { cbor.Error } {
+    if kind < MARY || !(d.peek_kind(data)? is .Array) {
+        return Value { coin: d.u64(data)?, assets: [] }
+    }
+    // Before protocol 12 the reference looks for the break of an indefinite `[coin, multiasset]`
+    // before it reads the coin, so it refuses every well-formed one.
+    let at = d.at()
+    if d.array(data)? != .Some(2) { fail wire.invalid(at) }
+    let coin = d.u64(data)?
+    let entries = read_multiasset(mut d, data, kind, false)?
+    let assets = Vec.with_capacity<Asset>(entries.len())
+    for entry in entries { assets.push(Asset { id: entry.id, quantity: entry.magnitude }) }
+    Value { coin, assets }
+}
+
+// An entry of a multiasset map. Its amount is `magnitude`, or `-1 - magnitude` when `negative`.
+priv struct Entry {
+    id: AssetId
+    negative: bool
+    magnitude: u64
+}
+
+// A policy of a multiasset map, with its entries `written[first..end]`. The derived order keeps the
+// repeats of a policy in the order of the map.
+@derive(Copy, Eq, Ord)
+priv struct Policy {
+    hash: [u8; 28]
+    first: u64
+    end: u64
+}
+
+// The entries of a multiasset map in asset order, without repeats, empty policies or zeros. Conway
+// refuses each of those; the decoders before it keep the last of a repeated key and drop the other
+// two. `signed` reads the amounts of a mint.
+priv fn read_multiasset(
+    mut d: cbor.Decoder, data: [u8], kind: u8, signed: bool,
+) -> Vec<Entry> fails { cbor.Error } {
+    let strict = kind >= CONWAY
+    let start = d.at()
+    let entries: Vec<Entry> = []
+    let policies: Vec<Policy> = []
+    let length = d.map(data)?
+    while more(mut d, data, length, policies.len())? {
+        let at = d.at()
+        let hash = d.bytes_slice(data)?
+        if hash.len() != 28 { fail wire.invalid(at) }
+        let policy: [u8; 28] = [0; 28]
+        for i in 0..28u64 { policy[i] = hash[i] }
+        let names = d.map(data)?
+        let first = entries.len()
+        let read: u64 = 0
+        while more(mut d, data, names, read)? {
+            entries.push(read_entry(mut d, data, policy, signed)?)
+            read += 1
+        }
+        if strict && read == 0 { fail wire.invalid(at) }
+        policies.push(Policy { hash: policy, first, end: entries.len() })
+    }
+
+    // A repeated policy replaces the whole map of the earlier one: set its amounts to zero, and
+    // they are dropped below with the other zeros.
+    policies.sort()
+    for i in 1..policies.len() {
+        if policies[i].hash == policies[i - 1].hash {
+            if strict { fail cbor.Error { at: start, fault: .DuplicateMapKey } }
+            for j in policies[i - 1].first..policies[i - 1].end {
+                entries[j].negative = false
+                entries[j].magnitude = 0
+            }
+        }
+    }
+    // The sort keeps equal assets in the order of the map, so the last of a repeated asset stays.
+    entries.sort_by { a, b => a.id.cmp(b.id) }
+    let kept: u64 = 0
+    let kept_policies: u64 = 0
+    for i in 0..entries.len() {
+        if i + 1 < entries.len() && entries[i + 1].id == entries[i].id {
+            if strict { fail cbor.Error { at: start, fault: .DuplicateMapKey } }
+        } else if !entries[i].negative && entries[i].magnitude == 0 {
+            if strict { fail wire.invalid(start) }
+        } else {
+            if kept == 0 || entries[kept - 1].id.policy != entries[i].id.policy { kept_policies += 1 }
+            entries.swap(kept, i)
+            kept += 1
+        }
+    }
+    entries.truncate(kept)
+    if 44 * kept + 28 * kept_policies > COMPACT_LIMIT { fail wire.invalid(start) }
+    entries
+}
+
+priv fn read_entry(
+    mut d: cbor.Decoder, data: [u8], policy: [u8; 28], signed: bool,
+) -> Entry fails { cbor.Error } {
+    let at = d.at()
+    let bytes = d.bytes_slice(data)?
+    if bytes.len() > 32 { fail wire.invalid(at) }
+    let name: [u8; 32] = [0; 32]
+    for i in 0..bytes.len() { name[i] = bytes[i] }
+    let id = AssetId { policy, name, name_len: bytes.len().to_u8() }
+    if !signed { return Entry { id, negative: false, magnitude: d.u64(data)? } }
+    // A mint amount is an Int64 written in major type 0 or 1.
+    let at = d.at()
+    let negative = d.peek_kind(data)? is .Negative
+    let magnitude = if negative { d.neg(data)? } else { d.u64(data)? }
+    if magnitude > std.i64.MAX.to_u64() { fail cbor.Error { at, fault: .IntegerOverflow } }
+    Entry { id, negative, magnitude }
+}

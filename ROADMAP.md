@@ -1,0 +1,144 @@
+# Marrow implementation roadmap
+
+**Current stage: M0, not started.** These are acceptance criteria, not results. Set dates only after the feasibility tests. A milestone passes on evidence from a named revision, not on the number of completed tasks.
+
+The first useful demo is a restartable Vector testnet follower. The first release is a six-network relay. Do not put a follower in a relay pool.
+
+## Build order
+
+| Stage | Deliverable | Required evidence |
+| --- | --- | --- |
+| M0 | Blood and native library proof | Reproducible inputs, real header and script checks, bounded shutdown and durable restart |
+| M1 | Profile loader and byte codecs | Six distinct profiles, exact wire fixtures, correct refusal of wrong inputs |
+| M2 | Outbound follower and block store | Cross the first Vector Shelley boundary, stop and resume at the right point |
+| M3 | Full ledger replay | Reference results at historical transitions, on invalid inputs and at the fixed tip of every chain |
+| M4 | Bidirectional relay and fork choice | Stock downstream sync, competing producers, rollback and recovery under load |
+| M5 | Mempool, node socket and operator compatibility | Unmodified clients and launch configurations pass in both modes |
+| M6 | Relay v1.0 | All six networks pass correctness, recovery and sync speed gates |
+| A1–A2 | Built-in Ogmios, then Blockfrost | Endpoint coverage, state agreement and API speed gates |
+| P1–P2 | Test forging, then a Vector producer | Independent acceptance, safe key handover and separate production approval |
+
+M0 and M1 can share fixtures. Start the reference runs as soon as the profiles are pinned. Build the replay engine and network follower against the same block input. Join them before testing fork choice. After M6, P1 can run alongside A1–A2. P2 requires **both** API stages and P1.
+
+## First work queue
+
+Keep each change small enough to review in isolation. The first two changes unblock most of the rest.
+
+| Order | Change | Observable result |
+| --- | --- | --- |
+| 1 | Pin the Linux x86-64 build. Set up the Blood workspace, dependency lock, native build recipe and test runner. | A clean environment builds offline after fetching verified inputs. A second environment without a compiler runs the artifact. Record its native dependencies. |
+| 2 | Make a public fixture manifest for the [six profiles](DESIGN.md#network-profiles). Record source revisions, hashes, CLI and client versions, and a reference capture procedure. | A second operator can reproduce one accepted and one rejected case per profile. No credentials, private topology or whole chain database in git. |
+| 3 | Exercise a real C call with a binary buffer, failure return and cleanup. Check VRF and KES verification on a reference header. | The reference header passes. A changed header fails. The optimized executable and the instrumented native test agree. |
+| 4 | Bind one [non-Haskell script evaluator](DESIGN.md#native-boundaries). Run a real script at its allowed budget and below it. | Result and CPU/memory use match the reference. A budget failure, missing model and interrupted evaluation give distinct outcomes. |
+| 5 | Prove transport and task cancellation on TCP and Unix sockets. | Partial frames, backpressure, EOF and an idle peer do not stop another peer. Shutdown meets a declared deadline. No descriptor leak. The process can rebind the socket. |
+| 6 | Prove the durable write path with a short block sequence and an alternate branch. | Stop at each write boundary. Reopen at the old or new complete point. Recover after a failed sync or full disk. Reject a database for a different network. |
+| 7 | Connect one private stock node. Follow ChainSync with BlockFetch and save the original bytes. | Verify the first range against the reference. Resume at an intersection after restart. Refuse a wrong network without advancing the store. |
+
+Items 1–6 form the feasibility review. Do not substitute a mock for a missing native function. If a toolchain or library fails, keep a minimal reproducer. Fix the problem or report it upstream and wait for a tested fix. Do not change languages, bypass a check or ship a Haskell fallback.
+
+## Relay implementation
+
+### M1 — Network identity and codecs
+
+- Parse the reference configuration formats. Resolve genesis paths relative to their configuration file. Validate the file set against a separate, pinned profile manifest.
+- Implement bounded CBOR decoding and encoding. Retain the original bytes for header and transaction hashes, witnesses and retransmission. Separate disk, peer and local-client formats.
+- Test the [Ouroboros message schemas](https://github.com/IntersectMBO/ouroboros-network/tree/f4bf3dd066553e48695800a4df0c5b0870060400/cardano-diffusion/protocols/cddl) and [reference byte fixtures](https://github.com/IntersectMBO/ouroboros-consensus/tree/88ae3dbc203891130b77247d9efd0f5606da1533/ouroboros-consensus-cardano/golden). Add protocol traces for each negotiated version. A schema match alone does not prove a correct session.
+- Swap two profiles with the same magic. Change a genesis newline, a topology mode and an era override separately. Require a specific error or the correct profile behavior in each case.
+
+### M2 — First end-to-end follower
+
+1. Run the handshake, mux, KeepAlive, ChainSync and BlockFetch on a private chain. Bound the bytes in flight. Test an unavailable range, a disconnect during a block and a rollback during a request.
+2. Fetch Vector testnet history from origin through slot **43,200**. Save and reopen the chain. Compare the first Shelley header and parent with the stock node. Repeat on Vector mainnet through slot **86,412**. These [two historical cases](https://github.com/blinklabs-io/dingo/pull/8168) catch a wrong mainnet rule.
+3. Import plain immutable block history from a stopped copy of each reference store into a fresh Marrow store. Compare the bytes with peer input. Test truncated and missing chunks. Treat all imported blocks as unvalidated until M3 checks them.
+
+A follower can report downloaded progress. It must not report ledger readiness, serve an unvalidated chain or accept transactions.
+
+### M3 — Implement the ledger in testable slices
+
+| Slice | Implement | Compare at a fixed block hash |
+| --- | --- | --- |
+| Byron | Genesis balances, delegation, boundary blocks, header and transaction rules | Initial supply, spent outputs and translation into Shelley |
+| Shelley to Mary | TPraos, staking, pools, rewards, epoch snapshots, native scripts, time bounds and multi-asset values | Epoch transitions, stake distributions, rewards, nonces and value conservation |
+| Alonzo and Babbage | Phase 1 and 2 validation, collateral, invalid-script branch, reference inputs and scripts, inline datums, transition to Praos | Per-redeemer execution units, failure class, consumed inputs and resulting outputs |
+| Conway and later active rules | Governance, votes, deposits, committee state, protocol updates and script semantics | Enacted parameters, governance state, treasury, reserves and script outcomes |
+
+Replay the actual activation sequence of each network. Include zero-length eras and multiple transitions at one boundary. Test Prime testnet's first reward rounds and Prime mainnet's Mary–Alonzo–Babbage boundary. Apply changes of protocol version within an era too.
+
+Use [ledger specifications and codecs](https://github.com/IntersectMBO/cardano-ledger), the [executable specification examples](https://github.com/IntersectMBO/formal-ledger-specifications/tree/15b60af624de190ad6c27841377a31dd227d0ec6/conformance-example), [Plutus vectors](https://github.com/IntersectMBO/plutus/blob/261766ad1d582bce8c86bad1af7a3b0e5355b21c/plutus-conformance/README.md) and [node diversity scenarios](https://github.com/pragma-org/node-diversity-conformance/tree/03e2ce3a189f702796518987c33a61c91f1c03f5/scenarios). Supplement them with historical budgets and failures. Valid blocks alone cannot prove rejection behavior.
+
+**Exit:** replay each chain from genesis to a pinned block. Compare normalized state at each transition, at selected epochs and at the end. Include a sorted digest of the entire UTxO set and a way to locate the first different entry. Stop on an unexplained difference. Never repair it with a block-specific exception.
+
+### M4 — Relay and fork choice
+
+- Add inbound peers, peer selection, discovery, negotiated sharing, range serving, pipelining and the configured bootstrap mode. Switch between bulk and near-tip scheduling. Run from origin with a stock node connected **only** to Marrow downstream. Compare both against a separate reference node.
+- Use two and three independent stock producers in a private network. Force same-slot competitors, delayed bodies, a better candidate while an earlier one is in flight, and a header during a ledger commit. Reorder arrival and completion independently. Include an invalid preferred body and a peer that goes silent.
+- Exercise forks at the rollback limit and one block beyond it. Interrupt a switch at each durable boundary. Compare the winner, ledger, nonce, stake and subsequent client stream after recovery. Check for a lost candidate without waiting for another block to trigger selection.
+- Disconnect peers individually, then all at once. Check recovery on reconnect, catch-up after a long stop, and service to a slow downstream. A slow consumer must not block other peers.
+
+**Exit:** no lasting split, lost valid candidate, invalid adoption or state mismatch. Record the time to select and propagate each winner against the stock control. Require a bounded response even if no further block arrives.
+
+### M5 — Transactions, socket and launch modes
+
+Prove admission and revalidation with valid, expired, duplicate, conflicting, dependent and over-budget transactions. Include concurrent block arrival, rollback and a full mempool. Send in both peer directions. A private stock producer must include a valid payment that reached it only through Marrow. Never submit a test payment on mainnet.
+
+Apply the [operator contract](DESIGN.md#operator-contract) to both launch modes. Start the original clients, not just a Marrow test client. Check tip, era history, slot conversion, parameters, UTxOs, stake, rewards, governance where active, chain rollbacks, mempool snapshots, evaluation and submission. Exercise each declared query version, including error replies. Keep a reader open while the tip changes. Restart both sides independently.
+
+**Exit:** the same launch files work after the approved image or binary and volume change. The selected clients, readiness checks and monitoring rules work without edits. Publish the tested versions and exclusions. Do not mark a whole db-sync stack compatible.
+
+### M6 — Release the relay
+
+For each network, freeze the candidate and reference versions. Recheck the active era and supported wire versions. If a target has changed, update the implementation and repeat affected tests. Retain the older fixtures.
+
+Require M1–M5, the sync gates below and an upgrade and rollback rehearsal. Repeat the release build on a clean host. Publish the binary, container digest, checksums, dependency versions, supported configuration matrix, benchmark inputs and results. Include the migration and recovery procedure. **A failed gate holds v1.0.**
+
+## Performance gates
+
+### Genesis sync
+
+Use identical, independently hosted, high-capacity peers serving a frozen chain. Start each candidate with an empty volume. Time from process start until the selected end block is durable, local state is queryable and a downstream can fetch it. Record the time of each event. Use a controlled clock or fixed-end readiness test so an old capture does not look like a stalled live node.
+
+Compare against the faster **eligible** result from the pinned `cardano-node` and Dingo releases. Match the profile, validation work, topology policy, index duties, CPU, memory, storage, cache state, link limits and end `(slot, hash)`. Verify final state and work by era. For [Dingo](https://github.com/blinklabs-io/dingo/blob/v0.103.3/internal/config/config.go#L2594-L2608), require historical and strict UTxO validation, no tip intersection and no Mithril. Publish both controls. Explain exclusions. With no comparable control the gate is unproven.
+
+| Workload | Required elapsed time versus the faster control |
+| --- | --- |
+| Vector mainnet peer sync | At most two thirds (1.5× rate). Aim for half (2×). |
+| Each other v1.0 network | No slower |
+
+Alternate run order. Compare medians of repeated clean runs and publish the spread. Check that the peers have spare capacity. Record CPU time, peak memory, bytes written, validation counts, queue stalls and restarts. Report ordinary network sync, outage recovery, local replay and any future snapshot restore separately. None can replace this test.
+
+### Data APIs
+
+Use the same Vector mainnet data, point, hardware, payloads, connection reuse and concurrency against pinned Dingo. Run each API separately. Freeze the request mix before tuning. Include both a stationary point and a moving tip with rollbacks. Compare response values and errors with the applicable specification and the ledger, not just with Dingo.
+
+| Workload | Examples | p95 latency | Sustained correct responses per second |
+| --- | --- | ---: | ---: |
+| Common reads | Tip, parameters, one output, small address, transaction by hash | ≤ 80% of Dingo | ≥ 120% of Dingo |
+| Large reads | Whole UTxO set, busy addresses, long paged histories, pool blocks | ≤ 80% of Dingo | ≥ 120% of Dingo |
+
+Compare latency at the same offered load and throughput at the same latency and error limits. No p99 regression in either workload. No regression in relay propagation under load. Report CPU per correct response, index delay and individual slow endpoints. Wrong, stale or failed answers never count as fast successes. If Dingo lacks a route or returns incorrect data, publish that separately. Do not claim a speed ratio for it.
+
+## After relay parity
+
+### A1 — Ogmios
+
+Implement the [v7 contract](https://github.com/CardanoSolutions/ogmios/releases/tag/v7.0.0) over HTTP and WebSocket. Start with Vector tip, parameters, UTxOs and acquired state. Add chain sync, mempool, evaluation, submit, health and the remaining on-chain queries. Test real clients, session release, errors and rollback during a queued read. Publish a method matrix and pass both performance workloads.
+
+### A2 — Blockfrost
+
+Implement the [v0 on-chain routes](https://github.com/blockfrost/openapi/releases/tag/v0.1.93) under `/api/v0`. Start with blocks, transactions, addresses, assets and submit. Add accounts, pools, scripts, datums, epochs, governance, mempool and all remaining chain-derived routes. Check status codes, missing objects, units, field presence, ordering, pagination and counts. Rebuild the index from retained history while the relay runs. Compare with a clean build after rollbacks. Pass both speed workloads. Exclude hosted services such as IPFS and billing.
+
+### P1 — Prove forging without production authority
+
+After M6, compare leader decisions and candidate bodies without broadcasting. Use disposable identities on a private network. Have independent stock nodes validate and extend Marrow blocks. Test missed deadlines, clock drift, changing epochs, conflicting requests, process stops, lost signer state, key rotation and failover. Repeat on Vector testnet with its own credentials. Require an independent review of consensus, signing, isolation and recovery.
+
+### P2 — Qualify one Vector producer
+
+Require A1, A2, P1 and the [producer safeguards](DESIGN.md#producer-safety). Review the evidence before a separate operator decision. Prove the old signer cannot act before enabling its replacement. Start with one producer. Observe acceptance, propagation, missed slots and competing blocks. Stop on uncertainty. Qualify each further network separately.
+
+## Deployment is a separate decision
+
+Before the first Vector mainnet relay switch, follow the live chain without serving production traffic for **at least seven days and three epoch changes**. Compare common points with an independent stock node. Rehearse peer loss, restart and rollback in isolation. Resolve every unexpected difference. Keep a stock relay as the second path. Move one relay at a time only with operator approval.
+
+If the candidate stalls, disagrees with the reference or misses its timing limits, remove it from service. Restore the stock binary and untouched volume. Check catch-up and peer health before resuming traffic. For a producer, fence the signer first. Never start the old producer merely because the new one stopped answering.
+
+Later work includes db-sync certification, verified fast bootstrap and Linux arm64. Each needs its own evidence. None changes the v1.0 genesis requirement.

@@ -1,0 +1,393 @@
+/// Ouroboros handshake (mini-protocol 0): version negotiation for both sides. Pure: one complete
+/// message in, at most one message out. The caller owns the bearer and the 10 s state limits.
+///
+/// Reference: ouroboros-network f4bf3dd066553e48695800a4df0c5b0870060400, the handshake
+/// `Codec.hs`, `Client.hs`, `Server.hs`, the `NodeToNode` and `NodeToClient` `Version.hs`, and
+/// `cardano-diffusion/protocols/cddl/specs/handshake-node-to-*.cddl`. Node 10.1.4 already offers
+/// node-to-node 14, so version 13 is not needed.
+///
+/// Stricter than the reference: all version keys are unsigned integers that ascend (it checks only
+/// the versions that it knows), no item has indefinite length (it tolerates one inside data of
+/// unknown versions), a refusal reason has its exact length, and a query is answered with a table
+/// or a refusal only. An incomplete message fails with `UnexpectedEof`.
+namespace handshake
+
+/// The reference byte limit for a handshake message.
+pub const MAX_MESSAGE: u64 = 5760
+
+priv const PROPOSE: u64 = 0
+priv const ACCEPT: u64 = 1
+priv const REFUSE: u64 = 2
+priv const TABLE: u64 = 3
+// Node-to-client version numbers carry bit 15 on the wire.
+priv const LOCAL_BIT: u64 = 0x8000
+// The versions whose data this package encodes. An offer claims only the ones that it lists.
+priv const PEER_FIRST: u16 = 14
+priv const PEER_LAST: u16 = 15
+priv const LOCAL_FIRST: u16 = 16
+priv const LOCAL_LAST: u16 = 23
+
+/// Why the offer or the peer's answer is unusable. The connection cannot continue.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The version list is empty, not strictly ascending, or names a version without a codec.
+    Versions
+    /// The peer accepted a version that the offer does not list. `version` is the wire number.
+    NotOffered { version: u64 }
+    /// The data of an accepted or listed version does not decode.
+    BadData { version: u16 }
+    /// The peer accepted with another network magic.
+    Magic { theirs: u32 }
+    /// A version table without a query, or an acceptance of a query.
+    Unexpected
+}
+
+/// Version data. A local connection has no diffusion mode and no peer sharing: both are `false`.
+@derive(Copy, Eq, Show)
+pub struct Data {
+    pub magic: u32
+    pub initiator_only: bool = false
+    pub peer_sharing: bool = false
+    pub query: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Entry {
+    pub version: u16
+    pub data: Data
+}
+
+/// Why a proposal was refused. Versions are wire numbers (local ones include bit 15).
+@derive(Eq, Show)
+pub enum Refusal {
+    VersionMismatch { versions: Vec<u64> }
+    Decode { version: u64, message: str }
+    Refused { version: u64, message: str }
+}
+
+/// The decision of a server. Only `Accepted` keeps the connection open.
+@derive(Eq, Show)
+pub enum Outcome {
+    Accepted { version: u16, data: Data }
+    Queried
+    Refused { refusal: Refusal }
+}
+
+/// The message that a server must send, and the decision that it carries.
+@derive(Show)
+pub struct Response {
+    pub message: Vec<u8>
+    pub outcome: Outcome
+}
+
+/// What a client learns from the reply. Only `Accepted` keeps the connection open.
+@derive(Eq, Show)
+pub enum Reply {
+    Accepted { version: u16, data: Data }
+    Table { entries: Vec<Entry> }
+    Refused { refusal: Refusal }
+}
+
+@derive(Copy)
+priv enum Suite {
+    Peer
+    Local
+}
+
+/// Exactly the listed versions, with one data record for all of them. Peer sharing is not
+/// implemented, so the offer always declares it disabled.
+pub struct Offer {
+    priv suite: Suite
+    priv versions: Vec<u16>
+    priv magic: u32
+    priv initiator_only: bool
+}
+
+/// Node-to-node. `versions` is an ascending selection of 14 and 15.
+pub fn Offer.peer(move versions: Vec<u16>, magic: u32, initiator_only: bool) -> Offer fails { Error } {
+    check_versions(versions, PEER_FIRST, PEER_LAST)?
+    Offer { suite: .Peer, versions, magic, initiator_only }
+}
+
+/// Node-to-client. `versions` is an ascending selection of 16 to 23, without bit 15.
+pub fn Offer.local(move versions: Vec<u16>, magic: u32) -> Offer fails { Error } {
+    check_versions(versions, LOCAL_FIRST, LOCAL_LAST)?
+    Offer { suite: .Local, versions, magic, initiator_only: false }
+}
+
+/// The client's `MsgProposeVersions`. With `query`, the server answers with its version table
+/// and the connection ends.
+pub fn Offer.propose(offer: Offer, query: bool) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(PROPOSE)
+    offer.put_table(mut e, query)
+    e.finish()
+}
+
+/// Checks the server's answer to `propose(query)`. A proposal in place of a reply (TCP
+/// simultaneous open) is negotiated like a server does, without an answer.
+pub fn Offer.verify(offer: Offer, query: bool, reply: [u8]) -> Reply fails { cbor.Error, Error } {
+    let d = open(reply)?
+    let (tag, len) = head(mut d, reply)?
+    let result: Reply = match (tag, len) {
+        (PROPOSE, 2) => match move offer.negotiate(query, mut d, reply)? {
+            .Agreed { version, data } => .Accepted { version, data },
+            .Rejected { refusal } => .Refused { refusal },
+        },
+        (ACCEPT, 3) => offer.read_accept(query, mut d, reply)?,
+        (REFUSE, 2) => .Refused { refusal: read_refusal(mut d, reply)? },
+        (TABLE, 2) => {
+            if !query { fail Error.Unexpected }
+            .Table { entries: offer.read_entries(mut d, reply)? }
+        },
+        _ => fail wire.invalid(0),
+    }
+    d.expect_end()?
+    result
+}
+
+/// Decides on a client's proposal. A failure means a malformed message: close without an answer.
+pub fn Offer.respond(offer: Offer, proposal: [u8]) -> Response fails { cbor.Error } {
+    let d = open(proposal)?
+    let (tag, len) = head(mut d, proposal)?
+    if tag != PROPOSE || len != 2 { fail wire.invalid(0) }
+    // A server does not ask for a table itself, so only the client's query flag counts.
+    let choice = offer.negotiate(false, mut d, proposal)?
+    d.expect_end()?
+    let e = cbor.Encoder.new()
+    let outcome: Outcome = match move choice {
+        .Rejected { refusal } => {
+            put_refusal(mut e, refusal)
+            .Refused { refusal }
+        },
+        .Agreed { version, data } => {
+            if data.query {
+                e.array(2)
+                e.u64(TABLE)
+                offer.put_table(mut e, false)
+                .Queried
+            } else {
+                e.array(3)
+                e.u64(ACCEPT)
+                e.u64(offer.number(version))
+                offer.put_data(mut e, data)
+                .Accepted { version, data }
+            }
+        },
+    }
+    Response { message: e.finish(), outcome }
+}
+
+priv enum Choice {
+    Agreed { version: u16, data: Data }
+    Rejected { refusal: Refusal }
+}
+
+/// The reference `acceptOrRefuse`: the highest version in both tables, then its data, then the
+/// magic. `d` is at the peer's version table.
+priv fn Offer.negotiate(offer: Offer, query: bool, mut d: cbor.Decoder, data: [u8]) -> Choice fails { cbor.Error } {
+    let at = d.at()
+    let .Some(count) = d.map(data)? else { fail wire.invalid(at) }
+    let last: Option<u64> = .None
+    let best: Option<(u16, cbor.Decoder)> = .None
+    for _ in 0..count {
+        let number = next_key(mut d, data, mut last)?
+        let value = d
+        d.skip(data)?
+        if offer.listed(number) is .Some(version) { best = .Some((version, value)) }
+    }
+    let .Some((version, value)) = best else {
+        let versions: Vec<u64> = [offer.number(v) for v in offer.versions]
+        return .Rejected { refusal: .VersionMismatch { versions } }
+    }
+    let number = offer.number(version)
+    let .Some(theirs) = (try offer.read_data(mut value, data)).ok() else {
+        return .Rejected { refusal: .Decode { version: number, message: "version data does not decode" } }
+    }
+    if theirs.magic != offer.magic {
+        let message = "version data mismatch: network magic ${offer.magic} /= ${theirs.magic}"
+        return .Rejected { refusal: .Refused { version: number, message } }
+    }
+    .Agreed { version, data: offer.agree(query, theirs) }
+}
+
+priv fn Offer.read_accept(offer: Offer, query: bool, mut d: cbor.Decoder, data: [u8]) -> Reply fails { cbor.Error, Error } {
+    let number = d.u64(data)?
+    let .Some(version) = offer.listed(number) else { fail Error.NotOffered { version: number } }
+    let value = d
+    d.skip(data)?
+    let .Some(theirs) = (try offer.read_data(mut value, data)).ok() else { fail Error.BadData { version } }
+    if query { fail Error.Unexpected }
+    if theirs.magic != offer.magic { fail Error.Magic { theirs: theirs.magic } }
+    .Accepted { version, data: offer.agree(false, theirs) }
+}
+
+/// The table of a query reply. Versions without a codec are skipped, as the reference does.
+priv fn Offer.read_entries(offer: Offer, mut d: cbor.Decoder, data: [u8]) -> Vec<Entry> fails { cbor.Error, Error } {
+    let at = d.at()
+    let .Some(count) = d.map(data)? else { fail wire.invalid(at) }
+    let last: Option<u64> = .None
+    let entries: Vec<Entry> = []
+    for _ in 0..count {
+        let number = next_key(mut d, data, mut last)?
+        let value = d
+        d.skip(data)?
+        if offer.known(number) is .Some(version) {
+            let .Some(theirs) = (try offer.read_data(mut value, data)).ok() else { fail Error.BadData { version } }
+            entries.push(Entry { version, data: theirs })
+        }
+    }
+    entries
+}
+
+/// The reference `acceptableVersion` of two data records with equal magic. This offer never
+/// shares peers, so the agreement does not either.
+priv fn Offer.agree(offer: Offer, query: bool, theirs: Data) -> Data {
+    Data {
+        magic: offer.magic,
+        initiator_only: offer.initiator_only || theirs.initiator_only,
+        query: query || theirs.query,
+    }
+}
+
+priv fn Offer.number(offer: Offer, version: u16) -> u64 {
+    match offer.suite {
+        .Peer => version.to_u64(),
+        .Local => version.to_u64() | LOCAL_BIT,
+    }
+}
+
+/// The offered version with wire number `number`.
+priv fn Offer.listed(offer: Offer, number: u64) -> Option<u16> {
+    for version in offer.versions {
+        if offer.number(version) == number { return .Some(version) }
+    }
+    .None
+}
+
+/// The version with wire number `number` that has a data codec here, offered or not.
+priv fn Offer.known(offer: Offer, number: u64) -> Option<u16> {
+    let (first, last): (u16, u16) = match offer.suite {
+        .Peer => (PEER_FIRST, PEER_LAST),
+        .Local => (LOCAL_FIRST, LOCAL_LAST),
+    }
+    for version in first..=last {
+        if offer.number(version) == number { return .Some(version) }
+    }
+    .None
+}
+
+priv fn Offer.put_table(offer: Offer, mut e: cbor.Encoder, query: bool) {
+    let data = Data { magic: offer.magic, initiator_only: offer.initiator_only, query }
+    e.map(offer.versions.len())
+    for version in offer.versions {
+        e.u64(offer.number(version))
+        offer.put_data(mut e, data)
+    }
+}
+
+/// Node-to-node `[magic, initiatorOnly, peerSharing, query]`, node-to-client `[magic, query]`.
+priv fn Offer.put_data(offer: Offer, mut e: cbor.Encoder, data: Data) {
+    e.array(if offer.suite is .Peer { 4 } else { 2 })
+    e.u64(data.magic.to_u64())
+    if offer.suite is .Peer {
+        e.bool(data.initiator_only)
+        e.u64(if data.peer_sharing { 1 } else { 0 })
+    }
+    e.bool(data.query)
+}
+
+priv fn Offer.read_data(offer: Offer, mut d: cbor.Decoder, data: [u8]) -> Data fails { cbor.Error } {
+    let at = d.at()
+    let fields: u64 = if offer.suite is .Peer { 4 } else { 2 }
+    if d.array(data)? != .Some(fields) { fail wire.invalid(at) }
+    let magic = d.u64(data)?
+    if magic > 0xffff_ffff { fail wire.invalid(at) }
+    let initiator_only = false
+    let sharing: u64 = 0
+    if offer.suite is .Peer {
+        initiator_only = d.bool(data)?
+        sharing = d.u64(data)?
+        if sharing > 1 { fail wire.invalid(at) }
+    }
+    Data { magic: magic.to_u32(), initiator_only, peer_sharing: sharing == 1, query: d.bool(data)? }
+}
+
+priv fn check_versions(versions: [u16], first: u16, last: u16) fails { Error } {
+    if versions.is_empty() { fail Error.Versions }
+    let below = first - 1
+    for version in versions {
+        if version <= below || version > last { fail Error.Versions }
+        below = version
+    }
+}
+
+priv fn open(message: [u8]) -> cbor.Decoder fails { cbor.Error } {
+    cbor.Decoder.new(message, cbor.Options { max_bytes: MAX_MESSAGE, allow_indefinite: false })?
+}
+
+/// Messages and refusal reasons are both arrays that start with an unsigned tag.
+priv fn head(mut d: cbor.Decoder, data: [u8]) -> (u64, u64) fails { cbor.Error } {
+    let at = d.at()
+    let .Some(len) = d.array(data)? else { fail wire.invalid(at) }
+    let tag = d.u64(data)?
+    (tag, len)
+}
+
+/// Reads a version key. The reference writes keys from a sorted map.
+priv fn next_key(mut d: cbor.Decoder, data: [u8], mut last: Option<u64>) -> u64 fails { cbor.Error } {
+    let at = d.at()
+    let key = d.u64(data)?
+    if last is .Some(previous) && key <= previous { fail wire.invalid(at) }
+    last = .Some(key)
+    key
+}
+
+priv fn put_refusal(mut e: cbor.Encoder, refusal: Refusal) {
+    e.array(2)
+    e.u64(REFUSE)
+    match refusal {
+        .VersionMismatch { versions } => {
+            e.array(2)
+            e.u64(0)
+            e.array(versions.len())
+            for version in versions { e.u64(version) }
+        },
+        .Decode { version, message } => {
+            e.array(3)
+            e.u64(1)
+            e.u64(version)
+            e.text(message)
+        },
+        .Refused { version, message } => {
+            e.array(3)
+            e.u64(2)
+            e.u64(version)
+            e.text(message)
+        },
+    }
+}
+
+priv fn read_refusal(mut d: cbor.Decoder, data: [u8]) -> Refusal fails { cbor.Error } {
+    let at = d.at()
+    let (reason, len) = head(mut d, data)?
+    match (reason, len) {
+        (0, 2) => {
+            let list = d.at()
+            let .Some(count) = d.array(data)? else { fail wire.invalid(list) }
+            let versions: Vec<u64> = []
+            for _ in 0..count { versions.push(d.u64(data)?) }
+            .VersionMismatch { versions }
+        },
+        (1, 3) => {
+            let version = d.u64(data)?
+            .Decode { version, message: d.text(data)? }
+        },
+        (2, 3) => {
+            let version = d.u64(data)?
+            .Refused { version, message: d.text(data)? }
+        },
+        _ => fail wire.invalid(at),
+    }
+}

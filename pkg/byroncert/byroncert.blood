@@ -1,0 +1,383 @@
+namespace byroncert
+
+// Byron regular headers, as cardano-ledger 8af7a3a915a28ddfb091948dadc90b5609376a07 decodes
+// them (`Cardano.Chain.Block.Header`, `Cardano.Chain.Delegation.Certificate`,
+// `Cardano.Crypto.Signing.Tag`) and ouroboros-consensus 88ae3dbc203891130b77247d9efd0f5606da1533
+// verifies them (`Byron.Ledger.PBFT`, `Byron.Crypto.DSIGN`, `Protocol.PBFT`):
+//
+//   header = [magic, previous, proof, [[epoch, slot], genesis key, [difficulty], signature],
+//             [[major, minor, alt], [application, number], {}, extra proof]]
+//   proof = [[count, tx root, witness hash], [0..2, hash, hash] / [3, hash], delegation hash,
+//            update hash]
+//   signature = [2, [certificate, signature]]
+//   certificate = [epoch, issuer key, delegate key, signature]
+//
+// Every array has a definite length, a verification key is 64 bytes in canonical CBOR, and
+// signatures cover the original bytes of the items, not a new encoding.
+//
+// Differences from the reference. Marrow refuses more here; honest headers pass both.
+//
+// - The header certificate. cardano-node's header validation takes only `delegateVK` from it,
+//   then verifies the block signature and looks that key up in the delegation map:
+//   https://github.com/IntersectMBO/ouroboros-consensus/blob/88ae3dbc203891130b77247d9efd0f5606da1533/ouroboros-consensus-cardano/src/byron/Ouroboros/Consensus/Byron/Ledger/PBFT.hs#L41-L65
+//   https://github.com/IntersectMBO/ouroboros-consensus/blob/88ae3dbc203891130b77247d9efd0f5606da1533/ouroboros-consensus/src/ouroboros-consensus/Ouroboros/Consensus/Protocol/PBFT.hs#L331-L368
+//   The ledger checks certificate signatures only for delegation payloads and genesis:
+//   https://github.com/IntersectMBO/cardano-ledger/blob/8af7a3a915a28ddfb091948dadc90b5609376a07/eras/byron/ledger/impl/src/Cardano/Chain/Delegation/Validation/Scheduling.hs#L207
+//   [[verify]] also checks the header certificate's issuer and signature, as Dingo does. The
+//   block signature does not cover the certificate, so anyone can change these bytes and
+//   make a header with another hash that cardano-node accepts and Marrow refuses.
+// - Ed25519. cardano-crypto verifies with ed25519-donna, which also accepts some crafted
+//   signatures that libsodium (`headers.ed25519_verify`) refuses, such as S above the group
+//   order or small-order points:
+//   https://github.com/IntersectMBO/cardano-crypto/blob/ce8f1934e4b6252084710975bd9bbc0a4648ece4/src/Cardano/Crypto/Wallet.hs#L198-L202
+
+/// The largest header [[verify]] reads: the genesis `maxHeaderSize` of every Marrow profile.
+/// The current protocol parameter is a ledger rule.
+pub const MAX_HEADER_BYTES: u64 = 2_000_000
+
+// Signing domain tags of cardano-crypto's `SignBlock` and `SignCertificate`.
+priv const TAG_BLOCK: u8 = 0x09
+priv const TAG_CERTIFICATE: u8 = 0x0a
+// The signature variant with a heavyweight delegation certificate. 0 and 1 are retired.
+priv const HEAVY_DELEGATION: u64 = 2
+
+/// Why a well-formed header or certificate is refused.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// The protocol magic in the header is not the network's.
+    WrongMagic
+    /// No entry of the delegation map has the delegate of the header certificate.
+    NotDelegate
+    /// The header certificate is not from the genesis key of the header.
+    WrongCertificateIssuer
+    /// The issuer did not sign the certificate for this network.
+    BadCertificateSignature
+    /// The delegate did not sign the header for this network and genesis key.
+    BadSignature
+}
+
+/// The bytes are not a Byron regular header or delegation certificate: `what` was wrong at
+/// byte `at`.
+pub struct Malformed {
+    pub at: u64
+    pub what: str
+}
+
+/// One entry of the delegation map of the ledger view: the genesis key `genesis` lets
+/// `delegate` sign blocks. Both are Byron extended verification keys, as genesis files and
+/// certificates carry them.
+@derive(Eq, Show)
+pub struct Delegation {
+    pub genesis: [u8; 64]
+    pub delegate: [u8; 64]
+}
+
+/// A delegation certificate: the genesis key `issuer` lets `delegate` sign blocks from `epoch`.
+@derive(Eq, Show)
+pub struct Certificate {
+    pub epoch: u64
+    pub issuer: [u8; 64]
+    pub delegate: [u8; 64]
+}
+
+/// A header that passed [[verify]], with what the chain and delegation state rules need.
+@derive(Eq, Show)
+pub struct Verified {
+    /// The block hash: BLAKE2b-256 of the bytes `0x82 0x01` and the header.
+    pub hash: [u8; 32]
+    pub prev_hash: [u8; 32]
+    pub epoch: u64
+    /// The slot within the epoch.
+    pub slot: u64
+    /// The chain difficulty, which is the block number.
+    pub number: u64
+    /// Major, minor and alternative. The update rules count it as `delegate`'s endorsement.
+    pub protocol_version: [u64; 3]
+    /// The genesis key that the delegation map gives for `delegate`. The PBFT signature window
+    /// counts the block for this key.
+    pub genesis: [u8; 64]
+    /// The key that signed the header.
+    pub delegate: [u8; 64]
+}
+
+/// Checks one Byron regular header. `header` is the header item as its block holds it, without
+/// the `[1, block]` wrapper or a ChainSync envelope. `network_magic` is the protocol magic of
+/// the network. `delegation` is the delegation map of the ledger view at this header;
+/// [[genesis_delegation]] gives the initial one.
+///
+/// In order, it checks: the shape that the reference decoder accepts; the header's magic; that
+/// the certificate's delegate is in `delegation` (the PBFT delegate rule); the certificate's
+/// issuer and signature; and the delegate's signature over the original header items. The
+/// note above tells how this differs from cardano-node.
+///
+/// It does not check slot order, the signature window, the block number, the parent link, the
+/// header size parameter or the body. Those need chain state or the body.
+pub fn verify(header: [u8], network_magic: u32, delegation: [Delegation]) -> Verified needs { headers.Native } fails { Malformed, Refusal, headers.NativeFault } {
+    let parsed = parse_header(header)?
+    if parsed.magic != network_magic.to_u64() { fail .WrongMagic }
+    let delegate = parsed.signed.certificate.delegate
+    let genesis = genesis_of(delegation, delegate)?
+    if !std.bytes.eq(parsed.signed.certificate.issuer, parsed.genesis) { fail .WrongCertificateIssuer }
+    let epoch_item = header[parsed.signed.epoch_item.start..parsed.signed.epoch_item.end]
+    if !certificate_is_signed(parsed.signed.certificate, epoch_item, parsed.signed.signature, network_magic)? {
+        fail .BadCertificateSignature
+    }
+    check_block(header, parsed, network_magic)?
+    let wrapped = std.bytes.Bytes.with_capacity(header.len() + 2)
+    wrapped.push_byte(0x82)
+    wrapped.push_byte(0x01)
+    wrapped.push_bytes(header)
+    let hash: [u8; 32] = [0; 32]
+    headers.blake2b(wrapped.view_of(), mut hash)?
+    Verified {
+        hash,
+        prev_hash: parsed.prev_hash,
+        epoch: parsed.epoch,
+        slot: parsed.slot,
+        number: parsed.number,
+        protocol_version: parsed.protocol_version,
+        genesis,
+        delegate,
+    }
+}
+
+/// Checks one delegation certificate `[epoch, issuer, delegate, signature]`, such as an entry
+/// of a block's delegation payload, for the network of `network_magic`: its shape and the
+/// issuer's signature. Who may delegate and for which epochs are ledger state rules.
+pub fn verify_certificate(data: [u8], network_magic: u32) -> Certificate needs { headers.Native } fails { Malformed, Refusal, headers.NativeFault } {
+    let signed = try {
+        let d = decoder(data)?
+        let signed = read_certificate(mut d, data)?
+        d.expect_end()?
+        signed
+    } catch {
+        cbor.Error { at, fault } => fail Malformed { at, what: "$fault" },
+        _ => ?,
+    }
+    let epoch_item = data[signed.epoch_item.start..signed.epoch_item.end]
+    if !certificate_is_signed(signed.certificate, epoch_item, signed.signature, network_magic)? {
+        fail .BadCertificateSignature
+    }
+    signed.certificate
+}
+
+/// The bytes `data[start..end]` of the parsed input, which a signature covers.
+@derive(Copy)
+priv struct Span {
+    priv start: u64
+    priv end: u64
+}
+
+priv struct SignedCertificate {
+    priv certificate: Certificate
+    priv epoch_item: Span
+    priv signature: [u8; 64]
+}
+
+priv struct Parsed {
+    priv magic: u64
+    priv prev_hash: [u8; 32]
+    priv prev_item: Span
+    priv proof_item: Span
+    priv slot_item: Span
+    priv epoch: u64
+    priv slot: u64
+    priv genesis: [u8; 64]
+    priv difficulty_item: Span
+    priv number: u64
+    priv signed: SignedCertificate
+    priv signature: [u8; 64]
+    priv versions_item: Span
+    priv protocol_version: [u64; 3]
+}
+
+priv fn genesis_of(delegation: [Delegation], delegate: [u8; 64]) -> [u8; 64] fails { Refusal } {
+    for entry in delegation {
+        if std.bytes.eq(entry.delegate, delegate) { return entry.genesis }
+    }
+    fail .NotDelegate
+}
+
+/// Whether the issuer signed the certificate for this network: after the tag and the magic,
+/// the signature covers the CBOR byte string of `"00"`, the delegate key and `epoch_item`, the
+/// CBOR of the epoch as the certificate holds it.
+priv fn certificate_is_signed(
+    certificate: Certificate, epoch_item: [u8], signature: [u8; 64], network_magic: u32,
+) -> bool needs { headers.Native } fails { headers.NativeFault } {
+    let body = std.bytes.Bytes.with_capacity(2 + 64 + 9)
+    body.push_bytes(b"00")
+    body.push_bytes(certificate.delegate)
+    body.push_bytes(epoch_item)
+    let message = cbor.Encoder.with_capacity(1 + 5 + 2 + 75)
+    message.raw([TAG_CERTIFICATE])
+    message.u64(network_magic.to_u64())
+    message.bytes(body.view_of())
+    headers.ed25519_verify(certificate.issuer[0..32], signature, message.view_of())?
+}
+
+/// The delegate signs `"01"`, the header's genesis key, the tag and the magic, then the
+/// array head `0x85` and the original previous hash, proof, slot, difficulty and versions items.
+priv fn check_block(data: [u8], header: Parsed, network_magic: u32) needs { headers.Native } fails { Refusal, headers.NativeFault } {
+    let message = cbor.Encoder.with_capacity(data.len() + 16)
+    message.raw(b"01")
+    message.raw(header.genesis)
+    message.raw([TAG_BLOCK])
+    message.u64(network_magic.to_u64())
+    // Byron signed a five-element array; its head was fixed and never stored.
+    message.raw([0x85])
+    for item in [header.prev_item, header.proof_item, header.slot_item, header.difficulty_item, header.versions_item] {
+        message.raw(data[item.start..item.end])
+    }
+    let delegate = header.signed.certificate.delegate
+    if !headers.ed25519_verify(delegate[0..32], header.signature, message.view_of())? { fail .BadSignature }
+}
+
+priv fn decoder(data: [u8]) -> cbor.Decoder fails { cbor.Error } {
+    cbor.Decoder.new(data, cbor.Options { max_bytes: MAX_HEADER_BYTES, allow_indefinite: false })?
+}
+
+priv fn parse_header(data: [u8]) -> Parsed fails { Malformed } {
+    try {
+        read_header(data)?
+    } catch {
+        cbor.Error { at, fault } => fail Malformed { at, what: "$fault" },
+        _ => ?,
+    }
+}
+
+priv fn read_header(data: [u8]) -> Parsed fails { cbor.Error, Malformed } {
+    let d = decoder(data)?
+    array(mut d, data, 5)?
+    let magic = uint(mut d, data, std.u32.MAX.to_u64())?
+    let prev_start = d.at()
+    let prev_hash: [u8; 32] = [0; 32]
+    fill(mut d, data, mut prev_hash)?
+    let prev_item = Span { start: prev_start, end: d.at() }
+    let proof_start = d.at()
+    check_proof(mut d, data)?
+    let proof_item = Span { start: proof_start, end: d.at() }
+    array(mut d, data, 4)?
+    let slot_start = d.at()
+    array(mut d, data, 2)?
+    let epoch = d.u64(data)?
+    let slot = d.u64(data)?
+    let slot_item = Span { start: slot_start, end: d.at() }
+    let genesis: [u8; 64] = [0; 64]
+    key(mut d, data, mut genesis)?
+    let difficulty_start = d.at()
+    array(mut d, data, 1)?
+    let number = d.u64(data)?
+    let difficulty_item = Span { start: difficulty_start, end: d.at() }
+    array(mut d, data, 2)?
+    let at = d.at()
+    if d.u64(data)? != HEAVY_DELEGATION {
+        fail Malformed { at, what: "the block signature has no heavyweight delegation certificate" }
+    }
+    array(mut d, data, 2)?
+    let signed = read_certificate(mut d, data)?
+    let signature: [u8; 64] = [0; 64]
+    fill(mut d, data, mut signature)?
+    let versions_start = d.at()
+    let protocol_version = read_versions(mut d, data)?
+    let versions_item = Span { start: versions_start, end: d.at() }
+    d.expect_end()?
+    Parsed {
+        magic,
+        prev_hash,
+        prev_item,
+        proof_item,
+        slot_item,
+        epoch,
+        slot,
+        genesis,
+        difficulty_item,
+        number,
+        signed,
+        signature,
+        versions_item,
+        protocol_version,
+    }
+}
+
+priv fn read_certificate(mut d: cbor.Decoder, data: [u8]) -> SignedCertificate fails { cbor.Error, Malformed } {
+    array(mut d, data, 4)?
+    let epoch_start = d.at()
+    let epoch = d.u64(data)?
+    let epoch_item = Span { start: epoch_start, end: d.at() }
+    let issuer: [u8; 64] = [0; 64]
+    key(mut d, data, mut issuer)?
+    let delegate: [u8; 64] = [0; 64]
+    key(mut d, data, mut delegate)?
+    let signature: [u8; 64] = [0; 64]
+    fill(mut d, data, mut signature)?
+    SignedCertificate { certificate: Certificate { epoch, issuer, delegate }, epoch_item, signature }
+}
+
+/// The body proof. The signature covers its bytes; checking them against the body is not part
+/// of header verification.
+priv fn check_proof(mut d: cbor.Decoder, data: [u8]) fails { cbor.Error, Malformed } {
+    let hash: [u8; 32] = [0; 32]
+    array(mut d, data, 4)?
+    array(mut d, data, 3)?
+    let _ = uint(mut d, data, std.u32.MAX.to_u64())?
+    fill(mut d, data, mut hash)?
+    fill(mut d, data, mut hash)?
+    let at = d.at()
+    let len = d.array(data)?
+    let parts: u64 = match uint(mut d, data, 255)? {
+        0 | 1 | 2 => 3,
+        3 => 2,
+        _ => fail Malformed { at, what: "unknown SSC proof" },
+    }
+    if len != .Some(parts) { fail Malformed { at, what: "expected an array of $parts items" } }
+    for _ in 1..parts {
+        let _ = d.bytes_slice(data)?
+    }
+    fill(mut d, data, mut hash)?
+    fill(mut d, data, mut hash)?
+}
+
+priv fn read_versions(mut d: cbor.Decoder, data: [u8]) -> [u64; 3] fails { cbor.Error, Malformed } {
+    array(mut d, data, 4)?
+    array(mut d, data, 3)?
+    let major = uint(mut d, data, 65_535)?
+    let minor = uint(mut d, data, 65_535)?
+    let alternative = uint(mut d, data, 255)?
+    array(mut d, data, 2)?
+    let _ = d.str_slice(data)?
+    let _ = uint(mut d, data, std.u32.MAX.to_u64())?
+    let at = d.at()
+    if d.map(data)? != .Some(0) { fail Malformed { at, what: "expected empty attributes" } }
+    let _ = d.bytes_slice(data)?
+    [major, minor, alternative]
+}
+
+/// Reads an array of exactly `len` items.
+priv fn array(mut d: cbor.Decoder, data: [u8], len: u64) fails { cbor.Error, Malformed } {
+    let at = d.at()
+    if d.array(data)? != .Some(len) { fail Malformed { at, what: "expected an array of $len items" } }
+}
+
+priv fn uint(mut d: cbor.Decoder, data: [u8], max: u64) -> u64 fails { cbor.Error, Malformed } {
+    let at = d.at()
+    let value = d.u64(data)?
+    if value > max { fail Malformed { at, what: "integer above $max" } }
+    value
+}
+
+/// Reads a byte string of exactly `out.len()` bytes into `out`.
+priv fn fill(mut d: cbor.Decoder, data: [u8], mut out: [u8]) fails { cbor.Error, Malformed } {
+    let at = d.at()
+    let found = d.bytes_slice(data)?
+    if found.len() != out.len() {
+        fail Malformed { at, what: "expected ${out.len()} bytes, found ${found.len()}" }
+    }
+    let _ = std.slice.copy_bytes(mut out, found)
+}
+
+/// Reads a verification key: 64 bytes, with the minimal CBOR head, as the reference requires.
+priv fn key(mut d: cbor.Decoder, data: [u8], mut out: [u8; 64]) fails { cbor.Error, Malformed } {
+    let at = d.at()
+    fill(mut d, data, mut out)?
+    if d.at() - at != 66 { fail Malformed { at, what: "verification key is not canonical CBOR" } }
+}

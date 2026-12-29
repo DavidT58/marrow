@@ -1,0 +1,220 @@
+namespace byroncert
+
+// The initial delegation map of a Byron genesis file, as cardano-ledger
+// 8af7a3a915a28ddfb091948dadc90b5609376a07 builds it:
+// - `Cardano.Chain.Genesis.Delegation`: each `heavyDelegation` key is the key hash of its
+//   `issuerPk`, and no delegate is itself a key of that object;
+// - `Cardano.Chain.Delegation.Validation.Interface.initialState`: every `bootStakeholders` key
+//   delegates to itself. Then each certificate, in key hash order, must come from one of them,
+//   for epoch 0 or 1, with a valid signature. It takes effect unless its delegate already signs
+//   for a key.
+// A key hash is BLAKE2b-224 of the SHA3-256 of the key's CBOR byte string. The genesis file
+// hash and its canonical JSON form are checks of the launch loader, not of this reader.
+
+/// The delegation of one Byron genesis file.
+pub struct GenesisDelegation {
+    pub protocol_magic: u32
+    /// The initial delegation map: one entry for each genesis key, in key hash order.
+    pub delegation: Vec<Delegation>
+}
+
+/// Why a Byron genesis file gives no delegation map. `key` names the member of
+/// `bootStakeholders` or `heavyDelegation` that is wrong.
+@derive(Eq, Show)
+pub enum GenesisError {
+    /// The bytes are not JSON.
+    Syntax { at: u64 }
+    /// `field` is absent or has the wrong type, length or range.
+    Field { field: str }
+    /// An object has `key` twice, or two of its members name one key hash.
+    DuplicateKey { key: str }
+    /// A `heavyDelegation` key is not the hash of its `issuerPk`.
+    KeyHashMismatch { key: str }
+    /// The delegate is itself a key of `heavyDelegation`: delegation has one level.
+    DelegateIsIssuer { key: str }
+    /// The issuer is not in `bootStakeholders`.
+    UnknownIssuer { key: str }
+    /// A genesis certificate must start in epoch 0 or 1.
+    EpochOutOfRange { key: str }
+    /// The issuer did not sign the certificate for this network.
+    BadCertificate { key: str }
+    /// A genesis key without a certificate delegates to itself, but the file holds only its
+    /// hash, so the map cannot name the key that signs.
+    Undelegated { key: str }
+}
+
+/// One `heavyDelegation` member.
+priv struct GenesisCertificate {
+    priv key: str
+    priv hash: [u8; 28]
+    priv certificate: Certificate
+    priv delegate_hash: [u8; 28]
+    priv signature: [u8; 64]
+}
+
+/// A member of a JSON object.
+priv struct Member {
+    priv key: str
+    priv value: std.json.DocNode
+}
+
+/// Reads the initial delegation map and the protocol magic from the exact bytes of a Byron
+/// genesis file, with the checks that the reference makes when it builds that map.
+pub fn genesis_delegation(json: [u8]) -> GenesisDelegation needs { headers.Native } fails { GenesisError, headers.NativeFault } {
+    let doc = try {
+        std.json.Doc.parse_bytes_with(json, std.json.ParseOptions { max_depth: 64, surrogates: .Reject })?
+    } catch {
+        std.json.Bad { at, .. } => fail .Syntax { at },
+    }
+    let root = members(doc.root(), "genesis")?
+    let constants = members(member(root, "protocolConsts")?, "protocolConsts")?
+    let magic = integer(member(constants, "protocolMagic")?, "protocolMagic", std.u32.MAX.to_u64())?.to_u32()
+    // The genesis keys. Their weights do not count.
+    let genesis_keys: Vec<[u8; 28]> = []
+    for entry in members(member(root, "bootStakeholders")?, "bootStakeholders")? {
+        let _ = integer(entry.value, "bootStakeholders", 65_535)?
+        genesis_keys.push(key_hash_hex(entry.key)?)
+    }
+    genesis_keys.sort_by { a, b => std.bytes.cmp(a, b) }
+    for i in 1..genesis_keys.len() {
+        if genesis_keys[i - 1] == genesis_keys[i] { fail .DuplicateKey { key: std.enc.hex_str(genesis_keys[i]) } }
+    }
+    let certificates: Vec<GenesisCertificate> = []
+    for entry in members(member(root, "heavyDelegation")?, "heavyDelegation")? {
+        certificates.push(read_genesis_certificate(entry.key, entry.value)?)
+    }
+    certificates.sort_by { a, b => std.bytes.cmp(a.hash, b.hash) }
+    let issuers: Vec<[u8; 28]> = []
+    for i in 0..certificates.len() {
+        if i > 0 && certificates[i - 1].hash == certificates[i].hash {
+            fail .DuplicateKey { key: certificates[i].key.clone() }
+        }
+        issuers.push(certificates[i].hash)
+    }
+    for i in 0..certificates.len() {
+        if issuers.contains(certificates[i].delegate_hash) { fail .DelegateIsIssuer { key: certificates[i].key.clone() } }
+    }
+    // The delegate that each genesis key has now, and the certificate in effect for it.
+    let delegates = genesis_keys.clone()
+    let active: Vec<bool> = []
+    for _ in 0..genesis_keys.len() { active.push(false) }
+    for i in 0..certificates.len() {
+        let slot = index_of(genesis_keys, certificates[i].hash)
+        let .Some(slot) = slot else { fail .UnknownIssuer { key: certificates[i].key.clone() } }
+        if certificates[i].certificate.epoch > 1 { fail .EpochOutOfRange { key: certificates[i].key.clone() } }
+        let epoch = cbor.Encoder.new()
+        epoch.u64(certificates[i].certificate.epoch)
+        if !certificate_is_signed(certificates[i].certificate, epoch.view_of(), certificates[i].signature, magic)? {
+            fail .BadCertificate { key: certificates[i].key.clone() }
+        }
+        if !delegates.contains(certificates[i].delegate_hash) {
+            delegates[slot] = certificates[i].delegate_hash
+            active[slot] = true
+        }
+    }
+    let delegation: Vec<Delegation> = []
+    for slot in 0..genesis_keys.len() {
+        let .Some(i) = index_of(issuers, genesis_keys[slot]) else {
+            fail .Undelegated { key: std.enc.hex_str(genesis_keys[slot]) }
+        }
+        let issuer = certificates[i].certificate.issuer
+        let delegate = if active[slot] { certificates[i].certificate.delegate } else { issuer }
+        delegation.push(Delegation { genesis: issuer, delegate })
+    }
+    GenesisDelegation { protocol_magic: magic, delegation }
+}
+
+priv fn read_genesis_certificate(key: str, value: std.json.DocNode) -> GenesisCertificate needs { headers.Native } fails { GenesisError, headers.NativeFault } {
+    let hash = key_hash_hex(key)?
+    let fields = members(value, "heavyDelegation")?
+    let epoch = integer(member(fields, "omega")?, "omega", std.u64.MAX)?
+    let issuer = base64_key(member(fields, "issuerPk")?, "issuerPk")?
+    let delegate = base64_key(member(fields, "delegatePk")?, "delegatePk")?
+    let signature: [u8; 64] = [0; 64]
+    let .Some(text) = member(fields, "cert")?.as_str() else { fail .Field { field: "cert" } }
+    hex(text, "cert", mut signature)?
+    if key_hash(issuer)? != hash { fail .KeyHashMismatch { key: key.clone() } }
+    let delegate_hash = key_hash(delegate)?
+    GenesisCertificate {
+        key: key.clone(),
+        hash,
+        certificate: Certificate { epoch, issuer, delegate },
+        delegate_hash,
+        signature,
+    }
+}
+
+priv fn index_of(hashes: [[u8; 28]], hash: [u8; 28]) -> Option<u64> {
+    for i in 0..hashes.len() {
+        if hashes[i] == hash { return .Some(i) }
+    }
+    .None
+}
+
+/// BLAKE2b-224 of the SHA3-256 of the key as a CBOR byte string.
+priv fn key_hash(key: [u8; 64]) -> [u8; 28] needs { headers.Native } fails { headers.NativeFault } {
+    let item = cbor.Encoder.with_capacity(66)
+    item.bytes(key)
+    let digest: [u8; 32] = [0; 32]
+    headers.sha3_256(item.view_of(), mut digest)?
+    let hash: [u8; 28] = [0; 28]
+    headers.blake2b(digest, mut hash)?
+    hash
+}
+
+priv fn key_hash_hex(text: str) -> [u8; 28] fails { GenesisError } {
+    let hash: [u8; 28] = [0; 28]
+    hex(text, "key hash", mut hash)?
+    hash
+}
+
+/// Decodes exactly `out.len()` bytes of hex.
+priv fn hex(text: str, field: str, mut out: [u8]) fails { GenesisError } {
+    if text.len() != 2 * out.len() { fail .Field { field: field.clone() } }
+    try {
+        let _ = std.enc.hex_decode(text, mut out)?
+    } catch {
+        std.Malformed { .. } => fail .Field { field: field.clone() },
+    }
+}
+
+priv fn base64_key(value: std.json.DocNode, field: str) -> [u8; 64] fails { GenesisError } {
+    let .Some(text) = value.as_str_bytes() else { fail .Field { field: field.clone() } }
+    let bytes = try {
+        std.enc.base64_decode_vec(text, .Standard)?
+    } catch {
+        std.Malformed { .. } => fail .Field { field: field.clone() },
+    }
+    if bytes.len() != 64 { fail .Field { field: field.clone() } }
+    let key: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut key, bytes)
+    key
+}
+
+priv fn integer(value: std.json.DocNode, field: str, max: u64) -> u64 fails { GenesisError } {
+    let .Some(number) = value.as_u64() else { fail .Field { field: field.clone() } }
+    if number > max { fail .Field { field: field.clone() } }
+    number
+}
+
+/// The members of an object. A repeated key has no single meaning.
+priv fn members(node: std.json.DocNode, field: str) -> Vec<Member> from { node } fails { GenesisError } {
+    if !node.is_object() { fail .Field { field: field.clone() } }
+    let out: Vec<Member> = []
+    let cursor = node.fields()
+    while cursor.next(node) is .Some(found) {
+        out.push(Member { key: found.key_str(), value: found.value })
+    }
+    out.sort_by { a, b => std.bytes.cmp(a.key, b.key) }
+    for i in 1..out.len() {
+        if out[i - 1].key == out[i].key { fail .DuplicateKey { key: out[i].key.clone() } }
+    }
+    out
+}
+
+priv fn member(object: [Member], name: str) -> std.json.DocNode from { object } fails { GenesisError } {
+    for i in 0..object.len() {
+        if object[i].key == name { return object[i].value }
+    }
+    fail .Field { field: name.clone() }
+}

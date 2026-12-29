@@ -1,0 +1,131 @@
+namespace download
+
+/// Staged history is not a validated ledger. Give it an incompatible store identity.
+pub struct Network {
+    pub identity: store.Identity
+    pub epoch_slots: u64
+    pub first_kind: u8
+}
+
+// The six pinned Byron genesis files all specify k = 2160. An EBB may occupy an
+// extra position without increasing the block number during the rollback window.
+priv const PINNED_K: u64 = 2160
+
+pub fn Network.of(p: profiles.Profile) -> Network fails { std.Malformed } {
+    let genesis = p.genesis
+    let hashes: Vec<[u8; 32]> = [
+        digest_hex(genesis.byron.hash)?, digest_hex(genesis.shelley.hash)?,
+        digest_hex(genesis.alonzo.hash)?, digest_hex(genesis.conway.hash)?,
+    ]
+    Network {
+        identity: store.Identity {
+            network: "download/1/${p.name}", magic: p.network_magic,
+            genesis: hashes, rollback_window: PINNED_K + 1,
+        },
+        epoch_slots: PINNED_K * 10,
+        first_kind: if p.hard_fork_epochs.babbage == .Some(0) { blocks.BABBAGE } else { blocks.BYRON_BOUNDARY },
+    }
+}
+
+priv fn digest_hex(text: str) -> [u8; 32] fails { std.Malformed } {
+    let hash: [u8; 32] = [0; 32]
+    if text.len() != 64 || std.enc.hex_decode(text, mut hash)? != 32 { fail std.Malformed { at: 0 } }
+    hash
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    WrongGenesis
+    WrongMagic
+    Parent { slot: u64 }
+    Order { slot: u64, number: u64 }
+    DifferentBlock { slot: u64 }
+    IncompleteRange
+    TooLarge
+    NoProgress
+    CorruptPoint { height: u64 }
+    NotOnChain
+    Store { reason: str }
+    Native { call: str, code: i32 }
+    Wire { at: u64, fault: cbor.Fault }
+    Peer { reason: str }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Head {
+    pub tip: wire.Tip
+    pub kind: u8
+}
+
+pub fn origin() -> Head { Head { tip: wire.Tip { point: .Origin, number: 0 }, kind: blocks.BYRON_BOUNDARY } }
+
+/// Byron hashes include the old sum envelope, not the disk block's outer array or the
+/// ChainSync size hint. Both representations commit to the same exact header bytes.
+pub fn header_hash(kind: u8, bytes: [u8]) -> [u8; 32] needs { headers.Native } fails { headers.NativeFault } {
+    let hash: [u8; 32] = [0; 32]
+    if kind <= blocks.BYRON_MAIN {
+        let encoded = std.bytes.Bytes.with_capacity(2 + bytes.len())
+        encoded.push_byte(0x82)
+        encoded.push_byte(kind)
+        encoded.push_bytes(bytes)
+        headers.blake2b(encoded, mut hash)?
+    } else {
+        headers.blake2b(bytes, mut hash)?
+    }
+    hash
+}
+
+priv fn check_byron(bytes: [u8], net: Network, first: bool) fails { cbor.Error, Error } {
+    let d = cbor.Decoder.standard(bytes)?
+    let _ = d.array(bytes)?
+    if d.u64(bytes)? != net.identity.magic.to_u64() { fail .WrongMagic }
+    if first && !std.bytes.eq(d.bytes_slice(bytes)?, net.identity.genesis[0]) { fail .WrongGenesis }
+}
+
+/// Check continuity before requesting a body. This is not a leader or ledger check.
+pub fn extend(net: Network, previous: Head, block: blocks.Block, data: [u8]) -> Head
+    needs { headers.Native } fails { Error, cbor.Error, headers.NativeFault } {
+    let h = block.header
+    let raw = data[block.start..block.end]
+    if h.kind <= blocks.BYRON_MAIN { check_byron(raw, net, previous.tip.point is .Origin)? }
+    match previous.tip.point {
+        .Origin => {
+            if h.previous.is_some() || h.kind != net.first_kind || h.number != 0 { fail .WrongGenesis }
+        },
+        .At { slot, hash } => {
+            if h.previous != .Some(hash) { fail .Parent { slot: h.slot } }
+            let boundary = h.kind == blocks.BYRON_BOUNDARY
+            let same_slot = previous.kind == blocks.BYRON_BOUNDARY && h.kind == blocks.BYRON_MAIN
+            let next_number = if boundary { previous.tip.number } else { previous.tip.number.saturating_add(1) }
+            if h.slot < slot || (h.slot == slot && !same_slot) || h.number != next_number ||
+                (!boundary && previous.tip.number == std.u64.MAX) ||
+                (h.kind < previous.kind && !(boundary && previous.kind == blocks.BYRON_MAIN)) {
+                fail .Order { slot: h.slot, number: h.number }
+            }
+        },
+    }
+    let hash = header_hash(h.kind, raw)?
+    Head { tip: wire.Tip { point: .At { slot: h.slot, hash }, number: h.number }, kind: h.kind }
+}
+
+pub fn saved(db: store.Store, net: Network, point: wire.Point) -> Head
+    needs { headers.Native, store.Native } fails { Error, cbor.Error, store.Error, headers.NativeFault } {
+    if point is .Origin { return origin() }
+    let .Some(height) = db.height_of(point)? else { fail .NotOnChain }
+    let .Some(raw) = db.block_at(height)? else { fail .CorruptPoint { height } }
+    let block = blocks.inspect(raw, net.epoch_slots)?
+    let h = block.header
+    let hash = header_hash(h.kind, raw[block.start..block.end])?
+    let expected: wire.Point = .At { slot: h.slot, hash }
+    if expected != point { fail .CorruptPoint { height } }
+    Head { tip: wire.Tip { point, number: h.number }, kind: h.kind }
+}
+
+pub fn record(head: Head, parent: wire.Point, raw: [u8]) -> store.Block fails { Error } {
+    let .At { slot, hash } = head.tip.point else { fail .WrongGenesis }
+    let previous: [u8; 32] = match parent {
+        .Origin => [0; 32],
+        .At { hash: digest, .. } => digest,
+    }
+    store.Block { slot, number: head.tip.number, hash, parent: previous, bytes: raw.to_vec(), writes: [] }
+}

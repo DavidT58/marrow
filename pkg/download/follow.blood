@@ -1,0 +1,163 @@
+namespace download
+
+// Bound downloaded bytes independently of the number of outstanding headers.
+priv const WINDOW: u64 = 128
+priv const MAX_BATCH_BYTES: u64 = 32 * 1024 * 1024
+
+pub struct Progress {
+    pub version: u16
+    pub intersection: wire.Point
+    pub tip: wire.Tip
+    pub received: u64
+    pub rollbacks: u64
+}
+
+/// Prefer the tip, a few immediate predecessors, then exponentially older points.
+/// Include the rollback floor, never an earlier point the store cannot restore.
+pub fn intersections(db: store.Store) -> Vec<wire.Point> needs { store.Native } fails { store.Error } {
+    let points = Vec.new<wire.Point>()
+    let floor = db.immutable_height()
+    let at = db.height()
+    let step: u64 = 1
+    while true {
+        let .Some(point) = db.point_at(at)? else { fail store.Error.UnknownPoint }
+        points.push(point)
+        if at == floor { break }
+        at = std.num.max(floor, at.saturating_sub(step))
+        if points.len() >= 4 { step = step.saturating_mul(2) }
+    }
+    points
+}
+
+// A rollback can refer to an uncommitted header or to an older durable point.
+// Do not erase old history until the replacement range has been checked in full.
+priv fn rewind(db: store.Store, net: Network, mut base: Head, mut pending: Vec<Head>, point: wire.Point)
+    needs { store.Native, headers.Native } fails { Error, store.Error, cbor.Error, headers.NativeFault } {
+    while !pending.is_empty() {
+        if pending[pending.len() - 1].tip.point == point { return }
+        pending.truncate(pending.len() - 1)
+    }
+    if point == base.tip.point { return }
+    let .Some(height) = db.height_of(point)? else { fail .NotOnChain }
+    let .Some(before) = db.height_of(base.tip.point)? else { fail .NotOnChain }
+    if height > before || height < db.immutable_height() { fail .NotOnChain }
+    base = saved(db, net, point)?
+}
+
+priv fn fetch(
+    mut session: peer.Client, fd: std.os.Fd, net: Network, base: Head, expected: Vec<Head>,
+) -> Vec<store.Block>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, headers.Native }
+    fails { Error, std.sys.IoError, peer.Error, cbor.Error, headers.NativeFault } {
+    session.request_range(fd, expected[0].tip.point, expected[expected.len() - 1].tip.point)?
+    let batch = Vec.with_capacity<store.Block>(expected.len())
+    let previous = base
+    let used: u64 = 0
+    loop {
+        match session.read_fetch(fd)? {
+            .StartBatch => {},
+            .Block { block } => {
+                if batch.len() >= expected.len() { fail .IncompleteRange }
+                used += block.len()
+                if used > MAX_BATCH_BYTES { fail .TooLarge }
+                let info = blocks.inspect(block, net.epoch_slots)?
+                let head = extend(net, previous, info, block)?
+                if head != expected[batch.len()] { fail .DifferentBlock { slot: info.header.slot } }
+                batch.push(record(head, previous.tip.point, block)?)
+                previous = head
+            },
+            .BatchDone => {
+                if batch.len() != expected.len() { fail .IncompleteRange }
+                break batch
+            },
+            .NoBlocks => fail .IncompleteRange,
+        }
+        continue
+    }
+}
+
+priv fn run(mut db: store.Store, net: Network, mut session: peer.Client, fd: std.os.Fd, limit: u64) -> Progress
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, store.Native, headers.Native }
+    fails { Error, std.sys.IoError, peer.Error, store.Error, cbor.Error, headers.NativeFault } {
+    let start = session.intersect(fd, intersections(db)?)?
+    let base = saved(db, net, start.point)?
+    let remote = start.tip
+    let received: u64 = 0
+    let rollbacks: u64 = 0
+    let empty_windows: u64 = 0
+    let last_ping = std.sys.Clock.now()
+    let pending = Vec.with_capacity<Head>(WINDOW)
+    while received < limit && base.tip.point != remote.point {
+        if std.sys.Clock.now() - last_ping >= 10_000_000_000 {
+            let _ = session.ping(fd)?
+            last_ping = std.sys.Clock.now()
+        }
+        let gap = std.num.max(1u64, remote.number.saturating_sub(base.tip.number))
+        let count = std.num.min(std.num.min(gap, limit - received), WINDOW)
+        session.request_next(fd, count)?
+        pending.clear()
+        while session.pending() > 0 {
+            match session.read_sync(fd)? {
+                .AwaitReply => {},
+                .RollBackward { point, tip } => {
+                    if !pending.is_empty() || base.tip.point != point { rollbacks += 1 }
+                    rewind(db, net, mut base, mut pending, point)?
+                    remote = tip
+                },
+                .RollForward { header, tip } => {
+                    let previous = if pending.is_empty() { base } else { pending[pending.len() - 1] }
+                    let info = blocks.from_chain_sync(header, net.epoch_slots)?
+                    pending.push(extend(net, previous, info, header)?)
+                    remote = tip
+                },
+                _ => fail .NotOnChain,
+            }
+        }
+        if pending.is_empty() {
+            empty_windows += 1
+            if empty_windows > 1 { fail .NoProgress }
+            continue
+        }
+        empty_windows = 0
+        let batch = fetch(mut session, fd, net, base, pending)?
+        let tip = db.tip()
+        let _ = db.commit(tip.point, base.tip.point, batch)?
+        received += batch.len()
+        base = pending[pending.len() - 1]
+    }
+    if base.tip.point != db.tip().point { fail .NoProgress }
+    Progress { version: session.version, intersection: start.point, tip: db.tip(), received, rollbacks }
+}
+
+/// Download up to `limit` blocks, or finish at the peer's tip. Only committed progress
+/// survives disconnects. Never open this store as validated ledger state.
+pub fn follow(mut db: store.Store, net: Network, address: std.sys.SocketAddr, limit: u64) -> Progress
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, store.Native, headers.Native }
+    fails { Error, std.sys.IoError } {
+    try {
+        let fd = peer.dial(address)?
+        defer std.sys.Net.close_quiet(move fd)
+        let session = peer.Client.open(fd, net.identity.magic)?
+        defer session.close()?
+        run(mut db, net, mut session, fd, limit)?
+    } catch {
+        cbor.Error { at, fault } => fail .Wire { at, fault },
+        headers.NativeFault { call, code } => fail .Native { call, code },
+        peer.Error.Negotiation { reason } => fail .Peer { reason: "negotiation: $reason" },
+        peer.Error.Refused { reason } => fail .Peer { reason: "refusal: $reason" },
+        peer.Error.Protocol { reason } => fail .Peer { reason: "protocol: $reason" },
+        peer.Error.UnexpectedSegment { protocol, responder } => fail .Peer { reason: "unexpected segment $protocol responder=$responder" },
+        peer.Error.Unsolicited { protocol } => fail .Peer { reason: "unsolicited reply on $protocol" },
+        peer.Error.Intersection => fail .NotOnChain,
+        peer.Error.NoBlocks => fail .IncompleteRange,
+        store.Error.Io { op, message } => fail .Store { reason: "$op: $message" },
+        store.Error.Corrupt { reason } | store.Error.Foreign { reason } => fail .Store { reason },
+        store.Error.Unusable => fail .Store { reason: "unusable after failed write" },
+        store.Error.Missing => fail .Store { reason: "missing database" },
+        store.Error.UnknownPoint | store.Error.BeyondRollback => fail .NotOnChain,
+        store.Error.StaleTip => fail .Store { reason: "tip changed" },
+        store.Error.BrokenLink { height } => fail .Store { reason: "broken link at height $height" },
+        store.Error.DuplicateBlock { height } => fail .Store { reason: "duplicate at height $height" },
+        _ => ?,
+    }
+}

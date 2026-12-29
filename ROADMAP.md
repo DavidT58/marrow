@@ -1,6 +1,6 @@
 # Marrow implementation roadmap
 
-**Current stage: M0, not started.** These are acceptance criteria, not results. Set dates only after the feasibility tests. A milestone passes on evidence from a named revision, not on the number of completed tasks.
+**Current stage: M1 and the first M2 integration.** M0 passed on Linux x86-64. The remaining milestones are requirements, not results. A milestone passes on evidence from a named revision, not on the number of completed tasks.
 
 The first useful demo is a restartable Vector testnet follower. The first release is a six-network relay. Do not put a follower in a relay pool.
 
@@ -19,6 +19,21 @@ The first useful demo is a restartable Vector testnet follower. The first releas
 | P1–P2 | Test forging, then a Vector producer | Independent acceptance, safe key handover and separate production approval |
 
 M0 and M1 can share fixtures. Start the reference runs as soon as the profiles are pinned. Build the replay engine and network follower against the same block input. Join them before testing fork choice. After M6, P1 can run alongside A1–A2. P2 requires **both** API stages and P1.
+
+## Feasibility results
+
+**Decision: continue with Blood.** Two Linux x86-64 hosts passed the offline M0 gate. Run `make fetch` once, then `make m0`. The test separates network access for dependency retrieval from the build. It also runs the header, script and store executables in temporary roots with no compiler or host package cache.
+
+| Proof | Observed result | Limit |
+| --- | --- | --- |
+| Native build | Blood 0.0.26, Clang 18.1.3, Rust 1.95.0, Go 1.27.5 and RocksDB 8.9.1 | Requires the tested Linux ABI. No release binary yet. |
+| Network identity | The four reference CLI versions agree on all 24 genesis hashes. The profile harness accepts 18 cases and refuses 51. | The harness supplies the observed digests. This does not certify live network behavior. |
+| Headers | Real Babbage and Conway headers pass. The harness checks 44 cases. TPraos tests also cover the first Shelley and Alonzo headers on both Vector networks. | Requires an independently computed ledger view. It does not prove leader eligibility. |
+| Scripts | 49 cases on 19 scripts match: 27 node-recorded results, 17 derived cases and 5 interface checks. | Protocol 11 only. Cancellation is cooperative. The evaluator uses a Go runtime. |
+| Sockets | TCP and Unix peers make progress under backpressure. The process drains or closes blocked connections at the configured deadline and rebinds both endpoints. | The reactor proof uses a frame echo service, not a complete peer. |
+| Storage | All 13 checks pass, including 37 interruption points during a branch switch, 44 during database creation, a failed sync and a full filesystem. | Process termination is not power loss. Block bytes are in the database, not separate segments. |
+
+The checks are feasibility evidence. They do not establish production safety, a full historical replay or a speed advantage.
 
 ## First work queue
 

@@ -1,0 +1,181 @@
+namespace immutable
+
+/// The chunk layout of a network and the memory limit of the reader.
+@derive(Copy)
+pub struct Options {
+    /// Slots in each chunk: ten Byron security parameters (21600 for k = 2160), in every era.
+    /// Each chunk also has a leading relative slot for a Byron epoch boundary block.
+    pub chunk_slots: u64
+    /// The largest chunk file to read. `chunk_slots` bounds the two index files.
+    pub max_chunk_bytes: u64 = 536870912
+}
+
+pub const MAX_CHUNK_SLOTS: u64 = 1048576
+
+/// One file of a chunk.
+@derive(Copy, Eq, Show)
+pub enum Part { Chunk, Primary, Secondary }
+
+/// Why the reader refused a chunk. `entry` is the position of the first bad block in the chunk.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// The directory holds no chunk file.
+    NoChunks
+    /// A file of the chunk is absent. A gap in the chunk numbers reports the chunk file.
+    Missing { part: Part }
+    /// A file is not a regular file or is larger than its limit.
+    Rejected { part: Part }
+    /// The version byte of the primary index is not 1.
+    PrimaryVersion
+    /// The length or an offset of the primary index is invalid.
+    PrimaryLayout
+    /// A chunk before the last one does not cover every relative slot.
+    Unfinished
+    /// The length of the secondary index disagrees with the primary index.
+    SecondaryLength
+    /// The blocks do not tile the chunk file: offsets start at zero, increase and end inside it.
+    BlockOffset { entry: u64 }
+    /// The header is empty or not inside its block.
+    HeaderSpan { entry: u64 }
+    /// The slot or epoch number disagrees with the position in the primary index.
+    Slot { entry: u64 }
+    /// The CRC-32 of a block differs from the one that the secondary index records.
+    Checksum { entry: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub chunk: u64
+    pub fault: Fault
+}
+
+/// The chunks of a stopped ImmutableDB directory, numbered from zero without a gap.
+pub struct Store {
+    priv dir: str
+    priv options: Options
+    priv chunks: u64
+}
+
+/// Lists `dir` and checks that it holds all three files of chunks 0 to the last one. It reads no
+/// file contents; [[Store.index]] and [[Store.chunk]] do that. Other files are ignored.
+pub fn Store.open(dir: str, options: Options) -> Store needs { std.sys.Fs } fails { Error, std.sys.IoError }
+    requires options.chunk_slots > 0 && options.chunk_slots <= MAX_CHUNK_SLOTS
+{
+    let listing = std.sys.Fs.list(dir)?
+    // Bits 1, 2 and 4 mark the files of a chunk. A run from zero has fewer chunks than the
+    // directory has entries, so larger numbers only prove that a lower chunk is missing.
+    let found = Vec.filled(listing.len(), 0u8)
+    let end: u64 = 0
+    for item in listing {
+        if chunk_file(item.name) is .Some((number, part)) {
+            end = std.num.max(end, std.num.min(number, listing.len()) + 1)
+            if number < found.len() { found[number] |= part.bit() }
+        }
+    }
+    if end == 0 { fail Error { chunk: 0, fault: .NoChunks } }
+    for number in 0..end {
+        let bits: u8 = if number < found.len() { found[number] } else { 0 }
+        for part in [Part.Chunk, .Primary, .Secondary] {
+            if bits & part.bit() == 0 { fail Error { chunk: number, fault: .Missing { part } } }
+        }
+    }
+    Store { dir: dir.clone(), options, chunks: end }
+}
+
+/// The number of chunks. The last one can end before its last slot.
+pub fn Store.len(s: Store) -> u64 { s.chunks }
+
+/// The number of the chunk that holds `slot`, whether or not the store has it yet.
+pub fn Store.chunk_of(s: Store, slot: u64) -> u64 { slot / s.options.chunk_slots }
+
+/// The verified index files of chunk `number`, to read single blocks.
+pub fn Store.index(s: Store, number: u64) -> Index needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let file = s.path(number, .Chunk)
+    let stat = try { file_stat(file)? } catch { e => fail refusal(number, .Chunk, move e)? }
+    if stat.kind != .File || stat.len > s.options.max_chunk_bytes {
+        fail Error { chunk: number, fault: .Rejected { part: .Chunk } }
+    }
+    let entries = s.entries(number, stat.len)?
+    Index { number, file, entries }
+}
+
+/// All of chunk `number`: its index and its blocks, with each CRC-32 checked.
+pub fn Store.chunk(s: Store, number: u64) -> Chunk needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let data = s.read(number, .Chunk, s.options.max_chunk_bytes)?
+    let entries = s.entries(number, data.len())?
+    for at in 0..entries.len() {
+        let e = entries[at]
+        check_crc(number, at, e, data[e.offset..e.offset + e.size])?
+    }
+    Chunk { index: Index { number, file: s.path(number, .Chunk), entries }, data }
+}
+
+/// The entries of chunk `number`, whose chunk file holds `length` bytes.
+priv fn Store.entries(s: Store, number: u64, length: u64) -> Vec<Entry>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    let slots = s.options.chunk_slots
+    // At most one offset for each of the `slots + 1` relative slots, and the final one.
+    let primary = s.read(number, .Primary, 1 + 4 * (slots + 2))?
+    let secondary = s.read(number, .Secondary, ENTRY_BYTES * (slots + 1))?
+    parse(primary, secondary, number, number + 1 == s.chunks, slots, length)?
+}
+
+/// Reads a whole file of a chunk, refusing one over `limit` bytes before it allocates for it.
+priv fn Store.read(s: Store, number: u64, part: Part, limit: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    let data = try { std.sys.Fs.read_regular_bounded(s.path(number, part), limit)? } catch {
+        e => fail refusal(number, part, move e)?
+    }
+    data.into_vec()
+}
+
+priv fn Store.path(s: Store, number: u64, part: Part) -> str {
+    let extension = match part { .Chunk => "chunk", .Primary => "primary", .Secondary => "secondary" }
+    std.path.join(s.dir, "${stem(number)}.$extension")
+}
+
+priv fn Part.bit(p: Part) -> u8 {
+    match p { .Chunk => 1, .Primary => 2, .Secondary => 4 }
+}
+
+/// The metadata of the file that `path` opens, following symbolic links.
+priv fn file_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.stat_fd(fd)?
+}
+
+/// Turns the I/O errors that make a chunk unusable into a refusal; others stay I/O errors.
+priv fn refusal(number: u64, part: Part, move error: std.sys.IoError) -> Error fails { std.sys.IoError } {
+    match error.kind {
+        .NotFound => Error { chunk: number, fault: .Missing { part } },
+        .Invalid | .IsDir => Error { chunk: number, fault: .Rejected { part } },
+        _ => fail error,
+    }
+}
+
+/// The file name of chunk `number` without its extension: at least five digits.
+priv fn stem(number: u64) -> str {
+    let digits = "$number"
+    let name = ""
+    for _ in digits.len()..5 { name.push("0") }
+    name.push(digits)
+    name
+}
+
+/// The chunk and file of a canonical name such as `00042.primary`.
+priv fn chunk_file(name: str) -> Option<(u64, Part)> {
+    let pieces = name.split(".")
+    if pieces.len() != 2 { return .None }
+    let part: Part = match pieces[1] {
+        "chunk" => .Chunk,
+        "primary" => .Primary,
+        "secondary" => .Secondary,
+        _ => return .None,
+    }
+    let number = try { std.num.parse_u64(pieces[0])? } catch { std.Malformed { .. } => return .None, std.Overflow => return .None }
+    if stem(number) != pieces[0] { return .None }
+    .Some((number, part))
+}

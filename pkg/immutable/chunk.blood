@@ -1,0 +1,141 @@
+namespace immutable
+
+priv const ENTRY_BYTES: u64 = 56
+
+/// One block, in chunk order. `offset` and `size` locate it in the chunk file, and the header
+/// offset and size locate its header inside the block.
+@derive(Eq, Show)
+pub struct Entry {
+    /// The absolute slot. An epoch boundary block has the first slot of its epoch.
+    pub slot: u64
+    /// Whether this is a Byron epoch boundary block.
+    pub ebb: bool
+    pub offset: u64
+    pub size: u64
+    pub header_offset: u16
+    pub header_size: u16
+    pub crc: u32
+    /// The header hash that the secondary index records. The reader does not recompute it.
+    pub hash: [u8; 32]
+}
+
+/// The verified primary and secondary index of one chunk. Entries are in slot order.
+pub struct Index {
+    pub number: u64
+    priv file: str
+    priv entries: Vec<Entry>
+}
+
+pub fn Index.len(x: Index) -> u64 { x.entries.len() }
+
+pub fn Index.entry(x: Index, at: u64) -> view Entry from { x } { x.entries[at] }
+
+/// The position of the block at the point (`slot`, `hash`). An epoch boundary block and the block
+/// after it can share a slot.
+pub fn Index.find(x: Index, slot: u64, hash: [u8; 32]) -> Option<u64> {
+    let first = std.slice.partition_point(x.entries, { e => e.slot < slot })
+    for at in first..x.entries.len() {
+        if x.entries[at].slot != slot { break }
+        if x.entries[at].hash == hash { return .Some(at) }
+    }
+    .None
+}
+
+/// Reads block `at` alone from the chunk file and checks its CRC-32.
+pub fn Index.read_block(x: Index, at: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let e = x.entries[at]
+    let fd = std.sys.Fs.open(x.file, .ReadNonBlock)?
+    defer std.sys.close_quiet(move fd)
+    let block = std.sys.Fs.read_exact_at(fd, e.offset, e.size)?
+    check_crc(x.number, at, e, block)?
+    block
+}
+
+/// One chunk in memory with every CRC-32 checked. Its views borrow from it.
+pub struct Chunk {
+    pub index: Index
+    priv data: Vec<u8>
+}
+
+pub fn Chunk.len(c: Chunk) -> u64 { c.index.len() }
+
+pub fn Chunk.entry(c: Chunk, at: u64) -> view Entry from { c } { c.index.entry(at) }
+
+/// The bytes of block `at` exactly as the chunk file holds them.
+pub fn Chunk.block(c: Chunk, at: u64) -> [u8] from { c } {
+    let e = c.index.entries[at]
+    c.data[e.offset..e.offset + e.size]
+}
+
+/// The bytes of the header of block `at` exactly as the chunk file holds them.
+pub fn Chunk.header(c: Chunk, at: u64) -> [u8] from { c } {
+    let e = c.index.entries[at]
+    let start = e.offset + e.header_offset.to_u64()
+    c.data[start..start + e.header_size.to_u64()]
+}
+
+priv fn check_crc(chunk: u64, at: u64, e: Entry, block: [u8]) fails { Error } {
+    if std.hash.crc32(block) != e.crc { fail Error { chunk, fault: .Checksum { entry: at } } }
+}
+
+/// Checks the index files of chunk `number` against a chunk file of `length` bytes and returns one
+/// entry per block. Only the `last` chunk may have a primary index that ends before the last
+/// relative slot. `primary` holds at most `chunk_slots + 2` offsets.
+priv fn parse(primary: [u8], secondary: [u8], number: u64, last: bool, chunk_slots: u64, length: u64) -> Vec<Entry>
+    fails { Error }
+{
+    if primary.len() == 0 || primary[0] != 1 { fail Error { chunk: number, fault: .PrimaryVersion } }
+    if primary.len() < 5 || (primary.len() - 1) % 4 != 0 { fail Error { chunk: number, fault: .PrimaryLayout } }
+    let slots = (primary.len() - 1) / 4 - 1
+    if !last && slots != chunk_slots + 1 { fail Error { chunk: number, fault: .Unfinished } }
+    if std.bytes.load_u32_be(primary, 1) != 0 { fail Error { chunk: number, fault: .PrimaryLayout } }
+
+    // The primary index holds, for each relative slot, the start of its record in the secondary
+    // index; an empty slot repeats the offset. Relative slot 0 is for an epoch boundary block,
+    // whose marker is the epoch number, equal to the chunk number.
+    let first = number * chunk_slots
+    let entries: Vec<Entry> = []
+    let end: u64 = 0
+    for rel in 0..slots {
+        let next = std.bytes.load_u32_be(primary, 5 + 4 * rel).to_u64()
+        if next == end { continue }
+        if next != end + ENTRY_BYTES { fail Error { chunk: number, fault: .PrimaryLayout } }
+        if next > secondary.len() { fail Error { chunk: number, fault: .SecondaryLength } }
+        let ebb = rel == 0
+        let slot = if ebb { first } else { first + rel - 1 }
+        let marker = if ebb { number } else { slot }
+        if std.bytes.load_u64_be(secondary, end + 48) != marker {
+            fail Error { chunk: number, fault: .Slot { entry: entries.len() } }
+        }
+        let hash: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_from(mut hash, secondary[end + 16..end + 48])
+        entries.push(Entry {
+            slot,
+            ebb,
+            offset: std.bytes.load_u64_be(secondary, end),
+            size: 0,
+            header_offset: std.bytes.load_u16_be(secondary, end + 8),
+            header_size: std.bytes.load_u16_be(secondary, end + 10),
+            crc: std.bytes.load_u32_be(secondary, end + 12),
+            hash,
+        })
+        end = next
+    }
+    if end != secondary.len() { fail Error { chunk: number, fault: .SecondaryLength } }
+
+    // Each block ends where the next one starts, and the last one at the end of the chunk file.
+    for at in 0..entries.len() {
+        let e = entries[at]
+        let stop = if at + 1 < entries.len() { entries[at + 1].offset } else { length }
+        if (at == 0 && e.offset != 0) || stop <= e.offset || stop > length {
+            fail Error { chunk: number, fault: .BlockOffset { entry: at } }
+        }
+        let size = stop - e.offset
+        if e.header_size == 0 || e.header_offset.to_u64() + e.header_size.to_u64() > size {
+            fail Error { chunk: number, fault: .HeaderSpan { entry: at } }
+        }
+        entries[at].size = size
+    }
+    if entries.is_empty() && length != 0 { fail Error { chunk: number, fault: .BlockOffset { entry: 0 } } }
+    entries
+}

@@ -1,0 +1,157 @@
+namespace immutable
+
+// Synthetic stores in memory with four slots per chunk. `python3 tests/immutable.py` checks the
+// reader against real chunks.
+
+priv const SLOTS: u64 = 4
+
+/// Writes chunk `number` with one block for each (relative slot, block bytes) pair, in order. The
+/// primary index covers `covered` relative slots. A block's header is its bytes 1 and 2, and its
+/// hash is its first byte, repeated.
+priv fn put_chunk(number: u64, covered: u64, blocks: [(u64, str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let primary = std.bytes.Bytes.new()
+    let secondary = std.bytes.Bytes.new()
+    primary.push_byte(1)
+    primary.push_u32_be(0)
+    let at: u64 = 0
+    for rel in 0..covered {
+        if at < blocks.len() && blocks[at].0 == rel {
+            let block = blocks[at].1
+            secondary.push_u64_be(data.len())
+            secondary.push_u16_be(1)
+            secondary.push_u16_be(2)
+            secondary.push_u32_be(std.hash.crc32(std.bytes.of_str(block)))
+            let hash: [u8; 32] = [block.byte(0); 32]
+            secondary.push_bytes(hash)
+            secondary.push_u64_be(if rel == 0 { number } else { number * SLOTS + rel - 1 })
+            data.push_str(block)
+            at += 1
+        }
+        primary.push_u32_be(secondary.len().to_u32())
+    }
+    std.sys.Fs.write("db/0000$number.chunk", data.into_vec())?
+    std.sys.Fs.write("db/0000$number.primary", primary.into_vec())?
+    std.sys.Fs.write("db/0000$number.secondary", secondary.into_vec())?
+}
+
+priv fn hash_of(block: str) -> [u8; 32] { [block.byte(0); 32] }
+
+/// The refusal that reading every chunk of a store opened with `options` gives, if any.
+priv fn store_refusal(options: Options = .{ chunk_slots: SLOTS }) -> Option<Error>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    try {
+        let store = Store.open("db", options)?
+        for number in 0..store.len() {
+            let _ = store.chunk(number)?
+        }
+        .None
+    } catch {
+        Error { chunk, fault } => .Some(Error { chunk, fault }),
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+    }
+}
+
+/// The refusal that `store.index(number)` gives, if any.
+priv fn index_refusal(store: Store, number: u64) -> Option<Error> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = store.index(number)?
+        .None
+    } catch {
+        Error { chunk, fault } => .Some(Error { chunk, fault }),
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+    }
+}
+
+test "an epoch boundary block and the first block of its epoch share a slot" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("db")?
+        put_chunk(0, 5, [(0, "E00"), (1, "A11"), (3, "B22")])?
+        put_chunk(1, 2, [(0, "F33"), (1, "C44")])?
+        let store = Store.open("db", .{ chunk_slots: SLOTS })?
+        assert store.len() == 2
+        assert store.chunk_of(4) == 1
+        let chunk = store.chunk(1)?
+        assert chunk.len() == 2
+        assert chunk.entry(0).ebb && chunk.entry(0).slot == 4
+        assert !chunk.entry(1).ebb && chunk.entry(1).slot == 4
+        assert chunk.index.find(4, hash_of("F33")) == .Some(0)
+        assert chunk.index.find(4, hash_of("C44")) == .Some(1)
+        assert chunk.index.find(4, hash_of("A11")) == .None
+        assert std.bytes.cmp(chunk.block(1), b"C44") is .Equal
+        assert std.bytes.cmp(chunk.header(1), b"44") is .Equal
+
+        let index = store.index(0)?
+        assert index.find(2, hash_of("B22")) == .Some(2)
+        assert index.find(3, hash_of("B22")) == .None
+        let block = index.read_block(2)?
+        assert std.bytes.cmp(block, b"B22") is .Equal
+    }
+}
+
+test "only the last chunk may end before its last slot" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("db")?
+        put_chunk(0, 3, [(1, "A11")])?
+        put_chunk(1, 0, [])?
+        assert store_refusal()? == .Some(Error { chunk: 0, fault: .Unfinished })
+        let empty = Store.open("db", .{ chunk_slots: SLOTS })?.chunk(1)?
+        assert empty.len() == 0
+        std.sys.Fs.remove("db/00001.chunk")?
+        std.sys.Fs.remove("db/00001.primary")?
+        std.sys.Fs.remove("db/00001.secondary")?
+        assert store_refusal()? == .None
+    }
+}
+
+test "a directory with a gap or a missing file is refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("db")?
+        assert store_refusal()? == .Some(Error { chunk: 0, fault: .NoChunks })
+        put_chunk(0, 5, [(1, "A11")])?
+        put_chunk(2, 5, [(1, "B22")])?
+        assert store_refusal()? == .Some(Error { chunk: 1, fault: .Missing { part: .Chunk } })
+        put_chunk(1, 5, [])?
+        assert store_refusal()? == .None
+        std.sys.Fs.remove("db/00001.secondary")?
+        assert store_refusal()? == .Some(Error { chunk: 1, fault: .Missing { part: .Secondary } })
+    }
+}
+
+test "each damaged field and each oversized file is refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("db")?
+        // Chunk 0: relative slots 1 and 3 hold blocks of 4 bytes, at offsets 0 and 4.
+        put_chunk(0, 5, [(1, "A111"), (3, "B222")])?
+        assert store_refusal()? == .None
+        let cases: [(str, u64, u8, Fault); 11] = [
+            ("db/00000.chunk", 6, 0, .Checksum { entry: 1 }),
+            ("db/00000.primary", 0, 2, .PrimaryVersion),
+            ("db/00000.primary", 4, 56, .PrimaryLayout),
+            ("db/00000.primary", 12, 55, .PrimaryLayout),
+            ("db/00000.primary", 20, 0, .PrimaryLayout),
+            ("db/00000.secondary", 7, 1, .BlockOffset { entry: 0 }),
+            ("db/00000.secondary", 63, 0, .BlockOffset { entry: 0 }),
+            ("db/00000.secondary", 63, 8, .BlockOffset { entry: 1 }),
+            ("db/00000.secondary", 67, 4, .HeaderSpan { entry: 1 }),
+            ("db/00000.secondary", 111, 3, .Slot { entry: 1 }),
+            ("db/00000.secondary", 55, 1, .Slot { entry: 0 }),
+        ]
+        for (path, at, value, fault) in cases {
+            let data = std.sys.Fs.read(path)?
+            let damaged = data.clone()
+            damaged[at] = value
+            std.sys.Fs.write(path, damaged)?
+            assert store_refusal()? == .Some(Error { chunk: 0, fault })
+            std.sys.Fs.write(path, data)?
+        }
+
+        let limit: Options = .{ chunk_slots: SLOTS, max_chunk_bytes: 7 }
+        let oversize = Error { chunk: 0, fault: .Rejected { part: .Chunk } }
+        assert store_refusal(limit)? == .Some(oversize)
+        assert index_refusal(Store.open("db", limit)?, 0)? == .Some(oversize)
+        std.sys.Fs.write("db/00000.primary", Vec.filled(1 + 4 * 7, 0u8))?
+        assert store_refusal()? == .Some(Error { chunk: 0, fault: .Rejected { part: .Primary } })
+    }
+}

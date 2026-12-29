@@ -1,0 +1,188 @@
+namespace peer
+
+pub const HANDSHAKE: u16 = 0
+pub const CHAIN_SYNC: u16 = 2
+pub const BLOCK_FETCH: u16 = 3
+pub const KEEP_ALIVE: u16 = 8
+
+@derive(Show)
+pub enum Error {
+    Negotiation { reason: handshake.Error }
+    Refused { reason: handshake.Refusal }
+    Protocol { reason: exchange.Error }
+    UnexpectedSegment { protocol: u16, responder: bool }
+    Unsolicited { protocol: u16 }
+    Intersection
+    NoBlocks
+}
+
+@derive(Eq, Show)
+pub struct Intersection {
+    pub point: wire.Point
+    pub tip: wire.Tip
+}
+
+/// An initiator-only session. The caller owns the connected socket and must close both
+/// resources on any error. Ranges and header windows take turns on this connection.
+pub struct Client {
+    pub version: u16
+    priv link: bearer.Link
+    priv sync: exchange.ChainSync
+    priv fetch: exchange.BlockFetch
+    priv next_cookie: u16 = 0
+    priv inbox: wire.Inbox
+    priv encoder: cbor.Encoder
+}
+
+pub fn dial(address: std.sys.SocketAddr) -> std.os.Fd from {}
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 10, nsec: 0 }))?
+}
+
+priv fn negotiate(mut link: bearer.Link, socket: std.os.Fd, magic: u32) -> u16
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, cbor.Error, Error } {
+    let deadline = bearer.after_ms(10_000)
+    let offer = handshake.Offer.peer([14, 15], magic, true) catch {
+        reason => fail .Negotiation { reason },
+    }
+    link.queue(HANDSHAKE, false, offer.propose(false))?
+    link.flush(socket, deadline)?
+    let packet = link.receive(socket, deadline)?
+    check_segment(packet.header, HANDSHAKE)?
+    let answer = offer.verify(false, packet.payload) catch {
+        cbor.Error { at, fault } => fail cbor.Error { at, fault },
+        reason => fail .Negotiation { reason },
+    }
+    match move answer {
+        .Accepted { version, .. } => version,
+        .Refused { refusal } => fail .Refused { reason: refusal },
+        .Table { .. } => fail .Negotiation { reason: .Unexpected },
+    }
+}
+
+pub fn Client.open(socket: std.os.Fd, magic: u32) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, cbor.Error, Error } {
+    let link = bearer.Link.open(socket)?
+    let version = negotiate(mut link, socket, magic) catch {
+        e => {
+            link.close()?
+            fail e
+        },
+    }
+    Client {
+        version, link,
+        sync: exchange.ChainSync.new(), fetch: exchange.BlockFetch.new(),
+        inbox: wire.Inbox.new(exchange.LARGE_MESSAGE_LIMIT + 131072),
+        encoder: cbor.Encoder.new(),
+    }
+}
+
+pub fn Client.close(move client: Client) needs { std.sys.Poll } fails { std.sys.IoError } {
+    client.link.close()?
+}
+
+priv fn check_segment(header: wire.Segment, expected: u16) fails { Error } {
+    if header.protocol != expected || !header.responder {
+        fail .UnexpectedSegment { protocol: header.protocol, responder: header.responder }
+    }
+}
+
+priv fn receive(mut link: bearer.Link, socket: std.os.Fd, mut inbox: wire.Inbox, protocol: u16, limit: u64)
+    -> [u8] from { inbox }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, cbor.Error, Error } {
+    let deadline = bearer.after_ms(30_000)
+    let supplied: u64 = 0
+    loop {
+        if inbox.next()? is .Some(message) { break message }
+        let packet = link.receive(socket, deadline)?
+        check_segment(packet.header, protocol)?
+        supplied += packet.payload.len()
+        // The final segment may also contain the next message.
+        if supplied > limit + wire.MAX_PAYLOAD { fail wire.invalid(0) }
+        inbox.push(packet.payload)?
+        continue
+    }
+}
+
+/// A point beyond the last reply in a window belongs to no request. Never feed a
+/// buffered remainder to a different mini-protocol or to a subsequent request.
+priv fn drained(inbox: wire.Inbox, protocol: u16) fails { Error } {
+    if !inbox.is_empty() { fail .Unsolicited { protocol } }
+}
+
+pub fn Client.ping(mut client: Client, socket: std.os.Fd) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, cbor.Error, Error } {
+    if client.sync.pending() != 0 || client.fetch.pending() != 0 { fail .Protocol { reason: .Unexpected } }
+    let request = exchange.KeepAlive.Request.Ping { cookie: client.next_cookie }
+    let state = exchange.KeepAlive.new().request(request) catch { reason => fail .Protocol { reason } }
+    client.next_cookie = (client.next_cookie.to_u32() + 1).to_u16()
+    client.encoder.clear()
+    request.put(mut client.encoder)
+    client.link.queue(KEEP_ALIVE, false, client.encoder.view_of())?
+    let start = std.sys.Clock.now()
+    client.link.flush(socket, bearer.after_ms(10_000))?
+    let raw = receive(mut client.link, socket, mut client.inbox, KEEP_ALIVE, exchange.SMALL_MESSAGE_LIMIT)?
+    let reply = exchange.KeepAlive.Reply.decode(raw)?
+    let _ = state.reply(reply) catch { reason => fail .Protocol { reason } }
+    drained(client.inbox, KEEP_ALIVE)?
+    (std.sys.Clock.now() - start) / 1000
+}
+
+priv fn Client.queue_sync(mut client: Client, request: exchange.ChainSync.Request)
+    needs { std.sys.Clock } fails { Error, cbor.Error } {
+    if client.fetch.pending() != 0 { fail .Protocol { reason: .Unexpected } }
+    client.sync = client.sync.request(request) catch { reason => fail .Protocol { reason } }
+    client.encoder.clear()
+    request.put(mut client.encoder)
+    client.link.queue(CHAIN_SYNC, false, client.encoder.view_of())?
+}
+
+pub fn Client.intersect(mut client: Client, socket: std.os.Fd, move points: Vec<wire.Point>) -> Intersection
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, cbor.Error, Error } {
+    let request = exchange.ChainSync.Request.FindIntersect { points }
+    client.queue_sync(request)?
+    client.link.flush(socket, bearer.after_ms(10_000))?
+    let reply = client.read_sync(socket)?
+    let .IntersectFound { point, tip } = reply else { fail .Intersection }
+    let .FindIntersect { points: offered } = request else { fail .Intersection }
+    if !offered.contains(point) { fail .Intersection }
+    Intersection { point, tip }
+}
+
+pub fn Client.request_next(mut client: Client, socket: std.os.Fd, count: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, cbor.Error, Error } {
+    for _ in 0..count { client.queue_sync(.RequestNext)? }
+    client.link.flush(socket, bearer.after_ms(10_000))?
+}
+
+pub fn Client.pending(client: Client) -> u64 { client.sync.pending() }
+
+pub fn Client.read_sync(mut client: Client, socket: std.os.Fd) -> exchange.ChainSync.Reply from { client }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, cbor.Error, Error } {
+    let raw = receive(mut client.link, socket, mut client.inbox, CHAIN_SYNC, exchange.SMALL_MESSAGE_LIMIT)?
+    let reply = exchange.ChainSync.Reply.decode(raw)?
+    client.sync = client.sync.reply(reply) catch { reason => fail .Protocol { reason } }
+    if client.sync.pending() == 0 { drained(client.inbox, CHAIN_SYNC)? }
+    reply
+}
+
+pub fn Client.request_range(mut client: Client, socket: std.os.Fd, first: wire.Point, last: wire.Point)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, cbor.Error, Error } {
+    if client.sync.pending() != 0 { fail .Protocol { reason: .Unexpected } }
+    let request = exchange.BlockFetch.Request.RequestRange { first, last }
+    client.fetch = client.fetch.request(request) catch { reason => fail .Protocol { reason } }
+    client.encoder.clear()
+    request.put(mut client.encoder)
+    client.link.queue(BLOCK_FETCH, false, client.encoder.view_of())?
+    client.link.flush(socket, bearer.after_ms(10_000))?
+}
+
+pub fn Client.read_fetch(mut client: Client, socket: std.os.Fd) -> exchange.BlockFetch.Reply from { client }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, cbor.Error, Error } {
+    let raw = receive(mut client.link, socket, mut client.inbox, BLOCK_FETCH, client.fetch.reply_limit())?
+    let reply = exchange.BlockFetch.Reply.decode(raw)?
+    client.fetch = client.fetch.reply(reply) catch { reason => fail .Protocol { reason } }
+    if client.fetch.pending() == 0 { drained(client.inbox, BLOCK_FETCH)? }
+    if reply is .NoBlocks { fail .NoBlocks }
+    reply
+}

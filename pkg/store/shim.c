@@ -2,6 +2,7 @@
 // Copies RocksDB-owned memory into caller-owned buffers with explicit lengths.
 // Every RocksDB pointer is released here or by the caller; no caller buffer is retained.
 // Storage policy lives in Blood.
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -14,6 +15,13 @@ void rocksdb_free(void *ptr);
 const char *rocksdb_pinnableslice_value(const rocksdb_pinnableslice_t *slice, size_t *len);
 const char *rocksdb_iter_key(const rocksdb_iterator_t *iter, size_t *len);
 const char *rocksdb_iter_value(const rocksdb_iterator_t *iter, size_t *len);
+
+// A process-unique number for each open store, so that a snapshot of one store is never
+// read through another.
+uint64_t marrow_store_next_instance(void) {
+    static _Atomic uint64_t next = 1;
+    return atomic_fetch_add(&next, 1);
+}
 
 // Copies at most cap bytes of an error message, frees it and returns the bytes copied.
 uint64_t marrow_store_error_take(char *message, uint8_t *out, size_t cap) {

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from follow import run
+from follow import compare, run
 
 
 def load(binary, network, source, db, *args, status=0):
@@ -49,6 +49,10 @@ def exercise(binary, work):
     assert c["tip"]["hash"] == ref["tip"]["hash"], c
     imported = load(binary, name, src, work / "full")
     assert imported["tip"] == c["tip"] and imported["height"] == c["height"], imported
+    assert compare(binary, src, db, name)["height"] == imported["height"]
+    assert "DifferentLength" in compare(binary, sliced, db, name, expect=1)
+    assert "no database" in compare(binary, src, work / "missing", name, expect=1)
+    assert not (work / "missing").exists()
     assert load(binary, name, src, db)["received"] == 0
     assert signature(src) == old, "reference history changed"
 

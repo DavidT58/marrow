@@ -62,6 +62,10 @@ pub enum Error {
     BeyondRollback
     BrokenLink { height: u64 }
     DuplicateBlock { height: u64 }
+    /// As many snapshots as `SnapshotLimits.count` allows are already live.
+    SnapshotLimit
+    /// The snapshot was released or has expired, or belongs to another store.
+    SnapshotGone
 }
 
 pub fn Error.describe(e: Error) -> str {
@@ -76,11 +80,13 @@ pub fn Error.describe(e: Error) -> str {
         .BeyondRollback => "rollback point is beyond the rollback window",
         .BrokenLink { height } => "block at height $height does not extend its predecessor",
         .DuplicateBlock { height } => "block at height $height is already on the chain",
+        .SnapshotLimit => "too many live snapshots",
+        .SnapshotGone => "the snapshot is released or expired",
     }
 }
 
 /// An open database. Height counts stored blocks from origin (height 0).
-/// One writer; reads see the last committed change.
+/// One writer; reads see the last committed change, or a snapshot of an earlier one.
 pub linear struct Store {
     priv db: DbRef
     priv read: ReadRef
@@ -91,11 +97,16 @@ pub linear struct Store {
     priv immutable: u64
     priv tip: wire.Tip
     priv unusable: bool
+    priv instance: u64
+    priv limits: SnapshotLimits
+    priv views: Vec<Option<Pinned>>
+    priv taken: u64
 }
 
 /// Opens the database at `path` for `identity`; `create` allows a new one. A database of
 /// another network, or a directory holding other files, is refused and left unmodified.
-pub fn open(path: str, identity: Identity, create: bool) -> Store needs { Native, std.sys.Fs } fails { Error } {
+pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits = .{}) -> Store
+    needs { Native, std.sys.Fs } fails { Error } {
     let expected = encode_identity(identity)
     let present = exists("$path/CURRENT")?
     if !present && !create { fail .Missing }
@@ -133,11 +144,18 @@ pub fn open(path: str, identity: Identity, create: bool) -> Store needs { Native
         immutable,
         tip,
         unusable: false,
+        instance: Native.next_instance(),
+        limits,
+        views: [],
+        taken: 0,
     }
 }
 
 pub fn Store.close(move s: Store) needs { Native } {
-    let Store { db, read, write, .. } = move s
+    let Store { db, read, write, views, .. } = move s
+    for view in views {
+        if view is .Some(pinned) { unpin(db, pinned) }
+    }
     Native.close(db)
     Native.read_options_destroy(read)
     Native.write_options_destroy(write)
@@ -184,53 +202,67 @@ pub fn Store.commit(
     let tip = apply(s, batch, target, blocks, immutable)?
     Native.batch_put(batch, KEY_HEAD, head_value(height, immutable))
 
+    let written: u64 = 0
+    Native.batch_data(batch, mut written)
     let error: u64 = 0
     Native.batch_write(s.db, s.write, batch, mut error)
     if error != 0 {
         s.unusable = true
         check(error, "commit")?
     }
+    age_snapshots(mut s, written)
     s.height = height
     s.immutable = immutable
     s.tip = tip
     tip
 }
 
-/// The height of `point` on the stored chain, if it is there.
-pub fn Store.height_of(s: Store, point: wire.Point) -> Option<u64> needs { Native } fails { Error } {
+/// The height of `point` on the chain, if it is there. Here and below, `at` reads a snapshot
+/// instead of the current chain.
+pub fn Store.height_of(s: Store, point: wire.Point, at: Option<Snapshot> = .None) -> Option<u64>
+    needs { Native } fails { Error } {
+    let (read, _) = view(s, at)?
     match point {
         .Origin => .Some(0),
         .At { slot, hash } => {
-            let .Some(record) = db_get(s.db, s.read, prefixed_key(KIND_HASH, hash))? else { return .None }
+            let .Some(record) = db_get(s.db, read, prefixed_key(KIND_HASH, hash))? else { return .None }
             let height = decode_height(record)?
-            let entry = chain_at(s.db, s.read, height)?
+            let entry = chain_at(s.db, read, height)?
             if entry.slot == slot && std.bytes.eq(entry.hash, hash) { .Some(height) } else { .None }
         },
     }
 }
 
-pub fn Store.point_at(s: Store, height: u64) -> Option<wire.Point> needs { Native } fails { Error } {
-    if height > s.height { return .None }
-    .Some(tip_at(s.db, s.read, height)?.point)
+pub fn Store.point_at(s: Store, height: u64, at: Option<Snapshot> = .None) -> Option<wire.Point>
+    needs { Native } fails { Error } {
+    let (read, tip) = view(s, at)?
+    if height > tip { return .None }
+    .Some(tip_at(s.db, read, height)?.point)
 }
 
 /// The exact bytes of the block at `height`; the first block is at height 1.
-pub fn Store.block_at(s: Store, height: u64) -> Option<Vec<u8>> needs { Native } fails { Error } {
-    if height == 0 || height > s.height { return .None }
-    let .Some(bytes) = db_get(s.db, s.read, height_key(KIND_BLOCK, height))? else {
+pub fn Store.block_at(s: Store, height: u64, at: Option<Snapshot> = .None) -> Option<Vec<u8>>
+    needs { Native } fails { Error } {
+    let (read, tip) = view(s, at)?
+    if height == 0 || height > tip { return .None }
+    let .Some(bytes) = db_get(s.db, read, height_key(KIND_BLOCK, height))? else {
         fail corrupt("block is missing")
     }
     .Some(bytes)
 }
 
-pub fn Store.state(s: Store, key: [u8]) -> Option<Vec<u8>> needs { Native } fails { Error } {
-    db_get(s.db, s.read, prefixed_key(KIND_STATE, key))?
+pub fn Store.state(s: Store, key: [u8], at: Option<Snapshot> = .None) -> Option<Vec<u8>>
+    needs { Native } fails { Error } {
+    let (read, _) = view(s, at)?
+    db_get(s.db, read, prefixed_key(KIND_STATE, key))?
 }
 
 /// Ledger state entries with keys at or after `from`, in byte order, at most `limit`.
 /// Continue a page with the last key followed by a zero byte.
-pub fn Store.state_scan(s: Store, from: [u8], limit: u64) -> Vec<Entry> needs { Native } fails { Error } {
-    let page = raw_scan(s, prefixed_key(KIND_STATE, from), .Some(KIND_STATE), limit)?
+pub fn Store.state_scan(s: Store, from: [u8], limit: u64, at: Option<Snapshot> = .None) -> Vec<Entry>
+    needs { Native } fails { Error } {
+    let (read, _) = view(s, at)?
+    let page = raw_scan(s.db, read, prefixed_key(KIND_STATE, from), .Some(KIND_STATE), limit)?
     for entry in mut page { entry.key = entry.key.view_of()[1..].to_vec() }
     page
 }
@@ -249,7 +281,7 @@ pub fn Store.verify(s: Store) -> Report needs { Native } fails { Error } {
     let previous: Option<u64> = .None
     let from: Vec<u8> = []
     loop {
-        let page = raw_scan(s, from, .None, 64)?
+        let page = raw_scan(s.db, s.read, from, .None, 64)?
         let count = page.len()
         if count == 0 { break }
         for entry in page {
@@ -502,8 +534,9 @@ priv fn is_empty(db: DbRef, read: ReadRef) -> bool needs { Native } fails { Erro
 }
 
 /// Records with keys at or after `from`, stopping at the first key of another `kind`.
-priv fn raw_scan(s: Store, from: [u8], kind: Option<u8>, limit: u64) -> Vec<Entry> needs { Native } fails { Error } {
-    let iter = Native.iter_create(s.db, s.read)
+priv fn raw_scan(db: DbRef, read: ReadRef, from: [u8], kind: Option<u8>, limit: u64) -> Vec<Entry>
+    needs { Native } fails { Error } {
+    let iter = Native.iter_create(db, read)
     defer Native.iter_destroy(iter)
     Native.iter_seek(iter, from)
     let out: Vec<Entry> = []

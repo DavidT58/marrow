@@ -18,6 +18,13 @@ def run(marrow, reference, directory, network, *extra, expect=0):
     return json.loads(proc.stdout) if not expect else proc.stderr
 
 
+def compare(marrow, source, database, network, expect=0):
+    command = [marrow, "compare", source, "--database-path", database, "--network", network]
+    proc = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == expect, (command, proc.stderr, proc.stdout)
+    return json.loads(proc.stdout) if not expect else proc.stderr
+
+
 def exercise(marrow, directory):
     ref = json.loads(Path(os.environ["REFERENCE_READY"]).read_text())
     assert ref["host"] == "127.0.0.1"
@@ -33,6 +40,7 @@ def exercise(marrow, directory):
     assert start["state"] == "downloaded" and start["received"] == start["height"] == 257, start
     assert start["intersection"] is None
     immutable = Path(os.environ["REFERENCE_IMMUTABLE"])
+    assert "DifferentLength" in compare(marrow, immutable, db, name, expect=1)
     with (immutable / "00000.secondary").open("rb") as records:
         records.seek(256 * 56 + 16)
         assert start["tip"]["hash"] == records.read(32).hex()
@@ -44,7 +52,9 @@ def exercise(marrow, directory):
     assert end["height"] == height and end["received"] == height - 257, end
     resumed = run(marrow, ref, db, name)
     assert resumed["received"] == 0 and resumed["tip"] == end["tip"], resumed
-    print(f"{name}: {height} stored blocks, tip {end['tip']}, two restarts, both cross-network refusals passed")
+    match = compare(marrow, immutable, db, name)
+    assert match["state"] == "matched" and match["height"] == height and match["tip"] == end["tip"], match
+    print(f"{name}: {height} byte-identical blocks, tip {end['tip']}, two restarts, both cross-network refusals passed")
 
 
 if __name__ == "__main__":

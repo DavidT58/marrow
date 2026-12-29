@@ -1,0 +1,195 @@
+/// Who takes part in peer sharing and which addresses go into a reply. Pure functions that match
+/// ouroboros-network f4bf3dd066553e48695800a4df0c5b0870060400: `Ouroboros/Network/PeerSharing.hs`,
+/// `PeerSelection/State/KnownPeers.hs`, `PeerSelection/Governor/KnownPeers.hs` and cardano-node
+/// 11.2.4 `Configuration/POM.hs`.
+namespace sharing
+
+/// The most addresses one reply holds (the reference `ps_POLICY_PEER_SHARE_MAX_PEERS`).
+pub const MAX_SHARED: u64 = 10
+/// How long one salt orders the replies (the reference `ps_POLICY_PEER_SHARE_STICKY_TIME`).
+pub const STICKY_MILLIS: u64 = 823_000
+
+/// The node's `PeerSharing` setting. When it is unset, the reference enables sharing unless the
+/// node has block producer credentials, because sharing shows its address.
+pub fn enabled(configured: Option<bool>, block_producer: bool) -> bool {
+    configured ?? !block_producer
+}
+
+/// One connection, as the handshake left it.
+@derive(Copy, Eq, Show)
+pub struct Link {
+    /// The negotiated `peerSharing`: both sides offered it. Without it protocol 10 does not run.
+    pub agreed: bool
+    /// This node opened the connection.
+    pub outbound: bool
+    /// Neither side is initiator-only, so both sides can start mini-protocols.
+    pub duplex: bool
+}
+
+/// The sides of peer sharing that may run on one connection.
+@derive(Copy, Eq, Show)
+pub struct Roles {
+    /// Send `Request`: the requester, a mini-protocol that this node starts.
+    pub ask: bool
+    /// Answer the peer's `Request`: the responder.
+    pub serve: bool
+}
+
+/// The connection opener starts requesters, the acceptor responders; on a duplex connection both
+/// do both.
+pub fn Link.roles(link: Link) -> Roles {
+    Roles {
+        ask: link.agreed && (link.outbound || link.duplex),
+        serve: link.agreed && (!link.outbound || link.duplex),
+    }
+}
+
+/// The amount that the reference asks of each of `requests` peers when `wanted` peers are missing:
+/// an even share, at least 8 and at most 255. It has at most two requests in flight.
+pub fn request_amount(wanted: u64, requests: u64) -> u8 requires requests >= 1 {
+    std.num.min(255, std.num.max(8, wanted / requests)).to_u8()
+}
+
+/// Where a peer was named. It fixes the advertise flag (the reference `PeerAdvertise`).
+@derive(Copy, Eq, Show)
+pub enum Source {
+    /// A local or public root of the topology, with its `advertise` value.
+    Root { advertise: bool }
+    /// A bootstrap peer, never shared.
+    Bootstrap
+    /// A ledger peer. It gets no flag, so it is not shared unless another source set one.
+    Ledger
+    /// Received by peer sharing, or a duplex inbound peer. Shared unless a source forbade it.
+    Discovered
+}
+
+/// The advertise flag after `source` names a peer. `known` is `.None` for a new peer, else its
+/// current flag.
+pub fn advertise(source: Source, known: Option<Option<bool>>) -> Option<bool> {
+    match source {
+        .Root { advertise } => .Some(advertise),
+        .Bootstrap => .Some(false),
+        .Ledger => known ?? .None,
+        .Discovered => known ?? .Some(true),
+    }
+}
+
+/// What a reply needs to know about one known peer.
+@derive(Copy, Eq, Show)
+pub struct Candidate {
+    pub address: std.sys.SocketAddr
+    /// From `advertise`.
+    pub advertise: Option<bool>
+    /// A connection with this address succeeded at some time: outbound, or a duplex inbound one.
+    pub connected: bool
+    /// Connection failures that the node did not clear yet.
+    pub failures: u32
+}
+
+/// The reference `getPeerSharingResponsePeers`. The negotiated flag of the candidate does not count.
+pub fn Candidate.shareable(candidate: Candidate) -> bool {
+    candidate.advertise == .Some(true) && candidate.connected && candidate.failures == 0
+}
+
+/// The reference `computePeerSharingPeers`: at most `min(asked, MAX_SHARED)` shareable addresses
+/// in the order of a hash that `salt` keys. The same salt and peers give the same reply.
+pub fn select(candidates: [Candidate], asked: u8, salt: u64) -> Vec<std.sys.SocketAddr> {
+    let limit = std.num.min(asked.to_u64(), MAX_SHARED)
+    let best: Vec<Ranked> = []
+    for candidate in candidates {
+        if candidate.shareable() { rank(mut best, limit, salt, candidate.address) }
+    }
+    [entry.address for entry in best]
+}
+
+/// False for an address that cannot name a TCP peer: port 0, or an unspecified, multicast or
+/// IPv4 broadcast address. Private and loopback addresses pass. The reference does not filter.
+pub fn dialable(address: std.sys.SocketAddr) -> bool {
+    match address {
+        .V4 { ip, port } => {
+            let bits = ip.bits()
+            port != 0 && bits != 0 && bits != 0xffff_ffff && bits >> 28 != 0xe
+        },
+        .V6 { ip, port, .. } => port != 0 && ip != std.sys.Ipv6Addr.UNSPECIFIED && ip.octets()[0] != 0xff,
+    }
+}
+
+/// The addresses of received replies that are worth adding: dialable, not yet known, distinct and
+/// at most `limit`, the number of peers that are still wanted. The order is a hash that `salt`
+/// keys (the reference `takeNPeers`, with a new salt for each batch). `known` must also cover the
+/// big ledger peers, which the reference never takes from a reply.
+pub fn admit(replies: [std.sys.SocketAddr], known: |std.sys.SocketAddr| -> bool, limit: u64, salt: u64) -> Vec<std.sys.SocketAddr> {
+    let best: Vec<Ranked> = []
+    for address in replies {
+        if dialable(address) && !known(address) { rank(mut best, limit, salt, address) }
+    }
+    [entry.address for entry in best]
+}
+
+/// The salt of `select`, renewed at most every `STICKY_MILLIS`, so that repeated requests show the
+/// same peers instead of the whole set.
+@derive(Copy)
+pub struct Sticky {
+    priv salt: u64
+    priv until: u64
+}
+
+/// `seed` must be secret and random.
+pub fn Sticky.new(seed: u64) -> Sticky {
+    Sticky { salt: seed, until: 0 }
+}
+
+/// The salt at `now_millis` of a monotonic clock.
+pub fn Sticky.at(mut sticky: Sticky, now_millis: u64) -> u64 {
+    if sticky.until <= now_millis {
+        let previous: [u8; 8] = [0; 8]
+        std.bytes.store_u64_le_slice(mut previous, 0, sticky.salt)
+        sticky.salt = std.hash.xxh64(previous[0..8], now_millis)
+        sticky.until = now_millis + STICKY_MILLIS
+    }
+    sticky.salt
+}
+
+@derive(Copy)
+priv struct Ranked {
+    priv hash: u64
+    priv address: std.sys.SocketAddr
+}
+
+/// Keeps in `best` the `limit` distinct addresses with the lowest salted hash, lowest first. An
+/// address loses its IPv6 scope, which a reply cannot carry.
+priv fn rank(mut best: Vec<Ranked>, limit: u64, salt: u64, address: std.sys.SocketAddr) {
+    let entry = ranked(salt, address)
+    let at: u64 = 0
+    while at < best.len() && precedes(best[at], entry) { at += 1 }
+    if at == limit || (at < best.len() && best[at].address == entry.address) { return }
+    best.truncate(limit - 1)
+    best.push(entry)
+    let i = best.len() - 1
+    while i > at {
+        best.swap(i - 1, i)
+        i -= 1
+    }
+}
+
+priv fn precedes(a: Ranked, b: Ranked) -> bool {
+    a.hash < b.hash || (a.hash == b.hash && std.Ord.cmp(a.address, b.address) is .Less)
+}
+
+priv fn ranked(salt: u64, address: std.sys.SocketAddr) -> Ranked {
+    let key: [u8; 19] = [0; 19]
+    match address {
+        .V4 { ip, port } => {
+            std.bytes.store_u32_be_slice(mut key, 1, ip.bits())
+            std.bytes.store_u16_be_slice(mut key, 5, port)
+            Ranked { hash: std.hash.xxh64(key[0..7], salt), address }
+        },
+        .V6 { ip, port, .. } => {
+            let octets = ip.octets()
+            key[0] = 1
+            for i in 0..16u64 { key[i + 1] = octets[i] }
+            std.bytes.store_u16_be_slice(mut key, 17, port)
+            Ranked { hash: std.hash.xxh64(key[0..19], salt), address: std.sys.SocketAddr.v6(ip, port) }
+        },
+    }
+}

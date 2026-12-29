@@ -1,0 +1,217 @@
+/// PeerSharing, node-to-node mini-protocol 10 (versions 14 and 15, one encoding): messages,
+/// agency and limits. Pure: one complete message in, one message out. The caller owns the bearer,
+/// the mux and the clock. The eligibility and selection rules are in `policy.blood`.
+///
+/// Reference: ouroboros-network f4bf3dd066553e48695800a4df0c5b0870060400 (the pin of cardano-node
+/// 11.2.4), the PeerSharing `Type.hs` and `Codec.hs`, `PeerSelection/PeerSharing/Codec.hs`
+/// (addresses) and `peer-sharing-v14.cddl`. The test vectors are bytes of cardano-node 10.5.3;
+/// 11.2.4 writes the same encoding and rejects the same input.
+///
+/// Stricter than the reference: an array declares its exact length (the reference ignores it).
+/// The caller sends the reply before it reads the next message of the connection; the reference
+/// queues an early request, this state machine refuses it.
+namespace sharing
+
+/// The mux mini-protocol number.
+pub const PROTOCOL: u16 = 10
+/// The reference byte limit of one message, in both states.
+pub const MAX_MESSAGE: u64 = 5752
+/// The reference time limit for a reply. `Idle` has none.
+pub const REPLY_TIMEOUT_MILLIS: u64 = 60_000
+/// The reference mux ingress limit, segment headers included (the `wire.Inbox` limit), of the
+/// responder, which receives requests.
+pub const REQUEST_INGRESS: u64 = 1584
+/// The same limit of the requester, which receives replies.
+pub const REPLY_INGRESS: u64 = 5760
+
+priv const REQUEST: u64 = 0
+priv const PEERS: u64 = 1
+priv const DONE: u64 = 2
+priv const IPV4: u64 = 0
+priv const IPV6: u64 = 1
+
+/// One direction of the protocol on one connection.
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// `StIdle`: the requester sends `Request` or `Done`.
+    Idle
+    /// `StBusy`: the responder sends `Peers`, at most `amount` addresses.
+    Busy { amount: u8 }
+    /// `StDone`: no more messages.
+    Done
+}
+
+/// Who may send next. `Client` is the requester, the initiator of the mux mini-protocol, and
+/// `Server` is the responder.
+@derive(Copy, Eq, Show)
+pub enum Agency {
+    Client
+    Server
+    Nobody
+}
+
+@derive(Eq, Show)
+pub enum Message {
+    Request { amount: u8 }
+    Peers { peers: Vec<std.sys.SocketAddr> }
+    Done
+}
+
+/// A protocol violation: the connection must end. Malformed bytes fail `cbor.Error`.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The message is not allowed in this state.
+    Agency { state: State }
+    /// A reply with more addresses than asked (the reference `PeerSharingProtocolViolation`).
+    TooMany { asked: u8 }
+    /// A message longer than `MAX_MESSAGE`.
+    TooLarge { bytes: u64 }
+}
+
+pub fn State.agency(state: State) -> Agency {
+    match state {
+        .Idle => .Client,
+        .Busy { .. } => .Server,
+        .Done => .Nobody,
+    }
+}
+
+/// The message to send in `state`, which then advances. A reply holds at most the asked number
+/// of addresses; an IPv6 scope is not on the wire.
+pub fn send(mut state: State, message: Message) -> Vec<u8> fails { Error } {
+    let e = cbor.Encoder.new()
+    match message {
+        .Request { amount } => {
+            if !(state is .Idle) { fail Error.Agency { state } }
+            e.array(2)
+            e.u64(REQUEST)
+            e.u64(amount.to_u64())
+            state = .Busy { amount }
+        },
+        .Peers { peers } => {
+            let .Busy { amount } = state else { fail Error.Agency { state } }
+            if peers.len() > amount.to_u64() { fail Error.TooMany { asked: amount } }
+            e.array(2)
+            e.u64(PEERS)
+            put_peers(mut e, peers)
+            if e.len() > MAX_MESSAGE { fail Error.TooLarge { bytes: e.len() } }
+            state = .Idle
+        },
+        .Done => {
+            if !(state is .Idle) { fail Error.Agency { state } }
+            e.array(1)
+            e.u64(DONE)
+            state = .Done
+        },
+    }
+    e.finish()
+}
+
+/// Reads the one complete message that the peer sends in `state`, which then advances. A failure
+/// leaves `state` as it was.
+pub fn receive(mut state: State, data: [u8]) -> Message fails { cbor.Error, Error } {
+    if data.len() > MAX_MESSAGE { fail Error.TooLarge { bytes: data.len() } }
+    let d = cbor.Decoder.standard(data)?
+    let .Some(len) = d.array(data)? else { fail wire.invalid(0) }
+    let tag = d.u64(data)?
+    if tag > DONE || len != (if tag == DONE { 1 } else { 2 }) { fail wire.invalid(0) }
+    let (message, next): (Message, State) = match state {
+        .Idle => match tag {
+            REQUEST => {
+                let amount = read_bounded(mut d, data, 0xff)?.to_u8()
+                (.Request { amount }, .Busy { amount })
+            },
+            DONE => (.Done, .Done),
+            _ => fail Error.Agency { state },
+        },
+        .Busy { amount } => {
+            if tag != PEERS { fail Error.Agency { state } }
+            (.Peers { peers: read_peers(mut d, data, amount)? }, .Idle)
+        },
+        .Done => fail Error.Agency { state },
+    }
+    d.expect_end()?
+    state = next
+    message
+}
+
+/// The reference writes an empty list with a definite length and any other list with an
+/// indefinite length.
+priv fn put_peers(mut e: cbor.Encoder, peers: [std.sys.SocketAddr]) {
+    if peers.is_empty() {
+        e.array(0)
+        return
+    }
+    e.begin_array()
+    for peer in peers { put_address(mut e, peer) }
+    e.end_indef()
+}
+
+/// The reference writes its `HostAddress`: the IPv4 octets read as a little-endian word, so
+/// 127.0.0.1 is `0x0100007f`. An IPv6 address is four big-endian words.
+priv fn put_address(mut e: cbor.Encoder, address: std.sys.SocketAddr) {
+    match address {
+        .V4 { ip, port } => {
+            let octets = ip.octets()
+            e.array(3)
+            e.u64(IPV4)
+            e.u64(std.bytes.load_u32_le(octets[0..4], 0).to_u64())
+            e.u64(port.to_u64())
+        },
+        .V6 { ip, port, .. } => {
+            let octets = ip.octets()
+            e.array(6)
+            e.u64(IPV6)
+            for i in 0..4u64 { e.u64(std.bytes.load_u32_be(octets[0..16], i * 4).to_u64()) }
+            e.u64(port.to_u64())
+        },
+    }
+}
+
+/// Definite or indefinite. A list longer than `asked` fails before the next address is read.
+priv fn read_peers(mut d: cbor.Decoder, data: [u8], asked: u8) -> Vec<std.sys.SocketAddr> fails { cbor.Error, Error } {
+    let count = d.array(data)?
+    if count is .Some(n) && n > asked.to_u64() { fail Error.TooMany { asked } }
+    let peers: Vec<std.sys.SocketAddr> = Vec.with_capacity(count ?? 0)
+    loop (i: u64 = 0) {
+        let more = match count {
+            .Some(n) => i < n,
+            .None => !(d.peek_kind(data)? is .Break),
+        }
+        if !more { break }
+        if i == asked.to_u64() { fail Error.TooMany { asked } }
+        peers.push(read_address(mut d, data)?)
+        continue(i + 1)
+    }
+    if count is .None { d.break_code(data)? }
+    peers
+}
+
+priv fn read_address(mut d: cbor.Decoder, data: [u8]) -> std.sys.SocketAddr fails { cbor.Error } {
+    let at = d.at()
+    let .Some(len) = d.array(data)? else { fail wire.invalid(at) }
+    let kind = d.u64(data)?
+    if kind == IPV4 && len == 3 {
+        let word = read_bounded(mut d, data, 0xffff_ffff)?.to_u32()
+        let octets: [u8; 4] = [0; 4]
+        std.bytes.store_u32_le_slice(mut octets, 0, word)
+        let port = read_bounded(mut d, data, 0xffff)?.to_u16()
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(octets), port)
+    }
+    if kind != IPV6 || len != 6 { fail wire.invalid(at) }
+    let octets: [u8; 16] = [0; 16]
+    for i in 0..4u64 {
+        let word = read_bounded(mut d, data, 0xffff_ffff)?.to_u32()
+        std.bytes.store_u32_be_slice(mut octets, i * 4, word)
+    }
+    let port = read_bounded(mut d, data, 0xffff)?.to_u16()
+    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(octets), port)
+}
+
+/// An unsigned integer of any width, no larger than `max`.
+priv fn read_bounded(mut d: cbor.Decoder, data: [u8], max: u64) -> u64 fails { cbor.Error } {
+    let at = d.at()
+    let value = d.u64(data)?
+    if value > max { fail wire.invalid(at) }
+    value
+}

@@ -1,0 +1,294 @@
+namespace txwire
+
+// An inbound side that has seen MsgInit and received the announcements of `entries` in answer to
+// one blocking request.
+priv fn announced(move entries: Vec<Announced>) -> Inbound needs { headers.Native }
+    fails { Error, cbor.Error, headers.NativeFault }
+{
+    let state = Inbound.new(MAX_UNACKNOWLEDGED)
+    let _ = state.reply(.Init)?
+    let _ = state.request_ids(MAX_UNACKNOWLEDGED)
+    let _ = state.reply(.TxIds { ids: entries })?
+    state
+}
+
+priv fn requested(request: Option<Request>) -> Vec<TxId> {
+    let ids: Vec<TxId> = []
+    if request is .Some(.Txs { ids: named }) {
+        for id in named { ids.push(id) }
+    }
+    ids
+}
+priv fn reply_error(mut state: Inbound, reply: Reply) -> Option<Error> needs { headers.Native }
+    fails { cbor.Error, headers.NativeFault }
+{
+    try {
+        let _ = state.reply(reply)?
+        .None
+    } catch {
+        cbor.Error { at, fault } => fail cbor.Error { at, fault },
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        error => .Some(error),
+    }
+}
+
+priv fn txs_error(mut state: Inbound, bytes: [u8]) -> Option<Error> needs { headers.Native }
+    fails { cbor.Error, headers.NativeFault }
+{
+    let reply: Reply = .Txs { txs: [Tx.parse(bytes)?] }
+    reply_error(mut state, reply)?
+}
+
+test "both sides complete a dialogue through the codec" {
+    provide { headers.Native } {
+        let first = unhex(GOLDEN_TX_CONWAY)
+        let second = unhex(GOLDEN_TX_BABBAGE)
+        let third = unhex(GOLDEN_TX_SHELLEY)
+        let mempool = [Tx.parse(first.view_of())?, Tx.parse(second.view_of())?, Tx.parse(third.view_of())?]
+        let outbound = Outbound.new(MAX_UNACKNOWLEDGED)
+        let inbound = Inbound.new(MAX_UNACKNOWLEDGED)
+
+        outbound.reply(.Init)?
+        let init = cbor.Encoder.new()
+        let start: Reply = .Init
+        start.put(mut init)
+        assert inbound.reply(Reply.decode(init.view_of())?)?.is_empty()
+
+        let .Some(ids_request) = inbound.request_ids(3) else { fail Error.Unexpected }
+        assert ids_request is .TxIds { blocking: true, ack: 0, req: 3 }
+        let bytes = cbor.Encoder.new()
+        ids_request.put(mut bytes)
+        outbound.request(Request.decode(bytes.view_of())?)?
+
+        let entries: Vec<Announced> = []
+        for tx in mempool {
+            let .Some(id) = tx.id()? else { fail Error.Unexpected }
+            entries.push(Announced { id, size: tx.wire.len().to_u32() })
+        }
+        let ids_reply: Reply = .TxIds { ids: entries }
+        outbound.reply(ids_reply)?
+        let announcement = cbor.Encoder.new()
+        ids_reply.put(mut announcement)
+        assert inbound.reply(Reply.decode(announcement.view_of())?)?.is_empty()
+
+        let .Some(txs_request) = inbound.request_txs(TX_BYTES_IN_FLIGHT, { _ => true }) else {
+            fail Error.Unexpected
+        }
+        let request_bytes = cbor.Encoder.new()
+        txs_request.put(mut request_bytes)
+        outbound.request(Request.decode(request_bytes.view_of())?)?
+        let asked = requested(.Some(txs_request))
+        assert asked.len() == 3
+
+        let bodies: Vec<Tx> = [mempool[0], mempool[1], mempool[2]]
+        let txs_reply: Reply = .Txs { txs: bodies }
+        outbound.reply(txs_reply)?
+        let delivery = cbor.Encoder.new()
+        txs_reply.put(mut delivery)
+        let received = inbound.reply(Reply.decode(delivery.view_of())?)?
+        assert received.len() == 3
+        for i in 0..3u64 {
+            assert received[i].id == asked[i]
+            assert std.bytes.cmp(received[i].tx.wire, mempool[i].wire) is .Equal
+        }
+
+        let .Some(last) = inbound.request_ids(3) else { fail Error.Unexpected }
+        assert last is .TxIds { blocking: true, ack: 3, req: 3 }
+        outbound.request(last)?
+        assert outbound.unacknowledged() == 0
+        outbound.reply(.Done)?
+        assert inbound.reply(.Done)?.is_empty()
+        assert inbound.is_done() && inbound.request_ids(3) is .None
+    }
+}
+
+test "transactions come out in announcement order, without those the peer withholds" {
+    provide { headers.Native } {
+        let conway = id_of(GOLDEN_ID_CONWAY)?
+        let babbage = id_of(GOLDEN_ID_BABBAGE)?
+        let shelley = id_of(GOLDEN_ID_SHELLEY)?
+        let state = announced([
+            Announced { id: conway, size: 19 },
+            Announced { id: babbage, size: 16 },
+            Announced { id: shelley, size: 25 },
+        ])?
+        assert requested(state.request_txs(TX_BYTES_IN_FLIGHT, { _ => true })).len() == 3
+        let first = unhex(GOLDEN_TX_SHELLEY)
+        let second = unhex(GOLDEN_TX_CONWAY)
+        // The peer reorders the two that it still has.
+        let txs: Vec<Tx> = [Tx.parse(first.view_of())?, Tx.parse(second.view_of())?]
+        let received = state.reply(.Txs { txs })?
+        assert received.len() == 2
+        assert received[0].id == conway && received[1].id == shelley
+        let .Some(next) = state.request_ids(MAX_UNACKNOWLEDGED) else { fail Error.Unexpected }
+        assert next is .TxIds { blocking: true, ack: 3, req: 10 }
+    }
+}
+
+test "each id is requested once, and refused or repeated ids are only acknowledged" {
+    provide { headers.Native } {
+        let conway = id_of(GOLDEN_ID_CONWAY)?
+        let babbage = id_of(GOLDEN_ID_BABBAGE)?
+        let byron = id_of(GOLDEN_ID_BYRON)?
+        let state = announced([
+            Announced { id: conway, size: 19 },
+            Announced { id: conway, size: 19 },
+            Announced { id: babbage, size: 16 },
+            Announced { id: byron, size: 240 },
+        ])?
+        let asked = requested(state.request_txs(TX_BYTES_IN_FLIGHT, { id => id.era != .Babbage }))
+        assert asked.len() == 1 && asked[0] == conway
+        assert state.request_txs(TX_BYTES_IN_FLIGHT, { _ => true }) is .None
+
+        // The first id is still open: the next request cannot acknowledge it.
+        let .Some(pipelined) = state.request_ids(2) else { fail Error.Unexpected }
+        assert pipelined is .TxIds { blocking: false, ack: 0, req: 2 }
+        assert state.outstanding() == 2
+        let bytes = unhex(GOLDEN_TX_CONWAY)
+        let received = state.reply(.Txs { txs: [Tx.parse(bytes.view_of())?] })?
+        assert received.len() == 1 && received[0].id == conway
+
+        // Everything is finished, but a reply is still due: a blocking request would be wrong.
+        assert state.request_ids(2) is .None
+        // Ids that are still in the window are not requested again.
+        let _ = state.reply(.TxIds { ids: [Announced { id: conway, size: 19 }] })?
+        assert state.request_txs(TX_BYTES_IN_FLIGHT, { _ => true }) is .None
+        let .Some(acknowledge) = state.request_ids(2) else { fail Error.Unexpected }
+        assert acknowledge is .TxIds { blocking: true, ack: 5, req: 2 }
+    }
+}
+
+test "announced sizes bound the transactions in flight, in window order" {
+    provide { headers.Native } {
+        let conway = id_of(GOLDEN_ID_CONWAY)?
+        let babbage = id_of(GOLDEN_ID_BABBAGE)?
+        let shelley = id_of(GOLDEN_ID_SHELLEY)?
+        let state = announced([
+            Announced { id: conway, size: 19 },
+            Announced { id: babbage, size: 16 },
+            Announced { id: shelley, size: 25 },
+        ])?
+        // Nothing is in flight, so one transaction is asked even above the limit.
+        let first = requested(state.request_txs(1, { _ => true }))
+        assert first.len() == 1 && first[0] == conway
+        assert state.request_txs(34, { _ => true }) is .None
+        let second = requested(state.request_txs(35, { _ => true }))
+        assert second.len() == 1 && second[0] == babbage
+        assert state.request_txs(59, { _ => true }) is .None
+        let bytes = unhex(GOLDEN_TX_CONWAY)
+        let _ = state.reply(.Txs { txs: [Tx.parse(bytes.view_of())?] })?
+        // The first request is answered: 16 bytes remain in flight, and 16 + 25 fit in 41.
+        let third = requested(state.request_txs(41, { _ => true }))
+        assert third.len() == 1 && third[0] == shelley
+    }
+}
+
+test "the window never exceeds the limit of unacknowledged ids" {
+    provide { headers.Native } {
+        let state = Inbound.new(3)
+        assert state.request_ids(3) is .None
+        let _ = state.reply(.Init)?
+        let .Some(first) = state.request_ids(9) else { fail Error.Unexpected }
+        assert first is .TxIds { blocking: true, ack: 0, req: 3 }
+        assert state.request_ids(9) is .None
+        let conway = id_of(GOLDEN_ID_CONWAY)?
+        let babbage = id_of(GOLDEN_ID_BABBAGE)?
+        let _ = state.reply(.TxIds { ids: [Announced { id: conway, size: 19 }, Announced { id: babbage, size: 16 }] })?
+        let .Some(second) = state.request_ids(9) else { fail Error.Unexpected }
+        assert second is .TxIds { blocking: false, ack: 0, req: 1 }
+        assert state.request_ids(9) is .None
+        assert state.unacknowledged() == 2
+    }
+}
+
+test "a request for many transactions stays within the small message limit" {
+    provide { headers.Native } {
+        let state = Inbound.new(2000)
+        let _ = state.reply(.Init)?
+        let _ = state.request_ids(2000)
+        let entries: Vec<Announced> = []
+        for n in 0..1700u64 {
+            let hash: [u8; 32] = [0; 32]
+            hash[0] = (n >> 8).to_u8()
+            hash[1] = (n & 0xff).to_u8()
+            entries.push(Announced { id: TxId { era: .Conway, kind: 0, hash }, size: 100 })
+        }
+        let _ = state.reply(.TxIds { ids: entries })?
+        let .Some(request) = state.request_txs(1_000_000, { _ => true }) else { fail Error.Unexpected }
+        let bytes = cbor.Encoder.new()
+        request.put(mut bytes)
+        assert bytes.len() <= SMALL_MESSAGE_LIMIT
+        assert requested(.Some(Request.decode(bytes.view_of())?)).len() == 1600
+        assert requested(state.request_txs(1_000_000, { _ => true })).len() == 100
+    }
+}
+
+test "the message limit and the deadline follow the outstanding request" {
+    provide { headers.Native } {
+        let state = Inbound.new(MAX_UNACKNOWLEDGED)
+        assert state.reply_limit() == SMALL_MESSAGE_LIMIT && state.reply_timeout() is .None
+        let _ = state.reply(.Init)?
+        let _ = state.request_ids(1)
+        assert state.reply_limit() == LARGE_MESSAGE_LIMIT && state.reply_timeout() is .None
+        let _ = state.reply(.TxIds { ids: [Announced { id: id_of(GOLDEN_ID_CONWAY)?, size: 19 }] })?
+        let _ = state.request_txs(TX_BYTES_IN_FLIGHT, { _ => true })
+        assert state.reply_timeout() == .Some(SHORT_WAIT_SECONDS)
+    }
+}
+
+test "the inbound side refuses every violation of the peer" {
+    provide { headers.Native } {
+        let conway = id_of(GOLDEN_ID_CONWAY)?
+        let fresh = Inbound.new(MAX_UNACKNOWLEDGED)
+        assert reply_error(mut fresh, .TxIds { ids: [] })? == .Some(Error.Unexpected)
+        let twice = Inbound.new(MAX_UNACKNOWLEDGED)
+        let _ = twice.reply(.Init)?
+        assert reply_error(mut twice, .Init)? == .Some(Error.Unexpected)
+        assert reply_error(mut twice, .TxIds { ids: [] })? == .Some(Error.Unexpected)
+
+        let waiting = Inbound.new(MAX_UNACKNOWLEDGED)
+        let _ = waiting.reply(.Init)?
+        let _ = waiting.request_ids(1)
+        assert reply_error(mut waiting, .Txs { txs: [] })? == .Some(Error.Unexpected)
+        assert reply_error(mut waiting, .TxIds { ids: [] })? == .Some(Error.EmptyReply)
+        assert reply_error(
+            mut waiting,
+            .TxIds { ids: [Announced { id: conway, size: 19 }, Announced { id: conway, size: 19 }] },
+        )? == .Some(Error.TooManyIds)
+
+        let open = announced([Announced { id: conway, size: 19 }])?
+        let _ = open.request_ids(1)
+        assert reply_error(mut open, .Done)? == .Some(Error.Unexpected)
+
+        let mary = unhex(GOLDEN_TX_MARY)
+        let other = announced([Announced { id: conway, size: 19 }])?
+        let _ = other.request_txs(TX_BYTES_IN_FLIGHT, { _ => true })
+        assert txs_error(mut other, mary.view_of())? == .Some(Error.NotRequested)
+
+        // The same body in another era is another transaction.
+        let babbage = unhex(GOLDEN_TX_BABBAGE)
+        let era = announced([Announced { id: id_of(GOLDEN_ID_ALONZO)?, size: 16 }])?
+        let _ = era.request_txs(TX_BYTES_IN_FLIGHT, { _ => true })
+        assert txs_error(mut era, babbage.view_of())? == .Some(Error.NotRequested)
+
+        let byron = unhex(GOLDEN_TX_BYRON)
+        let old = announced([Announced { id: conway, size: 19 }])?
+        let _ = old.request_txs(TX_BYTES_IN_FLIGHT, { _ => true })
+        assert txs_error(mut old, byron.view_of())? == .Some(Error.NotRequested)
+
+        // The golden Conway transaction has 19 bytes; up to 32 more or fewer are accepted.
+        let body = unhex(GOLDEN_TX_CONWAY)
+        for announced_size in [51u32, 52] {
+            let sized = announced([Announced { id: conway, size: announced_size }])?
+            let _ = sized.request_txs(TX_BYTES_IN_FLIGHT, { _ => true })
+            let expected: Option<Error> = if announced_size == 51 { .None } else { .Some(.WrongSize) }
+            assert txs_error(mut sized, body.view_of())? == expected
+        }
+
+        // A repeated body is delivered once, as the reference keeps one per id.
+        let repeated = announced([Announced { id: conway, size: 19 }])?
+        let _ = repeated.request_txs(TX_BYTES_IN_FLIGHT, { _ => true })
+        let tx = Tx.parse(body.view_of())?
+        assert repeated.reply(.Txs { txs: [tx, tx] })?.len() == 1
+    }
+}

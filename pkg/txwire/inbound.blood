@@ -1,0 +1,219 @@
+// The inbound side (typed-protocols server) pulls ids, then transactions. It keeps at most
+// `max_unacked` ids outstanding, requests each transaction at most once, in announcement order,
+// and returns the received transactions in that order, which is the order to submit them in. The
+// rules follow ouroboros-network f4bf3dd066553e48695800a4df0c5b0870060400
+// `TxSubmission/Inbound/V1.hs`, with the size check of V2. It decides nothing about the ledger:
+// the caller refuses ids that it does not want and validates what it receives.
+//
+// Drive it after each reply: send `request_txs` if it gives a request, then `request_ids` if it
+// gives one. Requests may be sent before earlier replies arrive; replies come back in order.
+// An id request is blocking only when nothing else is outstanding.
+namespace txwire
+
+/// Allowed difference between the announced and the received length (reference
+/// `const_MAX_TX_SIZE_DISCREPANCY`).
+pub const MAX_SIZE_DISCREPANCY: u64 = 32
+/// The reference limit of requested bytes from one peer (`txsSizeInflightPerPeer`), for the
+/// `byte_limit` of `request_txs`.
+pub const TX_BYTES_IN_FLIGHT: u64 = 6 * MAX_TX_SIZE
+/// The reference `shortWait`, in seconds.
+pub const SHORT_WAIT_SECONDS: u64 = 10
+// Keeps MsgRequestTxs within `SMALL_MESSAGE_LIMIT`: an id takes at most 38 bytes.
+priv const MAX_IDS_PER_REQUEST: u64 = 1_600
+
+/// An accepted transaction with its id.
+pub struct Received {
+    pub id: TxId
+    pub tx: Tx
+}
+
+@derive(Copy, Eq)
+priv enum Progress {
+    /// Announced, not requested.
+    Open
+    /// Named by the MsgRequestTxs with this number.
+    Requested { batch: u64 }
+    /// Nothing more to do: received, withheld by the peer, refused, or a repeated id.
+    Closed
+}
+
+@derive(Copy)
+priv struct Entry {
+    id: TxId
+    size: u32
+    progress: Progress
+}
+
+// A request that the peer has not answered.
+@derive(Copy)
+priv enum Pending {
+    Ids { blocking: bool, req: u64 }
+    Txs { batch: u64 }
+}
+
+/// Window of unacknowledged ids and the unanswered requests, both oldest first.
+pub struct Inbound {
+    priv started: bool
+    priv done: bool
+    priv window: Vec<Entry>
+    priv pending: Vec<Pending>
+    priv max_unacked: u64
+    priv ids_in_flight: u64
+    priv bytes_in_flight: u64
+    priv batches: u64
+}
+
+/// `max_unacked` must not exceed the peer's limit, which is `MAX_UNACKNOWLEDGED` in the reference.
+pub fn Inbound.new(max_unacked: u16) -> Inbound {
+    Inbound {
+        started: false, done: false, window: [], pending: [],
+        max_unacked: max_unacked.to_u64(), ids_in_flight: 0, bytes_in_flight: 0, batches: 0,
+    }
+}
+
+/// The peer sent MsgDone.
+pub fn Inbound.is_done(state: Inbound) -> bool { state.done }
+
+/// Ids in the window: announced and not yet acknowledged.
+pub fn Inbound.unacknowledged(state: Inbound) -> u64 { state.window.len() }
+
+/// Requests that the peer has not answered.
+pub fn Inbound.outstanding(state: Inbound) -> u64 { state.pending.len() }
+
+/// The largest message that the peer may send now.
+pub fn Inbound.reply_limit(state: Inbound) -> u64 {
+    if state.pending.is_empty() { SMALL_MESSAGE_LIMIT } else { LARGE_MESSAGE_LIMIT }
+}
+
+/// Seconds that the next reply may take. `.None` means no limit: before MsgInit, when nothing is
+/// outstanding, and while a blocking request waits.
+pub fn Inbound.reply_timeout(state: Inbound) -> Option<u64> {
+    if state.pending.is_empty() || state.pending[0] is .Ids { blocking: true, .. } { return .None }
+    .Some(SHORT_WAIT_SECONDS)
+}
+
+/// The next MsgRequestTxIds, for at most `max` ids. It acknowledges every finished id at the
+/// front of the window. `.None` when there is nothing to ask now.
+pub fn Inbound.request_ids(mut state: Inbound, max: u16) -> Option<Request> {
+    if !state.started || state.done { return .None }
+    let acked: u64 = 0
+    while acked < state.window.len() && state.window[acked].progress is .Closed { acked += 1 }
+    let kept = state.window.len() - acked
+    // The peer's window is then known only once every request is answered.
+    if kept == 0 && !state.pending.is_empty() { return .None }
+    // kept + ids_in_flight never exceeds max_unacked: a request only fills the room left.
+    let req = std.num.min(max.to_u64(), state.max_unacked - kept - state.ids_in_flight)
+    if req == 0 { return .None }
+    let blocking = kept == 0
+    state.window.drop_front(acked)
+    state.pending.push(.Ids { blocking, req })
+    state.ids_in_flight += req
+    .Some(.TxIds { blocking, ack: acked.to_u16(), req: req.to_u16() })
+}
+
+/// The next MsgRequestTxs: open ids in announcement order that `want` accepts, while the
+/// announced sizes in flight stay within `byte_limit`. One id is always requested when nothing is
+/// in flight. An id that `want` refuses, and any Byron id, is finished and never requested.
+pub fn Inbound.request_txs(mut state: Inbound, byte_limit: u64, want: TxId -> bool) -> Option<Request> {
+    if !state.started || state.done { return .None }
+    let batch = state.batches + 1
+    let ids: Vec<TxId> = []
+    for i in 0..state.window.len() {
+        let entry = state.window[i]
+        if entry.progress != .Open { continue }
+        if entry.id.era == .Byron || !want(entry.id) {
+            state.window[i].progress = .Closed
+            continue
+        }
+        let size = entry.size.to_u64()
+        if state.bytes_in_flight > 0 && state.bytes_in_flight + size > byte_limit { break }
+        state.window[i].progress = .Requested { batch }
+        state.bytes_in_flight += size
+        ids.push(entry.id)
+        if ids.len() == MAX_IDS_PER_REQUEST { break }
+    }
+    if ids.is_empty() { return .None }
+    state.batches = batch
+    state.pending.push(.Txs { batch })
+    .Some(.Txs { ids })
+}
+
+/// Checks a message of the peer against the oldest unanswered request and applies it. For
+/// MsgReplyTxs, returns the accepted transactions in announcement order; they borrow from the
+/// message. A requested transaction that is missing counts as never announced.
+pub fn Inbound.reply(mut state: Inbound, reply: Reply) -> Vec<Received> from { reply }
+    needs { headers.Native } fails { Error, cbor.Error, headers.NativeFault }
+{
+    let accepted: Vec<Received> = []
+    match reply {
+        .Init => {
+            if state.started { fail Error.Unexpected }
+            state.started = true
+        },
+        .TxIds { ids } => {
+            let .Ids { blocking, req } = state.oldest()? else { fail Error.Unexpected }
+            if ids.len() > req { fail Error.TooManyIds }
+            if blocking && ids.is_empty() { fail Error.EmptyReply }
+            state.pending.drop_front(1)
+            state.ids_in_flight -= req
+            for announced in ids {
+                // A repeated id stays in the window until acknowledged, but is never requested.
+                let progress: Progress = if state.contains(announced.id) { .Closed } else { .Open }
+                state.window.push(Entry { id: announced.id, size: announced.size, progress })
+            }
+        },
+        .Txs { txs } => {
+            let .Txs { batch } = state.oldest()? else { fail Error.Unexpected }
+            let ids: Vec<TxId> = []
+            for tx in txs {
+                let .Some(id) = tx.id()? else { fail Error.NotRequested }
+                let size = tx.wire.len()
+                let announced = state.requested_size(batch, id)?
+                if std.num.max(size, announced) - std.num.min(size, announced) > MAX_SIZE_DISCREPANCY {
+                    fail Error.WrongSize
+                }
+                ids.push(id)
+            }
+            for i in 0..state.window.len() {
+                let entry = state.window[i]
+                if entry.progress != (.Requested { batch }) { continue }
+                state.window[i].progress = .Closed
+                state.bytes_in_flight -= entry.size.to_u64()
+                // As the reference does, take one body per id and ignore its repetitions.
+                for k in 0..ids.len() {
+                    if ids[k] == entry.id {
+                        accepted.push(Received { id: entry.id, tx: txs[k] })
+                        break
+                    }
+                }
+            }
+            state.pending.drop_front(1)
+        },
+        .Done => {
+            if !(state.oldest()? is .Ids { blocking: true, .. }) { fail Error.Unexpected }
+            state.pending.drop_front(1)
+            state.done = true
+        },
+    }
+    accepted
+}
+
+priv fn Inbound.oldest(state: Inbound) -> Pending fails { Error } {
+    if state.pending.is_empty() { fail .Unexpected }
+    state.pending[0]
+}
+
+priv fn Inbound.contains(state: Inbound, id: TxId) -> bool {
+    for entry in state.window {
+        if entry.id == id { return true }
+    }
+    false
+}
+
+// The announced size of `id`, which the request `batch` must name.
+priv fn Inbound.requested_size(state: Inbound, batch: u64, id: TxId) -> u64 fails { Error } {
+    for entry in state.window {
+        if entry.progress == (.Requested { batch }) && entry.id == id { return entry.size.to_u64() }
+    }
+    fail .NotRequested
+}

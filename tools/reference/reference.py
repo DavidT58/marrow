@@ -1,26 +1,38 @@
 #!/usr/bin/env python3
-"""Run a command against a private, loopback-only cardano-node 10.5.3 reference peer.
+"""Run a command against a private, loopback-only reference peer: the stock cardano-node
+of the network (10.5.3 for Vector, 10.1.4 for Prime), or Dingo 0.103.3 with --node dingo
+(Vector only).
 
-    reference.py --network NAME --source DIR [--chunks N] [--port P] [--keep] -- COMMAND [ARG]...
+    reference.py --network NAME --source DIR [--node NODE] [--chunks N] [--port P] [--keep]
+                 -- COMMAND [ARG]...
     reference.py --fetch
 
-The node serves the first N chunks of the closed ImmutableDB at --source (a database
-directory or its immutable/ folder; only read). COMMAND runs in the private network
-namespace of the node: loopback only, no route to another host. It starts after the node
-serves the last block of that prefix over node-to-client and node-to-node, with:
+NAME is vector-mainnet, vector-testnet, prime-mainnet or prime-testnet. The peer serves
+the first N chunks of the closed ImmutableDB at --source (a database directory or its
+immutable/ folder; only read). cardano-node opens a copy of these chunks; Dingo imports
+the copy with `dingo load`. COMMAND runs in the private network namespace of the peer:
+loopback only, no route to another host. It starts after the peer serves the last block of
+the prefix over node-to-client and node-to-node, with:
 
     REFERENCE_HOST REFERENCE_PORT      node-to-node listener (TCP on 127.0.0.1)
-    REFERENCE_SOCKET REFERENCE_CLI     node-to-client socket and the matching cardano-cli
-    REFERENCE_IMMUTABLE                the disposable ImmutableDB copy that the node serves
+    REFERENCE_SOCKET REFERENCE_CLI     node-to-client socket and a cardano-cli for it
+    REFERENCE_IMMUTABLE                a disposable copy of the stock ImmutableDB prefix
     REFERENCE_CONFIG                   the node configuration (genesis files next to it)
     REFERENCE_PROFILE REFERENCE_MAGIC  network name and magic
     REFERENCE_TIP_SLOT REFERENCE_TIP_HASH REFERENCE_TIP_BLOCK
-    REFERENCE_READY                    JSON file with these facts and the start time
+    REFERENCE_READY                    JSON file with these facts, the node and the times
 
-The node is stopped cleanly when COMMAND ends, also after a signal. Pinned inputs are
-fetched once into $MARROW_CACHE/reference (default ~/.cache/marrow/m0/reference). The
-first run with a prefix replays it from genesis; later runs load the node's own ledger
-snapshot. Exit status: that of COMMAND, or 125 if the reference failed.
+node_to_node_version in REFERENCE_READY is what a client that offers versions 14 and 15
+negotiates: 14 with cardano-node, 15 with Dingo. With Dingo the readiness check also
+compares the first and last blocks of each chunk with the stock bytes over BlockFetch, and
+the network's stock cardano-cli reads the tip over node-to-node. REFERENCE_CLI is 11.7
+with Dingo: older releases cannot decode its local state query replies.
+
+The pins are fixtures/profiles/manifest.json and the Dingo archive below. Verified files
+come from $MARROW_CACHE/profiles when present, else they are fetched once into
+$MARROW_CACHE/reference (default ~/.cache/marrow/m0). The first cardano-node run of a
+prefix replays it from genesis; later runs load the node's own ledger snapshot. Exit
+status: that of COMMAND, or 125 if the reference failed.
 """
 
 import argparse
@@ -42,55 +54,29 @@ import time
 import urllib.request
 from pathlib import Path
 
-NODE_URL = ("https://github.com/IntersectMBO/cardano-node/releases/download/"
-            "10.5.3/cardano-node-10.5.3-linux.tar.gz")
-NODE_SHA256 = "03ae05a4bf43d99eed4d003242a1af91c103cfa33e37941dde8ee27fd54a78e9"
+MANIFEST = Path(__file__).resolve().parents[2] / "fixtures/profiles/manifest.json"
 
-# The pinned profile sources of DESIGN.md. Their topology files are not used: they name
-# public relays.
-NETWORKS = {
-    "vector-mainnet": {
-        "magic": 764824073,
-        "chunks": 5,  # Byron up to slot 86,399, then the first Shelley chunk
-        "commit": "52c68ac14efe806080c8c64134264fcd2d039adb",
-        "base": "https://raw.githubusercontent.com/Apex-Fusion/vector-mainnet-docker/"
-                "{commit}/mainnet/node-10.5.3/config/node/",
-        "files": {
-            "configuration.yaml":
-                "df6098e2678b3e3bc2bfd8e833e0be95d0ce753677053730b7d511afc7bc77fd",
-            "genesis/byron/genesis.json":
-                "da5d6b3a3de22b4fc8ce7f7441807fc9236e7bb1db6ee685ef70ad1b9bbb8396",
-            "genesis/shelley/genesis.json":
-                "7fc0ac1560e042887acf2bb53f35e94d5f22f83fa28dffeb9756d138dcb7462c",
-            "genesis/shelley/genesis.alonzo.json":
-                "768565bf554eb5f0999e9a4d6a26eaedf0b6ed6213a92f79c3a6d9f2a2598109",
-            "genesis/shelley/genesis.conway.json":
-                "3e0eb9b24b6f36ac2896894abed1e5c7af6db81cf38e4f0b306d6ba167c4fc4a",
-        },
-    },
-    "vector-testnet": {
-        "magic": 764824073,
-        "chunks": 3,  # Byron up to slot 43,199, then the first Shelley chunk
-        "commit": "de7a1061fa7a914cd39577228327a0a81d5abd17",
-        "base": "https://raw.githubusercontent.com/Apex-Fusion/vector-docker/"
-                "{commit}/public-testnet/node-10.4.1/config/node/",
-        "files": {
-            "configuration.yaml":
-                "feec61815ee757c85cd7086ef0b997a10315417ce7fee297c41e136bf5a06fef",
-            "genesis/byron/genesis.json":
-                "91e3d8e72898b9b9b4563ba4a23dbe13cc23d5620639358a630ea6f66ad80031",
-            "genesis/shelley/genesis.json":
-                "733b93ff3d96961fe01eacfafe21f1661e8f1398d039df666e85e9c591033aa1",
-            "genesis/shelley/genesis.alonzo.json":
-                "768565bf554eb5f0999e9a4d6a26eaedf0b6ed6213a92f79c3a6d9f2a2598109",
-            "genesis/shelley/genesis.conway.json":
-                "abc8adefc57a5b0fced842f9699a8d24197a9068fce0c2dce8ffcbb56b1db112",
-        },
-    },
-}
+# The stock node of each network. Vector testnet publishes node 10.4.1; the lab runs it
+# with 10.5.3, the release of Vector mainnet.
+NODE_RELEASES = {"vector-mainnet": "10.5.3", "vector-testnet": "10.5.3",
+                 "prime-mainnet": "10.1.4", "prime-testnet": "10.1.4"}
+# Chunks that reach past the first Shelley block. Prime testnet starts in Babbage; Prime
+# mainnet leaves Byron in chunk 2 (first Babbage block: chunk 762).
+DEFAULT_CHUNKS = {"vector-mainnet": 5, "vector-testnet": 3,
+                  "prime-mainnet": 3, "prime-testnet": 1}
+DINGO_NETWORKS = ("vector-mainnet", "vector-testnet")
+CLI_RELEASE = "11.2.4"  # cardano-cli 11.7, which can query Dingo
+DINGO_URL = ("https://github.com/blinklabs-io/dingo/releases/download/"
+             "v0.103.3/dingo-v0.103.3-linux-amd64.tar.gz")
+DINGO_SHA256 = "5ed9f4b95c3dd88c5d2088d661476437da04ed79660811494e97c4bee9dba2d4"
 
-# Top-level keys of the pinned configurations that the lab replaces: monitoring listeners
-# and verbose tracing. Consensus, ledger and protocol settings stay as published.
+# ImmutableDB chunks and Byron epochs of these networks have 10 k = 21,600 slots.
+CHUNK_SLOTS = 21600
+# Blocks compared at each end of each chunk of a Dingo import.
+SAMPLE = 32
+
+# Top-level keys of the pinned configurations that the lab replaces for cardano-node:
+# monitoring listeners and verbose tracing. Consensus, ledger and protocol settings stay.
 REPLACED_KEYS = {"hasEKG", "hasPrometheus", "TraceOptions", "TurnOnLogMetrics",
                  "minSeverity"}
 LAB_KEYS = """\
@@ -101,6 +87,18 @@ TraceOptions:
     backends: ["Stdout HumanFormatUncoloured"]
     severity: Notice
 """
+# Dingo opens three APIs by default; the lab serves the peer protocols only.
+DINGO_CONFIG = """\
+plugins:
+  api:
+    blockfrost: {provider: builtin, config: {port: 0}}
+    mesh: {provider: builtin, config: {port: 0}}
+    utxorpc: {provider: builtin, config: {port: 0}}
+"""
+# No roots and no bootstrap peers (null turns bootstrap mode off; node 10.1.4 refuses an
+# empty list without trusted local roots).
+EMPTY_TOPOLOGY = {"localRoots": [], "publicRoots": [], "bootstrapPeers": None,
+                  "useLedgerAfterSlot": -1}
 
 NETNS_MARK = "MARROW_REFERENCE_NETNS"
 UNSHARE = ["unshare", "--user", "--map-current-user", "--keep-caps", "--net"]
@@ -132,27 +130,31 @@ def sha256(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def fetch(url, digest, path):
-    if path.is_file() and sha256(path) == digest:
-        return
+def pinned(url, digest, path, shared):
+    """`shared` if it holds the pinned bytes, else `path`, downloaded once."""
+    for candidate in (shared, path):
+        if candidate.is_file() and sha256(candidate) == digest:
+            return candidate
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(path.name + ".part")
     log(f"fetch {url}")
-    with urllib.request.urlopen(url, timeout=60) as response, open(part, "wb") as out:
+    with urllib.request.urlopen(url, timeout=120) as response, open(part, "wb") as out:
         shutil.copyfileobj(response, out, 1 << 20)
     if sha256(part) != digest:
         raise Failure(f"wrong digest for {url}")
     part.replace(path)
+    return path
 
 
-def node_binaries(cache):
-    """The node and CLI of the pinned release archive."""
-    target = cache / f"cardano-node-10.5.3-{NODE_SHA256[:8]}"
+def unpacked(root, name, url, digest, members):
+    """A folder with the named members of a pinned archive."""
+    target = root / "reference" / f"{name}-{digest[:8]}"
     if not target.is_dir():
-        archive = cache / "downloads" / NODE_URL.rsplit("/", 1)[1]
-        fetch(NODE_URL, NODE_SHA256, archive)
-        stage = Path(tempfile.mkdtemp(prefix="unpack.", dir=cache))
-        wanted = {"./bin/cardano-node", "./bin/cardano-cli"}
+        filename = url.rsplit("/", 1)[1]
+        archive = pinned(url, digest, root / "reference/downloads" / filename,
+                         root / "profiles/releases" / filename)
+        stage = Path(tempfile.mkdtemp(prefix="unpack.", dir=root / "reference"))
+        wanted = set(members)
         with tarfile.open(archive, "r:gz") as tar:
             for member in tar:
                 if member.name in wanted:
@@ -164,28 +166,51 @@ def node_binaries(cache):
                     if not wanted:
                         break
         if wanted:
-            raise Failure(f"the archive lacks {sorted(wanted)}")
+            raise Failure(f"{filename} lacks {sorted(wanted)}")
         stage.rename(target)
-    return target / "cardano-node", target / "cardano-cli"
-
-
-def network_files(cache, name):
-    network = NETWORKS[name]
-    target = cache / "config" / f"{name}-{network['commit'][:8]}"
-    base = network["base"].format(commit=network["commit"])
-    for relative, digest in network["files"].items():
-        fetch(base + relative, digest, target / relative)
     return target
 
 
-def inputs(cache, names):
-    """Fetch and verify the pinned inputs. This needs the network."""
-    cache.mkdir(parents=True, exist_ok=True)
-    with open(cache / "lock", "w") as lock:
+def release(manifest, version):
+    return next(entry for entry in manifest["releases"]
+                if entry["node"] == version)["linux_x86_64"]
+
+
+def profile_files(root, profile):
+    """(relative path, verified file) of the configuration and genesis files."""
+    source = profile["source"]
+    repository = source["repository"].removeprefix("https://github.com/")
+    base = (f"https://raw.githubusercontent.com/{repository}/{source['commit']}/"
+            f"{source['directory']}/")
+    cached = root / "reference/config" / f"{profile['name']}-{source['commit'][:8]}"
+    return [(pin["path"], pinned(base + pin["path"], pin["sha256"], cached / pin["path"],
+                                 root / "profiles" / profile["name"] / pin["path"]))
+            for pin in (profile["config"], *profile["genesis"].values())]
+
+
+def inputs(root, manifest, node, profile):
+    """Fetch and verify the node, the CLIs and the network files. This needs the network.
+
+    "node" is the peer, "cli" the CLI for its socket (REFERENCE_CLI), "stock_cli" the CLI
+    of the network's stock release.
+    """
+    (root / "reference").mkdir(parents=True, exist_ok=True)
+    with open(root / "reference/lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        binaries = node_binaries(cache)
-        configs = {name: network_files(cache, name) for name in names}
-    return binaries, configs
+        version = NODE_RELEASES[profile["name"]]
+        pin = release(manifest, version)
+        stock = unpacked(root, f"cardano-node-{version}", pin["url"], pin["sha256"],
+                         ["./bin/cardano-node", "./bin/cardano-cli"])
+        if node == "dingo":
+            pin = release(manifest, CLI_RELEASE)
+            newer = unpacked(root, f"cardano-cli-{CLI_RELEASE}", pin["url"], pin["sha256"],
+                             ["./bin/cardano-cli"])
+            dingo = unpacked(root, "dingo-0.103.3", DINGO_URL, DINGO_SHA256, ["dingo"])
+            tools = {"node": dingo / "dingo", "cli": newer / "cardano-cli"}
+        else:
+            tools = {"node": stock / "cardano-node", "cli": stock / "cardano-cli"}
+        tools["stock_cli"] = stock / "cardano-cli"
+        return tools, profile_files(root, profile)
 
 
 def index_entries(immutable, chunk):
@@ -197,9 +222,34 @@ def index_entries(immutable, chunk):
              int.from_bytes(data[i + 48:i + 56])) for i in range(0, len(data), 56)]
 
 
-def check_source(source, chunks, genesis_hash, magic):
+def chunk_blocks(immutable, chunk):
+    """((slot, header hash), block bytes) of each block of a chunk."""
+    entries = index_entries(immutable, chunk)
+    data = (immutable / f"{chunk:05}.chunk").read_bytes()
+    ends = [offset for offset, _, _ in entries[1:]] + [len(data)]
+    for index, ((offset, header_hash, value), end) in enumerate(zip(entries, ends)):
+        # An epoch boundary block opens its chunk and records the epoch, not the slot.
+        slot = value * CHUNK_SLOTS if index == 0 and value == chunk else value
+        yield (slot, header_hash), data[offset:end]
+
+
+def of_network(first_block, profile, files):
+    """Whether the first block of a chain belongs to the profile's genesis."""
+    if profile["hard_fork_epochs"].get("shelley") != 0:
+        # It names the Byron genesis hash as its parent. Vector mainnet and testnet share
+        # the network magic, so the magic cannot tell them apart.
+        return bytes.fromhex(profile["genesis"]["byron"]["hash"]) in first_block
+    # No Byron block and no parent hash (Prime testnet): its issuer is a genesis pool.
+    shelley = json.loads(dict(files)[profile["genesis"]["shelley"]["path"]].read_bytes())
+    pools = {bytes.fromhex(pool) for pool in shelley["staking"]["pools"]}
+    return any(hashlib.blake2b(first_block[at:at + 32], digest_size=28).digest() in pools
+               for at in range(len(first_block) - 31))
+
+
+def check_source(source, chunks, profile, files):
     """The source ImmutableDB folder, after a check that it holds this network's chain."""
     immutable = source / "immutable" if (source / "immutable").is_dir() else source
+    magic = profile["network_magic"]
     marker = immutable.parent / "protocolMagicId"
     if marker.is_file() and marker.read_text().strip() != str(magic):
         raise Failure(f"{marker} does not hold {magic}")
@@ -210,20 +260,28 @@ def check_source(source, chunks, genesis_hash, magic):
     first = index_entries(immutable, 0)
     with open(immutable / "00000.chunk", "rb") as file:
         block = file.read(first[1][0] if len(first) > 1 else -1)
-    # The first block names the Byron genesis hash as its parent. Vector mainnet and
-    # testnet share the network magic, so the magic cannot tell them apart.
-    if genesis_hash not in block:
-        raise Failure(f"{immutable} is not the chain of this network")
+    if not of_network(block, profile, files):
+        raise Failure(f"{immutable} is not the chain of {profile['name']}")
     return immutable
 
 
 def expected_tip(immutable, chunks):
+    """(slot, header hash) of the last block of the prefix."""
     for chunk in reversed(range(chunks)):
         entries = index_entries(immutable, chunk)
         if entries:
-            _, header_hash, slot = entries[-1]
-            return slot, header_hash.hex()
+            _, header_hash, value = entries[-1]
+            boundary = len(entries) == 1 and value == chunk
+            return (value * CHUNK_SLOTS if boundary else value), header_hash
     raise Failure("the chunks hold no block")
+
+
+def copy_chunks(immutable, target, chunks):
+    target.mkdir(parents=True)
+    for chunk in range(chunks):
+        for suffix in ("chunk", "primary", "secondary"):
+            name = f"{chunk:05}.{suffix}"
+            shutil.copyfile(immutable / name, target / name)
 
 
 def lab_config(text):
@@ -237,122 +295,328 @@ def lab_config(text):
     return "\n".join(out) + "\n" + LAB_KEYS
 
 
-def prepare(run, config_source, immutable, chunks, magic, snapshot):
-    database = run / "db"
-    (database / "immutable").mkdir(parents=True)
-    (database / "protocolMagicId").write_text(str(magic))
+def cbor_point(point):
+    slot, header_hash = point
+    return b"\x82\x1b" + slot.to_bytes(8) + b"\x58\x20" + header_hash
+
+
+class Client:
+    """A minimal node-to-node client for the readiness checks."""
+
+    def __init__(self, port, magic):
+        self.socket = socket.create_connection(("127.0.0.1", port), timeout=30)
+        self.replies = self.socket.makefile("rb")
+        self.blocks = bytearray()
+        # MsgProposeVersions [0, {14: data, 15: data}]; data = [magic, initiator only,
+        # no peer sharing, no query].
+        data = b"\x84\x1a" + magic.to_bytes(4) + b"\xf5\x00\xf4"
+        self.send(0, b"\x82\x00\xa2\x0e" + data + b"\x0f" + data)
+        reply = self.sdu()
+        if not reply.startswith(b"\x83\x01"):  # MsgAcceptVersion [1, version, data]
+            raise Failure(f"the peer refused node-to-node 14 and 15: {reply.hex()}")
+        self.version = reply[2]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.socket.close()
+
+    def send(self, protocol, message):
+        # Mux SDU header: time, mode bit and mini-protocol number, length.
+        self.socket.sendall(struct.pack(">IHH", 0, protocol, len(message)) + message)
+
+    def sdu(self):
+        header = self.replies.read(8)
+        return self.replies.read(int.from_bytes(header[6:8]))
+
+    def find_intersect(self, point):
+        """ChainSync MsgFindIntersect [4, [point]]; IntersectFound is [5, point, tip]."""
+        self.send(2, b"\x82\x04\x81" + cbor_point(point))
+        reply = self.sdu()
+        if not reply.startswith(b"\x83\x05") or point[1] not in reply:
+            raise Failure(f"node-to-node ChainSync has no slot {point[0]}: {reply.hex()}")
+
+    def take(self, count):
+        """The next bytes of the BlockFetch stream; messages may span SDUs."""
+        while len(self.blocks) < count:
+            payload = self.sdu()
+            if not payload:
+                raise Failure("the peer closed the BlockFetch stream")
+            self.blocks += payload
+        out = bytes(self.blocks[:count])
+        del self.blocks[:count]
+        return out
+
+    def fetch(self, first, last):
+        """BlockFetch MsgRequestRange: the serialised blocks from first to last."""
+        self.send(3, b"\x83\x00" + cbor_point(first) + cbor_point(last))
+        reply = self.take(2)
+        if reply != b"\x81\x02":  # MsgStartBatch
+            raise Failure(f"BlockFetch from slot {first[0]} answered {reply.hex()}")
+        while (reply := self.take(2)) == b"\x82\x04":  # MsgBlock [4, #6.24(bytes)]
+            if self.take(2) != b"\xd8\x18":
+                raise Failure("BlockFetch sent a block without tag 24")
+            length = self.take(1)[0] & 31
+            if length >= 24:
+                length = int.from_bytes(self.take(1 << (length - 24)))
+            yield self.take(length)
+        if reply != b"\x81\x05":  # MsgBatchDone
+            raise Failure(f"BlockFetch ended with {reply.hex()}")
+
+
+def compare_blocks(client, immutable, chunks):
+    """Fetch the blocks at both ends of each chunk; they must be the stock bytes."""
+    count = 0
     for chunk in range(chunks):
-        for suffix in ("chunk", "primary", "secondary"):
-            name = f"{chunk:05}.{suffix}"
-            shutil.copyfile(immutable / name, database / "immutable" / name)
-    if snapshot:
-        shutil.copytree(snapshot, database / "ledger")
-    config = run / "config"
-    shutil.copytree(config_source, config)
-    published = config / "configuration.yaml"
-    published.write_text(lab_config(published.read_text()))
-    (run / "topology.json").write_text('{"Producers": []}\n')
+        blocks = list(chunk_blocks(immutable, chunk))
+        ends = (blocks[:SAMPLE], blocks[-SAMPLE:]) if len(blocks) > 2 * SAMPLE else (blocks,)
+        for part in filter(None, ends):
+            if list(client.fetch(part[0][0], part[-1][0])) != [body for _, body in part]:
+                raise Failure(f"blocks of chunk {chunk} differ from the stock bytes")
+            count += len(part)
+    return count
 
 
-def save_snapshot(taken, target):
-    """Keep the node's ledger snapshot of the tip: the next run then skips the replay."""
-    if target.is_dir() or not taken.is_dir():
-        return
-    target.parent.mkdir(exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix="stage.", dir=target.parent))
-    shutil.copytree(taken, stage / taken.name)
-    try:
-        stage.rename(target)
-    except OSError:  # another run saved it first
-        shutil.rmtree(stage)
+class Peer:
+    """A reference node process in the run directory."""
+
+    process = None
+    logs = ()
+
+    def __init__(self, run, tools, port, profile, files, chunks, tip):
+        self.run, self.binary, self.cli = run, tools["node"], tools["cli"]
+        self.stock_cli = tools["stock_cli"]
+        self.port, self.profile, self.files = port, profile, files
+        self.chunks, self.tip = chunks, tip
+        self.magic = profile["network_magic"]
+        self.socket = run / "node.socket"
+        self.config = run / "config" / profile["config"]["path"]
+
+    def copy_config(self):
+        for relative, path in self.files:
+            target = self.run / "config" / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+
+    def spawn(self, argv, name, **options):
+        with open(self.run / name, "wb") as out:
+            self.process = subprocess.Popen(
+                argv, cwd=self.run, stdin=subprocess.DEVNULL, stdout=out,
+                stderr=subprocess.STDOUT, start_new_session=True, **options)
+
+    def check_alive(self):
+        if self.process.poll() is not None:
+            raise Failure(f"{self.name} stopped with status {self.process.returncode}")
+
+    def poll(self, timeout, check):
+        """check() until it returns a value, while the node runs."""
+        deadline = time.monotonic() + timeout
+        while True:
+            self.check_alive()
+            value = check()
+            if value is not None:
+                return value
+            if time.monotonic() > deadline:
+                raise Failure(f"{self.name} was not ready after {timeout} s")
+            time.sleep(0.1)
+
+    def query_tip(self):
+        """The node-to-client tip, or None while the node is not ready."""
+        if not self.socket.exists():
+            return None
+        network = (["--mainnet"] if self.profile["network_id"] == "Mainnet"
+                   else ["--testnet-magic", str(self.magic)])
+        result = subprocess.run(
+            [self.cli, "query", "tip", *network, "--socket-path", self.socket],
+            capture_output=True, text=True, timeout=30)
+        return json.loads(result.stdout) if result.returncode == 0 else None
+
+    def point(self, tip):
+        return tip["slot"], bytes.fromhex(tip["hash"])
+
+    def wrong_tip(self, slot, header_hash, kind):
+        return Failure(f"{self.name} serves slot {slot} {header_hash.hex()} over {kind}, "
+                       f"not slot {self.tip[0]} {self.tip[1].hex()} of the source index")
+
+    def connect(self):
+        try:
+            return Client(self.port, self.magic)
+        except ConnectionRefusedError:
+            return None
 
 
-def probe(port, magic, slot, header_hash):
-    """Node-to-node version 14 handshake, then ChainSync FindIntersect at one point."""
-    with socket.create_connection(("127.0.0.1", port), timeout=10) as peer:
-        replies = peer.makefile("rb")
+class CardanoNode(Peer):
+    """The stock node opens a copy of the chunks and replays them, or loads its snapshot."""
 
-        def exchange(protocol, message):
-            # Mux SDU header: time, mode bit and mini-protocol number, length.
-            peer.sendall(struct.pack(">IHH", 0, protocol, len(message)) + message)
-            header = replies.read(8)
-            return replies.read(int.from_bytes(header[6:8]))
+    logs = ("node.log",)
+    ipc = None
+    ready = False
 
-        # MsgProposeVersions [0, {14: [magic, initiator only, peer sharing 0, no query]}]
-        reply = exchange(0, b"\x82\x00\xa1\x0e\x84\x1a" + magic.to_bytes(4) + b"\xf5\x00\xf4")
-        if not reply.startswith(b"\x83\x01\x0e"):  # MsgAcceptVersion [1, 14, data]
-            raise Failure(f"the node refused node-to-node version 14: {reply.hex()}")
-        # ChainSync MsgFindIntersect [4, [[slot, hash]]]; IntersectFound is [5, point, tip].
-        reply = exchange(2, b"\x82\x04\x81\x82\x1b" + slot.to_bytes(8)
-                         + b"\x58\x20" + header_hash)
-        if not reply.startswith(b"\x83\x05") or header_hash not in reply:
-            raise Failure(f"node-to-node ChainSync has no slot {slot}: {reply.hex()}")
+    def __init__(self, root, *args):
+        super().__init__(*args)
+        self.name = f"cardano-node {NODE_RELEASES[self.profile['name']]}"
+        self.immutable = self.run / "db" / "immutable"
+        self.snapshot = (root / "reference/snapshots" /
+                         f"{self.profile['name']}-{self.profile['source']['commit'][:8]}-"
+                         f"{self.binary.parent.name.rsplit('-', 1)[1]}-{self.tip[1].hex()}")
+
+    def start(self, immutable, timeout):
+        database = self.run / "db"
+        cached = self.snapshot.is_dir()
+        copy_chunks(immutable, self.immutable, self.chunks)
+        (database / "protocolMagicId").write_text(str(self.magic))
+        if cached:
+            shutil.copytree(self.snapshot, database / "ledger")
+        self.copy_config()
+        self.config.write_text(lab_config(self.config.read_text()))
+        topology = EMPTY_TOPOLOGY if self.profile["peers"] == "p2p" else {"Producers": []}
+        (self.run / "topology.json").write_text(json.dumps(topology) + "\n")
+        reader, self.ipc = os.pipe()  # the node shuts down cleanly when ipc closes
+        self.spawn([self.binary, "run", "--config", self.config,
+                    "--topology", self.run / "topology.json", "--database-path", database,
+                    "--socket-path", self.socket, "--host-addr", "127.0.0.1",
+                    "--port", str(self.port), "--shutdown-ipc", str(reader)],
+                   "node.log", pass_fds=(reader,))  # no keys, so no block production
+        os.close(reader)
+        local = self.poll(timeout, self.query_tip)
+        if self.point(local) != self.tip:
+            raise self.wrong_tip(*self.point(local), "node-to-client")
+        with self.poll(timeout, self.connect) as client:
+            client.find_intersect(self.tip)
+            version = client.version
+        self.ready = True
+        return local, version, {"ledger": "cached snapshot" if cached else
+                                "replayed from genesis"}
+
+    def stop(self):
+        if self.process is None:
+            return
+        started = time.monotonic()
+        os.close(self.ipc)
+        try:
+            self.process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            log(f"{self.name} did not stop within 60 s: kill it")
+            self.process.kill()
+            self.process.wait()
+        log(f"{self.name} stopped with status {self.process.returncode} "
+            f"after {time.monotonic() - started:.1f} s")
+        if self.ready and self.process.returncode == 0:
+            self.save_snapshot()
+
+    def save_snapshot(self):
+        """Keep the node's ledger snapshot of the tip: the next run skips the replay."""
+        # A folder since node 10.5, a file before.
+        taken = self.run / "db" / "ledger" / str(self.tip[0])
+        if self.snapshot.is_dir() or not taken.exists():
+            return
+        self.snapshot.parent.mkdir(exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix="stage.", dir=self.snapshot.parent))
+        if taken.is_dir():
+            shutil.copytree(taken, stage / taken.name)
+        else:
+            shutil.copyfile(taken, stage / taken.name)
+        try:
+            stage.rename(self.snapshot)
+        except OSError:  # another run saved it first
+            shutil.rmtree(stage)
 
 
-def wait_ready(node, cli, run, port, magic, tip, timeout):
-    """Wait until the node serves tip as its tip and answers a peer at that point."""
-    path = run / "node.socket"
-    deadline = time.monotonic() + timeout
-    while True:
-        if node.poll() is not None:
-            raise Failure(f"the node stopped during startup with status {node.returncode}")
-        if path.exists():
-            result = subprocess.run(
-                [cli, "query", "tip", "--testnet-magic", str(magic), "--socket-path", path],
-                capture_output=True, text=True, timeout=30)
-            if result.returncode == 0:
-                local = json.loads(result.stdout)
-                if (local["slot"], local["hash"]) != tip:
-                    raise Failure(f"the node's tip is slot {local['slot']} {local['hash']}, "
-                                  f"not slot {tip[0]} {tip[1]} of the source index")
-                try:
-                    probe(port, magic, tip[0], bytes.fromhex(tip[1]))
-                    return local
-                except ConnectionRefusedError:
-                    pass
-        if time.monotonic() > deadline:
-            raise Failure(f"the node was not ready after {timeout} s")
-        time.sleep(0.1)
+class Dingo(Peer):
+    """Dingo imports a copy of the chunks with `dingo load`, then serves its database."""
+
+    logs = ("load.log", "serve.log")
+
+    def __init__(self, root, *args):
+        super().__init__(*args)
+        result = subprocess.run([self.binary, "version"], capture_output=True, text=True,
+                                timeout=30)
+        self.name = f"dingo {result.stdout.strip()}"
+        self.immutable = self.run / "source" / "immutable"
+
+    def start(self, immutable, timeout):
+        copy_chunks(immutable, self.immutable, self.chunks)
+        self.copy_config()
+        (self.run / "dingo.yaml").write_text(DINGO_CONFIG)
+        (self.run / "topology.json").write_text(json.dumps(EMPTY_TOPOLOGY) + "\n")
+        common = ["--config", self.run / "dingo.yaml", "--network", self.profile["name"],
+                  "--cardano-config", self.config, "--data-dir", self.run / "db",
+                  "--topology", self.run / "topology.json"]
+        # No CARDANO_ or DINGO_ settings of the caller; Dingo's HOME is the run folder.
+        env = {"PATH": os.defpath, "HOME": str(self.run)}
+        started = time.monotonic()
+        with open(self.run / "load.log", "wb") as out:
+            loaded = subprocess.run(
+                ["setpriv", "--pdeathsig", "KILL", "--", self.binary, "load", *common,
+                 self.immutable], cwd=self.run, env=env, stdin=subprocess.DEVNULL,
+                stdout=out, stderr=subprocess.STDOUT, timeout=timeout)
+        if loaded.returncode:
+            raise Failure(f"dingo load failed with status {loaded.returncode}")
+        load_seconds = time.monotonic() - started
+        self.spawn(["setpriv", "--pdeathsig", "TERM", "--", self.binary, "serve", *common,
+                    "--bind-addr", "127.0.0.1", "--port", str(self.port),
+                    "--socket-path", self.socket, "--metrics-port", "0",
+                    "--health-port", "0", "--peer-sharing=false"], "serve.log", env=env)
+
+        def at_tip():
+            local = self.query_tip()
+            return local if local and self.point(local) == self.tip else None
+
+        local = self.poll(timeout, at_tip)
+        with self.poll(timeout, self.connect) as client:
+            client.find_intersect(self.tip)
+            compared = compare_blocks(client, self.immutable, self.chunks)
+            version = client.version
+        served = self.stock_client_tip()
+        if served != self.tip:
+            raise self.wrong_tip(*served, "node-to-node with cardano-cli")
+        return local, version, {"ledger": "imported by dingo load",
+                                "load_seconds": round(load_seconds, 2),
+                                "compared_blocks": compared}
+
+    def stock_client_tip(self):
+        """The tip that the network's stock cardano-cli reads over node-to-node."""
+        # cardano-cli 11.7 prints hash bytes below 0x10 without the zero, so ask the stock
+        # release. Its ping takes 5 s.
+        result = subprocess.run(
+            [self.stock_cli, "ping", "--host", "127.0.0.1", "--port", str(self.port),
+             "--magic", str(self.magic), "--count", "1", "--tip", "--json"],
+            capture_output=True, text=True, timeout=30, check=True)
+        # Several JSON objects, some behind an address prefix.
+        decoder, at = json.JSONDecoder(), 0
+        while (at := result.stdout.find("{", at)) >= 0:
+            value, at = decoder.raw_decode(result.stdout, at)
+            if "tip" in value:
+                served = value["tip"][0]
+                return served["slotNo"], bytes.fromhex(served["hash"])
+        raise Failure(f"cardano-cli ping reported no tip: {result.stdout}")
+
+    def stop(self):
+        if self.process is None:
+            return
+        started = time.monotonic()
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            log(f"{self.name} did not stop within 60 s: kill it")
+            self.process.kill()
+            self.process.wait()
+        log(f"{self.name} stopped with status {self.process.returncode} "
+            f"after {time.monotonic() - started:.1f} s")
 
 
-def start_node(node, run, port):
-    """Start the node; it shuts down cleanly when the returned pipe end closes."""
-    reader, writer = os.pipe()
-    with open(run / "node.log", "wb") as out:
-        process = subprocess.Popen(
-            [node, "run", "--config", run / "config" / "configuration.yaml",
-             "--topology", run / "topology.json", "--database-path", run / "db",
-             "--socket-path", run / "node.socket", "--host-addr", "127.0.0.1",
-             "--port", str(port), "--shutdown-ipc", str(reader),
-             "--start-as-non-producing-node"],
-            cwd=run, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-            pass_fds=(reader,), start_new_session=True)
-    os.close(reader)
-    return process, writer
+PEERS = {"cardano-node": CardanoNode, "dingo": Dingo}
 
 
-def stop_node(process, writer):
-    started = time.monotonic()
-    os.close(writer)
-    try:
-        process.wait(timeout=60)
-    except subprocess.TimeoutExpired:
-        log("the node did not stop within 60 s: kill it")
-        process.kill()
-        process.wait()
-    log(f"node stopped with status {process.returncode} "
-        f"after {time.monotonic() - started:.1f} s")
-
-
-def run_command(command, env, node):
+def run_command(command, env, peer):
     """Run COMMAND; kill what it leaves behind. Without a terminal it gets its own group."""
     group = not os.isatty(0)
     child = subprocess.Popen(command, env=env, start_new_session=group)
     try:
         status = child.wait()
-        if node.poll() is not None:
-            raise Failure(f"the node stopped with status {node.returncode} "
-                          "while the command ran")
+        peer.check_alive()
         return 128 - status if status < 0 else status
     except Stop as stop:
         if child.poll() is None:
@@ -374,78 +638,65 @@ def run_command(command, env, node):
                 pass
 
 
-def serve(args, cache, binaries, config_source):
+def serve(args, root, profile, tools, files):
     """Runs inside the private network namespace."""
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     # --keep-caps made the capabilities ambient for ip; the node and COMMAND get none.
     ctypes.CDLL(None).prctl(47, 4, 0, 0, 0)  # PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL
 
-    network = NETWORKS[args.network]
-    node_binary, cli = binaries
-    genesis = re.search(r"^ByronGenesisHash:\s*([0-9a-f]{64})\s*$",
-                        (config_source / "configuration.yaml").read_text(), re.M)
-    immutable = check_source(args.source, args.chunks, bytes.fromhex(genesis[1]),
-                             network["magic"])
+    immutable = check_source(args.source, args.chunks, profile, files)
     tip = expected_tip(immutable, args.chunks)
-    snapshot = cache / "snapshots" / f"{config_source.name}-{NODE_SHA256[:8]}-{tip[1]}"
-    cached = snapshot.is_dir()
-
-    run = Path(tempfile.mkdtemp(prefix="run.", dir=cache))
-    node = writer = None
-    status, ready = 125, False
+    run = Path(tempfile.mkdtemp(prefix="run.", dir=root / "reference"))
+    peer = None
+    status = 125
     try:
         if len(os.fsencode(run / "node.socket")) > 107:
-            raise Failure(f"{cache} is too long for a Unix socket path")
+            raise Failure(f"{root} is too long for a Unix socket path")
+        peer = PEERS[args.node](root, run, tools, args.port, profile, files, args.chunks, tip)
         started = time.monotonic()
-        prepare(run, config_source, immutable, args.chunks, network["magic"],
-                snapshot if cached else None)
-        copied = time.monotonic()
-        node, writer = start_node(node_binary, run, args.port)
-        local = wait_ready(node, cli, run, args.port, network["magic"], tip, args.timeout)
-        ready = True
+        local, version, facts = peer.start(immutable, args.timeout)
         facts = {
-            "profile": args.network, "magic": network["magic"], "chunks": args.chunks,
-            "host": "127.0.0.1", "port": args.port, "socket": str(run / "node.socket"),
+            "node": peer.name, "profile": args.network, "magic": peer.magic,
+            "chunks": args.chunks, "host": "127.0.0.1", "port": args.port,
+            "socket": str(peer.socket),
             "tip": {key: local[key] for key in ("slot", "hash", "block", "era")},
-            "node_to_node_version": 14,
-            "ledger": "cached snapshot" if cached else "replayed from genesis",
-            "copy_seconds": round(copied - started, 2),
-            "startup_seconds": round(time.monotonic() - copied, 2),
+            "node_to_node_version": version, **facts,
+            "startup_seconds": round(time.monotonic() - started, 2),
         }
         (run / "ready.json").write_text(json.dumps(facts, indent=1) + "\n")
-        log(f"{args.network} ready in {facts['startup_seconds']} s ({facts['ledger']}): "
-            f"tip slot {local['slot']} block {local['block']} {local['hash']} "
-            f"({local['era']}), node-to-node 14")
+        log(f"{args.network} ready in {facts['startup_seconds']} s ({peer.name}, "
+            f"{facts['ledger']}): tip slot {local['slot']} block {local['block']} "
+            f"{local['hash']} ({local['era']}), node-to-node {version}")
         env = dict(os.environ)
         env.update({
             "REFERENCE_HOST": "127.0.0.1", "REFERENCE_PORT": str(args.port),
-            "REFERENCE_SOCKET": str(run / "node.socket"), "REFERENCE_CLI": str(cli),
-            "REFERENCE_IMMUTABLE": str(run / "db" / "immutable"),
-            "REFERENCE_CONFIG": str(run / "config" / "configuration.yaml"),
-            "REFERENCE_PROFILE": args.network, "REFERENCE_MAGIC": str(network["magic"]),
+            "REFERENCE_SOCKET": str(peer.socket), "REFERENCE_CLI": str(peer.cli),
+            "REFERENCE_IMMUTABLE": str(peer.immutable),
+            "REFERENCE_CONFIG": str(peer.config),
+            "REFERENCE_PROFILE": args.network, "REFERENCE_MAGIC": str(peer.magic),
             "REFERENCE_TIP_SLOT": str(local["slot"]), "REFERENCE_TIP_HASH": local["hash"],
             "REFERENCE_TIP_BLOCK": str(local["block"]),
             "REFERENCE_READY": str(run / "ready.json"),
-            "CARDANO_NODE_SOCKET_PATH": str(run / "node.socket"),
-            "CARDANO_NODE_NETWORK_ID": "mainnet",
+            "CARDANO_NODE_SOCKET_PATH": str(peer.socket),
+            "CARDANO_NODE_NETWORK_ID": ("mainnet" if profile["network_id"] == "Mainnet"
+                                        else str(peer.magic)),
         })
-        status = run_command(args.command, env, node)
+        status = run_command(args.command, env, peer)
     except Stop as stop:
         status = 128 + stop.signum
         log(f"stopped by signal {stop.signum}")
     except (Failure, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
         log(f"failed: {error}")
-        if node and (run / "node.log").is_file():
-            tail = (run / "node.log").read_text(errors="replace").splitlines()[-40:]
-            log("end of the node log:\n" + "\n".join(tail))
+        for name in peer.logs if peer else ():
+            if (run / name).is_file():
+                tail = (run / name).read_text(errors="replace").splitlines()[-40:]
+                log(f"end of {name}:\n" + "\n".join(tail))
     finally:
         for signum in SIGNALS:
             signal.signal(signum, signal.SIG_IGN)
         try:
-            if node:
-                stop_node(node, writer)
-                if ready and node.returncode == 0:
-                    save_snapshot(run / "db" / "ledger" / str(tip[0]), snapshot)
+            if peer:
+                peer.stop()
         finally:
             if args.keep:
                 log(f"kept {run}")
@@ -459,14 +710,15 @@ def parse_args(argv):
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--fetch", action="store_true",
                         help="fetch and verify all pinned inputs, then exit")
-    parser.add_argument("--network", choices=sorted(NETWORKS))
+    parser.add_argument("--node", choices=sorted(PEERS), default="cardano-node")
+    parser.add_argument("--network", choices=sorted(NODE_RELEASES))
     parser.add_argument("--source", type=Path,
                         help="closed ImmutableDB, or a database directory with immutable/")
     parser.add_argument("--chunks", type=int,
                         help="prefix chunks to serve (default: past the first Shelley block)")
     parser.add_argument("--port", type=int, default=3001)
     parser.add_argument("--timeout", type=float, default=120,
-                        help="seconds to wait for readiness")
+                        help="seconds for the Dingo import and for readiness")
     parser.add_argument("--keep", action="store_true", help="keep the run directory")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -475,8 +727,10 @@ def parse_args(argv):
     if not args.fetch:
         if not (args.network and args.source and args.command):
             parser.error("--network, --source and a command after -- are required")
+        if args.node == "dingo" and args.network not in DINGO_NETWORKS:
+            parser.error("--node dingo serves the Vector networks only")
         if args.chunks is None:
-            args.chunks = NETWORKS[args.network]["chunks"]
+            args.chunks = DEFAULT_CHUNKS[args.network]
         if args.chunks < 1:
             parser.error("--chunks must be at least 1")
     return args
@@ -484,14 +738,18 @@ def parse_args(argv):
 
 def main(argv):
     args = parse_args(argv)
-    cache = Path(os.environ.get("MARROW_CACHE") or Path.home() / ".cache/marrow/m0")
-    cache = (cache / "reference").resolve()
+    root = Path(os.environ.get("MARROW_CACHE") or Path.home() / ".cache/marrow/m0").resolve()
     try:
-        names = sorted(NETWORKS) if args.fetch else [args.network]
-        binaries, configs = inputs(cache, names)
+        manifest = json.loads(MANIFEST.read_bytes())
+        profiles = {entry["name"]: entry for entry in manifest["profiles"]}
         if args.fetch:
-            log(f"inputs verified in {cache}")
+            for network in NODE_RELEASES:
+                for node in PEERS:
+                    if node != "dingo" or network in DINGO_NETWORKS:
+                        inputs(root, manifest, node, profiles[network])
+            log(f"inputs verified in {root}")
             return 0
+        tools, files = inputs(root, manifest, args.node, profiles[args.network])
         if os.environ.get(NETNS_MARK) != "1":
             if subprocess.run([*UNSHARE, "true"]).returncode:
                 raise Failure("cannot make a private user and network namespace")
@@ -500,8 +758,8 @@ def main(argv):
                        dict(os.environ, **{NETNS_MARK: "1"}))
         del os.environ[NETNS_MARK]
         args.source = args.source.resolve()
-        return serve(args, cache, binaries, configs[args.network])
-    except (Failure, OSError, subprocess.SubprocessError) as error:
+        return serve(args, root, profiles[args.network], tools, files)
+    except (Failure, OSError, subprocess.SubprocessError, KeyError, ValueError) as error:
         log(f"failed: {error}")
         return 125
 

@@ -1,0 +1,250 @@
+// The update state of a ledger and its rules: PPUP for each proposal, TICK and UPEC/NEWPP for
+// each block and epoch boundary.
+namespace updates
+
+/// One genesis key's proposal.
+@derive(Eq, Show)
+pub struct Vote {
+    pub genesis: [u8; 28]
+    pub change: Change
+}
+
+/// The update field of a transaction body.
+@derive(Eq, Show)
+pub struct Proposal {
+    /// One vote for each genesis key, in ascending order of the keys.
+    pub votes: Vec<Vote>
+    /// The epoch that the proposal names.
+    pub epoch: u64
+}
+
+/// One genesis delegation of the ledger state.
+@derive(Copy, Eq, Show)
+pub struct GenesisDelegate {
+    pub genesis: [u8; 28]
+    pub delegate: [u8; 28]
+}
+
+/// The key hashes whose witnesses a transaction with this update needs: the delegates of its
+/// proposers (`witsVKeyNeededGenDelegs`).
+pub fn Proposal.witnesses(p: Proposal, delegates: [GenesisDelegate]) -> Vec<[u8; 28]> {
+    let keys: Vec<[u8; 28]> = []
+    for vote in p.votes {
+        for d in delegates {
+            if d.genesis == vote.genesis { keys.push(d.delegate) }
+        }
+    }
+    keys
+}
+
+/// A block's slot, the epoch of that slot and its point of no return.
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub slot: u64
+    pub epoch: u64
+    /// The first slot of the next epoch less twice the stability window `ceil(3k/f)`. From this
+    /// slot on, a proposal can change only the epoch after the next.
+    pub cutoff: u64
+}
+
+pub fn Position.new(slot: u64, epoch: u64, next_epoch_slot: u64, stability_window: u64) -> Position {
+    Position { slot, epoch, cutoff: next_epoch_slot.saturating_sub(stability_window.saturating_mul(2)) }
+}
+
+/// Why a rule refuses. A proposal that fails leaves the state as it was.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A proposer is not a genesis key (`NonGenesisUpdatePPUP`).
+    NonGenesisKey { genesis: [u8; 28] }
+    /// A proposed protocol version cannot follow the current one (`PVCannotFollowPPUP`).
+    VersionCannotFollow { version: Version }
+    /// The proposal names another epoch than the one it can change (`PPUpdateWrongEpoch`). `late`:
+    /// its block is past the point of no return of epoch `current`.
+    WrongEpoch { current: u64, target: u64, late: bool }
+    /// The ledger is in Conway, which has no such field.
+    NoUpdates
+    /// A block of an earlier epoch or era, or of an era after Conway.
+    BadTick
+}
+
+/// The update state of a ledger. A copy taken before a block restores it on rollback.
+@derive(Eq, Show)
+pub struct State {
+    /// The block kind of the ledger's era, 2 (Shelley) to 7 (Conway).
+    pub era: u8
+    /// The epoch of the last boundary.
+    pub epoch: u64
+    /// The parameters in force.
+    pub current: Params
+    /// Those of the epoch before.
+    pub previous: Params
+    /// Votes for the next boundary, in ascending order of genesis key.
+    pub proposals: Vec<Vote>
+    /// Votes cast past the point of no return, for the boundary after the next.
+    pub future_proposals: Vec<Vote>
+    /// The parameters that `proposals` give; the next boundary adopts them only when `definite`.
+    pub next: Option<Params>
+    /// A block at or after the point of no return has fixed `next`.
+    pub definite: bool
+    /// `updateQuorum` of the Shelley genesis.
+    pub quorum: u64
+    pub alonzo: AlonzoGenesis
+}
+
+/// The state at the start of Shelley in `epoch`, with `protocolParams` and `updateQuorum` of the
+/// Shelley genesis and the values of the Alonzo genesis. A chain that starts in a later era enters
+/// it with its first block.
+pub fn State.new(move shelley: Params, quorum: u64, move alonzo: AlonzoGenesis, epoch: u64) -> State {
+    State {
+        era: SHELLEY,
+        epoch,
+        current: shelley.clone(),
+        previous: shelley,
+        proposals: [],
+        future_proposals: [],
+        next: .None,
+        definite: false,
+        quorum,
+        alonzo,
+    }
+}
+
+/// The TICK rule for a block of kind `era` at `at`, before its transactions: enter each era up to
+/// `era`, fix the next parameters from the point of no return on, then run the boundary when the
+/// block starts the next epoch. Call it for every block in chain order: a boundary adopts only
+/// parameters that a block past the point of no return has fixed.
+pub fn State.tick(mut s: State, era: u8, at: Position) fails { Error } {
+    if era < s.era || era > CONWAY || at.epoch < s.epoch { fail Error.BadTick }
+    while s.era < era { s.enter_next_era() }
+    if at.slot >= at.cutoff { s.definite = true }
+    // NEWEPOCH runs only for the epoch after the last one.
+    if at.epoch == s.epoch + 1 { s.boundary() }
+}
+
+/// The PPUP rule for body field 6 of a phase-2 valid transaction in the block at `at`, after
+/// [[State.tick]] for that block. The caller checks the witnesses of [[Proposal.witnesses]].
+pub fn State.submit(mut s: State, update: [u8], at: Position, delegates: [GenesisDelegate])
+    fails { cbor.Error, Error }
+{
+    if s.era >= CONWAY { fail Error.NoUpdates }
+    let Proposal { votes, epoch } = decode(s.era, update)?
+    for vote in votes {
+        if !is_genesis_key(delegates, vote.genesis) { fail Error.NonGenesisKey { genesis: vote.genesis } }
+    }
+    for vote in votes {
+        if vote.change.protocol_version is .Some(version) && !follows(s.current.protocol_version, version) {
+            fail Error.VersionCannotFollow { version }
+        }
+    }
+    let late = at.slot >= at.cutoff
+    if epoch != (if late { at.epoch + 1 } else { at.epoch }) {
+        fail Error.WrongEpoch { current: at.epoch, target: epoch, late }
+    }
+    if late {
+        for vote in move votes { insert(mut s.future_proposals, vote) }
+    } else {
+        for vote in move votes { insert(mut s.proposals, vote) }
+        let next = voted(s.proposals, s.current, s.quorum)
+        s.next = next
+        s.definite = false
+    }
+}
+
+// The translation of the governance state into the next era.
+priv fn State.enter_next_era(mut s: State) {
+    s.era += 1
+    let era = s.era
+    // Conway has no proposals. It keeps the next parameters, which its first boundary adopts.
+    if era == CONWAY {
+        s.proposals = []
+        s.future_proposals = []
+        return
+    }
+    let current = entered(s.current, era, s.alonzo)
+    s.current = current
+    let previous = entered(s.previous, era, s.alonzo)
+    s.previous = previous
+    if s.next is .Some(next) {
+        let translated = entered(next, era, s.alonzo)
+        s.next = .Some(translated)
+    }
+    for vote in mut s.proposals { enter_change(mut vote.change, era) }
+    for vote in mut s.future_proposals { enter_change(mut vote.change, era) }
+}
+
+// UPEC and NEWPP, and at its first boundary the Conway EPOCH: adopt the fixed parameters; the late
+// votes become the votes of the next boundary if every version of theirs can follow.
+priv fn State.boundary(mut s: State) {
+    let previous = s.current.clone()
+    s.previous = previous
+    if s.definite && s.next is .Some(next) {
+        let adopted = next.clone()
+        s.current = adopted
+    }
+    s.epoch += 1
+    let late = std.mem.replace(mut s.future_proposals, [])
+    let legal = true
+    for vote in late {
+        if vote.change.protocol_version is .Some(version) && !follows(s.current.protocol_version, version) {
+            legal = false
+        }
+    }
+    s.proposals = if legal { late } else { [] }
+    let next = voted(s.proposals, s.current, s.quorum)
+    s.next = next
+    s.definite = false
+}
+
+// `votedFuturePParams`: the parameters after the one change that `quorum` or more genesis keys vote
+// for. `.None` without exactly one such change, or when the result breaks
+// maxTxSize + maxBlockHeaderSize < maxBlockBodySize.
+priv fn voted(votes: Vec<Vote>, current: Params, quorum: u64) -> Option<Params> {
+    let winner: Option<u64> = .None
+    for i in 0..votes.len() {
+        if voted_before(votes, i) { continue }
+        let count: u64 = 0
+        for j in i..votes.len() {
+            if votes[j].change == votes[i].change { count += 1 }
+        }
+        if count < quorum { continue }
+        if winner is .Some(_) { return .None }
+        winner = .Some(i)
+    }
+    let .Some(i) = winner else { return .None }
+    let next = applied(current, votes[i].change)
+    let size = next.max_tx_size.to_u64() + next.max_block_header_size.to_u64()
+    if size >= next.max_block_body_size.to_u64() { return .None }
+    .Some(next)
+}
+
+priv fn voted_before(votes: Vec<Vote>, i: u64) -> bool {
+    for j in 0..i {
+        if votes[j].change == votes[i].change { return true }
+    }
+    false
+}
+
+// `pvCanFollow`: the next major version with minor 0, or the next minor version.
+priv fn follows(current: Version, next: Version) -> bool {
+    (next.major == current.major + 1 && next.minor == 0) ||
+        (next.major == current.major && next.minor == current.minor.wrapping_add(1))
+}
+
+priv fn is_genesis_key(delegates: [GenesisDelegate], key: [u8; 28]) -> bool {
+    for d in delegates {
+        if d.genesis == key { return true }
+    }
+    false
+}
+
+// `Map.insert`: the vote replaces the vote of its key; the votes stay in key order.
+priv fn insert(mut votes: Vec<Vote>, move vote: Vote) {
+    for i in 0..votes.len() {
+        if votes[i].genesis == vote.genesis {
+            votes[i] = vote
+            return
+        }
+    }
+    votes.push(vote)
+    votes.sort_by { a, b => std.bytes.cmp(a.genesis, b.genesis) }
+}

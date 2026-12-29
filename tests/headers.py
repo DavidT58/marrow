@@ -117,6 +117,8 @@ def main():
                 ("trailing byte", header + b"\x00"),
                 ("outer array of three", b"\x83" + header[1:]),
                 ("indefinite outer array", b"\x9f" + header[1:] + b"\xff"),
+                ("unknown protocol major", header[:406] + b"\x0e" + header[407:]),
+                ("overflowing protocol minor", header[:407] + b"\x1b" + (1 << 32).to_bytes(8) + header[408:]),
                 ("indefinite header body", indefinite(header, HEADER_BODY)),
                 ("indefinite VRF certificate", indefinite(header, VRF_CERTIFICATE)),
                 ("indefinite certificate without a break", header[:300] + b"\x9f" + header[301:]),

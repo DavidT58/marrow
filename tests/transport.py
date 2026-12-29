@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Black-box proof of pkg/transport: drives the release server as an independent TCP and Unix client.
+"""Black-box proof of pkg/transport: drives pkg/transportcheck's release server as an independent
+TCP and Unix client.
 
-    python3 tests/transport.py PATH/TO/transport
+    python3 tests/transport.py PATH/TO/transportcheck
 
 Every wait is on an event: bytes, a server line or process exit. Timeouts only end a hung run.
 Linux only: it reads /proc/PID/fd to count the server's descriptors. Python stdlib only.
@@ -135,13 +136,16 @@ class Server:
         return code, time.monotonic() - started
 
     def finish(self, **stop):
-        """A clean stop: exit 0, endpoints bound again, every descriptor returned."""
+        """A clean stop: exit 0, endpoints bound again, every descriptor returned and nothing that
+        could not be cleaned up."""
         code, seconds = self.stop(**stop)
         assert code == 0, f"exit {code}: {self.proc.stderr.read().decode()!r}"
         self.expect("rebound")
         count = self.expect("descriptors")
         assert count["before"] == count["after"] == count["end"], count
-        return self.expect("stopped"), seconds
+        stopped = self.expect("stopped")
+        assert stopped["cleanup_failures"] == "0", stopped
+        return stopped, seconds
 
     def refused(self):
         """Waits for a start that must fail. Answers the message."""

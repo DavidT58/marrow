@@ -3,8 +3,8 @@
 /// Each connection has a bounded input buffer and output queue. A peer that does not read its
 /// replies is paused (TCP backpressure reaches it) while other peers go on. One turn reads at most
 /// once from each ready connection, so a busy peer cannot starve the others. Framing belongs to the
-/// caller's input handler. A turn waits in `Poll.wait`, which ends early when the caller's task
-/// scope is cancelled.
+/// caller's input handler. A turn waits in `Poll.wait`, which ends early when a [[Control]] wakes the
+/// reactor or the caller's task scope is cancelled.
 namespace transport
 
 /// Limits of one [[Reactor]]. A connection holds at most `max_in` input bytes. Its output buffer
@@ -12,7 +12,7 @@ namespace transport
 /// again in bytes already sent.
 @derive(Copy)
 pub struct Limits {
-    /// Connections held at once. More peers wait in the listen backlog.
+    /// Connections held at once, at most 16,777,216. More peers wait in the listen backlog.
     pub max_conns: u64 = 64,
     /// Largest frame, header included. A longer frame closes its connection.
     pub max_in: u64 = 131_072,
@@ -44,7 +44,7 @@ pub enum CloseReason {
     Rejected,
     /// A read or a write failed, for example on a reset connection.
     Failed,
-    /// The owner called [[Reactor.drop_conn]].
+    /// The owner called [[Reactor.drop_conn]], or a [[Control.send]] found the queue full.
     Dropped,
     /// Shutdown sent all pending output.
     Shutdown,
@@ -85,6 +85,10 @@ pub struct Stats {
     pub short_writes: u64 = 0,
     pub peak_in: u64 = 0,
     pub peak_out: u64 = 0,
+    /// [[Control.send]] messages for connections that were gone or closing.
+    pub discarded_sends: u64 = 0,
+    /// Connections dropped because a [[Control.send]] found `out_high` bytes waiting.
+    pub overflows: u64 = 0,
 }
 
 /// What [[Reactor.shutdown]] did with the open connections.
@@ -93,14 +97,18 @@ pub struct Drain {
     pub drained: u64,
     /// Closed at the deadline with output still pending.
     pub forced: u64,
+    /// Descriptors and socket files that could not be released, since [[Reactor.open]].
+    pub cleanup_failures: u64,
     pub elapsed_ns: u64,
     pub stats: Stats,
 }
 
 /// Token bit of a listener; the low bits are its index. Connection ids never set it.
 priv const LISTENER: u64 = 9_223_372_036_854_775_808
-/// Low bits of a connection id: its slot. The high bits count connections, so an id is never reused.
-priv const SLOT: u64 = 4_294_967_295
+/// Low 24 bits of a connection id: its slot. The high bits count connections, so an id is never
+/// reused and never has the `LISTENER` bit.
+priv const SLOT: u64 = 16_777_215
+priv const SLOT_BITS: u64 = 24
 priv const READ_CHUNK: u64 = 65_536
 priv const ACCEPT_BURST: u64 = 64
 
@@ -136,15 +144,33 @@ pub linear struct Reactor {
     /// The number of connections when accepting stopped: at `max_conns` or out of descriptors.
     priv full_at: Option<u64>,
     priv stats: Stats,
+    priv cleanup_failures: u64,
+    /// Messages of [[Control]] handles. The reactor holds a sink of its own, so only
+    /// [[Control.stop]] and shutdown close the channel.
+    priv inbox: std.sync.Channel<Outgoing>,
+    priv outbox: std.sync.Sink<Outgoing>,
+    priv waker: std.sys.Waker,
+    /// A [[Control]] woke the reactor since the last [[Reactor.take_wake]].
+    priv woken: bool,
+    priv stopping: bool,
 }
 
 pub fn Reactor.open(limits: Limits) -> Reactor
     needs { std.sys.Poll } fails { std.sys.IoError }
-    requires limits.max_conns > 0 && limits.max_in > 0 && limits.out_low < limits.out_high
+    requires limits.max_conns > 0 && limits.max_conns <= SLOT + 1 && limits.max_in > 0 && limits.out_low < limits.out_high
 {
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    let waker: std.sys.Waker = try { poller.waker(std.sys.WAKE_TOKEN)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Poll.close(mut poller)?
+            fail std.sys.IoError { kind, path: path.clone() }
+        },
+    }
+    let inbox: std.sync.Channel<Outgoing> = std.sync.Channel.new<Outgoing>(CONTROL_DEPTH)
+    let outbox: std.sync.Sink<Outgoing> = inbox.sink()
     Reactor {
         limits,
-        poller: std.sys.Poll.open()?,
+        poller,
         ready: [],
         listeners: Vec.new_linear<std.os.Fd>(),
         claims: Vec.new_linear<UnixClaim>(),
@@ -155,6 +181,12 @@ pub fn Reactor.open(limits: Limits) -> Reactor
         serial: 0,
         full_at: .None,
         stats: Stats {},
+        cleanup_failures: 0,
+        inbox,
+        outbox,
+        waker,
+        woken: false,
+        stopping: false,
     }
 }
 
@@ -182,25 +214,32 @@ pub fn Reactor.adopt(mut r: Reactor, move fd: std.os.Fd) -> u64
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
 {
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
-        std.sys.Net.close_quiet(move fd)
+        r.discard(move fd)
         fail e
     }
     r.insert(move fd)?
 }
 
-/// Queues `bytes` on `conn`; later turns send them. `false` when `conn` is gone or closing, or
-/// `out_high` bytes already wait.
+/// Queues `bytes` on `conn`; later turns send them. `false` when the reactor does not
+/// [[Reactor.admits]] `conn`.
 pub fn Reactor.send(mut r: Reactor, conn: u64, bytes: [u8]) -> bool
     needs { std.sys.Poll } fails { std.sys.IoError }
 {
-    let slot: u64 = conn & SLOT
-    if !r.holds(conn) || r.peers[slot].closing is .Some(_) || r.peers[slot].pending() >= r.limits.out_high {
+    if !r.admits(conn) {
         return false
     }
+    let slot: u64 = conn & SLOT
     r.peers[slot].tx.push_bytes(bytes)
     r.stats.peak_out = std.num.max(r.stats.peak_out, r.peers[slot].pending())
     r.watch(slot)?
     true
+}
+
+/// Whether [[Reactor.send]] would queue bytes for `conn` now: it is open and fewer than
+/// `out_high` bytes wait.
+pub fn Reactor.admits(r: Reactor, conn: u64) -> bool {
+    let slot: u64 = conn & SLOT
+    r.holds(conn) && r.peers[slot].closing is .None && r.peers[slot].pending() < r.limits.out_high
 }
 
 /// Closes `conn` now and discards what is pending. `false` when it is already gone.
@@ -214,9 +253,20 @@ pub fn Reactor.drop_conn(mut r: Reactor, conn: u64, mut events: Vec<Event>) -> b
     true
 }
 
-/// Waits up to `timeout_ns` (`None`: until something is ready or the task scope is cancelled), then
-/// accepts, reads, sends and closes what is ready. `on_input(conn, input, mut out)` sees the unread
-/// input of a connection and appends its reply to `out`. Appends what changed to `events`.
+/// Whether a [[Control]] woke the reactor since the last call, for example with new data.
+pub fn Reactor.take_wake(mut r: Reactor) -> bool {
+    std.mem.replace<bool>(mut r.woken, false)
+}
+
+/// Whether a [[Control.stop]] asked the owner to call [[Reactor.shutdown]].
+pub fn Reactor.stop_requested(r: Reactor) -> bool {
+    r.stopping
+}
+
+/// Waits up to `timeout_ns` (`None`: until something is ready, a [[Control]] wakes the reactor or
+/// the task scope is cancelled), then accepts, reads, sends and closes what is ready and queues what
+/// [[Control.send]] handed over. `on_input(conn, input, mut out)` sees the unread input of a
+/// connection and appends its reply to `out`. Appends what changed to `events`.
 pub fn Reactor.turn(
     mut r: Reactor,
     timeout_ns: Option<u64>,
@@ -231,25 +281,37 @@ pub fn Reactor.turn(
     for i in 0..r.ready.len() {
         let ready: std.sys.PollEvent = r.ready[i]
         let tag: u64 = ready.token.raw
-        if tag & LISTENER != 0 {
+        if tag == std.sys.WAKE_TOKEN.raw {
+            r.receive(mut events, on_input)
+        } else if tag & LISTENER != 0 {
             r.accept(tag & SLOT, mut events)?
         } else if r.holds(tag) {
-            r.service(tag & SLOT, ready.readable, mut events, on_input)?
+            r.service(tag & SLOT, ready.readable, mut events, on_input)
         }
     }
 }
 
-/// Stops accepting and reading, sends pending output for at most `deadline_ns`, then closes every
-/// descriptor and removes the Unix socket files this reactor published.
+/// Stops accepting and reading, queues the [[Control.send]] messages already handed over, sends
+/// pending output for at most `deadline_ns`, then closes every descriptor and removes the Unix
+/// socket files this reactor published. [[Control]] handles that remain do nothing.
 pub fn Reactor.shutdown(move r: Reactor, deadline_ns: u64, mut events: Vec<Event>) -> Drain
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs }
 {
     let started: u64 = std.perf.now_ns()
+    // Admit no new messages. The admitted ones go out with the rest.
+    r.outbox.close()
+    loop {
+        let taken: Result<Outgoing, std.sync.TryRecvError> = r.inbox.try_recv()
+        let .Ok(message) = move taken else { break }
+        let _ = r.deliver(move message, mut events)
+    }
     // Unlink Unix paths first, so no client can reach a listener that is about to close.
     let claims = std.mem.replace<Vec<UnixClaim>>(mut r.claims, Vec.new_linear<UnixClaim>())
-    Vec.drain_with<UnixClaim>(move claims) { move claim => claim.release() }
+    Vec.drain_with<UnixClaim>(move claims) { move claim =>
+        if !claim.release() { r.cleanup_failures += 1 }
+    }
     let listeners = std.mem.replace<Vec<std.os.Fd>>(mut r.listeners, Vec.new_linear<std.os.Fd>())
-    Vec.drain_with<std.os.Fd>(move listeners) { move fd => std.sys.Net.close_quiet(move fd) }
+    Vec.drain_with<std.os.Fd>(move listeners) { move fd => r.discard(move fd) }
     let open: u64 = r.live
     for slot in 0..r.peers.len() {
         if r.fds[slot] is .None {
@@ -259,8 +321,7 @@ pub fn Reactor.shutdown(move r: Reactor, deadline_ns: u64, mut events: Vec<Event
         if r.peers[slot].closing is .None {
             r.peers[slot].closing = .Some(.Shutdown)
         }
-        // A socket that cannot be watched is closed at the deadline.
-        let _ = try r.settle(slot, mut events)
+        r.settle(slot, mut events)
     }
     while r.live > 0 {
         let spent: u64 = std.perf.now_ns() - started
@@ -274,7 +335,7 @@ pub fn Reactor.shutdown(move r: Reactor, deadline_ns: u64, mut events: Vec<Event
             let tag: u64 = r.ready[i].token.raw
             if r.holds(tag) {
                 r.flush(tag & SLOT, mut events)
-                let _ = try r.settle(tag & SLOT, mut events)
+                r.settle(tag & SLOT, mut events)
             }
         }
     }
@@ -282,17 +343,31 @@ pub fn Reactor.shutdown(move r: Reactor, deadline_ns: u64, mut events: Vec<Event
     for slot in 0..r.peers.len() {
         r.close(slot, .Deadline, mut events)
     }
-    let Reactor { poller, listeners, claims, fds, stats, .. } = move r
-    let _ = try std.sys.Poll.close(mut poller)
+    if (try std.sys.Poll.close(mut r.poller)) is .Err(_) {
+        r.cleanup_failures += 1
+    }
+    let Reactor { listeners, claims, fds, stats, cleanup_failures, inbox, outbox, waker, .. } = move r
+    // Emptied above: these only consume the vectors.
     Vec.drain_with<std.os.Fd>(move listeners) { move fd => std.sys.Net.close_quiet(move fd) }
-    Vec.drain_with<UnixClaim>(move claims) { move claim => claim.release() }
+    Vec.drain_with<UnixClaim>(move claims) { move claim => { let _ = claim.release() } }
     Vec.drain_with<Option<std.os.Fd>>(move fds) { move held => close_held(move held) }
-    Drain { drained: open - forced, forced, elapsed_ns: std.perf.now_ns() - started, stats }
+    inbox.release()
+    outbox.release()
+    waker.release()
+    let elapsed_ns: u64 = std.perf.now_ns() - started
+    Drain { drained: open - forced, forced, cleanup_failures, elapsed_ns, stats }
 }
 
 priv fn close_held(move held: Option<std.os.Fd>) needs { std.sys.Net } {
     if move held is .Some(fd) {
         std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Closes `fd` and counts a failure to close it.
+priv fn Reactor.discard(mut r: Reactor, move fd: std.os.Fd) needs { std.sys.Net } {
+    if (try std.sys.Net.close(move fd)) is .Err(_) {
+        r.cleanup_failures += 1
     }
 }
 
@@ -375,10 +450,10 @@ priv fn Reactor.insert(mut r: Reactor, move fd: std.os.Fd) -> u64
         },
     }
     r.serial += 1
-    let id: u64 = (r.serial << 32) | slot
+    let id: u64 = (r.serial << SLOT_BITS) | slot
     let registered = try std.sys.Poll.register_fd(mut r.poller, fd.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))
     if registered is .Err(e) {
-        std.sys.Net.close_quiet(move fd)
+        r.discard(move fd)
         r.free.push(slot)
         fail e
     }
@@ -392,13 +467,62 @@ priv fn Reactor.insert(mut r: Reactor, move fd: std.os.Fd) -> u64
     id
 }
 
+/// Takes what [[Control]] handles sent. At most `CONTROL_DEPTH` messages a turn, so a fast
+/// producer cannot starve the sockets.
+priv fn Reactor.receive(
+    mut r: Reactor,
+    mut events: Vec<Event>,
+    on_input: (u64, [u8], mut std.bytes.Bytes) -> Step,
+) needs { std.sys.Net, std.sys.Poll } {
+    r.woken = true
+    for _ in 0..CONTROL_DEPTH {
+        let taken: Result<Outgoing, std.sync.TryRecvError> = r.inbox.try_recv()
+        if taken is .Err(.Closed) {
+            r.stopping = true
+        }
+        let .Ok(message) = move taken else { return }
+        if r.deliver(move message, mut events) is .Some(slot) {
+            r.service(slot, false, mut events, on_input)
+        }
+    }
+    // More may wait: take them on the next turn.
+    r.waker.wake()
+}
+
+/// Queues one [[Control.send]] message as [[Reactor.send]] would and answers its slot. A peer that
+/// has not read `out_high` bytes is dropped instead: skipping part of its stream would corrupt it.
+priv fn Reactor.deliver(mut r: Reactor, move message: Outgoing, mut events: Vec<Event>) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let Outgoing { conn, bytes } = move message
+    let slot: u64 = conn & SLOT
+    if r.admits(conn) {
+        if r.peers[slot].pending() == 0 {
+            // Nothing waits: take the message over without a copy.
+            r.peers[slot].tx = std.bytes.Bytes.from_vec(move bytes)
+            r.peers[slot].sent = 0
+        } else {
+            r.peers[slot].tx.push_bytes(bytes)
+        }
+        r.stats.peak_out = std.num.max(r.stats.peak_out, r.peers[slot].pending())
+        return .Some(slot)
+    }
+    if r.holds(conn) && r.peers[slot].closing is .None {
+        r.stats.overflows += 1
+        r.close(slot, .Dropped, mut events)
+    } else {
+        r.stats.discarded_sends += 1
+    }
+    .None
+}
+
 priv fn Reactor.service(
     mut r: Reactor,
     slot: u64,
     readable: bool,
     mut events: Vec<Event>,
     on_input: (u64, [u8], mut std.bytes.Bytes) -> Step,
-) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Poll } {
     if readable && !r.peers[slot].paused && r.peers[slot].closing is .None {
         r.read(slot, mut events, on_input)
     }
@@ -418,7 +542,7 @@ priv fn Reactor.service(
         events.push(.Resumed(r.peers[slot].id))
         r.process(slot, mut events, on_input)
     }
-    r.settle(slot, mut events)?
+    r.settle(slot, mut events)
 }
 
 priv fn Reactor.read(
@@ -513,17 +637,18 @@ priv fn Reactor.flush(mut r: Reactor, slot: u64, mut events: Vec<Event>) needs {
     }
 }
 
-/// Closes a finished connection, or watches it for what it still needs.
+/// Closes a finished connection, or watches it for what it still needs. A connection that cannot
+/// be watched would never be served again, so it closes as failed.
 priv fn Reactor.settle(mut r: Reactor, slot: u64, mut events: Vec<Event>)
-    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+    needs { std.sys.Net, std.sys.Poll }
 {
     if r.fds[slot] is .None {
         return
     }
     if r.peers[slot].closing is .Some(why) && r.peers[slot].pending() == 0 {
         r.close(slot, why, mut events)
-    } else {
-        r.watch(slot)?
+    } else if (try r.watch(slot)) is .Err(_) {
+        r.close(slot, .Failed, mut events)
     }
 }
 
@@ -548,8 +673,10 @@ priv fn Reactor.close(mut r: Reactor, slot: u64, why: CloseReason, mut events: V
 {
     let held = std.mem.replace<Option<std.os.Fd>>(mut r.fds[slot], .None)
     if move held is .Some(fd) {
-        let _ = try std.sys.Poll.deregister_fd(mut r.poller, fd.borrow())
-        std.sys.Net.close_quiet(move fd)
+        if (try std.sys.Poll.deregister_fd(mut r.poller, fd.borrow())) is .Err(_) {
+            r.cleanup_failures += 1
+        }
+        r.discard(move fd)
         r.peers[slot].rx.clear()
         r.peers[slot].tx.clear()
         r.peers[slot].sent = 0

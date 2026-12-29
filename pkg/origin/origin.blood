@@ -1,0 +1,331 @@
+// The construction follows cardano-ledger 8af7a3a915a28ddfb091948dadc90b5609376a07:
+// `Cardano.Chain.UTxO.GenesisUTxO.genesisUtxo` (Byron), `initialFundsPseudoTxIn` (Shelley), the
+// Byron to Shelley translation, which drops zero outputs, and the Allegra
+// `returnRedeemAddrsToReserves`. Which chains get `initialFunds` follows `protocolInfoCardano`
+// of ouroboros-consensus 88ae3dbc203891130b77247d9efd0f5606da1533.
+namespace origin
+
+// The era numbers of the chain database, as in `blocks`.
+priv const SHELLEY: u8 = 2
+priv const ALLEGRA: u8 = 3
+priv const CONWAY: u8 = 7
+
+// The Byron bound of one amount (`maxLovelaceVal`).
+priv const MAX_BYRON_LOVELACE: u64 = 45_000_000_000_000_000
+
+// The Byron genesis of Cardano mainnet is 1 MiB; the other files are a few KiB.
+priv const MAX_GENESIS_BYTES: u64 = 16_777_216
+
+/// The chain that the genesis files must describe.
+@derive(Copy, Eq, Show)
+pub struct Network {
+    /// `protocolMagic` of the Byron genesis and `networkMagic` of the Shelley genesis.
+    pub magic: u32
+    /// The node setting `RequiresNetworkMagic`. Only then do AVVM addresses carry the magic.
+    pub requires_magic: bool
+    /// `networkId` of the Shelley genesis: true for `Mainnet`.
+    pub mainnet: bool
+    /// The era of slot 0: 0 or 1 is Byron, else the last era that the node configuration forks to
+    /// at epoch 0 (2 Shelley to 7 Conway).
+    pub first_era: u8
+}
+
+/// The genesis list that an output comes from.
+@derive(Copy, Eq, Show)
+pub enum Source {
+    NonAvvm
+    Avvm
+    InitialFunds
+}
+
+/// One output of the initial set.
+@derive(Eq, Show)
+pub struct Output {
+    /// The BLAKE2b-256 of `address`, with index 0.
+    pub input: transaction.Input
+    /// The address as the ledger keeps it: the canonical CBOR of a Byron address, or the bytes of
+    /// a Shelley address.
+    pub address: Vec<u8>
+    pub lovelace: u64
+    pub source: Source
+}
+
+pub struct Utxo {
+    /// In input order, without repeats.
+    pub outputs: Vec<Output>
+    /// The sum of the outputs, at most `max_supply`.
+    pub total: u64
+    /// `maxLovelaceSupply` of the Shelley genesis: `max_supply - total` starts the reserves.
+    pub max_supply: u64
+    /// Entries of `initialFunds` that no output holds because the chain starts in Byron: the
+    /// reference injects them only into a chain that starts in a later era.
+    pub unapplied_funds: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Genesis {
+    Byron
+    Shelley
+}
+
+/// Why no initial set exists. A `key` is a key of the named genesis list.
+@derive(Eq, Show)
+pub enum Error {
+    /// The file is not JSON, or a field is missing, repeated or of another type.
+    Malformed { genesis: Genesis, field: str }
+    /// A magic or the network id of a file differs from the network.
+    WrongNetwork { genesis: Genesis, field: str }
+    /// A key is not an address: base58 Byron, or hex Shelley or Byron bytes.
+    BadAddress { genesis: Genesis, key: str }
+    /// An address belongs to another network.
+    AddressNetwork { genesis: Genesis, key: str }
+    /// A key of `avvmDistr` is not a base64 Ed25519 key of 32 bytes.
+    BadRedeemKey { key: str }
+    /// An amount is not a decimal integer, or is above the bound of its file.
+    BadAmount { genesis: Genesis, key: str }
+    /// Two entries make the same input. The reference stops on it, or silently keeps one.
+    Duplicate { input: transaction.Input }
+    /// The amounts sum above `maxLovelaceSupply`.
+    SupplyExceeded { max_supply: u64 }
+    /// `initialFunds` in a `Mainnet` chain that starts after Byron: the reference refuses it.
+    InitialFundsOnMainnet
+    /// `extraConfig.initialFunds` of the Shelley genesis, which this package does not read.
+    UnsupportedExtraConfig
+    /// `first_era` is above Conway.
+    UnknownEra { era: u8 }
+}
+
+/// The initial UTxO set of `network` from the bytes of its Byron and Shelley genesis files. The
+/// caller checks that the files are those of the chain (package `profiles`). For a chain that
+/// starts after Byron the set is the one after the translations at epoch 0: zero Byron outputs
+/// are gone, from Allegra on the redeem outputs return to the reserves, and `initialFunds` is added.
+pub fn initial_utxo(byron: [u8], shelley: [u8], network: Network) -> Utxo
+    needs { headers.Native } fails { Error, headers.NativeFault }
+{
+    if network.first_era > CONWAY { fail Error.UnknownEra(network.first_era) }
+
+    let shelley_file = document(.Shelley, shelley)?
+    let shelley_root = shelley_file.root()
+    expect_magic(.Shelley, shelley_root, "networkMagic", network)?
+    let id = member(.Shelley, shelley_root, "networkId")?.as_str()
+    let .Some(network_id) = id else { fail Error.Malformed { genesis: .Shelley, field: "networkId" } }
+    if network_id != if network.mainnet { "Mainnet" } else { "Testnet" } {
+        fail Error.WrongNetwork { genesis: .Shelley, field: "networkId" }
+    }
+    let supply = member(.Shelley, shelley_root, "maxLovelaceSupply")?.as_u64()
+    let .Some(max_supply) = supply else {
+        fail Error.Malformed { genesis: .Shelley, field: "maxLovelaceSupply" }
+    }
+    reject_extra_funds(shelley_root)?
+    let funds = shelley_funds(shelley_root, network, max_supply)?
+
+    let byron_file = document(.Byron, byron)?
+    let byron_root = byron_file.root()
+    expect_magic(.Byron, member(.Byron, byron_root, "protocolConsts")?, "protocolMagic", network)?
+    let outputs = byron_outputs(byron_root, network)?
+
+    let unapplied_funds: u64 = 0
+    if network.first_era < SHELLEY {
+        unapplied_funds = funds.len()
+    } else {
+        if network.mainnet && !funds.is_empty() { fail Error.InitialFundsOnMainnet }
+        outputs.append_move(move funds)
+    }
+    outputs.sort_by { a, b => a.input.cmp(b.input) }
+    let total: u64 = 0
+    for i in 0..outputs.len() {
+        if i > 0 && outputs[i - 1].input == outputs[i].input {
+            fail Error.Duplicate(outputs[i].input)
+        }
+        if outputs[i].lovelace > max_supply - total { fail Error.SupplyExceeded(max_supply) }
+        total += outputs[i].lovelace
+    }
+    Utxo { outputs, total, max_supply, unapplied_funds }
+}
+
+// The outputs of `nonAvvmBalances` and `avvmDistr` that exist at slot 0. Every entry must make
+// its own input, also an entry that a translation at epoch 0 drops.
+priv fn byron_outputs(root: std.json.DocNode, network: Network) -> Vec<Output>
+    needs { headers.Native } fails { Error, headers.NativeFault }
+{
+    let outputs: Vec<Output> = []
+    let inputs: Vec<transaction.Input> = []
+
+    let balances = object(.Byron, root, "nonAvvmBalances")?
+    let fields = balances.fields()
+    while fields.next(balances) is .Some(entry) {
+        let key = entry.key_str()
+        let parsed: Option<ByronAddress> = match base58(key) {
+            .Some(bytes) => byron_address(bytes),
+            .None => Option.None,
+        }
+        let .Some(address) = parsed else { fail Error.BadAddress { genesis: .Byron, key } }
+        if !magic_matches(address.magic, network) {
+            fail Error.AddressNetwork { genesis: .Byron, key }
+        }
+        let lovelace = byron_amount(key, entry.value)?
+        let redeem = address.redeem
+        let output = output_of(move address.bytes, lovelace, .NonAvvm)?
+        inputs.push(output.input)
+        if exists_at_start(network.first_era, lovelace, redeem) { outputs.push(output) }
+    }
+
+    let distribution = object(.Byron, root, "avvmDistr")?
+    let fields = distribution.fields()
+    while fields.next(distribution) is .Some(entry) {
+        let key = entry.key_str()
+        let .Some(redeem) = redeem_key(key) else { fail Error.BadRedeemKey(key) }
+        let lovelace = byron_amount(key, entry.value)?
+        let output = output_of(redeem_address(redeem, network)?, lovelace, .Avvm)?
+        inputs.push(output.input)
+        if exists_at_start(network.first_era, lovelace, true) { outputs.push(output) }
+    }
+
+    distinct(mut inputs)?
+    outputs
+}
+
+priv fn shelley_funds(root: std.json.DocNode, network: Network, max_supply: u64) -> Vec<Output>
+    needs { headers.Native } fails { Error, headers.NativeFault }
+{
+    let outputs: Vec<Output> = []
+    let inputs: Vec<transaction.Input> = []
+    let funds = object(.Shelley, root, "initialFunds")?
+    let fields = funds.fields()
+    while fields.next(funds) is .Some(entry) {
+        let key = entry.key_str()
+        let address = funds_address(key, network)?
+        let lovelace = entry.value.as_u64()
+        let .Some(lovelace) = lovelace else { fail Error.BadAmount { genesis: .Shelley, key } }
+        if lovelace > max_supply { fail Error.BadAmount { genesis: .Shelley, key } }
+        let output = output_of(move address, lovelace, .InitialFunds)?
+        inputs.push(output.input)
+        outputs.push(output)
+    }
+    distinct(mut inputs)?
+    outputs
+}
+
+// The address bytes of a key of `initialFunds`: hex of a Shelley or a Byron address.
+priv fn funds_address(key: str, network: Network) -> Vec<u8> fails { Error } {
+    let bytes = try {
+        std.enc.hex_decode_vec(key)?
+    } catch {
+        std.Malformed { .. } => fail Error.BadAddress { genesis: .Shelley, key: key.clone() },
+    }
+    if bytes.len() > 0 && bytes[0] == BYRON_HEADER {
+        let .Some(address) = byron_address(bytes) else {
+            fail Error.BadAddress { genesis: .Shelley, key: key.clone() }
+        }
+        if !magic_matches(address.magic, network) {
+            fail Error.AddressNetwork { genesis: .Shelley, key: key.clone() }
+        }
+        return move address.bytes
+    }
+    if !is_shelley_address(bytes) { fail Error.BadAddress { genesis: .Shelley, key: key.clone() } }
+    if (bytes[0] & 1 == 1) != network.mainnet {
+        fail Error.AddressNetwork { genesis: .Shelley, key: key.clone() }
+    }
+    bytes
+}
+
+// `serializeCborHash` of a Byron address and `initialFundsPseudoTxIn` of a Shelley address are
+// both the BLAKE2b-256 of the address bytes that the ledger keeps.
+priv fn output_of(move address: Vec<u8>, lovelace: u64, source: Source) -> Output
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    let id: [u8; 32] = [0; 32]
+    headers.blake2b(address, mut id)?
+    Output { input: transaction.Input { id, index: 0 }, address, lovelace, source }
+}
+
+// The translations at epoch 0 of a chain that starts after Byron.
+priv fn exists_at_start(first_era: u8, lovelace: u64, redeem: bool) -> bool {
+    !(first_era >= SHELLEY && lovelace == 0) && !(first_era >= ALLEGRA && redeem)
+}
+
+priv fn distinct(mut inputs: Vec<transaction.Input>) fails { Error } {
+    inputs.sort_by { a, b => a.cmp(b) }
+    for i in 1..inputs.len() {
+        if inputs[i - 1] == inputs[i] { fail Error.Duplicate(inputs[i]) }
+    }
+}
+
+priv fn document(genesis: Genesis, data: [u8]) -> std.json.Doc fails { Error } {
+    if data.len() > MAX_GENESIS_BYTES { fail Error.Malformed { genesis, field: "size" } }
+    try {
+        std.json.Doc.parse_bytes(data)?
+    } catch {
+        std.json.Bad { .. } => fail Error.Malformed { genesis, field: "json" },
+    }
+}
+
+// The value of `key`. A repeated key fails: the reference parsers do not all keep the same one.
+priv fn member(genesis: Genesis, node: std.json.DocNode, key: str) -> std.json.DocNode
+    from { node } fails { Error }
+{
+    if !node.is_object() { fail Error.Malformed { genesis, field: key.clone() } }
+    let found: Option<std.json.DocNode> = .None
+    let fields = node.fields()
+    while fields.next(node) is .Some(entry) {
+        if !entry.key_eq(key) { continue }
+        if found.is_some() { fail Error.Malformed { genesis, field: key.clone() } }
+        found = .Some(entry.value)
+    }
+    let .Some(value) = found else { fail Error.Malformed { genesis, field: key.clone() } }
+    value
+}
+
+priv fn object(genesis: Genesis, node: std.json.DocNode, key: str) -> std.json.DocNode
+    from { node } fails { Error }
+{
+    let value = member(genesis, node, key)?
+    if !value.is_object() { fail Error.Malformed { genesis, field: key.clone() } }
+    value
+}
+
+priv fn expect_magic(genesis: Genesis, node: std.json.DocNode, key: str, network: Network) fails { Error } {
+    let magic = member(genesis, node, key)?.as_u64()
+    let .Some(magic) = magic else { fail Error.Malformed { genesis, field: key.clone() } }
+    if magic != network.magic.to_u64() { fail Error.WrongNetwork { genesis, field: key.clone() } }
+}
+
+// The newer `extraConfig` can replace `initialFunds` with another list: reading only the old one
+// would leave balances out.
+priv fn reject_extra_funds(root: std.json.DocNode) fails { Error } {
+    let fields = root.fields()
+    while fields.next(root) is .Some(entry) {
+        if !entry.key_eq("extraConfig") || entry.value.is_null() { continue }
+        if !entry.value.is_object() { fail Error.Malformed { genesis: .Shelley, field: "extraConfig" } }
+        let inner = entry.value.fields()
+        while inner.next(entry.value) is .Some(extra) {
+            if extra.key_eq("initialFunds") && !extra.value.is_null() {
+                fail Error.UnsupportedExtraConfig
+            }
+        }
+    }
+}
+
+// A Byron amount is a decimal string (canonical JSON).
+priv fn byron_amount(key: str, value: std.json.DocNode) -> u64 fails { Error } {
+    let amount: Option<u64> = match value.as_str() {
+        .Some(text) => decimal(text),
+        .None => Option.None,
+    }
+    let .Some(lovelace) = amount else { fail Error.BadAmount { genesis: .Byron, key: key.clone() } }
+    if lovelace > MAX_BYRON_LOVELACE { fail Error.BadAmount { genesis: .Byron, key: key.clone() } }
+    lovelace
+}
+
+priv fn decimal(text: str) -> Option<u64> {
+    for i in 0..text.len() {
+        let digit = text.byte(i)
+        if digit < '0' || digit > '9' { return .None }
+    }
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}

@@ -1,0 +1,261 @@
+// The transaction rules of cardano-ledger 8af7a3a915a28ddfb091948dadc90b5609376a07,
+// `Cardano.Chain.UTxO.Validation.updateUTxOTxWitness`, in its order after the stricter checks of
+// [[apply]]: every input is looked up, the witnesses are checked, then size, fee and balance, then
+// attributes, network magic and the union with the new outputs.
+namespace byrontx
+
+priv const NANO: u64 = 1_000_000_000
+// `signTag` of the reference: `SignTx` and `SignRedeemTx`, then the protocol magic.
+priv const SIGN_TX: u8 = 1
+priv const SIGN_REDEEM_TX: u8 = 2
+priv const KEY_ADDRESS: u64 = 0
+priv const REDEEM_ADDRESS: u64 = 2
+// Unknown attribute values must take fewer bytes than this.
+priv const MAX_UNKNOWN_BYTES: u64 = 128
+
+/// The network and the protocol parameters in force, from the genesis and the update state.
+@derive(Copy, Eq, Show)
+pub struct Rules {
+    pub protocol_magic: u32
+    /// The setting `RequiresNetworkMagic`: then every output address carries the magic, else none.
+    pub requires_magic: bool
+    /// `maxTxSize`, which bounds the whole `TxAux`.
+    pub max_tx_size: u64
+    /// The summand of `txFeePolicy` in Lovelace: the genesis value divided by 10^9.
+    pub fee_summand: u64
+    /// The multiplier of `txFeePolicy` in 10^-9 Lovelace per byte: the genesis value.
+    pub fee_multiplier_nano: u64
+}
+
+/// An unspent output.
+@derive(Eq, Show)
+pub struct Entry {
+    pub input: transaction.Input
+    pub output: Output
+}
+
+/// What one transaction changes in the UTxO set.
+@derive(Eq, Show)
+pub struct Applied {
+    /// The outputs that it removes, in input order.
+    pub spent: Vec<Entry>
+    /// The outputs that it adds, in output order.
+    pub produced: Vec<Entry>
+    /// The spent Lovelace less the produced Lovelace.
+    pub fee: u64
+}
+
+/// The rule that a transaction breaks. An index counts from 0.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// The input is not an unspent output: it never was, or it is already spent.
+    MissingInput(transaction.Input)
+    /// The address of a spent output that the caller passed is not a Byron address.
+    BadSpentAddress(transaction.Input)
+    /// The signature of a witness does not verify.
+    WrongSignature { witness: u64 }
+    /// The key of a witness does not own the address of the output of its input.
+    WrongKey { witness: u64 }
+    /// The transaction does not have one witness for each input.
+    WitnessCount { inputs: u64, witnesses: u64 }
+    /// The transaction lists an input twice.
+    RepeatedInput(transaction.Input)
+    TooLarge { size: u64, max: u64 }
+    /// A sum or the minimum fee is above the Lovelace maximum.
+    ValueOverflow
+    /// The outputs are worth more than the inputs.
+    Unbalanced { spent: u64, produced: u64 }
+    FeeTooSmall { min: u64, fee: u64 }
+    UnknownAttributes
+    UnknownAddressAttributes { output: u64 }
+    NetworkMagic { output: u64 }
+    /// An output of the transaction is already unspent.
+    OutputExists(transaction.Input)
+}
+
+/// The first transaction that breaks a rule.
+@derive(Copy, Eq, Show)
+pub struct Rejected {
+    pub index: u64
+    pub reason: Refusal
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Key {
+    priv id: [u8; 32]
+    priv index: u16
+}
+
+// Where an unspent output lies: in the caller's entries, or in what an earlier transaction made.
+@derive(Copy)
+priv enum Place {
+    Given(u64)
+    // The output `at` of the applied transaction `by`.
+    Made { by: u64, at: u64 }
+}
+
+/// Applies `txs` in order to the unspent outputs in `utxo`: each may spend what an earlier one
+/// produced. `utxo` needs the outputs of the other inputs; more entries do no harm.
+pub fn resolve(txs: [Tx], utxo: [Entry], rules: Rules) -> Vec<Applied>
+    needs { headers.Native } fails { Rejected, headers.NativeFault }
+{
+    let unspent: Map<Key, Place> = Map.new()
+    for i in 0..utxo.len() { unspent.insert(key_of(utxo[i].input), .Given(i)) }
+    let applied: Vec<Applied> = []
+    for index in 0..txs.len() {
+        let one = try {
+            apply(txs[index], utxo, applied, mut unspent, rules)?
+        } catch {
+            headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+            reason => fail Rejected { index, reason },
+        }
+        applied.push(one)
+    }
+    applied
+}
+
+priv fn apply(tx: Tx, utxo: [Entry], applied: [Applied], mut unspent: Map<Key, Place>, rules: Rules)
+    -> Applied needs { headers.Native } fails { Refusal, headers.NativeFault }
+{
+    // Stricter than the reference, which pairs witnesses with inputs up to the shorter list and
+    // spends a repeated input once: as in Dingo, each input has its own witness and stands once, so
+    // no output is spent unchecked. Transactions from honest wallets meet both rules.
+    if tx.witnesses.len() != tx.inputs.len() {
+        fail .WitnessCount { inputs: tx.inputs.len(), witnesses: tx.witnesses.len() }
+    }
+    let listed: Set<Key> = Set.new()
+    for input in tx.inputs {
+        if !listed.insert(key_of(input)) { fail .RepeatedInput(input) }
+    }
+
+    let spent: Vec<Entry> = Vec.with_capacity(tx.inputs.len())
+    for input in tx.inputs {
+        let .Some(place) = unspent.lookup(key_of(input)) else { fail .MissingInput(input) }
+        let output = match place {
+            .Given(i) => utxo[i].output.clone(),
+            .Made { by, at } => applied[by].produced[at].output.clone(),
+        }
+        spent.push(Entry { input, output })
+    }
+
+    let owners: Vec<Address> = Vec.with_capacity(spent.len())
+    for entry in spent { owners.push(spent_address(entry)?) }
+    for i in 0..owners.len() {
+        check_witness(tx.witnesses[i], i, owners[i], tx.signing_hash, rules.protocol_magic)?
+    }
+
+    if tx.size > rules.max_tx_size { fail .TooLarge { size: tx.size, max: rules.max_tx_size } }
+    // A transaction that spends only redeem outputs pays no minimum fee.
+    let redeem = true
+    for owner in owners { redeem = redeem && owner.kind == REDEEM_ADDRESS }
+    let min = if redeem { 0 } else { min_fee(rules, tx.size)? }
+    let fee = balance(spent, tx.outputs)?
+    if fee < min { fail .FeeTooSmall { min, fee } }
+    check_attributes(tx, rules)?
+
+    for entry in spent { let _ = unspent.remove(key_of(entry.input)) }
+    let produced: Vec<Entry> = Vec.with_capacity(tx.outputs.len())
+    for i in 0..tx.outputs.len() {
+        let input = transaction.Input { id: tx.id, index: i.to_u16() }
+        if unspent.contains(key_of(input)) { fail .OutputExists(input) }
+        unspent.insert(key_of(input), .Made { by: applied.len(), at: i })
+        produced.push(Entry { input, output: tx.outputs[i].clone() })
+    }
+    Applied { spent, produced, fee }
+}
+
+// The spent Lovelace less the produced Lovelace, each sum within the maximum.
+priv fn balance(spent: [Entry], outputs: [Output]) -> u64 fails { Refusal } {
+    let produced_total: u64 = 0
+    for output in outputs { produced_total = add(produced_total, output.lovelace)? }
+    let spent_total: u64 = 0
+    for entry in spent { spent_total = add(spent_total, entry.output.lovelace)? }
+    if produced_total > spent_total {
+        fail .Unbalanced { spent: spent_total, produced: produced_total }
+    }
+    spent_total - produced_total
+}
+
+// The unknown attributes of the transaction and of each output address stay small, and each output
+// address carries the network magic exactly when the network requires it.
+priv fn check_attributes(tx: Tx, rules: Rules) fails { Refusal } {
+    if tx.unknown_bytes >= MAX_UNKNOWN_BYTES { fail .UnknownAttributes }
+    let magic: Option<u32> = if rules.requires_magic { .Some(rules.protocol_magic) } else { .None }
+    for i in 0..tx.marks.len() {
+        if tx.marks[i].unknown_bytes >= MAX_UNKNOWN_BYTES { fail .UnknownAddressAttributes { output: i } }
+        if tx.marks[i].magic != magic { fail .NetworkMagic { output: i } }
+    }
+}
+
+priv fn key_of(input: transaction.Input) -> Key { Key { id: input.id, index: input.index } }
+
+priv fn spent_address(entry: Entry) -> Address fails { Refusal } {
+    let data: [u8] = entry.output.address
+    try {
+        let d = decoder(data)?
+        let address = read_address(mut d, data)?
+        d.expect_end()?
+        address
+    } catch {
+        cbor.Error { .. } => fail .BadSpentAddress(entry.input),
+    }
+}
+
+priv fn check_witness(witness: Witness, index: u64, owner: Address, signed: [u8; 32], magic: u32)
+    needs { headers.Native } fails { Refusal, headers.NativeFault }
+{
+    match witness {
+        .Key { key, signature } => {
+            if !signed_by(key[0..32], signature, SIGN_TX, magic, signed)? { fail .WrongSignature { witness: index } }
+            if !owns(key, KEY_ADDRESS, owner)? { fail .WrongKey { witness: index } }
+        },
+        .Redeem { key, signature } => {
+            if !signed_by(key, signature, SIGN_REDEEM_TX, magic, signed)? { fail .WrongSignature { witness: index } }
+            if !owns(key, REDEEM_ADDRESS, owner)? { fail .WrongKey { witness: index } }
+        },
+    }
+}
+
+priv fn signed_by(key: [u8], signature: [u8], tag: u8, magic: u32, hash: [u8; 32]) -> bool
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    let message = cbor.Encoder.new()
+    message.raw([tag])
+    message.u64(magic.to_u64())
+    message.bytes(hash)
+    headers.ed25519_verify(key, signature, message.view_of())?
+}
+
+// `checkAddrSpendingData`: the root is BLAKE2b-224(SHA3-256(CBOR [type, [keyType, key],
+// attributes])), and the type of the address is that of the key.
+priv fn owns(key: [u8], kind: u64, address: Address) -> bool
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    let preimage = cbor.Encoder.new()
+    preimage.array(3)
+    preimage.u64(address.kind)
+    preimage.array(2)
+    preimage.u64(kind)
+    preimage.bytes(key)
+    preimage.raw(address.attributes.canonical)
+    let hashed: [u8; 32] = [0; 32]
+    headers.sha3_256(preimage.view_of(), mut hashed)?
+    let root: [u8; 28] = [0; 28]
+    headers.blake2b(hashed, mut root)?
+    address.kind == kind && root == address.root
+}
+
+// `calculateTxSizeLinear`: summand + ceiling(multiplier * size), at most the Lovelace maximum.
+priv fn min_fee(rules: Rules, size: u64) -> u64 fails { Refusal } {
+    let multiplier = rules.fee_multiplier_nano
+    if multiplier != 0 && size > std.u64.MAX / multiplier { fail .ValueOverflow }
+    let product = multiplier * size
+    let scaled = product / NANO + (if product % NANO != 0 { 1 } else { 0 })
+    add(add(0, rules.fee_summand)?, scaled)?
+}
+
+// `sumLovelace`: a sum above the Lovelace maximum fails.
+priv fn add(total: u64, amount: u64) -> u64 fails { Refusal } {
+    if amount > MAX_LOVELACE || total > MAX_LOVELACE - amount { fail .ValueOverflow }
+    total + amount
+}

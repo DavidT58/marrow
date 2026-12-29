@@ -1,0 +1,331 @@
+// `TxAux` as cardano-ledger 8af7a3a915a28ddfb091948dadc90b5609376a07 reads it (eras/byron, protocol
+// version 1): a list has an indefinite length and every other array and map a definite one, strings
+// are definite, map keys strictly increase, and an integer may have any width, except where the
+// reference reads a canonical one.
+namespace byrontx
+
+// Above the largest block of mainnet (`maxBlockSize` 2,000,000).
+priv const MAX_BYTES: u64 = 2_097_152
+
+priv const MAX_LOVELACE: u64 = 45_000_000_000_000_000
+priv const PATH_ATTRIBUTE: u64 = 1
+priv const MAGIC_ATTRIBUTE: u64 = 2
+
+/// An output of a Byron transaction.
+@derive(Eq, Show)
+pub struct Output {
+    /// The CBOR of its address in the canonical form that the ledger keeps.
+    pub address: Vec<u8>
+    pub lovelace: u64
+}
+
+/// The witness of one input. A signature is over `tag, CBOR(protocolMagic), CBOR(signing_hash)`.
+@derive(Copy)
+pub enum Witness {
+    /// An extended verification key: the Ed25519 key, then the chain code.
+    Key { key: [u8; 64], signature: [u8; 64] }
+    /// A redeem key of the AVVM vouchers.
+    Redeem { key: [u8; 32], signature: [u8; 64] }
+}
+
+/// One `TxAux`, as [[parse]] reads it.
+pub struct Tx {
+    /// BLAKE2b-256 of the canonical encoding of the transaction: the ID of its outputs.
+    pub id: [u8; 32]
+    /// BLAKE2b-256 of the original transaction bytes: what the witnesses sign.
+    pub signing_hash: [u8; 32]
+    /// In body order, with repeats as they stand.
+    pub inputs: Vec<transaction.Input>
+    pub outputs: Vec<Output>
+    pub witnesses: Vec<Witness>
+    /// The length of the whole `TxAux`: what `maxTxSize` and the fee count.
+    pub size: u64
+    // Value bytes of the transaction attributes, all of which are unknown.
+    priv unknown_bytes: u64
+    // What the output rules need of each output address.
+    priv marks: Vec<Mark>
+}
+
+@derive(Copy)
+priv struct Mark {
+    priv magic: Option<u32>
+    priv unknown_bytes: u64
+}
+
+priv struct Attributes {
+    // The map in its canonical encoding.
+    priv canonical: Vec<u8>
+    priv magic: Option<u32>
+    priv unknown_bytes: u64
+}
+
+priv struct Address {
+    priv root: [u8; 28]
+    // 0 for a verification key, 2 for a redeem key.
+    priv kind: u64
+    priv attributes: Attributes
+}
+
+/// Reads one `TxAux` (`[tx, witnesses]`) from exactly the bytes that a block or a peer holds, with
+/// the refusals of the reference's decoder. It checks no signature and no ledger rule.
+pub fn parse(data: [u8]) -> Tx needs { headers.Native } fails { cbor.Error, headers.NativeFault } {
+    let d = decoder(data)?
+    fixed(mut d, data, 2)?
+    let start = d.at()
+    fixed(mut d, data, 3)?
+    let inputs = read_inputs(mut d, data)?
+    let marks: Vec<Mark> = []
+    let outputs = read_outputs(mut d, data, mut marks)?
+    let attributes = read_attributes(mut d, data, false)?
+    let body = data[start..d.at()]
+    let witnesses = read_witnesses(mut d, data)?
+    d.expect_end()?
+    let signing_hash = digest(body)?
+    // The reference names outputs by the hash of its own encoding, which differs from the signed
+    // bytes only when those are not canonical.
+    let canonical = encode_body(inputs, outputs, attributes.canonical)
+    let id = if std.bytes.eq(canonical, body) { signing_hash } else { digest(canonical)? }
+    Tx {
+        id,
+        signing_hash,
+        inputs,
+        outputs,
+        witnesses,
+        size: data.len(),
+        unknown_bytes: attributes.unknown_bytes,
+        marks,
+    }
+}
+
+/// The transactions of a stored Byron block `[kind, block]`, in block order; a boundary block has
+/// none. It does not check the block against its header: `byronbody.verify` does.
+pub fn parse_block(data: [u8]) -> Vec<Tx> needs { headers.Native } fails { cbor.Error, headers.NativeFault } {
+    let d = decoder(data)?
+    fixed(mut d, data, 2)?
+    let at = d.at()
+    let kind = d.u64(data)?
+    if kind == 0 { return [] }
+    if kind != 1 { fail wire.invalid(at) }
+    // Header, then body `[[txAux], ssc, delegation, update]`.
+    fixed(mut d, data, 3)?
+    d.skip(data)?
+    fixed(mut d, data, 4)?
+    begin_list(mut d, data)?
+    let txs: Vec<Tx> = []
+    while more(mut d, data)? { txs.push(parse(wire.raw(mut d, data)?)?) }
+    txs
+}
+
+// A non-empty list of `[0, #6.24(bytes .cbor [txid, index])]`.
+priv fn read_inputs(mut d: cbor.Decoder, data: [u8]) -> Vec<transaction.Input> fails { cbor.Error } {
+    begin_list(mut d, data)?
+    let inputs: Vec<transaction.Input> = []
+    while more(mut d, data)? {
+        fixed(mut d, data, 2)?
+        let at = d.at()
+        if d.u64(data)? != 0 { fail wire.invalid(at) }
+        let item = wire.embedded(mut d, data)?
+        let inner = decoder(item)?
+        fixed(mut inner, item, 2)?
+        let id = wire.digest(inner.bytes_slice(item)?)?
+        let at = inner.at()
+        let index = inner.u64(item)?
+        if index > std.u16.MAX.to_u64() { fail wire.invalid(at) }
+        inner.expect_end()?
+        inputs.push(transaction.Input { id, index: index.to_u16() })
+    }
+    if inputs.is_empty() { fail wire.invalid(d.at()) }
+    inputs
+}
+
+// A non-empty list of `[address, lovelace]`.
+priv fn read_outputs(mut d: cbor.Decoder, data: [u8], mut marks: Vec<Mark>) -> Vec<Output> fails { cbor.Error } {
+    begin_list(mut d, data)?
+    let outputs: Vec<Output> = []
+    while more(mut d, data)? {
+        // A produced output is named by a u16 index.
+        if outputs.len() > std.u16.MAX.to_u64() { fail wire.invalid(d.at()) }
+        fixed(mut d, data, 2)?
+        let address = read_address(mut d, data)?
+        let at = d.at()
+        let lovelace = d.u64(data)?
+        if lovelace > MAX_LOVELACE { fail wire.invalid(at) }
+        marks.push(Mark { magic: address.attributes.magic, unknown_bytes: address.attributes.unknown_bytes })
+        outputs.push(Output { address: encode_address(address), lovelace })
+    }
+    if outputs.is_empty() { fail wire.invalid(d.at()) }
+    outputs
+}
+
+// `[#6.24(bytes .cbor [root, attributes, type]), crc32]`
+priv fn read_address(mut d: cbor.Decoder, data: [u8]) -> Address fails { cbor.Error } {
+    fixed(mut d, data, 2)?
+    let payload = wire.embedded(mut d, data)?
+    let at = d.at()
+    if d.u64(data)? != std.hash.crc32(payload).to_u64() { fail wire.invalid(at) }
+    let inner = decoder(payload)?
+    fixed(mut inner, payload, 3)?
+    let at = inner.at()
+    let bytes = inner.bytes_slice(payload)?
+    if bytes.len() != 28 { fail wire.invalid(at) }
+    let root: [u8; 28] = [0; 28]
+    let _ = std.slice.copy_bytes(mut root, bytes)
+    let attributes = read_attributes(mut inner, payload, true)?
+    let at = inner.at()
+    let kind = inner.u64(payload)?
+    // The type is read as a canonical Word8, one byte.
+    if (kind != 0 && kind != 2) || inner.at() - at != 1 { fail wire.invalid(at) }
+    inner.expect_end()?
+    Address { root, kind, attributes }
+}
+
+// A definite map of Word8 keys, in increasing order, to byte strings. In an address, key 1 holds a
+// derivation path and key 2 a network magic, both as canonical CBOR; the other keys are unknown.
+priv fn read_attributes(mut d: cbor.Decoder, data: [u8], address: bool) -> Attributes fails { cbor.Error } {
+    let at = d.at()
+    let .Some(entries) = d.map(data)? else { fail wire.invalid(at) }
+    let canonical = cbor.Encoder.new()
+    canonical.map(entries)
+    let magic: Option<u32> = .None
+    let unknown_bytes: u64 = 0
+    let min: u64 = 0
+    for _ in 0..entries {
+        let at = d.at()
+        let key = d.u64(data)?
+        if key < min || key > 255 { fail wire.invalid(at) }
+        min = key + 1
+        let value = d.bytes_slice(data)?
+        if address && key == PATH_ATTRIBUTE {
+            let inner = canonical_decoder(value)?
+            let _ = inner.bytes_slice(value)?
+            inner.expect_end()?
+        } else if address && key == MAGIC_ATTRIBUTE {
+            let inner = canonical_decoder(value)?
+            let number = inner.u64(value)?
+            if number > std.u32.MAX.to_u64() { fail wire.invalid(at) }
+            inner.expect_end()?
+            magic = .Some(number.to_u32())
+        } else {
+            unknown_bytes += value.len()
+        }
+        canonical.u64(key)
+        canonical.bytes(value)
+    }
+    Attributes { canonical: canonical.finish(), magic, unknown_bytes }
+}
+
+// A definite array of `[type, #6.24(bytes .cbor [key, signature])]`, type 0 or 2.
+priv fn read_witnesses(mut d: cbor.Decoder, data: [u8]) -> Vec<Witness> fails { cbor.Error } {
+    let count = definite(mut d, data)?
+    let witnesses: Vec<Witness> = []
+    for _ in 0..count {
+        let at = d.at()
+        let parts = definite(mut d, data)?
+        let kind = d.u64(data)?
+        if parts != 2 || (kind != 0 && kind != 2) { fail wire.invalid(at) }
+        witnesses.push(read_witness(wire.embedded(mut d, data)?, kind == 2)?)
+    }
+    witnesses
+}
+
+priv fn read_witness(data: [u8], redeem: bool) -> Witness fails { cbor.Error } {
+    let d = decoder(data)?
+    fixed(mut d, data, 2)?
+    let at = d.at()
+    let key = d.bytes_slice(data)?
+    let signature_at = d.at()
+    let bytes = d.bytes_slice(data)?
+    d.expect_end()?
+    if bytes.len() != 64 { fail wire.invalid(signature_at) }
+    let signature: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut signature, bytes)
+    if redeem { return .Redeem { key: wire.digest(key)?, signature } }
+    // A verification key is read canonically: 64 bytes behind a head of 2.
+    if key.len() != 64 || signature_at - at != 66 { fail wire.invalid(at) }
+    let extended: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut extended, key)
+    .Key { key: extended, signature }
+}
+
+priv fn encode_address(address: Address) -> Vec<u8> {
+    let payload = cbor.Encoder.new()
+    payload.array(3)
+    payload.bytes(address.root)
+    payload.raw(address.attributes.canonical)
+    payload.u64(address.kind)
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.tag(cbor.TAG_ENCODED_CBOR)
+    e.bytes(payload.view_of())
+    e.u64(std.hash.crc32(payload.view_of()).to_u64())
+    e.finish()
+}
+
+// The transaction as the reference encodes it; the addresses are already canonical.
+priv fn encode_body(inputs: [transaction.Input], outputs: [Output], attributes: [u8]) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(3)
+    e.begin_array()
+    let reference = cbor.Encoder.new()
+    for input in inputs {
+        reference.clear()
+        reference.array(2)
+        reference.bytes(input.id)
+        reference.u64(input.index.to_u64())
+        e.array(2)
+        e.u64(0)
+        e.tag(cbor.TAG_ENCODED_CBOR)
+        e.bytes(reference.view_of())
+    }
+    e.end_indef()
+    e.begin_array()
+    for output in outputs {
+        e.array(2)
+        e.raw(output.address)
+        e.u64(output.lovelace)
+    }
+    e.end_indef()
+    e.raw(attributes)
+    e.finish()
+}
+
+priv fn digest(data: [u8]) -> [u8; 32] needs { headers.Native } fails { headers.NativeFault } {
+    let out: [u8; 32] = [0; 32]
+    headers.blake2b(data, mut out)?
+    out
+}
+
+priv fn decoder(data: [u8]) -> cbor.Decoder fails { cbor.Error } {
+    // Every item takes a byte, so the length bounds the items.
+    cbor.Decoder.new(data, cbor.Options { max_bytes: MAX_BYTES, max_items: data.len() })?
+}
+
+priv fn canonical_decoder(data: [u8]) -> cbor.Decoder fails { cbor.Error } {
+    cbor.Decoder.new(data, cbor.Options { max_bytes: MAX_BYTES, allow_indefinite: false, require_canonical: true })?
+}
+
+priv fn definite(mut d: cbor.Decoder, data: [u8]) -> u64 fails { cbor.Error } {
+    let at = d.at()
+    let .Some(len) = d.array(data)? else { fail wire.invalid(at) }
+    len
+}
+
+priv fn fixed(mut d: cbor.Decoder, data: [u8], len: u64) fails { cbor.Error } {
+    let at = d.at()
+    if definite(mut d, data)? != len { fail wire.invalid(at) }
+}
+
+priv fn begin_list(mut d: cbor.Decoder, data: [u8]) fails { cbor.Error } {
+    let at = d.at()
+    if d.array(data)? is .Some(_) { fail wire.invalid(at) }
+}
+
+// Whether the open list has another item; consumes the break that ends it.
+priv fn more(mut d: cbor.Decoder, data: [u8]) -> bool fails { cbor.Error } {
+    if d.peek_kind(data)? is .Break {
+        d.break_code(data)?
+        false
+    } else {
+        true
+    }
+}

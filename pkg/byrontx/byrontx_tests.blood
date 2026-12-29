@@ -1,0 +1,572 @@
+namespace byrontx
+
+// fixtures/byrontx/ holds public Cardano data:
+// - pallas-byron2.block: txpipe/pallas at ea497d5657eb4753fd2d5dda6517cf76306a47c5,
+//   test_data/byron2.block, a mainnet block (Apache-2.0), decoded from hex.
+// - <id8>.txaux: the `TxAux` of the transaction whose ID starts with <id8>. Mainnet f5b7a771 and
+//   6dca0cbe are from pallas test_data/byron5.block and byron6.block, a9e4413a (a redeem witness)
+//   from test_data/byron2.tx, and testnet 4ec1c12c (magic 1097911063) from test_data/byron7.block.
+// - <id8>.tx: the transaction, without witnesses, that made a spent mainnet output, from
+//   https://api.koios.rest/api/v1/tx_cbor. Its ID must be the one that the input names, so its
+//   bytes are checked by their hash.
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("fixtures/byrontx/$name")?
+}
+
+// `protocolConsts` and `blockVersionData` of the mainnet Byron genesis.
+priv fn mainnet() -> Rules {
+    Rules {
+        protocol_magic: 764_824_073,
+        requires_magic: false,
+        max_tx_size: 4096,
+        fee_summand: 155_381,
+        fee_multiplier_nano: 43_946_000_000,
+    }
+}
+
+// The mainnet AVVM voucher `TZnMXsbBiRpIMVdWB3GhFEY9kqUw34_WTgP2j1cd6bc=` of the Byron genesis:
+// the redeem address of the key, and its value.
+priv const VOUCHER: str = "82d818582183581cdc7e4dd6a44886816dec9a4b2021056a8fcaf500c09e316028f2985fa0021a1be65d69"
+priv const VOUCHER_LOVELACE: u64 = 1_000_000
+
+priv fn unsigned(body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x82]
+    out.push_bytes(body)
+    out.push(0x80)
+    out
+}
+
+// An entry for each input of `txs`, from the stored transaction that made it.
+priv fn spent_by(txs: [Tx]) -> Vec<Entry> needs { std.sys.Fs, headers.Native } fails { cbor.Error, std.sys.IoError, headers.NativeFault } {
+    let entries: Vec<Entry> = []
+    for tx in txs {
+        for input in tx.inputs {
+            let name = std.enc.hex_32(input.id)
+            let short: view str = name[0..8]
+            let maker = parse(unsigned(fixture("$short.tx")?))?
+            assert maker.id == input.id
+            entries.push(Entry { input, output: maker.outputs[input.index.to_u64()].clone() })
+        }
+    }
+    entries
+}
+
+priv fn rejection(txs: [Tx], utxo: [Entry], rules: Rules) -> Option<Rejected>
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    try {
+        let _ = resolve(txs, utxo, rules)?
+        .None
+    } catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        Rejected { index, reason } => .Some(Rejected { index, reason }),
+    }
+}
+
+// The reason that rejects the first transaction.
+priv fn refusal(txs: [Tx], utxo: [Entry], rules: Rules) -> Option<Refusal>
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    let .Some(rejected) = rejection(txs, utxo, rules)? else { return .None }
+    assert rejected.index == 0
+    .Some(rejected.reason)
+}
+
+priv fn balance_refusal(spent: [Entry], outputs: [Output]) -> Option<Refusal> {
+    try {
+        let _ = balance(spent, outputs)?
+        .None
+    } catch {
+        reason => .Some(reason),
+    }
+}
+
+priv fn attribute_refusal(tx: Tx, rules: Rules) -> Option<Refusal> {
+    try {
+        check_attributes(tx, rules)?
+        .None
+    } catch {
+        reason => .Some(reason),
+    }
+}
+
+priv fn copy(entries: [Entry]) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for entry in entries { out.push(Entry { input: entry.input, output: entry.output.clone() }) }
+    out
+}
+
+priv fn without(entries: [Entry], at: u64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for i in 0..entries.len() {
+        if i != at { out.push(Entry { input: entries[i].input, output: entries[i].output.clone() }) }
+    }
+    out
+}
+
+priv fn valued(entries: [Entry], lovelace: u64) -> Vec<Entry> {
+    let out = copy(entries)
+    for i in 0..out.len() { out[i].output.lovelace = lovelace }
+    out
+}
+
+// The bytes `[start, end)` of the item at `path`, each step an index into an array.
+priv fn item(data: [u8], path: [u64]) -> (u64, u64) fails { cbor.Error } {
+    let d = cbor.Decoder.standard(data)?
+    for index in path {
+        let _ = d.array(data)?
+        for _ in 0..index { d.skip(data)? }
+    }
+    let start = d.at()
+    d.skip(data)?
+    (start, d.at())
+}
+
+priv fn part(data: [u8], path: [u64]) -> Vec<u8> fails { cbor.Error } {
+    let (start, end) = item(data, path)?
+    let out: Vec<u8> = []
+    out.push_bytes(data[start..end])
+    out
+}
+
+priv fn replace(data: [u8], path: [u64], with: [u8]) -> Vec<u8> fails { cbor.Error } {
+    let (start, end) = item(data, path)?
+    let out: Vec<u8> = []
+    out.push_bytes(data[0..start])
+    out.push_bytes(with)
+    out.push_bytes(data[end..data.len()])
+    out
+}
+
+priv fn flip(data: [u8], at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(data)
+    out[at] ^= 1
+    out
+}
+
+// An address `[tag24([root, attributes, kind]), crc32]`.
+priv fn address(root: [u8; 28], attributes: [u8], kind: u64) -> Vec<u8> {
+    let payload = cbor.Encoder.new()
+    payload.array(3)
+    payload.bytes(root)
+    payload.raw(attributes)
+    payload.u64(kind)
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.tag(24)
+    e.bytes(payload.view_of())
+    e.u64(std.hash.crc32(payload.view_of()).to_u64())
+    e.finish()
+}
+
+// An address whose only attribute is an unknown one of `length` bytes.
+priv fn padded(length: u64) -> Vec<u8> {
+    let attributes = cbor.Encoder.new()
+    attributes.map(1)
+    attributes.u64(3)
+    attributes.bytes(Vec.filled<u8>(length, 0))
+    address([7; 28], attributes.view_of(), 0)
+}
+
+// The verification-key address of `key` with the network magic, as a wallet of that network makes it.
+priv fn owned_by(key: [u8; 64], magic: u32) -> Vec<u8> needs { headers.Native } fails { headers.NativeFault } {
+    let number = cbor.Encoder.new()
+    number.u64(magic.to_u64())
+    let attributes = cbor.Encoder.new()
+    attributes.map(1)
+    attributes.u64(2)
+    attributes.bytes(number.view_of())
+    let preimage = cbor.Encoder.new()
+    preimage.array(3)
+    preimage.u64(0)
+    preimage.array(2)
+    preimage.u64(0)
+    preimage.bytes(key)
+    preimage.raw(attributes.view_of())
+    let hashed: [u8; 32] = [0; 32]
+    headers.sha3_256(preimage.view_of(), mut hashed)?
+    let root: [u8; 28] = [0; 28]
+    headers.blake2b(hashed, mut root)?
+    address(root, attributes.view_of(), 0)
+}
+
+// `[[inputs, outputs, attributes], []]`: a transaction without witnesses, which the reference
+// checks against no address.
+priv fn unwitnessed(inputs: [transaction.Input], outputs: [Output], attributes: [u8]) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.array(3)
+    e.begin_array()
+    for input in inputs {
+        let reference = cbor.Encoder.new()
+        reference.array(2)
+        reference.bytes(input.id)
+        reference.u64(input.index.to_u64())
+        e.array(2)
+        e.u64(0)
+        e.tag(24)
+        e.bytes(reference.view_of())
+    }
+    e.end_indef()
+    e.begin_array()
+    for output in outputs {
+        e.array(2)
+        e.raw(output.address)
+        e.u64(output.lovelace)
+    }
+    e.end_indef()
+    e.raw(attributes)
+    e.array(0)
+    e.finish()
+}
+
+priv fn parses(data: [u8]) -> bool needs { headers.Native } fails { headers.NativeFault } {
+    try {
+        let _ = parse(data)?
+        true
+    } catch {
+        cbor.Error { .. } => false,
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+    }
+}
+
+test "mainnet transactions spend the outputs that they name and pay the fees of the chain" {
+    provide { std.sys.Host, headers.Native } {
+        let txs = parse_block(fixture("pallas-byron2.block")?)?
+        txs.push(parse(fixture("f5b7a771.txaux")?)?)
+        txs.push(parse(fixture("6dca0cbe.txaux")?)?)
+        assert txs.len() == 4
+        let ids = ["a06e5a01", "f736d556", "f5b7a771", "6dca0cbe"]
+        for i in 0..4u64 { assert std.enc.hex_32(txs[i].id).starts_with(ids[i]) }
+        assert txs[1].inputs.len() == 6 && txs[1].witnesses.len() == 6
+        let utxo = spent_by(txs)?
+        let applied = resolve(txs, utxo, mainnet())?
+        assert applied.len() == 4
+        let fees: [u64; 4] = [172_433, 229_960, 171_070, 388_100]
+        for i in 0..4u64 {
+            let tx = txs[i]
+            let one = applied[i]
+            // Chain bytes are canonical, so the ID is the signed hash.
+            assert tx.id == tx.signing_hash
+            assert one.fee == fees[i]
+            assert one.spent.len() == tx.inputs.len()
+            for j in 0..tx.inputs.len() { assert one.spent[j].input == tx.inputs[j] }
+            assert one.produced.len() == tx.outputs.len()
+            for j in 0..tx.outputs.len() {
+                assert one.produced[j].input == transaction.Input { id: tx.id, index: j.to_u16() }
+                assert one.produced[j].output == tx.outputs[j]
+            }
+        }
+    }
+}
+
+test "a mainnet redeem transaction spends an AVVM voucher without a fee" {
+    provide { std.sys.Host, headers.Native } {
+        let txs = [parse(fixture("a9e4413a.txaux")?)?]
+        let voucher = Output { address: std.enc.hex_decode_vec(VOUCHER)?, lovelace: VOUCHER_LOVELACE }
+        // The genesis names a voucher output by the hash of its address.
+        let id: [u8; 32] = [0; 32]
+        headers.blake2b(voucher.address, mut id)?
+        assert txs[0].inputs.len() == 1 && txs[0].inputs[0] == transaction.Input { id, index: 0 }
+        let utxo = [Entry { input: txs[0].inputs[0], output: voucher.clone() }]
+        let applied = resolve(txs, utxo, mainnet())?
+        assert applied[0].fee == 0 && applied[0].produced[0].output.lovelace == VOUCHER_LOVELACE
+        // A redeem-only transaction is exempt from the minimum fee.
+        let dear = Rules { fee_summand: 1_000_000_000, ..mainnet() }
+        assert refusal(txs, utxo, dear)? == .None
+        let testnet = Rules { protocol_magic: 1_097_911_063, ..mainnet() }
+        assert refusal(txs, utxo, testnet)? == .Some(.WrongSignature { witness: 0 })
+    }
+}
+
+test "an input must be an unspent output" {
+    provide { std.sys.Host, headers.Native } {
+        let txs = parse_block(fixture("pallas-byron2.block")?)?
+        let utxo = spent_by(txs)?
+        assert rejection(txs, without(utxo, 0), mainnet())? == .Some(Rejected {
+            index: 0, reason: .MissingInput(txs[0].inputs[0]),
+        })
+        assert rejection(txs, without(utxo, 3), mainnet())? == .Some(Rejected {
+            index: 1, reason: .MissingInput(txs[1].inputs[2]),
+        })
+        let twice = [parse(fixture("f5b7a771.txaux")?)?, parse(fixture("f5b7a771.txaux")?)?]
+        assert rejection(twice, spent_by(twice)?, mainnet())? == .Some(Rejected {
+            index: 1, reason: .MissingInput(twice[0].inputs[0]),
+        })
+    }
+}
+
+test "each witness signs the transaction and owns the address that it spends" {
+    provide { std.sys.Host, headers.Native } {
+        let data = fixture("f5b7a771.txaux")?
+        let txs = [parse(data)?]
+        let utxo = spent_by(txs)?
+        let signature = [parse(flip(data, data.len() - 1))?]
+        assert refusal(signature, utxo, mainnet())? == .Some(.WrongSignature { witness: 0 })
+        // Another output value is another transaction.
+        let changed = [parse(replace(data, [0, 1, 1, 1], [0x1a, 0x00, 0x98, 0x96, 0x81])?)?]
+        assert refusal(changed, utxo, mainnet())? == .Some(.WrongSignature { witness: 0 })
+        let testnet = Rules { protocol_magic: 1_097_911_063, ..mainnet() }
+        assert refusal(txs, utxo, testnet)? == .Some(.WrongSignature { witness: 0 })
+
+        // Both signatures verify, but each key stands at the other's input.
+        let block = fixture("pallas-byron2.block")?
+        let aux = part(block, [1, 1, 0, 1])?
+        let first = part(aux, [1, 0])?
+        let second = part(aux, [1, 1])?
+        let swapped = [parse(replace(replace(aux, [1, 0], second)?, [1, 1], first)?)?]
+        let six = spent_by(swapped)?
+        assert refusal(swapped, six, mainnet())? == .Some(.WrongKey { witness: 0 })
+
+        let voucher = std.enc.hex_decode_vec(VOUCHER)?
+        let redeemed = copy(utxo)
+        redeemed[0].output.address = voucher.clone()
+        assert refusal(txs, redeemed, mainnet())? == .Some(.WrongKey { witness: 0 })
+        let redeem = [parse(fixture("a9e4413a.txaux")?)?]
+        let keyed = [Entry { input: redeem[0].inputs[0], output: utxo[0].output.clone() }]
+        assert refusal(redeem, keyed, mainnet())? == .Some(.WrongKey { witness: 0 })
+
+        let unreadable = copy(utxo)
+        unreadable[0].output.address = [0x61, 0x00]
+        assert refusal(txs, unreadable, mainnet())? == .Some(.BadSpentAddress(utxo[0].input))
+    }
+}
+
+test "each input has exactly one witness and stands once" {
+    provide { std.sys.Host, headers.Native } {
+        let data = fixture("f5b7a771.txaux")?
+        let utxo = spent_by([parse(data)?])?
+        let unwitnessed_spend = [parse(replace(data, [1], [0x80])?)?]
+        assert refusal(unwitnessed_spend, utxo, mainnet())? == .Some(.WitnessCount { inputs: 1, witnesses: 0 })
+
+        let aux = part(fixture("pallas-byron2.block")?, [1, 1, 0, 1])?
+        let one = part(aux, [1, 0])?
+        let six = spent_by([parse(aux)?])?
+        let fewer: Vec<u8> = [0x81]
+        fewer.push_bytes(one)
+        let short = [parse(replace(aux, [1], fewer)?)?]
+        assert refusal(short, six, mainnet())? == .Some(.WitnessCount { inputs: 6, witnesses: 1 })
+        // All six witnesses and one more.
+        let (start, _) = item(aux, [1])?
+        let extra: Vec<u8> = [0x87]
+        extra.push_bytes(aux[start + 1..aux.len()])
+        extra.push_bytes(one)
+        let long = [parse(replace(aux, [1], extra)?)?]
+        assert refusal(long, six, mainnet())? == .Some(.WitnessCount { inputs: 6, witnesses: 7 })
+
+        // A repeated input, with a witness of its own.
+        let input = part(data, [0, 0, 0])?
+        let inputs: Vec<u8> = [0x9f]
+        inputs.push_bytes(input)
+        inputs.push_bytes(input)
+        inputs.push(0xff)
+        let witness = part(data, [1, 0])?
+        let witnesses: Vec<u8> = [0x82]
+        witnesses.push_bytes(witness)
+        witnesses.push_bytes(witness)
+        let twice = [parse(replace(replace(data, [0, 0], inputs)?, [1], witnesses)?)?]
+        assert refusal(twice, utxo, mainnet())? == .Some(.RepeatedInput(twice[0].inputs[0]))
+    }
+}
+
+test "outputs carry the network magic exactly when the network requires it" {
+    provide { std.sys.Host, headers.Native } {
+        let mainnet_tx = [parse(fixture("f5b7a771.txaux")?)?]
+        let magic_required = Rules { requires_magic: true, ..mainnet() }
+        assert refusal(mainnet_tx, spent_by(mainnet_tx)?, magic_required)? == .Some(.NetworkMagic { output: 0 })
+
+        // A testnet transaction: its spent outputs are not public, so they are the addresses of
+        // its witness keys; the signatures and the outputs are the chain's.
+        let txs = [parse(fixture("4ec1c12c.txaux")?)?]
+        let magic: u32 = 1_097_911_063
+        let utxo: Vec<Entry> = []
+        let paid: u64 = 0
+        for output in txs[0].outputs { paid += output.lovelace }
+        for i in 0..txs[0].inputs.len() {
+            let .Key { key, .. } = txs[0].witnesses[i] else { fail wire.invalid(0) }
+            utxo.push(Entry { input: txs[0].inputs[i], output: Output { address: owned_by(key, magic)?, lovelace: paid } })
+        }
+        let testnet = Rules { protocol_magic: magic, requires_magic: true, ..mainnet() }
+        assert refusal(txs, utxo, testnet)? == .None
+        let not_required = Rules { protocol_magic: magic, ..mainnet() }
+        assert refusal(txs, utxo, not_required)? == .Some(.NetworkMagic { output: 0 })
+    }
+}
+
+test "size, fee and balance limits" {
+    provide { std.sys.Host, headers.Native } {
+        let txs = [parse(fixture("f5b7a771.txaux")?)?]
+        let utxo = spent_by(txs)?
+        // The fee paid on chain is exactly the minimum: 155381 + ceiling(43.946 * 357).
+        assert txs[0].size == 357
+        assert refusal(txs, utxo, Rules { fee_summand: 155_382, ..mainnet() })? ==
+            .Some(.FeeTooSmall { min: 171_071, fee: 171_070 })
+        assert refusal(txs, utxo, Rules { max_tx_size: 357, ..mainnet() })? == .None
+        assert refusal(txs, utxo, Rules { max_tx_size: 356, ..mainnet() })? ==
+            .Some(.TooLarge { size: 357, max: 356 })
+        assert refusal(txs, utxo, Rules { fee_multiplier_nano: std.u64.MAX, ..mainnet() })? == .Some(.ValueOverflow)
+        assert refusal(txs, utxo, Rules { fee_summand: 45_000_000_000_000_000, ..mainnet() })? == .Some(.ValueOverflow)
+
+        let produced = txs[0].outputs[0].lovelace + txs[0].outputs[1].lovelace
+        assert refusal(txs, valued(utxo, produced - 1), mainnet())? ==
+            .Some(.Unbalanced { spent: produced - 1, produced })
+        assert refusal(txs, valued(utxo, 45_000_000_000_000_001), mainnet())? == .Some(.ValueOverflow)
+        let block = parse_block(fixture("pallas-byron2.block")?)?
+        let six = [parse(part(fixture("pallas-byron2.block")?, [1, 1, 0, 1])?)?]
+        assert six[0].id == block[1].id
+        assert refusal(six, valued(spent_by(six)?, 45_000_000_000_000_000), mainnet())? == .Some(.ValueOverflow)
+
+        // The produced sum has the same bound; no stored transaction has outputs that large.
+        let rich = Output { address: padded(0), lovelace: 45_000_000_000_000_000 }
+        let held = [Entry { input: txs[0].inputs[0], output: rich.clone() }]
+        assert balance_refusal(held, [rich.clone(), rich.clone()]) == .Some(.ValueOverflow)
+    }
+}
+
+// The sources hold no two witnessed transactions of which one spends from the other. So the output
+// that f5b7a771 spends is put where an earlier transaction of the batch leaves it.
+test "an input can name an output that an earlier transaction of the batch produced" {
+    provide { std.sys.Host, headers.Native } {
+        let txs = [parse(fixture("f5b7a771.txaux")?)?]
+        let before = [Applied { spent: [], produced: spent_by(txs)?, fee: 0 }]
+        let input = txs[0].inputs[0]
+        let unspent: Map<Key, Place> = Map.new()
+        unspent.insert(key_of(input), .Made { by: 0, at: 0 })
+        let one = apply(txs[0], [], before, mut unspent, mainnet())?
+        assert one.spent == before[0].produced && one.fee == 171_070
+        assert !unspent.contains(key_of(input))
+        // What it produces is found under its own place in the batch.
+        assert match unspent.lookup(key_of(one.produced[1].input)) {
+            .Some(.Made { by, at }) => by == 1 && at == 1,
+            _ => false,
+        }
+    }
+}
+
+test "an output that is already unspent is refused" {
+    provide { std.sys.Host, headers.Native } {
+        let txs = [parse(fixture("f5b7a771.txaux")?)?]
+        let utxo = spent_by(txs)?
+        // The union of the reference refuses an output that the set already holds.
+        let made = transaction.Input { id: txs[0].id, index: 0 }
+        utxo.push(Entry { input: made, output: utxo[0].output.clone() })
+        assert refusal(txs, utxo, mainnet())? == .Some(.OutputExists(made))
+    }
+}
+
+test "unknown attributes are bounded" {
+    provide { std.sys.Host, headers.Native } {
+        let input = [transaction.Input { id: [1; 32], index: 0 }]
+        let cases: [(u64, u64); 2] = [(127, 128), (128, 127)]
+        for (tx_bytes, address_bytes) in cases {
+            let attributes = cbor.Encoder.new()
+            attributes.map(1)
+            attributes.u64(0)
+            attributes.bytes(Vec.filled<u8>(tx_bytes, 0))
+            let plain = [Output { address: padded(0), lovelace: 1 }]
+            let by_tx = parse(unwitnessed(input, plain, attributes.view_of()))?
+            let expected: Option<Refusal> = if tx_bytes < 128 { .None } else { .Some(.UnknownAttributes) }
+            assert attribute_refusal(by_tx, mainnet()) == expected
+            let long = [Output { address: padded(address_bytes), lovelace: 1 }]
+            let by_address = parse(unwitnessed(input, long, [0xa0]))?
+            let expected: Option<Refusal> = if address_bytes < 128 {
+                .None
+            } else {
+                .Some(.UnknownAddressAttributes { output: 0 })
+            }
+            assert attribute_refusal(by_address, mainnet()) == expected
+        }
+    }
+}
+
+test "outputs take their ID from the canonical encoding, signatures from the bytes" {
+    provide { std.sys.Host, headers.Native } {
+        let data = fixture("f5b7a771.txaux")?
+        let tx = parse(data)?
+        // The same value with a longer head than it needs.
+        let longer = replace(data, [0, 1, 1, 1], [0x1b, 0, 0, 0, 0, 0, 0x98, 0x96, 0x80])?
+        let padded_tx = parse(longer)?
+        assert padded_tx.id == tx.id
+        assert padded_tx.signing_hash != tx.signing_hash
+        assert padded_tx.outputs == tx.outputs
+        let txs = [parse(longer)?]
+        assert refusal(txs, spent_by(txs)?, mainnet())? == .Some(.WrongSignature { witness: 0 })
+    }
+}
+
+test "the decoder refuses what the reference refuses" {
+    provide { std.sys.Host, headers.Native } {
+        let data = fixture("f5b7a771.txaux")?
+        assert parses(data)?
+        let trailing: Vec<u8> = []
+        trailing.push_bytes(data)
+        trailing.push(0)
+        assert !parses(trailing)?
+        assert !parses(data[0..data.len() - 1])?
+        // Lists have an indefinite length and are not empty.
+        let input = part(data, [0, 0, 0])?
+        let definite_inputs: Vec<u8> = [0x81]
+        definite_inputs.push_bytes(input)
+        assert !parses(replace(data, [0, 0], definite_inputs)?)?
+        assert !parses(replace(data, [0, 0], [0x9f, 0xff])?)?
+        assert !parses(replace(data, [0, 1], [0x9f, 0xff])?)?
+        // Input types other than 0, and an index beyond u16.
+        assert !parses(replace(data, [0, 0, 0, 0], [0x01])?)?
+        let beyond = cbor.Encoder.new()
+        beyond.array(2)
+        beyond.bytes([1; 32])
+        beyond.u64(65_536)
+        let wide = cbor.Encoder.new()
+        wide.tag(24)
+        wide.bytes(beyond.view_of())
+        assert !parses(replace(data, [0, 0, 0, 1], wide.view_of())?)?
+        // A wrong checksum, and a value above the Lovelace maximum.
+        let (_, checksum_end) = item(data, [0, 1, 0, 0, 1])?
+        assert !parses(flip(data, checksum_end - 1))?
+        assert !parses(replace(data, [0, 1, 1, 1], [0x1b, 0x00, 0x9f, 0xdf, 0x42, 0xf6, 0xe4, 0x80, 0x01])?)?
+        // Witness types 1 and 3, and an indefinite witness array.
+        assert !parses(replace(data, [1, 0, 0], [0x01])?)?
+        assert !parses(replace(data, [1, 0, 0], [0x03])?)?
+        let witness = part(data, [1, 0])?
+        let indefinite: Vec<u8> = [0x9f]
+        indefinite.push_bytes(witness)
+        indefinite.push(0xff)
+        assert !parses(replace(data, [1], indefinite)?)?
+        // A verification key behind a longer head.
+        let (key_start, _) = item(data, [1, 0])?
+        let at = key_start + 7
+        assert data[at] == 0x58 && data[at + 1] == 64
+        let long_head: Vec<u8> = []
+        long_head.push_bytes(data[0..at - 3])
+        long_head.push_bytes([0x58, 0x86, 0x82, 0x59, 0x00, 0x40])
+        long_head.push_bytes(data[at + 2..data.len()])
+        assert !parses(long_head)?
+        // Address attribute keys in increasing order, address types 0 and 2 only.
+        let attributes = cbor.Encoder.new()
+        attributes.map(2)
+        attributes.u64(3)
+        attributes.bytes([0])
+        attributes.u64(2)
+        attributes.bytes([1])
+        let input0 = [transaction.Input { id: [1; 32], index: 0 }]
+        let unordered = [Output { address: address([7; 28], attributes.view_of(), 0), lovelace: 1 }]
+        assert !parses(unwitnessed(input0, unordered, [0xa0]))?
+        let script = [Output { address: address([7; 28], [0xa0], 1), lovelace: 1 }]
+        assert !parses(unwitnessed(input0, script, [0xa0]))?
+        // Network magic and derivation path are canonical CBOR.
+        let magic = cbor.Encoder.new()
+        magic.map(1)
+        magic.u64(2)
+        magic.bytes([0x18, 0x01])
+        let long_magic = [Output { address: address([7; 28], magic.view_of(), 0), lovelace: 1 }]
+        assert !parses(unwitnessed(input0, long_magic, [0xa0]))?
+        let path = cbor.Encoder.new()
+        path.map(1)
+        path.u64(1)
+        path.bytes([0x58, 0x01, 0x00])
+        let long_path = [Output { address: address([7; 28], path.view_of(), 0), lovelace: 1 }]
+        assert !parses(unwitnessed(input0, long_path, [0xa0]))?
+    }
+}

@@ -1,0 +1,271 @@
+namespace store
+
+// The store's proof executable, not a node. `tests/store.py` drives the subcommands:
+//   store                                     demo on a temporary database
+//   store DIR init|open|dump|check PROFILE
+//   store DIR apply PROFILE [--create] [--hold] CHANGE [/ CHANGE]...
+// A CHANGE is `[~TARGET] BLOCK...`: roll back to TARGET (a block name or `origin`), then append.
+// A BLOCK is a letter and a height, optionally `:SIZE` bytes, such as `B4` or `A2:600000`.
+// Profiles lab-a, lab-b (same magic, other genesis) and lab-c (other magic) are test chains.
+// Exit: 0 ok, 2 usage, 3 refused, 4 change refused, 5 I/O failure, 6 corrupt.
+
+priv const USAGE: str = "usage: store [DIR init|open|dump|check PROFILE | DIR apply PROFILE [--create] [--hold] CHANGE [/ CHANGE]...]"
+
+priv struct Change {
+    target: Option<str>
+    blocks: Vec<str>
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { Native } {
+        try { command(std.os.args())? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("store: host I/O failure: $kind")
+                5
+            },
+            e => {
+                std.sys.Stdio.eprintln("store: ${e.describe()}")
+                exit_code(e)
+            },
+        }
+    }
+}
+
+priv fn exit_code(e: Error) -> u8 {
+    match e {
+        .Missing | .Foreign { .. } => 3,
+        .StaleTip | .UnknownPoint | .BeyondRollback | .BrokenLink { .. } | .DuplicateBlock { .. } => 4,
+        .Io { .. } | .Unusable => 5,
+        .Corrupt { .. } => 6,
+    }
+}
+
+priv fn command(args: Vec<str>) -> u8 needs { Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    if args.is_empty() { return demo()? }
+    if args.len() < 3 { return usage() }
+    let path = args[0].clone()
+    let verb = args[1].clone()
+    let .Some(identity) = lab_profile(args[2]) else { return usage() }
+    if verb == "apply" { return apply_command(path, identity, args)? }
+    if args.len() != 3 || (verb != "init" && verb != "open" && verb != "dump" && verb != "check") { return usage() }
+    let db = open(path, identity, verb == "init")?
+    defer db.close()
+    say("open ${describe_tip(db.tip(), db.height())}")?
+    if verb == "dump" { dump(db)? }
+    if verb == "check" {
+        let report = db.verify()?
+        say("check ok height=${report.height} immutable=${report.immutable} undo=${report.undo_records} state=${report.state_entries}")?
+    }
+    0
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn lab_profile(name: str) -> Option<Identity> {
+    let (network, magic, seed): (str, u32, u8) = if name == "lab-a" {
+        ("lab-a", 42, 0xA1)
+    } else if name == "lab-b" {
+        ("lab-b", 42, 0xB2)
+    } else if name == "lab-c" {
+        ("lab-a", 43, 0xA1)
+    } else {
+        return .None
+    }
+    let digest: [u8; 32] = [seed; 32]
+    .Some(Identity { network, magic, genesis: [digest], rollback_window: 4 })
+}
+
+priv fn apply_command(path: str, identity: Identity, args: Vec<str>) -> u8 needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let create = false
+    let hold = false
+    let changes: Vec<Change> = []
+    let change = Change { target: .None, blocks: [] }
+    for i in 3..args.len() {
+        let arg = args[i]
+        if arg == "--create" {
+            create = true
+        } else if arg == "--hold" {
+            hold = true
+        } else if arg == "/" {
+            changes.push(std.mem.replace(mut change, Change { target: .None, blocks: [] }))
+        } else if arg.starts_with("~") {
+            if change.target.is_some() || !change.blocks.is_empty() { return usage() }
+            change.target = .Some(arg[1..].clone())
+        } else {
+            change.blocks.push(arg.clone())
+        }
+    }
+    changes.push(change)
+    let db = open(path, identity, create)?
+    defer db.close()
+    say("open ${describe_tip(db.tip(), db.height())}")?
+    // Every change is tried, so that a refusal after a failed write is visible too.
+    let code: u8 = 0
+    for next in changes {
+        try {
+            let tip = apply_change(mut db, next)?
+            say("committed ${describe_tip(tip, db.height())}")?
+        } catch {
+            std.Malformed => return usage(),
+            std.Overflow => return usage(),
+            std.sys.IoError { kind, path: target } => fail std.sys.IoError { kind, path: target },
+            e => {
+                say("failed ${e.describe()}")?
+                if code == 0 { code = exit_code(e) }
+            },
+        }
+    }
+    if hold {
+        say("holding")?
+        let sink = std.bytes.Bytes.with_capacity(64)
+        while std.sys.Stdio.read_in(mut sink)? != 0 { sink.clear() }
+    }
+    code
+}
+
+priv fn apply_change(mut db: Store, change: Change) -> wire.Tip needs { Native } fails { Error, std.Malformed, std.Overflow } {
+    let base = db.tip().point
+    let target = if change.target is .Some(name) {
+        if name == "origin" { wire.Point.Origin } else { point_of(name)? }
+    } else {
+        base
+    }
+    let parent = if target is .At { hash, .. } { name_of(hash) } else { "" }
+    let blocks: Vec<Block> = []
+    for spec in change.blocks {
+        let block = lab_block(spec, parent)?
+        parent = name_of(block.hash)
+        blocks.push(block)
+    }
+    db.commit(base, target, blocks)?
+}
+
+/// The test chain names a block `<branch><height>`; its hash is the name, zero-padded.
+priv fn hash_of(name: str) -> [u8; 32] {
+    let hash: [u8; 32] = [0; 32]
+    for i in 0..std.num.min(name.len(), 32) { hash[i] = name.byte(i) }
+    hash
+}
+
+priv fn name_of(hash: [u8; 32]) -> str {
+    let len: u64 = 0
+    while len < 32 && hash[len] != 0 { len += 1 }
+    std.text.from_utf8_lossy(hash[0..len])
+}
+
+priv fn slot_of(name: str) -> u64 fails { std.Malformed, std.Overflow } {
+    if name.len() < 2 || name.byte(0) < 'A' || name.byte(0) > 'Z' { fail std.Malformed { at: 0 } }
+    let height = std.num.parse_u64(name[1..])?
+    height * 10 + (name.byte(0) - 'A').to_u64()
+}
+
+priv fn point_of(name: str) -> wire.Point fails { std.Malformed, std.Overflow } {
+    .At { slot: slot_of(name)?, hash: hash_of(name) }
+}
+
+/// Deterministic block bytes, and ledger writes that spend the parent's output.
+priv fn lab_block(spec: str, parent: str) -> Block fails { std.Malformed, std.Overflow } {
+    let name = spec.clone()
+    let size: u64 = 64
+    if spec.contains(":") {
+        let parts = std.text.split(spec, ":")
+        if parts.len() != 2 { fail std.Malformed { at: 0 } }
+        name = parts[0].clone()
+        size = std.num.parse_u64(parts[1])?
+    }
+    let slot = slot_of(name)?
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    bytes.push_str(name)
+    bytes.push_byte('\n')
+    loop (i: u64 = 0) {
+        if bytes.len() >= size { break }
+        bytes.push_byte(((i + slot) % 251).to_u8())
+        continue(i + 1)
+    }
+    let writes: Vec<Write> = []
+    if !parent.is_empty() { writes.push(.Delete { key: std.bytes.of_str("utxo/$parent") }) }
+    writes.push(.Put { key: std.bytes.of_str("utxo/$name"), value: std.bytes.of_str(name) })
+    writes.push(.Put { key: std.bytes.of_str("last"), value: std.bytes.of_str(name) })
+    Block {
+        slot,
+        number: std.num.parse_u64(name[1..])?,
+        hash: hash_of(name),
+        parent: hash_of(parent),
+        bytes: bytes.into_vec(),
+        writes,
+    }
+}
+
+priv fn describe_tip(tip: wire.Tip, height: u64) -> str {
+    match tip.point {
+        .Origin => "height=0 origin",
+        .At { slot, hash } => "height=$height number=${tip.number} slot=$slot block=${name_of(hash)}",
+    }
+}
+
+/// Every record of the database, in key order, as hex.
+priv fn dump(db: Store) needs { Native, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    say("immutable=${db.immutable_height()}")?
+    let from: Vec<u8> = []
+    loop {
+        let page = raw_scan(db, from, .None, 32)?
+        if page.is_empty() { break }
+        for entry in page { say("${std.enc.hex_str(entry.key)} ${std.enc.hex_str(entry.value)}")? }
+        from = page[page.len() - 1].key.clone()
+        from.push(0)
+    }
+    say("end")?
+}
+
+priv fn demo() -> u8 needs { Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("marrow-store-demo")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let path = dir.join("db")?
+    demo_build(path)?
+    demo_reopen(path)?
+    0
+}
+
+priv fn demo_build(path: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let .Some(identity) = lab_profile("lab-a") else { return }
+    let db = open(path, identity, true)?
+    defer db.close()
+    let a = Change { target: .None, blocks: ["A1", "A2", "A3"] }
+    let b = Change { target: .Some("A1"), blocks: ["B2", "B3", "B4"] }
+    for change in [a, b] {
+        try {
+            let tip = apply_change(mut db, change)?
+            say("committed ${describe_tip(tip, db.height())}")?
+        } catch {
+            std.Malformed => return,
+            std.Overflow => return,
+            e => fail e,
+        }
+    }
+}
+
+priv fn demo_reopen(path: str) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let .Some(identity) = lab_profile("lab-a") else { return }
+    let db = open(path, identity, false)?
+    defer db.close()
+    let report = db.verify()?
+    let spent = db.state("utxo/A2")?
+    let kept = db.state("utxo/B4")?
+    say("reopened ${describe_tip(db.tip(), db.height())} immutable=${report.immutable} undo=${report.undo_records}")?
+    if spent.is_some() || kept.is_none() { fail corrupt("branch switch left the wrong state") }
+    let .Some(other) = lab_profile("lab-b") else { return }
+    try {
+        open(path, other, false)?.close()
+        fail corrupt("a foreign profile was accepted")
+    } catch {
+        store.Error.Foreign { reason } => say("refused lab-b: $reason")?,
+        e => fail e,
+    }
+}

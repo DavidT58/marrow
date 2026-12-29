@@ -1,0 +1,232 @@
+namespace store
+
+priv fn lab(window: u64) -> Identity {
+    let genesis: [u8; 32] = [0xA1; 32]
+    Identity { network: "lab-a", magic: 42, genesis: [genesis], rollback_window: window }
+}
+
+priv fn put(key: str, value: str) -> Write {
+    .Put { key: std.bytes.of_str(key), value: std.bytes.of_str(value) }
+}
+
+priv fn del(key: str) -> Write {
+    .Delete { key: std.bytes.of_str(key) }
+}
+
+priv fn made(name: str, parent: str, slot: u64, move writes: Vec<Write>) -> Block {
+    let bytes = std.bytes.of_str(name)
+    bytes.push(0)
+    bytes.push(0xFF)
+    Block { slot, number: slot, hash: hash_of(name), parent: hash_of(parent), bytes, writes }
+}
+
+priv fn at(name: str, slot: u64) -> wire.Point {
+    .At { slot, hash: hash_of(name) }
+}
+
+/// Appends a straight chain `<prefix><from>..=<prefix><to>` after `parent`.
+priv fn extend(mut db: Store, prefix: str, parent: str, from: u64, to: u64) -> wire.Tip needs { Native } fails { Error } {
+    let blocks: Vec<Block> = []
+    let previous = parent.clone()
+    for slot in from..=to {
+        let name = "$prefix$slot"
+        let writes: Vec<Write> = [put("utxo/$name", name), del("utxo/$previous"), put("last", name)]
+        blocks.push(made(name, previous, slot, writes))
+        previous = name
+    }
+    let base = db.tip().point
+    db.commit(base, base, blocks)?
+}
+
+priv fn snapshot(db: Store) -> str needs { Native } fails { Error } {
+    let out = ""
+    for entry in raw_scan(db, "", .None, 1000)? {
+        out.push("${std.enc.hex_str(entry.key)}=${std.enc.hex_str(entry.value)}\n")
+    }
+    out
+}
+
+priv fn value(db: Store, key: str) -> str needs { Native } fails { Error } {
+    if db.state(key)? is .Some(bytes) { std.text.from_utf8_lossy(bytes) } else { "<none>" }
+}
+
+priv fn open_error(path: str, identity: Identity, create: bool) -> str needs { Native, std.sys.Fs } {
+    try {
+        open(path, identity, create)?.close()
+        "opened"
+    } catch {
+        e => e.describe()
+    }
+}
+
+priv fn commit_error(mut db: Store, base: wire.Point, target: wire.Point, move blocks: Vec<Block>) -> str needs { Native } {
+    try {
+        db.commit(base, target, blocks)?
+        "committed"
+    } catch {
+        e => e.describe()
+    }
+}
+
+priv fn write_two(path: str) -> wire.Tip needs { Native, std.sys.Fs } fails { Error } {
+    let db = open(path, lab(4), true)?
+    defer db.close()
+    db.commit(.Origin, .Origin, [made("A1", "", 1, [put("k1", "one"), put("zero\0key", "")])])?
+    db.commit(at("A1", 1), at("A1", 1), [made("A2", "A1", 2, [put("k2", "two")])])?
+}
+
+test "a reopened store returns the tip, exact block bytes and state" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        let written = write_two(path)?
+        let db = open(path, lab(4), false)?
+        defer db.close()
+        assert db.tip() == written
+        assert db.tip() == wire.Tip { point: at("A2", 2), number: 2 }
+        assert db.height() == 2
+        let expected = std.bytes.of_str("A2")
+        expected.push(0)
+        expected.push(0xFF)
+        assert db.block_at(2)? == .Some(expected)
+        assert db.block_at(3)? == .None
+        assert db.height_of(at("A1", 1))? == .Some(1)
+        assert db.height_of(at("A1", 2))? == .None
+        assert db.point_at(1)? == .Some(at("A1", 1))
+        assert value(db, "k1")? == "one"
+        assert value(db, "zero\0key")? == ""
+        assert value(db, "k2")? == "two"
+        let page = db.state_scan("k", 2)?
+        assert page.len() == 2
+        assert std.bytes.eq(page[0].key, "k1") && std.bytes.eq(page[1].key, "k2")
+        assert db.verify()?.state_entries == 3
+    }
+}
+
+test "rollback restores exactly the earlier state, including repeated writes" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open(dir.join("db")?, lab(8), true)?
+        defer db.close()
+        db.commit(.Origin, .Origin, [made("A1", "", 1, [put("k1", "a"), put("k2", "x"), put("empty", "")])])?
+        let before = snapshot(db)?
+        let second = made("A2", "A1", 2, [put("k1", "b"), put("k1", "c"), del("k2"), put("k3", "y"), put("empty", "z")])
+        let third = made("A3", "A2", 3, [del("k1"), del("absent"), put("k2", "z"), del("k2"), del("empty")])
+        db.commit(at("A1", 1), at("A1", 1), [second, third])?
+        assert value(db, "k1")? == "<none>"
+        assert value(db, "k2")? == "<none>"
+        assert value(db, "k3")? == "y"
+        assert db.verify()?.undo_records == 3
+        let tip = db.commit(at("A3", 3), at("A1", 1), [])?
+        assert tip == wire.Tip { point: at("A1", 1), number: 1 }
+        assert snapshot(db)? == before
+        assert value(db, "empty")? == ""
+        db.commit(at("A1", 1), .Origin, [])?
+        assert value(db, "k1")? == "<none>"
+        assert db.verify()?.height == 0
+    }
+}
+
+test "a branch switch in one change equals building that branch directly" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let switched = open(dir.join("switched")?, lab(8), true)?
+        defer switched.close()
+        let direct = open(dir.join("direct")?, lab(8), true)?
+        defer direct.close()
+        extend(mut switched, "A", "", 1, 3)?
+        let blocks: Vec<Block> = []
+        let previous = "A1"
+        for slot in 2..=4u64 {
+            let name = "B$slot"
+            blocks.push(made(name, previous, slot, [put("utxo/$name", name), del("utxo/$previous"), put("last", name)]))
+            previous = name
+        }
+        switched.commit(at("A3", 3), at("A1", 1), blocks)?
+        extend(mut direct, "A", "", 1, 1)?
+        extend(mut direct, "B", "A1", 2, 4)?
+        assert snapshot(switched)? == snapshot(direct)?
+        assert value(switched, "utxo/A3")? == "<none>"
+        assert value(switched, "utxo/B4")? == "B4"
+    }
+}
+
+test "rollback never crosses the immutable height" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open(dir.join("db")?, lab(2), true)?
+        defer db.close()
+        for slot in 1..=4u64 {
+            let name = "A$slot"
+            let parent = if slot == 1 { "" } else { "A${slot - 1}" }
+            let base = db.tip().point
+            db.commit(base, base, [made(name, parent, slot, [put("last", name)])])?
+        }
+        assert db.immutable_height() == 2
+        let tip = at("A4", 4)
+        assert commit_error(mut db, tip, at("A1", 1), []) == "rollback point is beyond the rollback window"
+        assert commit_error(mut db, tip, .Origin, []) == "rollback point is beyond the rollback window"
+        db.commit(tip, at("A2", 2), [])?
+        assert value(db, "last")? == "A2"
+        assert db.immutable_height() == 2
+        assert commit_error(mut db, at("A2", 2), at("A1", 1), []) == "rollback point is beyond the rollback window"
+        assert db.verify()?.undo_records == 0
+    }
+}
+
+test "a long append keeps undo records only inside the window" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open(dir.join("db")?, lab(3), true)?
+        defer db.close()
+        extend(mut db, "A", "", 1, 10)?
+        let report = db.verify()?
+        assert report.immutable == 7 && report.undo_records == 3
+        db.commit(db.tip().point, at("A7", 7), [])?
+        assert value(db, "last")? == "A7"
+        assert value(db, "utxo/A7")? == "A7"
+        assert value(db, "utxo/A8")? == "<none>"
+    }
+}
+
+test "a refused change leaves the store unchanged" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open(dir.join("db")?, lab(4), true)?
+        defer db.close()
+        extend(mut db, "A", "", 1, 2)?
+        let before = snapshot(db)?
+        let tip = at("A2", 2)
+        assert commit_error(mut db, at("A1", 1), at("A1", 1), []) == "stale tip: the store moved since the change was computed"
+        assert commit_error(mut db, tip, at("A9", 9), []) == "rollback point is not on the stored chain"
+        let forked = made("B3", "A1", 3, [put("last", "B3")])
+        assert commit_error(mut db, tip, tip, [forked]) == "block at height 3 does not extend its predecessor"
+        let again = made("A1", "A2", 3, [put("last", "again")])
+        assert commit_error(mut db, tip, tip, [again]) == "block at height 3 is already on the chain"
+        assert snapshot(db)? == before
+        assert db.tip().point == tip
+    }
+}
+
+test "only the bound network opens a database" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        assert open_error(path, lab(4), false) == "no database at this path"
+        assert !std.sys.Fs.exists(path)?
+        open(path, lab(4), true)?.close()
+        let digest: [u8; 32] = [0xB2; 32]
+        let other = Identity { network: "lab-b", magic: 42, genesis: [digest], rollback_window: 4 }
+        assert open_error(path, other, false).starts_with("refused: the database is bound to network lab-a, magic 42")
+        assert open_error(path, other, true).starts_with("refused: the database is bound to network lab-a")
+        assert open_error(path, lab(5), false).starts_with("refused: the database is bound to network lab-a")
+        assert open_error(path, lab(4), false) == "opened"
+    }
+}

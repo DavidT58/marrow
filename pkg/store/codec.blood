@@ -1,0 +1,181 @@
+namespace store
+
+// Schema 1. One RocksDB column family; the first key byte names the record kind.
+// Integers are big-endian, so keys of one kind sort by height.
+//   mschema          u32 schema version
+//   midentity        the encoded Identity, compared byte for byte
+//   mhead            u64 height, u64 immutable height
+//   c<u64 height>    chain entry: u64 slot, u64 block number, [32] hash
+//   b<u64 height>    exact block bytes
+//   h<[32] hash>     u64 height
+//   u<u64 height>    undo record for heights above the immutable height
+//   s<state key>     ledger state value
+
+pub const SCHEMA_VERSION: u32 = 1
+
+priv const KIND_META: u8 = 'm'
+priv const KIND_CHAIN: u8 = 'c'
+priv const KIND_BLOCK: u8 = 'b'
+priv const KIND_HASH: u8 = 'h'
+priv const KIND_UNDO: u8 = 'u'
+priv const KIND_STATE: u8 = 's'
+
+priv const KEY_SCHEMA: str = "mschema"
+priv const KEY_IDENTITY: str = "midentity"
+priv const KEY_HEAD: str = "mhead"
+
+priv const IDENTITY_TAG: str = "marrow.identity.1"
+
+@derive(Copy)
+priv struct ChainEntry {
+    slot: u64
+    number: u64
+    hash: [u8; 32]
+}
+
+/// The values of one block's writes before it applied, in write order.
+priv struct Undo {
+    key: Vec<u8>
+    old: Option<Vec<u8>>
+}
+
+priv fn corrupt(reason: str) -> Error {
+    .Corrupt { reason: reason.clone() }
+}
+
+priv fn height_key(kind: u8, height: u64) -> Vec<u8> {
+    let key = std.bytes.Bytes.with_capacity(9)
+    key.push_byte(kind)
+    key.push_u64_be(height)
+    key.into_vec()
+}
+
+priv fn prefixed_key(kind: u8, suffix: [u8]) -> Vec<u8> {
+    let key = std.bytes.Bytes.with_capacity(1 + suffix.len())
+    key.push_byte(kind)
+    key.push_bytes(suffix)
+    key.into_vec()
+}
+
+priv fn u32_value(x: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_u32_be(x)
+    out.into_vec()
+}
+
+priv fn u64_value(x: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u64_be(x)
+    out.into_vec()
+}
+
+priv fn head_value(height: u64, immutable: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u64_be(height)
+    out.push_u64_be(immutable)
+    out.into_vec()
+}
+
+priv fn encode_identity(identity: Identity) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(IDENTITY_TAG)
+    out.push_u32_be(identity.network.len().to_u32())
+    out.push_str(identity.network)
+    out.push_u32_be(identity.magic)
+    out.push_u64_be(identity.rollback_window)
+    out.push_u32_be(identity.genesis.len().to_u32())
+    for digest in identity.genesis { out.push_bytes(digest) }
+    out.into_vec()
+}
+
+/// A short description of a stored identity, for a refusal message.
+priv fn describe_identity(bytes: [u8]) -> str {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(tag) = r.take(IDENTITY_TAG.len()) else { return "an unknown identity format" }
+    if !std.bytes.eq(tag, IDENTITY_TAG) { return "an unknown identity format" }
+    let .Some(len) = r.u32_be() else { return "a truncated identity" }
+    let .Some(name) = r.take(len.to_u64()) else { return "a truncated identity" }
+    let .Some(magic) = r.u32_be() else { return "a truncated identity" }
+    let .Some(window) = r.u64_be() else { return "a truncated identity" }
+    let .Some(count) = r.u32_be() else { return "a truncated identity" }
+    let text = "network ${std.text.from_utf8_lossy(name)}, magic $magic, rollback window $window, genesis"
+    for _ in 0..count {
+        let .Some(digest) = r.take(32) else { return "a truncated identity" }
+        text.push(" ")
+        text.push(std.enc.hex_str(digest))
+    }
+    text
+}
+
+priv fn chain_value(entry: ChainEntry) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48)
+    out.push_u64_be(entry.slot)
+    out.push_u64_be(entry.number)
+    out.push_bytes(entry.hash)
+    out.into_vec()
+}
+
+priv fn decode_chain(bytes: [u8]) -> ChainEntry fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(slot) = r.u64_be() else { fail corrupt("chain entry is truncated") }
+    let .Some(number) = r.u64_be() else { fail corrupt("chain entry is truncated") }
+    let .Some(raw) = r.take(32) else { fail corrupt("chain entry is truncated") }
+    if !r.is_empty() { fail corrupt("chain entry has extra bytes") }
+    let hash: [u8; 32] = [0; 32]
+    for i in 0..32u64 { hash[i] = raw[i] }
+    ChainEntry { slot, number, hash }
+}
+
+priv fn decode_head(bytes: [u8]) -> (u64, u64) fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(height) = r.u64_be() else { fail corrupt("head record is truncated") }
+    let .Some(immutable) = r.u64_be() else { fail corrupt("head record is truncated") }
+    if !r.is_empty() || immutable > height { fail corrupt("head record is invalid") }
+    (height, immutable)
+}
+
+priv fn decode_height(bytes: [u8]) -> u64 fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(height) = r.u64_be() else { fail corrupt("height record is truncated") }
+    if !r.is_empty() { fail corrupt("height record has extra bytes") }
+    height
+}
+
+priv fn encode_undo(entries: Vec<Undo>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(entries.len().to_u32())
+    for entry in entries {
+        out.push_u32_be(entry.key.len().to_u32())
+        out.push_bytes(entry.key)
+        if entry.old is .Some(value) {
+            out.push_byte(1)
+            out.push_u64_be(value.len())
+            out.push_bytes(value)
+        } else {
+            out.push_byte(0)
+        }
+    }
+    out.into_vec()
+}
+
+priv fn decode_undo(bytes: [u8]) -> Vec<Undo> fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(count) = r.u32_be() else { fail corrupt("undo record is truncated") }
+    let entries: Vec<Undo> = []
+    for _ in 0..count {
+        let .Some(key_len) = r.u32_be() else { fail corrupt("undo record is truncated") }
+        let .Some(key) = r.take(key_len.to_u64()) else { fail corrupt("undo record is truncated") }
+        let .Some(present) = r.u8() else { fail corrupt("undo record is truncated") }
+        let old: Option<Vec<u8>> = .None
+        if present == 1 {
+            let .Some(len) = r.u64_be() else { fail corrupt("undo record is truncated") }
+            let .Some(value) = r.take(len) else { fail corrupt("undo record is truncated") }
+            old = .Some(value.to_vec())
+        } else if present != 0 {
+            fail corrupt("undo record has a bad tag")
+        }
+        entries.push(Undo { key: key.to_vec(), old })
+    }
+    if !r.is_empty() { fail corrupt("undo record has extra bytes") }
+    entries
+}

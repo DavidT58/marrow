@@ -229,6 +229,13 @@ def exercise(args, work):
     if args.mode == 'serve':
         node = [args.binary, 'serve', '--cardano-config', config, '--bind-addr', '127.0.0.1', '--data-dir', db,
                 '--peer-sharing=false', '--storage-mode', 'core']
+        # We keep the origin acquisition until the end of sync. Once its
+        # lease expires there is no block at origin to reopen. Test expiry
+        # separately in operator_contract.py, with the stock behavior.
+        if args.timeout + 30 > 300:
+            lifetime = args.timeout + 30
+            node.extend(['--local-state-query-view-max-lifetime', f'{lifetime}s'])
+            print(f'{name}: origin view lifetime {lifetime} s for the pinned read', flush=True)
     node += ['--topology', upstream, '--socket-path', sock, '--port', str(RELAY_PORT)]
     with running(node, work, 'marrow', signal.SIGTERM, env=env) as relay:
         wait_tip(relay, sock, magic, version, [], 15)

@@ -11,6 +11,7 @@ the stock node of the network's launch release (tools/reference/reference.py --p
 on a prefix and, in its private network, tests/relay.py twice: the raw local queries against a
 stock downstream, then the external clients. On Prime and Vector the serve pass also checks
 version 23 against converted stock answers. Without --source, Cardano uses its pinned prefix.
+For long syncs the serve test sets the origin view lifetime to the sync timeout plus 30 s.
 The default is each network in each mode. --resume keeps a case that passed with
 the same build, harness and prefix.
 
@@ -73,7 +74,8 @@ ORDER = {"fail": 0, "pass": 1, "unavailable": 2}  # the status of a case run mor
 EXIT = {"pass": 0, "fail": 1, "incomplete": 2}
 OUTSIDE = ("Not covered: forks and rollback under load, transaction submission, sync speed and "
            "the container image. On Apex, v23 checks use conversions, not a v23 reference node. "
-           "UNCOMPARED probes are not evidence of equal results.")
+           "UNCOMPARED probes are not evidence of equal results. A long serve sync extends "
+           "the origin view lifetime for the pinned reader. It does not test expiry.")
 
 
 class Misbound(Exception):

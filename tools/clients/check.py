@@ -92,6 +92,9 @@ def ogmios_probes(version, inputs, tip):
         chain.bech32("pool", bytes(28))]
     p5, p3 = inputs.points[-6], inputs.points[-4]
     wrong = point((p5[0], bytes(32)))
+    # The source loaded this prefix as immutable. The target may keep the
+    # last k blocks volatile. Only the tip slot is in both acquisition windows.
+    wrong_tip = point((tip["slot"], bytes(32)))
     newest = (inputs.newest or bytes(32)).hex()
 
     # Ogmios asks the current era before a state query and refuses all of them in Byron.
@@ -160,7 +163,7 @@ def ogmios_probes(version, inputs, tip):
             since="shelley", verify=lambda answers: None if answers[1] == point(inputs.points[-1])
             else "the acquired state is not at the requested point"),
         Probe("ogmios", "acquire a point that is not on the chain",
-              [("acquireLedgerState", {"point": wrong})], errors=(2000,)),
+              [("acquireLedgerState", {"point": wrong_tip})], errors=(2000,)),
         Probe("ogmios", "mempool", [
             ("acquireMempool", None), ("sizeOfMempool", None), ("nextTransaction", {}),
             ("hasTransaction", {"id": newest}), ("releaseMempool", None)]),

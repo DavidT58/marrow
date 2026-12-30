@@ -97,6 +97,8 @@ def read(cursor):
         return found
     if major == 6:
         content = read(cursor)
+        if value == 2 and isinstance(content, bytes):  # era bound in picoseconds
+            return int.from_bytes(content)
         if value == 30 and isinstance(content, list) and len(content) == 2:
             return Fraction(*content)
         if value == 258 and isinstance(content, list):

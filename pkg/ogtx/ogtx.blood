@@ -1,0 +1,362 @@
+// Transactions and blocks. The members and their presence in each era follow the encoders
+// `server/src/Ogmios/Data/Json/{Shelley,Allegra,Mary,Alonzo,Babbage,Conway}.hs` of Ogmios v7.0.0.
+namespace ogtx
+
+priv const SHELLEY: u8 = 2
+priv const ALLEGRA: u8 = 3
+priv const MARY: u8 = 4
+priv const ALONZO: u8 = 5
+priv const BABBAGE: u8 = 6
+priv const CONWAY: u8 = 7
+
+/// The `Transaction` object of `data`, one transaction as the mempool holds it: of `kind` 1 a Byron
+/// `TxAux` as [[byrontx.parse]] reads it, of `kind` 2 (Shelley) to 7 (Conway) a transaction as
+/// [[txenvelope.parse]] reads it. Byron is written as in [[block]]. `network` is the network ID of
+/// the chain, 0 or 1; the addresses of a transaction carry their own.
+pub fn render(kind: u8, data: [u8], network: u8) -> str needs { headers.Native } fails { apitypes.Error } {
+    check_network(network)?
+    if kind < blocks.BYRON_MAIN || kind > CONWAY { fail .Invalid { reason: "unsupported transaction era" } }
+    let out = std.text.with_capacity(4 * std.num.min(data.len(), txenvelope.MAX_BYTES))
+    try {
+        if kind == blocks.BYRON_MAIN {
+            put_byron(mut out, byrontx.parse(data)?)?
+        } else {
+            let tx = txenvelope.parse(kind, .Optional, data)?
+            put_tx(mut out, kind, tx)?
+        }
+    } catch {
+        cbor.Error { at, fault } => fail .Invalid { reason: "malformed transaction: $fault at byte $at" },
+        headers.NativeFault { call, code } => fail .Internal { reason: "$call returned $code" },
+        e => fail e,
+    }
+    out
+}
+
+/// The JSON array of the `Transaction` objects of the stored block `raw`, `[kind, block]`, in block
+/// order, each with the validity that the block claims; `[]` for a boundary block and an empty one.
+/// `epoch_slots` is the Byron epoch length of the network, `network` as in [[render]]. The block
+/// must be one that the ledger accepted: only its body is checked against its header.
+pub fn block(raw: [u8], epoch_slots: u64, network: u8) -> str needs { headers.Native } fails { apitypes.Error } {
+    check_network(network)?
+    let out = std.text.with_capacity(3 * raw.len())
+    out.push("[")
+    try {
+        let info = blocks.inspect(raw, epoch_slots)?
+        let kind = info.header.kind
+        if kind <= blocks.BYRON_MAIN {
+            let payments = byrontx.parse_block(raw)?
+            for i in 0..payments.len() {
+                sep(mut out)
+                put_byron(mut out, payments[i])?
+            }
+        } else {
+            for tx in split(raw, info)? {
+                sep(mut out)
+                put_tx(mut out, kind, tx)?
+            }
+        }
+    } catch {
+        cbor.Error { at, fault } => fail .Internal { reason: "block: $fault at byte $at" },
+        headers.Malformed { at, what } => fail .Internal { reason: "block header: $what at byte $at" },
+        txseq.Malformed { at, what } => fail .Internal { reason: "block: $what at byte $at" },
+        txseq.Mismatch.BodySize { expected, found } =>
+            fail .Internal { reason: "block body of $found bytes, not the $expected of its header" },
+        txseq.Mismatch.BodyHash => fail .Internal { reason: "block body does not match its header" },
+        headers.NativeFault { call, code } => fail .Internal { reason: "$call returned $code" },
+        // Stored data, so a refusal of it is no fault of the client.
+        apitypes.Error.Invalid { reason } => fail .Internal { reason: "block: $reason" },
+        e => fail e,
+    }
+    out.push("]")
+    out
+}
+
+priv fn check_network(network: u8) fails { apitypes.Error } {
+    if network > 1 { fail .Invalid { reason: "network must be 0 or 1" } }
+}
+
+// The transactions of a block after Byron.
+priv fn split(raw: [u8], info: blocks.Block) -> Vec<txseq.Tx> from { raw }
+    needs { headers.Native }
+    fails { headers.Malformed, txseq.Malformed, txseq.Mismatch, headers.NativeFault }
+{
+    let kind = info.header.kind
+    let span = raw[info.start..info.end]
+    let header = if kind >= blocks.BABBAGE { headers.parse(span)? } else { headers.parse_tpraos(span)?.header }
+    txseq.parse(raw, kind, info.end, header.body_size, header.body_hash)?
+}
+
+// Appends the object of one Shelley to Conway transaction.
+priv fn put_tx(mut out: str, kind: u8, tx: txseq.Tx)
+    needs { headers.Native }
+    fails { cbor.Error, headers.NativeFault, apitypes.Error }
+{
+    let body = transaction.parse_body(kind, tx.body)?
+    let wits = witnesses.parse(kind, tx.witnesses)?
+    // Conway hashes the auxiliary data itself. Before it, the data and its scripts count only with
+    // the hash that the body claims. `aux_hash` tells whether the data counts.
+    let aux_hash: Option<[u8; 32]> = .None
+    let aux = auxiliary.Auxiliary { metadata: [], native_scripts: [], plutus_scripts: [] }
+    if tx.auxiliary is .Some(data) {
+        aux_hash = if kind == CONWAY { .Some(digest32(data)?) } else { body.auxiliary_data_hash }
+        if aux_hash.is_some() { aux = auxiliary.parse(kind, data)? }
+    }
+    let certs: Vec<certificates.Entry> = match body.certificates {
+        .Some(span) => certificates.parse(kind, span.of(tx.body))?,
+        .None => [],
+    }
+    let update: Option<updates.Proposal> = match body.update {
+        .Some(span) => .Some(updates.decode(kind, span.of(tx.body))?),
+        .None => .None,
+    }
+
+    out.push("{\"id\":")
+    put_hex(mut out, digest32(tx.body)?)
+    put_key(mut out, "spends")
+    out.push(if tx.phase2_valid { "\"inputs\"" } else { "\"collaterals\"" })
+    put_key(mut out, "inputs")
+    put_inputs(mut out, body.inputs)
+    if !body.reference_inputs.is_empty() {
+        put_key(mut out, "references")
+        put_inputs(mut out, body.reference_inputs)
+    }
+    if !body.outputs.is_empty() || kind == SHELLEY || kind == ALONZO {
+        put_key(mut out, "outputs")
+        out.push("[")
+        for span in body.outputs {
+            sep(mut out)
+            put_output(mut out, kind, span.of(tx.body))?
+        }
+        out.push("]")
+    }
+    if !body.collateral.is_empty() {
+        put_key(mut out, "collaterals")
+        put_inputs(mut out, body.collateral)
+    }
+    if body.collateral_return is .Some(span) {
+        put_key(mut out, "collateralReturn")
+        put_output(mut out, kind, span.of(tx.body))?
+    }
+    if body.total_collateral is .Some(coin) {
+        put_key(mut out, "totalCollateral")
+        put_lovelace(mut out, coin)
+    }
+    if has_certificate(certs) {
+        put_key(mut out, "certificates")
+        put_certificates(mut out, certs)
+    }
+    if body.withdrawals is .Some(span) {
+        let withdrawals = read_withdrawals(span.of(tx.body))?
+        if !withdrawals.is_empty() {
+            put_key(mut out, "withdrawals")
+            put_withdrawals(mut out, withdrawals)?
+        }
+    }
+    if body.mint is .Some(span) {
+        let changes = outputs.parse_mint(kind, span.of(tx.body))?
+        if !changes.is_empty() {
+            put_key(mut out, "mint")
+            put_mint(mut out, changes)
+        }
+    }
+    if body.required_signers is .Some(span) {
+        let hashes = witnesses.required_signers(kind, span.of(tx.body))?
+        if !hashes.is_empty() {
+            put_key(mut out, "requiredExtraSignatories")
+            put_hashes(mut out, hashes)
+        }
+    }
+    // The scripts of the auxiliary data, whose hashes Ogmios lists as required; the witness
+    // scripts join them for the `scripts` member.
+    let scripts: Vec<Script> = []
+    add_scripts(mut scripts, aux.native_scripts, aux.plutus_scripts)?
+    order_scripts(mut scripts)
+    if !scripts.is_empty() {
+        put_key(mut out, "requiredExtraScripts")
+        out.push("[")
+        for script in scripts {
+            sep(mut out)
+            put_hex(mut out, script.hash)
+        }
+        out.push("]")
+    }
+    if body.network_id is .Some(id) {
+        put_key(mut out, "network")
+        out.push(if id == 1 { "\"mainnet\"" } else { "\"testnet\"" })
+    }
+    if body.script_data_hash is .Some(hash) {
+        put_key(mut out, "scriptIntegrityHash")
+        put_hex(mut out, hash)
+    }
+    put_key(mut out, "fee")
+    put_lovelace(mut out, body.fee)
+    if kind == SHELLEY || kind == ALONZO || body.invalid_before.is_some() || body.invalid_hereafter.is_some() {
+        put_key(mut out, "validityInterval")
+        out.push("{")
+        if body.invalid_before is .Some(slot) {
+            put_key(mut out, "invalidBefore")
+            std.text.push_u64(mut out, slot)
+        }
+        if body.invalid_hereafter is .Some(slot) {
+            put_key(mut out, "invalidAfter")
+            std.text.push_u64(mut out, slot)
+        }
+        out.push("}")
+    }
+    if kind == CONWAY {
+        if body.proposal_procedures is .Some(span) {
+            put_key(mut out, "proposals")
+            put_proposals(mut out, span.of(tx.body))?
+        }
+        if body.voting_procedures is .Some(span) {
+            put_key(mut out, "votes")
+            put_votes(mut out, span.of(tx.body))?
+        }
+        if body.current_treasury.is_some() || body.donation.is_some() {
+            put_key(mut out, "treasury")
+            out.push("{")
+            if body.current_treasury is .Some(coin) {
+                put_key(mut out, "value")
+                put_lovelace(mut out, coin)
+            }
+            if body.donation is .Some(coin) {
+                put_key(mut out, "donation")
+                put_lovelace(mut out, coin)
+            }
+            out.push("}")
+        }
+    } else {
+        if has_genesis_proposals(update, certs) {
+            put_key(mut out, "proposals")
+            put_genesis_proposals(mut out, update, certs)
+        }
+        if update is .Some(found) && !found.votes.is_empty() {
+            put_key(mut out, "votes")
+            put_genesis_votes(mut out, found)
+        }
+    }
+    if aux_hash is .Some(hash) {
+        put_key(mut out, "metadata")
+        out.push("{\"hash\":")
+        put_hex(mut out, hash)
+        put_key(mut out, "labels")
+        put_labels(mut out, aux.metadata)?
+        out.push("}")
+    }
+    put_key(mut out, "signatories")
+    put_signatories(mut out, wits)?
+    add_scripts(mut scripts, wits.native_scripts, wits.plutus_scripts)?
+    order_scripts(mut scripts)
+    if !scripts.is_empty() {
+        put_key(mut out, "scripts")
+        put_scripts(mut out, scripts)?
+    }
+    if !wits.data.is_empty() {
+        put_key(mut out, "datums")
+        put_datums(mut out, wits.data)?
+    }
+    if !wits.redeemers.is_empty() {
+        put_key(mut out, "redeemers")
+        put_redeemers(mut out, wits.redeemers)
+    }
+    out.push("}")
+}
+
+priv fn put_inputs(mut out: str, inputs: [transaction.Input]) {
+    out.push("[")
+    for input in inputs {
+        sep(mut out)
+        put_reference(mut out, input.id, input.index)
+    }
+    out.push("]")
+}
+
+priv fn put_output(mut out: str, kind: u8, data: [u8]) fails { cbor.Error, apitypes.Error } {
+    let output = outputs.parse(kind, data)?
+    out.push("{\"address\":")
+    put_text(mut out, address_text(kind, output.address)?)
+    put_key(mut out, "value")
+    put_value(mut out, output.value)
+    match output.datum {
+        .None => {},
+        .Hash { hash } => {
+            put_key(mut out, "datumHash")
+            put_hex(mut out, hash)
+        },
+        .Inline { data: datum } => {
+            put_key(mut out, "datum")
+            put_hex(mut out, datum)
+        },
+    }
+    if output.script is .Some(script) {
+        put_key(mut out, "script")
+        put_script(mut out, script.language, script.bytes)?
+    }
+    out.push("}")
+}
+
+// The text of an output address as the ledger keeps it, which Ogmios encodes anew: before Babbage
+// it drops bytes after a Shelley address, a pointer gets its shortest numbers and a Byron address
+// its shortest form. A base or enterprise address of its exact length needs no rewrite.
+priv fn address_text(kind: u8, raw: [u8]) -> str fails { apitypes.Error } {
+    if raw.len() > 0 {
+        let header = raw[0]
+        if (header & 0xc0 == 0 && raw.len() == 57) || (header & 0xe0 == 0x60 && raw.len() == 29) {
+            return apiaddr.encode(raw)?
+        }
+    }
+    let era = if raw.len() > 0 && raw[0] == 0x82 { blocks.BYRON_MAIN } else { kind }
+    let kept = address.ledger_bytes(era, raw) catch { e => fail .Invalid { reason: "output address: $e" } }
+    apiaddr.encode(kept.view_of())?
+}
+
+@derive(Copy)
+priv struct Withdrawal {
+    // The order of the ledger's map of accounts.
+    priv account: address.RewardAddress
+    priv bytes: [u8]
+    priv amount: u64
+}
+
+// The withdrawals field, a map from reward account to coin, in account order; of a repeated
+// account, which only an era before Conway accepts, the last amount counts.
+priv fn read_withdrawals(data: [u8]) -> Vec<Withdrawal> from { data } fails { cbor.Error, apitypes.Error } {
+    let d = cbor.Decoder.standard(data)?
+    let length = d.map(data)?
+    let found: Vec<Withdrawal> = []
+    loop {
+        let done = match length {
+            .Some(count) => found.len() == count,
+            .None => d.peek_kind(data)? is .Break,
+        }
+        if done { break }
+        let bytes = d.bytes_slice(data)?
+        let account = address.parse_reward(bytes) catch { e => fail .Invalid { reason: "withdrawal account: $e" } }
+        let amount = d.u64(data)?
+        found.push(Withdrawal { account, bytes, amount })
+    }
+    found.reverse()
+    found.sort_by { a, b => a.account.cmp(b.account) }
+    found.dedup_by { a, b => a.account == b.account }
+    found
+}
+
+priv fn put_withdrawals(mut out: str, withdrawals: [Withdrawal]) fails { apitypes.Error } {
+    out.push("{")
+    for withdrawal in withdrawals {
+        sep(mut out)
+        put_text(mut out, apiaddr.encode(withdrawal.bytes)?)
+        out.push(":")
+        put_lovelace(mut out, withdrawal.amount)
+    }
+    out.push("}")
+}
+
+priv fn put_hashes(mut out: str, hashes: [[u8; 28]]) {
+    out.push("[")
+    for hash in hashes {
+        sep(mut out)
+        put_hex(mut out, hash)
+    }
+    out.push("]")
+}

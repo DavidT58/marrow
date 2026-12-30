@@ -46,6 +46,8 @@ struct PeerConn {
     sync_deadline: Option<u64>
     fetch: stream.BlockFetchServer
     inbound: poolwire.Inbound
+    // A local timer, not a peer timeout. Backpressure does not extend it.
+    first_pull: Option<u64> = .None
     inbound_deadline: Option<u64>
     keepalive: exchange.KeepAlive
     /// Client messages that came while a reply was due, oldest first, with their sizes. A peer
@@ -57,15 +59,18 @@ struct PeerConn {
     sharing: sharing.State
 }
 
-fn PeerConn.new(conn: u64, epoch_slots: u64, sharing_agreed: bool, offers_per_second: u64, start: Start) -> PeerConn {
+fn PeerConn.new(conn: u64, config: Config, sharing_agreed: bool, start: Start) -> PeerConn {
     let p = PeerConn {
         mode: start.mode, initiating: start.initiating,
         work: Work.new(conn),
         sharing_agreed,
-        sync: stream.ChainSyncServer.headers(epoch_slots),
+        sync: stream.ChainSyncServer.headers(config.epoch_slots),
         sync_deadline: .None,
         fetch: stream.BlockFetchServer.new(),
-        inbound: poolwire.Inbound.limited(conn, offers_per_second),
+        inbound: match config.pull {
+            .Cardano { .. } => poolwire.Inbound.cardano(conn),
+            .Dingo { offers_per_second } => poolwire.Inbound.limited(conn, offers_per_second),
+        },
         inbound_deadline: .None,
         keepalive: exchange.KeepAlive.new(),
         keepalive_queue: std.VecDeque.new(),
@@ -86,10 +91,15 @@ fn PeerConn.idle(mut p: PeerConn, now_ns: u64) {
     }
 }
 
-fn PeerConn.start(mut p: PeerConn, protocol: u16, now_ns: u64) {
+fn PeerConn.start(mut p: PeerConn, protocol: u16, now_ns: u64, pull: Pull) {
     let bit = 1u16 << protocol
     if p.active & bit != 0 { return }
     p.idle_deadline = .None
+    // TxSubmission2/Server.hs waits for MsgInit before starting the inbound
+    // action. A new MsgInit after MsgDone starts a new timer on the same peer.
+    if protocol == TX_SUBMISSION && pull is .Cardano { delay_ns } && delay_ns > 0 {
+        p.first_pull = .Some(now_ns.saturating_add(delay_ns))
+    }
     if p.mode == .ManagedAny && protocol != KEEP_ALIVE && p.active & (1u16 << KEEP_ALIVE) == 0 {
         p.active |= 1u16 << KEEP_ALIVE
         p.keepalive_deadline = .Some(now_ns + KEEP_ALIVE_NS)
@@ -142,16 +152,16 @@ fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 
 /// Takes one message; `.Some` says why the connection has to be closed.
 fn PeerConn.receive(
-    mut p: PeerConn, protocol: u16, message: [u8], epoch_slots: u64, mut intake: poolwire.Intake, now_ns: u64,
+    mut p: PeerConn, protocol: u16, message: [u8], config: Config, mut intake: poolwire.Intake, now_ns: u64,
 ) -> Option<Reason> needs { headers.Native } fails { headers.NativeFault } {
     // The reactor delivers buffered messages before the next expiry pass.
     p.input_resumed(now_ns)
     if p.mode == .Legacy && p.idle_deadline.is_some() { return .Some(.Closed) }
-    p.start(protocol, now_ns)
+    p.start(protocol, now_ns, config.pull)
     try {
         match protocol {
             CHAIN_SYNC => {
-                if p.sync.is_done() { p.sync = stream.ChainSyncServer.headers(epoch_slots) }
+                if p.sync.is_done() { p.sync = stream.ChainSyncServer.headers(config.epoch_slots) }
                 p.sync.request(message)?
                 p.sync_deadline = .None
             },
@@ -237,6 +247,8 @@ fn PeerConn.drain(
             },
             BLOCK_FETCH => p.fetch.next(mut db, mut out)?,
             TX_SUBMISSION => {
+                // A ready bit from the previous session can still be queued.
+                if p.first_pull.is_some() { return .Ok(false) }
                 if !p.inbound.poll_at(pool, intake, now_ns, mut out) { return .Ok(false) }
                 if p.inbound_deadline is .None && p.inbound.reply_timeout() is .Some(seconds) {
                     p.inbound_deadline = .Some(now_ns + seconds * SECOND_NS)

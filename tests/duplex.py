@@ -578,7 +578,7 @@ def exercise(args, work):
             lab.connect(process)
             print(f'{name}: {label} offered node-to-node {sorted(lab.offers)} with initiatorOnly '
                   f'{json.dumps(not duplex)} on its outbound connection; agreed {lab.version}')
-            # The stock node may wait 60 s before it asks for transaction ids.
+            # Both run-mode relays wait a minute before the first pull.
             done_timeout = max(args.timeout, 90)
             demote = None
             if demotes:
@@ -587,7 +587,7 @@ def exercise(args, work):
                 demote = lambda: demote_and_promote(lab, process, topology, roots, done_timeout,
                                                     args.mode != 'serve')
             if reverse:
-                reverse_direction(lab, process, chain, info, 90 if args.stock else args.timeout, demote)
+                reverse_direction(lab, process, chain, info, done_timeout if args.mode == 'run' else args.timeout, demote)
             elif demote:
                 demote()
             lab.pump(synced, f'target tip at block {tip["block"]}', process)

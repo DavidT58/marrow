@@ -15,12 +15,19 @@ priv const FIRST_WAIT_NS: u64 = 150_000_000
 priv const LONGEST_WAIT_NS: u64 = 5_000_000_000
 // A higher rate counts as this one, which no peer reaches: its bucket still fits a u64.
 priv const MAX_RATE: u64 = 1_000_000_000
+// TxSubmission/Inbound/V1.hs: maxTxIdsToRequest and maxTxToRequest.
+priv const CARDANO_IDS: u16 = 3
+priv const CARDANO_TXS: u64 = 2
 
 /// One inbound TxSubmission2 session.
 pub struct Inbound {
     priv state: txwire.Inbound
     priv submitter: u64
     priv limit: Limit
+    priv v1: bool = false
+    // At most the unacknowledged window. Only V1 can receive a child before
+    // the batch that carries its parent.
+    priv buffered: Vec<Held> = []
 }
 
 // The offers of one connection. Tokens are billionths of an id, so that each nanosecond adds `rate`
@@ -97,11 +104,18 @@ pub fn Inbound.limited(submitter: u64, per_second: u64) -> Inbound {
     Inbound { state: txwire.Inbound.new(txwire.MAX_UNACKNOWLEDGED), submitter, limit: Limit.new(per_second) }
 }
 
+/// The stock V1 policy keeps the full acknowledgement window, but fills
+/// it with smaller pipelined requests. It has no rate bucket.
+pub fn Inbound.cardano(submitter: u64) -> Inbound {
+    Inbound { state: txwire.Inbound.new(txwire.MAX_UNACKNOWLEDGED), submitter, limit: Limit.new(0), v1: true }
+}
+
 /// Starts again a session that the peer ended with MsgDone: its transactions leave the line. The
 /// bucket of the limit stays, because it is the connection's.
 pub fn Inbound.restart(mut session: Inbound, mut intake: Intake) {
     cancel(mut intake, session.submitter)
     session.state = txwire.Inbound.new(txwire.MAX_UNACKNOWLEDGED)
+    session.buffered.clear()
     session.limit.owed = 0
     session.limit.asked = false
     session.limit.refused = 0
@@ -128,8 +142,12 @@ pub fn Inbound.receive(mut session: Inbound, mut intake: Intake, message: [u8])
     try {
         let reply = txwire.Reply.decode(message)?
         let offered: Option<u64> = if reply is .TxIds { ids } { .Some(ids.len()) } else { .None }
-        for received in session.state.reply(reply)? {
-            submit(mut intake, session.submitter, false, received.tx, .Some(received.id))
+        let received = session.state.reply(reply)?
+        if session.v1 {
+            for entry in received { session.buffered.push(held_body(entry.tx, .Some(entry.id))) }
+            session.release_ready(mut intake)
+        } else {
+            for entry in received { submit(mut intake, session.submitter, false, entry.tx, .Some(entry.id)) }
         }
         if offered is .Some(count) && session.limit.rate > 0 {
             session.limit.asked = false
@@ -143,17 +161,35 @@ pub fn Inbound.receive(mut session: Inbound, mut intake: Intake, message: [u8])
     }
 }
 
+// Stock V1 requests in id order but submits only a contiguous prefix of
+// announcements. Move each body to the intake without copying its bytes again.
+priv fn Inbound.release_ready(mut session: Inbound, mut intake: Intake) {
+    let at: u64 = 0
+    while !session.buffered.is_empty() {
+        let .Some(id) = session.state.completed_at(at) else { break }
+        at += 1
+        if session.buffered.find_index({ item => item.id == .Some(id) }) is .Some(i) {
+            let .Some(held) = session.buffered.try_remove(i) else { assert false; return }
+            enqueue(mut intake, session.submitter, false, move held)
+        }
+    }
+}
+
 /// Appends the requests that are due: for the transactions that `pool` does not know, then for more
 /// ids, which also acknowledges the judged ones. Returns whether it wrote. While an offer waits to
 /// be paid, it asks for nothing: [[Inbound.poll_at]] pays it.
 pub fn Inbound.poll(mut session: Inbound, pool: mempool.Pool, intake: Intake, mut out: cbor.Encoder) -> bool {
     if intake.pending(session.submitter) > 0 || session.limit.owed > 0 { return false }
     let before = out.len()
-    if session.state.request_txs(txwire.TX_BYTES_IN_FLIGHT, { id => !pool.knows(id) }) is .Some(request) {
+    let batch = if session.v1 { CARDANO_TXS } else { txwire.MAX_UNACKNOWLEDGED.to_u64() }
+    if session.state.request_txs(txwire.TX_BYTES_IN_FLIGHT, { id => !pool.knows(id) }, batch, session.v1) is .Some(request) {
         request.put(mut out)
     }
-    // One id request at a time under a limit, as in Dingo, so that only one offer waits for tokens.
-    if !session.limit.asked && session.state.request_ids(session.limit.most()) is .Some(request) {
+    // V1 pipelines an id request with a body request, never by polling an
+    // idle peer while an earlier reply is outstanding. Dingo limits bursts.
+    if session.v1 && out.len() == before && session.state.outstanding() > 0 { return false }
+    let count = if session.v1 { CARDANO_IDS } else { session.limit.most() }
+    if !session.limit.asked && session.state.request_ids(count) is .Some(request) {
         request.put(mut out)
         session.limit.asked = session.limit.rate > 0
     }

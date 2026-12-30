@@ -1,6 +1,13 @@
 // The connection table and its turns.
 namespace respond
 
+/// How the local server pulls transactions from an initiating peer.
+@derive(Copy)
+pub enum Pull {
+    Cardano { delay_ns: u64 }
+    Dingo { offers_per_second: u64 }
+}
+
 /// What every connection of the responder shares.
 @derive(Copy)
 pub struct Config {
@@ -8,10 +15,8 @@ pub struct Config {
     pub epoch_slots: u64
     /// Secret random seed for the order of peer-sharing replies.
     pub sharing_seed: u64
-    /// The transaction ids that each node-to-node peer may offer per second, as Dingo's
-    /// `txSubmissionMaxPerSecond`, with a burst of twice that: see [[poolwire.Inbound.limited]].
-    /// Zero, the default, is no limit, as in cardano-node. Local clients have none.
-    pub offers_per_second: u64 = 0
+    /// Dingo limits the number of ids per second. Zero means no limit.
+    pub pull: Pull = .Dingo { offers_per_second: 0 }
 }
 
 /// The place of a connection in its list.
@@ -24,8 +29,7 @@ priv struct Slot {
 /// The sessions of all connections of one store and one pool. The store and the pool stay with the
 /// caller, who passes them to each call that reads them; always pass the same ones.
 pub struct Responder {
-    priv epoch_slots: u64
-    priv offers_per_second: u64
+    priv config: Config
     priv window: stream.ChainWindow
     priv intake: poolwire.Intake
     priv candidates: Vec<sharing.Candidate>
@@ -43,8 +47,7 @@ pub struct Responder {
 
 pub fn Responder.new(config: Config) -> Responder {
     Responder {
-        epoch_slots: config.epoch_slots,
-        offers_per_second: config.offers_per_second,
+        config,
         window: stream.ChainWindow.new(),
         intake: poolwire.Intake.new(),
         candidates: [],
@@ -64,7 +67,7 @@ pub fn Responder.open(mut r: Responder, conn: u64, kind: Kind, version: u16, dat
     match kind {
         .Peer => {
             r.index.insert(conn, Slot { kind, at: r.peers.len() })
-            r.peers.push(PeerConn.new(conn, r.epoch_slots, data.peer_sharing, r.offers_per_second, start))
+            r.peers.push(PeerConn.new(conn, r.config, data.peer_sharing, start))
         },
         .Local => {
             let .Some(local) = LocalConn.new(conn, version) else {
@@ -97,10 +100,11 @@ pub fn Responder.receive(mut r: Responder, conn: u64, protocol: u16, message: [u
     if r.work(slot).failed { fail Error { conn, protocol, reason: .Closed } }
     if !handles(slot.kind, protocol) { fail r.refuse(slot, protocol, .Disabled) }
     let refused = match slot.kind {
-        .Peer => r.peers[slot.at].receive(protocol, message, r.epoch_slots, mut r.intake, now_ns)?,
+        .Peer => r.peers[slot.at].receive(protocol, message, r.config, mut r.intake, now_ns)?,
         .Local => r.locals[slot.at].receive(protocol, message, mut r.intake)?,
     }
     if refused is .Some(reason) { fail r.refuse(slot, protocol, reason) }
+    if protocol == TX_SUBMISSION && slot.kind == .Peer && r.peers[slot.at].first_pull.is_some() { return }
     r.wake(slot, protocol)
 }
 
@@ -241,20 +245,20 @@ pub fn Responder.close(mut r: Responder, conn: u64, mut db: store.Store, mut poo
     true
 }
 
-/// The earliest time at which [[Responder.expired]] answers a connection or tries again a held
-/// offer, for the hub's timeout.
+/// The earliest connection expiry, transaction pull or rate-limit wakeup.
 pub fn Responder.deadline(r: Responder) -> Option<u64> {
     let best: Option<u64> = .None
     for peer in r.peers {
-        if !peer.work.failed { best = earlier(best, earlier(peer.deadline(), peer.inbound.resumes_at())) }
+        if peer.work.failed { continue }
+        let pull = earlier(peer.first_pull, peer.inbound.resumes_at())
+        best = earlier(best, earlier(peer.deadline(), pull))
     }
     best
 }
 
-/// Closes, as [[Responder.close]] does, the connections whose peer did not send within its limit,
-/// and returns them: drop them. It also tries again the offers that the rate limit holds, and wakes
-/// the channel of each one that it can pay.
-/// Only the transport's output stall clock runs while it holds a peer's input.
+/// Close peers past their reply deadline and return their connection ids.
+/// Wake a transaction channel once its initial delay or rate limit ends.
+/// Paused input stops peer timeouts, not those local timers.
 pub fn Responder.expired(mut r: Responder, now_ns: u64, mut db: store.Store, mut pool: mempool.Pool,
     input_paused: (u64) -> bool) -> Vec<u64>
     needs { store.Native }
@@ -269,6 +273,9 @@ pub fn Responder.expired(mut r: Responder, now_ns: u64, mut db: store.Store, mut
         }
         if r.peers[i].deadline() is .Some(at) && at <= now_ns {
             ids.push(r.peers[i].work.conn)
+        } else if r.peers[i].first_pull is .Some(at) && at <= now_ns {
+            r.peers[i].first_pull = .None
+            r.wake(Slot { kind: .Peer, at: i }, TX_SUBMISSION)
         } else if r.peers[i].inbound.resumes_at() is .Some(at) && at <= now_ns && r.peers[i].inbound.resume(now_ns) {
             r.wake(Slot { kind: .Peer, at: i }, TX_SUBMISSION)
         }

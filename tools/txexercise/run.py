@@ -454,7 +454,7 @@ class Exercise(cluster.Cluster):
         phases = [self.outspent, self.dependents, self.rejections, self.expiry, self.held_monitor,
                   self.from_reader, self.full_pool, self.inclusion, self.budget, self.chains,
                   self.rollback]
-        if self.args.relay == "stock":  # a stock relay asks a new peer only after a minute
+        if self.args.mode == "run":  # both relays wait a minute after the reader's MsgInit
             phases.remove(self.from_reader)
             phases.insert(phases.index(self.chains), self.from_reader)
         try:
@@ -835,7 +835,25 @@ class Exercise(cluster.Cluster):
                 session.close()
             for producer in self.producers:  # now the producers get the relay's transactions
                 self.taps[f"relay>{producer}"].release()
-            self.until("blocks make room for both", lambda: len(poll()) == 4, 150, 0.05)
+            try:
+                self.until("blocks make room for both", lambda: len(poll()) == 4, 150, 0.05)
+            except cluster.Failure:
+                # A rollback can remove the fan-out and leave the control's
+                # full pool intact. Keep the evidence before inclusion() can
+                # resubmit anything. Do not count a resubmission as a pass.
+                pools = {name: self.pool(name)[2] for name in (*self.producers, "relay", CONTROL)}
+                self.evidence["capacity timeout"] = {
+                    "answered": {f"{name} {which}": [at, answer[0]]
+                                 for (name, which), (at, answer) in answers.items()},
+                    "pending": {name: [self.wallet.made[tx].label if tx in self.wallet.made else tx
+                                       for tx in ids] for name, ids in pools.items()},
+                    "fan_out_sent": {p: [self.since_start(at) for at, tx in self.taps[f"relay>{p}"].delivered()
+                                         if tx == self.fan.id] for p in self.producers},
+                    "fan_out_blocks": {name: [b["hash"] for b in list(leader.blocks.values())
+                                              if self.fan.id in b["txs"]]
+                                       for name, leader in self.observers.items()},
+                    "fan_out_on_chain": self.fan.id in self.positions()}
+                raise
         finally:
             for pair in sessions.values():
                 for session in pair.values():

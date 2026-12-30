@@ -329,6 +329,16 @@ class Answers(unittest.TestCase):
         self.assertIsNone(BLOCKFROST.match("GET", "/blocks")[0])
         self.assertEqual(BLOCKFROST.match("GET", "/pools/retired")[0], "GET /pools/retired")
 
+    def test_absent_governance_documents_have_typed_errors(self):
+        for route in ("GET /governance/dreps/{drep_id}/metadata",
+                      "GET /governance/proposals/{tx_hash}/{cert_index}/metadata"):
+            path = route.split(" ")[1].format(drep_id="drep_always_abstain",
+                                              tx_hash="ab" * 32, cert_index=0)
+            missing = answer(route, 404, path=path)
+            self.assertEqual(run([missing])["verdict"], "pass")
+            self.assertEqual(run([missing | {"body": {}}])["verdict"], "fail")
+            self.assertEqual(run([missing | {"expect": {"status": 200}}])["verdict"], "fail")
+
     def test_a_pool_without_metadata_is_an_empty_object_only(self):
         route = "GET /pools/{pool_id}/metadata"
         empty, partial = answer(route, path="/pools/pool1x/metadata"), \

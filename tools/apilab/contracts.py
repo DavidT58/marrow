@@ -78,6 +78,9 @@ CORRECTIONS = (
     "(Byron.hs encodeACertificate), not 32-byte VerificationKey",
     "ogmios.json QueryNetworkInvalidGenesis: the 2004 error response (Data/Protocol/"
     "StateQuery.hs) requires 'result' instead of 'error' and is listed as a genesis result",
+    "Blockfrost: backend-ryo 97ed267 returns the standard 404 for a DRep without an anchor "
+    "and for a proposal without a fetched document on the legacy metadata route "
+    "(src/routes/governance/{dreps/drep-id,proposals/tx-hash/cert-index}/metadata.ts)",
 )
 OGMIOS_GROUPS = {"findIntersection": "chain-sync", "nextBlock": "chain-sync",
                  "submitTransaction": "transactions", "evaluateTransaction": "transactions",
@@ -549,6 +552,10 @@ class Blockfrost:
 
     def __init__(self, document):
         document["components"]["schemas"]["empty_object"]["additionalProperties"] = False
+        for path in ("/governance/dreps/{drep_id}/metadata",
+                     "/governance/proposals/{tx_hash}/{cert_index}/metadata"):
+            document["paths"][path]["get"]["responses"].setdefault(
+                "404", {"$ref": "#/components/responses/404"})
         self.schemas = Schemas({"openapi.json": document})
         self.operations, self.groups = {}, {}
         for path, item in document["paths"].items():

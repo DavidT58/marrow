@@ -60,7 +60,7 @@ Marrow replayed each prefix from genesis. At the same slot and block hash, the [
 | Vector testnet | 2,132 | 46,051,199 | Conway | 10,858,699 | 8,020 |
 | Prime mainnet | 3,794 | 81,950,340 | Babbage | 3,040,313 | 5,201 |
 | Prime testnet | 3,821 | 82,533,577 | Babbage | 3,060,563 | 54,243 |
-| Cardano preprod | 4,200 | 90,719,996 | Conway | 3,445,289 | 1,964,965 |
+| Cardano preprod | 5,400 | 116,639,977 | Conway | 4,466,119 | 3,944,977 |
 | Cardano mainnet | 1,849 | 39,938,290 | Alonzo | 6,237,279 | 3,226,589 |
 
 These are fixed points, not today's heads. Vector mainnet used node 10.5.3. On Vector testnet, the published 10.4.1 release and 10.5.3 both matched Marrow at epoch 534, including all 8,020 outputs. Of these, 18 held V2 scripts and 1,287 held V3 scripts. The Prime control was 10.1.4. Cardano used 11.2.4 and [pinned block archives](tools/reference/prefixes.json). Its control used `db-analyser` to validate the original blocks, not a downloaded ledger snapshot.
@@ -68,6 +68,8 @@ These are fixed points, not today's heads. Vector mainnet used node 10.5.3. On V
 The Cardano mainnet comparison also matched at the Shelley, Allegra and Mary points. The Alonzo run processed 12,933,262 transactions. The [transition checks](tools/transitions) compare the state at the end of the first chunk in each era. They record changes that share a boundary. For Byron, the [reference reader](tools/state/byron.py) reads the stock node's ledger snapshot instead of using a Shelley query.
 
 At the end of the first Conway chunk on preprod, Marrow and node 11.2.4 agreed on 1,491,634 outputs and all 16 groups of epoch data. Marrow counted 2,251,270 Plutus purposes and 1,903 transactions that took the collateral path. The Vector mainnet run included 128,749 purposes. `script_runs` counts the planned purposes in each transaction. It is not a count of evaluator calls. A transaction that takes the collateral path can stop at its first failing script.
+
+At preprod epoch 273, the reward update was still in progress. The two nodes matched on the epoch report, including the treasury and 478 registered pools. The output set included 726,734 inline datums. The earlier 4,200-chunk prefix also passed a separate count of the workload. Its 3,667,740 redeemer entries gave 3,660,596 distinct purposes. The ledger counts a repeated purpose and index only once in each transaction.
 
 An early persistent preprod import exceeded 32 GiB during a large vote. With the `ledger/7` index, the import passed the vote and the next epoch boundary. After a restart at chunk 3,685, the [socket comparison](tests/governance_stream.py) matched a 214,128,110-byte governance reply and a 107,047,029-byte proposal reply. The import then continued through chunk 4,200. The epoch report and all 1,964,965 outputs matched the reference. The release must repeat this with its own index format.
 

@@ -1,0 +1,518 @@
+/// The listeners of the two data APIs on one `transport` reactor, which the caller turns without
+/// waiting. Each iteration of the caller's loop calls [[Server.turn]], then takes requests with
+/// [[Server.next]] and closed ids with [[Server.closed]], and answers each request with
+/// [[Server.respond]], or with [[Server.start]], [[Server.append]] and [[Server.finish]].
+namespace apisocket
+
+/// Bounds of a server. Each listener has `conns` connections of its own.
+priv struct Limits {
+    conns: u64 = 128,
+    head: u64 = 16_384,
+    /// An HTTP body or a WebSocket message.
+    body: u64 = 4_194_304,
+    /// Input of one connection that is not parsed yet.
+    input: u64 = 5_242_880,
+    /// Input and unfinished requests of all connections.
+    memory: u64 = 67_108_864,
+    /// WebSocket requests of one connection with the caller: Ogmios `--max-in-flight`.
+    pipeline: u64 = 1_000,
+    /// Requests that one turn hands out, in all and of one connection.
+    turn: u64 = 128,
+    turn_conn: u64 = 32,
+    /// A connection gets no further request, and a stream no more parts, while this much of its
+    /// output waits.
+    gate: u64 = 1_048_576,
+    /// A request must arrive whole within this time.
+    request_ms: u64 = 30_000,
+    idle_ms: u64 = 75_000,
+    stall_ms: u64 = 30_000,
+    ping_ms: u64 = 30_000,
+    linger_ms: u64 = 2_000,
+}
+
+/// Output moves into the reactor in pieces of at most `CHUNK` while it holds less than `FILL`.
+priv const FILL: u64 = 262_144
+priv const CHUNK: u64 = 262_144
+/// The reactor stops reading a connection with this much output.
+priv const OUT_HIGH: u64 = 1_048_576
+/// Polls of one turn, so that a large reply cannot hold the caller's loop.
+priv const PASSES: u64 = 16
+/// Connections above the caps that wait for their refusal.
+priv const SPARE: u64 = 64
+/// Only a connection with more input than this is checked against the limit of all.
+priv const SHARED_AFTER: u64 = 262_144
+/// An HTTP connection idle this long may close to admit another.
+priv const EVICT_MS: u64 = 1_000
+priv const CLOSE_NS: u64 = 200_000_000
+
+pub linear struct Server {
+    priv reactor: transport.Reactor,
+    priv limits: Limits,
+    /// The endpoint and bound port of each listener, by its index in the reactor.
+    priv listeners: Vec<(apitypes.Endpoint, u16)>,
+    priv conns: Vec<Conn>,
+    priv events: Vec<transport.Event>,
+    /// WebSockets whose handshake succeeded, not yet reported.
+    priv upgrades: Vec<u64>,
+    /// Closed connections whose id the caller has seen.
+    priv gone: std.VecDeque<u64>,
+    priv now: u64,
+    /// Requests handed out since the last turn.
+    priv handed: u64,
+    /// Where [[Server.next]] looks first, so that no connection starves another.
+    priv cursor: u64,
+    /// The last turn stopped while it could still write.
+    priv more: bool,
+}
+
+/// Listens on each address of the two optional listeners; a server with neither does nothing. A
+/// failure to listen refuses the launch. Port 0 picks a free port, see [[Server.port]].
+pub fn Server.open(ogmios: Option<operator.Listen>, blockfrost: Option<operator.Listen>) -> Server
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, apitypes.Error }
+{
+    open_with(ogmios, blockfrost, Limits {})?
+}
+
+priv fn open_with(ogmios: Option<operator.Listen>, blockfrost: Option<operator.Listen>, move limits: Limits) -> Server
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, apitypes.Error }
+{
+    let reactor = transport.Reactor.open(transport.Limits {
+        max_conns: 2 * limits.conns + SPARE,
+        max_in: 65_536,
+        out_high: OUT_HIGH,
+        out_low: OUT_HIGH / 4,
+    })?
+    let server = Server {
+        reactor: move reactor,
+        limits,
+        listeners: [],
+        conns: [],
+        events: [],
+        upgrades: [],
+        gone: std.VecDeque.new<u64>(),
+        now: 0,
+        handed: 0,
+        cursor: 0,
+        more: false,
+    }
+    errdefer { server.close() }
+    if ogmios is .Some(spec) { server.listen(spec, .Ogmios)? }
+    if blockfrost is .Some(spec) { server.listen(spec, .Blockfrost)? }
+    server
+}
+
+priv fn Server.listen(mut s: Server, spec: operator.Listen, endpoint: apitypes.Endpoint)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, apitypes.Error }
+{
+    let port: u16 = spec.port
+    for host in spec.hosts {
+        let address: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip(host, port) catch {
+            std.Malformed => fail .Invalid { reason: "invalid listener address: $host" },
+        }
+        port = s.reactor.listen_tcp(address)?
+        s.listeners.push((endpoint, port))
+    }
+}
+
+/// The bound port of the first listener of `endpoint`.
+pub fn Server.port(s: Server, endpoint: apitypes.Endpoint) -> Option<u16> {
+    for i in 0..s.listeners.len() {
+        if s.listeners[i].0 == endpoint { return .Some(s.listeners[i].1) }
+    }
+    .None
+}
+
+/// Accepts, reads, parses and writes what is ready, without waiting. `now_ms` is a monotonic
+/// clock, for the timeouts.
+pub fn Server.turn(mut s: Server, now_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError }
+{
+    if s.listeners.is_empty() { return }
+    s.now = now_ms
+    s.handed = 0
+    s.more = false
+    for c in mut s.conns {
+        c.taken = 0
+        // Arm the stall clock before the reactor writes.
+        c.watch.observe(s.reactor, c.id, now_ms)
+    }
+    let pass: u64 = 0
+    while true {
+        s.io()?
+        for i in 0..s.conns.len() { s.parse(i) }
+        pass += 1
+        if !s.pump() { break }
+        if pass == PASSES {
+            s.more = true
+            break
+        }
+    }
+    s.expire()
+}
+
+/// The next request. `.None` when none is ready, or when this turn handed out its share. Answer
+/// each once; an HTTP connection gets its next request only after that.
+pub fn Server.next(mut s: Server) -> Option<apitypes.Request> {
+    let count = s.conns.len()
+    if s.handed >= s.limits.turn || count == 0 { return .None }
+    for k in 0..count {
+        let i = (s.cursor + k) % count
+        if s.conns[i].taken >= s.limits.turn_conn || !s.takes(i) { continue }
+        let request = std.mem.replace<Option<apitypes.Request>>(mut s.conns[i].request, .None)
+        s.conns[i].waiting += 1
+        s.conns[i].seen = true
+        s.conns[i].taken += 1
+        s.handed += 1
+        s.cursor = i + 1
+        // Parsing of a WebSocket waited for this request: the next message's timer starts now.
+        s.conns[i].since = .None
+        s.parse(i)
+        return request
+    }
+    .None
+}
+
+/// The id of the next WebSocket whose handshake succeeded, for counts of sessions. Its id comes
+/// back from [[Server.closed]].
+pub fn Server.upgraded(mut s: Server) -> Option<u64> {
+    let .Ok(id) = try s.upgrades.remove(0) else { return .None }
+    if s.find(id) is .Some(i) { s.conns[i].seen = true }
+    .Some(id)
+}
+
+/// The next closed id that [[Server.next]] or [[Server.upgraded]] gave. Nothing of it comes after
+/// this, and replies to it are ignored: drop whatever waits for it.
+pub fn Server.closed(mut s: Server) -> Option<u64> {
+    s.gone.pop_front()
+}
+
+/// Answers a request of `id` and writes it now. A WebSocket reply ignores the status and the
+/// content type, and one with an empty body sends nothing, as for a JSON-RPC notification.
+pub fn Server.respond(mut s: Server, id: u64, move reply: apitypes.Reply)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let .Some(i) = s.find(id) else { return }
+    if s.conns[i].waiting == 0 || !(s.conns[i].closing is .Open) { return }
+    // The stream is the reply.
+    if !s.conns[i].websocket && s.conns[i].stream { return }
+    let apitypes.Reply { status, content_type, body } = move reply
+    if !s.conns[i].websocket {
+        s.conns[i].reply_http(status, content_type, "", body)
+    } else if !body.is_empty() {
+        s.conns[i].send_message(body)
+    }
+    s.answered(i)
+    s.flush()
+}
+
+/// Starts a reply of `id` written in parts, with [[Server.append]] and [[Server.finish]]. HTTP/1.1
+/// sends it chunked; a WebSocket gets one fragmented text message, and ignores `status` and
+/// `content_type`. `false` when `id` has no request with the caller, or a stream is open already.
+/// An HTTP/1.0 client has no chunks: it gets 505, its connection closes, and the answer is `false`.
+pub fn Server.start(mut s: Server, id: u64, status: u16, content_type: str) -> bool {
+    let .Some(i) = s.find(id) else { return false }
+    if s.conns[i].waiting == 0 || s.conns[i].stream || !(s.conns[i].closing is .Open) { return false }
+    s.conns[i].start_stream(status, content_type)
+}
+
+/// Adds `part` to the stream of `id`. Call it while [[Server.may_send]], so that a slow client
+/// does not fill the memory. `false` when the stream is gone.
+pub fn Server.append(mut s: Server, id: u64, move part: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = s.find(id) else { return false }
+    if !s.conns[i].stream || !(s.conns[i].closing is .Open) { return false }
+    s.conns[i].append_part(part)
+    if s.conns[i].queued >= CHUNK { s.flush() }
+    true
+}
+
+/// Ends the stream of `id`, the one reply to its request.
+pub fn Server.finish(mut s: Server, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = s.find(id) else { return }
+    if !s.conns[i].stream || !(s.conns[i].closing is .Open) { return }
+    s.conns[i].finish_stream()
+    s.answered(i)
+    s.flush()
+}
+
+/// Gives up the stream of `id` after a failure: the client must not take it for whole. An HTTP
+/// connection closes at once, a WebSocket with code 1011.
+pub fn Server.abort(mut s: Server, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = s.find(id) else { return }
+    if !s.conns[i].stream || !(s.conns[i].closing is .Open) { return }
+    if s.conns[i].websocket {
+        let _ = s.conns[i].fail_websocket(1011)
+    } else {
+        s.conns[i].closing = .Flush
+        let seen = s.events.len()
+        let _ = s.reactor.drop_conn(id, mut s.events)
+        s.absorb(seen)
+    }
+    s.flush()
+}
+
+/// Whether the unsent output of `id` leaves room for more parts.
+pub fn Server.may_send(s: Server, id: u64) -> bool {
+    let .Some(i) = s.find(id) else { return false }
+    s.conns[i].closing is .Open && s.conns[i].queued + s.reactor.pending(id) < s.limits.gate
+}
+
+/// Whether clients are connected. Their input wakes no other poll of the caller, so a caller that
+/// sleeps should sleep shortly then.
+pub fn Server.has_clients(s: Server) -> bool { !s.conns.is_empty() }
+
+/// Whether a turn has work that no socket announces, so that the caller should not sleep. A
+/// stream that [[Server.may_send]] is the caller's work and does not count.
+pub fn Server.busy(s: Server) -> bool {
+    if s.more { return true }
+    for i in 0..s.conns.len() {
+        let id = s.conns[i].id
+        if s.takes(i) { return true }
+        if s.conns[i].ready && s.conns[i].request is .None && s.conns[i].closing is .Open
+            && (s.conns[i].websocket || s.conns[i].waiting == 0) { return true }
+        if !s.conns[i].out.is_empty() && s.reactor.admits(id) && s.reactor.pending(id) < FILL { return true }
+    }
+    false
+}
+
+/// Says goodbye to WebSocket clients, sends what is pending for a moment and closes every socket.
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    for c in mut s.conns {
+        if c.websocket && c.closing is .Open {
+            c.drop_unsent()
+            c.send_close(1001)
+        }
+    }
+    let _ = s.pump()
+    let Server { reactor, events, .. } = move s
+    events.clear()
+    let _ = reactor.shutdown(CLOSE_NS, mut events)
+}
+
+priv fn Server.find(s: Server, id: u64) -> Option<u64> {
+    s.conns.find_index({ c => c.id == id })
+}
+
+/// Whether the parsed request of connection `i` may go to the caller.
+priv fn Server.takes(s: Server, i: u64) -> bool {
+    let most: u64 = if s.conns[i].websocket { s.limits.pipeline } else { 1 }
+    s.conns[i].request is .Some(_) && s.conns[i].closing is .Open && s.conns[i].waiting < most
+        && s.conns[i].queued + s.conns[i].held_bytes + s.reactor.pending(s.conns[i].id) < s.limits.gate
+}
+
+/// Counts the reply to one request of connection `i` and parses on.
+priv fn Server.answered(mut s: Server, i: u64) {
+    s.conns[i].waiting -= 1
+    s.conns[i].active = s.now
+    // Parsing of HTTP waited for this reply: the next request's timer starts now.
+    if !s.conns[i].websocket { s.conns[i].since = .None }
+    s.parse(i)
+}
+
+/// Parses connection `i` on, and notes its upgrade.
+priv fn Server.parse(mut s: Server, i: u64) {
+    s.conns[i].advance(s.limits, s.now)
+    if s.conns[i].upgraded {
+        s.conns[i].upgraded = false
+        s.upgrades.push(s.conns[i].id)
+    }
+}
+
+/// Writes queued output now: the reactor writes only in a turn.
+priv fn Server.flush(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let _ = s.pump()
+    // The next turn polls again and reports the failure.
+    if (try s.io()) is .Err(_) { s.more = true }
+}
+
+/// One poll of the reactor without waiting, then its events.
+priv fn Server.io(mut s: Server) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    s.events.clear()
+    let turned = try serve_ready(mut s.reactor, mut s.events, mut s.conns, s.limits, s.now)
+    // Follow the events of a failed turn too, so that `conns` matches the reactor.
+    s.absorb(0)
+    turned?
+}
+
+/// The parts of a [[Server]] are separate parameters, so that the input handler may change
+/// `conns` while the reactor is borrowed.
+priv fn serve_ready(mut reactor: transport.Reactor, mut events: Vec<transport.Event>, mut conns: Vec<Conn>,
+    limits: Limits, now: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    reactor.turn(.Some(0), mut events) { id, input, mut _out => take(mut conns, limits, now, id, input) }?
+}
+
+/// Takes all input, so that parsing can wait for the caller.
+priv fn take(mut conns: Vec<Conn>, limits: Limits, now: u64, id: u64, input: [u8]) -> transport.Step {
+    let .Some(i) = conns.find_index({ c => c.id == id }) else { return .Reject }
+    // After the last reply, further input is dropped.
+    if !(conns[i].closing is .Open) { return .Took(input.len()) }
+    if conns[i].input.len() - conns[i].at + input.len() > limits.input { return .Reject }
+    if conns[i].buffered() + input.len() > SHARED_AFTER {
+        let total: u64 = input.len()
+        for c in conns { total += c.buffered() }
+        if total > limits.memory { return .Reject }
+    }
+    conns[i].take_input(input, now)
+    .Took(input.len())
+}
+
+/// Follows the events of the reactor from `from` on.
+priv fn Server.absorb(mut s: Server, from: u64) needs { std.sys.Net, std.sys.Poll } {
+    let k: u64 = from
+    while k < s.events.len() {
+        match s.events[k] {
+            .Accepted(id) => s.accept(id),
+            .Closed { conn, .. } => s.forget(conn),
+            .Paused(_) | .Resumed(_) => {},
+        }
+        k += 1
+    }
+}
+
+priv fn Server.accept(mut s: Server, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(listener) = s.reactor.listener(id) else { return }
+    let endpoint = s.listeners[listener].0
+    let conn = Conn { id, endpoint, active: s.now }
+    if s.open_count(endpoint) >= s.limits.conns && !s.evict(endpoint) {
+        conn.keep = false
+        conn.reply_http(503, "text/plain; charset=utf-8", "Retry-After: 1\r\n", "503 Service Unavailable\n")
+        conn.closing = .Linger { since: .None }
+    }
+    s.conns.push(move conn)
+}
+
+priv fn Server.open_count(s: Server, endpoint: apitypes.Endpoint) -> u64 {
+    let n: u64 = 0
+    for c in s.conns {
+        if c.endpoint == endpoint && c.closing is .Open { n += 1 }
+    }
+    n
+}
+
+/// An HTTP connection between requests with nothing to send.
+priv fn Server.idle(s: Server, i: u64) -> bool {
+    !s.conns[i].websocket && s.conns[i].closing is .Open && s.conns[i].waiting == 0 && s.conns[i].request is .None
+        && s.conns[i].since is .None && s.conns[i].out.is_empty() && s.reactor.pending(s.conns[i].id) == 0
+}
+
+/// Closes the longest idle HTTP connection of `endpoint`, to admit another.
+priv fn Server.evict(mut s: Server, endpoint: apitypes.Endpoint) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let oldest: Option<u64> = .None
+    for i in 0..s.conns.len() {
+        if s.conns[i].endpoint != endpoint || !s.idle(i) { continue }
+        if s.now.saturating_sub(s.conns[i].active) < EVICT_MS { continue }
+        if oldest is .Some(j) && s.conns[j].active <= s.conns[i].active { continue }
+        oldest = .Some(i)
+    }
+    let .Some(i) = oldest else { return false }
+    s.conns[i].closing = .Flush
+    let id = s.conns[i].id
+    let _ = s.reactor.drop_conn(id, mut s.events)
+    true
+}
+
+priv fn Server.forget(mut s: Server, id: u64) {
+    let .Some(i) = s.find(id) else { return }
+    // An upgrade not yet drained still counts as a session, so it closes as one.
+    if s.conns[i].seen || s.upgrades.find_index({ u => u == id }) is .Some(_) { s.gone.push_back(id) }
+    s.conns.retain { c => c.id != id }
+}
+
+/// Moves queued output into the reactor and finishes what is done. `true` when bytes moved.
+priv fn Server.pump(mut s: Server) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let seen = s.events.len()
+    let moved = false
+    for i in 0..s.conns.len() {
+        if s.push_output(i) { moved = true }
+    }
+    s.absorb(seen)
+    moved
+}
+
+priv fn Server.push_output(mut s: Server, i: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let id = s.conns[i].id
+    // A client far behind with its replies gets more of them, so that the reactor stops reading it.
+    let fill: u64 = if s.conns[i].input.len() - s.conns[i].at > FILL { OUT_HIGH + 1 } else { FILL }
+    let moved = false
+    while !s.conns[i].out.is_empty() && s.reactor.admits(id) && s.reactor.pending(id) < fill {
+        let .Some(item) = s.conns[i].out.pop_front() else { break }
+        let from = s.conns[i].sent
+        let total = item.head.len() + item.body.len()
+        let end = std.num.min(total, from + CHUNK)
+        if (try s.reactor.send_with(id) { mut tx => copy_range(item, from, end, mut tx) }) is .Err(_) {
+            let _ = s.reactor.drop_conn(id, mut s.events)
+            return moved
+        }
+        s.conns[i].queued -= end - from
+        s.conns[i].pong = false
+        moved = true
+        if end == total {
+            s.conns[i].sent = 0
+        } else {
+            s.conns[i].sent = end
+            s.conns[i].out.push_front(move item)
+        }
+    }
+    if s.conns[i].closing is .Flush && s.conns[i].out.is_empty() {
+        let _ = s.reactor.finish(id, mut s.events)
+    }
+    moved
+}
+
+/// Appends bytes `from..end` of the head followed by the body of `item`.
+priv fn copy_range(item: Output, from: u64, end: u64, mut out: std.bytes.Bytes) {
+    let head: [u8] = item.head.view_of()
+    let body: [u8] = item.body
+    if from < head.len() { out.push_bytes(head[from..std.num.min(end, head.len())]) }
+    if end > head.len() {
+        out.push_bytes(body[std.num.max(from, head.len()) - head.len()..end - head.len()])
+    }
+}
+
+/// Drops the connections that stall, idle or linger too long, and ends unfinished requests.
+priv fn Server.expire(mut s: Server) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let due: Vec<u64> = []
+    for i in 0..s.conns.len() {
+        let id = s.conns[i].id
+        if s.conns[i].watch.stalled(s.reactor, id, s.now, s.limits.stall_ms) {
+            due.push(id)
+            continue
+        }
+        let closing: Closing = s.conns[i].closing
+        match closing {
+            .Open => if s.overdue(i) { due.push(id) },
+            .Flush => {},
+            .Linger { since } => if s.conns[i].out.is_empty() && s.reactor.pending(id) == 0 {
+                match since {
+                    .None => s.conns[i].closing = .Linger { since: .Some(s.now) },
+                    .Some(at) => if s.now.saturating_sub(at) >= s.limits.linger_ms { due.push(id) },
+                }
+            },
+        }
+    }
+    let seen = s.events.len()
+    for id in due { let _ = s.reactor.drop_conn(id, mut s.events) }
+    s.absorb(seen)
+}
+
+/// Times an open connection: refuses a request that stopped arriving, pings a quiet WebSocket, and
+/// answers `true` for an HTTP connection to drop.
+priv fn Server.overdue(mut s: Server, i: u64) -> bool {
+    let quiet = s.now.saturating_sub(s.conns[i].active)
+    // Not a request that waits for the caller.
+    let stuck = !s.conns[i].ready && s.conns[i].request is .None
+        && (s.conns[i].websocket || s.conns[i].waiting == 0)
+    if stuck && s.conns[i].since is .Some(at) && s.now.saturating_sub(at) >= s.limits.request_ms {
+        if s.conns[i].websocket {
+            let _ = s.conns[i].fail_websocket(1008)
+        } else {
+            let _ = s.conns[i].refuse(408, "")
+        }
+    } else if quiet >= s.limits.idle_ms && s.idle(i) {
+        return true
+    } else if s.conns[i].websocket && !s.conns[i].pinged && s.conns[i].out.is_empty() && quiet >= s.limits.ping_ms {
+        s.conns[i].send_frame(9, "")
+        s.conns[i].pinged = true
+    }
+    false
+}

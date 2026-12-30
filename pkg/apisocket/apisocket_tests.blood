@@ -1,0 +1,471 @@
+/// The parsers at every packet boundary, and the listeners over real loopback sockets. The server
+/// tests turn the server themselves and drive non-blocking clients between turns.
+namespace apisocket
+
+priv const PATIENCE_NS: u64 = 10_000_000_000
+
+priv const HANDSHAKE: str = "GET /?probe HTTP/1.1\r\nHost: node\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+
+/// The answer to `HANDSHAKE`, with the accept value that RFC 6455 1.3 gives for this key.
+priv const SWITCHING: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+
+/// A client frame with first byte `first`, masked as a client must, in the shortest length form.
+priv fn frame(first: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [first]
+    if payload.len() <= 125 {
+        out.push(0x80 | payload.len().to_u8())
+    } else if payload.len() <= 65_535 {
+        out.push(0xfe)
+        out.push_u16_be(payload.len().to_u16())
+    } else {
+        out.push(0xff)
+        out.push_u64_be(payload.len())
+    }
+    let mask: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d]
+    out.push_bytes(mask)
+    for i in 0..payload.len() { out.push(payload[i] ^ mask[i & 3]) }
+    out
+}
+
+/// A connection without a socket.
+priv fn parser(endpoint: apitypes.Endpoint) -> Conn {
+    Conn { id: 1, endpoint, active: 0 }
+}
+
+/// Feeds `input` to `c` in pieces of `step` bytes and collects the requests.
+priv fn feed(mut c: Conn, input: [u8], step: u64, limits: Limits) -> Vec<apitypes.Request> {
+    let requests: Vec<apitypes.Request> = []
+    let at: u64 = 0
+    while at < input.len() {
+        let end = std.num.min(at + step, input.len())
+        c.take_input(input[at..end], 0)
+        at = end
+        while true {
+            c.advance(limits, 0)
+            let .Some(request) = std.mem.replace<Option<apitypes.Request>>(mut c.request, .None) else { break }
+            requests.push(move request)
+        }
+    }
+    requests
+}
+
+/// The output queued on `c`, in order.
+priv fn output(c: Conn) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0..c.out.len() {
+        let .Some(item) = c.out.get(i) else { break }
+        bytes.push_bytes(item.head.view_of())
+        bytes.push_bytes(item.body)
+    }
+    bytes
+}
+
+priv fn holds(bytes: [u8], part: str) -> bool {
+    std.bytes.find(bytes, 0, bytes.len(), part) < bytes.len()
+}
+
+test "HTTP requests keep their bounds at every packet boundary" {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("\r\nPOST /api/v0/tx/submit HTTP/1.1\r\nHost: node\r\nContent-Type: application/cbor\r\n")
+    wire.push_str("Content-Length: 5\r\n\r\nhello")
+    wire.push_str("POST / HTTP/1.1\r\ntransfer-encoding: Chunked\r\nContent-Type: application/json\r\n\r\n")
+    wire.push_str("5;name=v\r\n{\"a\":\r\n3\r\n 1}\r\n0\r\nExpires: never\r\n\r\n")
+    wire.push_str("GET /api/v0/blocks/latest?count=1 HTTP/1.1\r\n\r\n")
+    for step in [1u64, 2, 3, 7, 64, wire.len()] {
+        let c = parser(.Blockfrost)
+        let got = feed(mut c, wire.view_of(), step, Limits {})
+        assert got.len() == 3
+        assert got[0].method == "POST" && got[0].target == "/api/v0/tx/submit" && !got[0].websocket
+        assert got[0].content_type == "application/cbor" && std.bytes.eq(got[0].body, "hello")
+        assert got[1].content_type == "application/json" && std.bytes.eq(got[1].body, "{\"a\": 1}")
+        assert got[2].method == "GET" && got[2].target == "/api/v0/blocks/latest?count=1" && got[2].body.is_empty()
+        assert output(c).is_empty() && c.closing is .Open && c.input.is_empty()
+    }
+}
+
+priv fn refusal(request: str, limits: Limits) -> (Vec<u8>, Closing) {
+    let c = parser(.Blockfrost)
+    assert feed(mut c, request, 1, limits).is_empty()
+    (output(c), c.closing)
+}
+
+test "oversized or ambiguous requests are refused, and the server answers preflights itself" {
+    let small = Limits { head: 128, body: 8 }
+    let long = "GET / HTTP/1.1\r\nX: "
+    while long.len() < 200 { long.push("aaaaaaaaaa") }
+    long.push("\r\n\r\n")
+    for (request, status) in [
+        (long.clone(), "431"),
+        ("POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\n", "413"),
+        ("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabcde\r\n4\r\n", "413"),
+        ("POST / HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n", "400"),
+        ("POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n", "400"),
+        ("GET / HTTP/1.1\r\nContent-Length: +1\r\n\r\n", "400"),
+        ("GET / HTTP/1.1\r\nHost : x\r\n\r\n", "400"),
+        ("GET / HTTP/1.1\r\nX: a\nContent-Length: 4\r\n\r\n", "400"),
+        ("GET / HTTP/2.0\r\n\r\n", "505"),
+        ("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n", "501"),
+    ] {
+        let (reply, closing) = refusal(request, small)
+        assert std.bytes.starts_with(reply, "HTTP/1.1 $status ")
+        assert holds(reply, "Connection: close\r\n") && closing is .Linger { .. }
+    }
+
+    let c = parser(.Blockfrost)
+    let got = feed(mut c, "PUT /x HTTP/1.1\r\n\r\nOPTIONS /api/v0/tx/submit HTTP/1.1\r\n\r\nPOST /x HTTP/1.1\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\nok", 1, Limits {})
+    assert got.len() == 1 && std.bytes.eq(got[0].body, "ok")
+    let reply = output(c)
+    assert std.bytes.starts_with(reply, "HTTP/1.1 405 Method Not Allowed\r\n")
+    assert holds(reply, "Allow: GET, POST, OPTIONS\r\n") && holds(reply, "HTTP/1.1 200 OK\r\n")
+    assert holds(reply, "Access-Control-Allow-Headers: content-type, project_id\r\n")
+    assert holds(reply, "HTTP/1.1 100 Continue\r\n\r\n") && c.closing is .Open
+}
+
+test "WebSocket messages arrive whole across fragments, control frames and packet bounds" {
+    let long: Vec<u8> = []
+    for _ in 0..70_000 { long.push('a') }
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(HANDSHAKE)
+    wire.push_bytes(frame(0x01, "{\"jsonrpc\":"))
+    wire.push_bytes(frame(0x89, "p"))
+    wire.push_bytes(frame(0x80, "\"2.0\"}"))
+    wire.push_bytes(frame(0x81, long))
+    wire.push_bytes(frame(0x88, [0x03u8, 0xe8]))
+    // The handshake, the pong between the fragments and the echo of the close.
+    let want = std.bytes.Bytes.new()
+    want.push_str(SWITCHING)
+    want.push_bytes([0x8au8, 1, 'p', 0x88, 2, 0x03, 0xe8])
+    for step in [1u64, 5, 4_096, wire.len()] {
+        let c = parser(.Ogmios)
+        let got = feed(mut c, wire.view_of(), step, Limits {})
+        assert got.len() == 2
+        assert got[0].websocket && got[0].endpoint == .Ogmios && got[0].target == "/?probe"
+        assert std.bytes.eq(got[0].body, "{\"jsonrpc\":\"2.0\"}") && std.bytes.eq(got[1].body, long)
+        assert std.bytes.eq(output(c), want.view_of()) && c.closing is .Flush
+    }
+}
+
+/// The close code that `wire` gets on an open WebSocket.
+priv fn violation(wire: [u8], limits: Limits) -> u64 {
+    let c = parser(.Ogmios)
+    assert feed(mut c, HANDSHAKE, 1, limits).is_empty()
+    c.out.clear()
+    c.queued = 0
+    assert feed(mut c, wire, 3, limits).is_empty() && c.closing is .Linger { .. }
+    let reply = output(c)
+    assert reply.len() == 4 && reply[0] == 0x88 && reply[1] == 2
+    big_endian(reply[2..4])
+}
+
+test "WebSocket violations and oversize close with their codes" {
+    let small = Limits { body: 16 }
+    assert violation([0x81u8, 1, 'a'], small) == 1002
+    assert violation(frame(0xc1, "a"), small) == 1002
+    assert violation(frame(0x80, "a"), small) == 1002
+    assert violation(frame(0x09, "a"), small) == 1002
+    assert violation(frame(0x83, "a"), small) == 1002
+    // 1005 is never sent on the wire.
+    assert violation(frame(0x88, [0x03u8, 0xed]), small) == 1002
+    assert violation(frame(0x81, [0xc3u8, 0x28]), small) == 1007
+    assert violation(frame(0x81, "0123456789abcdefg"), small) == 1009
+    let parts = frame(0x01, "0123456789")
+    parts.push_bytes(frame(0x80, "0123456789"))
+    assert violation(parts, small) == 1009
+}
+
+priv fn local() -> operator.Listen {
+    operator.Listen { hosts: ["127.0.0.1"], port: 0 }
+}
+
+/// A non-blocking client of `127.0.0.1:port`.
+priv fn dial(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// Appends what `fd` holds to `into`. `false` at the end of the stream or after a reset.
+priv fn pull(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    match (try std.sys.Net.recv(fd, mut into)) {
+        .Ok(n) => n > 0,
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+/// Turns the server until it hands out `count` requests.
+priv fn requests(mut s: Server, now: u64, count: u64) -> Vec<apitypes.Request>
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError }
+{
+    let got: Vec<apitypes.Request> = []
+    let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+    while got.len() < count {
+        assert std.perf.now_ns() < deadline
+        s.turn(now)?
+        while true {
+            let .Some(request) = s.next() else { break }
+            got.push(move request)
+        }
+    }
+    got
+}
+
+/// Turns the server until `fd` received at least `length` bytes.
+priv fn receive(mut s: Server, now: u64, fd: std.os.Fd, length: u64) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError }
+{
+    let got = std.bytes.Bytes.new()
+    let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+    while got.len() < length {
+        assert std.perf.now_ns() < deadline
+        s.turn(now)?
+        assert pull(fd, mut got)
+    }
+    got
+}
+
+/// Turns the server until it reports a closed id.
+priv fn closed_id(mut s: Server, now: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError }
+{
+    let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+    let found: Option<u64> = .None
+    while found is .None {
+        assert std.perf.now_ns() < deadline
+        s.turn(now)?
+        found = s.closed()
+    }
+    found ?? 0
+}
+
+@timeout(ms: 30000)
+test "one client of each API gets its own replies, and a gone client frees its parked request" {
+    provide { std.sys.Host, std.os.Libc } {
+        let server = Server.open(.Some(local()), .Some(local()))?
+        errdefer { server.close() }
+        let chain = dial(server.port(.Ogmios) ?? 0)?
+        defer std.sys.Net.close_quiet(move chain)
+        let rest = dial(server.port(.Blockfrost) ?? 0)?
+        defer std.sys.Net.close_quiet(move rest)
+        let wire = std.bytes.Bytes.new()
+        wire.push_str(HANDSHAKE)
+        wire.push_bytes(frame(0x81, "{\"method\":\"nextBlock\",\"id\":1}"))
+        wire.push_bytes(frame(0x81, "{\"method\":\"queryNetwork/tip\",\"id\":2}"))
+        std.sys.Net.send(chain, wire.view_of())?
+        std.sys.Net.send(rest, "GET /api/v0/health HTTP/1.1\r\nHost: n\r\n\r\nGET /api/v0/blocks/latest HTTP/1.1\r\nHost: n\r\nConnection: close\r\n\r\n")?
+        // Both messages of the pipeline come, and only the first of the two HTTP requests.
+        let got = requests(mut server, 0, 3)?
+        let chain_id: u64 = 0
+        let rest_id: u64 = 0
+        let messages: Vec<str> = []
+        for request in got {
+            if request.websocket {
+                chain_id = request.id
+                messages.push(std.text.from_utf8_lossy(request.body))
+            } else {
+                assert request.endpoint == .Blockfrost && request.target == "/api/v0/health"
+                rest_id = request.id
+            }
+        }
+        assert messages.len() == 2 && messages[0].contains("nextBlock") && messages[1].contains("queryNetwork/tip")
+        assert chain_id != rest_id && server.upgraded() == .Some(chain_id) && server.upgraded() is .None
+
+        let healthy = "{\"is_healthy\":true}"
+        server.respond(rest_id, apitypes.Reply { body: healthy.clone() })
+        let want = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${healthy.len()}\r\nAccess-Control-Allow-Origin: *\r\n\r\n$healthy"
+        let first = receive(mut server, 0, rest, want.len())?
+        assert std.bytes.eq(first.view_of(), want)
+        let second = requests(mut server, 0, 1)?
+        assert second[0].id == rest_id && second[0].target == "/api/v0/blocks/latest"
+        let missing = "{\"status_code\":404}"
+        server.respond(rest_id, apitypes.Reply { status: 404, body: missing.clone() })
+        let last = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: ${missing.len()}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n$missing"
+        let answer = receive(mut server, 0, rest, last.len())?
+        assert std.bytes.eq(answer.view_of(), last)
+        assert closed_id(mut server, 0)? == rest_id
+
+        // The parent answers the pipeline out of order.
+        server.respond(chain_id, apitypes.Reply { body: "{\"id\":2}" })
+        server.respond(chain_id, apitypes.Reply { body: "{\"id\":1}" })
+        let frames = std.bytes.Bytes.new()
+        frames.push_str(SWITCHING)
+        for reply in ["{\"id\":2}", "{\"id\":1}"] {
+            frames.push_byte(0x81)
+            frames.push_byte(8)
+            frames.push_str(reply)
+        }
+        let replies = receive(mut server, 0, chain, frames.len())?
+        assert std.bytes.eq(replies.view_of(), frames.view_of())
+
+        // A notification gets no reply, and a quiet WebSocket a ping: nothing else arrives.
+        std.sys.Net.send(chain, frame(0x81, "{\"method\":\"notify\"}"))?
+        let notification = requests(mut server, 0, 1)?
+        server.respond(notification[0].id, apitypes.Reply { body: "" })
+        std.sys.Net.send(chain, frame(0x81, "{\"method\":\"nextBlock\",\"id\":3}"))?
+        let parked = requests(mut server, 0, 1)?
+        assert parked[0].id == chain_id
+        let ping = receive(mut server, 40_000, chain, 2)?
+        assert std.bytes.eq(ping.view_of(), [0x89u8, 0])
+
+        // The client goes away with its request parked.
+        std.sys.Net.shutdown_write(chain)?
+        assert closed_id(mut server, 40_000)? == chain_id
+        server.respond(chain_id, apitypes.Reply { body: "{}" })
+        assert server.next() is .None && server.closed() is .None && server.conns.is_empty()
+        server.close()
+    }
+}
+
+@timeout(ms: 30000)
+test "streamed replies are chunked or fragmented, and other replies wait for the stream" {
+    provide { std.sys.Host, std.os.Libc } {
+        let server = Server.open(.Some(local()), .Some(local()))?
+        errdefer { server.close() }
+        let rest = dial(server.port(.Blockfrost) ?? 0)?
+        defer std.sys.Net.close_quiet(move rest)
+        let chain = dial(server.port(.Ogmios) ?? 0)?
+        defer std.sys.Net.close_quiet(move chain)
+        std.sys.Net.send(rest, "GET /api/v0/utxos HTTP/1.1\r\n\r\n")?
+        let wire = std.bytes.Bytes.new()
+        wire.push_str(HANDSHAKE)
+        wire.push_bytes(frame(0x81, "{\"id\":\"utxo\"}"))
+        wire.push_bytes(frame(0x81, "{\"id\":\"tip\"}"))
+        std.sys.Net.send(chain, wire.view_of())?
+        let rest_id: u64 = 0
+        let chain_id: u64 = 0
+        for request in requests(mut server, 0, 3)? {
+            if request.websocket { chain_id = request.id } else { rest_id = request.id }
+        }
+
+        let large = "x"
+        while large.len() < 100_000 {
+            let copy = large.clone()
+            large.push(copy)
+        }
+        assert server.may_send(rest_id) && server.may_send(chain_id)
+        assert server.start(rest_id, 200, "application/json")
+        assert !server.start(rest_id, 200, "application/json")
+        assert server.append(rest_id, "[") && server.append(rest_id, large.clone()) && server.append(rest_id, "]")
+        server.finish(rest_id)
+        // A part of 64 KiB or more ends a chunk; smaller ones gather.
+        let chunks = std.bytes.Bytes.new()
+        chunks.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nTransfer-Encoding: chunked\r\n\r\n20001\r\n[")
+        chunks.push_str(large)
+        chunks.push_str("\r\n1\r\n]\r\n0\r\n\r\n")
+        let body = receive(mut server, 0, rest, chunks.len())?
+        assert std.bytes.eq(body.view_of(), chunks.view_of())
+
+        // A WebSocket stream is one fragmented message; another reply waits for its end.
+        assert server.start(chain_id, 200, "application/json") && server.append(chain_id, large.clone())
+        server.respond(chain_id, apitypes.Reply { body: "{\"id\":\"tip\"}" })
+        assert server.append(chain_id, "tail")
+        server.finish(chain_id)
+        let frames = std.bytes.Bytes.new()
+        frames.push_str(SWITCHING)
+        frames.push_bytes([0x01u8, 127, 0, 0, 0, 0, 0, 2, 0, 0])
+        frames.push_str(large)
+        frames.push_bytes([0x80u8, 4, 't', 'a', 'i', 'l', 0x81, 12])
+        frames.push_str("{\"id\":\"tip\"}")
+        let message = receive(mut server, 0, chain, frames.len())?
+        assert std.bytes.eq(message.view_of(), frames.view_of())
+
+        // An abandoned stream must not look complete.
+        std.sys.Net.send(rest, "GET /again HTTP/1.1\r\n\r\n")?
+        let again = requests(mut server, 0, 1)?
+        assert again[0].id == rest_id
+        assert server.start(rest_id, 200, "application/json") && server.append(rest_id, "[1,")
+        server.abort(rest_id)
+        assert !server.may_send(rest_id) && !server.append(rest_id, "2]")
+        assert closed_id(mut server, 0)? == rest_id
+        server.close()
+    }
+}
+
+@timeout(ms: 30000)
+test "a full listener refuses or replaces, large replies arrive whole and slow requests time out" {
+    provide { std.sys.Host, std.os.Libc } {
+        let server = open_with(.None, .Some(local()), Limits { conns: 1 })?
+        errdefer { server.close() }
+        let port: u16 = server.port(.Blockfrost) ?? 0
+        let first = dial(port)?
+        defer std.sys.Net.close_quiet(move first)
+        std.sys.Net.send(first, "GET /a HTTP/1.1\r\n\r\n")?
+        let a = requests(mut server, 0, 1)?
+        // The one slot waits for the caller, so another client is refused.
+        let second = dial(port)?
+        defer std.sys.Net.close_quiet(move second)
+        let unavailable = "HTTP/1.1 503 Service Unavailable\r\n"
+        let refused = receive(mut server, 0, second, unavailable.len())?
+        assert std.bytes.starts_with(refused.view_of(), unavailable)
+
+        let large = "0123456789abcdef"
+        while large.len() < 3_000_000 {
+            let copy = large.clone()
+            large.push(copy)
+        }
+        server.respond(a[0].id, apitypes.Reply { body: large.clone() })
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${large.len()}\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+        let reply = receive(mut server, 0, first, head.len() + large.len())?
+        assert reply.len() == head.len() + large.len()
+        assert std.bytes.starts_with(reply.view_of(), head)
+        assert std.bytes.eq(reply.view_range(head.len(), reply.len()), large)
+
+        // Idle for a second, the old client makes room for a new one.
+        let third = dial(port)?
+        defer std.sys.Net.close_quiet(move third)
+        std.sys.Net.send(third, "GET /c HTTP/1.1\r\n\r\n")?
+        let c = requests(mut server, 1_000, 1)?
+        assert c[0].target == "/c" && closed_id(mut server, 1_000)? == a[0].id
+        server.respond(c[0].id, apitypes.Reply { body: "{}" })
+        let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAccess-Control-Allow-Origin: *\r\n\r\n{}"
+        let answered = receive(mut server, 1_000, third, ok.len())?
+        assert std.bytes.eq(answered.view_of(), ok)
+
+        // A request that stops arriving is refused after 30 s, and the client dropped after the linger.
+        std.sys.Net.send(third, "POST /slow HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc")?
+        let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+        while server.conns.find_index({ k => k.body.len() == 3 }) is .None {
+            assert std.perf.now_ns() < deadline
+            server.turn(1_000)?
+        }
+        let timed_out = "HTTP/1.1 408 Request Timeout\r\n"
+        let slow = receive(mut server, 31_000, third, timed_out.len())?
+        assert std.bytes.starts_with(slow.view_of(), timed_out)
+        let remaining = std.bytes.Bytes.new()
+        while pull(third, mut remaining) {
+            assert std.perf.now_ns() < deadline
+            server.turn(33_000)?
+        }
+        assert closed_id(mut server, 33_000)? == c[0].id
+        server.close()
+    }
+}
+
+@timeout(ms: 30000)
+test "an HTTP/1.0 client gets 505 instead of a stream, and its connection closes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let server = Server.open(.None, .Some(local()))?
+        errdefer { server.close() }
+        let old = dial(server.port(.Blockfrost) ?? 0)?
+        defer std.sys.Net.close_quiet(move old)
+        std.sys.Net.send(old, "GET /api/v0/utxos HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")?
+        let got = requests(mut server, 0, 1)?
+        let id = got[0].id
+        assert !server.start(id, 200, "application/json")
+        // The refusal is the reply: nothing else goes out on this connection.
+        assert !server.may_send(id) && !server.append(id, "[")
+        server.finish(id)
+        server.respond(id, apitypes.Reply { body: "[]" })
+        let reply = std.bytes.Bytes.new()
+        let now: u64 = 0
+        let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+        while pull(old, mut reply) {
+            assert std.perf.now_ns() < deadline
+            now += 1_000
+            server.turn(now)?
+        }
+        assert std.bytes.eq(reply.view_of(), "HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 31\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n505 HTTP Version Not Supported\n")
+        assert closed_id(mut server, now)? == id
+        server.close()
+    }
+}

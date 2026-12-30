@@ -1,0 +1,595 @@
+/// One connection: the bytes received, the request being parsed and the output that is not in the
+/// reactor yet. No I/O happens here; the server moves the bytes.
+namespace apisocket
+
+/// Parser steps of one connection at a time, so that one client cannot hold a turn.
+priv const STEPS: u64 = 4_096
+/// A longer chunk-size line is refused.
+priv const MAX_CHUNK_LINE: u64 = 1_024
+/// The most that a body reserves before its bytes arrive.
+priv const RESERVE: u64 = 65_536
+/// Small parts of a streamed reply gather into a chunk or fragment of at least this size.
+priv const PART: u64 = 65_536
+
+/// Where the HTTP parser is.
+@derive(Copy)
+priv enum Phase {
+    Head,
+    /// Bytes of a `Content-Length` body still to come.
+    Sized { left: u64 },
+    ChunkSize,
+    ChunkData { left: u64 },
+    /// The CRLF after the data of a chunk.
+    ChunkEnd,
+    /// The trailer section; `seen` bytes of it so far.
+    Trailer { seen: u64 },
+}
+
+/// A data frame whose payload is still arriving.
+@derive(Copy)
+priv struct Frame {
+    fin: bool,
+    left: u64,
+    mask: [u8; 4],
+    /// Payload bytes taken, which fix the mask phase.
+    done: u64 = 0,
+}
+
+@derive(Copy)
+priv enum Closing {
+    Open,
+    /// Close once the output is sent.
+    Flush,
+    /// The client may still be sending: once the output is sent, wait for its close, so that a
+    /// reset does not destroy the reply. `since` is when the output had gone.
+    Linger { since: Option<u64> },
+}
+
+/// What a parser step did.
+@derive(Copy)
+priv enum Progress {
+    /// It needs more input.
+    More,
+    /// It took input; go on.
+    Again,
+    /// A request waits for the caller, or the connection closes.
+    Done,
+}
+
+/// Output that waits for room in the reactor: a head, then a body.
+priv struct Output {
+    head: std.bytes.Bytes,
+    body: str = "",
+    /// Part of a WebSocket message, dropped if the connection closes before any of it went out.
+    message: bool = false,
+}
+
+/// Not `priv`: `server.blood` calls its methods.
+struct Conn {
+    id: u64,
+    endpoint: apitypes.Endpoint,
+    /// `input[at..]` is not parsed yet.
+    input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    at: u64 = 0,
+    /// The parser can make progress.
+    ready: bool = false,
+    /// When the request in progress began to arrive.
+    since: Option<u64> = .None,
+    /// The latest input or reply.
+    active: u64,
+    phase: Phase = .Head,
+    /// The request being parsed; of a WebSocket, `target` is that of the upgrade.
+    method: str = "",
+    target: str = "",
+    content_type: str = "",
+    /// The HTTP body, or the payload of a WebSocket message so far.
+    body: Vec<u8> = [],
+    http11: bool = true,
+    keep: bool = true,
+    websocket: bool = false,
+    frame: Option<Frame> = .None,
+    /// A WebSocket message is open: `true` for text.
+    message: Option<bool> = .None,
+    pinged: bool = false,
+    /// The last queued output is a pong with no byte sent.
+    pong: bool = false,
+    /// The WebSocket handshake succeeded and the server has not noted it yet.
+    upgraded: bool = false,
+    /// A parsed request that waits for the caller.
+    request: Option<apitypes.Request> = .None,
+    /// Requests with the caller.
+    waiting: u64 = 0,
+    /// The caller has seen this id.
+    seen: bool = false,
+    /// Requests handed out in this turn.
+    taken: u64 = 0,
+    /// A streamed reply is open.
+    stream: bool = false,
+    /// A WebSocket stream sent its first fragment.
+    fragmented: bool = false,
+    /// Parts of the stream that wait for a whole chunk or fragment.
+    part: str = "",
+    /// WebSocket replies that wait for the stream to end.
+    held: std.VecDeque<str> = std.VecDeque.new<str>(),
+    held_bytes: u64 = 0,
+    out: std.VecDeque<Output> = std.VecDeque.new<Output>(),
+    /// Bytes of the first output that are in the reactor.
+    sent: u64 = 0,
+    /// Bytes of `out` that are not in the reactor.
+    queued: u64 = 0,
+    closing: Closing = .Open,
+    watch: transport.OutputWatch = transport.OutputWatch.new(),
+}
+
+fn Conn.take_input(mut c: Conn, input: [u8], now: u64) {
+    c.input.push_bytes(input)
+    c.ready = true
+    c.active = now
+    c.pinged = false
+    if c.since is .None { c.since = .Some(now) }
+}
+
+/// Bytes of input and unfinished or untaken requests, for the memory limit.
+fn Conn.buffered(c: Conn) -> u64 {
+    let request: u64 = if c.request is .Some(r) { r.body.len() } else { 0 }
+    c.input.len() + c.body.len() + request
+}
+
+/// Parses the input until a request waits, the input runs out or the connection closes. Replies
+/// of the server's own go to the output.
+fn Conn.advance(mut c: Conn, limits: Limits, now: u64) {
+    if !c.ready || c.request is .Some(_) || !(c.closing is .Open) || (!c.websocket && c.waiting > 0) {
+        return
+    }
+    let steps: u64 = 0
+    while steps < STEPS {
+        let progress: Progress = if c.websocket { c.step_websocket(limits) } else { c.step_http(limits) }
+        if progress is .More { c.ready = false }
+        if !(progress is .Again) { break }
+        steps += 1
+    }
+    if c.at == c.input.len() {
+        c.input.clear()
+        c.at = 0
+    } else if c.at >= 65_536 && c.at >= c.input.len() / 2 {
+        c.input.consume(c.at)
+        c.at = 0
+    }
+    if c.at == c.input.len() && c.phase is .Head && c.frame is .None && c.message is .None {
+        c.since = .None
+    } else if c.since is .None {
+        c.since = .Some(now)
+    }
+}
+
+priv fn Conn.step_http(mut c: Conn, limits: Limits) -> Progress {
+    let phase: Phase = c.phase
+    let data: [u8] = c.input.view_range(c.at, c.input.len())
+    match phase {
+        .Head => {
+            // RFC 9112 2.2: skip empty lines before a request line.
+            if std.bytes.starts_with(data, b"\r\n") {
+                c.at += 2
+                return .Again
+            }
+            let end = std.bytes.find(data, 0, data.len(), b"\r\n\r\n")
+            if end == data.len() {
+                if data.len() <= limits.head { return .More }
+                return c.refuse(431, "")
+            }
+            if end + 4 > limits.head { return c.refuse(431, "") }
+            let head: Head = match parse_head(data[0..end]) {
+                .Ok(head) => head,
+                .Err(status) => return c.refuse(status, ""),
+            }
+            c.at += end + 4
+            c.begin(move head, limits)
+        },
+        .Sized { left } => {
+            let n = std.num.min(left, data.len())
+            if n == 0 { return .More }
+            c.body.push_bytes(data[0..n])
+            c.at += n
+            if n == left { return c.complete() }
+            c.phase = .Sized { left: left - n }
+            .Again
+        },
+        .ChunkSize => {
+            let end = std.bytes.find(data, 0, data.len(), b"\r\n")
+            if end == data.len() {
+                if data.len() <= MAX_CHUNK_LINE { return .More }
+                return c.refuse(400, "")
+            }
+            let .Some(size) = chunk_size(data[0..end]) else { return c.refuse(400, "") }
+            c.at += end + 2
+            if size > limits.body - c.body.len() { return c.refuse(413, "") }
+            c.phase = if size == 0 { .Trailer { seen: 0 } } else { .ChunkData { left: size } }
+            .Again
+        },
+        .ChunkData { left } => {
+            let n = std.num.min(left, data.len())
+            if n == 0 { return .More }
+            c.body.push_bytes(data[0..n])
+            c.at += n
+            c.phase = if n == left { .ChunkEnd } else { .ChunkData { left: left - n } }
+            .Again
+        },
+        .ChunkEnd => {
+            if data.len() < 2 { return .More }
+            if !std.bytes.starts_with(data, b"\r\n") { return c.refuse(400, "") }
+            c.at += 2
+            c.phase = .ChunkSize
+            .Again
+        },
+        .Trailer { seen } => {
+            let end = std.bytes.find(data, 0, data.len(), b"\r\n")
+            if end == data.len() {
+                if seen + data.len() <= limits.head { return .More }
+                return c.refuse(431, "")
+            }
+            c.at += end + 2
+            // Trailer fields carry nothing that these APIs use.
+            if end == 0 { return c.complete() }
+            if seen + end + 2 > limits.head { return c.refuse(431, "") }
+            c.phase = .Trailer { seen: seen + end + 2 }
+            .Again
+        },
+    }
+}
+
+/// Starts the request of `head`: an upgrade, or its body.
+priv fn Conn.begin(mut c: Conn, move head: Head, limits: Limits) -> Progress {
+    c.http11 = head.current
+    c.keep = !head.close && (head.current || head.keep_alive)
+    if c.endpoint is .Ogmios && head.current && head.websocket && head.upgrade && head.method == "GET" {
+        return c.upgrade(move head)
+    }
+    let length: u64 = head.length ?? 0
+    if length > limits.body { return c.refuse(413, "") }
+    // A client that waits for this sends its body only then.
+    if head.expect && head.current && (head.chunked || length > 0) {
+        let interim = std.bytes.Bytes.new()
+        interim.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        c.queue(move interim, "")
+    }
+    let Head { method, target, content_type, chunked, .. } = move head
+    c.method = move method
+    c.target = move target
+    c.content_type = move content_type
+    if chunked {
+        c.phase = .ChunkSize
+    } else if length > 0 {
+        c.body = Vec.with_capacity<u8>(std.num.min(length, RESERVE))
+        c.phase = .Sized { left: length }
+    } else {
+        return c.complete()
+    }
+    .Again
+}
+
+/// The opening handshake of RFC 6455 4.2. Nothing is negotiated beyond version 13.
+priv fn Conn.upgrade(mut c: Conn, move head: Head) -> Progress {
+    if head.chunked || (head.length ?? 0) > 0 { return c.refuse(400, "") }
+    if head.version != "13" { return c.refuse(426, "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n") }
+    if !valid_key(head.key) { return c.refuse(400, "") }
+    let switching = std.bytes.Bytes.new()
+    switching.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+    switching.push_str("Sec-WebSocket-Accept: ${accept_key(head.key)}\r\n\r\n")
+    c.queue(move switching, "")
+    c.websocket = true
+    c.upgraded = true
+    c.target = head.target.clone()
+    .Again
+}
+
+/// A whole request. The server itself answers preflights and methods other than GET and POST.
+priv fn Conn.complete(mut c: Conn) -> Progress {
+    c.phase = .Head
+    c.since = .None
+    if c.method == "OPTIONS" {
+        return c.answer(200, "", "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, project_id\r\nAccess-Control-Max-Age: 86400\r\n")
+    }
+    if c.method != "GET" && c.method != "POST" {
+        // A reply to HEAD has no content.
+        let text: str = if c.method == "HEAD" { "" } else { "405 Method Not Allowed\n" }
+        return c.answer(405, text, "Allow: GET, POST, OPTIONS\r\n")
+    }
+    c.request = .Some(apitypes.Request {
+        id: c.id,
+        endpoint: c.endpoint,
+        method: std.mem.replace<str>(mut c.method, ""),
+        target: std.mem.replace<str>(mut c.target, ""),
+        content_type: std.mem.replace<str>(mut c.content_type, ""),
+        body: std.mem.replace<Vec<u8>>(mut c.body, []),
+    })
+    .Done
+}
+
+priv fn Conn.answer(mut c: Conn, status: u16, body: str, extra: str) -> Progress {
+    c.body = []
+    let content_type: str = if body.is_empty() { "" } else { "text/plain; charset=utf-8" }
+    c.reply_http(status, content_type, extra, body.clone())
+    if c.keep { .Again } else { .Done }
+}
+
+/// The `Connection` line of a reply.
+priv fn Conn.connection(c: Conn) -> str {
+    if !c.keep {
+        "Connection: close\r\n"
+    } else if !c.http11 {
+        "Connection: keep-alive\r\n"
+    } else {
+        ""
+    }
+}
+
+/// Queues an HTTP reply to the current request. Without keep-alive the connection closes after it.
+fn Conn.reply_http(mut c: Conn, status: u16, content_type: str, extra: str, move body: str) {
+    let content: str = if status >= 200 && status != 204 { body } else { "" }
+    let head = std.bytes.Bytes.new()
+    reply_head(status, content_type, .Some(content.len()), c.connection(), extra, mut head)
+    c.queue(move head, move content)
+    if !c.keep { c.closing = .Flush }
+}
+
+/// Refuses the request with `status` and closes: where it ends is unknown or past the limits.
+fn Conn.refuse(mut c: Conn, status: u16, extra: str) -> Progress {
+    c.discard_input()
+    c.keep = false
+    c.reply_http(status, "text/plain; charset=utf-8", extra, "$status ${reason(status)}\n")
+    c.closing = .Linger { since: .None }
+    .Done
+}
+
+/// Drops the unread input and the request in progress.
+priv fn Conn.discard_input(mut c: Conn) {
+    c.input.clear()
+    c.at = 0
+    c.ready = false
+    c.since = .None
+    c.phase = .Head
+    c.body = []
+    c.frame = .None
+    c.message = .None
+    c.request = .None
+}
+
+priv fn Conn.step_websocket(mut c: Conn, limits: Limits) -> Progress {
+    let current: Option<Frame> = c.frame
+    let .Some(frame) = current else { return c.frame_header(limits) }
+    let data: [u8] = c.input.view_range(c.at, c.input.len())
+    let n = std.num.min(frame.left, data.len())
+    if n == 0 && frame.left > 0 { return .More }
+    for i in 0..n {
+        c.body.push(data[i] ^ frame.mask[(frame.done + i) & 3])
+    }
+    c.at += n
+    if n < frame.left {
+        c.frame = .Some(Frame { fin: frame.fin, left: frame.left - n, mask: frame.mask, done: frame.done + n })
+        return .Again
+    }
+    c.frame = .None
+    if !frame.fin { return .Again }
+    c.message_done()
+}
+
+/// Reads the header of the next client frame (RFC 6455 5.2). A control frame is taken whole.
+priv fn Conn.frame_header(mut c: Conn, limits: Limits) -> Progress {
+    let data: [u8] = c.input.view_range(c.at, c.input.len())
+    if data.len() < 2 { return .More }
+    let first = data[0]
+    let second = data[1]
+    // No extension is negotiated, so no reserved bit may be set; a client always masks.
+    if first & 0x70 != 0 || second & 0x80 == 0 { return c.fail_websocket(1002) }
+    let opcode = first & 0x0F
+    let fin = first & 0x80 != 0
+    let short = (second & 0x7F).to_u64()
+    let extended: u64 = if short == 126 { 2 } else if short == 127 { 8 } else { 0 }
+    let header: u64 = 2 + extended + 4
+    if data.len() < header { return .More }
+    let length: u64 = if extended == 0 { short } else { big_endian(data[2..2 + extended]) }
+    let at: u64 = 2 + extended
+    let mask: [u8; 4] = [data[at], data[at + 1], data[at + 2], data[at + 3]]
+    if opcode >= 8 {
+        if !fin || length > 125 || opcode > 10 { return c.fail_websocket(1002) }
+        if data.len() < header + length { return .More }
+        let payload: Vec<u8> = []
+        for i in 0..length { payload.push(data[header + i] ^ mask[i & 3]) }
+        c.at += header + length
+        // A control frame between messages is whole: the request timer starts anew.
+        if c.message is .None { c.since = .None }
+        return c.control(opcode, payload)
+    }
+    let text: Option<bool> = match (opcode, c.message) {
+        (0, .Some(text)) => .Some(text),
+        (1, .None) => .Some(true),
+        (2, .None) => .Some(false),
+        _ => .None,
+    }
+    let .Some(text) = text else { return c.fail_websocket(1002) }
+    if length > limits.body - c.body.len() { return c.fail_websocket(1009) }
+    c.message = .Some(text)
+    c.frame = .Some(Frame { fin, left: length, mask })
+    c.at += header
+    .Again
+}
+
+priv fn Conn.message_done(mut c: Conn) -> Progress {
+    // RFC 6455 8.1: a text message that is not UTF-8 fails the connection.
+    if c.message is .Some(text) && text && (try std.bytes.validate_utf8(c.body)) is .Err(_) {
+        return c.fail_websocket(1007)
+    }
+    c.message = .None
+    c.since = .None
+    c.request = .Some(apitypes.Request {
+        id: c.id,
+        endpoint: c.endpoint,
+        method: "GET",
+        target: c.target.clone(),
+        content_type: "application/json",
+        body: std.mem.replace<Vec<u8>>(mut c.body, []),
+        websocket: true,
+    })
+    .Done
+}
+
+/// Close, ping and pong (RFC 6455 5.5).
+priv fn Conn.control(mut c: Conn, opcode: u8, payload: [u8]) -> Progress {
+    match opcode {
+        8 => c.close_received(payload),
+        9 => {
+            // Of several pings that wait, only the latest needs a pong (RFC 6455 5.5.3).
+            if c.pong && c.out.pop_back() is .Some(old) { c.queued -= old.head.len() }
+            c.send_frame(10, payload)
+            c.pong = true
+            .Again
+        },
+        _ => .Again,
+    }
+}
+
+/// The client's close: echo its code and close.
+priv fn Conn.close_received(mut c: Conn, payload: [u8]) -> Progress {
+    if payload.len() == 1 { return c.fail_websocket(1002) }
+    if payload.len() >= 2 {
+        if !close_code(big_endian(payload[0..2])) { return c.fail_websocket(1002) }
+        if (try std.bytes.validate_utf8(payload[2..payload.len()])) is .Err(_) { return c.fail_websocket(1007) }
+    }
+    c.discard_input()
+    c.drop_unsent()
+    c.send_frame(8, payload[0..std.num.min(2, payload.len())])
+    c.closing = .Flush
+    .Done
+}
+
+/// Fails the connection for a violation (RFC 6455 7.1.7).
+fn Conn.fail_websocket(mut c: Conn, code: u16) -> Progress {
+    c.discard_input()
+    c.drop_unsent()
+    c.send_close(code)
+    c.closing = .Linger { since: .None }
+    .Done
+}
+
+fn Conn.send_close(mut c: Conn, code: u16) {
+    let payload: [u8; 2] = [(code >> 8).to_u8(), code.to_u8()]
+    c.send_frame(8, payload)
+}
+
+fn Conn.send_frame(mut c: Conn, opcode: u8, payload: [u8]) {
+    let frame = std.bytes.Bytes.with_capacity(payload.len() + 10)
+    frame_head(0x80 | opcode, payload.len(), mut frame)
+    frame.push_bytes(payload)
+    c.queue(move frame, "")
+}
+
+/// Queues `body` as one text message, without a copy of it. Behind an open stream, it waits.
+fn Conn.send_message(mut c: Conn, move body: str) {
+    if c.stream {
+        c.held_bytes += body.len()
+        c.held.push_back(body)
+        return
+    }
+    let head = std.bytes.Bytes.with_capacity(10)
+    frame_head(0x81, body.len(), mut head)
+    c.queued += head.len() + body.len()
+    c.pong = false
+    c.out.push_back(Output { head, body, message: true })
+}
+
+priv fn Conn.queue(mut c: Conn, move head: std.bytes.Bytes, move body: str) {
+    c.queued += head.len() + body.len()
+    c.pong = false
+    c.out.push_back(Output { head, body })
+}
+
+/// Starts a reply that comes in parts: chunked for HTTP/1.1, one fragmented text message on a
+/// WebSocket. HTTP/1.0 has no chunks, and a body that ends with the connection would make a failed
+/// stream look whole: such a client gets 505 instead, and `false`.
+fn Conn.start_stream(mut c: Conn, status: u16, content_type: str) -> bool {
+    if !c.websocket && !c.http11 {
+        let _ = c.refuse(505, "")
+        return false
+    }
+    c.stream = true
+    c.fragmented = false
+    if !c.websocket {
+        let head = std.bytes.Bytes.new()
+        reply_head(status, content_type, .None, c.connection(), "Transfer-Encoding: chunked\r\n", mut head)
+        c.queue(move head, "")
+    }
+    true
+}
+
+/// Adds `part` to the open stream.
+fn Conn.append_part(mut c: Conn, move part: str) {
+    if c.part.is_empty() && part.len() >= PART {
+        c.emit(part, false)
+    } else {
+        c.part.push(part)
+        if c.part.len() >= PART { c.emit(std.mem.replace<str>(mut c.part, ""), false) }
+    }
+}
+
+/// One chunk, or one fragment; `last` ends the WebSocket message.
+priv fn Conn.emit(mut c: Conn, move part: str, last: bool) {
+    if c.websocket {
+        let opcode: u8 = if c.fragmented { 0 } else { 1 }
+        let head = std.bytes.Bytes.with_capacity(10)
+        frame_head(if last { 0x80 | opcode } else { opcode }, part.len(), mut head)
+        c.queued += head.len() + part.len()
+        c.pong = false
+        c.out.push_back(Output { head, body: part, message: true })
+        c.fragmented = true
+    } else if !part.is_empty() {
+        let size = std.bytes.Bytes.new()
+        size.push_hex(part.len(), 0, .Lower)
+        size.push_str("\r\n")
+        c.queue(move size, part)
+        let end = std.bytes.Bytes.new()
+        end.push_str("\r\n")
+        c.queue(move end, "")
+    }
+}
+
+/// Ends the open stream. WebSocket replies held for it follow.
+fn Conn.finish_stream(mut c: Conn) {
+    let part: str = std.mem.replace<str>(mut c.part, "")
+    c.stream = false
+    if c.websocket {
+        // Nothing streamed is, as an empty reply, no message.
+        if c.fragmented || !part.is_empty() { c.emit(part, true) }
+        while true {
+            let .Some(held) = c.held.pop_front() else { break }
+            c.send_message(held)
+        }
+        c.held_bytes = 0
+    } else {
+        c.emit(part, false)
+        let last = std.bytes.Bytes.new()
+        last.push_str("0\r\n\r\n")
+        c.queue(move last, "")
+        if !c.keep { c.closing = .Flush }
+    }
+}
+
+/// Drops the messages that no byte of went out, and an open stream. A partly sent message must be
+/// finished first.
+fn Conn.drop_unsent(mut c: Conn) {
+    c.stream = false
+    c.part = ""
+    c.held.clear()
+    c.held_bytes = 0
+    let kept = std.VecDeque.new<Output>()
+    let partial: bool = c.sent > 0
+    c.queued = 0
+    while true {
+        let .Some(item) = c.out.pop_front() else { break }
+        if item.message && !partial { continue }
+        partial = false
+        c.queued += item.head.len() + item.body.len()
+        kept.push_back(move item)
+    }
+    c.queued -= c.sent
+    c.out = move kept
+}

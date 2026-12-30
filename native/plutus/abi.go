@@ -6,8 +6,9 @@ package main
 /*
 #include "marrow_plutus.h"
 
-// The loader calls this export with the public signature; the compiler checks it.
+// The loader calls these exports with the public signatures; the compiler checks them.
 extern __typeof__(marrow_plutus_eval) marrow_plutus_go_eval;
+extern __typeof__(marrow_plutus_well_formed) marrow_plutus_go_well_formed;
 */
 import "C"
 
@@ -28,6 +29,26 @@ const (
 	statusMalformedInput  int32 = C.MARROW_PLUTUS_MALFORMED_INPUT
 	statusEngineFault     int32 = C.MARROW_PLUTUS_ENGINE_FAULT
 )
+
+// Script check results, defined once in marrow_plutus.h.
+const (
+	scriptWellFormed int32 = C.MARROW_PLUTUS_WELL_FORMED
+	scriptMalformed  int32 = C.MARROW_PLUTUS_MALFORMED_SCRIPT
+	scriptUndecided  int32 = C.MARROW_PLUTUS_UNDECIDED
+)
+
+//export marrow_plutus_go_well_formed
+func marrow_plutus_go_well_formed(
+	language C.uint32_t,
+	protocolMajor C.uint64_t,
+	program *C.marrow_plutus_byte, programLen C.size_t,
+) C.int32_t {
+	programBytes, ok := copyBytes(program, programLen)
+	if !ok {
+		return C.int32_t(scriptUndecided)
+	}
+	return C.int32_t(wellFormed(uint32(language), uint64(protocolMajor), programBytes))
+}
 
 //export marrow_plutus_go_eval
 func marrow_plutus_go_eval(

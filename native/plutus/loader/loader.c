@@ -15,6 +15,7 @@
 #include "marrow_plutus.h"
 
 static __typeof__(&marrow_plutus_eval) go_eval;
+static __typeof__(&marrow_plutus_well_formed) go_well_formed;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
 static void load(void) {
@@ -23,8 +24,10 @@ static void load(void) {
     void *library = dlopen("libmarrow_plutus_go.so", RTLD_NOW | RTLD_LOCAL);
     if (library != NULL) {
         go_eval = (__typeof__(go_eval))dlsym(library, "marrow_plutus_go_eval");
+        go_well_formed =
+            (__typeof__(go_well_formed))dlsym(library, "marrow_plutus_go_well_formed");
     }
-    if (go_eval == NULL) {
+    if (go_eval == NULL || go_well_formed == NULL) {
         fprintf(stderr, "marrow_plutus: cannot load the evaluator: %s\n", dlerror());
     }
 }
@@ -51,4 +54,16 @@ int32_t marrow_plutus_eval(
     }
     return go_eval(language, protocol_major, program, program_len, arguments, arguments_len,
                    costs, costs_len, cpu, memory, timeout_ms, used_cpu, used_memory);
+}
+
+int32_t marrow_plutus_well_formed(
+    uint32_t language,
+    uint64_t protocol_major,
+    const uint8_t *program, size_t program_len)
+{
+    pthread_once(&once, load);
+    if (go_well_formed == NULL) {
+        return MARROW_PLUTUS_UNDECIDED;
+    }
+    return go_well_formed(language, protocol_major, program, program_len);
 }

@@ -9,6 +9,7 @@ package main
 #include "marrow_plutus.h"
 
 extern __typeof__(marrow_plutus_eval) marrow_plutus_go_eval;
+extern __typeof__(marrow_plutus_well_formed) marrow_plutus_go_well_formed;
 */
 import "C"
 
@@ -27,9 +28,28 @@ func marrow_plutus_go_eval(
 			status = C.MARROW_PLUTUS_ENGINE_FAULT
 		}
 	}()
+	fault()
+	return C.MARROW_PLUTUS_OK
+}
+
+//export marrow_plutus_go_well_formed
+func marrow_plutus_go_well_formed(
+	language C.uint32_t,
+	protocolMajor C.uint64_t,
+	program *C.marrow_plutus_byte, programLen C.size_t,
+) (status C.int32_t) {
+	defer func() {
+		if recover() != nil {
+			status = C.MARROW_PLUTUS_UNDECIDED
+		}
+	}()
+	fault()
+	return C.MARROW_PLUTUS_WELL_FORMED
+}
+
+func fault() {
 	var missing *int
 	println(*missing)
-	return C.MARROW_PLUTUS_OK
 }
 
 func main() {}

@@ -4,8 +4,9 @@
 usage: LD_LIBRARY_PATH=pkg/plutus/lib:$LD_LIBRARY_PATH python3 tests/plutus.py BINARY
 
 Run from the repository root. The harness checks each printed result itself, then
-changes one reference unit in a copy of the vectors: the executable must report
-exactly that run and exit 1, so its own exit status is meaningful on its own.
+changes one reference unit and one reference verdict in a copy of the vectors: the
+executable must report exactly those two and exit 1, so its own exit status is
+meaningful on its own.
 """
 
 import json
@@ -49,36 +50,50 @@ def evaluate(binary, path, status):
     return [json.loads(line) for line in proc.stdout.splitlines()]
 
 
+def verdict_mismatch(check, result):
+    """Why an admission verdict differs from the reference, or None."""
+    want = (check["script"], check["protocol_major"], check["status"])
+    got = (result["script"], result["protocol_major"], result["status"])
+    return None if got == want else f"got {got}, want {want}"
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
     vectors = json.loads(VECTORS.read_text())
-    runs = vectors["runs"]
+    runs, checks = vectors["runs"], vectors["checks"]
     results = evaluate(sys.argv[1], VECTORS, 0)
-    if len(results) != len(runs):
-        raise SystemExit(f"plutus: {len(results)} results for {len(runs)} runs")
+    if len(results) != len(runs) + len(checks):
+        raise SystemExit(f"plutus: {len(results)} results for {len(runs)} runs "
+                         f"and {len(checks)} checks")
     failures = [
         f"{run['script']} cpu={run['cpu']} memory={run['memory']}: {reason}"
         for run, result in zip(runs, results)
         if (reason := mismatch(run, result))
+    ]
+    failures += [
+        f"{check['script']} protocol {check['protocol_major']}: {reason}"
+        for check, result in zip(checks, results[len(runs):])
+        if (reason := verdict_mismatch(check, result))
     ]
     if failures:
         raise SystemExit("\n".join(failures))
 
     changed = next(i for i, run in enumerate(runs) if run["used"])
     runs[changed]["used"][1] += 1
+    checks[0]["status"] = "ScriptCheck.Undecided"
     with tempfile.NamedTemporaryFile("w", suffix=".json") as copy:
         json.dump(vectors, copy)
         copy.flush()
         reported = [i for i, result in enumerate(evaluate(sys.argv[1], copy.name, 1))
                     if not result["matches"]]
-    if reported != [changed]:
-        raise SystemExit(f"plutus: a changed reference was reported at runs {reported}, "
-                         f"want [{changed}]")
+    if reported != [changed, len(runs)]:
+        raise SystemExit(f"plutus: changed references were reported at results {reported}, "
+                         f"want [{changed}, {len(runs)}]")
 
-    basis = Counter(run["basis"] for run in runs)
-    print(f"plutus: {len(runs)} runs of {len(vectors['scripts'])} scripts match "
-          f"({basis['node']} node-recorded, {basis['derived']} derived, "
+    basis = Counter(entry["basis"] for entry in runs + checks)
+    print(f"plutus: {len(runs)} runs and {len(checks)} checks of {len(vectors['scripts'])} "
+          f"scripts match ({basis['node']} node-recorded, {basis['derived']} derived, "
           f"{basis['contract']} contract)")
 
 

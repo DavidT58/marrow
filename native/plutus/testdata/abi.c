@@ -66,6 +66,10 @@ static int fault_check(void) {
         int32_t status = eval(unit_program, sizeof unit_program, sizeof costs, 10, 1000, &cpu, &memory);
         expect("go fault", status, MARROW_PLUTUS_ENGINE_FAULT, cpu, memory, 0);
     }
+    if (marrow_plutus_well_formed(3, 11, unit_program, sizeof unit_program) != MARROW_PLUTUS_UNDECIDED) {
+        fputs("go fault in the script check: not undecided\n", stderr);
+        failures++;
+    }
     if (failures) {
         return 1;
     }
@@ -93,6 +97,31 @@ int main(int argc, char **argv) {
     expect("null program", status, MARROW_PLUTUS_MALFORMED_INPUT, cpu, memory, 0);
     status = eval(unit_program, sizeof unit_program, sizeof costs, 10, 1000, NULL, &memory);
     expect("null out", status, MARROW_PLUTUS_MALFORMED_INPUT, 0, 0, 0);
+
+    /* (program 1.1.0 (con unit ())) without its filler bits is truncated. */
+    const struct {
+        const char *name;
+        uint64_t protocol_major;
+        const uint8_t *program;
+        size_t program_len;
+        int32_t want;
+    } checks[] = {
+        {"well formed", 11, unit_program, sizeof unit_program, MARROW_PLUTUS_WELL_FORMED},
+        {"truncated", 11, unit_program, sizeof unit_program - 1, MARROW_PLUTUS_MALFORMED_SCRIPT},
+        {"empty", 11, NULL, 0, MARROW_PLUTUS_MALFORMED_SCRIPT},
+        {"null program", 11, NULL, sizeof unit_program, MARROW_PLUTUS_UNDECIDED},
+        {"unknown protocol", 12, unit_program, sizeof unit_program, MARROW_PLUTUS_UNDECIDED},
+        {"64-bit protocol", UINT64_C(0x10000000b), unit_program, sizeof unit_program,
+         MARROW_PLUTUS_UNDECIDED},
+    };
+    for (size_t i = 0; i < sizeof checks / sizeof checks[0]; i++) {
+        int32_t got = marrow_plutus_well_formed(3, checks[i].protocol_major, checks[i].program,
+                                                checks[i].program_len);
+        if (got != checks[i].want) {
+            fprintf(stderr, "%s: script check %d, want %d\n", checks[i].name, got, checks[i].want);
+            failures++;
+        }
+    }
 
     /* Calls from threads that Go did not create, at the same time. */
     pthread_t threads[4];

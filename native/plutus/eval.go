@@ -15,9 +15,10 @@ import (
 	"github.com/blinklabs-io/plutigo/syn"
 )
 
-// maxProtocolMajor is the newest protocol version the pinned plutigo knows.
-// A newer one is refused: the older rules could give a wrong verdict.
-const maxProtocolMajor = uint32(builtin.DijkstraProtoVersion)
+// maxProtocolMajor is the newest protocol version whose rules this library
+// matches. A newer one is refused: at protocol 12 the pinned plutigo admits
+// builtins that the reference has not released.
+const maxProtocolMajor = uint32(builtin.VanRossemProtoVersion)
 
 // ledgerLanguages maps the ABI language numbers 1..3.
 var ledgerLanguages = [...]lang.LanguageVersion{
@@ -77,10 +78,13 @@ func evaluate(req request) (res verdict) {
 	version := ledgerLanguages[req.language-1]
 	programContext := syn.ProgramContext{LedgerLanguage: version, ProtocolMajor: uint(req.protocolMajor)}
 	// Decoding applies the ledger's phase-1 rules: the language and every
-	// builtin must exist at this protocol version, and constants and
-	// constructor fields have the ledger's size limits.
+	// builtin must exist at this protocol version. See wellFormed for the
+	// decoder limits that must not become a verdict.
 	program, err := cek.PrepareProgram(req.program, programContext)
 	if err != nil {
+		if undecidable(err, uint64(req.protocolMajor)) {
+			return verdict{status: statusEngineFault}
+		}
 		return verdict{status: statusMalformedInput}
 	}
 	// The ledger checks the UPLC version at execution time: phase 2.

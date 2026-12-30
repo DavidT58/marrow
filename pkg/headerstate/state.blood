@@ -1,0 +1,368 @@
+namespace headerstate
+
+// The reference `HeaderState` from Shelley on (ouroboros-consensus 88ae3dbc, `HeaderValidation`):
+// the annotated tip and the chain-dependent state of TPraos or Praos. The checks follow
+// `validateHeader`: the envelope (`consensus.check_link` and `check_limits`), then
+// `updateChainDepState`: the overlay schedule or the stake distribution names the expected issuer,
+// `headers` checks its signatures, `leader` the threshold, and the counter must not go back.
+
+/// A header state: the tip, nonces and certificate counters after some header of one branch. Only
+/// [[State.apply]] and [[State.revert]] change it.
+pub struct State {
+    priv tip: Option<consensus.Link>
+    priv nonces: nonces.State
+    priv counters: consensus.Counters
+}
+
+/// The state before the first Shelley header. `nonce` is the initial nonce (the hash of the Shelley
+/// genesis file), `tip` the last Byron block and `epoch` its epoch; `.None` and 0 when the chain
+/// starts in Shelley.
+pub fn State.start(nonce: [u8; 32], move tip: Option<consensus.Link>, epoch: u64) -> State {
+    State { tip, nonces: nonces.State.initial(nonce, epoch), counters: consensus.Counters.new() }
+}
+
+/// A state from stored parts, those of [[State.tip]], [[State.nonces]] and [[State.counters]].
+pub fn State.restore(move tip: Option<consensus.Link>, move nonces: nonces.State, move counters: consensus.Counters) -> State {
+    State { tip, nonces, counters }
+}
+
+/// The header that the state is after, or the last Byron block before the first one.
+pub fn State.tip(s: State) -> view Option<consensus.Link> from { s } { s.tip }
+
+pub fn State.point(s: State) -> wire.Point {
+    match s.tip {
+        .Some(link) => .At { slot: link.slot, hash: link.hash },
+        .None => .Origin,
+    }
+}
+
+pub fn State.nonces(s: State) -> view nonces.State from { s } { s.nonces }
+
+pub fn State.counters(s: State) -> view consensus.Counters from { s } { s.counters }
+
+/// Why a header is refused. The state stays as it was.
+@derive(Eq, Show)
+pub enum Refusal {
+    /// Not a header of the view's era.
+    Malformed { at: u64, what: str }
+    /// The view does not fit: a Byron era, an epoch before the state's, a slot outside the epoch,
+    /// or impossible ledger values (d above 0 without genesis delegations, d or a stake share not
+    /// in [0, 1]).
+    WrongView
+    /// The header does not extend the tip.
+    Link { error: consensus.EnvelopeError }
+    /// Its version or size is above the limits.
+    Limits { error: consensus.LimitError }
+    /// A TPraos overlay slot that no block may use.
+    InactiveSlot
+    /// The issuer is not in the stake distribution.
+    UnknownPool { pool: [u8; 28] }
+    /// Identity, operational certificate, KES or VRF.
+    Header { refusal: headers.Refusal }
+    /// The issue number of the operational certificate.
+    Counter { error: consensus.CounterError }
+    /// The leader VRF value is above the threshold of the issuer's stake share.
+    NotLeader
+}
+
+/// Who may lead the header's slot.
+@derive(Copy)
+pub enum Leader {
+    /// An overlay slot: the delegate of this genesis key. No threshold applies.
+    Genesis { genesis_key: [u8; 28] }
+    /// A stake pool that passed the threshold with this share of the active stake.
+    Pool { stake: headers.Ratio }
+}
+
+/// A header that passed every check, with what the ledger, the body checks and chain selection
+/// need.
+pub struct Verified {
+    pub link: consensus.Link
+    /// BLAKE2b-224 of the issuer's cold key.
+    pub pool: [u8; 28]
+    pub leader: Leader
+    pub protocol_major: u64
+    pub protocol_minor: u64
+    pub body_size: u64
+    pub body_hash: [u8; 32]
+    /// For `consensus.prefer`.
+    pub tip: consensus.PraosTip
+}
+
+/// What one [[State.apply]] changed.
+pub struct Delta {
+    /// The point that the header moved the state to.
+    pub point: wire.Point
+    /// The tip, nonces and counter change before it.
+    pub tip: Option<consensus.Link>
+    pub nonces: nonces.State
+    pub counter: consensus.CounterDelta
+}
+
+pub struct Applied {
+    pub header: Verified
+    pub delta: Delta
+}
+
+@derive(Copy, Eq, Show)
+pub enum RevertError {
+    /// The delta is not the last change of this state.
+    NotNewest
+}
+
+/// The nonces that a header of `view`'s epoch is checked against (reference `tickChainDepState`),
+/// for the ledger before the first block of an epoch.
+pub fn State.tick(s: State, view: View, params: Params) -> nonces.State
+    needs { headers.Native } fails { Refusal, headers.NativeFault }
+{
+    let protocol: nonces.Protocol = if praos(view.kind)? { .Praos } else { .TPraos }
+    if view.epoch < s.nonces.epoch { fail .WrongView }
+    s.nonces.tick(protocol, context(view, params))?
+}
+
+/// Checks `header` on top of this state against `view`, which must be of the header's epoch, then
+/// moves the state to it. A refused header or a local fault leaves the state as it was. The caller
+/// keeps the rest of the block's checks: its era tag is `view.kind`, checkpoints, the body, and
+/// `consensus.check_body_version` when the ledger applies it.
+pub fn State.apply(mut s: State, header: [u8], view: View, params: Params) -> Applied
+    needs { headers.Native } fails { Refusal, headers.NativeFault }
+{
+    let checked = s.check(header, view, params)?
+    // The counter change is the last check: from here on nothing fails.
+    let Checked { verified, nonces: next, issuer, issue_number } = checked
+    let counter = try { s.counters.apply(view.kind, issuer, issue_number)? } catch {
+        error => fail Refusal.Counter { error },
+    }
+    let point = wire.Point.At { slot: verified.link.slot, hash: verified.link.hash }
+    let delta = Delta {
+        point,
+        tip: std.mem.replace(mut s.tip, .Some(verified.link.clone())),
+        nonces: std.mem.replace(mut s.nonces, next),
+        counter,
+    }
+    Applied { header: verified, delta }
+}
+
+/// Takes back the last applied header; revert deltas in the reverse order of their headers.
+pub fn State.revert(mut s: State, move delta: Delta) fails { RevertError } {
+    if s.point() != delta.point { fail .NotNewest }
+    let Delta { point: _, tip, nonces, counter } = delta
+    try { s.counters.revert(counter)? } catch { _ => fail RevertError.NotNewest }
+    s.tip = tip
+    s.nonces = nonces
+}
+
+/// A header that passed every check but the counter, and what applying it changes.
+priv struct Checked {
+    verified: Verified
+    nonces: nonces.State
+    issuer: consensus.Issuer
+    issue_number: u64
+}
+
+/// The fields that TPraos and Praos headers share, plus the VRF output that feeds the nonce.
+priv struct Parsed {
+    header: headers.Header
+    nonce_output: [u8; 64]
+}
+
+priv fn parse(praos: bool, data: [u8]) -> Parsed fails { Refusal } {
+    try {
+        if praos {
+            let header = headers.parse(data)?
+            let nonce_output = header.vrf_output
+            Parsed { header, nonce_output }
+        } else {
+            let headers.TPraosHeader { header, nonce_vrf_output, nonce_vrf_proof: _ } = headers.parse_tpraos(data)?
+            Parsed { header, nonce_output: nonce_vrf_output }
+        }
+    } catch {
+        headers.Malformed { at, what } => fail Refusal.Malformed { at, what },
+    }
+}
+
+priv fn State.check(s: State, data: [u8], view: View, params: Params) -> Checked
+    needs { headers.Native } fails { Refusal, headers.NativeFault }
+{
+    let is_praos = praos(view.kind)?
+    let Parsed { header, nonce_output } = parse(is_praos, data)?
+    let slot = header.slot
+    if view.epoch < s.nonces.epoch || slot < view.first_slot || slot >= view.next_first_slot { fail .WrongView }
+    if s.nonces.slot is .Some(last) && slot <= last {
+        fail .Link { error: .EarlySlot { minimum: last + 1, found: slot } }
+    }
+
+    let hash: [u8; 32] = [0; 32]
+    headers.blake2b(data, mut hash)?
+    let link = consensus.Link { kind: view.kind, slot, number: header.block_number, hash, previous: header.prev_hash }
+    // Only boundary blocks read the Byron epoch length, and no checkpoint applies here.
+    try { consensus.check_link(s.tip, link, 1, .None)? } catch {
+        error => fail Refusal.Link { error },
+    }
+    let declared = consensus.Declared {
+        protocol_major: header.protocol_major,
+        header_size: data.len(),
+        body_size: header.body_size,
+    }
+    let limits = consensus.ViewLimits {
+        protocol_major: view.protocol_major,
+        max_header_size: view.max_header_size,
+        max_body_size: view.max_body_size,
+    }
+    try { consensus.check_limits(view.kind, declared, limits, params.node)? } catch {
+        error => fail Refusal.Limits { error },
+    }
+
+    let pool: [u8; 28] = [0; 28]
+    headers.blake2b(header.issuer_vkey, mut pool)?
+    let (expected, leading) = if is_praos {
+        pool_issuer(view, pool)?
+    } else {
+        tpraos_issuer(view, params, slot, pool)?
+    }
+
+    let protocol: nonces.Protocol = if is_praos { .Praos } else { .TPraos }
+    let ticked = s.nonces.tick(protocol, context(view, params))?
+    let epoch_nonce: [u8; 32] = match ticked.epoch_nonce {
+        .Hash { bytes } => bytes,
+        // Every state starts from the hash of a genesis file.
+        .Neutral => [0; 32],
+    }
+    let public = headers.Context {
+        epoch_nonce,
+        slots_per_kes_period: params.slots_per_kes_period,
+        max_kes_evolutions: params.max_kes_evolutions,
+        pool_id: expected.pool_id,
+        vrf_key_hash: expected.vrf_key_hash,
+    }
+    verify_signatures(is_praos, data, public)?
+    if leading is .Pool { stake } {
+        let protocol: leader.Protocol = if is_praos { .Praos } else { .TPraos }
+        let eligible = try { leader.eligible(protocol, header.vrf_output, stake, params.threshold)? } catch {
+            headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+            // Only a stake share outside [0, 1].
+            _ => fail Refusal.WrongView,
+        }
+        if !eligible { fail .NotLeader }
+    }
+
+    let protocol: nonces.Protocol = if is_praos { .Praos } else { .TPraos }
+    let input = nonces.HeaderInput { protocol, slot, prev_hash: header.prev_hash, vrf_output: nonce_output }
+    let next = ticked.apply(input, context(view, params))?
+
+    let issuer = consensus.Issuer {
+        pool,
+        in_stake: find_pool(view.pools, pool).is_some(),
+        genesis_delegate: is_genesis_delegate(view.genesis, pool),
+    }
+    let tip = consensus.PraosTip {
+        number: header.block_number,
+        slot,
+        issuer: header.issuer_vkey,
+        issue_number: header.opcert_counter,
+        vrf: header.vrf_output,
+        conway: view.kind == .Conway,
+    }
+    let verified = Verified {
+        link,
+        pool,
+        leader: leading,
+        protocol_major: header.protocol_major,
+        protocol_minor: header.protocol_minor,
+        body_size: header.body_size,
+        body_hash: header.body_hash,
+        tip,
+    }
+    Checked { verified, nonces: next, issuer, issue_number: header.opcert_counter }
+}
+
+priv fn praos(kind: consensus.Kind) -> bool fails { Refusal } {
+    match kind {
+        .Shelley | .Allegra | .Mary | .Alonzo => false,
+        .Babbage | .Conway => true,
+        .Boundary | .Byron => fail .WrongView,
+    }
+}
+
+priv fn context(view: View, params: Params) -> nonces.Context {
+    let freeze_window = if view.kind == .Conway {
+        nonces.randomness_window(params.security_param, params.active_slots)
+    } else {
+        nonces.stability_window(params.security_param, params.active_slots)
+    }
+    nonces.Context {
+        epoch: view.epoch,
+        next_epoch_first_slot: view.next_first_slot,
+        freeze_window,
+        extra_entropy: view.extra_entropy,
+    }
+}
+
+/// The cold key and VRF key that the header must have.
+@derive(Copy)
+priv struct Expected {
+    pool_id: [u8; 28]
+    vrf_key_hash: [u8; 32]
+}
+
+priv fn pool_issuer(view: View, pool: [u8; 28]) -> (Expected, Leader) fails { Refusal } {
+    let .Some(at) = find_pool(view.pools, pool) else { fail .UnknownPool { pool } }
+    (Expected { pool_id: pool, vrf_key_hash: view.pools[at].vrf_key_hash }, .Pool { stake: view.pools[at].stake })
+}
+
+/// The position of pool `id` in a distribution in ascending order.
+priv fn find_pool(pools: Vec<Pool>, id: [u8; 28]) -> Option<u64> {
+    let at = std.slice.partition_point(pools) { p => std.bytes.cmp(p.id, id) is .Less }
+    if at < pools.len() && pools[at].id == id { .Some(at) } else { .None }
+}
+
+/// The reference's `OVERLAY` rule: an overlay slot names a genesis delegate, or nobody.
+priv fn tpraos_issuer(view: View, params: Params, slot: u64, pool: [u8; 28]) -> (Expected, Leader) fails { Refusal } {
+    let d = view.decentralisation
+    if d.den == 0 || d.num > d.den || (d.num != 0 && view.genesis.is_empty()) { fail .WrongView }
+    match headers.overlay_slot(slot, view.first_slot, d, params.active_slots, view.genesis.len()) {
+        .Pool => pool_issuer(view, pool)?,
+        .Inactive => fail .InactiveSlot,
+        .Genesis { index } => {
+            let at = delegation(view.genesis, index)?
+            let expected = Expected { pool_id: view.genesis[at].delegate, vrf_key_hash: view.genesis[at].vrf_key_hash }
+            (expected, .Genesis { genesis_key: view.genesis[at].genesis_key })
+        },
+    }
+}
+
+/// The position of the delegation of the genesis key at `index` in ascending key order
+/// (`Set.elemAt`).
+priv fn delegation(genesis: Vec<GenesisDelegate>, index: u64) -> u64 fails { Refusal } {
+    for at in 0..genesis.len() {
+        let below: u64 = 0
+        for other in genesis {
+            if std.bytes.cmp(other.genesis_key, genesis[at].genesis_key) is .Less { below += 1 }
+        }
+        if below == index { return at }
+    }
+    fail .WrongView
+}
+
+priv fn is_genesis_delegate(genesis: Vec<GenesisDelegate>, pool: [u8; 28]) -> bool {
+    for g in genesis {
+        if g.delegate == pool { return true }
+    }
+    false
+}
+
+priv fn verify_signatures(praos: bool, data: [u8], context: headers.Context)
+    needs { headers.Native } fails { Refusal, headers.NativeFault }
+{
+    try {
+        if praos {
+            let _ = headers.verify(data, context)?
+        } else {
+            let _ = headers.verify_tpraos(data, context)?
+        }
+    } catch {
+        headers.Malformed { at, what } => fail Refusal.Malformed { at, what },
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        refusal => fail Refusal.Header { refusal },
+    }
+}

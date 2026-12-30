@@ -49,6 +49,18 @@ pub enum Invalid {
     Header { refusal: headerstate.Refusal }
 }
 
+/// What [[Branch.prepare]] checked of one header ahead of its turn, on any thread.
+/// [[Branch.extend_prepared]] reuses a check only when it was made for the same header bytes and
+/// context (epoch nonce or delegate) and runs every other check itself, so a preparation authorizes
+/// nothing.
+pub enum Prepared {
+    /// Nothing ahead: every check runs at the header's turn.
+    Direct
+    Byron { proof: byroncert.Prepared }
+    /// Shelley to Conway.
+    Praos { proof: headerstate.Prepared }
+}
+
 /// What a branch decides about the next header of its peer.
 @derive(Eq)
 pub enum Verdict {
@@ -92,7 +104,40 @@ pub fn Branch.len(b: Branch) -> u64 { b.steps.len() }
 pub fn Branch.extend(mut b: Branch, chain: Chain, forecast: Forecast, kind: consensus.Kind, header: [u8]) -> Verdict
     needs { headers.Native } fails { headers.NativeFault }
 {
-    let (accepted, step) = try { b.judge(chain, forecast, kind, header)? } catch {
+    b.extend_prepared(chain, forecast, kind, header, .Direct)?
+}
+
+/// The signature checks of a header of `kind` at `slot` ahead of its turn, on any thread: with the
+/// Byron delegation map at `slot`, or with the epoch nonce of the branch for a slot of the epoch of
+/// its tip. `.Direct` when the branch cannot tell those yet. It does not change the branch.
+pub fn Branch.prepare(b: Branch, chain: Chain, fc: Forecast, kind: consensus.Kind, slot: u64, header: [u8]) -> Prepared
+    needs { headers.Native }
+{
+    if kind == .Boundary { return .Direct }
+    if kind == .Byron {
+        let .Some(map) = delegation_map(fc, slot) else { return .Direct }
+        return .Byron { proof: byroncert.prepare(header, chain.byron_magic, map.view_of()) }
+    }
+    // The nonce of a later epoch is not fixed before its boundary. That includes the first Shelley
+    // epoch after Byron, which the header state before the join is not in.
+    let nonces = b.state.headers.nonces()
+    // Past the era history there is no epoch to compare with.
+    let .Ok(at) = try fc.time.epoch_of(slot) else { return .Direct }
+    if at.epoch != nonces.epoch { return .Direct }
+    match nonces.epoch_nonce {
+        .Hash { bytes } => .Praos { proof: headerstate.prepare(header, kind, bytes, chain.params) },
+        .Neutral => .Direct,
+    }
+}
+
+/// [[Branch.extend]] with the checks that [[Branch.prepare]] did ahead: the same verdict and the
+/// same effects.
+pub fn Branch.extend_prepared(
+    mut b: Branch, chain: Chain, forecast: Forecast, kind: consensus.Kind, header: [u8], prepared: Prepared,
+) -> Verdict
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    let (accepted, step) = try { b.judge(chain, forecast, kind, header, prepared)? } catch {
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
         Stop.Defer { slot, wait } => return Verdict.Deferred { slot, wait },
         Stop.Refuse { reason } => return Verdict.Refused { reason },
@@ -167,7 +212,9 @@ priv enum Stop {
 
 /// Every check of the next header, the protocol last: from its success on nothing fails, so a
 /// refused or deferred header leaves the branch as it was.
-priv fn Branch.judge(mut b: Branch, chain: Chain, forecast: Forecast, kind: consensus.Kind, header: [u8]) -> (density.Header, Step)
+priv fn Branch.judge(
+    mut b: Branch, chain: Chain, forecast: Forecast, kind: consensus.Kind, header: [u8], prepared: Prepared,
+) -> (density.Header, Step)
     needs { headers.Native } fails { Stop, headers.NativeFault }
 {
     let code = code_of(kind)
@@ -201,12 +248,12 @@ priv fn Branch.judge(mut b: Branch, chain: Chain, forecast: Forecast, kind: cons
         if kind == .Boundary {
             check_boundary(chain, header, b.state.tip.is_none())?
         } else {
-            step.window = .Some(b.sign(chain, forecast, slot, header)?)
+            step.window = .Some(b.sign(chain, forecast, slot, header, prepared)?)
         }
         let view = consensus.SelectView.Byron { number: info.number, boundary: kind == .Boundary }
         return (density.Header { link, view, time_ms }, step)
     }
-    let applied = b.apply(chain, forecast, kind, slot, header)?
+    let applied = b.apply(chain, forecast, kind, slot, header, prepared)?
     step.headers = .Some(applied.delta)
     let view = consensus.SelectView.Praos(applied.header.tip)
     (density.Header { link, view, time_ms }, step)
@@ -252,11 +299,16 @@ priv fn check_boundary(chain: Chain, header: [u8], first: bool) fails { Stop } {
 }
 
 /// The delegate and signature of a Byron main header, then the signature window.
-priv fn Branch.sign(mut b: Branch, chain: Chain, forecast: Forecast, slot: u64, header: [u8]) -> consensus.PbftDelta
-    needs { headers.Native } fails { Stop, headers.NativeFault }
+priv fn Branch.sign(mut b: Branch, chain: Chain, forecast: Forecast, slot: u64, header: [u8], prepared: Prepared)
+    -> consensus.PbftDelta needs { headers.Native } fails { Stop, headers.NativeFault }
 {
     let .Some(map) = delegation_map(forecast, slot) else { fail Stop.Defer { slot, wait: .NoView } }
-    let verified = try { byroncert.verify(header, chain.byron_magic, map.view_of())? } catch {
+    let verified = try {
+        match prepared {
+            .Byron { proof } => byroncert.verify_prepared(header, chain.byron_magic, map.view_of(), proof)?,
+            .Direct | .Praos { .. } => byroncert.verify(header, chain.byron_magic, map.view_of())?,
+        }
+    } catch {
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
         byroncert.Malformed { at, what } => fail Stop.Refuse { reason: .Malformed { at, what } },
         refusal => fail Stop.Refuse { reason: .Byron { refusal } },
@@ -267,8 +319,9 @@ priv fn Branch.sign(mut b: Branch, chain: Chain, forecast: Forecast, slot: u64, 
 }
 
 /// A Shelley or later header: `headerstate` checks it against the view of its epoch.
-priv fn Branch.apply(mut b: Branch, chain: Chain, forecast: Forecast, kind: consensus.Kind, slot: u64, header: [u8])
-    -> headerstate.Applied needs { headers.Native } fails { Stop, headers.NativeFault }
+priv fn Branch.apply(
+    mut b: Branch, chain: Chain, forecast: Forecast, kind: consensus.Kind, slot: u64, header: [u8], prepared: Prepared,
+) -> headerstate.Applied needs { headers.Native } fails { Stop, headers.NativeFault }
 {
     let epoch = try { forecast.time.epoch_of(slot)?.epoch } catch { _ => fail Stop.Defer { slot, wait: .History } }
     let .Some(at) = view_at(forecast, kind, epoch, slot) else { fail Stop.Defer { slot, wait: .NoView } }
@@ -288,17 +341,28 @@ priv fn Branch.apply(mut b: Branch, chain: Chain, forecast: Forecast, kind: cons
             let last = b.state.tip.clone()
             let previous = if last is .Some(link) { link.slot / chain.byron_epoch_slots } else { 0 }
             let fresh = headerstate.State.start(chain.initial_nonce, last, previous)
-            let applied = fresh.apply(header, entry.view, chain.params)?
+            let applied = apply_header(mut fresh, header, prepared, entry.view, chain.params)?
             b.state.headers = fresh
             applied
         } else {
-            b.state.headers.apply(header, entry.view, chain.params)?
+            apply_header(mut b.state.headers, header, prepared, entry.view, chain.params)?
         }
     } catch {
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
         headerstate.Refusal.WrongView => fail Stop.Defer { slot, wait: .NoView },
         headerstate.Refusal.Malformed { at: offset, what } => fail Stop.Refuse { reason: .Malformed { at: offset, what } },
         refusal => fail Stop.Refuse { reason: .Header { refusal } },
+    }
+}
+
+/// `headerstate` with the prepared checks of this header, if any.
+priv fn apply_header(
+    mut s: headerstate.State, header: [u8], prepared: Prepared, view: headerstate.View, params: headerstate.Params,
+) -> headerstate.Applied needs { headers.Native } fails { headerstate.Refusal, headers.NativeFault }
+{
+    match prepared {
+        .Praos { proof } => s.apply_prepared(header, proof, view, params)?,
+        .Direct | .Byron { .. } => s.apply(header, view, params)?,
     }
 }
 

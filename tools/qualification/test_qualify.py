@@ -269,8 +269,8 @@ class Cases(unittest.TestCase):
     def test_the_summary_keeps_uncompared_results_out_of_the_pass_count(self):
         def missing_oracle(files, _):
             doc = files["modern.json"]
-            probe = next(p for p in doc["probes"] if p["probe"] == "top/DebugLedgerConfig")
-            probe.update(verdict="UNCOMPARED", compared="none", message="no recorded answer")
+            probe = next(p for p in doc["probes"] if p["probe"] == "ledger/8.DebugEpochState")
+            probe.update(verdict="UNCOMPARED", compared="none", message="no derivable epoch dump")
             doc["totals"]["PASS"] -= 1
             doc["totals"]["UNCOMPARED"] = 1
 

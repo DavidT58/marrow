@@ -60,6 +60,8 @@ HARNESS = ("tests/relay.py", "tools/reference/reference.py", "tools/reference/la
            "tools/clients/modern.py", "tools/clients/peer_oracle.py", "tools/clients/epoch_oracle.py",
            "fixtures/configanswer/prime-testnet-11.2.4.json",
            "fixtures/configanswer/prime-mainnet-11.2.4.json",
+           "fixtures/configanswer/dingo-vector-testnet.json",
+           "fixtures/configanswer/dingo-vector-mainnet.json",
            "tools/clients/ogmios.py", "tools/clients/n2c.py", "tools/clients/chain.py",
            "tools/clients/minicbor.py", "tools/state/n2c.py", "tools/state/utxo.py",
            "tools/cluster/peers.py", "tools/qualification/qualify.py",
@@ -332,7 +334,7 @@ def modern_results(folder, network, pins, tip, binaries):
     # A filtered run or a successful handshake alone cannot qualify the endpoint.
     required = {
         "raw": {"handshake", "top/GetChainPoint", "top/GetChainBlockNo", "top/GetSystemStart",
-                "hfc/GetInterpreter", "hfc/GetCurrentEra", "ledger/0.GetLedgerTip",
+                "top/DebugLedgerConfig", "hfc/GetInterpreter", "hfc/GetCurrentEra", "ledger/0.GetLedgerTip",
                 "ledger/3.GetCurrentPParams", "ledger/11.GetGenesisConfig", "ledger/13.DebugChainDepState"},
         "cli": {"query tip", "query slot-number", "query era-history", "query protocol-parameters",
                 "query tx-mempool info"},

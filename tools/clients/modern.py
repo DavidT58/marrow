@@ -28,8 +28,8 @@ cardano-ledger 8af7a3a9, which cardano-node 11.2.4 links:
 - DebugEpochState and DebugNewEpochState use the node 11 layouts for the ledger state of the
   stock node (epoch_oracle.py).
 
-DebugLedgerConfig depends on the node release and the genesis files only. On a Prime network
-its expected answer is the recorded answer of cardano-node 11.2.4 (fixtures/configanswer).
+DebugLedgerConfig uses recorded version 23 answers (fixtures/configanswer). Prime uses
+cardano-node 11.2.4. Vector uses Dingo 0.103.3: node 11 rejects its Conway genesis files.
 
 Probes:
 - raw: every query of cardano-node 11.2.4 (matrix.py) at version 23 on TARGET, at the reference
@@ -275,7 +275,7 @@ class Converter:
     """The stock node's answers in the form of cardano-node 11.2.4 at local version 23."""
 
     def __init__(self, release, era, genesis, previous, capture=None):
-        self.capture = capture  # (file, DebugLedgerConfig answer of node 11.2.4), if recorded
+        self.capture = capture  # (file, DebugLedgerConfig bytes, responding node)
         self.release = release
         self.version, self.max_major = STOCK[release]
         self.era = era
@@ -298,8 +298,7 @@ class Converter:
         if tag != 0:
             if tag == 4:
                 if self.capture is None:
-                    raise Uncomparable("node 11.2.4 has no recorded DebugLedgerConfig for the "
-                                       "network, and the stock's form is of its own release")
+                    raise Uncomparable("no version 23 DebugLedgerConfig recording for this network")
                 return self.capture[1], "derived"
             return ask(query), "converted-stock"
         block = items(top[1])
@@ -482,12 +481,23 @@ def epoch_nonces(immutable, chunks, summaries, initial, k, f):
 
 
 def recorded_config(network):
-    """(file, result bytes) of the recorded node 11.2.4 answer to DebugLedgerConfig, or None."""
-    path = reference.MANIFEST.parents[1] / "configanswer" / f"{network}-11.2.4.json"
-    if not path.is_file():
+    """Use the same independent wire captures as the configanswer codec tests."""
+    if network.startswith("vector-"):
+        source, file = "dingo v0.103.3 (commit 1e97487)", f"dingo-{network}.json"
+    elif network.startswith("prime-"):
+        source, file = "cardano-node 11.2.4", f"{network}-11.2.4.json"
+    else:
         return None
-    answer = next(a for a in json.loads(path.read_bytes())["answers"] if VERSION in a["versions"])
-    return path.relative_to(reference.MANIFEST.parents[2]), bytes.fromhex(answer["result"])
+    path = reference.MANIFEST.parents[1] / "configanswer" / file
+    recording = json.loads(path.read_bytes())
+    if (recording["profile"], recording["node"]) != (network, source):
+        raise ValueError(f"{path}: wrong DebugLedgerConfig profile or release")
+    answer, = (a for a in recording["answers"] if VERSION in a["versions"])
+    raw = bytes.fromhex(answer["result"])
+    if (not raw or not answer["one_item"] or answer["end"] != "open" or len(raw) != answer["bytes"]
+            or hashlib.blake2b(raw, digest_size=32).hexdigest() != answer["blake2b"]):
+        raise ValueError(f"{path}: incomplete DebugLedgerConfig answer")
+    return path.relative_to(reference.MANIFEST.parents[2]), raw, source
 
 
 def previous_nonce(derived):
@@ -717,7 +727,7 @@ def raw_probes(converter, stock, target, chain_values, selected):
                 entry.update(verdict="FAIL", message=f"conversion: {check.short(str(error))}")
             entry["n2c"] = asked
         if probe.query == [4] and converter.capture:
-            entry["message"] = f"the recorded answer of node 11.2.4, {converter.capture[0]}"
+            entry["message"] = f"the recorded answer of {converter.capture[2]}, {converter.capture[0]}"
         if expected is not None and answer != expected:
             entry.update(verdict="DIFF", message=byte_difference(expected, answer))
         yield entry

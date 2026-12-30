@@ -2,7 +2,7 @@
 """Both OCI images of one recorded archive sync a non-empty chain and keep it on restart.
 
     tools/reference/reference.py --network prime-testnet --source SOURCE --chunks 1 -- \\
-        python3 tests/image_sync.py ARCHIVE SOURCE
+        python3 tests/image_sync.py ARCHIVE SOURCE [--api]
 
 ARCHIVE is marrow-*-oci.tar of `tools/image/image.py build`, next to its SHA256SUMS; SOURCE is
 the stock database that the reference serves. Each image runs as in tools/image/smoke.py, with
@@ -10,6 +10,8 @@ a new /data/db: first with the reference node as its one trusted upstream, then 
 upstream. Both times its answers on the Unix socket and its sampled blocks over node-to-node
 must be the stock ones. SOURCE must stay unchanged. Each container has only its own loopback;
 a proxy joins its upstream port to the loopback of the reference.
+With --api, both entrypoints must also serve the point through their built-in
+HTTP and WebSocket listeners, before and after the restart.
 
 Needs unprivileged user namespaces (no root, daemon or Docker). Linux x86-64 only. Python 3.12
 stdlib only. Not part of the quick image smoke.
@@ -132,7 +134,31 @@ def wait_point(box, sock, magic, wanted):
     box.wait_for(reached, f'ledger at {wanted}', TIMEOUT)
 
 
-def check_sync(mode, work, root, config, info):
+def check_apis(tip):
+    """Run inside the container network, with the point of the independent stock node."""
+    import builtin_api as api
+
+    point = {'slot': tip['slot'], 'id': tip['hash']}
+    api.expect('HTTP tip', api.http_result('queryNetwork/tip'), point)
+    with api.Session() as ws:
+        api.expect('acquire', ws.result('acquireLedgerState', {'point': point}),
+                   {'acquired': 'ledgerState', 'point': point})
+        api.expect('height', ws.result('queryNetwork/blockHeight'), tip['block'])
+        api.expect('release', ws.result('releaseLedgerState'), {'released': 'ledgerState'})
+    deadline = time.monotonic() + TIMEOUT
+    while True:
+        status, body = api.get('/blocks/latest')
+        if status != 503:
+            break
+        api.expect('catch-up response', body['status_code'], 503)
+        assert time.monotonic() < deadline, 'Blockfrost did not finish indexing'
+        time.sleep(0.1)
+    api.expect('latest block', (status, body['slot'], body['height'], body['hash']),
+               (200, tip['slot'], tip['block'], tip['hash']))
+    api.expect('by height', api.blockfrost(f'/blocks/{tip["block"]}'), body)
+
+
+def check_sync(mode, work, root, config, info, with_api):
     """One image on one new /data/db: the chain from the reference, then the same from disk."""
     name, magic, tip = info['profile'], info['magic'], info['tip']
     wanted = [tip['slot'], bytes.fromhex(tip['hash'])]
@@ -147,6 +173,13 @@ def check_sync(mode, work, root, config, info):
         files.mkdir()
         options = {'env': [f'CARDANO_NETWORK={name}', 'CARDANO_TOPOLOGY=/config/topology.json']}
         socket_name, port = 'dingo.socket', 3001
+    if with_api:
+        import builtin_api as api
+        command = list(options.get('args', config.get('Cmd', [])))
+        if mode == 'dingo':
+            command.extend(['--storage-mode', 'api'])
+        options['args'] = [*command, '--ogmios-port', str(api.OGMIOS_PORT),
+                           '--blockfrost-port', str(api.BLOCKFROST_PORT)]
     data = work / f'{mode}-db'
     data.mkdir()
     options['volumes'] = {'/config': files, '/data/db': data, '/ipc': None}
@@ -157,6 +190,9 @@ def check_sync(mode, work, root, config, info):
     def check_answers(box, sock):
         relay.compare_local(sock, info, VERSION)
         in_network(box, lambda: relay.check_blocks(info, port))
+        if with_api:
+            in_network(box, lambda: check_apis(tip))
+            smoke.passed(f'{mode} image: Ogmios HTTP, acquired WebSocket and Blockfrost match the stock tip')
 
     set_upstream(None)
     with running(work, root, config, **options) as box:
@@ -184,6 +220,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('archive', type=Path, help='the OCI archive, next to its SHA256SUMS')
     parser.add_argument('source', type=Path, help='the --source of reference.py')
+    parser.add_argument('--api', action='store_true', help='also enable and check both data APIs')
     args = parser.parse_args()
     info = json.loads(Path(os.environ['REFERENCE_READY']).read_bytes())
     if info['profile'] != 'prime-testnet' or {name for _, name in socket.if_nameindex()} != {'lo'}:
@@ -210,7 +247,7 @@ def main():
             root = work / mode
             root.mkdir()
             smoke.unpack(layers, root)
-            check_sync(mode, work, root, config, info)
+            check_sync(mode, work, root, config, info, args.api)
     assert stock_state(immutable, info['chunks']) == before, f'{args.source} changed'
     print('image sync: passed, stock source unchanged', flush=True)
 

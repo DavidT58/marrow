@@ -1,0 +1,281 @@
+// The TICK, NEWEPOCH, EPOCH and RUPD rules of cardano-ledger 8af7a3a915a28ddfb091948dadc90b5609376a07
+// (`Shelley/Rules/Tick.hs`, `NewEpoch.hs`, `Epoch.hs`, `Rupd.hs` and `Conway/Rules/Epoch.hs`), and
+// `incrBlocks` of BBODY: what moves between the pots, the snapshots and the block counts.
+namespace epochs
+
+// The block kind of Babbage, from which the ledger has no `d`.
+priv const BABBAGE: u8 = 6
+
+/// The constants of the chain that the accounting reads.
+@derive(Copy, Eq, Show)
+pub struct Constants {
+    /// `maxLovelaceSupply` of the Shelley genesis.
+    pub max_supply: u64
+    /// `activeSlotsCoeff` of the Shelley genesis.
+    pub active_slots: updates.Ratio
+    /// The number of slots of an epoch from Shelley on.
+    pub epoch_slots: u64
+    /// `ceil(4k/f)` slots: the reward update of an epoch is calculated at its first block that is
+    /// more than this many slots after the start of the epoch.
+    pub randomness_window: u64
+}
+
+/// The pots of the ledger that the accounting holds; the deposits are those of `staking` and of
+/// governance.
+@derive(Copy, Eq, Show)
+pub struct Pots {
+    pub reserves: u64
+    pub treasury: u64
+    /// The fees that reward updates have not paid out yet.
+    pub fees: u64
+    /// The Conway donations of this epoch, which the next boundary adds to the treasury.
+    pub donations: u64
+}
+
+/// Why the accounting cannot go on. The journals of the call take back what it changed.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A block of an earlier epoch.
+    EarlierEpoch
+    /// A pot would be negative or does not fit in 64 bits.
+    Pots
+    Rewards { error: rewards.Error }
+    Staking { error: staking.Error }
+}
+
+/// The accounting state of a ledger. Every change is recorded in an [[Undo]].
+pub struct State {
+    priv constants: Constants
+    priv epoch: u64
+    priv pots: Pots
+    priv snapshots: rewards.Snapshots
+    // The blocks of the epoch before and of this one, in ascending order of pool.
+    priv previous: Vec<rewards.Blocks>
+    priv current: Vec<rewards.Blocks>
+    // The reward update that the next boundary applies.
+    priv reward: Option<rewards.Update>
+    // The reward parameters (`prevPParams`) at the last tick.
+    priv prior: rewards.Params
+    // Whether a boundary has happened, after which `set` elects the leaders.
+    priv rotated: bool
+}
+
+/// The state at the first block of a Shelley-family ledger, in the epoch of `params`: the reserves
+/// and treasury of the translation or genesis, no fees, blocks or reward update, and `mark` as the
+/// only snapshot: the genesis stake of a chain that starts after Byron, else empty.
+pub fn State.new(
+    constants: Constants, params: updates.State, reserves: u64, treasury: u64, move mark: staking.Snapshot,
+) -> State {
+    State {
+        constants,
+        epoch: params.epoch,
+        pots: Pots { reserves, treasury, fees: 0, donations: 0 },
+        snapshots: rewards.Snapshots.new(mark),
+        previous: [],
+        current: [],
+        reward: .None,
+        prior: rewards.Params.from_updates(params.previous),
+        rotated: false,
+    }
+}
+
+/// The accounting of the TICK rule for a block at `at`, before its transactions. At the first block
+/// of the next epoch it applies the reward update, pays the instantaneous rewards, takes the stake
+/// snapshot, reaps pools and moves the donations. Past the randomness window it calculates the
+/// reward update of the epoch once. `params` is the state after [[updates.State.tick]] for the same
+/// block; [[staking.State.tick]] comes after. As in the reference, a block of an epoch after the next
+/// one moves no boundary.
+pub fn State.tick(
+    mut s: State,
+    mut stake: staking.State,
+    params: updates.State,
+    at: eras.EpochSlot,
+    mut stake_undo: staking.Undo,
+    mut undo: Undo,
+) fails { Error } {
+    if at.epoch < s.epoch { fail Error.EarlierEpoch }
+    let due = at.slot_in_epoch > s.constants.randomness_window
+    let next = rewards.Params.from_updates(params.previous)
+    if at.epoch == s.epoch + 1 {
+        // A block that already is past the window calculates from the state before the boundary
+        // (`RupdEnv`), with the parameters translated into its era.
+        let stale: Option<rewards.Update> = .None
+        if due {
+            let before = s.prior
+            if params.era >= BABBAGE { before.d = .None }
+            let update = s.calculate(stake, before)?
+            // The next boundary pays with the `prevPParams` of this epoch.
+            update.protocol_major = next.protocol_major
+            stale = .Some(update)
+        }
+        s.boundary(mut stake, params, at.epoch, mut stake_undo, mut undo)?
+        s.set_reward(mut undo, stale)
+    } else if !due {
+        s.set_reward(mut undo, .None)
+    } else if s.reward is .None {
+        let update = s.calculate(stake, next)?
+        s.set_reward(mut undo, .Some(update))
+    }
+    if next != s.prior {
+        undo.changes.push(.Prior { old: s.prior })
+        s.prior = next
+    }
+}
+
+/// What a block adds after its transactions. `producer` is the pool id of its issuer, `.None` for a
+/// block in an overlay slot; `fees` are the fees of its valid transactions and the collateral that
+/// its invalid ones lose; `donations` are its Conway donations.
+pub fn State.record(
+    mut s: State, producer: Option<[u8; 28]>, fees: u64, donations: u64, mut undo: Undo,
+) fails { Error } {
+    let pots = s.pots
+    pots.fees = add(pots.fees, fees)?
+    pots.donations = add(pots.donations, donations)?
+    s.set_pots(mut undo, pots)
+    if producer is .Some(pool) {
+        count(mut s.current, pool)
+        undo.changes.push(.Block { pool })
+    }
+}
+
+/// Returns to the reserves the value of the unredeemed AVVM outputs that the first Allegra block
+/// removes (`returnRedeemAddrsToReserves`). Call it before [[State.tick]] for that block.
+pub fn State.reclaim(mut s: State, amount: u64, mut undo: Undo) fails { Error } {
+    let pots = s.pots
+    pots.reserves = add(pots.reserves, amount)?
+    s.set_pots(mut undo, pots)
+}
+
+pub fn State.pots(s: State) -> Pots { s.pots }
+
+/// The epoch of the last boundary.
+pub fn State.epoch(s: State) -> u64 { s.epoch }
+
+pub fn State.snapshots(s: State) -> view rewards.Snapshots from { s } { s.snapshots }
+
+/// The stake that elects the leaders of this epoch (`nesPd`): the genesis mark snapshot until the
+/// first boundary, then `set`.
+pub fn State.leader_snapshot(s: State) -> view staking.Snapshot from { s } {
+    if s.rotated { s.snapshots.set } else { s.snapshots.mark }
+}
+
+/// The blocks of each pool in the epoch before, in ascending order of pool.
+pub fn State.previous_blocks(s: State) -> [rewards.Blocks] from { s } { s.previous }
+
+/// The blocks of each pool in this epoch, in ascending order of pool.
+pub fn State.current_blocks(s: State) -> [rewards.Blocks] from { s } { s.current }
+
+/// The reward update that the next boundary applies, once it is calculated.
+pub fn State.reward_update(s: State) -> view Option<rewards.Update> from { s } { s.reward }
+
+// The reward update from the go snapshot, the blocks of the epoch before and the current accounts.
+priv fn State.calculate(s: State, stake: staking.State, params: rewards.Params) -> rewards.Update fails { Error } {
+    let epoch = rewards.Epoch {
+        reserves: s.pots.reserves,
+        fees: s.snapshots.fees,
+        max_supply: s.constants.max_supply,
+        active_slots: s.constants.active_slots,
+        slots: s.constants.epoch_slots,
+    }
+    try { rewards.calculate(params, epoch, s.snapshots.go, s.previous, { c => stake.account(c).is_some() })? } catch {
+        e => fail Error.Rewards(e),
+    }
+}
+
+// NEWEPOCH and EPOCH without the parameter update, which `updates` does.
+priv fn State.boundary(
+    mut s: State,
+    mut stake: staking.State,
+    params: updates.State,
+    epoch: u64,
+    mut stake_undo: staking.Undo,
+    mut undo: Undo,
+) fails { Error } {
+    let major = params.current.protocol_version.major
+    s.apply_reward(mut stake, mut stake_undo, mut undo)?
+    let pots = s.pots
+    // MIR, which Conway does not have.
+    let held = staking.Pots { reserves: pots.reserves, treasury: pots.treasury }
+    let paid = stake.apply_mir(held, major, mut stake_undo) catch { e => fail Error.Staking(e) }
+    pots.reserves = paid.reserves
+    pots.treasury = paid.treasury
+    // SNAP, then POOLREAP.
+    let mark = stake.snapshot(major) catch { e => fail Error.Staking(e) }
+    s.rotate(move mark, epoch, mut undo)
+    let unclaimed = stake.reap_pools(epoch, mut stake_undo) catch { e => fail Error.Staking(e) }
+    pots.treasury = add(add(pots.treasury, unclaimed)?, pots.donations)?
+    pots.donations = 0
+    s.set_pots(mut undo, pots)
+    // HARDFORK
+    if params.current.protocol_version != params.previous.protocol_version {
+        stake.hard_fork(major, mut stake_undo) catch { e => fail Error.Staking(e) }
+    }
+}
+
+// `applyRUpd`: the reward of a credential that is no longer registered goes to the treasury.
+priv fn State.apply_reward(
+    mut s: State, mut stake: staking.State, mut stake_undo: staking.Undo, mut undo: Undo,
+) fails { Error } {
+    let pots = s.pots
+    let credits: Vec<rewards.Credit> = []
+    if s.reward is .Some(update) {
+        pots.treasury = add(pots.treasury, update.treasury)?
+        pots.reserves = shift(pots.reserves, update.reserves)?
+        pots.fees = sub(pots.fees, update.fees)?
+        credits = update.credits()
+    }
+    s.set_reward(mut undo, .None)
+    for credit in credits {
+        let registered = stake.credit(credit.credential, credit.amount, mut stake_undo) catch { e => fail Error.Staking(e) }
+        if !registered { pots.treasury = add(pots.treasury, credit.amount)? }
+    }
+    s.set_pots(mut undo, pots)
+}
+
+// SNAP and the rotation of the block counts.
+priv fn State.rotate(mut s: State, move mark: staking.Snapshot, epoch: u64, mut undo: Undo) {
+    let fees = s.snapshots.fees
+    let go = s.snapshots.rotate(mark, s.pots.fees)
+    let current = std.mem.replace(mut s.current, [])
+    let previous = std.mem.replace(mut s.previous, current)
+    undo.changes.push(.Boundary { epoch: s.epoch, rotated: s.rotated, go, fees, previous })
+    s.epoch = epoch
+    s.rotated = true
+}
+
+priv fn State.set_pots(mut s: State, mut undo: Undo, pots: Pots) {
+    if pots == s.pots { return }
+    undo.changes.push(.Pots { old: s.pots })
+    s.pots = pots
+}
+
+priv fn State.set_reward(mut s: State, mut undo: Undo, move value: Option<rewards.Update>) {
+    if s.reward is .None && value is .None { return }
+    let old = std.mem.replace(mut s.reward, value)
+    undo.changes.push(.Reward { old })
+}
+
+priv fn position(blocks: [rewards.Blocks], pool: [u8; 28]) -> u64 {
+    std.slice.partition_point(blocks) { b => std.bytes.cmp(b.pool, pool) is .Less }
+}
+
+priv fn count(mut blocks: Vec<rewards.Blocks>, pool: [u8; 28]) {
+    let at = position(blocks, pool)
+    if at < blocks.len() && blocks[at].pool == pool {
+        blocks[at].count += 1
+    } else {
+        blocks.insert_copy(at, rewards.Blocks { pool, count: 1 }) catch { std.NotFound {} => assert false }
+    }
+}
+
+priv fn add(a: u64, b: u64) -> u64 fails { Error } {
+    a.checked_add(b) catch { std.Overflow {} => fail Error.Pots }
+}
+
+priv fn sub(a: u64, b: u64) -> u64 fails { Error } {
+    a.checked_sub(b) catch { std.Overflow {} => fail Error.Pots }
+}
+
+priv fn shift(a: u64, delta: i64) -> u64 fails { Error } {
+    if delta >= 0 { add(a, delta.to_u64())? } else { sub(a, (-(delta + 1)).to_u64() + 1)? }
+}

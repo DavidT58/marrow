@@ -111,6 +111,7 @@ def alone(metrics):
 
 def catching_up(paths, tip):
     """While the history is behind: no history route answers, Marrow is live, Ogmios is at the tip."""
+    before = relay.sync_metrics()
     for path in paths:
         status, body = api.get(path)
         api.need(status == 503 and body.get('status_code') == 503,
@@ -119,6 +120,13 @@ def catching_up(paths, tip):
     api.need(health.get('live') is True, f'/health while the history is behind: {health}')
     api.expect('Ogmios tip while the history is behind', api.http_result('queryNetwork/tip'),
                api.point_json(tip))
+    after = relay.sync_metrics()
+    for key, expected in (('blockfrost_requests_total', len(paths)), ('ogmios_requests_total', 1)):
+        api.expect(key, after[key] - before[key], float(expected))
+    api.expect('history errors', after['blockfrost_history_stops_total'], 0.0)
+    api.need(0 < after['blockfrost_catchup_seconds_total'] <= after['api_seconds_total'],
+             'history catch-up time missing or exceeds the total API time')
+    api.need(0 < after['api_max_turn_seconds'] <= after['api_seconds_total'], 'missing API turn time')
 
 
 def address_history(chain):

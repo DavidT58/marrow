@@ -57,6 +57,7 @@ Use the `marrow_` metrics on the configured Prometheus listener to check sync:
 - During recovery, compare `marrow_recovery_height` with `marrow_recovery_target`. The stored count is not a ready tip.
 - After recovery, compare `marrow_validated_slot` with `marrow_indexed_slot`. The local query index and the ledger advance together. Neither slot exists at origin.
 - With Blockfrost on, check `marrow_blockfrost_current` as well. It is `1` only when the history and the relay agree on the block. A zero `marrow_blockfrost_gap_slots` alone does not show this. Two branches can have different blocks at the same slot.
+- With a data API on, `marrow_api_seconds_total` counts elapsed time in API work, including I/O. `marrow_blockfrost_catchup_seconds_total` counts the part used to update a lagging history. `marrow_api_max_turn_seconds` is the longest API turn. It is not the response time of a client. Check `marrow_api_queued_bytes` and `marrow_ogmios_readers` for waiting requests and active scans.
 - If `marrow_tip_gap_slots` increases, check `marrow_sync_peers`, `marrow_sync_idle_milliseconds` and the rate of `marrow_sync_departures_total`. An idle relay at the tip is normal. If `marrow_tip_ahead_slots` is positive, check the local clock.
 - `marrow_max_validation_seconds`, `marrow_max_commit_seconds` and `marrow_deepest_rollback_blocks` are the highest values since startup. Times are per batch, not per block.
 

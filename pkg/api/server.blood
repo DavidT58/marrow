@@ -28,6 +28,7 @@ pub linear struct Server {
     priv clients: Clients = Clients {}
     priv views: ogview.Sessions
     priv readers: Readers
+    priv totals: apitypes.Activity = apitypes.Activity {}
     priv window: stream.ChainWindow = stream.ChainWindow.new()
     priv follow: bool = false
     priv stats: apistats.Stats = apistats.Stats.new()
@@ -59,6 +60,16 @@ priv fn close_socket(move io: Option<apisocket.Server>) needs { std.sys.Fs, std.
     if move io is .Some(open) { open.close() }
 }
 
+/// Read the gauges only on a scrape. No API metrics during recovery or
+/// when the operator has not enabled either listener.
+pub fn Server.activity(s: Server) -> Option<apitypes.Activity> {
+    if s.io.is_none() { return .None }
+    let report = s.totals
+    report.queued_bytes = s.clients.held
+    report.readers = s.readers.active()
+    .Some(report)
+}
+
 pub fn Server.close(move s: Server, mut db: store.Store, mut pool: mempool.Pool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, store.Native } {
     let Server { io, bf, clients, views, readers, .. } = move s
@@ -79,10 +90,14 @@ pub fn Server.turn(mut s: Server, mut db: store.Store, history: chainstore.Histo
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, headers.Native, plutus.Native, store.Native }
     fails { std.sys.IoError, admit.Error, headers.NativeFault } {
     let .Some(io) = s.io.take() else { return Progress {} }
+    let begin = std.perf.now_ns()
     let now = Now { mono_ms, unix_ms, start_ms: s.started }
     errdefer io.close()
     let result = serve(mut s, mut io, mut db, history, mut live, time, mut pool, node, launch, profile, now)?
     close_socket(std.mem.replace(mut s.io, .Some(io)))
+    let elapsed = std.perf.now_ns() - begin
+    s.totals.elapsed_ns = s.totals.elapsed_ns.saturating_add(elapsed)
+    s.totals.max_turn_ns = std.num.max(s.totals.max_turn_ns, elapsed)
     result
 }
 
@@ -112,11 +127,16 @@ priv fn serve(mut s: Server, mut io: apisocket.Server, mut db: store.Store, hist
         s.views.expire(mut db, now.mono_ms)
         s.expire_ms = now.mono_ms + 1_000
     }
+    let catching_up: Option<u64> = if s.bf.indexed() is .Some(at) && at != tip { .Some(std.perf.now_ns()) } else { .None }
     progress.busy = s.bf.advance(db, history, live, launch, profile, s.seed) catch {
         e => {
+            s.totals.index_stops += 1
             progress.warning = .Some("Blockfrost history stopped: $e")
             false
         },
+    }
+    if catching_up is .Some(start) {
+        s.totals.catchup_ns = s.totals.catchup_ns.saturating_add(std.perf.now_ns() - start)
     }
     if io.port(.Blockfrost).is_some() {
         let indexed = s.bf.indexed()
@@ -133,7 +153,13 @@ priv fn serve(mut s: Server, mut io: apisocket.Server, mut db: store.Store, hist
         if count > 0 && std.perf.now_ns() >= deadline { progress.busy = true; break }
         let input = io.next()
         let received = input.is_some()
-        if move input is .Some(request) { receive(mut s, mut io, move request, now, tip, time) }
+        if move input is .Some(request) {
+            match request.endpoint {
+                .Ogmios => s.totals.ogmios_requests += 1,
+                .Blockfrost => s.totals.blockfrost_requests += 1,
+            }
+            receive(mut s, mut io, move request, now, tip, time)
+        }
         if s.clients.scheduled(io, tip, pool, s.readers) is .Some((i, k)) {
             if k == CHAIN { s.follow = true }
             let .Some(job) = s.clients.list[i].lines[k].take_job() else { break }

@@ -289,6 +289,11 @@ class HeldReply(cluster.Cluster):
                 'bytes_taken': self.slow.at, 'bytes_in_socket': queued,
                 'snapshots': int(relay.sync_metrics()['snapshots'])}
             assert produced < len(expected), f'{len(expected)} bytes fit in the buffers: {produced}'
+            activity = relay.sync_metrics()
+            if self.slow.api:
+                assert activity['ogmios_readers'] == 1, 'no reader holds the slow WebSocket reply'
+            else:
+                assert 'api_seconds_total' not in activity, 'data APIs are disabled'
             self.verdicts[HELD] = True
             self.evidence['meanwhile'] = {
                 'transactions': [{'id': tx.id, 'bytes': len(tx.cbor), 'block': n}
@@ -302,6 +307,7 @@ class HeldReply(cluster.Cluster):
             self.evidence['held']['rest_s'] = round(time.monotonic() - started, 3)
             if self.slow.api:
                 self.evidence['ogmios'] = self.slow.api.verify(expected, current, txs[-1].id)
+                assert relay.sync_metrics()['ogmios_readers'] == 0, 'a completed stream retained its reader'
             self.slow = None
             assert place(slow) == (point, number), 'the old point after the reply'
 

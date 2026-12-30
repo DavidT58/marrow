@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Blockfrost v0's script, datum, asset, policy and address data against the stock ledger.
 
-    api_assets.py --marrow PATH [--mode run|serve] [--keep DIR]
+    api_assets.py --marrow PATH [--mode run|serve] [--keep DIR] [--samples DIR]
 
 The private network of api_payments: loopback only, disposable keys on a tmpfs, the pinned
 cardano-node 10.5.3, Conway from genesis, one stock producer, Marrow with its built-in APIs and
@@ -462,7 +462,7 @@ class Assets(api_payments.Payments):
 
     # Checks
 
-    def fetch(self, path):
+    def fetch(self, path, expected_status):
         """(status, JSON) of a Blockfrost GET once its index is at Marrow's tip; the answer is
         held against the contract."""
         def request():
@@ -473,6 +473,9 @@ class Assets(api_payments.Payments):
         duplicates = []
         sample = {"path": f"/api/v0{path}", "status": status, "content_type": kind,
                   "body_text": data.decode(errors="replace")}
+        if self.samples is not None:
+            self.samples.record({"api": "blockfrost", "method": "GET", **sample,
+                                 "expect": {"status": expected_status}})
         problems = contracts.check_blockfrost(self.spec, sample, None, duplicates)[2]
         self.answered += 1
         if problems or duplicates:
@@ -486,7 +489,7 @@ class Assets(api_payments.Payments):
         is wanted, or, when wanted is an int, that error status."""
         wrong = []
         for path, wanted, *view in cases:
-            status, body = self.fetch(path)
+            status, body = self.fetch(path, wanted if isinstance(wanted, int) else 200)
             if isinstance(wanted, int):
                 good = status == wanted and api_payments.shaped(
                     lambda: body["status_code"] == wanted)
@@ -699,6 +702,9 @@ def inside(args, run):
         scenario="api-assets", k=10, f=0.5, epoch=500, conway_epoch=0, magic=4242, delay=0.02,
         order="minority", depth="k", keep=args.keep, tx=False, reference_spend=False)
     flow = Assets(network, run, *cluster.pinned_inputs())
+    if args.samples:
+        import sample
+        flow.samples = sample.Observations()
     header = {"mode": args.mode, "node": f"cardano-node {cluster.NODE_RELEASE}",
               "magic": network.magic, "k": network.k, "f": network.f,
               "epoch_slots": network.epoch, "isolation": isolation}
@@ -737,6 +743,8 @@ def inside(args, run):
               "not_covered": flow.not_covered, "pass": status == 0}
     if args.keep and flow.config.is_dir():
         flow.keep(args.keep.resolve(), report)
+    if args.samples and flow.answered:
+        flow.samples.save(args.samples)
     print(json.dumps(report, indent=1, default=str), flush=True)
     return status
 
@@ -750,6 +758,8 @@ def parse_args(argv):
                         help="marrow run (default) or marrow serve --storage-mode api")
     parser.add_argument("--keep", type=Path,
                         help="copy configurations, manifest, logs and report to DIR (never keys)")
+    parser.add_argument("--samples", type=Path,
+                        help="save distinct Blockfrost exchanges for tools/apilab/coverage.py")
     args = parser.parse_args(argv)
     args.marrow = args.marrow.resolve()
     binary = args.marrow / "bin/marrow" if args.marrow.is_dir() else args.marrow

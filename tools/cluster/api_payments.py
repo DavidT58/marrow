@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Private payments through Marrow's built-in Ogmios 7 and Blockfrost v0 APIs (A3).
 
-    api_payments.py --marrow PATH [--mode run|serve] [--keep DIR]
+    api_payments.py --marrow PATH [--mode run|serve] [--keep DIR] [--samples DIR]
 
 The private network of clients_flow with one producer: loopback only, disposable keys on a
 tmpfs, the pinned cardano-node 10.5.3, Conway from genesis. Marrow is the node under test,
@@ -22,6 +22,12 @@ CLI builds and signs every transaction; each one goes to Marrow through its own 
    block, and Blockfrost, Ogmios and the CLI give the same transactions, outputs and redeemer
    budgets. Both APIs then refuse the duplicates and the spend of the spent input.
 
+--samples DIR writes the Ogmios HTTP submitTransaction and evaluateTransaction calls and the
+Blockfrost POST /tx/submit, evaluations and pending GET /mempool/{hash}, each with its raw
+answer, as a capture folder of tools/apilab/sample.py: contracts.py check DIR/samples.jsonl.
+DIR must not exist. A request holds only the lab's signed transaction (request_text is base16
+for the bytes of /tx/submit): no header and no key.
+
 stdout: one JSON report. Exit status: 0 all checks pass, 1 a check fails, 2 inconclusive (the
 producer did not take a forging switch), 125 the harness fails.
 """
@@ -41,7 +47,7 @@ import time
 import traceback
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path[:0] = [str(HERE), str(HERE.parent / "apilab")]
 
 import clients_flow  # noqa: E402  the network and the CLI helpers; it puts the tools on the path
 import cluster  # noqa: E402
@@ -78,21 +84,41 @@ def decoded(content_type, data):
     return {"content_type": content_type, "body": data[:300].decode(errors="replace")}
 
 
-def ogmios_post(method, params=None):
-    """(status, reply) of one JSON-RPC request to the built-in Ogmios over HTTP."""
+def observe(samples, sample, content_type, field, data):
+    """Give `samples` the `sample` of tools/apilab/contracts.py with the raw answer `data`."""
+    if content_type:
+        sample["content_type"] = content_type
+    sample[field] = data.decode(errors="replace")
+    samples.record(sample)
+
+
+def ogmios_post(method, params=None, samples=None):
+    """(status, reply) of one JSON-RPC request to the built-in Ogmios over HTTP; `samples`, a
+    sample.Observations, records it."""
     request = {"jsonrpc": "2.0", "method": method, "id": method}
     if params is not None:
         request["params"] = params
     status, kind, data = exchange(OGMIOS_PORT, "POST", "/", json.dumps(request),
                                   "application/json")
+    if samples is not None:
+        observe(samples, {"api": "ogmios", "request": request, "status": status}, kind,
+                "response_text", data)
     return status, decoded(kind, data)
 
 
-def blockfrost(path, body=None, content_type="application/cbor"):
-    """(status, JSON) of one request to the built-in Blockfrost: a POST of `body`, or a GET."""
-    status, kind, data = exchange(BLOCKFROST_PORT, "GET" if body is None else "POST",
-                                  f"/api/v0{path}", body,
+def blockfrost(path, body=None, content_type="application/cbor", samples=None):
+    """(status, JSON) of one request to the built-in Blockfrost: a POST of `body`, or a GET;
+    `samples`, a sample.Observations, records it."""
+    method = "GET" if body is None else "POST"
+    status, kind, data = exchange(BLOCKFROST_PORT, method, f"/api/v0{path}", body,
                                   None if body is None else content_type)
+    if samples is not None:
+        route, _, query = path.partition("?")
+        sample = {"api": "blockfrost", "method": method, "path": route, "query": query,
+                  "status": status}
+        if body is not None:  # /tx/submit takes bytes, the evaluations take text
+            sample["request_text"] = body.hex() if route == "/tx/submit" else body.decode()
+        observe(samples, sample, kind, "body_text", data)
     return status, decoded(kind, data)
 
 
@@ -230,6 +256,7 @@ class Payments(clients_flow.Flow):
     not_covered = ["a chain switch: clients_flow.py and tools/forkproof",
                    "a failing script, a spend from a script, reference inputs, additional UTxO",
                    "mempool capacity and eviction, the other reads: tests/builtin_api.py"]
+    samples = None  # sample.Observations of the calls, with --samples
 
     def __init__(self, args, run, stock, release, apex):
         super().__init__(args, run, stock, release, apex, None)  # no external Ogmios
@@ -291,13 +318,13 @@ class Payments(clients_flow.Flow):
         self.require("Blockfrost's history index reaches the control's chain",
                      self.wait(latest, 60))
 
-    def current(self, path):
+    def current(self, path, samples=None):
         """(status, JSON) of a Blockfrost GET once its history index is at Marrow's tip: it
         answers 503 while it is not."""
         def answered():
-            found = blockfrost(path)
+            found = blockfrost(path, samples=samples)
             return found if found[0] != 503 else None
-        return self.wait(answered, 30) or blockfrost(path)
+        return self.wait(answered, 30) or blockfrost(path, samples=samples)
 
     def indexed(self, path):
         """(answer,) of a history route once Blockfrost's index holds it; None while it answers
@@ -378,26 +405,27 @@ class Payments(clients_flow.Flow):
     # Submitting
 
     def submit_ogmios(self, label, tx):
-        status, reply = ogmios_post("submitTransaction", {"transaction": {"cbor": tx["cbor"]}})
+        status, reply = ogmios_post("submitTransaction", {"transaction": {"cbor": tx["cbor"]}},
+                                    samples=self.samples)
         self.require(f"{label}: Ogmios submits it and gives its id",
                      status == 200 and reply.get("result") == {"transaction": {"id": tx["id"]}},
                      [status, reply])
 
     def submit_blockfrost(self, label, tx):
-        status, body = blockfrost("/tx/submit", bytes.fromhex(tx["cbor"]))
+        status, body = blockfrost("/tx/submit", bytes.fromhex(tx["cbor"]), samples=self.samples)
         self.require(f"{label}: Blockfrost submits it and gives its id",
                      status == 200 and body == tx["id"], [status, body])
 
     def refuse(self, label, tx):
         """Both APIs refuse `tx`, whose input is spent on chain or by a pending transaction."""
         params = {"transaction": {"cbor": tx["cbor"]}}
-        status, reply = ogmios_post("submitTransaction", params)
+        status, reply = ogmios_post("submitTransaction", params, samples=self.samples)
         with Session() as session:
             again = session.call("submitTransaction", params)
         self.check(f"{label}: Ogmios refuses it over HTTP and WebSocket",
                    status == 400 and error_code(reply) in REFUSED and error_code(again) in REFUSED,
                    [status, reply, again])
-        status, body = blockfrost("/tx/submit", bytes.fromhex(tx["cbor"]))
+        status, body = blockfrost("/tx/submit", bytes.fromhex(tx["cbor"]), samples=self.samples)
         self.check(f"{label}: Blockfrost refuses it with 400",
                    status == 400 and shaped(lambda: body["status_code"] == 400
                                             and body["error"] == "Bad Request" and body["message"]),
@@ -411,7 +439,7 @@ class Payments(clients_flow.Flow):
                      len(tx["units"]) == 1, tx["units"])
         wanted = {"mint:0": (tx["units"][0]["memory"], tx["units"][0]["steps"])}
         params = {"transaction": {"cbor": tx["cbor"]}}
-        status, reply = ogmios_post("evaluateTransaction", params)
+        status, reply = ogmios_post("evaluateTransaction", params, samples=self.samples)
         with Session() as session:
             answers = {"Ogmios HTTP": (status, reply, 6),
                        "Ogmios WebSocket": (200, session.call("evaluateTransaction", params), 6)}
@@ -422,8 +450,8 @@ class Payments(clients_flow.Flow):
                 ("Blockfrost evaluate, version 6", "?version=6", hexed, "application/cbor", 6),
                 ("Blockfrost evaluate/utxos, version 6", "/utxos?version=6", utxos,
                  "application/json", 6)):
-            answers[name] = (*blockfrost(f"/utils/txs/evaluate{path}", body, content_type),
-                             version)
+            answers[name] = (*blockfrost(f"/utils/txs/evaluate{path}", body, content_type,
+                                         samples=self.samples), version)
         for name, (status, reply, version) in answers.items():
             self.check(f"{label}: {name} gives the stock CLI's execution units",
                        status == 200 and budgets(reply, version) == wanted, [status, reply])
@@ -476,7 +504,7 @@ class Payments(clients_flow.Flow):
             self.check(f"{label}: Blockfrost /mempool lists them, {order}",
                        (status, listed) == (200, wanted), [status, listed])
         for tx in pending:
-            status, body = self.current(f"/mempool/{tx['id']}")
+            status, body = self.current(f"/mempool/{tx['id']}", samples=self.samples)
             self.check(f"{label}: Blockfrost /mempool gives the {tx['name']}'s inputs, payment, "
                        "redeemer and fee", status == 200 and self.described(tx, body),
                        [status, body])
@@ -625,6 +653,9 @@ def inside(args, run):
         scenario="api-payments", k=10, f=0.5, epoch=500, conway_epoch=0, magic=4242, delay=0.02,
         order="minority", depth="k", keep=args.keep, tx=False, reference_spend=False)
     flow = Payments(network, run, *cluster.pinned_inputs())
+    if args.samples:
+        import sample  # noqa: E402  only for --samples
+        flow.samples = sample.Observations()
     header = {"mode": args.mode, "node": f"cardano-node {cluster.NODE_RELEASE}",
               "magic": network.magic, "k": network.k, "f": network.f,
               "epoch_slots": network.epoch, "isolation": isolation}
@@ -664,6 +695,8 @@ def inside(args, run):
     if args.keep and flow.config.is_dir():
         flow.keep(args.keep.resolve(), report)
     print(json.dumps(report, indent=1, default=str), flush=True)
+    if flow.samples is not None and flow.samples.lines:  # a run that fails early has none
+        flow.samples.save(args.samples.resolve())
     return status
 
 
@@ -676,11 +709,16 @@ def parse_args(argv):
                         help="marrow run (default) or marrow serve --storage-mode api")
     parser.add_argument("--keep", type=Path,
                         help="copy configurations, manifest, logs and report to DIR (never keys)")
+    parser.add_argument("--samples", type=Path,
+                        help="write the submissions, evaluations and pending mempool reads with "
+                        "their raw answers to the new folder DIR for tools/apilab")
     args = parser.parse_args(argv)
     args.marrow = args.marrow.resolve()
     binary = args.marrow / "bin/marrow" if args.marrow.is_dir() else args.marrow
     if not (binary.is_file() and os.access(binary, os.X_OK)):
         parser.error(f"no marrow executable at {binary}")
+    if args.samples and args.samples.exists():
+        parser.error(f"--samples needs a new folder: {args.samples} exists")
     return args
 
 

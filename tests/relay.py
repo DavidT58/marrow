@@ -206,6 +206,8 @@ def exercise(args, work):
     if info['host'] != '127.0.0.1' or {name for _, name in socket.if_nameindex()} != {'lo'}:
         raise RuntimeError('run the test through tools/reference/reference.py in its isolated network')
     name, magic, tip = info['profile'], info['magic'], info['tip']
+    if args.modern_clients and (name.startswith('cardano-') or tip['era'] == 'Byron'):
+        raise ValueError('the version 23 conversion requires a Shelley-based Prime or Vector tip')
     wanted = [tip['slot'], bytes.fromhex(tip['hash'])]
     version = 23 if name.startswith('cardano-') else 18 if name.startswith('prime-') else 20
     env = historical_clock(info, work) if name.startswith('cardano-') else None
@@ -309,7 +311,12 @@ def exercise(args, work):
             subprocess.run([sys.executable, ROOT / 'tools/clients/check.py', '--socket', sock,
                             *(['--pool-limit', '1048576'] if args.mode == 'serve' else []),
                             *(['--report', args.client_report] if args.client_report else []),
-                            *(['--only', args.only] if args.only else [])], check=True, timeout=300)
+                            *(['--only', args.only] if args.only else [])], check=True, timeout=max(300, args.timeout))
+        if args.modern_clients:
+            subprocess.run([sys.executable, ROOT / 'tools/clients/modern.py', '--socket', sock,
+                            '--pool-limit', '1048576',
+                            *(['--json', args.modern_report] if args.modern_report else []),
+                            *(['--only', args.only] if args.only else [])], check=True, timeout=max(1800, args.timeout))
         if args.matrix and not args.downstream:
             subprocess.run([sys.executable, ROOT / 'tools/clients/matrix.py', '--socket', sock,
                             *(['--serve'] if args.mode == 'serve' else []),
@@ -341,6 +348,9 @@ if __name__ == '__main__':
     parser.add_argument('--spent', action='store_true',
                         help='compare historical spent transaction errors at the recorded tip')
     parser.add_argument('--client-report', help='write the client check results as JSON')
+    parser.add_argument('--modern-clients', action='store_true',
+                        help='also check Ogmios 6.15.0 and CLI 11.7 at local version 23 on Apex')
+    parser.add_argument('--modern-report', help='write the version 23 results as JSON')
     parser.add_argument('--recovery-health', action='store_true',
                         help='check startup HTTP probes in serve mode on a long prefix')
     parser.add_argument('--matrix', help='compare raw queries by negotiated version and write a JSON report')
@@ -348,6 +358,10 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.client_report and not args.clients:
         parser.error('--client-report requires --clients')
+    if args.modern_report and not args.modern_clients:
+        parser.error('--modern-report requires --modern-clients')
+    if args.modern_clients and args.mode != 'serve':
+        parser.error('--modern-clients requires --mode serve')
     if args.recovery_health and args.mode != 'serve':
         parser.error('--recovery-health requires --mode serve')
     with tempfile.TemporaryDirectory(prefix='marrow-relay-') as directory:

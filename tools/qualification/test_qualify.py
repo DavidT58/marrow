@@ -69,6 +69,32 @@ def client_document(network, mode):
                        probe("cli", "query tip"), probe("cli", "conway query treasury")]}
 
 
+def modern_document(network, pins):
+    probes = []
+
+    def add(client, name, compared="converted-stock"):
+        probes.append({"client": client, "probe": name, "compared": compared,
+                       "target": "accepts 23" if name == "handshake" else "ok",
+                       "verdict": "PASS", "message": ""})
+
+    add("raw", "handshake", "derived")
+    for p in matrix.probes(matrix.RELEASES["11.2.4"], 23, matrix.ERAS.index(TIP["era"]), CHAIN, False):
+        add("raw", f"{p.group}/{p.name}")
+    for name in ("query tip", "query slot-number", "query era-history", "query protocol-parameters",
+                 "query tx-mempool info"):
+        add("cli", name)
+    for name in ("queryNetwork/tip", "queryLedgerState/tip", "queryLedgerState/eraSummaries",
+                 "queryLedgerState/protocolParameters", "acquired tip point", "mempool",
+                 "chainsync rollback", "http queryLedgerState/tip"):
+        add("ogmios", name)
+    return {"schema": "marrow-modern-clients/1", "profile": network, "tip": TIP,
+            "stock_version": max(matrix.RELEASES[pins["node"]].versions), "target_pool_limit": 1_048_576,
+            "binaries": {"cli": "11" * 32, "ogmios": "22" * 32}, "ogmios": "6.15.0",
+            "cardano_cli": {"cli": "11.7.0.0"}, "negotiation": {c: [23] for c in ("raw", "cli", "ogmios")},
+            "probes": probes, "totals": {"PASS": len(probes)}, "errors": [], "limitations": [],
+            "absent": [], "data": [], "not_probed": {}}
+
+
 def relay_log(network, mode, name):
     """The check lines of tests/relay.py."""
     samples = "stock block samples match over N2N 14, 8 blocks"
@@ -97,6 +123,9 @@ def case(out, key, candidate, host="build-0", change=None):
         "matrix.json": matrix_document(network, pins, mode),
         "clients.json": client_document(network, mode),
     }
+    if mode == "serve" and not network.startswith("cardano-"):
+        files["modern.json"] = modern_document(network, pins)
+        files["reference.json"]["modern_binaries"] = dict(files["modern.json"]["binaries"])
     record = {"schema": qualify.CASE_SCHEMA, "network": network, "mode": mode, "run_id": "one",
               "host": host, "candidate": candidate, "harness": HARNESS, "profile": pins,
               "chunks": 3, "reference_status": 0, "preflight": []}
@@ -195,6 +224,59 @@ class Cases(unittest.TestCase):
         status, cases, _ = self.report()
         self.assertEqual(status, 1)
         self.assertEqual({key: cases[key]["status"] for key in gaps}, dict.fromkeys(gaps, "fail"))
+
+    def test_a_converted_client_must_run_on_v23_and_compare_the_core_answers(self):
+        def not_run(files, _):
+            del files["modern.json"]
+
+        def earlier_version(files, _):
+            files["modern.json"]["negotiation"]["cli"] = [20]
+
+        def unmeasured(files, _):
+            doc = files["modern.json"]
+            probe = next(p for p in doc["probes"] if p["probe"] == "queryNetwork/tip")
+            probe.update(verdict="UNCOMPARED", compared="none", message="no independent value")
+            doc["totals"]["PASS"] -= 1
+            doc["totals"]["UNCOMPARED"] = 1
+
+        def missing_wrapper(files, _):
+            doc = files["modern.json"]
+            doc["probes"].remove(next(p for p in doc["probes"] if p["probe"].endswith("+cbor")))
+            doc["totals"]["PASS"] -= 1
+
+        failed = {SERVE: not_run, ("prime-mainnet", "serve"): earlier_version,
+                  ("prime-testnet", "serve"): unmeasured, ("vector-mainnet", "serve"): missing_wrapper}
+        for key, change in failed.items():
+            case(self.out, key, self.build, change=change)
+        status, cases, _ = self.report()
+        self.assertEqual(status, 1)
+        self.assertEqual({key: cases[key]["status"] for key in failed}, dict.fromkeys(failed, "fail"))
+
+    def test_a_modern_receipt_binds_the_same_point_and_binary(self):
+        def other_point(files, _):
+            files["modern.json"]["tip"] = dict(TIP, slot=45)
+
+        def other_cli(files, _):
+            files["modern.json"]["binaries"]["cli"] = "ef" * 32
+
+        for changed, network in ((other_point, "prime-mainnet"), (other_cli, "vector-mainnet")):
+            folder = case(self.out, (network, "serve"), self.build, change=changed)
+            self.assertEqual(json.loads((folder / "record.json").read_text())["status"], "unavailable")
+
+    def test_the_summary_keeps_uncompared_results_out_of_the_pass_count(self):
+        def missing_oracle(files, _):
+            doc = files["modern.json"]
+            probe = next(p for p in doc["probes"] if p["probe"] == "top/DebugLedgerConfig")
+            probe.update(verdict="UNCOMPARED", compared="none", message="no recorded answer")
+            doc["totals"]["PASS"] -= 1
+            doc["totals"]["UNCOMPARED"] = 1
+
+        folder = case(self.out, SERVE, self.build, change=missing_oracle)
+        doc = json.loads((folder / "modern.json").read_text())
+        count = sum(p["client"] == "raw" for p in doc["probes"])
+        _, cases, _ = self.report()
+        self.assertEqual(cases[SERVE]["status"], "pass")
+        self.assertIn(f"{count - 1}/{count} (1 not compared)", qualify.passed(cases[SERVE]["rows"]))
 
     def test_an_old_client_that_cannot_name_the_tip_era_must_still_query_other_eras(self):
         tips = dict(TIP, era="Babbage")

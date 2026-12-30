@@ -2,7 +2,9 @@
 
 Nothing here is hard-coded, and the check never prints the values.
 """
+from collections import deque
 import hashlib
+from itertools import islice
 import json
 
 import minicbor
@@ -70,19 +72,34 @@ def address_text(address):
     return bech32("addr" if mainnet else "addr_test", address)
 
 
+def removed_in_conway(data, fields):
+    """Ogmios cannot translate PPUP, genesis delegation or MIR to a Conway tip."""
+    if 6 in fields:
+        return True
+    if 4 not in fields:
+        return False
+    start = fields[4][0]
+    if data[start] >> 5 == 6:
+        start = minicbor.head(data, start)[2]
+    return any(minicbor.value(data, minicbor.head(data, at)[2]) in (5, 6)
+               for at, _ in minicbor.items(data, start))
+
+
 class Inputs:
-    def __init__(self, profile):
+    def __init__(self, profile, tip_era):
+        self.conway = tip_era.lower() == "conway"
         self.network = 1 if profile["network_id"] == "Mainnet" else 0
-        self.points = []  # (slot, header hash) of every block of the prefix
+        self.points = []  # the first two and last six points used by the cursor probes
         self.unspent = {}  # (transaction id, index) -> address bytes
-        self.spent = set()
-        self.transaction = None  # (id, CBOR) of the newest Shelley-based transaction
+        self.transaction = None  # newest Shelley-based transaction readable at the tip
         self.newest = None  # the id of the newest transaction of any era
         self.stakes = []  # (header nibble 0xe0 key or 0xf0 script, 28-byte hash)
+        self.needed = {0xe0: 3, 0xf0: 2}
         self.pools = []  # 28-byte pool ids
 
     def add_stake(self, kind, digest):
-        if (kind, digest) not in self.stakes:
+        if self.needed[kind] and (kind, digest) not in self.stakes:
+            self.needed[kind] -= 1
             self.stakes.append((kind, digest))
 
     def genesis(self, config_dir, files):
@@ -112,7 +129,7 @@ class Inputs:
             inputs, outputs, _ = minicbor.items(data, start)
             for span in minicbor.items(data, inputs[0]):
                 wrapped = minicbor.value(data, minicbor.items(data, span[0])[1][0])
-                self.spent.add(tuple(minicbor.value(wrapped)))
+                self.unspent.pop(tuple(minicbor.value(wrapped)), None)
             for index, output in enumerate(minicbor.items(data, outputs[0])):
                 first = minicbor.items(data, output[0])[0]
                 self.unspent[identifier, index] = bytes(data[first[0]:first[1]])
@@ -137,22 +154,28 @@ class Inputs:
                 at = spend[0]
                 if data[at] >> 5 == 6:  # the set tag 258
                     at = minicbor.head(data, at)[2]
-                self.spent.update(self.outref(data, span) for span in minicbor.items(data, at))
+                for span in minicbor.items(data, at):
+                    self.unspent.pop(self.outref(data, span), None)
             identifier = blake256(data[start:end])
             self.newest = identifier
-            item = auxiliary.get(number)
-            aux = bytes(data[item[0]:item[1]]) if item else b"\xf6"
-            witness_bytes = bytes(data[witness[0]:witness[1]])
-            if era >= 5:  # Alonzo on: the validity flag is part of the transaction
-                flag = b"\xf4" if number in invalid else b"\xf5"
-                cbor = b"\x84" + bytes(data[start:end]) + witness_bytes + flag + aux
-            else:
-                cbor = b"\x83" + bytes(data[start:end]) + witness_bytes + aux
-            self.transaction = identifier, cbor
+            if not self.conway or not removed_in_conway(data, fields):
+                item = auxiliary.get(number)
+                aux = bytes(data[item[0]:item[1]]) if item else b"\xf6"
+                witness_bytes = bytes(data[witness[0]:witness[1]])
+                if era >= 5:
+                    flag = b"\xf4" if number in invalid else b"\xf5"
+                    cbor = b"\x84" + bytes(data[start:end]) + witness_bytes + flag + aux
+                else:
+                    cbor = b"\x83" + bytes(data[start:end]) + witness_bytes + aux
+                self.transaction = identifier, cbor
+            outputs = minicbor.items(data, fields[1][0]) if 1 in fields else []
+            # An invalid transaction consumes the collateral only. Its return
+            # output, if present, follows the omitted ordinary output indices.
             if number in invalid:
-                continue
-            outputs = fields.get(1)
-            for index, (at, _) in enumerate(minicbor.items(data, outputs[0]) if outputs else ()):
+                created = [(len(outputs), fields[16])] if 16 in fields else []
+            else:
+                created = enumerate(outputs)
+            for index, (at, _) in created:
                 output = minicbor.value(data, at)
                 address = output[0]  # an array, or from Babbage a map with key 0
                 self.unspent[identifier, index] = address
@@ -161,24 +184,28 @@ class Inputs:
 
     def unspent_outputs(self, limit):
         """Unspent outputs, newest first: (transaction id, index, address)."""
-        found = [(transaction, index, address) for (transaction, index), address in
-                 self.unspent.items() if (transaction, index) not in self.spent]
-        return found[::-1][:limit]
+        return [(tx, index, self.unspent[tx, index])
+                for tx, index in islice(reversed(self.unspent), limit)]
 
     def address(self, kind, digest):
         return bytes([kind | self.network]) + digest
 
 
-def read(immutable, chunks, profile, config_dir):
-    inputs = Inputs(profile)
+def read(immutable, chunks, profile, config_dir, tip_era):
+    inputs = Inputs(profile, tip_era)
+    recent = deque(maxlen=6)
     inputs.genesis(config_dir, profile["genesis"])
     for chunk in range(chunks):
         for point, data in reference.chunk_blocks(immutable, chunk):
-            inputs.points.append(point)
+            if len(inputs.points) < 2:
+                inputs.points.append(point)
+            else:
+                recent.append(point)
             tag, block = minicbor.items(data, 0)
             era = minicbor.value(data, tag[0])
             if era == 1:
                 inputs.byron_block(data, block)
             elif era > 1:
                 inputs.shelley_block(data, era, block)
+    inputs.points.extend(recent)
     return inputs

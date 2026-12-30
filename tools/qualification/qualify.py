@@ -9,8 +9,9 @@ A case is one network in one launch mode: run is the cardano-node contract, serv
 contract. A candidate DIR holds bin/marrow, lib/ and share/marrow/. For each case, run starts
 the stock node of the network's launch release (tools/reference/reference.py --profile-release)
 on a prefix and, in its private network, tests/relay.py twice: the raw local queries against a
-stock downstream, then the external clients. Without --source, a Cardano network uses its pinned
-public prefix. The default is each network in each mode. --resume keeps a case that passed with
+stock downstream, then the external clients. On Prime and Vector the serve pass also checks
+version 23 against converted stock answers. Without --source, Cardano uses its pinned prefix.
+The default is each network in each mode. --resume keeps a case that passed with
 the same build, harness and prefix.
 
 report merges the records in the output folders of run, also of other machines. It takes a
@@ -41,6 +42,7 @@ import uuid
 sys.dont_write_bytecode = True  # leave the worktree of the lab modules unchanged
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools/clients"), str(ROOT / "tools/reference")]
+import modern  # noqa: E402  load the tracing proxy before the state query client
 import matrix  # noqa: E402
 import ogmios  # noqa: E402
 import reference  # noqa: E402
@@ -51,10 +53,12 @@ MODES = ("run", "serve")
 PASSES = {"raw": ("--downstream", "--matrix", "matrix.json"),
           "clients": ("--clients", "--client-report", "clients.json")}
 RESULTS = ("reference.log", "reference.json", "passes.json", "raw.log", "clients.log",
-           "matrix.json", "clients.json")
+           "matrix.json", "clients.json", "modern.json")
 # The code and pins that decide a result. A record of other bytes is stale.
 HARNESS = ("tests/relay.py", "tools/reference/reference.py", "tools/reference/labclock.c",
            "tools/reference/prefixes.json", "tools/clients/check.py", "tools/clients/matrix.py",
+           "tools/clients/modern.py", "fixtures/configanswer/prime-testnet-11.2.4.json",
+           "fixtures/configanswer/prime-mainnet-11.2.4.json",
            "tools/clients/ogmios.py", "tools/clients/n2c.py", "tools/clients/chain.py",
            "tools/clients/minicbor.py", "tools/state/n2c.py", "tools/state/utxo.py",
            "tools/cluster/peers.py", "tools/qualification/qualify.py",
@@ -64,9 +68,9 @@ REPORT_SCHEMA = "marrow-qualification/1"
 MATCH = ("match", "boundary-same")  # the good verdicts of a matrix comparison
 ORDER = {"fail": 0, "pass": 1, "unavailable": 2}  # the status of a case run more than once
 EXIT = {"pass": 0, "fail": 1, "incomplete": 2}
-OUTSIDE = ("Not covered: forks and rollback under load, transaction submission, sync speed, the "
-           "container image, and the Dingo client set that offers only version 23 on Vector and "
-           "Prime (fixtures/dingowire/mapping.json).")
+OUTSIDE = ("Not covered: forks and rollback under load, transaction submission, sync speed and "
+           "the container image. On Apex, v23 checks use conversions, not a v23 reference node. "
+           "UNCOMPARED probes are not evidence of equal results.")
 
 
 class Misbound(Exception):
@@ -127,6 +131,7 @@ def profile(manifest, network):
             "node_archive": reference.release(manifest, node)["sha256"],
             "source_commit": entry["source"]["commit"],
             "files": {pin["path"]: pin["sha256"] for pin in reference.config_pins(entry)},
+            "modern_cli": next(r["cli"] for r in manifest["releases"] if r["node"] == modern.CLI),
             "launch_clients": entry["reference"]["clients"]}
 
 
@@ -297,6 +302,81 @@ def client_results(folder, network, tip, mode):
     return rows, reasons, limits
 
 
+def needs_modern(network, mode, tip):
+    return mode == "serve" and network not in reference.CARDANO_NETWORKS and tip["era"] != "Byron"
+
+
+def modern_results(folder, network, pins, tip, binaries):
+    """Treat a converted answer, a derived answer and an unverified answer separately."""
+    path = folder / "modern.json"
+    if not path.is_file():
+        return [], ["v23: no results"], {}
+    doc = load(path)
+    bind((doc["schema"], doc["profile"], doc["tip"], doc["stock_version"], doc["target_pool_limit"])
+         == ("marrow-modern-clients/1", network, tip, modern.STOCK[pins["node"]][0], 1_048_576),
+         "modern.json is of another run")
+    bind(doc["ogmios"] == modern.OGMIOS and doc["cardano_cli"] == {"cli": pins["modern_cli"]}
+         and doc["binaries"] == binaries and binaries is not None and set(binaries) == {"cli", "ogmios"},
+         "modern.json names other client binaries")
+    clients = {"cli": pins["modern_cli"], "ogmios": modern.OGMIOS, "raw": modern.CLI}
+    reasons = [f"v23: {problem}" for problem in doc["errors"]]
+    if doc["negotiation"] != {client: [modern.VERSION] for client in clients}:
+        reasons.append("v23: a client did not negotiate version 23 alone")
+    probes = doc["probes"]
+    totals = Counter(p["verdict"] for p in probes)
+    if Counter(doc["totals"]) != totals:
+        reasons.append("v23: the totals do not describe the probes")
+    # A filtered run or a successful handshake alone cannot qualify the endpoint.
+    required = {
+        "raw": {"handshake", "top/GetChainPoint", "top/GetChainBlockNo", "top/GetSystemStart",
+                "hfc/GetInterpreter", "hfc/GetCurrentEra", "ledger/0.GetLedgerTip",
+                "ledger/3.GetCurrentPParams", "ledger/11.GetGenesisConfig", "ledger/13.DebugChainDepState"},
+        "cli": {"query tip", "query slot-number", "query era-history", "query protocol-parameters",
+                "query tx-mempool info"},
+        "ogmios": {"queryNetwork/tip", "queryLedgerState/tip", "queryLedgerState/eraSummaries",
+                   "queryLedgerState/protocolParameters", "acquired tip point", "mempool",
+                   "chainsync rollback", "http queryLedgerState/tip"},
+    }
+    era = matrix.ERAS.index(tip["era"])
+    # Probe names, not argument values, determine coverage. A tag absent from the
+    # older reference still requires a response and a GetCBOR round trip.
+    empty = dict.fromkeys(("pools", "credentials", "outputs", "addresses", "dreps", "cold", "hot", "actions"), ())
+    raw = {f"{p.group}/{p.name}" for p in matrix.probes(
+        matrix.RELEASES[modern.CLI], modern.VERSION, era, dict(empty, network=0), False)}
+    seen, counts = set(), {}
+    for p in probes:
+        client, name, verdict, basis = p["client"], p["probe"], p["verdict"], p["compared"]
+        if client not in clients or (client, name) in seen:
+            reasons.append(f"v23: unexpected or repeated probe {client} {name}")
+            continue
+        seen.add((client, name))
+        if client == "raw":
+            raw.discard(name)
+        if verdict == "PASS" and basis in ("converted-stock", "derived"):
+            required[client].discard(name)
+        elif (verdict != "UNCOMPARED" or basis not in ("none", "client-local") or not p["message"]
+              or client == "raw" and name.endswith("+cbor")):
+            reasons.append(f"v23: {client} {name}: {verdict} ({basis})")
+        if p["target"] == "failed" or (client == "raw" and name == "handshake"
+                                      and p["target"] != f"accepts {modern.VERSION}"):
+            reasons.append(f"v23: {client} {name} did not work on the relay")
+        found, statuses = counts.setdefault((client, basis), (Counter(), Counter()))
+        found[verdict] += 1
+        if p.get("stock") is not None:
+            statuses[p["stock"]] += 1
+    if raw:
+        reasons.append(f"v23: missing raw probes: {listed(sorted(raw))}")
+    for client, missing in required.items():
+        if missing:
+            reasons.append(f"v23: {client} missing comparisons: {listed(sorted(missing))}")
+    rows = [{"client": f"v23-{client}", "release": clients[client], "n2c": doc["negotiation"].get(client, []),
+             "family": basis, "verdicts": dict(values), "stock": dict(statuses)}
+            for (client, basis), (values, statuses) in counts.items()]
+    limits = {"absent": doc["absent"], "data": doc["data"] + doc["limitations"],
+              "not_probed": list(doc["not_probed"])}
+    return rows, reasons, limits
+
+
 def reference_failure(folder, status):
     log = folder / "reference.log"
     lines = [line for line in log.read_text(errors="replace").splitlines()
@@ -335,13 +415,22 @@ def evaluate(folder, record):
     client_rows, client_reasons, limits = client_results(folder, network, tip, mode)
     reasons += raw_reasons + client_reasons
     rows = raw_rows + client_rows
+    if needs_modern(network, mode, tip):
+        extra, failures, coverage = modern_results(folder, network, pins, tip, facts.get("modern_binaries"))
+        rows.extend(extra)
+        reasons.extend(failures)
+        for key, entries in coverage.items():
+            limits.setdefault(key, []).extend(f"v23: {entry}" for entry in entries)
+    elif (folder / "modern.json").exists():
+        raise Misbound("unexpected version 23 results")
     relay = evidence.get("raw") or evidence.get("clients") or {}
     if "local_answers" in relay:
         rows.append({"client": "relay.py", "release": pins["node"],
                      "n2c": [relay["local_version"]], "family": "local answers",
                      "verdicts": {"match": relay["local_answers"]}})
     result = {"tip": tip, "chunks": facts["chunks"], "prefix": facts["prefix"],
-              "binaries": facts["binaries"], "relay": relay, "rows": rows, "limits": limits}
+              "binaries": facts["binaries"], "modern_binaries": facts.get("modern_binaries"),
+              "relay": relay, "rows": rows, "limits": limits}
     return "fail" if reasons else "pass", reasons, result
 
 
@@ -447,19 +536,21 @@ def passed(rows):
     """"good/asked" of each client release, with the node-to-client versions that it used."""
     groups = {}
     for row in rows:
-        found = groups.setdefault((row["client"], row["release"]), [0, 0, 0, set()])
+        found = groups.setdefault((row["client"], row["release"]), [0, 0, 0, set(), 0])
         good = ("PASS",) if "stock" in row else MATCH  # client rows have the stock statuses
         if row["family"] == "handshake":
             good = (*good, "serve-offer")
         found[0] += sum(n for verdict, n in row["verdicts"].items() if verdict in good)
         found[1] += sum(row["verdicts"].values())
         found[2] += row.get("stock", {}).get("unavailable", 0)
+        found[4] += row["verdicts"].get("UNCOMPARED", 0)
         if row["family"] != "handshake":
             found[3].update(row["n2c"])
     return "; ".join(
         f"{client} {release} v{matrix.ranges(versions) or '?'}: {good}/{total}"
         + (f" ({era} unavailable in the era)" if era else "")
-        for (client, release), (good, total, era, versions) in groups.items())
+        + (f" ({uncompared} not compared)" if uncompared else "")
+        for (client, release), (good, total, era, versions, uncompared) in groups.items())
 
 
 def render(report):
@@ -516,7 +607,7 @@ def render(report):
     return "\n".join(lines) + "\n"
 
 
-def preflight(network, source, chunks, capture):
+def preflight(network, mode, source, chunks, capture, manifest):
     """Why this machine cannot run the case."""
     problems = [] if capture else ["tests/relay.py has no --client-report option"]
     if source is None and network not in reference.CARDANO_NETWORKS:
@@ -528,6 +619,9 @@ def preflight(network, source, chunks, capture):
             problems.append(f"{immutable} has no {missing[0]}")
     try:
         ogmios.binary(cache_root(), ogmios.OF_NETWORK[network], False)
+        if mode == "serve" and network not in reference.CARDANO_NETWORKS:
+            ogmios.binary(cache_root(), modern.OGMIOS, False)
+            modern.cli_binary(cache_root(), manifest, False)
     except ogmios.ClientError as error:
         problems.append(str(error))
     return problems
@@ -554,7 +648,7 @@ def run_case(args, manifest, build, current, network, mode, capture):
               "host": socket.gethostname(), "started": now(), "candidate": build,
               "harness": current, "profile": profile(manifest, network), "chunks": chunks,
               "source": None if source is None else str(source), "reference_status": None,
-              "preflight": preflight(network, source, chunks, capture)}
+              "preflight": preflight(network, mode, source, chunks, capture, manifest)}
     if not record["preflight"]:
         command = [sys.executable, ROOT / "tools/reference/reference.py", "--network", network,
                    "--profile-release", "--chunks", str(chunks), "--timeout", str(args.timeout),
@@ -581,15 +675,24 @@ def run_passes(args):
                 "cardano-cli": reference.sha256(cli),
                 "ogmios": reference.sha256(ogmios.binary(
                     cache_root(), ogmios.OF_NETWORK[network], False))}
+    converted = needs_modern(network, args.mode, info["tip"])
+    modern_binaries = None
+    if converted:
+        modern_binaries = {
+            "cli": reference.sha256(modern.cli_binary(cache_root(), load(reference.MANIFEST), False)),
+            "ogmios": reference.sha256(ogmios.binary(cache_root(), modern.OGMIOS, False))}
     save(args.folder / "reference.json", {
         "run_id": args.run_id, "network": network, "magic": info["magic"],
         "chunks": info["chunks"], "node": info["node"], "ledger": info["ledger"],
         "node_release": env["REFERENCE_NODE_RELEASE"], "tip": info["tip"], "binaries": binaries,
+        "modern_binaries": modern_binaries,
         "prefix": prefix_digests(Path(env["REFERENCE_IMMUTABLE"]), info["chunks"])})
     libraries = f"{args.binary.parents[1] / 'lib'}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
     settings = dict(env, LD_LIBRARY_PATH=libraries, PYTHONDONTWRITEBYTECODE="1")
     passes = {}
     for name, flags in PASSES.items():
+        if converted and name == "clients":
+            flags += ("--modern-clients", "--modern-report", "modern.json")
         command = [sys.executable, ROOT / "tests/relay.py", args.binary, "--mode", args.mode,
                    "--timeout", str(args.timeout),
                    *(args.folder / flag if flag.endswith(".json") else flag for flag in flags)]

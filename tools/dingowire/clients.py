@@ -141,7 +141,8 @@ def run(facts, sockets, clis, era):
     manifest = json.loads(reference.MANIFEST.read_bytes())
     profile = next(p for p in manifest["profiles"] if p["name"] == facts["network"])
     config = Path(env["REFERENCE_CONFIG"])
-    inputs = chain.read(Path(env["REFERENCE_IMMUTABLE"]), facts["chunks"], profile, config.parent)
+    inputs = chain.read(Path(env["REFERENCE_IMMUTABLE"]), facts["chunks"], profile, config.parent,
+                        wire.n2c.ERAS[era])
     genesis = json.loads((config.parent / profile["genesis"]["shelley"]["path"]).read_bytes())
     start = datetime.fromisoformat(genesis["systemStart"].replace("Z", "+00:00"))
     network = (["--mainnet"] if profile["network_id"] == "Mainnet"

@@ -474,7 +474,7 @@ def check(args, root, manifest):
         clis["fixture-cli"] = str(fixture)
     versions = {name: subprocess.run([path, "--version"], capture_output=True, text=True,
                                      check=True).stdout.split()[1] for name, path in clis.items()}
-    inputs = chain.read(Path(env["REFERENCE_IMMUTABLE"]), ready["chunks"], profile, config.parent)
+    inputs = chain.read(Path(env["REFERENCE_IMMUTABLE"]), ready["chunks"], profile, config.parent, tip["era"])
     genesis = json.loads((config.parent / profile["genesis"]["shelley"]["path"]).read_bytes())
     start = datetime.fromisoformat(genesis["systemStart"].replace("Z", "+00:00"))
     network = (["--mainnet"] if profile["network_id"] == "Mainnet"
@@ -498,7 +498,7 @@ def check(args, root, manifest):
         (not inputs.unspent_outputs(1), "no unspent output: UTxO probes ask for absent entries"),
         (not inputs.stakes, "no stake credential: reward probes ask for an absent one"),
         (not inputs.pools, "no genesis stake pool: pool probes ask for an absent one"),
-        (not inputs.transaction, "no Shelley-based transaction: no evaluateTransaction probe"),
+        (not inputs.transaction, "no Shelley-based transaction readable at this tip: no evaluateTransaction probe"),
         (era < ERAS.index("conway"), f"the tip is in {tip['era']}: Conway queries are only "
                                      "checked as unavailable"),
     ) if missing]

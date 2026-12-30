@@ -6,14 +6,16 @@
 
 Both nodes start empty. They see the same stock history over distinct private
 connections from a synthetic ledger peer snapshot. This tests the availability
-threshold, not independence of the sources or real stake weights. The four
-reachable peers serve valid headers beyond k. Open the remaining links only
-after the relay has reached the limit. No more blocks are produced.
+threshold, not independence of the sources or real stake weights. Start with
+one fewer reachable peer than required. Open the remaining links only after
+the relay has reached the limit. No more blocks are produced.
 """
 import argparse
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
 import socket
 import tempfile
 import time
@@ -44,11 +46,21 @@ class Link(peers.Link):
         return unit
 
 
-def setup(info, folder, links):
+def setup(info, folder, links, minimum, active):
     source = Path(os.environ['REFERENCE_CONFIG'])
-    config = json.loads(source.read_bytes())['Configuration']
+    settings = json.loads(source.read_bytes())
+    config = settings['Configuration']
     assert config.get('Consensus', {}).get('ConsensusMode') == 'GenesisMode', config.get('Consensus')
-    assert len(links) > 5
+    if minimum is not None or active is not None:
+        network = config.setdefault('Network', {})
+        if minimum is not None:
+            network['MinBigLedgerPeersForTrustedState'] = minimum
+        if active is not None:
+            network['SyncTargetNumberOfActiveBigLedgerPeers'] = active
+        copy = folder / 'config'
+        shutil.copytree(source.parent, copy)
+        source = copy / source.name
+        source.write_text(json.dumps(settings))
     genesis = source.parent / config['Protocol']['ShelleyGenesisFile']
     k = json.loads(genesis.read_bytes())['securityParam']
     assert info['tip']['block'] > k * 2, 'give at least 12 preprod chunks'
@@ -66,7 +78,7 @@ def setup(info, folder, links):
     return source, topology, k
 
 
-def held_point(process, sock, magic, k, links, timeout):
+def held_point(process, sock, magic, k, links, reachable, timeout):
     """A live node stays at the same point with more headers available."""
     until = time.monotonic() + timeout
     start, previous, observed = None, None, None
@@ -79,8 +91,8 @@ def held_point(process, sock, magic, k, links, timeout):
             height = number[-1] if number else 0
             active = sum(link.accepted and bool(link.live) for link in links)
             observed = (height, active, [link.answers for link in links])
-            assert height <= k, f'selected past k with only four peers: {observed}'
-            if active == 4 and any(link.answers for link in links) and height >= k - 10:
+            assert height <= k, f'selected past k with only {reachable} peers: {observed}'
+            if active == reachable and any(link.answers for link in links) and height >= k - 10:
                 if point != previous:
                     previous, start = point, time.monotonic()
                 elif time.monotonic() - start >= 2:
@@ -91,11 +103,14 @@ def held_point(process, sock, magic, k, links, timeout):
     raise AssertionError(f'no stable limit near k={k}: last block, peers and segments {observed}')
 
 
-def exercise(name, binary, info, folder, timeout):
+def exercise(name, binary, info, folder, args):
+    timeout = args.timeout
+    required = args.minimum if args.minimum is not None else 5
+    reachable = required - 1
     links = [Link(info['port']) for _ in range(8)]
-    for link in links[4:]:
+    for link in links[reachable:]:
         link.down()
-    source, topology, k = setup(info, folder, links)
+    source, topology, k = setup(info, folder, links, args.minimum, args.sync_active)
     sock = folder / 's'
     command = [binary, 'run', '--config', source, '--topology', topology, '--database-path', folder / 'db',
                '--socket-path', sock, '--host-addr', '127.0.0.1', '--port', '22442']
@@ -111,16 +126,18 @@ def exercise(name, binary, info, folder, timeout):
                 relay.check_running(process)
                 assert time.monotonic() < deadline, 'no client socket'
                 time.sleep(0.05)
-            point, number = held_point(process, sock, info['magic'], k, links, timeout)
-            print(f'{name}: four peers held at slot {point[0]}, block {number}, k={k}', flush=True)
+            point, number = held_point(process, sock, info['magic'], k, links, reachable, timeout)
+            print(f'{name}: {reachable} peers held at slot {point[0]}, block {number}, k={k}', flush=True)
+            if name == 'marrow':
+                process.send_signal(signal.SIGHUP)
             started = time.monotonic()
-            for link in links[4:]:
+            for link in links[reachable:]:
                 link.up()
             tip = info['tip']
             wanted = [tip['slot'], bytes.fromhex(tip['hash'])]
             relay.wait_tip(process, sock, info['magic'], 23, wanted, timeout)
             count = sum(link.accepted for link in links)
-            assert count >= 5, f'reached the tip over only {count} accepted sessions'
+            assert count >= required, f'reached the tip over only {count} accepted sessions'
             print(f'{name}: {count} accepted sessions, reached {tip["hash"]} '
                   f'in {time.monotonic() - started:.2f} s after restoration', flush=True)
             relay.compare_local(sock, info, 23)
@@ -132,7 +149,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
     parser.add_argument('--timeout', type=float, default=120)
+    parser.add_argument('--minimum', type=int, choices=range(2, 8), help='override the Genesis trust threshold')
+    parser.add_argument('--sync-active', type=int, choices=range(2, 9), help='override the Genesis active peer target')
     args = parser.parse_args()
+    if args.sync_active and args.sync_active < (args.minimum or 5):
+        parser.error('sync target cannot reach the selected threshold')
     info = json.loads(Path(os.environ['REFERENCE_READY']).read_bytes())
     if info['host'] != '127.0.0.1' or {name for _, name in socket.if_nameindex()} != {'lo'}:
         raise RuntimeError('run through the private reference lab')
@@ -140,9 +161,9 @@ def main():
     points = []
     for name, binary in [('stock', control), ('marrow', args.binary)]:
         with tempfile.TemporaryDirectory(prefix='bootstrap-') as work:
-            points.append(exercise(name, binary, info, Path(work), args.timeout))
+            points.append(exercise(name, binary, info, Path(work), args))
     assert points[0] == points[1], f'different limits: {points}'
-    print('Genesis: the same limit point with four peers and the same final ledger')
+    print(f'Genesis: the same limit point with {(args.minimum or 5) - 1} peers and the same final ledger')
 
 
 if __name__ == '__main__':

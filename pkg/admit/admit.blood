@@ -1,0 +1,96 @@
+namespace admit
+
+pub struct Error { pub reason: str }
+
+/// Node 11 adds a five-second validation budget to the block-based measures.
+pub fn capacity(s: ledger.State, override_bytes: Option<u64>) -> mempool.Cost {
+    let p = s.protocol.current
+    let limit = mempool.Cost {
+        bytes: p.max_block_body_size.to_u64().saturating_sub(1024), ex_memory: 0, ex_steps: 0,
+        ref_script_bytes: if s.protocol.era == blocks.CONWAY { limits.MAX_BLOCK_REF_SCRIPT_BYTES } else { 0 },
+        validation_micros: 0,
+    }
+    if p.scripts is .Some(scripts) {
+        limit.ex_memory = scripts.max_block_units.memory
+        limit.ex_steps = scripts.max_block_units.steps
+    }
+    mempool.capacity(limit, override_bytes, if s.node.max_major >= 11 { 5_000_000 } else { std.u64.MAX })
+}
+
+pub fn release(node: str) -> rejection.Release {
+    if node.starts_with("11.") { .Node11_2 } else if node.starts_with("10.1.") { .Node10_1 } else { .Node10_5 }
+}
+
+priv fn rejected(s: ledger.State, tx: txseq.Tx, slot: u64, dialect: rejection.Dialect, predicate: ledger.Predicate)
+    -> poolwire.Verdict needs { headers.Native } fails { Error, headers.NativeFault } {
+    let error = rejecttx.encode(dialect, s, tx, slot, predicate) catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        rejecttx.Error.Fault { reason } => fail Error { reason: "inconsistent transaction refusal: $reason" },
+        rejecttx.Error.Malformed { .. } | rejecttx.Error.Unsupported { .. } | rejecttx.Error.Dialect { .. } => return .Discard,
+    }
+    .Reject { era: dialect.era, error }
+}
+
+priv fn judge(mut s: ledger.State, base: mempool.Base, job: poolwire.Job, node: rejection.Release) -> poolwire.Verdict
+    needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
+    let started = std.perf.now_ns()
+    let kind = s.begin_pending(base.slot) catch { e => fail Error { reason: "pool forecast: $e" } }
+    let .Some(era) = localtx.Era.from_index(kind.to_u64() - 1) else { fail Error { reason: "unknown ledger era" } }
+    let .Some(offered) = localtx.Era.from_index(job.tx.era.index()) else { return .Discard }
+    if offered != era { return .EraMismatch { tx: offered, ledger: era } }
+    let .Some(id) = job.id else { return .Discard }
+    let flags: txenvelope.Flag = if node == .Node11_2 { .Optional } else { .Required }
+    let .Ok(tx) = try txenvelope.parse(kind, flags, job.tx.payload) else { return .Discard }
+    let max = s.protocol.current.max_tx_size.to_u64()
+    if node == .Node10_1 {
+        let .Ok(size) = try rejecttx.pool_size(node, tx) else { return .Discard }
+        if size > max {
+            if job.source != .Local { return .Discard }
+            let dialect = rejection.Dialect { release: node, era, protocol: s.protocol.current.protocol_version.major }
+            return rejected(s, tx, base.slot, dialect, .Limits(.TxTooBig { size, max }))?
+        }
+    }
+    let policy: ledger.Policy = if job.source == .Peer { .Peer } else { .Check }
+    let receipt = s.stage(tx, policy) catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        ledger.Error.Configuration { reason } | ledger.Error.Internal { reason } => fail Error { reason },
+        ledger.Error.Refused { .. } | ledger.Error.Unsupported { .. } => return .Discard,
+        predicate => {
+            if job.source != .Local { return .Discard }
+            let dialect = rejection.Dialect { release: node, era, protocol: s.protocol.current.protocol_version.major }
+            return rejected(s, tx, base.slot, dialect, predicate)?
+        },
+    }
+    if id.hash != receipt.id { fail Error { reason: "inconsistent transaction id" } }
+    let used = receipt.used
+    let cost = mempool.Cost {
+        bytes: used.size + 4, ex_memory: used.ex_units.memory, ex_steps: used.ex_units.steps,
+        ref_script_bytes: used.ref_script_bytes,
+        validation_micros: (std.perf.now_ns() - started) / 1000,
+    }
+    let effects = mempool.Effects.from_tx(job.tx, receipt.phase2_valid) catch {
+        _ => fail Error { reason: "cannot index the effects of an accepted transaction" },
+    }
+    .Accept { effects, cost }
+}
+
+/// The responder gives queued transactions before new ones. Do not tell the
+/// client that the ledger accepted a transaction until it has a pool ticket.
+/// When no room remains the job waits, without reserving inputs in the ledger.
+pub fn process(mut s: ledger.State, mut pool: mempool.Pool, mut server: respond.Responder, node: rejection.Release)
+    -> bool needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
+    let base = pool.base()
+    if base.point != s.point().point { fail Error { reason: "pool and ledger read different tips" } }
+    for _ in 0..32 {
+        let .Some(job) = server.job(pool) else { return false }
+        let found = judge(mut s, base, job, node)?
+        let staged = found is .Accept { .. }
+        let result = server.judge(mut pool, move found) catch { e => fail Error { reason: "transaction queue: $e" } }
+        if staged && !(result is .Admitted { .. }) {
+            s.unstage() catch { e => fail Error { reason: "transaction rollback: $e" } }
+        }
+        if s.pending_count() != pool.len() { fail Error { reason: "pending effects and inventory differ" } }
+        if result == .Retry { return false }
+    }
+    true
+}

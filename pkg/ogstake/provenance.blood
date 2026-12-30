@@ -4,13 +4,33 @@
 // the genesis, as the ledger does.
 namespace ogstake
 
+// Keep only the values that the reply needs, not the inspection ledger or
+// the JSON of every delegator. Send at most one page plus its last entry.
+priv const PAGE_BYTES: u64 = 65_536
+
+priv struct Group {
+    reward: rewards.PoolReward
+    blocks: u64
+    stake: u64 = 0
+    members: Vec<(address.Credential, u64)> = []
+}
+
+pub struct Provenance {
+    priv total: u64
+    priv groups: Vec<Group>
+    priv pool: u64 = 0
+    priv member: u64 = 0
+}
+
 /// The result of `queryLedgerState/rewardsProvenance` in the epoch of `state`, with `active_slots`
 /// the `activeSlotsCoeff` of the Shelley genesis. It reads only what does not change within an
 /// epoch: the go snapshot and the fee snapshot, the blocks of the epoch before, the reserves, the
 /// protocol parameters of the epoch before, the maximum supply, and the current era with its epoch
 /// length. A state of any block of an epoch thus answers for every point of that epoch on its
 /// chain. Byron has no rewards.
-pub fn rewards_provenance(state: ledger.State, active_slots: updates.Ratio) -> str fails { apitypes.Error } {
+/// Append the first page to `out`. Continue with [[Provenance.next]] if a cursor remains.
+pub fn rewards_provenance(state: ledger.State, active_slots: updates.Ratio, mut out: str) -> Option<Provenance>
+    fails { apitypes.Error } {
     let era = state.time.current_era()
     if era == localquery.Era.Byron.index() { fail unavailable() }
     let .Some(history) = state.time.era(era) else { fail internal("the current era has no parameters") }
@@ -23,30 +43,30 @@ pub fn rewards_provenance(state: ledger.State, active_slots: updates.Ratio) -> s
         slots: history.params.epoch_length,
     }
     let params = rewards.Params.from_updates(state.protocol.previous)
-    provenance_json(params, epoch, snapshots.go, state.account.previous_blocks())?
+    provenance_json(params, epoch, snapshots.go, state.account.previous_blocks(), mut out)?
 }
 
 // `blocks` are those of the epoch before, in ascending order of pool.
 priv fn provenance_json(
-    params: rewards.Params, epoch: rewards.Epoch, go: staking.Snapshot, blocks: [rewards.Blocks],
-) -> str fails { apitypes.Error } {
+    params: rewards.Params, epoch: rewards.Epoch, go: staking.Snapshot, blocks: [rewards.Blocks], mut first: str,
+) -> Option<Provenance> fails { apitypes.Error } {
     // The pots and the leader rewards of the pools that made blocks. No account decides them.
-    let update = rewards.calculate(params, epoch, go, blocks, { _ => true }) catch {
+    let update = rewards.pool_totals(params, epoch, go, blocks) catch {
         e => fail internal("reward calculation: $e"),
     }
     let eta = efficiency(params, epoch, blocks)?
     // Of each of those pools, its stake and the stakers that delegate to it.
-    let stakes: Vec<u64> = Vec.filled(update.pools.len(), 0)
-    let members: Vec<Vec<u64>> = []
-    for _ in 0..update.pools.len() { members.push([]) }
-    let active: u64 = 0
-    for i in 0..go.stakers.len() {
-        let staker = go.stakers[i]
-        active += staker.stake
+    let groups = Vec.with_capacity<Group>(update.pools.len())
+    for pool in update.pools {
+        let made = try std.slice.binary_search_by(blocks) { b => std.bytes.cmp(b.pool, pool.pool) }
+        let .Ok(at) = made else { fail internal("a reward without a block") }
+        groups.push(Group { reward: pool, blocks: blocks[at].count })
+    }
+    for staker in go.stakers {
         let found = try std.slice.binary_search_by(update.pools.view_of()) { p => std.bytes.cmp(p.pool, staker.pool) }
         if found is .Ok(at) {
-            stakes[at] += staker.stake
-            members[at].push(i)
+            groups[at].stake += staker.stake
+            groups[at].members.push((staker.credential, staker.stake))
         }
     }
     let total_stake = epoch.max_supply - epoch.reserves
@@ -56,39 +76,56 @@ priv fn provenance_json(
     let out = std.json.Writer.new()
     out.begin_object()
     write_ada(mut out, "totalStake", total_stake)
-    write_ada(mut out, "activeStake", std.num.max(active, 1))
+    write_ada(mut out, "activeStake", update.active)
     write_signed_ada(mut out, "fees", epoch.fees)
     write_signed_ada(mut out, "incentives", pot.to_i64() - epoch.fees)
     write_ada(mut out, "treasuryTax", update.treasury)
     write_ada(mut out, "totalRewards", pot)
     out.field_str("efficiency", ratio_text(eta))
-    out.key("stakePools")
-    out.begin_object()
-    for i in 0..update.pools.len() {
-        let pool = update.pools[i]
-        let made = try std.slice.binary_search_by(blocks) { b => std.bytes.cmp(b.pool, pool.pool) }
-        let .Ok(at) = made else { fail internal("a reward without a block") }
-        out.key(apiaddr.pool(pool.pool))
-        out.begin_object()
-        out.field_str("relativeStake", ratio_text(updates.Ratio.new(stakes[i], total_stake)))
-        out.field_u64("blocksMade", blocks[at].count)
-        write_ada(mut out, "totalRewards", pool.pot)
-        write_ada(mut out, "leaderReward", pool.leader)
-        out.key("delegators")
-        out.begin_array()
-        for k in members[i] {
-            let staker = go.stakers[k]
-            out.begin_object()
-            write_credential(mut out, "credential", staker.credential)
-            write_ada(mut out, "stake", staker.stake)
-            out.end_object()
+    out.end_object()
+    let header = out.finish()
+    // Leave the object open for the map of block-producing pools.
+    first.push(header[..header.len() - 1])
+    first.push(",\"stakePools\":{")
+    let scan = Provenance { total: total_stake, groups }
+    if scan.next(mut first) { .None } else { .Some(move scan) }
+}
+
+/// Append a bounded part. True once the JSON object is complete.
+pub fn Provenance.next(mut s: Provenance, mut out: str) -> bool {
+    let start = out.len()
+    while s.pool < s.groups.len() {
+        let group = s.groups[s.pool]
+        if s.member == 0 {
+            if s.pool > 0 { out.push(",") }
+            let pool = group.reward
+            let share = ratio_text(updates.Ratio.new(group.stake, s.total))
+            out.push("\"${apiaddr.pool(pool.pool)}\":{\"relativeStake\":\"$share\",\"blocksMade\":${group.blocks},")
+            out.push("\"totalRewards\":{\"ada\":{\"lovelace\":${pool.pot}}},\"leaderReward\":{\"ada\":{\"lovelace\":${pool.leader}}},\"delegators\":[")
         }
-        out.end_array()
-        out.end_object()
+        while s.member < group.members.len() {
+            if s.member > 0 { out.push(",") }
+            let (credential, amount) = group.members[s.member]
+            let (kind, digest) = match credential {
+                .Script { hash } => ("script", hash),
+                .Key { hash } => ("verificationKey", hash),
+            }
+            out.push("{\"from\":\"$kind\",\"credential\":\"")
+            std.enc.push_hex(mut out, digest, 28)
+            out.push("\",\"stake\":{\"ada\":{\"lovelace\":")
+            std.text.push_u64(mut out, amount)
+            out.push("}}}")
+            s.member += 1
+            if out.len() - start >= PAGE_BYTES { return false }
+        }
+        out.push("]}")
+        s.groups[s.pool].members = []
+        s.pool += 1
+        s.member = 0
+        if out.len() - start >= PAGE_BYTES { return false }
     }
-    out.end_object()
-    out.end_object()
-    out.finish()
+    out.push("}}")
+    true
 }
 
 // `eta`: the blocks of the epoch before over the expected ones, or 1 from `d >= 0.8`. Call it

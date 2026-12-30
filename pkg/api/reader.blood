@@ -16,13 +16,14 @@ priv linear struct Reader {
 }
 
 priv enum Read {
-    Array { scan: Pages, first: Option<str>, suffix: str }
+    Parts { scan: Pages, first: Option<str>, suffix: str }
     Rewards { branch: chainstore.Inspection, call: apitypes.Call }
 }
 
 priv enum Pages {
     Outputs(ogutxo.Scan)
     Proposals(oggov.Proposals)
+    Provenance(ogstake.Provenance)
 }
 
 priv fn page(move scan: Pages, db: store.Store, pin: store.Pin, mut out: str) -> (Pages, bool)
@@ -35,6 +36,11 @@ priv fn page(move scan: Pages, db: store.Store, pin: store.Pin, mut out: str) ->
         .Proposals(rows) => {
             let done = rows.next(db, pin, mut out)?
             (.Proposals(rows), done)
+        },
+        .Provenance(rows) => {
+            if !pin.active(db) { fail .NotReady }
+            let done = rows.next(mut out)
+            (.Provenance(rows), done)
         },
     }
 }
@@ -65,7 +71,7 @@ fn Readers.contains(r: Readers, id: u64) -> bool {
 fn Readers.available(r: Readers, inspection: bool) -> bool {
     let room = r.slots.len_linear() < READERS
     for i in 0..r.slots.len_linear() {
-        if inspection && r.slots[i].work is .Some(.Rewards { .. }) { return false }
+        if inspection && r.slots[i].work is .Some(.Rewards { .. } | .Parts { scan: .Provenance(_), .. }) { return false }
         if r.slots[i].id.is_none() { room = true }
     }
     room
@@ -139,39 +145,47 @@ fn Reader.more(mut r: Reader, mut views: ogview.Sessions, mut db: store.Store, m
     true
 }
 
+priv fn parts(call: apitypes.Call, move scan: Pages, value: str) -> Read {
+    let (prefix, suffix) = ogrpc.success_parts(call)
+    prefix.push(value)
+    .Parts { scan, first: .Some(prefix), suffix }
+}
+
 priv fn continue_read(move work: Read, pin: store.Pin, db: store.Store, mut io: apisocket.Server,
     id: u64, active_slots: updates.Ratio, mut warning: Option<str>) -> Option<Read>
     needs { std.sys.Net, std.sys.Poll, store.Native, headers.Native, plutus.Native } {
     match move work {
-        .Array { scan, first, suffix } => {
+        .Parts { scan, first, suffix } => {
             if move first is .Some(begin) {
                 if !io.start(id, 200, ogrpc.MEDIA_TYPE) || !io.append(id, move begin) {
                     io.abort(id)
                     return .None
                 }
-                return .Some(.Array { scan, first: .None, suffix })
+                return .Some(.Parts { scan, first: .None, suffix })
             }
             let part = ""
             // An expired pin must not turn a partial response into a complete one.
             let (next, done) = page(move scan, db, pin, mut part) catch {
                 e => {
                     io.abort(id)
-                    warning = .Some("Ogmios array stream stopped: $e")
+                    warning = .Some("Ogmios response stream stopped: $e")
                     return .None
                 },
             }
             if done { part.push(suffix) }
             if !part.is_empty() && !io.append(id, move part) { io.abort(id); return .None }
             if done { io.finish(id); return .None }
-            .Some(.Array { scan: next, first: .None, suffix })
+            .Some(.Parts { scan: next, first: .None, suffix })
         },
         .Rewards { branch, call } => {
             let ready: Result<bool, chainstore.Error> = if pin.active(db) { try branch.advance(db) }
                 else { .Err(chainstore.Error.Store { error: .SnapshotGone }) }
+            let value = ""
             let reply = match move ready {
                 .Ok(false) => return .Some(.Rewards { branch, call }),
-                .Ok(true) => match try ogstake.rewards_provenance(branch.state, active_slots) {
-                    .Ok(value) => json(200, ogrpc.success(call, value)),
+                .Ok(true) => match try ogstake.rewards_provenance(branch.state, active_slots, mut value) {
+                    .Ok(.Some(rows)) => return .Some(parts(call, .Provenance(rows), value)),
+                    .Ok(.None) => json(200, ogrpc.success(call, value)),
                     .Err(e) => json(400, ogrpc.refuse(call, e)),
                 },
                 .Err(.Store { error: .SnapshotGone }) => json(400, ogrpc.refuse(call, .NotReady)),
@@ -224,9 +238,9 @@ priv fn resolve(call: apitypes.Call, lease: ogview.Lease, db: store.Store, live:
     let f = launch.parameters.active_slots_coeff
     let fraction = updates.Ratio { num: f.numerator, den: f.denominator }
     if tip.point == .Origin {
-        if live.height == 0 && !live.has_pending() { return initial(live, era, method, params, fraction)? }
+        if live.height == 0 && !live.has_pending() { return initial(live, era, call, fraction)? }
         let genesis_state = ledger.start(launch, profile, seed) catch { _ => fail .Internal { reason: "origin state" } }
-        return initial(genesis_state, era, method, params, fraction)?
+        return initial(genesis_state, era, call, fraction)?
     }
     if method == "queryLedgerState/utxo" || method == "queryLedgerState/governanceProposals" {
         let start: Pages = if method == "queryLedgerState/utxo" {
@@ -238,15 +252,13 @@ priv fn resolve(call: apitypes.Call, lease: ogview.Lease, db: store.Store, live:
         let (scan, done) = page(move start, db, pin, mut value)?
         if done { return .Json { value } }
         if !available { return .Busy }
-        let (prefix, suffix) = ogrpc.success_parts(call)
-        prefix.push(value)
-        return .Deferred { work: .Array { scan, first: .Some(prefix), suffix } }
+        return .Deferred { work: parts(call, move scan, value) }
     }
     if method == "queryLedgerState/rewardsProvenance" {
-        if live.point() == tip && !live.has_pending() {
-            return .Json { value: ogstake.rewards_provenance(live, fraction)? }
-        }
         if !available { return .Busy }
+        if live.point() == tip && !live.has_pending() {
+            return reward_answer(call, live, fraction)?
+        }
         let branch = history.inspect(db, live, pin, launch, profile, seed) catch {
             chainstore.Error.Store { error: .SnapshotGone } => fail .NotReady,
             e => fail .Internal { reason: e.describe() },
@@ -260,10 +272,21 @@ priv fn resolve(call: apitypes.Call, lease: ogview.Lease, db: store.Store, live:
     fail .Invalid { reason: "unknown query name" }
 }
 
-priv fn initial(state: ledger.State, era: localquery.Era, method: str, params: str, fraction: updates.Ratio)
+priv fn reward_answer(call: apitypes.Call, state: ledger.State, fraction: updates.Ratio)
     -> Answer fails { apitypes.Error } {
+    let value = ""
+    if ogstake.rewards_provenance(state, fraction, mut value)? is .Some(rows) {
+        return .Deferred { work: parts(call, .Provenance(rows), value) }
+    }
+    .Json { value }
+}
+
+priv fn initial(state: ledger.State, era: localquery.Era, call: apitypes.Call, fraction: updates.Ratio)
+    -> Answer fails { apitypes.Error } {
+    let method = call.method
+    let params = call.params
     if method == "queryLedgerState/utxo" { return .Json { value: ogutxo.origin(state, params)? } }
-    if method == "queryLedgerState/rewardsProvenance" { return .Json { value: ogstake.rewards_provenance(state, fraction)? } }
+    if method == "queryLedgerState/rewardsProvenance" { return reward_answer(call, state, fraction)? }
     if ogparams.origin(state, era, method, params)? is .Some(value) { return .Json { value } }
     if ogprotocol.origin(state, era, method)? is .Some(value) { return .Json { value } }
     if oggov.origin(state, era, method, params)? is .Some(value) { return .Json { value } }

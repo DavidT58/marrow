@@ -149,6 +149,7 @@ def recovery_health(relay, sock, blocks):
     sync = sync_metrics()
     assert 'validated_slot' not in sync and not sock.exists(), sync
     assert 0 <= sync['recovery_height'] <= sync['recovery_target'] == blocks, sync
+    assert 0 < sync['disk_available_bytes'] <= sync['disk_capacity_bytes'], sync
     print(f'restart: live but not ready during replay of {blocks} stored blocks', flush=True)
 
 
@@ -253,6 +254,14 @@ def exercise(args, work):
             assert sync['committed_blocks_total'] >= tip['block'], sync
             assert 0 < sync['commit_batches_total'] <= sync['committed_blocks_total'], sync
             assert sync['validation_seconds_total'] > 0 and sync['commit_seconds_total'] > 0, sync
+            assert 0 < sync['disk_available_bytes'] <= sync['disk_capacity_bytes'], sync
+            assert sync['connections_total'] >= 3 and min(sync['received_bytes_total'], sync['sent_bytes_total']) > 0, sync
+            assert sync['state_queries_total'] > 0 and sync['state_query_seconds_total'] > 0, sync
+            assert sync['mempool_capacity_bytes'] > 0 and sync['mempool_revalidation_queue'] == 0, sync
+            with n2c.Client(sock, magic, version=version) as held:
+                assert point(held) == wanted
+                during = sync_metrics()
+                assert during['snapshots'] > 0 and during['state_queries_total'] > sync['state_queries_total'], during
             print(f'{name}: network sync counters {sync}', flush=True)
         if info['node'].startswith('cardano-node'):
             compare_local(sock, info, version)

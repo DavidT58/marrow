@@ -2,12 +2,14 @@
 """Relay propagation on a moving tip while clients read both built-in APIs.
 
     api_load.py --marrow PATH [--mode run|serve] [--short] [--keep DIR]
-    api_load.py --relay stock [--short] [--keep DIR]
+    api_load.py --relay stock|dingo [--short] [--keep DIR]
 
 Loopback only, disposable keys on a tmpfs, the pinned cardano-node 11.2.4, Conway from genesis.
 A stock block producer forges for the relay under test: Marrow with its built-in Ogmios and
-Blockfrost or, with --relay stock, a stock node with the external Ogmios 6.15.0 (the control run
-of this harness, without Blockfrost; tools/clients/check.py --fetch gets Ogmios). A stock
+Blockfrost, or one of two controls that must pass the same gates. --relay stock is a stock node
+with the external Ogmios 6.15.0, without Blockfrost (tools/clients/check.py --fetch gets Ogmios).
+--relay dingo is the pinned Dingo 0.103.3, `dingo serve` in storage mode api with strict
+validation and its own Ogmios and Blockfrost, as tools/apilab/paired.py runs it. A stock
 downstream node has the relay as its only peer. Node-to-client observers record when each of
 the three nodes adopts each block, on one monotonic clock.
 
@@ -41,12 +43,14 @@ import argparse
 import bisect
 import ctypes
 from datetime import datetime
+import fcntl
 import http.client
 import itertools
 import json
 import os
 from pathlib import Path
 import resource
+import shutil
 import signal
 import socket
 import subprocess
@@ -67,6 +71,7 @@ import ogmios  # noqa: E402
 import peers  # noqa: E402
 import reference  # noqa: E402
 import workload  # noqa: E402  JSON-RPC requests, raw WebSocket messages, CPU time
+import paired  # noqa: E402  how the API lab configures Dingo
 
 PRODUCER, RELAY, DOWNSTREAM = 3001, cluster.RELAY_PORT, cluster.READER_PORT
 PORTS = {"ogmios": 1337, "blockfrost": 3040}
@@ -157,23 +162,38 @@ def session_call(session, method, ident, params=None):
 
 
 def read_reply(stream, took):
-    """(status, body) of one HTTP reply with a Content-Length, read in pieces; `took` gets the
-    size of each piece."""
+    """(status, body) of one HTTP reply with a Content-Length or in chunks (Dingo sends large
+    replies so), read in pieces; `took` gets the size of each piece."""
     if not (line := stream.readline()):
         raise OSError("the server closed the connection")
-    status, length = int(line.split()[1]), None
+    status, length, chunked = int(line.split()[1]), None, False
     while (line := stream.readline()) not in (b"\r\n", b""):
         name, _, value = line.partition(b":")
         if name.lower() == b"content-length":
             length = int(value)
-    if length is None:
-        raise ValueError("a reply without Content-Length")
+        elif name.lower() == b"transfer-encoding":
+            chunked = value.strip().lower() == b"chunked"
     body = bytearray()
-    while len(body) < length:
-        if not (piece := stream.read(min(4096, length - len(body)))):
-            raise OSError("closed within a reply")
-        body += piece
-        took(len(piece))
+
+    def take(size):
+        end = len(body) + size
+        while len(body) < end:
+            if not (piece := stream.read(min(4096, end - len(body)))):
+                raise OSError("closed within a reply")
+            body.extend(piece)
+            took(len(piece))
+
+    if chunked:
+        while size := int(stream.readline().split(b";")[0], 16):
+            take(size)
+            if stream.readline() != b"\r\n":
+                raise ValueError("a chunk without its end")
+        while stream.readline() not in (b"\r\n", b""):  # trailers
+            pass
+    elif length is None:
+        raise ValueError("a reply without Content-Length")
+    else:
+        take(length)
     return status, bytes(body)
 
 
@@ -623,6 +643,7 @@ class ApiLoad(cluster.Cluster):
 
     def __init__(self, args, network, run, stock, release, apex, executable):
         super().__init__(network, run, stock, release, apex)
+        # executable: the pinned program of a control, Ogmios beside the stock relay or Dingo.
         self.options, self.executable, self.ogmios = args, executable, None
         self.apis = ("ogmios",) if args.relay == "stock" else ("ogmios", "blockfrost")
         self.windows, self.worker, self.checks = [], None, {}
@@ -654,18 +675,33 @@ class ApiLoad(cluster.Cluster):
         return [*argv, "--ogmios-port", str(PORTS["ogmios"]),
                 "--blockfrost-port", str(PORTS["blockfrost"])]
 
+    def dingo_argv(self, config, topology):
+        """`dingo serve` with its own Ogmios and Blockfrost, configured as the paired API lab
+        configures it. The private chain has no network name, only its magic."""
+        folder = self.run / "relay"
+        settings = folder / "dingo.yaml"
+        settings.write_text(paired.DINGO_API % {**PORTS, "metrics": 0})
+        return [str(part) for part in (
+            self.executable, "serve", "--config", settings, "--network", "",
+            "--network-magic", MAGIC, "--cardano-config", config, "--topology", topology,
+            "--data-dir", folder / "db", "--socket-path", self.socket("relay"),
+            "--bind-addr", "127.0.0.1", "--port", RELAY, "--peer-sharing=false",
+            "--storage-mode", "api")]
+
     def plan(self):
         keys = self.run / "testnet/pools-keys/pool1"
         self.stock_node("producer1", PRODUCER, [RELAY], [
             "--shelley-kes-key", keys / "kes.skey", "--shelley-vrf-key", keys / "vrf.skey",
             "--shelley-operational-certificate", keys / "opcert.cert"])
         config, topology = self.write_node("relay", [PRODUCER])
+        env = {"PATH": os.defpath, "HOME": str(self.run / "relay")}
         if self.options.relay == "marrow":
             argv = self.run_argv(self.marrow_bin, "relay", RELAY, config, topology)
             env = self.marrow_env
+        elif self.options.relay == "dingo":
+            argv = self.dingo_argv(config, topology)
         else:
             argv = self.run_argv(self.node_bin, "relay", RELAY, config, topology)
-            env = {"PATH": os.defpath, "HOME": str(self.run / "relay")}
         self.nodes["relay"] = cluster.Node("relay", self.run / "relay", argv, env)
         self.stock_node("downstream", DOWNSTREAM, [RELAY])
 
@@ -809,7 +845,7 @@ class ApiLoad(cluster.Cluster):
             self.observers[name].start()
         self.warm_up()
         self.stock_facts()
-        if not marrow:
+        if self.options.relay == "stock":
             self.ogmios = ogmios.Server(self.executable, self.socket("relay"),
                                         self.config / "relay.json", PORTS["ogmios"],
                                         self.run / "ogmios.log")
@@ -836,6 +872,8 @@ class ApiLoad(cluster.Cluster):
         super().keep(target, report)
         if self.ogmios:
             (target / "ogmios.log").write_bytes(self.ogmios.log.read_bytes())
+        if (settings := self.run / "relay/dingo.yaml").is_file():
+            shutil.copyfile(settings, target / settings.name)
 
     # The report
 
@@ -973,6 +1011,20 @@ class ApiLoad(cluster.Cluster):
                                          "relay_ms", "downstream_ms"], "blocks": arrivals}}
 
 
+def control_binary(relay):
+    """The pinned program of a control run, None for Marrow: Ogmios beside the stock relay, or
+    Dingo. Inside the namespaces there is no network: main() has fetched it."""
+    if relay == "stock":
+        return ogmios.binary(clients_flow.cache(), OGMIOS_VERSION, False)
+    if relay == "dingo":
+        root = clients_flow.cache()
+        with open(root / "reference/lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return reference.unpacked(root, "dingo-0.103.3", reference.DINGO_URL,
+                                      reference.DINGO_SHA256, ["dingo"]) / "dingo"
+    return None
+
+
 def inside(args, run):
     """Runs in the private namespaces: loopback only, disposable keys on a tmpfs."""
     isolation = forkproof.isolation()
@@ -988,8 +1040,7 @@ def inside(args, run):
     network = argparse.Namespace(
         producers=1, relay=args.relay, marrow=args.marrow, scenario="api-load", k=K, f=F,
         epoch=EPOCH, conway_epoch=0, magic=MAGIC, delay=0, keep=args.keep, tx=False)
-    executable = (ogmios.binary(clients_flow.cache(), OGMIOS_VERSION, False)
-                  if args.relay == "stock" else None)
+    executable = control_binary(args.relay)
     lab = ApiLoad(args, network, run, *cluster.pinned_inputs(), executable)
     header = {
         "relay": args.relay, "mode": args.mode, "node": f"cardano-node {cluster.NODE_RELEASE}",
@@ -1005,6 +1056,11 @@ def inside(args, run):
     try:
         if args.relay == "marrow":
             header["marrow_sha256"] = reference.sha256(args.binary)
+        elif args.relay == "dingo":
+            version = subprocess.run([executable, "version"], capture_output=True, text=True,
+                                     timeout=30, check=True)
+            header.update(dingo_version=version.stdout.strip(),
+                          dingo_release_sha256=reference.DINGO_SHA256)
         lab.execute()
         report = {**lab.report(), "loadavg_end": os.getloadavg()}
         status = workload.EXIT[report["verdict"]]
@@ -1042,7 +1098,7 @@ def inside(args, run):
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--relay", choices=("marrow", "stock"), default="marrow")
+    parser.add_argument("--relay", choices=("marrow", "stock", "dingo"), default="marrow")
     parser.add_argument("--marrow", type=Path, help="marrow binary or release prefix")
     parser.add_argument("--mode", choices=("run", "serve"), default="run",
                         help="marrow run (default) or marrow serve --storage-mode api")
@@ -1073,6 +1129,11 @@ def parse_args(argv):
         if args.marrow or args.mode != "run":
             parser.error("--relay stock takes no --marrow and only --mode run")
         return args
+    if args.relay == "dingo":
+        if args.marrow or args.mode != "run":
+            parser.error("--relay dingo takes no --marrow and no --mode: it runs dingo serve")
+        args.mode = "serve"
+        return args
     if not args.marrow:
         parser.error("--relay marrow needs --marrow")
     args.marrow = args.marrow.resolve()
@@ -1093,8 +1154,7 @@ def main(argv):
     # so that other harnesses find its complete cache.
     genesis11.pinned_inputs()
     cluster.pinned_inputs()
-    if args.relay == "stock":
-        ogmios.binary(clients_flow.cache(), OGMIOS_VERSION, False)
+    control_binary(args.relay)
     mount = tempfile.mkdtemp(prefix="marrow-apiload.")
     try:
         if subprocess.run([*cluster.UNSHARE, "true"]).returncode:

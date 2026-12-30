@@ -303,7 +303,7 @@ The [pinned contract checker](tools/apilab/contracts.py) covers 34 Ogmios method
 
 ### API results
 
-One Linux executable (`5fe083fc8997`) passed all 238 named cases in the [coverage matrix](tools/apilab/coverage.py). Five recordings supplied 1,134 exchanges. The Prime testnet sample ends at block 58,537 and the Vector mainnet sample at 504,627. The other three samples use private Conway chains. Each sample records the executable digest. The checks cover the response format, method, status and case expectations, not every value in every result.
+One Linux executable (`91eec260c783`) passed all 238 named cases in the [coverage matrix](tools/apilab/coverage.py). Seven recordings supplied 1,272 exchanges. The Prime testnet sample ends at block 58,537 and the Vector mainnet sample at 504,627. The other five samples use private Conway chains. Each sample records the executable digest. The checks cover the response format, method, status and case expectations, not every value in every result.
 
 | Interface | Successful reply | Only expected errors | No request |
 | --- | ---: | ---: | ---: |
@@ -313,7 +313,15 @@ One Linux executable (`5fe083fc8997`) passed all 238 named cases in the [coverag
 
 The [older proposal metadata route](https://github.com/blockfrost/blockfrost-backend-ryo/blob/97ed2674573e9bb2066b7eb64af915643b56af73/src/routes/governance/proposals/tx-hash/cert-index/metadata.ts) needs a document from outside the chain. Marrow does not fetch it. The route gave `404`. The action-ID route returned the on-chain anchor. The check that requires a successful answer on every route remains **unproven**.
 
-The [stock client check](tools/apilab/client/proof.mjs) passed 24 reads with `@cardano-ogmios/client` 7.0.0 and `@blockfrost/blockfrost-js` 6.2.0 on Prime testnet. The [private payment test](tools/cluster/api_payments.py) passed 97 checks. It included duplicate and conflicting payments, two invalid request bodies, script budgets and inclusion by a stock producer. The [asset test](tools/cluster/api_assets.py) checked 491 replies before and after spending the outputs. The [governance test](tools/cluster/api_epoch.py) checked 69 Ogmios and 407 Blockfrost results across five epochs. It followed proposals through ratification, enactment, expiry and removal.
+The [stock client check](tools/apilab/client/proof.mjs) passed 24 reads with `@cardano-ogmios/client` 7.0.0 and `@blockfrost/blockfrost-js` 6.2.0 on Prime testnet. The [private payment test](tools/cluster/api_payments.py) passed 117 checks. It included duplicate and conflicting payments, invalid request bodies, script budgets and inclusion by a stock producer.
+
+The [asset test](tools/cluster/api_assets.py) checked 491 replies before and after spending the outputs. Its large-account case put 1,153 distinct assets in 72 outputs. After a spend, 1,121 remained in 70 outputs. All 60 replies in each launch mode matched the stock outputs. The checks included address and account totals, metadata and both page orders.
+
+The [governance test](tools/cluster/api_epoch.py) checked 69 Ogmios and 462 Blockfrost results across five epochs. It followed proposals through ratification, enactment, expiry and removal. It also checked filtered DRep pages before and after retirement. With [16,386 registered DReps](tools/cluster/api_registry.py), both modes returned the full stock Ogmios list. Four simultaneous Blockfrost scans left the tip readable. A fifth scan got HTTP 429. Closing a client freed a slot for another scan.
+
+At preprod slot 79,595,974, the [large-reply test](tests/api_votes.py) compared all 3,243,761 votes on eight proposals with the stock ledger. It also checked 58 registered DReps and 669 delegators. At epoch 334 Marrow (`aac24c84a476`) matched 37 direct Ogmios 7.0.0 replies. The reference closed the connection on `rewardsProvenance`. A separate comparison with the stock epoch state matched 90 pools and 8,905 delegators over HTTP and an acquired WebSocket.
+
+The [withdrawal test](tools/cluster/api_withdrawals.py) followed reward credits, withdrawals and deregistration over seven private epochs. For a reward account that delegated its vote but not its stake, Ogmios 7.0.0 returned zero. Marrow returned the balance that `cardano-node` held. The test reports this difference separately.
 
 The [address test](tests/api_pages.py) checked both page orders, inclusive ranges and a page boundary between transactions of the same block. The two addresses had 1,389 and 709 transactions on Prime testnet at block 152,203. In the [index recovery test](tests/api_recovery.py) a simulated power cut removed 54 unsynced history blocks. Without a peer the relay rebuilt them from its ledger database. All 157 replies matched. A separate test removed the complete history and compared the rebuilt answers.
 
@@ -338,6 +346,8 @@ Implement the [v0 on-chain routes](https://github.com/blockfrost/openapi/release
 ### P1 — Prove forging without production authority
 
 After M6, compare leader decisions and candidate bodies without broadcasting. Use disposable identities on a private network. Have independent stock nodes validate and extend Marrow blocks. Test missed deadlines, clock drift, changing epochs, conflicting requests, process stops, lost signer state, key rotation and failover. Repeat on Vector testnet with its own credentials. Require an independent review of consensus, signing, isolation and recovery.
+
+The [private leader test](tools/cluster/leadership.py) compares the stock CLI schedules through both Marrow sockets and the stock socket. Across five epochs, all three nodes saw the same 422 blocks at eligible slots, including after a stake change and forced restarts. The CLI computes the schedules, not Marrow. The [slot guard](pkg/forgeguard) records an unsigned intent and refuses a conflict after restart. Neither check proves that Marrow can produce a block.
 
 ### P2 — Qualify one Vector producer
 

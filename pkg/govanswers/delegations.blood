@@ -3,6 +3,8 @@
 // registered DReps and their delegator sets, also empty ones. The empty set, or a set with a
 // predefined DRep, reads the delegation of each account: only the DReps that an account names
 // appear.
+// GetFilteredVoteDelegatees (28) in node 11 reverses the mapping. An empty filter reads
+// every account; node 10 restricts the map to the empty set instead.
 namespace govanswers
 
 priv const DELEGATIONS: u64 = 39
@@ -10,9 +12,9 @@ priv const DELEGATIONS: u64 = 39
 // The delegators that one pass over the account records keeps until it can write them.
 priv const HELD: u64 = 262_144
 
-/// A GetDRepDelegations that reads each account's delegation, one page of one pin for each call
-/// of [[DelegationScan.next]]. The first pass counts the accounts of each DRep; each later pass
-/// writes the next DReps in the ledger's order. It holds at most `held` credentials at once.
+/// A paged account query on a single pin. For grouped results the first pass counts each
+/// DRep's accounts. Later passes write the DReps in ledger order with at most `held`
+/// credentials in memory. An ungrouped result only needs the two credential ranges.
 pub struct DelegationScan {
     // Empty: every DRep.
     priv wanted: std.BTreeSet<certificates.DRep>
@@ -32,6 +34,7 @@ pub struct DelegationScan {
 
 @derive(Copy)
 priv enum Stage {
+    Delegatees { kind: u8, length: u64 }
     Count
     // Reads the accounts of one credential kind: the ledger's sets have script hashes first.
     Gather { kind: u8 }
@@ -39,15 +42,18 @@ priv enum Stage {
     Write { set: u64, at: u64 }
 }
 
-/// The scan of a GetDRepDelegations that reads each account's delegation: `.None` for any other
-/// query, also for a set of credential DReps only, which [[answer]] takes from the registered
-/// DReps. It is for a pin above the origin.
-pub fn delegation_scan(request: acquire.LedgerRequest) -> Option<DelegationScan> fails { Error } {
+/// Open a scan for an unfiltered node 11 delegatee query or a DRep query that needs
+/// individual accounts. A set of credential DReps alone uses the registration records.
+pub fn delegation_scan(request: acquire.LedgerRequest, version: localquery.Version) -> Option<DelegationScan> fails { Error } {
     if request.era != .Conway || !is_delegations(request.raw) { return .None }
-    let .DrepDelegations { dreps } = parse(request.raw)? else { return .None }
-    if !by_accounts(dreps) { return .None }
+    let (wanted, stage): (std.BTreeSet<certificates.DRep>, Stage) = match move parse(request.raw)? {
+        .DrepDelegations { dreps } if by_accounts(dreps) => (move dreps, .Count),
+        .Delegatees { credentials } if credentials.is_empty() && version.number() >= 23 =>
+            (std.BTreeSet.new(), .Delegatees { kind: SCRIPT, length: 0 }),
+        _ => return .None,
+    }
     .Some(DelegationScan {
-        wanted: move dreps, held: HELD, stage: .Count, from: [DELEGATEE], counts: std.BTreeMap.new(),
+        wanted: move wanted, held: HELD, stage, from: [DELEGATEE], counts: std.BTreeMap.new(),
         found: [], first: 0, end: 0, sets: [],
     })
 }
@@ -58,6 +64,7 @@ pub fn DelegationScan.next(mut s: DelegationScan, db: store.Store, pin: store.Pi
     needs { store.Native } fails { Error }
 {
     match s.stage {
+        .Delegatees { kind, length } => s.delegatees(db, pin, kind, length, mut out)?,
         .Count => s.count(db, pin, mut out)?,
         .Gather { kind } => s.gather(db, pin, kind, mut out)?,
         .Write { set, at } => s.write(set, at, mut out),
@@ -66,9 +73,37 @@ pub fn DelegationScan.next(mut s: DelegationScan, db: store.Store, pin: store.Pi
 
 /// Starts the answer again: GetCBOR must send its length before its bytes.
 pub fn DelegationScan.rewind(mut s: DelegationScan) {
-    s.stage = .Count
+    s.stage = if s.stage is .Delegatees { .. } { .Delegatees { kind: SCRIPT, length: 0 } } else { .Count }
     s.from = [DELEGATEE]
     s.counts.clear()
+}
+
+priv fn DelegationScan.delegatees(mut s: DelegationScan, db: store.Store, pin: store.Pin,
+    kind: u8, length: u64, mut out: cbor.Encoder) -> bool needs { store.Native } fails { Error } {
+    let size = length
+    if s.from.len() == 1 {
+        // A map of more than 23 items has indefinite length. Do not count the rest.
+        let head = pin.scan(db, s.from.view_of(), LONGEST_DEFINITE + 1) catch { e => fail Error.Store { error: e } }
+        for row in head {
+            if row.key.is_empty() || row.key[0] != DELEGATEE { break }
+            size += 1
+        }
+        open_map(size, mut out)
+        if size == 0 { return true }
+        s.from.push(kind)
+    }
+    let (page, done) = delegations(db, pin, [DELEGATEE, kind], mut s.from)?
+    for (credential, drep) in page {
+        write_credential(credential, mut out)
+        write_drep(drep, mut out)
+    }
+    if done && kind == KEY {
+        close(size, mut out)
+        return true
+    }
+    if done { s.from = [DELEGATEE, KEY] }
+    s.stage = .Delegatees { kind: if done { KEY } else { kind }, length: size }
+    false
 }
 
 priv fn DelegationScan.count(mut s: DelegationScan, db: store.Store, pin: store.Pin, mut out: cbor.Encoder) -> bool
@@ -204,7 +239,8 @@ priv fn is_delegations(raw: [u8]) -> bool {
     try {
         let d = cbor.Decoder.standard(raw)?
         let _ = d.array(raw)?
-        d.u64(raw)? == DELEGATIONS
+        let tag = d.u64(raw)?
+        tag == DELEGATIONS || tag == 28
     } catch {
         cbor.Error { .. } => false,
     }

@@ -17,7 +17,7 @@ import bridge
 import nodes
 import reference
 
-SCHEMA = "marrow-frozen-peer/2"
+SCHEMA = "marrow-frozen-peer/3"
 MAX_RECORD = 256 << 20
 MAX_CHANNELS = 4
 CONNECT_SECONDS = 15
@@ -25,7 +25,7 @@ STATS = struct.Struct("!dddQ")  # node CPU s, copy CPU s, busy CPU s, stream cou
 
 
 def identity(plan):
-    return {key: plan[key] for key in ("network", "chunks", "served_chunks", "state", "manifest_sha256")}
+    return {key: plan[key] for key in ("network", "chunks", "served_chunks", "state", "harness")}
 
 
 def exact(sock, size):

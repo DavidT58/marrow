@@ -53,6 +53,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / part) for part in
                 ('tests', 'tools/reference', 'tools/state', 'tools/cluster', 'tools/release')]
+import labfiles  # noqa: E402
 import n2c  # noqa: E402
 import operator_contract as contract  # noqa: E402  processes, launches and probes
 import reference  # noqa: E402
@@ -508,6 +509,7 @@ def rehearse(args, report):
     if chunk_tip(immutable, args.old_chunks) == chunk_tip(immutable, chunks):
         raise RuntimeError('the upstream needs at least one block after the old tip')
     report.update({'profile': info['profile'], 'mode': args.mode, 'upstream': info['node'],
+                   'harness': labfiles.hashes(labfiles.MIGRATION),
                    'chunks': {'upstream': chunks, 'old': args.old_chunks, 'replayed': args.replay_chunks},
                    'upstream_tip': {key: info['tip'][key] for key in ('slot', 'hash', 'block', 'era')},
                    'seconds': {}})

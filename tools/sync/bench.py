@@ -22,6 +22,7 @@ the same WireGuard link. Use the same network, chunks and state mode and a fresh
 32-byte random token file, readable only by the owner on each machine. The
 reference and all candidates still run in isolated network namespaces. Only a
 node-to-node stream, frozen verification data and CPU samples cross this link.
+Both hosts must use the same sync tools and profile pins. The report records their hashes.
 
 reference.py starts the stock cardano-node pinned in the profile as the source peer of the first N
 chunks, in a network namespace with loopback only. Each run starts one node with an empty
@@ -84,6 +85,7 @@ HERE = Path(__file__).resolve().parent
 REFERENCE = HERE.parent / "reference"
 sys.path[:0] = [str(HERE), str(REFERENCE), str(HERE.parent / "state"),
                 str(HERE.parent / "clients")]
+import labfiles  # noqa: E402
 import n2c  # noqa: E402
 import nodes  # noqa: E402
 import probe  # noqa: E402
@@ -266,7 +268,7 @@ def prepare(args):
     order = report.orders([kind for kind, _ in args.node], args.runs) if specs else []
     plan = {
         "network": args.network, "chunks": chunks, "served_chunks": served,
-        "magic": profile["network_magic"], "manifest_sha256": reference.sha256(reference.MANIFEST),
+        "magic": profile["network_magic"], "harness": labfiles.hashes(labfiles.SYNC),
         "stock": f"cardano-node {profile['reference']['node']}",
         "source_timeout": args.source_timeout,
         "available_chunks": available, "genesis_mode": genesis,
@@ -675,6 +677,7 @@ def inside(plan, source=None):
     lab = Lab(plan, source)
     document = {
         "schema": "marrow-sync-bench/1", "network": plan["network"], "chunks": plan["chunks"],
+        "harness": plan["harness"],
         "source": {"node": lab.info["node"], "tip": lab.end, "prefix_sha256": lab.digest,
                    "served_chunks": plan["served_chunks"], "served_tip": lab.info["tip"],
                    "sample_blocks": sum(length for _, _, length, _ in lab.proof["ranges"]),

@@ -10,7 +10,7 @@ import remote
 
 class Manifest(unittest.TestCase):
     plan = {"network": "vector-mainnet", "chunks": 10, "served_chunks": 10,
-            "manifest_sha256": "18" * 32, "state": "full", "magic": 764824073,
+            "harness": {"tools/sync/probe.py": "18" * 32}, "state": "full", "magic": 764824073,
             "stock": "cardano-node 10.5.3"}
 
     def record(self):
@@ -30,7 +30,8 @@ class Manifest(unittest.TestCase):
         record = self.record()
         self.assertEqual(self.receive(record, self.plan)["target"]["tip"], record["info"]["tip"])
         for field, value in {"network": "vector-testnet", "state": "light", "chunks": 9,
-                             "manifest_sha256": "33" * 32, "stock": "cardano-node 10.4.1"}.items():
+                             "harness": {"tools/sync/probe.py": "33" * 32},
+                             "stock": "cardano-node 10.4.1"}.items():
             with self.subTest(field=field), self.assertRaises(bench.reference.Failure):
                 self.receive(record, self.plan | {field: value})
         record["target"]["tip"]["hash"] = "bb" * 32

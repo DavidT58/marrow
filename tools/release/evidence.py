@@ -26,6 +26,7 @@ share/marrow/ of the bundle archive, byte for byte. --migration names one `rehea
 file. It must have run the packaged bundle: its bin/marrow and its SHA256SUMS must be those of
 the archive. The --dingo-single-peer lab setting counts only on Prime and Cardano, and the
 output states it as a limit.
+The sync and migration reports must name the same lab files as this checkout.
 
 Each check is pass, fail (the evidence contradicts a requirement) or unproven (evidence is
 missing). Exit status: 0 pass, 1 fail, 2 unproven or a usage error. The same inputs give the same
@@ -52,6 +53,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools" / name)
                 for name in ("image", "sync", "reference", "state", "clients", "qualification")]
 import image  # noqa: E402  reads and checks a bundle archive
+import labfiles  # noqa: E402
 import nodes  # noqa: E402
 import probe  # noqa: E402
 state_n2c = sys.modules.pop("n2c")  # the tools/state/n2c.py of probe
@@ -71,10 +73,8 @@ INPUTS = ("Makefile", "scripts/build.sh", "tools/isolate/isolate.py",  # the off
           "native/plutus/go.sum", "scripts/headers.sh", "scripts/plutus.sh",  # and dependencies
           "tools/release/pins.sha256", "tools/image/pins.sha256")  # packages of the outputs
 # What decides a verdict; the output gives the digest of each.
-RULES = ("tools/release/evidence.py", "tools/sync/bench.py", "tools/sync/nodes.py",
-         "tools/sync/report.py", "tools/sync/probe.py", "tools/state/points.json",
-         "fixtures/profiles/manifest.json", "tools/image/pins.sha256",
-         "tools/qualification/qualify.py", "tools/migration/rehearse.py",
+RULES = ("tools/release/evidence.py", "tools/state/points.json", "tools/image/pins.sha256",
+         "tools/qualification/qualify.py",
          *(f"fixtures/operator/relay-{network}.yaml" for network in qualify.NETWORKS))
 NOT_AWARDED = ("not awarded: this checks only the code artifact and its recorded sync, qualification "
                "and migration evidence; ROADMAP M6 also requires M1 to M5, its publications and a "
@@ -82,8 +82,7 @@ NOT_AWARDED = ("not awarded: this checks only the code artifact and its recorded
 # What a pass does not show.
 LIMITS = (f"qualification: {qualify.OUTSIDE}",
           "qualification and migration run short fixed histories in a closed lab, not a live network",
-          "qualification and migration record no environment: BLOOD_THREADS of their caller reaches Marrow",
-          "migration reports record no revision of rehearse.py or of its lab")
+          "qualification and migration record no environment: BLOOD_THREADS of their caller reaches Marrow")
 # Where rehearse.py --dingo-single-peer counts, and the settings that it appends to the relay YAML.
 SINGLE_PEER = ("prime-mainnet", "prime-testnet", *reference.CARDANO_NETWORKS)
 SINGLE_PEER_YAML = (b"\nvalidateHistorical: true\nstrictUtxoValidation: true\nintersectTip: false\n"
@@ -419,6 +418,14 @@ def check_gate(findings, document):
     return {key: gate[key] for key in ("verdict", "control", "controls", "ratio", "threshold")}
 
 
+def check_harness(findings, document, expected):
+    measured = document.get("harness")
+    if measured is None:
+        findings.missing.append("no hashes of the lab files")
+    else:
+        findings.require(measured == expected, "the report came from a different lab revision")
+
+
 def check_report(findings, document, profile, manifest, builds):
     """One report for `profile` and the artifact; returns its lab gate."""
     release = profile["reference"]["node"]
@@ -553,7 +560,7 @@ def check_migration(findings, document, profile, builds):
     return single
 
 
-def check_migrations(checks, paths, manifest, builds):
+def check_migrations(checks, paths, manifest, builds, harness):
     """One check for each profile and mode, from the report of its rehearsal."""
     documents = read_reports(checks, paths, "migration",
                              lambda document: (document["profile"], document["mode"]))
@@ -564,6 +571,7 @@ def check_migrations(checks, paths, manifest, builds):
                 path, document = found
                 facts = {"report": str(path), "sha256": image.bundle.digest(path)}
                 try:
+                    check_harness(findings, document, harness)
                     if check_migration(findings, document, profile, builds):
                         facts["dingo_single_peer"] = True
                 except UNREADABLE as error:
@@ -619,6 +627,8 @@ def check(builds, reports, qualifications=(), migrations=()):
             artifacts.append(facts)
     checks["reproducibility"] = check_pair(artifacts).result()
 
+    sync = labfiles.hashes(labfiles.SYNC)
+    migration = labfiles.hashes(labfiles.MIGRATION)
     documents = read_reports(checks, reports, "report", sync_network)
     for profile in manifest["profiles"]:
         findings, facts = Findings(), {}
@@ -626,6 +636,7 @@ def check(builds, reports, qualifications=(), migrations=()):
             path, document = found
             facts = {"report": str(path), "sha256": image.bundle.digest(path)}
             try:
+                check_harness(findings, document, sync)
                 facts["lab_gate"] = check_report(findings, document, profile, manifest, artifacts)
             except UNREADABLE as error:
                 findings.unreadable(error)
@@ -635,7 +646,7 @@ def check(builds, reports, qualifications=(), migrations=()):
         findings.failures.append("a report for a network without a profile")
         checks[f"sync {network}"] = findings.result()
     harness = check_qualification(checks, qualifications, manifest, artifacts)
-    check_migrations(checks, migrations, manifest, artifacts)
+    check_migrations(checks, migrations, manifest, artifacts, migration)
 
     verdicts = {entry["verdict"] for entry in checks.values()}
     artifact = None
@@ -651,7 +662,7 @@ def check(builds, reports, qualifications=(), migrations=()):
     return {"schema": SCHEMA,
             "verdict": "fail" if "fail" in verdicts else "unproven" if "unproven" in verdicts else "pass",
             "release": NOT_AWARDED, "artifact": artifact, "limits": limits, "qualification_harness": harness,
-            "rules": {name: image.bundle.digest(ROOT / name) for name in RULES}, "checks": checks}
+            "rules": sync | migration | labfiles.hashes(RULES), "checks": checks}
 
 
 def main(argv):

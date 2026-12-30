@@ -120,6 +120,7 @@ def sync_report(network):
                            "serving": {"chainsync_headers": point["height"], "blockfetch_blocks": 1}},
                 **({"dingo_yaml": reference.DINGO_CONFIG + nodes.DINGO_STRICT} if kind == "dingo" else {})})
     return {"schema": "marrow-sync-bench/1", "network": network, "chunks": point["chunks"],
+            "harness": evidence.labfiles.hashes(evidence.labfiles.SYNC),
             "source": {"node": f"cardano-node {release}", "tip": {**point["tip"], "era": point["era"]},
                        "utxo": utxo, "sample_blocks": 1,
                        "host": dict(HOSTS["source"])},
@@ -140,6 +141,7 @@ def migration_report(network, mode, sums):
     launch = "cardano-node run --config" if mode == "run" else "dingo serve --config"
     document = {
         "profile": network, "mode": mode, "upstream": f"cardano-node {node}", "stock": old,
+        "harness": evidence.labfiles.hashes(evidence.labfiles.MIGRATION),
         "marrow": "marrow 0.1.0-dev", "launch": f"{launch} $LAB/config",
         "bundle": {"path": "/lab/marrow", "listed": True, "marrow_sha256": sha256(MARROW),
                    "sha256sums_sha256": sums},
@@ -288,6 +290,8 @@ class Eligibility(unittest.TestCase):
         yaml = (evidence.ROOT / "fixtures/operator/relay-vector-mainnet.yaml").read_bytes()
         cases = [
             (run, bundle(marrow_sha256=sha256(b"x")), "fail", "another bin/marrow"),
+            (run, lambda d: d.pop("harness"), "unproven", "no hashes of the lab files"),
+            (serve, lambda d: d["harness"].pop("tests/relay.py"), "fail", "different lab revision"),
             (run, bundle(sha256sums_sha256=sha256(b"other lib/")), "fail", "not that of the build"),
             (run, lambda d: d["bundle"].pop("sha256sums_sha256"), "unproven", "does not bind"),
             (run, bundle(listed=False), "unproven", "does not bind"),
@@ -414,6 +418,8 @@ class Eligibility(unittest.TestCase):
             (lambda d: d["source"].update(node="cardano-node 10.5.2"), "fail", "the source is not"),
             (lambda d: d["work"].clear(), "fail", "blocks measured"),
             (lambda d: d["work"]["Conway"].update(transactions=0), "fail", "transactions measured"),
+            (lambda d: d.pop("harness"), "unproven", "no hashes of the lab files"),
+            (lambda d: d["harness"].update({"tools/sync/probe.py": "00" * 32}), "fail", "different lab revision"),
             (lambda d: d["work"]["Conway"].update(redeemers=0), "fail", "redeemers measured"),
             (lambda d: d["work"]["Conway"].update(collateral_transactions=1), "fail", "collateral_transactions measured"),
             (lambda d: d["work"]["Conway"].pop("redeemers"), "unproven", "no complete count of redeemers"),

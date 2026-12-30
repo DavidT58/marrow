@@ -1,0 +1,342 @@
+namespace forecast
+
+// One peer's chain as the reference ChainSync client keeps it: the header states of the candidate
+// from an anchor, extended on `MsgRollForward` and cut on `MsgRollBackward`. The checks of a
+// header follow `validateHeader` (ouroboros-consensus 88ae3dbc, `HeaderValidation` and `PBFT`):
+// envelope and checkpoint, then the protocol, against a view forecast from the last block of the
+// branch that the ledger validated. `headerstate` holds the Shelley-era protocol checks.
+
+/// The chain of one peer from its root: the header state at its tip and what each header after the
+/// root changed. The base is the newest block of the branch that the ledger validated or that its
+/// chain shares with the branch; the forecast range counts from there.
+pub struct Branch {
+    priv state: State
+    /// Oldest first; entry `i` changed the state for block `i + 1` after the root.
+    priv steps: std.VecDeque<Step>
+    /// The blocks from the root to the base.
+    priv base: u64
+}
+
+/// Why a branch does not judge a header yet. Nothing was accepted or refused.
+@derive(Copy, Eq, Show)
+pub enum Wait {
+    /// The slot is at or past `limit`, where the forecast from the base ends.
+    Horizon { limit: u64 }
+    /// The era history of the forecast does not reach the slot.
+    History
+    /// No view of the forecast covers the slot.
+    NoView
+    /// The era of the slot, or the protocol version of its view, is newer than this node.
+    Unsupported
+}
+
+/// Why a header is invalid. An honest peer does not send it.
+@derive(Eq, Show)
+pub enum Invalid {
+    /// Not a header of its era.
+    Malformed { at: u64, what: str }
+    /// The envelope declares an era that the slot does not have.
+    WrongEra { declared: consensus.Kind, era: u64 }
+    /// It does not extend the tip, or a checkpoint has another hash for its number.
+    Link { error: consensus.EnvelopeError }
+    /// A Byron boundary block of another network, or a first block of another genesis.
+    Origin { what: str }
+    /// A Byron header's delegate or signature.
+    Byron { refusal: byroncert.Refusal }
+    /// The Byron genesis key signed too many of the last k blocks.
+    Window { error: consensus.PbftError }
+    /// A Shelley or later header.
+    Header { refusal: headerstate.Refusal }
+}
+
+/// What a branch decides about the next header of its peer.
+@derive(Eq)
+pub enum Verdict {
+    /// The header extends the branch: give it to chain selection.
+    Accepted { header: density.Header }
+    /// Not judged. Offer it again after the forecast or the base changed.
+    Deferred { slot: u64, wait: Wait }
+    /// Disconnect the peer.
+    Refused { reason: Invalid }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BranchError {
+    /// The step is not the last change of the state.
+    NotNewest
+    /// The point is not a block of the branch from its root to its tip.
+    UnknownPoint
+    /// The point is after the base.
+    PastBase
+}
+
+/// A branch whose root and base are the block of `start`, such as the intersection of a peer's
+/// chain with the ledger's.
+pub fn Branch.new(move start: State) -> Branch {
+    Branch { state: start, steps: std.VecDeque.new(), base: 0 }
+}
+
+/// The last block of the branch, `.None` at the origin.
+pub fn Branch.tip(b: Branch) -> view Option<consensus.Link> from { b } { b.state.tip }
+
+/// The point of the base block.
+pub fn Branch.base(b: Branch) -> wire.Point { b.point(b.base) }
+
+/// The number of blocks after the root.
+pub fn Branch.len(b: Branch) -> u64 { b.steps.len() }
+
+/// Judges the next header of the peer (`MsgRollForward`): `kind` as its envelope declares it and
+/// the header bytes as the block holds them. An accepted header extends the branch; otherwise the
+/// branch does not change. It does not read the clock: chain selection rejects headers from the
+/// future.
+pub fn Branch.extend(mut b: Branch, chain: Chain, forecast: Forecast, kind: consensus.Kind, header: [u8]) -> Verdict
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    let (accepted, step) = try { b.judge(chain, forecast, kind, header)? } catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        Stop.Defer { slot, wait } => return Verdict.Deferred { slot, wait },
+        Stop.Refuse { reason } => return Verdict.Refused { reason },
+    }
+    b.state.tip = .Some(accepted.link.clone())
+    b.steps.push_back(move step)
+    .Accepted { header: move accepted }
+}
+
+/// Goes back to the block of `point` (`MsgRollBackward`), a block of the branch from its root on.
+/// A point before the root fails: the caller then starts a branch at the new intersection.
+pub fn Branch.rollback(mut b: Branch, point: wire.Point) fails { BranchError } {
+    let keep = b.position(point)?
+    while b.steps.len() > keep {
+        let .Some(step) = b.steps.pop_back() else { break }
+        b.state.undo(move step)?
+    }
+    b.base = std.num.min(b.base, keep)
+}
+
+/// Moves the base to the block of `point`: the ledger validated the branch up to it, or its chain
+/// now shares the branch only up to it. The root does not move.
+pub fn Branch.set_base(mut b: Branch, point: wire.Point) fails { BranchError } {
+    b.base = b.position(point)?
+}
+
+/// Forgets the blocks before `point`, which becomes the root: the immutable tip moved past them.
+/// A point before the root leaves the branch as it is, so the chain's immutable tip can be passed
+/// as it moves.
+pub fn Branch.prune(mut b: Branch, point: wire.Point) fails { BranchError } {
+    let older = match point {
+        .Origin => true,
+        .At { slot, .. } => if b.point(0) is .At { slot: root, .. } { slot < root } else { false },
+    }
+    if older { return }
+    let count = b.position(point)?
+    if count > b.base { fail .PastBase }
+    for _ in 0..count { let _ = b.steps.pop_front() }
+    b.base -= count
+}
+
+/// The point after `count` blocks from the root.
+priv fn Branch.point(b: Branch, count: u64) -> wire.Point {
+    match b.steps.get(count) {
+        .Some(step) => point_of(step.tip),
+        .None => point_of(b.state.tip),
+    }
+}
+
+/// The number of blocks from the root to `point`.
+priv fn Branch.position(b: Branch, point: wire.Point) -> u64 fails { BranchError } {
+    // Rollbacks are shallow, so the search starts at the tip.
+    for back in 0..=b.steps.len() {
+        let count = b.steps.len() - back
+        if b.point(count) == point { return count }
+    }
+    fail .UnknownPoint
+}
+
+priv fn point_of(link: Option<consensus.Link>) -> wire.Point {
+    match link {
+        .Some(l) => .At { slot: l.slot, hash: l.hash },
+        .None => .Origin,
+    }
+}
+
+/// A header that the branch does not accept.
+priv enum Stop {
+    Defer { slot: u64, wait: Wait }
+    Refuse { reason: Invalid }
+}
+
+/// Every check of the next header, the protocol last: from its success on nothing fails, so a
+/// refused or deferred header leaves the branch as it was.
+priv fn Branch.judge(mut b: Branch, chain: Chain, forecast: Forecast, kind: consensus.Kind, header: [u8]) -> (density.Header, Step)
+    needs { headers.Native } fails { Stop, headers.NativeFault }
+{
+    let code = code_of(kind)
+    let info = try { blocks.inspect_header(code, header, chain.byron_epoch_slots)? } catch {
+        cbor.Error { at, fault } => fail Stop.Refuse { reason: .Malformed { at, what: "$fault" } },
+    }
+    let slot = info.slot
+    let era = try { forecast.time.era_of(slot)? } catch { _ => fail Stop.Defer { slot, wait: .History } }
+    let conway = era_index(.Conway)
+    if era.index > conway { fail Stop.Defer { slot, wait: .Unsupported } }
+    if era.index != era_index(kind) { fail Stop.Refuse { reason: .WrongEra { declared: kind, era: era.index } } }
+
+    let hash = headers.header_hash(code, header)?
+    let link = consensus.Link { kind, slot, number: info.number, hash, previous: info.previous }
+    let checkpoint: Option<[u8; 32]> = match chain.checkpoints.get_view(info.number) {
+        .Some(hash) => .Some(hash),
+        .None => .None,
+    }
+    try { consensus.check_link(b.state.tip, link, chain.byron_epoch_slots, checkpoint)? } catch {
+        error => fail Stop.Refuse { reason: .Link { error } },
+    }
+
+    let limit = try { b.limit(chain, forecast.time, era.index)? } catch {
+        _ => fail Stop.Defer { slot, wait: .History },
+    }
+    if slot >= limit { fail Stop.Defer { slot, wait: .Horizon { limit } } }
+    let time_ms = try { forecast.time.time_of(slot)? } catch { _ => fail Stop.Defer { slot, wait: .History } }
+
+    let step = Step { tip: b.state.tip.clone() }
+    if era.index == 0 {
+        if kind == .Boundary {
+            check_boundary(chain, header, b.state.tip.is_none())?
+        } else {
+            step.window = .Some(b.sign(chain, forecast, slot, header)?)
+        }
+        let view = consensus.SelectView.Byron { number: info.number, boundary: kind == .Boundary }
+        return (density.Header { link, view, time_ms }, step)
+    }
+    let applied = b.apply(chain, forecast, kind, slot, header)?
+    step.headers = .Some(applied.delta)
+    let view = consensus.SelectView.Praos(applied.header.tip)
+    (density.Header { link, view, time_ms }, step)
+}
+
+/// The first slot that the forecast from the base does not reach (`OutsideForecastRange`), counted
+/// from the slot after the base: 2k slots in Byron and 3k/f from Shelley on. From a Byron base into
+/// Shelley it is 3k/f past the first Shelley slot.
+priv fn Branch.limit(b: Branch, chain: Chain, time: eras.Timeline, era: u64) -> u64 fails { eras.Error } {
+    let base: Option<consensus.Link> = match b.steps.get(b.base) {
+        .Some(step) => step.tip.clone(),
+        .None => b.state.tip.clone(),
+    }
+    let (next, byron) = match base {
+        .Some(link) => (link.slot.saturating_add(1), link.kind == .Boundary || link.kind == .Byron),
+        .None => (0u64, time.era_of(0)?.index == 0),
+    }
+    let window = chain.params.stability_window()
+    if !byron { return next.saturating_add(window) }
+    if era == 0 { return next.saturating_add(chain.params.security_param().saturating_mul(2)) }
+    let .Some(shelley) = time.era(1) else { fail .PastHorizon }
+    shelley.start.slot.saturating_add(window)
+}
+
+/// A boundary block has no signature: it must be of this network, and the first block of the chain
+/// names the Byron genesis.
+priv fn check_boundary(chain: Chain, header: [u8], first: bool) fails { Stop } {
+    try {
+        // [protocolMagic, previous, proof, consensus, attributes]; `inspect_header` read its shape.
+        let d = cbor.Decoder.standard(header)?
+        let _ = d.array(header)?
+        if d.u64(header)? != chain.byron_magic.to_u64() {
+            fail Stop.Refuse { reason: .Origin { what: "wrong protocol magic" } }
+        }
+        let previous = d.bytes_slice(header)?
+        if first && !std.bytes.eq(previous, chain.byron_genesis_hash) {
+            fail Stop.Refuse { reason: .Origin { what: "wrong genesis hash" } }
+        }
+    } catch {
+        cbor.Error { at, fault } => fail Stop.Refuse { reason: .Malformed { at, what: "$fault" } },
+        _ => ?,
+    }
+}
+
+/// The delegate and signature of a Byron main header, then the signature window.
+priv fn Branch.sign(mut b: Branch, chain: Chain, forecast: Forecast, slot: u64, header: [u8]) -> consensus.PbftDelta
+    needs { headers.Native } fails { Stop, headers.NativeFault }
+{
+    let .Some(map) = forecast.delegation(slot) else { fail Stop.Defer { slot, wait: .NoView } }
+    let verified = try { byroncert.verify(header, chain.byron_magic, map.view_of())? } catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        byroncert.Malformed { at, what } => fail Stop.Refuse { reason: .Malformed { at, what } },
+        refusal => fail Stop.Refuse { reason: .Byron { refusal } },
+    }
+    try { b.state.window.apply(consensus.Signer { slot, genesis: verified.genesis })? } catch {
+        error => fail Stop.Refuse { reason: .Window { error } },
+    }
+}
+
+/// A Shelley or later header: `headerstate` checks it against the view of its epoch.
+priv fn Branch.apply(mut b: Branch, chain: Chain, forecast: Forecast, kind: consensus.Kind, slot: u64, header: [u8])
+    -> headerstate.Applied needs { headers.Native } fails { Stop, headers.NativeFault }
+{
+    let epoch = try { forecast.time.epoch_of(slot)?.epoch } catch { _ => fail Stop.Defer { slot, wait: .History } }
+    let .Some(at) = forecast.view_at(kind, epoch, slot) else { fail Stop.Defer { slot, wait: .NoView } }
+    let entry = forecast.views[at]
+    // From Babbage on the node version check reads the view: a view that this node cannot follow
+    // leaves the header unjudged, not invalid.
+    if (kind == .Babbage || kind == .Conway) && entry.view.protocol_major > chain.params.node().max_major {
+        fail Stop.Defer { slot, wait: .Unsupported }
+    }
+    let byron_tip = match b.state.tip {
+        .Some(link) => link.kind == .Boundary || link.kind == .Byron,
+        .None => false,
+    }
+    try {
+        if byron_tip {
+            // The first Shelley header after Byron starts the header state from the Byron tip.
+            let last = b.state.tip.clone()
+            let previous = if last is .Some(link) { link.slot / chain.byron_epoch_slots } else { 0 }
+            let fresh = headerstate.State.start(chain.initial_nonce, last, previous)
+            let applied = fresh.apply(header, entry.view, chain.params)?
+            b.state.headers = fresh
+            applied
+        } else {
+            b.state.headers.apply(header, entry.view, chain.params)?
+        }
+    } catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        headerstate.Refusal.WrongView => fail Stop.Defer { slot, wait: .NoView },
+        headerstate.Refusal.Malformed { at: offset, what } => fail Stop.Refuse { reason: .Malformed { at: offset, what } },
+        refusal => fail Stop.Refuse { reason: .Header { refusal } },
+    }
+}
+
+/// The delegation map for a Byron header at `slot`.
+priv fn Forecast.delegation(f: Forecast, slot: u64) -> Option<Vec<byroncert.Delegation>> {
+    for back in 1..=f.byron.len() {
+        // A state past `slot` cannot forecast it: an older one may.
+        if (try f.byron[f.byron.len() - back].map_at(slot)) is .Ok(map) { return .Some(map) }
+    }
+    .None
+}
+
+/// The index of the view for a header of `kind` at `slot` of `epoch`.
+priv fn Forecast.view_at(f: Forecast, kind: consensus.Kind, epoch: u64, slot: u64) -> Option<u64> {
+    for back in 1..=f.views.len() {
+        let i = f.views.len() - back
+        let entry = f.views[i]
+        if entry.view.kind == kind && entry.view.epoch == epoch && entry.from_slot <= slot && slot < entry.until_slot {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The block code of `blocks` and stored blocks.
+priv fn code_of(kind: consensus.Kind) -> u8 {
+    if kind == .Boundary { 0 } else { (era_index(kind) + 1).to_u8() }
+}
+
+/// The index of the era in the era history.
+priv fn era_index(kind: consensus.Kind) -> u64 {
+    match kind {
+        .Boundary | .Byron => 0,
+        .Shelley => 1,
+        .Allegra => 2,
+        .Mary => 3,
+        .Alonzo => 4,
+        .Babbage => 5,
+        .Conway => 6,
+    }
+}

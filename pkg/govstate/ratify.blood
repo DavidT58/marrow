@@ -75,50 +75,42 @@ priv fn default_vote(stake: staking.State, pool: [u8; 28]) -> DefaultVote {
     }
 }
 
-// The voting stake and roles of one ratification, and what its enactments change on the way.
+// The `EnactState` of one ratification, which its enactments change on the way, the treasury that
+// its withdrawals take from, and the epoch that it decides.
 priv struct Ballot {
-    params: Params
-    committee: Option<Committee>
-    roots: Roots
+    state: EnactState
     treasury: u64
     epoch: u64
-    major: u64
 }
 
+priv fn Ballot.bootstrap(b: Ballot) -> bool { b.state.current.protocol_version.major == BOOTSTRAP }
+
 /// Decides which pending proposals the next boundary enacts and which it drops as expired, from
-/// the state at the start of `epoch`, after [[State.boundary]] and the treasury movement.
+/// the state at the start of `epoch`, after [[State.boundary]] and the treasury movement, and
+/// keeps what it read and decided as [[State.pulsed]].
 ///
-/// `dreps` is the DRep voting stake of the certificate state: AlwaysAbstain, AlwaysNoConfidence and
-/// the registered DReps that have not expired in `epoch`, each with its stake, reward balance and
-/// proposal deposits. `pools` comes from [[pool_distribution]] and `hot_of` gives the hot
-/// credential that a cold one authorizes, `.None` without one or after a resignation.
+/// `protocol` gives the current and previous parameters after the boundary and `treasury` the
+/// treasury. `electorate` is the voting stake, and `hot_of` gives the hot credential that a cold
+/// one authorizes, `.None` without one or after a resignation.
 pub fn State.ratify(
     mut s: State,
     epoch: u64,
-    version: updates.Version,
+    protocol: updates.State,
     treasury: u64,
-    dreps: [(certificates.DRep, u64)],
-    pools: PoolDistribution,
+    move electorate: Electorate,
     hot_of: address.Credential -> Option<address.Credential>,
     mut undo: Undo,
 ) {
     let order: Vec<(u8, u64)> = []
     for i in 0..s.proposals.len() { order.push((s.proposals[i].kind.priority(), i)) }
     order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
-    let ballot = Ballot {
-        params: s.params.clone(),
-        committee: s.committee.clone(),
-        roots: s.roots.clone(),
-        treasury,
-        epoch,
-        major: version.major,
-    }
+    let ballot = Ballot { state: s.enact_state(protocol), treasury, epoch }
     let decided = Ratified {}
     let delayed = false
     for (_, i) in order {
         let p = s.proposals[i]
         let accepted = !delayed && ballot.prerequisites(p) && committee_accepts(ballot, p, hot_of) &&
-            pools_accept(ballot, p, pools) && dreps_accept(ballot, p, dreps)
+            pools_accept(ballot, p, electorate.pools) && dreps_accept(ballot, p, electorate)
         if accepted {
             delayed = p.kind.delays()
             ballot.enact(p)
@@ -129,37 +121,25 @@ pub fn State.ratify(
     }
     let old = std.mem.replace(mut s.ratified, decided)
     undo.changes.push(.Ratified { old })
+    let pulsed = Pulsed { proposals: s.proposals.clone(), electorate, enact: ballot.state, delayed }
+    let before = std.mem.replace(mut s.pulsed, .Some(pulsed))
+    undo.changes.push(.Pulsed { old: before })
 }
 
 // `prevActionAsExpected`, `validCommitteeTerm` and `withdrawalCanWithdraw`.
 priv fn Ballot.prerequisites(b: Ballot, p: Pending) -> bool {
-    if p.kind.purpose() is .Some(purpose) && p.previous != b.roots.get(purpose) { return false }
+    if p.kind.purpose() is .Some(purpose) && p.previous != b.state.roots.get(purpose) { return false }
     match p.kind {
         .UpdateCommittee { latest, .. } =>
-            latest <= b.epoch.saturating_add(b.params.committee_max_term.to_u64()),
+            latest <= b.epoch.saturating_add(b.state.params.committee_max_term.to_u64()),
         .Withdrawals { total } => total <= b.treasury,
         _ => true,
     }
 }
 
-// What ENACT changes that a later proposal of the same ratification reads.
 priv fn Ballot.enact(mut b: Ballot, p: Pending) {
-    if p.kind.purpose() is .Some(purpose) { b.roots.set(purpose, p.id) }
-    match p.kind {
-        .ParameterChange { .. } => {
-            let raw = p.raw.view_of()
-            // The state holds only bytes that decoded.
-            if (try governance.parse_proposal(raw)) is .Ok(proposal) &&
-                proposal.action is .ParameterChange { update, .. }
-            {
-                b.params.apply(update)
-            }
-        },
-        .HardFork { version } => b.major = version.major,
-        .Withdrawals { total } => b.treasury -= total,
-        .NoConfidence => b.committee = .None,
-        _ => {},
-    }
+    b.state.enact(p)
+    if p.kind is .Withdrawals { total } { b.treasury -= total }
 }
 
 // Whether `yes / total` reaches `threshold`. An empty total gives the ratio 0.
@@ -185,13 +165,13 @@ priv fn committee_accepts(
         .Info => return false,
         _ => {},
     }
-    let .Some(committee) = b.committee else { return false }
+    let .Some(committee) = b.state.committee else { return false }
     // Members that can vote: a hot credential and a term that has not ended.
     let voting: Vec<address.Credential> = []
     for member in committee.members {
         if b.epoch <= member.expires && hot_of(member.cold) is .Some(hot) { voting.push(hot) }
     }
-    if b.major != BOOTSTRAP && voting.len() < b.params.committee_min_size.to_u64() { return false }
+    if !b.bootstrap() && voting.len() < b.state.params.committee_min_size.to_u64() { return false }
     let yes: u64 = 0
     let total: u64 = 0
     for hot in voting {
@@ -208,11 +188,11 @@ priv fn committee_accepts(
 }
 
 priv fn pools_accept(b: Ballot, p: Pending, distribution: PoolDistribution) -> bool {
-    let t = b.params.pool_thresholds
+    let t = b.state.params.pool_thresholds
     let threshold = match p.kind {
         .NoConfidence => t.motion_no_confidence,
         .UpdateCommittee { .. } =>
-            if b.committee.is_some() { t.committee_normal } else { t.committee_no_confidence },
+            if b.state.committee.is_some() { t.committee_normal } else { t.committee_no_confidence },
         .HardFork { .. } => t.hard_fork,
         .ParameterChange { groups } => if groups.security { t.security_group } else { return true },
         .NewConstitution | .Withdrawals { .. } => return true,
@@ -230,7 +210,7 @@ priv fn pools_accept(b: Ballot, p: Pending, distribution: PoolDistribution) -> b
                 // A silent pool votes no on a hard fork; in the bootstrap phase it abstains on
                 // the rest; after it, its reward account's DRep delegation decides.
                 if p.kind is .HardFork { .. } {
-                } else if b.major == BOOTSTRAP {
+                } else if b.bootstrap() {
                     abstain = abstain.saturating_add(pool.stake)
                 } else {
                     match pool.default {
@@ -245,12 +225,12 @@ priv fn pools_accept(b: Ballot, p: Pending, distribution: PoolDistribution) -> b
     reaches(yes, distribution.total.saturating_sub(abstain), threshold)
 }
 
-priv fn dreps_accept(b: Ballot, p: Pending, dreps: [(certificates.DRep, u64)]) -> bool {
-    let t = b.params.drep_thresholds
+priv fn dreps_accept(b: Ballot, p: Pending, electorate: Electorate) -> bool {
+    let t = b.state.params.drep_thresholds
     let threshold = match p.kind {
         .NoConfidence => t.motion_no_confidence,
         .UpdateCommittee { .. } =>
-            if b.committee.is_some() { t.committee_normal } else { t.committee_no_confidence },
+            if b.state.committee.is_some() { t.committee_normal } else { t.committee_no_confidence },
         .NewConstitution => t.update_constitution,
         .HardFork { .. } => t.hard_fork,
         .ParameterChange { groups } => group_threshold(t, groups),
@@ -258,10 +238,10 @@ priv fn dreps_accept(b: Ballot, p: Pending, dreps: [(certificates.DRep, u64)]) -
         .Info => return false,
     }
     // The bootstrap phase has no DRep thresholds.
-    if b.major == BOOTSTRAP || threshold.num == 0 { return true }
+    if b.bootstrap() || threshold.num == 0 { return true }
     let yes: u64 = 0
     let total: u64 = 0
-    for (drep, stake) in dreps {
+    for (drep, stake) in electorate.dreps {
         let credential: address.Credential = match drep {
             .AlwaysAbstain => continue,
             .AlwaysNoConfidence => {
@@ -272,6 +252,7 @@ priv fn dreps_accept(b: Ballot, p: Pending, dreps: [(certificates.DRep, u64)]) -
             .Key { hash } => .Key { hash },
             .Script { hash } => .Script { hash },
         }
+        if !active(electorate.registered, credential, b.epoch) { continue }
         match find_vote(p.drep_votes, credential) {
             .Some(.Yes) => {
                 yes = yes.saturating_add(stake)
@@ -282,6 +263,12 @@ priv fn dreps_accept(b: Ballot, p: Pending, dreps: [(certificates.DRep, u64)]) -
         }
     }
     reaches(yes, total, threshold)
+}
+
+// Whether the DRep `credential` is registered and not expired in `epoch`.
+priv fn active(registered: [DrepState], credential: address.Credential, epoch: u64) -> bool {
+    let at = std.slice.partition_point(registered) { r => r.credential.cmp(credential) is .Less }
+    at < registered.len() && registered[at].credential == credential && registered[at].drep.expiry >= epoch
 }
 
 // `pparamsUpdateThreshold`: the largest threshold of the groups that the change touches.

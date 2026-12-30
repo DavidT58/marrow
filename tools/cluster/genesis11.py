@@ -73,7 +73,9 @@ CREATE = ("--pools", POOLS, "--stake-delegators", 3, "--utxo-keys", 2, "--commit
 SCALE = {"epochLength": 100, "securityParam": 5, "activeSlotsCoeff": 0.5, "slotLength": 0.2}
 CASES = {"cli": ("cli", None), "cli-epoch": ("cli", SCALE),
          "pinned": ("pinned", None), "pinned-epoch": ("pinned", SCALE)}
-LEAD = 10  # seconds from the generation to slot 0: the nodes start before it
+# Allow time for the CLI, public genesis hashes and process startup on shared hosts.
+# On short slots a producer that starts six seconds after slot 0 can miss the chain.
+LEAD = 30
 EPOCH = 2  # an epoch case stops in this epoch
 
 # (category, name, cardano-cli conway query arguments)

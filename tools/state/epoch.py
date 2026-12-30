@@ -205,9 +205,18 @@ def registered_pool(item, network):
                        item["spsAccountId"], ledgerstate.NETWORKS[network], item["spsOwners"])
 
 
-def pool_params(item):
-    shape(item, "cost margin metadata owners pledge publicKey relays rewardAccount vrf")
-    account = shape(item["rewardAccount"], "credential network")
+def pool_params(item, pool=None):
+    """Node 11 uses PoolParams for a pending change, not the active StakePoolState."""
+    if isinstance(item, dict) and "poolId" in item:
+        shape(item, "accountAddress blsKey cost margin metadata owners pledge poolId relays vrf")
+        if item["blsKey"] is not None:
+            raise Bad("a pending pool has a BLS key before its era")
+        if hex28(item["poolId"]) != pool:
+            raise Bad(f"pool {pool}: the pending registration names another pool")
+        account = shape(item["accountAddress"], "credential network")
+    else:
+        shape(item, "cost margin metadata owners pledge publicKey relays rewardAccount vrf")
+        account = shape(item["rewardAccount"], "credential network")
     network = account["network"]
     if network not in NETWORK_IDS:
         raise Bad(f"unknown network {network!r}")
@@ -476,7 +485,10 @@ def project(answers, detail=False):
     else:
         pools = mapping(pstate["stakePoolParams"], hex28, pool_params)
         deposits = mapping(pstate["deposits"], hex28, amount)
-    future = mapping(pstate["futureStakePoolParams"], hex28, pool_params)
+    pending = pstate["futureStakePoolParams"]
+    if not isinstance(pending, dict):
+        raise Bad("expected an object of pending pool registrations")
+    future = {hex28(pool): pool_params(item, pool) for pool, item in pending.items()}
     retiring = mapping(pstate["retiring"], hex28, amount)
     if stray := (future.keys() | retiring.keys() | deposits.keys()) - pools.keys():
         raise Bad(f"pool state of unregistered pools: {sorted(stray)}")
@@ -709,7 +721,7 @@ def checks(document, internals, answers, query, size):
                         k: v for k, v in params.items()
                         if k not in ("deposit", "retiring", "future")}
                     and item["retiring"] == params["retiring"]
-                    and (item["futurePoolParams"] and pool_params(item["futurePoolParams"]))
+                    and (item["futurePoolParams"] and pool_params(item["futurePoolParams"], pool))
                     == params["future"], f"pool {pool}, ledger state against pool-state",
                     params, item)
         require(listed.keys() == document["pools"].keys(), "registered pools",

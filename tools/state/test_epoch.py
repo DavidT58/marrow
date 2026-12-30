@@ -195,6 +195,22 @@ class Projection(unittest.TestCase):
         with self.assertRaises(utxo.Bad):
             epoch.accounts(state)
 
+    def test_node_11_pending_registration_keeps_its_own_parameters(self):
+        found = answers()
+        pending = pool(B)
+        pending["poolId"] = pending.pop("publicKey")
+        pending["accountAddress"] = pending.pop("rewardAccount")
+        pending.update(blsKey=None, cost=15)
+        pools = found["ledger"]["stateBefore"]["esLState"]["delegationState"]["pstate"]
+        pools["futureStakePoolParams"][P] = pending
+        active = epoch.project(found)[0]["pools"][P]
+        self.assertEqual((active["cost"], active["rewardAccount"]), (5, f"testnet:key:{A}"))
+        self.assertEqual(active["future"], epoch.pool_params(pool(B) | {"cost": 15}))
+        for change in ({"poolId": Q}, {"blsKey": "00"}, {"publicKey": P}):
+            pools["futureStakePoolParams"][P] = pending | change
+            with self.assertRaises(utxo.Bad, msg=change):
+                epoch.project(found)
+
     def test_unknown_shapes_are_refused(self):
         def extra(found):
             found["ledger"]["stateBefore"]["esAccountState"]["donation"] = 1

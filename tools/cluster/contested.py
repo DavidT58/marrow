@@ -25,6 +25,17 @@ decision for another S seconds, without turning a timeout into a passing result.
 --save-branches DIR saves only the four genesis files and the public block databases.
 --use-branches DIR uses copies of those branches. Use the same chain settings.
 
+--ledger-peers gives the subject no trusted root: its only peers are the big ledger pools of a
+local snapshot. Each of five proxies before each producer is one pool; as in a node's snapshot,
+the listed pools together hold the top 90% of the stake, in equal shares here.
+The two chains, their keys and the protocol are real; the stake and the relay addresses of
+the snapshot are made up. First two proxies of each producer are reachable, four in all, one
+below MinBigLedgerPeersForTrustedState: the subject must stop at block k although both
+branches are offered. Then all open: it must take the whole denser branch and drop the
+sparser peers. A dropped sparse peer stays unreachable unless --keep-sparse-online is set.
+With that option the relay can reconnect to any of them. The time limit stays the same.
+ChainSync jumping is off.
+
 stdout: one JSON report. Exit status: 0 the subject took the denser branch, 1 it did not,
 125 the harness failed (also when the schedule gave no decisive fork: run it again).
 """
@@ -56,6 +67,18 @@ SUBJECT_LINK = {"a": 5001, "b": 5002}
 HOLD = 8  # seconds at most; a ChainSync reply times out after 10 s
 TAKE = 30  # seconds for the subject's ledger to take the denser branch
 FOLLOW = 120  # the independent downstream issues one request per header
+SERVE = 300  # seconds for a producer to replay its saved branch and serve it
+ENDPOINTS = 5  # --ledger-peers: proxies before each producer, one snapshot pool each
+REACHABLE = 2  # of them open at first: 4 big ledger peers, Genesis requires 5
+SETTLE = 10  # seconds at one block that show the subject stopped there
+STOP = 300  # seconds for the subject to reach that block; a loaded host is slow
+REJOIN = 600  # seconds to dial the other proxies again (up to 160 s backoff) and take the branch
+
+
+def place(positions, fork, point):
+    """Where the selected block `point` is: its blocks past the fork and its branch."""
+    offset, role = positions.get(point, (-fork, "origin" if point is None else "another chain"))
+    return {"past_fork": offset, "on": role, "hash": point}
 
 
 class BranchGate(peers.Gate):
@@ -82,6 +105,8 @@ class BranchGate(peers.Gate):
 
 
 class Contested(cluster.Cluster):
+    snapshot = None  # --ledger-peers: the peer snapshot that replaces the subject's roots
+
     def make_genesis(self):
         args, out = self.args, self.run / "testnet"
         self.start = int(time.time()) + 10
@@ -127,6 +152,14 @@ class Contested(cluster.Cluster):
         manifest = super().manifest()
         manifest["profiles"][0]["consensus_mode"] = self.mode
         return manifest
+
+    def write_node(self, name, ports, initiator_only=False):
+        config, topology = super().write_node(name, ports, initiator_only)
+        if name == "relay" and self.snapshot:
+            topology.write_text(json.dumps({
+                "localRoots": [], "publicRoots": [], "bootstrapPeers": None,
+                "useLedgerAfterSlot": 0, "peerSnapshotFile": str(self.snapshot)}) + "\n")
+        return config, topology
 
     def bulk_keys(self, name):
         keys = [[json.loads((self.run / f"testnet/pools-keys/pool{i}" / file).read_bytes())
@@ -204,6 +237,19 @@ class Contested(cluster.Cluster):
             (self.run / name / "db" / "protocolMagicId").write_text(str(self.args.magic))
         return seed["seen"]
 
+    def listening(self, name, port):
+        """A saved branch replays its ledger before its node listens: on a loaded host that
+        takes longer than the 30 s of one wait."""
+        deadline = time.monotonic() + SERVE
+        while True:
+            try:
+                return super().listening(name, port)
+            except cluster.NodeExit:
+                raise
+            except cluster.Failure:
+                if time.monotonic() > deadline:
+                    raise
+
     def serve(self, seen):
         """Restart both producers as non-producing nodes; their chains from origin."""
         for name in POOLS:
@@ -223,7 +269,7 @@ class Contested(cluster.Cluster):
                 if height != stable[0]:
                     stable[:] = height, time.monotonic()
                 return height >= seen[name] and time.monotonic() - stable[1] > 1.5
-            if not self.wait(whole, 60):
+            if not self.wait(whole, SERVE):
                 raise cluster.Failure(f"{name} does not serve its whole chain")
             chains[name] = observer.snapshot()
             self.observers.pop(name).stop()
@@ -247,7 +293,20 @@ class Contested(cluster.Cluster):
         self.listening("relay", PORT["relay"])
         return self.observer("relay")
 
-    def exercise(self, chains):
+    def tip(self):
+        """The hash of the block that the subject's ledger holds, None at the origin; False while
+        its socket does not answer."""
+        try:
+            with n2c.Client(self.socket("relay"), self.args.magic, timeout=5) as client:
+                point = n2c.decode(client.query([3]))
+        except (FileNotFoundError, ConnectionRefusedError):
+            return False
+        return point[1].hex() if point else None
+
+    def contest(self, chains):
+        """(report, fork height, dense producer, sparse producer, positions) of the branches.
+        `positions` maps a hash to its blocks past the fork and its branch. Fails without a
+        decisive fork past the header limit."""
         args = self.args
         fork = cluster.common_prefix(chains["a"], chains["b"])
         if not fork:
@@ -266,6 +325,14 @@ class Contested(cluster.Cluster):
         cluster.log(f"fork at height {fork}: in the window {in_window}, limit {cap}")
         if in_window[sparse] <= cap or in_window[dense] <= in_window[sparse]:
             raise cluster.Failure(f"no decisive fork past the header limit {cap}: {in_window}")
+        positions = {b["hash"]: (i + 1 - fork, role if i >= fork else "common prefix")
+                     for role, n in (("dense", dense), ("sparse", sparse))
+                     for i, b in enumerate(chains[n])}
+        return report, fork, dense, sparse, positions
+
+    def exercise(self, chains):
+        args = self.args
+        report, fork, dense, sparse, positions = self.contest(chains)
         gates = {name: BranchGate() for name in POOLS}
         common = {b["hash"] for b in chains[dense][:fork]}
         gates[dense].headers = common
@@ -288,24 +355,17 @@ class Contested(cluster.Cluster):
 
         # A serial downstream can lag thousands of blocks. Time the selection
         # at the node socket, and separately require the entire downstream chain.
-        positions = {b["hash"]: (i + 1 - fork, role if i >= fork else "common prefix")
-                     for role, n in (("dense", dense), ("sparse", sparse))
-                     for i, b in enumerate(chains[n])}
         latest = None
 
         def selected(want):
             nonlocal latest
-            try:
-                with n2c.Client(self.socket("relay"), args.magic, timeout=5) as client:
-                    point = n2c.decode(client.query([3]))
-            except (FileNotFoundError, ConnectionRefusedError):
+            if (point := self.tip()) is False:
                 return False
-            latest = point[1].hex() if point else None
+            latest = point
             return latest == want
 
         def tip_report(seconds):
-            offset, role = positions.get(latest, (-fork, "origin" if latest is None else "another chain"))
-            return {"past_fork": offset, "on": role, "hash": latest, "seconds": round(seconds, 2)}
+            return {**place(positions, fork, latest), "seconds": round(seconds, 2)}
 
         began = time.monotonic()
         boundary = chains[sparse][fork + args.k - 1]["hash"]
@@ -357,6 +417,116 @@ class Contested(cluster.Cluster):
         report["pass"] = all(report["checks"].values())
         return report
 
+    def write_snapshot(self, point, links):
+        """A big ledger peer snapshot at `point` of one synthetic pool for each proxy. As in a
+        node's snapshot, the pools hold the top 90% of the stake; each has the same share."""
+        ports = [link.server.getsockname()[1] for group in links.values() for link in group]
+        share = 0.9 / len(ports)
+        pools = [{"accumulatedStake": (i + 1) * share, "relativeStake": share,
+                  "relays": [{"address": "127.0.0.1", "port": port}]} for i, port in enumerate(ports)]
+        path = self.config / "relay-peers.json"
+        path.write_text(json.dumps({
+            "NodeToClientVersion": 23, "NetworkMagic": self.args.magic, "bigLedgerPools": pools,
+            "Point": {"blockPointSlot": point["slot"], "blockPointHash": point["hash"]}}) + "\n")
+        return path
+
+    def exercise_ledger_peers(self, chains):
+        args = self.args
+        report, fork, dense, sparse, positions = self.contest(chains)
+        if fork <= args.k:
+            raise cluster.Failure(f"the fork at height {fork} is not past k={args.k}")
+        gates = {name: BranchGate() for name in POOLS}
+        links = {name: [peers.MessageLink(0, PORT[name], args.delay, gates[name], True)
+                        for _ in range(ENDPOINTS)] for name in POOLS}
+        closed = [link for group in links.values() for link in group[REACHABLE:]]
+        for link in closed:
+            link.down()
+        self.snapshot = self.write_snapshot(chains[dense][-1], links)
+        subject = self.start_subject()
+        common = {b["hash"] for b in chains[dense][:fork]}
+
+        def by_branch(value):
+            return {role: value(n) for role, n in (("dense", dense), ("sparse", sparse))}
+
+        queries = {"slowest_s": 0.0, "timeouts": 0}
+
+        def tip():
+            began = time.monotonic()
+            try:
+                return self.tip()
+            except TimeoutError:
+                queries["timeouts"] += 1
+                return False
+            finally:
+                queries["slowest_s"] = max(queries["slowest_s"], round(time.monotonic() - began, 2))
+
+        # Below the threshold: the Limit on Eagerness stays at the origin, k blocks below it.
+        stable, highest = [None, 0.0], 0
+
+        def stopped():
+            nonlocal highest
+            if (point := tip()) is False:
+                return False
+            height = positions[point][0] + fork if point else 0
+            highest = max(highest, height)
+            if point != stable[0] or height < args.k - 10:
+                stable[:] = point, time.monotonic()
+                return False
+            return (time.monotonic() - stable[1] >= SETTLE
+                    and all(chains[n][fork]["hash"] in gates[n].announced
+                            and all(link.live for link in links[n][:REACHABLE]) for n in POOLS))
+
+        began = time.monotonic()
+        held = self.wait(stopped, STOP)
+        report["below_threshold"] = {
+            **place(positions, fork, stable[0]), "highest_height": highest,
+            "seconds": round(time.monotonic() - began, 2),
+            "open_connections": by_branch(lambda n: sum(len(link.live) for link in links[n])),
+            "headers_past_fork": by_branch(lambda n: len(gates[n].announced - common))}
+
+        for link in closed:
+            link.up()
+        raised = time.monotonic()
+        final = chains[dense][-1]["hash"]
+
+        def taken_over():
+            if not args.keep_sparse_online:
+                for link in links[sparse]:
+                    if link.opened and not link.live:
+                        link.down()
+            return tip() == final
+
+        taken = self.wait(taken_over, REJOIN)
+        report["threshold_met"] = {**place(positions, fork, tip() or None),
+                                   "seconds": round(time.monotonic() - raised, 2)}
+        followed = taken and self.wait(lambda: subject.snapshot()[-1:] == chains[dense][-1:], FOLLOW)
+        report["reader_s"] = round(time.monotonic() - raised, 2) if followed else None
+        self.pause(3)
+        with subject.lock:
+            seen = list(subject.blocks)
+        past = max((positions[h][0] for h in seen if h in positions and positions[h][1] == "sparse"),
+                   default=0)
+        report["sparse_blocks_past_fork_seen_on_the_subject"] = past
+        report["connections"] = by_branch(lambda n: [len(link.opened) for link in links[n]])
+        report["fetch_messages"] = by_branch(lambda n: gates[n].fetches)
+        report["local_queries"] = queries
+        lines = self.nodes["relay"].log.read_text(errors="replace").splitlines()
+        report["subject_log"] = [line[:300] for line in lines if "DensityTooLow" in line][:8]
+        report["checks"] = {
+            "below 5 big ledger peers the subject stopped at block k with both branches offered":
+                bool(held) and highest <= args.k,
+            f"with them the subject took the whole denser branch within {REJOIN} s":
+                bool(taken) and tip() == final,
+            "the subject did not take the sparser branch past fork + k": past <= args.k,
+            "the subject dropped the sparser peers that it had and kept the denser ones": (
+                all(len(link.opened) > len(link.live) for link in links[sparse][:REACHABLE])
+                and all(len(link.opened) == len(link.live) == 1 for link in links[dense][:REACHABLE])),
+            "the downstream serves the whole winning branch":
+                bool(followed) and subject.snapshot() == chains[dense],
+        }
+        report["pass"] = all(report["checks"].values())
+        return report
+
     def close(self):
         if "relay" in self.nodes:  # before the servers: it must not follow one of them alone
             self.nodes["relay"].stop()
@@ -371,7 +541,8 @@ class Contested(cluster.Cluster):
             seen = self.forge()
             if self.args.save_branches:
                 self.save_branches(self.args.save_branches, seen)
-        return self.exercise(self.serve(seen))
+        chains = self.serve(seen)
+        return self.exercise_ledger_peers(chains) if self.args.ledger_peers else self.exercise(chains)
 
 
 def inside(args, run):
@@ -385,7 +556,8 @@ def inside(args, run):
     test = Contested(args, run, *cluster.pinned_inputs())
     header = {"subject": args.relay, "node": f"cardano-node {cluster.NODE_RELEASE}",
               "k": args.k, "f": args.f, "slot_s": args.slot, "window_slots": args.window,
-              "lookahead": args.lookahead, "jumping": args.jumping, "jump_slots": args.jump_size}
+              "lookahead": args.lookahead, "jumping": args.jumping, "jump_slots": args.jump_size,
+              "ledger_peers": args.ledger_peers, "keep_sparse_online": args.keep_sparse_online}
     report, status = {}, 125
     try:
         report = test.execute()
@@ -418,6 +590,10 @@ def parse_args(argv):
     parser.add_argument("--magic", type=int, default=4243)
     parser.add_argument("--jumping", action="store_true", help="test ChainSync jumping across the fork")
     parser.add_argument("--jump-size", type=int, help="select a jump interval in slots for --jumping")
+    parser.add_argument("--ledger-peers", action="store_true",
+                        help="no trusted root: ledger peers of a snapshot, below then at the threshold")
+    parser.add_argument("--keep-sparse-online", action="store_true",
+                        help="let the subject reconnect to dropped ledger peers on the sparse branch")
     parser.add_argument("--observe-late", type=int, default=0,
                         help="diagnostic seconds to follow a slow switch after the test deadline")
     parser.add_argument("--keep", type=Path, help="copy public files, logs and report to DIR")
@@ -435,6 +611,10 @@ def parse_args(argv):
         parser.error("--observe-late must not be negative")
     if args.jump_size is not None and (not args.jumping or args.jump_size <= 0):
         parser.error("--jump-size requires --jumping and a positive number of slots")
+    if args.ledger_peers and (args.jumping or args.observe_late):
+        parser.error("--jumping and --observe-late do not apply to --ledger-peers")
+    if args.keep_sparse_online and not args.ledger_peers:
+        parser.error("--keep-sparse-online needs --ledger-peers")
     args.window = math.ceil(3 * args.k / args.f)
     # Keep the entire fork in one epoch, including the common prefix and the
     # period after the split in which the two groups forge independently.

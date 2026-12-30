@@ -97,6 +97,8 @@ def ask(folder, command, stock, version, era, magic):
             with relay.n2c.Client(path, magic, version=version) as client:
                 queries = [[3], [7], [8], [12], [13], [19, []], [20, []],
                            [22, frozenset([(0, bytes.fromhex(CREDENTIAL))])], [24], [29]]
+                if era == 'Conway' and version >= 20:
+                    queries.append([35, bytes.fromhex(POOL)])
                 return {q[0]: client.current_cbor(era, q) for q in queries}
 
 

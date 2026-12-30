@@ -1,0 +1,147 @@
+/// The `metrics` of the Ogmios health data, counted as Ogmios v7.0.0 counts them
+/// (`Ogmios.App.Metrics`): a session is a WebSocket connection that the caller reports, durations
+/// are those of ended sessions in whole milliseconds, and a message counts when it arrives.
+/// Every `now_ns` is a reading of one monotonic clock, `std.sys.Clock.now()`.
+namespace apistats
+
+/// The shortest time between two reads of the process measures.
+priv const PROBE_NS: u64 = 5_000_000_000
+
+/// The unit of the CPU times in `/proc`: a tick of USER_HZ, 100 a second on x86_64 and arm64.
+priv const TICK_NS: u64 = 10_000_000
+
+/// The measures at one moment.
+pub struct Metrics {
+    /// The peak resident set of this process since it started, in KiB.
+    pub max_resident_kb: u64
+    /// The resident set of this process in KiB.
+    pub resident_kb: u64
+    /// The user and system CPU time of this process since it started, in nanoseconds.
+    pub cpu_ns: u64
+    /// The sessions that are open.
+    pub active_connections: u64
+    /// The sessions opened since the start.
+    pub total_connections: u64
+    /// The mean, least and greatest duration of the ended sessions; zero until one ends.
+    pub session_mean_ms: f64
+    pub session_min_ms: u64
+    pub session_max_ms: u64
+    /// The messages since the start.
+    pub total_messages: u64
+    /// The messages among them that no request took.
+    pub total_unrouted: u64
+}
+
+/// The counters of one server. It holds one entry for each open session, none after its end.
+pub struct Stats {
+    /// The start of each open session, by connection id.
+    priv sessions: Map<u64, u64> = Map.new()
+    priv total_connections: u64 = 0
+    priv ended: u64 = 0
+    priv ended_ms: u64 = 0
+    priv min_ms: u64 = 0
+    priv max_ms: u64 = 0
+    priv total_messages: u64 = 0
+    priv total_unrouted: u64 = 0
+    /// The last read of the process measures, and the time from which to read them again.
+    priv process: Process = Process {}
+    priv probe_ns: u64 = 0
+}
+
+@derive(Copy)
+priv struct Process {
+    max_resident_kb: u64 = 0
+    resident_kb: u64 = 0
+    cpu_ns: u64 = 0
+}
+
+pub fn Stats.new() -> Stats {
+    Stats {}
+}
+
+/// A session opened on connection `id`. An id that is open already keeps its first start.
+pub fn Stats.started(mut s: Stats, id: u64, now_ns: u64) {
+    if !s.sessions.contains(id) {
+        s.sessions.insert(id, now_ns)
+        s.total_connections += 1
+    }
+}
+
+/// The session on connection `id` closed. Its duration joins those of the ended sessions. Does
+/// nothing for an id without an open session, such as the close of an HTTP connection; the id
+/// can open a new session after it.
+pub fn Stats.ended(mut s: Stats, id: u64, now_ns: u64) {
+    let .Some(start) = s.sessions.remove(id) else { return }
+    let ms = whole_ms(now_ns.saturating_sub(start))
+    if s.ended == 0 || ms < s.min_ms { s.min_ms = ms }
+    if ms > s.max_ms { s.max_ms = ms }
+    s.ended += 1
+    s.ended_ms += ms
+}
+
+/// A message arrived on a session.
+pub fn Stats.message(mut s: Stats) {
+    s.total_messages += 1
+}
+
+/// No request took a message that [[Stats.message]] counted.
+pub fn Stats.unrouted(mut s: Stats) {
+    s.total_unrouted += 1
+}
+
+/// The measures at `now_ns`. The process measures are those of the last read, which is at most
+/// five seconds old; the session and message counts are current.
+pub fn Stats.sample(mut s: Stats, now_ns: u64) -> Metrics needs { std.sys.Fs } fails { apitypes.Error } {
+    if now_ns >= s.probe_ns {
+        s.process = read_process()?
+        s.probe_ns = now_ns.saturating_add(PROBE_NS)
+    }
+    Metrics {
+        max_resident_kb: s.process.max_resident_kb,
+        resident_kb: s.process.resident_kb,
+        cpu_ns: s.process.cpu_ns,
+        active_connections: s.sessions.len(),
+        total_connections: s.total_connections,
+        session_mean_ms: if s.ended == 0 { 0.0 } else { s.ended_ms.to_f64() / s.ended.to_f64() },
+        session_min_ms: s.min_ms,
+        session_max_ms: s.max_ms,
+        total_messages: s.total_messages,
+        total_unrouted: s.total_unrouted,
+    }
+}
+
+priv fn read_process() -> Process needs { std.sys.Fs } fails { apitypes.Error } {
+    let .Some(resident) = std.perf.rss_bytes() else { fail unreadable("/proc/self/statm") }
+    let .Some(peak) = std.perf.peak_rss_bytes() else { fail unreadable("/proc/self/status") }
+    let .Some(cpu_ns) = read_cpu_ns() else { fail unreadable("/proc/self/stat") }
+    Process {
+        // The two files can count a few pages apart; the peak is never below the current size.
+        max_resident_kb: std.num.max(peak, resident) / 1024,
+        resident_kb: resident / 1024,
+        cpu_ns,
+    }
+}
+
+/// The user and system CPU time of all threads of this process: fields 14 and 15 of
+/// `/proc/self/stat`.
+priv fn read_cpu_ns() -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text("/proc/self/stat")?
+        // Field 2 is the command name in parentheses, which can hold spaces and parentheses.
+        let fields = std.text.split_whitespace(text[std.text.rfind(text, ")")? + 1..])
+        .Some((std.num.parse_u64(fields[11])? + std.num.parse_u64(fields[12])?) * TICK_NS)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed | std.Overflow {} | std.NotFound {} => .None,
+    }
+}
+
+priv fn unreadable(path: str) -> apitypes.Error {
+    .Internal { reason: "cannot read $path" }
+}
+
+/// `ns` in milliseconds, rounded half to even, as v7 rounds a session's duration.
+priv fn whole_ms(ns: u64) -> u64 {
+    let ms = ns / 1_000_000
+    let rest = ns % 1_000_000
+    if rest > 500_000 || (rest == 500_000 && ms % 2 == 1) { ms + 1 } else { ms }
+}

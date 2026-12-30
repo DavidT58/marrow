@@ -1,0 +1,569 @@
+/// Against a private stock node: run these under tools/reference/reference.py, which gives
+/// REFERENCE_PORT, REFERENCE_MAGIC, REFERENCE_IMMUTABLE, REFERENCE_READY and REFERENCE_TIP_BLOCK.
+/// Without it they skip. The blocks that the node serves are compared with its ImmutableDB.
+namespace uplink
+
+/// Blocks of one BlockFetch range: at most this many bytes from the first block.
+priv const RANGE_BYTES: u64 = 1_500_000
+/// Headers that ChainSync follows: the last ones up to the tip.
+priv const HEADERS: u64 = 200
+
+priv struct Block {
+    slot: u64,
+    hash: [u8; 32],
+    bytes: Vec<u8>,
+}
+
+priv struct Node {
+    port: u16,
+    magic: u32,
+    /// What a client that offers 14 and 15 negotiates with this release.
+    version: u16,
+    tip_number: u64,
+    blocks: Vec<Block>,
+}
+
+priv fn Node.open() -> Option<Node>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad, cbor.Error }
+{
+    let .Some(port) = std.sys.Env.var("REFERENCE_PORT") else {
+        std.sys.Stdio.eprintln("skipped: run under tools/reference/reference.py")
+        return .None
+    }
+    let ready: Vec<u8> = std.sys.Fs.read(variable("REFERENCE_READY"))?
+    let version: u64 = std.json.Cursor.new(ready).field("node_to_node_version")?.as_u64()?
+    let magic: u64 = std.num.parse_u64(variable("REFERENCE_MAGIC"))?
+    let blocks: Vec<Block> = load(variable("REFERENCE_IMMUTABLE"))?
+    assert blocks.len() > HEADERS
+    .Some(Node {
+        port: std.num.parse_u64(port)?.to_u16(),
+        magic: magic.to_u32(),
+        version: version.to_u16(),
+        tip_number: std.num.parse_u64(variable("REFERENCE_TIP_BLOCK"))?,
+        blocks,
+    })
+}
+
+priv fn variable(name: str) -> str needs { std.sys.Env } {
+    let .Some(value) = std.sys.Env.var(name) else { assert false }
+    value
+}
+
+/// Every block of the ImmutableDB chunks in `dir`, in order.
+priv fn load(dir: str) -> Vec<Block> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let blocks: Vec<Block> = []
+    for chunk in 0..100_000u64 {
+        let number: str = "$chunk"
+        let name: str = "$dir/"
+        for _ in number.len()..5 { name.push("0") }
+        name.push(number)
+        if !std.sys.Fs.exists("$name.secondary")? { break }
+        let index: Vec<u8> = std.sys.Fs.read("$name.secondary")?
+        let data: Vec<u8> = std.sys.Fs.read("$name.chunk")?
+        let count: u64 = index.len() / 56
+        for i in 0..count {
+            let at: u64 = i * 56
+            let offset: u64 = std.bytes.load_u64_be(index, at)
+            let end: u64 = if i + 1 < count { std.bytes.load_u64_be(index, at + 56) } else { data.len() }
+            // The first entry of a chunk can be an epoch boundary block, which records its epoch.
+            let value: u64 = std.bytes.load_u64_be(index, at + 48)
+            blocks.push(Block {
+                slot: if i == 0 && value == chunk { value * 21_600 } else { value },
+                hash: wire.digest(index[at + 16..at + 48])?,
+                bytes: data[offset..end].to_vec(),
+            })
+        }
+    }
+    blocks
+}
+
+priv fn Node.point(n: Node, i: u64) -> wire.Point { .At { slot: n.blocks[i].slot, hash: n.blocks[i].hash } }
+
+/// The last block index of a range from `first` that holds at most `RANGE_BYTES`.
+priv fn Node.range_end(n: Node, first: u64) -> u64 {
+    let bytes: u64 = 0
+    let last: u64 = first
+    while last + 1 < n.blocks.len() && bytes < RANGE_BYTES {
+        bytes += n.blocks[last].bytes.len()
+        last += 1
+    }
+    last
+}
+
+priv fn Node.range_bytes(n: Node, first: u64, last: u64) -> u64 {
+    let bytes: u64 = 0
+    for i in first..=last { bytes += n.blocks[i].bytes.len() }
+    bytes
+}
+
+/// What one peer asks for and got.
+priv struct Task {
+    id: u64,
+    closed: Option<Cause>,
+    /// Blocks `first..=last`, requested `ranges` times at once.
+    first: u64,
+    last: u64,
+    ranges: u64,
+    batches: u64,
+    next: u64,
+    /// ChainSync intersects here and follows to the tip.
+    intersect: u64,
+    headers: u64,
+    intersected: bool,
+    rolled_back: bool,
+    awaiting: bool,
+    tx_ids: bool,
+    sharing: bool,
+    share: sharing.State,
+}
+
+priv fn Task.new(node: Node, id: u64, first: u64, last: u64, ranges: u64) -> Task {
+    Task {
+        id, closed: .None, first, last, ranges, batches: 0, next: first,
+        intersect: node.blocks.len() - 1 - HEADERS, headers: 0, intersected: false, rolled_back: false,
+        awaiting: false, tx_ids: false, sharing: false, share: .Idle,
+    }
+}
+
+/// Every reply arrived, but the node's first transaction request: it comes after a minute.
+priv fn Task.done(t: Task) -> bool {
+    t.awaiting && t.batches == t.ranges && (!t.sharing || t.share == .Idle)
+}
+
+/// Fails with the state of each task when one of them closed, or `deadline` passed.
+priv fn healthy(tasks: Vec<Task>, deadline: u64) needs { std.sys.Stdio } {
+    let ok: bool = std.perf.now_ns() < deadline && !failed(tasks)
+    if !ok {
+        for t in tasks {
+            std.sys.Stdio.eprintln("task ${t.id}: headers ${t.headers} awaiting ${t.awaiting} batches ${t.batches} of ${t.ranges}")
+            std.sys.Stdio.eprintln("task ${t.id}: next ${t.next} shared ${t.share == .Idle} closed ${t.closed is .Some(_)}")
+        }
+    }
+    assert ok
+}
+
+/// Sends the first requests of each protocol, all at once.
+priv fn Task.start(mut t: Task, node: Node, sharing_agreed: bool, mut u: Uplink)
+    needs { std.sys.Poll } fails { std.sys.IoError, sharing.Error }
+{
+    // MsgInit of TxSubmission2: the node then asks for transaction ids.
+    assert u.send(t.id, TX_SUBMISSION, b"\x81\x06")?
+    if sharing_agreed {
+        t.sharing = true
+        let request = sharing.send(mut t.share, .Request { amount: 5 })?
+        assert u.send(t.id, PEER_SHARING, request, .Some(30_000 * MS))?
+    }
+    let e = cbor.Encoder.new()
+    exchange.ChainSync.Request.FindIntersect { points: [node.point(t.intersect)] }.put(mut e)
+    assert u.send(t.id, CHAIN_SYNC, e.view_of(), .Some(30_000 * MS))?
+    for _ in 0..t.ranges {
+        e.clear()
+        exchange.BlockFetch.Request.RequestRange { first: node.point(t.first), last: node.point(t.last) }.put(mut e)
+        assert u.send(t.id, BLOCK_FETCH, e.view_of(), .Some(30_000 * MS))?
+    }
+}
+
+priv fn Task.take(mut t: Task, node: Node, protocol: u16, bytes: [u8], mut u: Uplink)
+    needs { std.sys.Poll } fails { std.sys.IoError, cbor.Error, sharing.Error }
+{
+    let tip: u64 = node.blocks.len() - 1
+    if protocol == CHAIN_SYNC {
+        match exchange.ChainSync.Reply.decode(bytes)? {
+            .IntersectFound { point, tip: at } => {
+                assert point == node.point(t.intersect) && at.point == node.point(tip)
+                assert at.number == node.tip_number
+                t.intersected = true
+                // A rollback to the intersection, the headers, then one request at the tip.
+                let e = cbor.Encoder.new()
+                exchange.ChainSync.Request.RequestNext.put(mut e)
+                for _ in t.intersect..=tip + 1 { assert u.send(t.id, CHAIN_SYNC, e.view_of())? }
+            },
+            .RollBackward { point, .. } => {
+                assert t.intersected && !t.rolled_back && point == node.point(t.intersect)
+                t.rolled_back = true
+            },
+            .RollForward { header, .. } => {
+                assert t.rolled_back
+                let block: u64 = t.intersect + 1 + t.headers
+                assert contains(node.blocks[block].bytes, wrapped(header)?)
+                t.headers += 1
+            },
+            .AwaitReply => {
+                assert t.headers == tip - t.intersect
+                t.awaiting = true
+                assert u.expect(t.id, CHAIN_SYNC, .None)
+            },
+            .IntersectNotFound { .. } => assert false,
+        }
+    } else if protocol == BLOCK_FETCH {
+        match exchange.BlockFetch.Reply.decode(bytes)? {
+            .StartBatch => t.next = t.first,
+            .Block { block } => {
+                assert block == node.blocks[t.next].bytes.view_of()
+                t.next += 1
+            },
+            .BatchDone => {
+                assert t.next == t.last + 1
+                t.batches += 1
+                if t.batches == t.ranges { assert u.expect(t.id, BLOCK_FETCH, .None) }
+            },
+            .NoBlocks => assert false,
+        }
+    } else if protocol == TX_SUBMISSION {
+        // The first request blocks: MsgRequestTxIds [0, true, ack, req].
+        assert bytes.len() >= 3 && bytes[0] == 0x84 && bytes[1] == 0 && bytes[2] == 0xf5
+        t.tx_ids = true
+    } else {
+        assert protocol == PEER_SHARING
+        assert sharing.receive(mut t.share, bytes)? is .Peers { .. }
+        assert u.expect(t.id, PEER_SHARING, .None)
+    }
+}
+
+/// The header bytes that a node-to-node header wraps: `[0, [kind, #6.24(bytes)]]` in Byron,
+/// `[era, #6.24(bytes)]` later.
+priv fn wrapped(header: [u8]) -> [u8] from { header } fails { cbor.Error } {
+    let d = cbor.Decoder.standard(header)?
+    let _ = d.array(header)?
+    if d.u64(header)? == 0 {
+        let _ = d.array(header)?
+        d.skip(header)?
+    }
+    wire.embedded(mut d, header)?
+}
+
+priv fn contains(data: [u8], part: [u8]) -> bool {
+    if part.len() > data.len() { return false }
+    for at in 0..=data.len() - part.len() {
+        if data[at..at + part.len()] == part { return true }
+    }
+    false
+}
+
+priv fn seen(notice: Notice) -> Note {
+    match notice {
+        .Opened(s) => .Opened { id: s.peer.id, version: s.version, sharing: s.data.peer_sharing },
+        .Message { session, protocol, bytes } => .Message { id: session.peer.id, protocol, bytes: bytes.to_vec() },
+        .Closed { peer, opened, cause } => .Closed { id: peer.id, opened, cause },
+    }
+}
+
+/// One turn of the uplink, then the parent's work on what arrived.
+priv fn pump(mut u: Uplink, node: Node, mut tasks: Vec<Task>, wait: u64 = MS)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, cbor.Error, sharing.Error }
+{
+    let notes: Vec<Note> = []
+    u.turn(.Some(wait)) { notice, mut _reply =>
+        notes.push(seen(notice))
+        .Continue
+    }?
+    for note in notes {
+        for i in 0..tasks.len() {
+            match note {
+                .Opened { id, version, sharing } if id == tasks[i].id => {
+                    assert version == node.version
+                    tasks[i].start(node, sharing, mut u)?
+                },
+                .Message { id, protocol, bytes } if id == tasks[i].id => tasks[i].take(node, protocol, bytes, mut u)?,
+                .Closed { id, cause, .. } if id == tasks[i].id => tasks[i].closed = .Some(cause),
+                _ => (),
+            }
+        }
+    }
+}
+
+priv fn failed(tasks: Vec<Task>) -> bool {
+    for task in tasks {
+        if task.closed is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn local(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(port) }
+
+priv fn connected(mut u: Uplink, port: u16) -> u64 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let .Some(id) = u.connect(local(port))? else { assert false }
+    id
+}
+
+@timeout(ms: 120000)
+test "node: peers follow headers, fetch blocks and keep alive on one session each" {
+    provide { std.sys.Host } {
+        let .Some(node) = Node.open()? else { return }
+        let u = Uplink.open(Config { magic: node.magic, sharing: true, keepalive_ns: 50 * MS })?
+        defer quiet(move u)
+        let last: u64 = node.range_end(0)
+        let tip: u64 = node.blocks.len() - 1
+        let started: u64 = std.perf.now_ns()
+        // Two ranges, the rest of the prefix up to the tip, and one block.
+        let tasks: Vec<Task> = [
+            Task.new(node, connected(mut u, node.port)?, 0, last, 2),
+            Task.new(node, connected(mut u, node.port)?, last, tip, 1),
+            Task.new(node, connected(mut u, node.port)?, tip, tip, 1),
+        ]
+        while !(tasks[0].done() && tasks[1].done() && tasks[2].done()) {
+            healthy(tasks, started + 60_000 * MS)
+            pump(mut u, node, mut tasks)?
+        }
+        let took: u64 = std.perf.now_ns() - started
+        // Let KeepAlive run a few more intervals: it keeps answering.
+        let until: u64 = std.perf.now_ns() + 300 * MS
+        while std.perf.now_ns() < until { pump(mut u, node, mut tasks)? }
+        for task in tasks {
+            assert task.closed is .None && u.rtt(task.id) is .Some(_)
+        }
+        let .Some(session) = u.session(tasks[0].id) else { assert false }
+        std.sys.Stdio.eprintln("node: version ${session.version}, sharing ${session.data.peer_sharing}")
+        std.sys.Stdio.eprintln("node: 3 peers done in ${took / MS} ms, ${tasks[0].headers} headers each")
+        // Another network magic is refused.
+        let other = Uplink.open(Config { magic: node.magic + 1 })?
+        defer quiet(move other)
+        let id: u64 = connected(mut other, node.port)?
+        let refused: Vec<Note> = []
+        while cause_of(refused, id) is .None {
+            assert std.perf.now_ns() - started < 90_000 * MS
+            other.turn(.Some(MS)) { notice, mut _reply =>
+                refused.push(seen(notice))
+                .Continue
+            }?
+        }
+        assert cause_of(refused, id) == .Some((false, .Declined))
+        for task in tasks { assert u.finish(task.id)? }
+        for _ in 0..50 { pump(mut u, node, mut tasks)? }
+        for task in tasks { assert task.closed == .Some(.Local) }
+    }
+}
+
+@timeout(ms: 150000)
+test "node: a warm peer lasts on the reference KeepAlive timing until the node asks for transactions" {
+    provide { std.sys.Host } {
+        let .Some(node) = Node.open()? else { return }
+        let u = Uplink.open(Config { magic: node.magic })?
+        defer quiet(move u)
+        let started: u64 = std.perf.now_ns()
+        let tasks: Vec<Task> = [Task.new(node, connected(mut u, node.port)?, 0, 0, 1)]
+        while !(tasks[0].tx_ids && tasks[0].done()) {
+            healthy(tasks, started + 120_000 * MS)
+            pump(mut u, node, mut tasks, 1_000 * MS)?
+        }
+        let .Some(rtt) = u.rtt(tasks[0].id) else { assert false }
+        assert u.admits(tasks[0].id) && rtt < 1_000 * MS
+        let took: u64 = (std.perf.now_ns() - started) / MS
+        std.sys.Stdio.eprintln("node: warm for $took ms until MsgRequestTxIds, rtt ${rtt / 1_000} us")
+    }
+}
+
+/// Bytes on their way through a [[Proxy]], each chunk with the time when it may go on.
+priv struct Lane {
+    chunks: Vec<(u64, Vec<u8>)> = [],
+    head: u64 = 0,
+    sent: u64 = 0,
+    passed: u64 = 0,
+}
+
+priv fn Lane.forward(mut lane: Lane, fd: std.os.Fd, now: u64, piece: u64) needs { std.sys.Net } {
+    for _ in 0..64u64 {
+        if lane.head >= lane.chunks.len() || lane.chunks[lane.head].0 > now { break }
+        let end: u64 = std.num.min(lane.sent + piece, lane.chunks[lane.head].1.len())
+        let sent = try std.sys.Net.send_vectored2(fd, lane.chunks[lane.head].1[lane.sent..end], [])
+        let .Ok(n) = sent else { break }
+        lane.sent += n
+        lane.passed += n
+        if lane.sent == lane.chunks[lane.head].1.len() {
+            lane.head += 1
+            lane.sent = 0
+        }
+    }
+}
+
+/// A slow link to the node for one peer: it takes the node's bytes at `rate` bytes a second,
+/// holds each for `delay`, writes them in pieces of at most `piece` bytes, and can cut the link.
+priv linear struct Proxy {
+    listener: std.os.Fd,
+    port: u16,
+    client: Option<std.os.Fd>,
+    server: Option<std.os.Fd>,
+    node: u16,
+    rate: u64,
+    delay: u64,
+    piece: u64,
+    /// Close both sides once this many bytes of the node went on.
+    cut_after: u64,
+    budget: u64,
+    refilled: u64,
+    up: Lane,
+    down: Lane,
+    /// The node's stream as SDUs: their mini-protocols in order.
+    scan: std.bytes.Bytes,
+    frames: Vec<u16>,
+}
+
+priv fn Proxy.open(node: u16, rate: u64, delay: u64, piece: u64, cut_after: u64) -> Proxy
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let listener: std.os.Fd = std.sys.Net.listen(local(0), std.sys.ListenOptions { backlog: 8 })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port: u16 = std.sys.Net.local_port(listener)?
+    Proxy {
+        listener, port, client: .None, server: .None, node, rate, delay, piece, cut_after,
+        budget: 0, refilled: std.perf.now_ns(), up: Lane {}, down: Lane {}, scan: std.bytes.Bytes.new(), frames: [],
+    }
+}
+
+priv fn Proxy.close(move p: Proxy) needs { std.sys.Net } {
+    let Proxy { listener, client, server, .. } = move p
+    std.sys.Net.close_quiet(move listener)
+    shut(move client)
+    shut(move server)
+}
+
+priv fn shut(move held: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn Proxy.cut(mut p: Proxy) needs { std.sys.Net } {
+    shut(std.mem.replace<Option<std.os.Fd>>(mut p.client, .None))
+    shut(std.mem.replace<Option<std.os.Fd>>(mut p.server, .None))
+}
+
+/// A small receive buffer, so that the node feels the slow link.
+priv fn upstream(port: u16) -> std.os.Fd from {}
+    needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno }
+{
+    let fd: std.os.Fd = std.sys.Net.socket(.V4, .Stream)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, 65_536)?
+    std.sys.Net.connect_fd(fd, local(port))?
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+priv fn Proxy.turn(mut p: Proxy) needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno, cbor.Error } {
+    if p.client is .None && p.down.passed == 0 {
+        match (try std.sys.Net.accept_nonblocking(p.listener)) {
+            .Ok(fd) => {
+                shut(std.mem.replace<Option<std.os.Fd>>(mut p.client, .Some(move fd)))
+                shut(std.mem.replace<Option<std.os.Fd>>(mut p.server, .Some(upstream(p.node)?)))
+            },
+            .Err(e) => if !(e.kind is .WouldBlock) { fail e },
+        }
+    }
+    let now: u64 = std.perf.now_ns()
+    let earned: u64 = (now - p.refilled) * p.rate / 1_000_000_000
+    if earned > 0 {
+        p.budget = std.num.min(p.budget + earned, 65_536)
+        p.refilled = now
+    }
+    let ended: bool = false
+    if p.server is .Some(fd) && p.budget > 0 {
+        let got = std.bytes.Bytes.new()
+        match (try std.sys.Net.recv_upto(fd, mut got, p.budget)) {
+            .Ok(n) => {
+                ended = n == 0
+                p.budget -= n
+                p.scan.push_bytes(got.view_of())
+                if n > 0 { p.down.chunks.push((now + p.delay, got.view_of().to_vec())) }
+            },
+            .Err(e) => ended = !(e.kind is .WouldBlock),
+        }
+    }
+    while wire.segment(p.scan.view_of())? is .Some(header) {
+        p.frames.push(header.protocol)
+        p.scan.consume(wire.PREFIX + header.length)
+    }
+    if p.client is .Some(fd) {
+        let got = std.bytes.Bytes.new()
+        match (try std.sys.Net.recv_upto(fd, mut got, 65_536)) {
+            .Ok(n) => if n == 0 { ended = true } else { p.up.chunks.push((now + p.delay, got.view_of().to_vec())) },
+            .Err(e) => if !(e.kind is .WouldBlock) { ended = true },
+        }
+    }
+    if p.server is .Some(fd) { p.up.forward(fd, now, p.piece) }
+    if p.client is .Some(fd) { p.down.forward(fd, now, p.piece) }
+    if ended || p.down.passed >= p.cut_after { p.cut() }
+}
+
+@timeout(ms: 120000)
+test "node: on a slow, split and delayed link protocols interleave, and a direct peer goes on" {
+    provide { std.sys.Host, std.os.Libc } {
+        let .Some(node) = Node.open()? else { return }
+        let last: u64 = node.range_end(0)
+        let bytes: u64 = node.range_bytes(0, last)
+        // Enough data to fill the kernel buffers and keep the node's mux busy.
+        let ranges: u64 = 16_000_000 / bytes + 1
+        let rate: u64 = 4_000_000
+        let delay: u64 = 20 * MS
+        let slow = Proxy.open(node.port, rate, delay, 1_000, std.u64.MAX)?
+        defer slow.close()
+        let u = Uplink.open(Config { magic: node.magic, sharing: true, keepalive_ns: 50 * MS })?
+        defer quiet(move u)
+        let started: u64 = std.perf.now_ns()
+        let tasks: Vec<Task> = [Task.new(node, connected(mut u, slow.port)?, 0, last, ranges)]
+        let direct_from: u64 = 0
+        let direct_done: u64 = 0
+        while !(tasks[0].done() && tasks.len() == 2 && tasks[1].done()) {
+            healthy(tasks, started + 90_000 * MS)
+            slow.turn()?
+            pump(mut u, node, mut tasks)?
+            if tasks.len() == 1 && tasks[0].batches > 0 {
+                direct_from = std.perf.now_ns()
+                let tip: u64 = node.blocks.len() - 1
+                tasks.push(Task.new(node, connected(mut u, node.port)?, tip - HEADERS, tip, 1))
+            }
+            if direct_done == 0 && tasks.len() == 2 && tasks[1].done() {
+                direct_done = std.perf.now_ns()
+                assert !tasks[0].done()
+            }
+        }
+        let took: u64 = std.perf.now_ns() - started
+        assert took >= ranges * bytes * 1_000 / (rate / 1_000_000)
+        // KeepAlive responses and headers arrived between the blocks of the slow stream.
+        let first_block: u64 = 0
+        while slow.frames[first_block] != BLOCK_FETCH { first_block += 1 }
+        let last_block: u64 = slow.frames.len() - 1
+        while slow.frames[last_block] != BLOCK_FETCH { last_block -= 1 }
+        let pongs: u64 = 0
+        let headers: u64 = 0
+        for i in first_block..last_block {
+            if slow.frames[i] == KEEP_ALIVE { pongs += 1 }
+            if slow.frames[i] == CHAIN_SYNC { headers += 1 }
+        }
+        assert pongs >= 2 && headers >= 1
+        let .Some(rtt) = u.rtt(tasks[0].id) else { assert false }
+        assert rtt >= 2 * delay
+        std.sys.Stdio.eprintln("node: slow link: ${ranges * bytes} block bytes in ${took / MS} ms, rtt ${rtt / MS} ms")
+        std.sys.Stdio.eprintln("node: between its blocks: $pongs KeepAlive and $headers ChainSync SDUs")
+        std.sys.Stdio.eprintln(
+            "node: the direct peer started at ${(direct_from - started) / MS} ms, done in ${(direct_done - direct_from) / MS} ms")
+    }
+}
+
+@timeout(ms: 120000)
+test "node: a link cut mid stream closes its peer, and a new peer fetches the rest" {
+    provide { std.sys.Host, std.os.Libc } {
+        let .Some(node) = Node.open()? else { return }
+        let last: u64 = node.range_end(0)
+        let link = Proxy.open(node.port, 20_000_000, MS, 4_096, node.range_bytes(0, last) / 2)?
+        defer link.close()
+        let u = Uplink.open(Config { magic: node.magic })?
+        defer quiet(move u)
+        let started: u64 = std.perf.now_ns()
+        let tasks: Vec<Task> = [Task.new(node, connected(mut u, link.port)?, 0, last, 1)]
+        while tasks[0].closed is .None {
+            assert std.perf.now_ns() - started < 60_000 * MS
+            link.turn()?
+            pump(mut u, node, mut tasks)?
+        }
+        assert tasks[0].closed is .Some(.Socket(_))
+        let next: u64 = tasks[0].next
+        assert next > 0 && next <= last
+        tasks.push(Task.new(node, connected(mut u, node.port)?, next, last, 1))
+        while !tasks[1].done() {
+            assert std.perf.now_ns() - started < 90_000 * MS && tasks[1].closed is .None
+            pump(mut u, node, mut tasks)?
+        }
+        std.sys.Stdio.eprintln("node: cut after block ${next - 1} of $last, the rest came on a new peer")
+    }
+}

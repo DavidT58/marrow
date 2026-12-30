@@ -1,0 +1,224 @@
+// `GetUpdateInterfaceState`, the Byron query 0 (ouroboros-consensus, `Byron.Ledger`). The
+// result is `UPI.State`, the same for every local version:
+//
+//   [epoch, version, parameters, [* candidate], {app: version}, {UpId: protocol proposal},
+//    {UpId: software proposal}, {UpId: slot}, {UpId: set of key hashes}, set of endorsements,
+//    {UpId: slot of registration}]
+//
+// The epoch is 0: the reference never changes it after the genesis state. The candidates are
+// newest first.
+namespace byronanswers
+
+// The Byron queries have one tag.
+priv const QUERY: u64 = 0
+// Entries that one scan of the store reads.
+priv const PAGE: u64 = 512
+// A bound on the records of one answer.
+priv const MAX_ENTRIES: u64 = 65_536
+
+/// Why the records cannot be written, checked or answered.
+pub enum Error {
+    /// The store failed.
+    Store { error: store.Error }
+    /// The stored records do not fit the chain: do not serve from this store.
+    Corrupt { reason: str }
+    /// The ledger state cannot be indexed or answered: a fault of the node.
+    Ledger { reason: str }
+    /// A query that the reference does not read: end the client's session.
+    Query { reason: str }
+    /// The answer passes a limit.
+    TooLarge
+    /// A query that the node does not answer: end the client's session.
+    Unsupported
+}
+
+pub fn Error.describe(e: Error) -> str {
+    match e {
+        .Store { error } => error.describe(),
+        .Corrupt { reason } => "Byron update records are corrupt: $reason",
+        .Ledger { reason } => "Byron update records: $reason",
+        .Query { reason } => "malformed Byron query: $reason",
+        .TooLarge => "the Byron update state passes its limit",
+        .Unsupported => "unsupported Byron query",
+    }
+}
+
+/// Whether `tag` is the Byron query of this package. A Byron query is a bare integer and shares
+/// its tags with the queries of later eras, so ask only for Byron requests.
+pub fn handles(tag: u64) -> bool { tag == QUERY }
+
+/// Appends the records that the block which `s` applied last changes, as `change` records it:
+/// call it right after that block, before the next one. At height 1 it appends every record; the
+/// first block after Byron deletes them.
+pub fn writes(s: ledger.State, change: ledger.Change, mut out: Vec<store.Write>) {
+    if change.byron_updates() is .Some(before) {
+        if s.height == 1 {
+            for entry in move entries(s.byron_updates()) {
+                let store.Entry { key, value } = move entry
+                out.push(.Put { key, value })
+            }
+        } else {
+            changes(before, s.byron_updates(), mut out)
+        }
+    } else if change.epoch_changed() && follows_byron(change) {
+        for entry in move entries(s.byron_updates()) {
+            let store.Entry { key, value: _ } = move entry
+            out.push(.Delete { key })
+        }
+    }
+}
+
+priv fn follows_byron(change: ledger.Change) -> bool {
+    if change.parent() is .Some((tip, _)) { tip.kind is .Byron | .Boundary } else { false }
+}
+
+/// Checks the records of the stored tip against `s`, which recovery replayed from the stored
+/// blocks: while the tip is a Byron block, each record of its update state is there with its
+/// bytes, and no other record of this package is there.
+pub fn verify(db: store.Store, s: ledger.State) needs { store.Native } fails { Error } {
+    if s.point() != db.tip() || s.height != db.height() { fail .Ledger { reason: "the ledger is not at the stored tip" } }
+    let expected: Vec<store.Entry> = if s.height != 0 && s.time.current_era() == 0 { entries(s.byron_updates()) } else { [] }
+    let next: u64 = 0
+    let from: Vec<u8> = [META]
+    let done = false
+    while !done {
+        let page = try { db.state_scan(from.view_of(), PAGE)? } catch { e => fail .Store { error: e } }
+        done = page.len() < PAGE
+        for entry in page {
+            if entry.key[0] >= END {
+                done = true
+                break
+            }
+            if next == expected.len() || !std.bytes.eq(entry.key, expected[next].key) {
+                fail .Corrupt { reason: "a record that the ledger does not have, or one is missing" }
+            }
+            if !std.bytes.eq(entry.value, expected[next].value) { fail .Corrupt { reason: "a record differs from the ledger" } }
+            next += 1
+        }
+        if !done {
+            from = page[page.len() - 1].key.clone()
+            from.push(0)
+        }
+    }
+    if next != expected.len() { fail .Corrupt { reason: "records of the ledger are missing" } }
+}
+
+/// Writes the result of `request` at the height that `pin` holds: one item. On a failure `out`
+/// gets nothing. The origin has no records: use [[answer_genesis]] there. Every local version
+/// gets the same result.
+pub fn answer(
+    db: store.Store, pin: store.Pin, request: acquire.LedgerRequest, version: localquery.Version, mut out: cbor.Encoder,
+) needs { store.Native } fails { Error } {
+    check_query(request)?
+    let records = read(db, pin)?
+    put_state(records.view_of(), mut out)?
+}
+
+/// Byron has only one local ledger query. Capture its answer before the
+/// first block instead of retaining a second copy of the genesis UTxO.
+pub struct Initial {
+    priv value: Vec<u8>
+}
+
+pub fn Initial.new(s: ledger.State) -> Initial fails { Error } {
+    if s.height != 0 { fail .Ledger { reason: "the ledger is not at the origin" } }
+    if s.time.current_era() != 0 { fail .Ledger { reason: "the ledger is in another era" } }
+    let out = cbor.Encoder.new()
+    put_state(entries(s.byron_updates()).view_of(), mut out)?
+    Initial { value: out.finish() }
+}
+
+pub fn Initial.answer(initial: Initial, request: acquire.LedgerRequest, mut out: cbor.Encoder) fails { Error } {
+    check_query(request)?
+    out.raw(initial.value.view_of())
+}
+
+// The integer 0 of the Byron era.
+priv fn check_query(request: acquire.LedgerRequest) fails { Error } {
+    if request.era != .Byron { fail .Unsupported }
+    let raw = request.raw
+    try {
+        let d = cbor.Decoder.standard(raw)?
+        let tag = d.u64(raw)?
+        d.expect_end()?
+        if !handles(tag) { fail .Unsupported }
+    } catch {
+        cbor.Error { .. } => fail .Query { reason: "not an integer" },
+        e => fail e,
+    }
+}
+
+// The records of this package at the pinned height, in key order.
+priv fn read(db: store.Store, pin: store.Pin) -> Vec<store.Entry> needs { store.Native } fails { Error } {
+    let found: Vec<store.Entry> = []
+    let from: Vec<u8> = [META]
+    loop {
+        let page = try { pin.scan(db, from.view_of(), PAGE)? } catch { e => fail .Store { error: e } }
+        let full = page.len() == PAGE
+        if full {
+            from = page[page.len() - 1].key.clone()
+            from.push(0)
+        }
+        for entry in move page {
+            if entry.key[0] >= END { return found }
+            if found.len() == MAX_ENTRIES { fail .TooLarge }
+            found.push(move entry)
+        }
+        if !full { return found }
+    }
+}
+
+// The result from the records, in key order: `UPI.State` lists its parts in the order of their
+// key prefixes.
+priv fn put_state(records: [store.Entry], mut out: cbor.Encoder) fails { Error } {
+    if records.is_empty() || records[0].key.len() != 1 || records[0].key[0] != META {
+        fail .Corrupt { reason: "no update state at the pinned height" }
+    }
+    let result = cbor.Encoder.new()
+    result.array(11)
+    // `currentEpoch`.
+    result.u64(0)
+    put_meta(records[0].value.view_of(), mut result)?
+    let start: u64 = 1
+    for prefix in CANDIDATE..=REGISTERED {
+        let end = start
+        while end < records.len() && records[end].key[0] == prefix { end += 1 }
+        let run = records[start..end]
+        if prefix == CANDIDATE {
+            result.begin_array()
+            for i in 0..run.len() { result.raw(run[run.len() - 1 - i].value) }
+            result.end_indef()
+        } else if prefix == ENDORSEMENT {
+            result.tag(SET_TAG)
+            result.array(run.len())
+            for entry in run { result.raw(entry.value) }
+        } else {
+            result.map(run.len())
+            for entry in run {
+                let id = entry.key[1..entry.key.len()]
+                if prefix == APPLICATION {
+                    result.text_bytes(id) catch { _ => fail .Corrupt { reason: "an application name is not UTF-8" } }
+                } else {
+                    result.bytes(id)
+                }
+                result.raw(entry.value)
+            }
+        }
+        start = end
+    }
+    if start != records.len() { fail .Corrupt { reason: "an unknown record" } }
+    out.raw(result.view_of())
+}
+
+// Appends the version and parameters of the record `c0`.
+priv fn put_meta(record: [u8], mut out: cbor.Encoder) fails { Error } {
+    try {
+        let d = cbor.Decoder.standard(record)?
+        if d.array(record)? != .Some(3) || d.u64(record)? != FORMAT { fail .Corrupt { reason: "unknown record format" } }
+        for _ in 0..2 { out.raw(wire.raw(mut d, record)?) }
+        d.expect_end()?
+    } catch {
+        cbor.Error { .. } => fail .Corrupt { reason: "a bad update state record" },
+        e => fail e,
+    }
+}

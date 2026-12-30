@@ -1,0 +1,387 @@
+namespace byronanswers
+
+// fixtures/byronanswers holds GetUpdateInterfaceState of the stock nodes (capture.py) and:
+// - cardano-preprod.json: node 11.2.4 at the origin and at every block of the Byron chain of
+//   Cardano preprod, chunks 0 to 3 of the pinned prefix; cardano-preprod.blocks: its 46 blocks,
+//   as stored; cardano-preprod-shelley.block: the first block of chunk 4. That chain has both
+//   updates to the Shelley fork, each proposal with its votes.
+// - cardano-mainnet.json: node 11.2.4 at the last blocks of the pinned two-chunk prefix.
+// - vector-mainnet.json: node 10.5.3 at the origin and at points of prefixes of the Vector
+//   mainnet Byron chain; vector-mainnet.blocks: the blocks of that chain that change the update
+//   state, and the captured ones.
+
+@derive(std.Json)
+priv struct Capture {
+    network: str
+    release: str
+    version: u64
+    points: Vec<CapturedPoint>
+    origin: Option<str>
+    probes: Probes
+}
+
+@derive(std.Json)
+priv struct CapturedPoint {
+    number: u64
+    boundary: bool
+    slot: u64
+    hash: str
+    state: str
+}
+
+// The node's replies to other forms of the query at the tip: "closed", or the message.
+@derive(std.Json)
+priv struct Probes {
+    tag_1: Option<str>
+    list: Option<str>
+    wide_zero: Option<str>
+}
+
+priv fn capture(name: str) -> Capture needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Capture>(std.sys.Fs.read_text("fixtures/byronanswers/$name.json")?)?
+}
+
+priv fn blocks_of(path: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read(path)?
+    let d = cbor.Decoder.standard(data)?
+    let chain: Vec<Vec<u8>> = []
+    while d.at() < data.len() {
+        let start = d.at()
+        d.skip(data)?
+        chain.push(data[start..d.at()].to_vec())
+    }
+    chain
+}
+
+priv fn launched(network: str) -> ledger.State
+    needs { std.sys.Fs, std.sys.Env, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, headers.NativeFault } {
+    let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let launch = genesis.load(manifest, "$cache/profiles/$network/config.json", .Some(network.clone()))?
+    ledger.start(launch, manifest.profiles[launch.profile], [3; 16])?
+}
+
+priv fn identity(network: str) -> store.Identity {
+    let digest: [u8; 32] = [0xCD; 32]
+    store.Identity { network: "byronanswers/$network", magic: 1, genesis: [digest], rollback_window: 1_000_000_000 }
+}
+
+priv fn request(era: localquery.Era, raw: [u8]) -> acquire.LedgerRequest from { raw } {
+    acquire.LedgerRequest { era, query: .Other, raw }
+}
+
+priv fn hex_answer(db: store.Store, pin: store.Pin, raw: [u8]) -> str needs { store.Native } fails { localquery.Error, Error } {
+    let out = cbor.Encoder.new()
+    answer(db, pin, request(.Byron, raw), localquery.Version.new(23)?, mut out)?
+    std.enc.hex_str(out.view_of())
+}
+
+// The answer to the query 0 at `height`.
+priv fn answered(mut db: store.Store, height: u64) -> str needs { store.Native } fails { localquery.Error, store.Error, Error } {
+    let zero: Vec<u8> = [0x00]
+    let pin = db.pin(height)?
+    let got = hex_answer(db, pin, zero.view_of())?
+    db.unpin(move pin)
+    got
+}
+
+// The answer at the origin.
+priv fn genesis_hex(s: ledger.State, raw: [u8]) -> str fails { Error } {
+    let out = cbor.Encoder.new()
+    Initial.new(s)?.answer(request(.Byron, raw), mut out)?
+    std.enc.hex_str(out.view_of())
+}
+
+priv fn zero_at_origin(s: ledger.State) -> str fails { Error } {
+    let zero: Vec<u8> = [0x00]
+    genesis_hex(s, zero.view_of())?
+}
+
+priv fn stored(db: store.Store) -> Vec<store.Entry> needs { store.Native } fails { store.Error } {
+    let found: Vec<store.Entry> = []
+    for entry in move db.state_scan([META], 10_000)? {
+        if entry.key[0] < END { found.push(move entry) }
+    }
+    found
+}
+
+priv fn block_of(raw: [u8], change: ledger.Change, move writes: Vec<store.Write>) -> store.Block {
+    let header = change.block.header
+    store.Block {
+        slot: header.slot, number: header.number, hash: change.hash, parent: header.previous ?? [0; 32],
+        bytes: raw.to_vec(), writes,
+    }
+}
+
+// Applies a block and commits it with its records, as the chain store does. Gives their number.
+priv fn follow(mut state: ledger.State, mut db: store.Store, raw: [u8], mut changes: std.VecDeque<ledger.Change>) -> u64
+    needs { headers.Native, plutus.Native, store.Native }
+    fails { ledger.Error, headers.NativeFault, store.Error, Error } {
+    let change = state.apply(raw)?
+    let records: Vec<store.Write> = []
+    writes(state, change, mut records)
+    let written = records.len()
+    let tip = db.tip().point
+    let _ = db.commit(tip, tip, [block_of(raw, change, records)])?
+    changes.push_back(move change)
+    written
+}
+
+// Reverts the ledger and the store to `height`.
+priv fn back_to(mut state: ledger.State, mut db: store.Store, mut changes: std.VecDeque<ledger.Change>, height: u64)
+    needs { store.Native } fails { ledger.Error, store.Error } {
+    while changes.len() > height {
+        let .Some(change) = changes.pop_back() else { break }
+        state.revert(move change)?
+    }
+    let point = db.point_at(height)? ?? .Origin
+    let _ = db.commit(db.tip().point, point, [])?
+}
+
+// Why the query `raw` is refused at `pin`.
+priv fn refusal(db: store.Store, pin: store.Pin, raw: [u8]) -> str needs { store.Native } fails { localquery.Error } {
+    let out = cbor.Encoder.new()
+    let version = localquery.Version.new(23)?
+    let done: Result<(), Error> = try answer(db, pin, request(.Byron, raw), version, mut out)
+    if done is .Err(e) { e.describe() } else { "answered" }
+}
+
+// Writes the preprod chain from the origin, across the Shelley fork, rollbacks and pins, and
+// ends at its last Byron block.
+priv fn preprod_written(path: str, stock: Capture, chain: [Vec<u8>], shelley: [u8])
+    needs { std.sys.Fs, std.sys.Env, std.test.Asserts, headers.Native, plutus.Native, store.Native }
+    fails {
+        std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, headers.NativeFault,
+        localquery.Error, store.Error, Error,
+    } {
+    let db = store.open(path, identity("cardano-preprod"), true)?
+    defer db.close()
+    let state = launched("cardano-preprod")?
+    let origin = stock.origin ?? ""
+    verify(db, state)?
+    assert stored(db)?.is_empty()
+    assert zero_at_origin(state)? == origin
+    let changes = std.VecDeque.new<ledger.Change>()
+    for i in 0..chain.len() {
+        let written = follow(mut state, mut db, chain[i].view_of(), mut changes)?
+        let same = i > 0 && stock.points[i].state == stock.points[i - 1].state
+        // Only a block that changes the state writes records.
+        assert (written == 0) == same
+        if state.tip is .Some(tip) { assert std.enc.hex_str(tip.hash) == stock.points[i].hash }
+        std.test.assert_eq("height ${i + 1}", answered(mut db, i + 1)?, stock.points[i].state)
+    }
+    verify(db, state)?
+
+    // The node's replies at the tip to the other forms of the query.
+    let pin = db.pin(chain.len())?
+    let wide: Vec<u8> = [0x18, 0x00]
+    let answer_hex = hex_answer(db, pin, wide.view_of())?
+    assert stock.probes.wide_zero == .Some("820481$answer_hex")
+    let other: Vec<u8> = [0x01]
+    let list: Vec<u8> = [0x81, 0x00]
+    assert stock.probes.tag_1 == .Some("closed") && refusal(db, pin, other.view_of())? == "unsupported Byron query"
+    assert stock.probes.list == .Some("closed") && refusal(db, pin, list.view_of())? == "malformed Byron query: not an integer"
+    db.unpin(move pin)
+
+    // A pin keeps its answer across the Shelley fork and rollbacks. The first Shelley block
+    // deletes the records.
+    let held = db.pin(20)?
+    let zero: Vec<u8> = [0x00]
+    assert follow(mut state, mut db, shelley, mut changes)? > 0
+    assert state.time.current_era() == 1 && stored(db)?.is_empty()
+    verify(db, state)?
+    assert hex_answer(db, held, zero.view_of())? == stock.points[19].state
+
+    // Back into Byron: across the fork, then into the first update, and forward again.
+    back_to(mut state, mut db, mut changes, 46)?
+    verify(db, state)?
+    assert answered(mut db, 46)? == stock.points[45].state
+    back_to(mut state, mut db, mut changes, 6)?
+    verify(db, state)?
+    assert answered(mut db, 6)? == stock.points[5].state
+    for i in 6..chain.len() {
+        let _ = follow(mut state, mut db, chain[i].view_of(), mut changes)?
+        std.test.assert_eq("again at height ${i + 1}", answered(mut db, i + 1)?, stock.points[i].state)
+    }
+    verify(db, state)?
+    assert hex_answer(db, held, zero.view_of())? == stock.points[19].state
+    db.unpin(move held)
+
+    // To the origin and forward again.
+    back_to(mut state, mut db, mut changes, 0)?
+    verify(db, state)?
+    assert stored(db)?.is_empty() && zero_at_origin(state)? == origin
+    for i in 0..chain.len() { let _ = follow(mut state, mut db, chain[i].view_of(), mut changes)? }
+    verify(db, state)?
+}
+
+test "preprod's Byron chain answers as node 11.2.4 at every block, across rollbacks, the Shelley fork and a restart" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let stock = capture("cardano-preprod")?
+        let chain = blocks_of("fixtures/byronanswers/cardano-preprod.blocks")?
+        let shelley = std.sys.Fs.read("fixtures/byronanswers/cardano-preprod-shelley.block")?
+        assert chain.len() == 46 && stock.points.len() == 46
+        let dir = std.test.TempDir.with_prefix("byronanswers")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        preprod_written(path, stock, chain.view_of(), shelley.view_of())?
+
+        // A restart verifies the reopened store against a fresh replay.
+        let db = store.open(path, identity("cardano-preprod"), false)?
+        defer db.close()
+        let replayed = launched("cardano-preprod")?
+        for raw in chain { let _ = replayed.apply(raw.view_of())? }
+        verify(db, replayed)?
+        assert answered(mut db, 46)? == stock.points[45].state
+    }
+}
+
+test "Cardano mainnet's parameters answer as node 11.2.4; a fee summand past 2^64 nanolovelace is a bignum" {
+    provide { std.sys.Host, headers.Native } {
+        let stock = capture("cardano-mainnet")?
+        let state = launched("cardano-mainnet")?
+        // The first two chunks of mainnet hold no update, so the node answers at their tip as it
+        // would at the origin.
+        assert stock.points.len() == 2
+        for point in stock.points { std.test.assert_eq("block ${point.number}", zero_at_origin(state)?, point.state) }
+
+        // An update can set any lovelace amount; `encodeInteger` changes form at 2^64.
+        for (lovelace, expected) in [
+            (18_446_744_073u64, "1bffffffffd5b51a00"),
+            (18_446_744_074, "c2490100000000114fe400"),
+            (45_000_000_000_000_000, "c24b25391ee35a05c54d000000"),
+        ] {
+            let out = cbor.Encoder.new()
+            put_nano(lovelace, mut out)
+            assert std.enc.hex_str(out.view_of()) == expected
+        }
+    }
+}
+
+test "Vector mainnet's updates answer as node 10.5.3 through the records that each block writes" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let stock = capture("vector-mainnet")?
+        let start = byronupdate.genesis(std.sys.Fs.read("fixtures/byroncert/vector-mainnet-byron-genesis.json")?.view_of())?
+        let state = byronupdate.State.new(start.config)
+        let origin = cbor.Encoder.new()
+        put_state(entries(state).view_of(), mut origin)?
+        assert stock.origin == .Some(std.enc.hex_str(origin.view_of()))
+
+        let dir = std.test.TempDir.with_prefix("byronanswers")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity("vector-mainnet"), true)?
+        defer db.close()
+        let chain = blocks_of("fixtures/byronanswers/vector-mainnet.blocks")?
+        let previous: [u8; 32] = [0; 32]
+        let next: u64 = 0
+        for i in 0..chain.len() {
+            let raw = chain[i].view_of()
+            let before = state.clone()
+            state.apply_block(start.delegation.view_of(), raw)?
+            let records: Vec<store.Write> = []
+            // As `writes`: every record at height 1, then the changes.
+            if i == 0 {
+                for entry in move entries(state) {
+                    let store.Entry { key, value } = move entry
+                    records.push(.Put { key, value })
+                }
+            } else {
+                changes(before, state, mut records)
+            }
+            let info = blocks.inspect(raw, 21_600)?
+            let hash = headers.header_hash(info.header.kind, raw[info.start..info.end])?
+            let block = store.Block { slot: i, number: i + 1, hash, parent: previous, bytes: [], writes: records }
+            let tip = db.tip().point
+            let _ = db.commit(tip, tip, [block])?
+            previous = hash
+            if next < stock.points.len() && stock.points[next].hash == std.enc.hex_str(hash) {
+                std.test.assert_eq("block ${stock.points[next].number}", answered(mut db, i + 1)?, stock.points[next].state)
+                next += 1
+            }
+        }
+        assert next == stock.points.len()
+        let kept = stored(db)?
+        let expected = entries(state)
+        assert kept.len() == expected.len()
+        for i in 0..kept.len() {
+            assert std.bytes.eq(kept[i].key, expected[i].key) && std.bytes.eq(kept[i].value, expected[i].value)
+        }
+    }
+}
+
+test "only the integer 0 of the Byron era is a query" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let state = launched("cardano-mainnet")?
+        let cases: Vec<(localquery.Era, Vec<u8>, str)> = [
+            (.Byron, [0x20], "malformed Byron query: not an integer"),
+            (.Byron, [0x00, 0x00], "malformed Byron query: not an integer"),
+            (.Byron, [], "malformed Byron query: not an integer"),
+            (.Shelley, [0x00], "unsupported Byron query"),
+        ]
+        let initial = Initial.new(state)?
+        for (era, raw, expected) in cases {
+            let out = cbor.Encoder.new()
+            let done: Result<(), Error> = try initial.answer(request(era, raw.view_of()), mut out)
+            assert out.is_empty()
+            if done is .Err(e) { assert e.describe() == expected } else { assert false }
+        }
+        assert handles(0) && !handles(1)
+
+        // A height without records is not answered from another one.
+        let dir = std.test.TempDir.with_prefix("byronanswers")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity("refuse"), true)?
+        defer db.close()
+        let block = store.Block { slot: 1, number: 1, hash: [1; 32], parent: [0; 32], bytes: [], writes: [] }
+        let _ = db.commit(.Origin, .Origin, [block])?
+        let zero: Vec<u8> = [0x00]
+        let pin = db.pin(1)?
+        assert refusal(db, pin, zero.view_of())? == "Byron update records are corrupt: no update state at the pinned height"
+        db.unpin(move pin)
+    }
+}
+
+test "verify refuses a missing, changed or surplus record" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let chain = blocks_of("fixtures/byronanswers/cardano-preprod.blocks")?
+        let state = launched("cardano-preprod")?
+        let dir = std.test.TempDir.with_prefix("byronanswers")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity("cardano-preprod"), true)?
+        defer db.close()
+        let changes = std.VecDeque.new<ledger.Change>()
+        for i in 0..3 { let _ = follow(mut state, mut db, chain[i].view_of(), mut changes)? }
+        // Block 2 registers a proposal that its own votes confirm.
+        let change = state.apply(chain[3].view_of())?
+        let records: Vec<store.Write> = []
+        writes(state, change, mut records)
+        let kept = stored(db)?
+        let confirmed: Vec<u8> = []
+        for entry in kept {
+            if entry.key[0] == CONFIRMED { confirmed = entry.key.clone() }
+        }
+        assert !confirmed.is_empty()
+
+        // Each variant of the block's records, committed and then undone.
+        let variants: Vec<Vec<store.Write>> = [
+            [],
+            [.Delete { key: [META] }],
+            [.Put { key: [META], value: [0x01] }],
+            [.Delete { key: confirmed.clone() }],
+            [.Put { key: confirmed, value: [0x00] }],
+            [.Put { key: [0xc9], value: [0x00] }],
+        ]
+        let tip = db.tip().point
+        let refused: Vec<bool> = []
+        for extra in variants {
+            let all: Vec<store.Write> = []
+            for write in records { all.push(write.clone()) }
+            for write in extra { all.push(write.clone()) }
+            let _ = db.commit(db.tip().point, tip, [block_of(chain[3].view_of(), change, all)])?
+            let checked: Result<(), Error> = try verify(db, state)
+            refused.push(checked is .Err(.Corrupt { .. }))
+        }
+        assert refused == [false, true, true, true, true, true]
+    }
+}

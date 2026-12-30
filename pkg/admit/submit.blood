@@ -1,0 +1,94 @@
+// Transactions of API clients. Each is a local client's submission on the relay's path:
+// `poolwire.Intake` admits it, with the pool's capacity, watermarks and eviction.
+namespace admit
+
+// No session of the relay has this id, so an eviction trial of an API client is its own.
+priv const API_SUBMITTER: u64 = std.u64.MAX
+
+/// What [[submit_local]] did. Only `Accepted` adds to the pool. A failed eviction trial restores the
+/// list, to be validated again.
+pub enum Submitted {
+    /// The pool has it. It is not in a block yet.
+    Accepted { id: txwire.TxId }
+    /// The ledger refused it, as it refuses a local client's.
+    Refused { era: localtx.Era, failures: Vec<rejection.Fault> }
+    /// The ledger's era cannot read a transaction of the era `tx`.
+    EraMismatch { tx: localtx.Era, ledger: localtx.Era }
+    /// The ledger refused it, but no ledger error states why.
+    Unstated { reason: str }
+    /// The pool has no room for it now.
+    Full
+    /// Nothing was judged: the pool validates pending transactions again first. Try after
+    /// [[process]].
+    Busy
+}
+
+/// Judges `tx` as the submission of a local client and admits it to `pool`, with the ledger state,
+/// policy and pool rules of [[process]]. It reads nothing from the relay's queue. After a change of
+/// `pool.revision()`, call `respond.Responder.pool_changed`.
+pub fn submit_local(mut s: ledger.State, mut pool: mempool.Pool, node: rejection.Release, tx: localtx.Tx)
+    -> Submitted needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
+    let base = pool.base()
+    if base.point != s.point().point { fail Error { reason: "pool and ledger read different tips" } }
+    if pool.backlog() != 0 || pool.trial_owner().is_some() { return .Busy }
+
+    let message = cbor.Encoder.new()
+    localtx.Submission.Request.Submit { tx }.put(mut message)
+    let intake = poolwire.Intake.new()
+    let session = poolwire.Submission.new(API_SUBMITTER, localtx.LAST_VERSION) catch {
+        _ => fail Error { reason: "no local submission version" },
+    }
+    session.receive(mut intake, message.view_of()) catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        cbor.Error { at, fault } => return .Unstated { reason: "at byte $at: $fault" },
+        _ => fail Error { reason: "cannot queue a transaction" },
+    }
+
+    let statement = Statement { wanted: true }
+    loop {
+        // As [[process]]: no new job is due while a trial validates the list again.
+        let owner: Option<u64> = if pool.backlog() == 0 { pool.trial_owner() } else { .None }
+        let .Some(job) = intake.next(pool) else {
+            // The pool has no room for it, not even without the oldest transactions.
+            if owner.is_some() { restore(mut s, mut pool)? }
+            return .Full
+        }
+        let submitted = job.source is .Local
+        let id = job.id
+        statement.failures = []
+        statement.unstated = ""
+        let found = judge(mut s, base, job, node, mut statement)?
+        // What the offered transaction gets when the pool drops it: from the verdict, not from an
+        // encoded answer.
+        let outcome: Submitted = match found {
+            .Reject { era, .. } => .Refused { era, failures: std.mem.take(mut statement.failures) },
+            .EraMismatch { tx, ledger } => .EraMismatch { tx, ledger },
+            .Discard => .Unstated { reason: if statement.unstated.is_empty() { "the ledger cannot read it" } else { statement.unstated.clone() } },
+            // The ledger takes it and the pool does not: it is above a watermark.
+            _ => .Full,
+        }
+        let staged = found is .Accept { .. } | .Translated { .. }
+        let result = intake.judge(mut pool, move found) catch { e => fail Error { reason: "transaction queue: $e" } }
+        if result == .Rebuild {
+            clear_overlay(mut s)?
+            continue
+        }
+        if owner.is_some() && !(result is .Admitted { .. }) {
+            restore(mut s, mut pool)?
+        } else if staged && !(result is .Admitted { .. }) {
+            s.unstage() catch { e => fail Error { reason: "transaction rollback: $e" } }
+        }
+        if s.pending_count() != pool.len() { fail Error { reason: "pending effects and inventory differ" } }
+        // A pending transaction of an eviction trial: the offered one is next or follows.
+        if !submitted { continue }
+        match result {
+            .Admitted { .. } => {
+                let .Some(known) = id else { fail Error { reason: "an accepted transaction has no id" } }
+                return .Accepted { id: known }
+            },
+            .Retry => return .Full,
+            .Dropped => return move outcome,
+            .Rebuild => fail Error { reason: "unexpected pool rebuild" },
+        }
+    }
+}

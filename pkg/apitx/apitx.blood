@@ -1,0 +1,166 @@
+// The Ogmios v7 methods and the Blockfrost routes that submit and evaluate transactions. A
+// submission takes the admission path of the relay (`admit.submit_local`). An evaluation changes
+// nothing.
+namespace apitx
+
+priv const SUBMIT: str = "/tx/submit"
+priv const EVALUATE: str = "/utils/txs/evaluate"
+priv const EVALUATE_UTXOS: str = "/utils/txs/evaluate/utxos"
+
+/// `submitTransaction` and `evaluateTransaction` of Ogmios v7.0.0; `.None` for other methods.
+/// `params` is the JSON text of the request's `params`; the answer is the JSON of `result`. `pin`
+/// is a pin of the ledger's tip: an evaluation reads from it the committed outputs that pending
+/// transactions spend. A refusal fails `.Rpc` with the code and data of Ogmios. `.NotReady` means
+/// that nothing was judged: try again after the pool changes. After a change of `pool.revision()`,
+/// call `respond.Responder.pool_changed`.
+pub fn ogmios(method: str, params: str, db: store.Store, pin: store.Pin, mut state: ledger.State,
+    mut pool: mempool.Pool, node: rejection.Release) -> Option<str>
+    needs { headers.Native, plutus.Native, store.Native }
+    fails { apitypes.Error, admit.Error, headers.NativeFault } {
+    match method {
+        "submitTransaction" => .Some(ogmios_submit(params, mut state, mut pool, node)?),
+        "evaluateTransaction" => .Some(ogmios_evaluate(params, db, pin, state, pool, node)?),
+        _ => .None,
+    }
+}
+
+/// `POST /tx/submit`, `/utils/txs/evaluate` and `/utils/txs/evaluate/utxos` of Blockfrost;
+/// `.None` for other paths. `path` is the path after `/api/v0` and `query` the raw query string,
+/// as `bfroute.parse` gives them after it checked the media type and size of the body. The errors
+/// and `pool.revision()` behave as in [[ogmios]].
+pub fn blockfrost(method: str, path: str, query: str, _content_type: str, body: [u8], db: store.Store,
+    pin: store.Pin, mut state: ledger.State, mut pool: mempool.Pool, node: rejection.Release)
+    -> Option<apitypes.Reply> needs { headers.Native, plutus.Native, store.Native }
+    fails { apitypes.Error, admit.Error, headers.NativeFault } {
+    if path != SUBMIT && path != EVALUATE && path != EVALUATE_UTXOS { return .None }
+    if method != "POST" { fail .Invalid { reason: "Invalid path. Please check https://docs.blockfrost.io/" } }
+    if path == SUBMIT { return .Some(blockfrost_submit(body, mut state, mut pool, node)?) }
+    .Some(blockfrost_evaluate(path == EVALUATE_UTXOS, query, body, db, pin, state, pool, node)?)
+}
+
+priv fn ogmios_submit(params: str, mut state: ledger.State, mut pool: mempool.Pool, node: rejection.Release)
+    -> str needs { headers.Native, plutus.Native } fails { apitypes.Error, admit.Error, headers.NativeFault } {
+    let data: [u8] = params
+    let doc = parse_object(data)?
+    let raw = ogmios_transaction(doc.root())?
+    let current = ledger_kind(state)
+    let found = match read_era(current, admit.validity_flag(node), raw.view_of()) {
+        .Era(found) => found,
+        .Unreadable(why) => fail undecodable(why),
+    }
+    match offered(current, found, raw.view_of(), mut state, mut pool, node)? {
+        .Accepted { id } => "{\"transaction\":{\"id\":\"${std.enc.hex_32(id.hash)}\"}}",
+        .Refused { era, failures } => fail ogmios_refusal(failures.view_of(), block_kind(era)),
+        .EraMismatch { tx, ledger } => fail .Rpc {
+            code: 3005,
+            message: "Failed to submit the transaction in the current era.",
+            data: "{\"ledgerEra\":\"${era_name(block_kind(ledger))}\",\"queryEra\":\"${era_name(block_kind(tx))}\"}",
+        },
+        .Unstated { reason } => fail .Rpc {
+            code: 3997,
+            message: message_of(3997),
+            data: "{\"error\":${std.json.encode(reason)}}",
+        },
+        .Full | .Busy => fail .NotReady,
+    }
+}
+
+priv fn ogmios_evaluate(params: str, db: store.Store, pin: store.Pin, state: ledger.State, pool: mempool.Pool,
+    node: rejection.Release) -> str needs { headers.Native, plutus.Native, store.Native }
+    fails { apitypes.Error, headers.NativeFault } {
+    let data: [u8] = params
+    let doc = parse_object(data)?
+    let root = doc.root()
+    let raw = ogmios_transaction(root)?
+    let kind = ledger_kind(state)
+    let given: Vec<Extra> = []
+    if root.get("additionalUtxo") is .Some(list) {
+        if kind >= ALONZO && !list.is_null() { given = additional_outputs(list, kind)? }
+    }
+    let found = evaluate(raw.view_of(), given.view_of(), db, pin, state, pool, node)?
+    ogmios_evaluation(move found)?
+}
+
+// The block kind of a ledger era.
+priv fn block_kind(era: localtx.Era) -> u8 { era.index().to_u8() + 1 }
+
+// Offers a transaction of the block kind `found` to a ledger of the block kind `current`.
+priv fn offered(current: u8, found: u8, raw: [u8], mut state: ledger.State, mut pool: mempool.Pool,
+    node: rejection.Release) -> admit.Submitted needs { headers.Native, plutus.Native }
+    fails { apitypes.Error, admit.Error, headers.NativeFault } {
+    let tx = localtx_era(found)?
+    // A Byron ledger takes no transaction of this path, and only a hard fork changes that: the
+    // client hears of the mismatch at once, not after a wait.
+    if current < SHELLEY { return .EraMismatch { tx, ledger: .Byron } }
+    admit.submit_local(mut state, mut pool, node, localtx.Tx { era: tx, payload: raw })?
+}
+
+priv fn blockfrost_submit(body: [u8], mut state: ledger.State, mut pool: mempool.Pool, node: rejection.Release)
+    -> apitypes.Reply needs { headers.Native, plutus.Native }
+    fails { apitypes.Error, admit.Error, headers.NativeFault } {
+    let raw = submitted_bytes(body)?
+    let current = ledger_kind(state)
+    let found = match read_era(current, admit.validity_flag(node), raw.view_of()) {
+        .Era(found) => found,
+        .Unreadable(why) => return unreadable_submission(why.conway),
+    }
+    match offered(current, found, raw.view_of(), mut state, mut pool, node)? {
+        .Accepted { id } => bfroute.ok("\"${std.enc.hex_32(id.hash)}\""),
+        .Refused { era, failures } => {
+            let errors: Vec<str> = []
+            let stated = all_failures(failures.view_of(), block_kind(era))
+            for i in 0..stated.len() {
+                let data: str = if stated[i].data.is_empty() { "" } else { " ${stated[i].data}" }
+                errors.push(std.json.encode("${stated[i].name}$data"))
+            }
+            refused_submission(era, errors)
+        },
+        .Unstated { reason } => refused_submission(localtx_era(current)?, [std.json.encode(reason)]),
+        .EraMismatch { tx, ledger } => bfroute.refusal(400,
+            "{\"contents\":{\"contents\":{\"contents\":{\"ledgerEraName\":\"${ledger.name()}\",\"otherEraName\":\"${tx.name()}\"},\"tag\":\"EraMismatch\"},\"tag\":\"TxCmdTxSubmitValidationError\"},\"tag\":\"TxSubmitFail\"}"),
+        .Full => bfroute.refusal(425, "Mempool is full, please try resubmitting again later."),
+        .Busy => fail .NotReady,
+    }
+}
+
+priv fn localtx_era(kind: u8) -> localtx.Era fails { apitypes.Error } {
+    let .Some(era) = localtx.Era.from_index(kind.to_u64() - 1) else { fail .Internal { reason: "unknown era" } }
+    era
+}
+
+// The message of cardano-submit-api for a refused transaction; `errors` are JSON strings.
+priv fn refused_submission(era: localtx.Era, errors: Vec<str>) -> apitypes.Reply {
+    let list = std.text.join(errors, ",")
+    bfroute.refusal(400,
+        "{\"contents\":{\"contents\":{\"contents\":{\"era\":\"ShelleyBasedEra${era.name()}\",\"error\":[$list],\"kind\":\"ShelleyTxValidationError\"},\"tag\":\"TxValidationErrorInCardanoMode\"},\"tag\":\"TxCmdTxSubmitValidationError\"},\"tag\":\"TxSubmitFail\"}")
+}
+
+priv fn unreadable_submission(reason: str) -> apitypes.Reply {
+    let text = std.json.encode("DecoderErrorDeserialiseFailure \"Shelley Tx\" \"$reason\"")
+    bfroute.refusal(400,
+        "{\"contents\":{\"contents\":[$text],\"tag\":\"TxCmdTxReadError\"},\"tag\":\"TxSubmitFail\"}")
+}
+
+priv fn blockfrost_evaluate(with_outputs: bool, query: str, body: [u8], db: store.Store, pin: store.Pin,
+    state: ledger.State, pool: mempool.Pool, node: rejection.Release) -> apitypes.Reply
+    needs { headers.Native, plutus.Native, store.Native } fails { apitypes.Error, headers.NativeFault } {
+    let version = bfroute.version(query)?
+    let kind = ledger_kind(state)
+    let given: Vec<Extra> = []
+    let raw: Option<Vec<u8>> = if with_outputs {
+        let doc = parse_object(body)?
+        let root = doc.root()
+        let .Some(encoded) = root.get("cbor") else { fail .Invalid { reason: "field 'cbor' not found" } }
+        let .Some(text) = encoded.as_str() else { fail .Invalid { reason: "'cbor' must be a string" } }
+        if root.get("additionalUtxoSet") is .Some(list) {
+            if kind >= ALONZO && !list.is_null() { given = additional_outputs(list, kind)? }
+        }
+        let digits: [u8] = text
+        evaluated_bytes(digits)?
+    } else {
+        evaluated_bytes(body)?
+    }
+    let .Some(raw) = move raw else { return undecodable_evaluation(version) }
+    let found = evaluate(raw.view_of(), given.view_of(), db, pin, state, pool, node)?
+    evaluation_reply(version, move found)
+}

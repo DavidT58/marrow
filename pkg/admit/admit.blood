@@ -58,27 +58,53 @@ pub fn release(node: str) -> rejection.Release {
     else { .Node10_5 }
 }
 
-priv fn rejected(s: ledger.State, tx: txseq.Tx, slot: u64, dialect: rejection.Dialect, predicate: ledger.Predicate)
-    -> poolwire.Verdict needs { headers.Native } fails { Error, headers.NativeFault } {
-    let error = rejecttx.encode(dialect, s, tx, slot, predicate) catch {
+/// How the ledger of `node` reads a transaction without its validity flag.
+pub fn validity_flag(node: rejection.Release) -> txenvelope.Flag {
+    if node == .Node11_2 { .Optional } else { .Required }
+}
+
+// How to state the refusal of a local client's transaction.
+priv struct Statement {
+    /// The failures themselves, not the node's `ApplyTxError`.
+    wanted: bool
+    failures: Vec<rejection.Fault> = []
+    /// Why the ledger cannot state a refusal.
+    unstated: str = ""
+}
+
+priv fn rejected(s: ledger.State, tx: txseq.Tx, slot: u64, dialect: rejection.Dialect, predicate: ledger.Predicate,
+    mut statement: Statement) -> poolwire.Verdict needs { headers.Native } fails { Error, headers.NativeFault } {
+    try {
+        if statement.wanted {
+            statement.failures = rejecttx.faults(dialect, s, tx, slot, predicate)?
+            // The verdict carries no reply: the caller takes the failures. An empty list is the
+            // one CBOR item that the verdict requires.
+            .Reject { era: dialect.era, error: [0x80] }
+        } else {
+            .Reject { era: dialect.era, error: rejecttx.encode(dialect, s, tx, slot, predicate)? }
+        }
+    } catch {
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
         rejecttx.Error.Fault { reason } => fail Error { reason: "inconsistent transaction refusal: $reason" },
-        rejecttx.Error.Malformed { .. } | rejecttx.Error.Unsupported { .. } | rejecttx.Error.Dialect { .. } => return .Discard,
+        rejecttx.Error.Malformed { reason } | rejecttx.Error.Unsupported { reason } | rejecttx.Error.Dialect { reason } => {
+            if statement.wanted { statement.unstated = "${predicate.refusal()}: $reason" }
+            .Discard
+        },
     }
-    .Reject { era: dialect.era, error }
 }
 
 // The verdict on `job`: `.Translated` when the pool takes other bytes than the offered ones, another
 // era's transaction in the ledger's form or a Byron payment written canonically.
-priv fn judge(mut s: ledger.State, base: mempool.Base, job: poolwire.Job, node: rejection.Release) -> poolwire.Verdict
+priv fn judge(mut s: ledger.State, base: mempool.Base, job: poolwire.Job, node: rejection.Release,
+    mut statement: Statement) -> poolwire.Verdict
     needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
     let started = std.perf.now_ns()
     let kind = s.begin_pending(base.slot) catch { e => fail Error { reason: "pool forecast: $e" } }
     let .Some(era) = localtx.Era.from_index(kind.to_u64() - 1) else { fail Error { reason: "unknown ledger era" } }
     let .Some(offered) = localtx.Era.from_index(job.tx.era.index()) else { return .Discard }
     if offered == .Byron && era == .Byron { return judge_byron(mut s, job, started)? }
-    let flags: txenvelope.Flag = if node == .Node11_2 { .Optional } else { .Required }
-    if offered == era { return validate(mut s, base, job, job.tx, era, flags, node, started)? }
+    let flags = validity_flag(node)
+    if offered == era { return validate(mut s, base, job, job.tx, era, flags, node, started, mut statement)? }
     // As the reference, translate a transaction of another era into the ledger's. Only node 11 reads
     // one of a newer era in an older ledger.
     let .Some(from) = txenvelope.kind_of(offered.index()) else { return .EraMismatch { tx: offered, ledger: era } }
@@ -89,7 +115,7 @@ priv fn judge(mut s: ledger.State, base: mempool.Base, job: poolwire.Job, node: 
         .Translated { item } => item,
     }
     let .Ok(tx) = try txwire.Tx.parse(item.view_of()) else { return .Discard }
-    match move validate(mut s, base, job, tx, era, flags, node, started)? {
+    match move validate(mut s, base, job, tx, era, flags, node, started, mut statement)? {
         // The pool keeps and relays the translated transaction.
         .Accept { effects, cost } => .Translated { item, effects, cost },
         other => other,
@@ -149,7 +175,7 @@ priv fn effects_of(tx: txwire.Tx, phase2_valid: bool) -> mempool.Effects fails {
 // Judges `offered`, the transaction of `job` in the ledger's era.
 priv fn validate(
     mut s: ledger.State, base: mempool.Base, job: poolwire.Job, offered: txwire.Tx, era: localtx.Era,
-    flags: txenvelope.Flag, node: rejection.Release, started: u64,
+    flags: txenvelope.Flag, node: rejection.Release, started: u64, mut statement: Statement,
 ) -> poolwire.Verdict needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
     let .Some(id) = job.id else { return .Discard }
     let .Some(kind) = txenvelope.kind_of(offered.era.index()) else { return .Discard }
@@ -160,18 +186,25 @@ priv fn validate(
         if size > max {
             if job.source != .Local { return .Discard }
             let dialect = rejection.Dialect { release: node, era, protocol: s.protocol.current.protocol_version.major }
-            return rejected(s, tx, base.slot, dialect, .Limits(.TxTooBig { size, max }))?
+            return rejected(s, tx, base.slot, dialect, .Limits(.TxTooBig { size, max }), mut statement)?
         }
     }
     let policy: ledger.Policy = if job.source == .Peer { .Peer } else { .Check }
     let receipt = s.stage(tx, policy) catch {
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
         ledger.Error.Configuration { reason } | ledger.Error.Internal { reason } => fail Error { reason },
-        ledger.Error.Refused { .. } | ledger.Error.Unsupported { .. } => return .Discard,
+        ledger.Error.Refused { rule, detail } => {
+            if statement.wanted { statement.unstated = "$rule: $detail" }
+            return .Discard
+        },
+        ledger.Error.Unsupported { feature } => {
+            if statement.wanted { statement.unstated = "unsupported $feature" }
+            return .Discard
+        },
         predicate => {
             if job.source != .Local { return .Discard }
             let dialect = rejection.Dialect { release: node, era, protocol: s.protocol.current.protocol_version.major }
-            return rejected(s, tx, base.slot, dialect, predicate)?
+            return rejected(s, tx, base.slot, dialect, predicate, mut statement)?
         },
     }
     if id.hash != receipt.id { fail Error { reason: "inconsistent transaction id" } }
@@ -189,11 +222,16 @@ priv fn clear_overlay(mut s: ledger.State) fails { Error } {
     s.clear_pending() catch { e => fail Error { reason: "pending ledger: $e" } }
 }
 
-// The old inventory stays pinned until the new submission has a ticket.
-// A closed session, a refusal or pressure in another measure cancels its trial.
-priv fn cancel_eviction(mut s: ledger.State, mut pool: mempool.Pool, mut server: respond.Responder) fails { Error } {
+// The old inventory stays pinned until the new submission has a ticket. A refusal under an eviction
+// trial restores the list, to be validated again.
+priv fn restore(mut s: ledger.State, mut pool: mempool.Pool) fails { Error } {
     clear_overlay(mut s)?
     let _ = pool.restart()
+}
+
+// A closed session, a refusal or pressure in another measure cancels its trial.
+priv fn cancel_eviction(mut s: ledger.State, mut pool: mempool.Pool, mut server: respond.Responder) fails { Error } {
+    restore(mut s, mut pool)?
     server.pool_changed()
 }
 
@@ -207,6 +245,7 @@ pub fn process(mut s: ledger.State, mut pool: mempool.Pool, mut server: respond.
     -> bool needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
     let base = pool.base()
     if base.point != s.point().point { fail Error { reason: "pool and ledger read different tips" } }
+    let statement = Statement { wanted: false }
     for i in 0..32 {
         if i != 0 && std.perf.now_ns() >= deadline_ns { return true }
         let owner: Option<u64> = if pool.backlog() == 0 { pool.trial_owner() } else { .None }
@@ -219,7 +258,7 @@ pub fn process(mut s: ledger.State, mut pool: mempool.Pool, mut server: respond.
             cancel_eviction(mut s, mut pool, mut server)?
             continue
         }
-        let found = judge(mut s, base, job, node)?
+        let found = judge(mut s, base, job, node, mut statement)?
         let staged = found is .Accept { .. } | .Translated { .. }
         let result = server.judge(mut pool, move found) catch { e => fail Error { reason: "transaction queue: $e" } }
         if result == .Rebuild {

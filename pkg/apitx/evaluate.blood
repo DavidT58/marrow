@@ -1,0 +1,358 @@
+// Script evaluation, as `evaluateTransaction` of Ogmios v7 does it: the outputs of the
+// transaction's inputs come from the client's additional outputs, then from the pending
+// transactions, then from the chain; `ledger.estimate` prices each redeemer with the parameters and
+// era history of the ledger. Nothing changes. It is not validation.
+namespace apitx
+
+// An output and the block kind whose decoder reads it.
+priv struct Held {
+    input: transaction.Input
+    kind: u8
+    output: Vec<u8>
+}
+
+// What the evaluation of a transaction found.
+priv enum Evaluation {
+    /// One cost for each redeemer, in (purpose, index) order; `unpriced` are the Plutus
+    /// languages without a cost model.
+    Costs { costs: Vec<ledger.Estimate>, unpriced: Vec<u8> }
+    /// Given outputs that change outputs of the chain.
+    Overlap(Vec<transaction.Input>)
+    /// The ledger's era has no scripts.
+    OldLedger(u8)
+    /// The transaction's era has no scripts.
+    IncompatibleEra(u8)
+    /// The transaction's era is newer than the ledger's.
+    UnsupportedEra(u8)
+    Undecodable(Unreadable)
+    /// The ledger cannot show the transaction to its scripts.
+    NoContext(str)
+}
+
+priv fn ledger_kind(state: ledger.State) -> u8 {
+    if state.time.current_era() == 0 { return 1 }
+    state.protocol.era
+}
+
+priv fn evaluate(raw: [u8], given: [Extra], db: store.Store, pin: store.Pin, state: ledger.State,
+    pool: mempool.Pool, node: rejection.Release) -> Evaluation
+    needs { headers.Native, plutus.Native, store.Native } fails { apitypes.Error, headers.NativeFault } {
+    let kind = ledger_kind(state)
+    if kind < ALONZO { return .OldLedger(kind) }
+    // While the pool validates its transactions again, it does not show all their outputs.
+    let tip = state.point().point
+    if pool.backlog() != 0 || pool.base().point != tip || pin.tip().point != tip { fail .NotReady }
+    let flags = admit.validity_flag(node)
+    match read_era(kind, flags, raw) {
+        .Era(found) => {
+            if found < ALONZO { return .IncompatibleEra(found) }
+            if found > kind { return .UnsupportedEra(found) }
+            if found != kind {
+                let reason = admit.unreadable(kind, flags, raw) ?? ""
+                return .Undecodable(Unreadable { conway: reason.clone(), babbage: reason.clone(), alonzo: reason })
+            }
+        },
+        .Unreadable(why) => return .Undecodable(why),
+    }
+    let tx = txenvelope.parse(kind, flags, raw) catch { _ => fail .Internal { reason: "a transaction does not read" } }
+    let body = transaction.parse_body(kind, tx.body) catch {
+        _ => fail .Internal { reason: "a transaction body does not read" },
+    }
+
+    let referenced: Vec<transaction.Input> = []
+    for keys in [body.inputs.view_of(), body.reference_inputs.view_of(), body.collateral.view_of()] {
+        for input in keys {
+            if !referenced.contains(input) { referenced.push(input) }
+        }
+    }
+
+    // The outputs of pending transactions, and those of the chain. A pending transaction can spend
+    // a chain output that this one reads too: the chain still has it.
+    let pending: Vec<Held> = []
+    let chain: Vec<Held> = []
+    let spent: Vec<acquire.TxIn> = []
+    for input in referenced {
+        match pool.resolve(input) {
+            .Pending { output } => pending.push(Held { input, kind, output: output.to_vec() }),
+            .Ledger => {
+                if !state.coins.contains(input) { continue }
+                let cell = state.coins.lookup(input) catch { _ => fail .Internal { reason: "a ledger output is lost" } }
+                chain.push(Held { input, kind: cell.kind, output: cell.bytes().to_vec() })
+            },
+            .Unavailable => spent.push(acquire.TxIn { id: input.id, index: input.index }),
+        }
+    }
+    if !spent.is_empty() { committed_outputs(db, pin, kind, move spent, mut chain)? }
+
+    let overlap: Vec<transaction.Input> = []
+    let changed = false
+    for extra in given {
+        if !referenced.contains(extra.input) { continue }
+        let .Some(at) = find(chain, extra.input) else { continue }
+        overlap.push(extra.input)
+        if !same_output(kind, extra.output.view_of(), chain[at].kind, chain[at].output.view_of())? { changed = true }
+    }
+    if changed {
+        overlap.sort()
+        return .Overlap(overlap)
+    }
+
+    let resolved: Vec<ledger.Resolved> = []
+    for input in referenced {
+        if given_output_at(given, input) is .Some(at) {
+            resolved.push(ledger.Resolved { input, kind, output: given[at].output.view_of() })
+        } else if find(pending, input) is .Some(at) {
+            resolved.push(ledger.Resolved { input, kind: pending[at].kind, output: pending[at].output.view_of() })
+        } else if find(chain, input) is .Some(at) {
+            resolved.push(ledger.Resolved { input, kind: chain[at].kind, output: chain[at].output.view_of() })
+        }
+    }
+
+    let conditions = ledger.Conditions.of(kind, state.protocol.current, state.gov.params()) catch {
+        _ => fail .Internal { reason: "no script conditions" },
+    }
+    let unpriced: Vec<u8> = []
+    for language in [1u8, 2, 3] {
+        if conditions.models.model(language) is .None { unpriced.push(language) }
+    }
+    let costs = ledger.estimate(conditions, state.time, tx, resolved.view_of()) catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        ledger.Error.Refused { rule, detail } => return .NoContext("$rule: $detail"),
+        ledger.Error.Internal { reason } | ledger.Error.Configuration { reason } => fail .Internal { reason },
+        ledger.Error.Unsupported { feature } => return .NoContext("unsupported $feature"),
+    }
+    .Costs { costs, unpriced }
+}
+
+// The committed outputs of `inputs` at the pinned tip, from the ledger index of the store.
+priv fn committed_outputs(db: store.Store, pin: store.Pin, kind: u8, move inputs: Vec<acquire.TxIn>,
+    mut found: Vec<Held>) needs { store.Native } fails { apitypes.Error } {
+    let .Some(era) = localquery.Era.from_index(kind.to_u64() - 1) else { fail .Internal { reason: "unknown era" } }
+    let version = localquery.Version.new(23) catch { _ => fail .Internal { reason: "no local version 23" } }
+    let answer = cbor.Encoder.new()
+    let none: Vec<u8> = []
+    let request = acquire.LedgerRequest { era, query: .UtxoByTxIn { inputs }, raw: none.view_of() }
+    ledgerindex.answer(db, pin, request, version, mut answer) catch {
+        e => fail .Internal { reason: e.describe() },
+    }
+    // The map `[txid, index] => output`, in the form of the queried era.
+    let data = answer.view_of()
+    try {
+        let n = data.len()
+        let d = cbor.Decoder.new(data, cbor.Options { max_bytes: n, max_depth: n, max_items: n })?
+        let length = d.map(data)?
+        let read: u64 = 0
+        loop {
+            if length is .Some(count) {
+                if read == count { break }
+            } else if d.peek_kind(data)? is .Break {
+                d.break_code(data)?
+                break
+            }
+            let _ = d.array(data)?
+            let id = wire.digest(d.bytes_slice(data)?)?
+            let index = d.u64(data)?
+            if index > std.u16.MAX.to_u64() { fail wire.invalid(d.at()) }
+            let output = wire.raw(mut d, data)?
+            found.push(Held { input: transaction.Input { id, index: index.to_u16() }, kind, output: output.to_vec() })
+            read += 1
+        }
+        d.expect_end()?
+    } catch {
+        cbor.Error { .. } => fail .Internal { reason: "the index gives a malformed map of outputs" },
+    }
+}
+
+priv fn find(held: [Held], input: transaction.Input) -> Option<u64> {
+    for i in 0..held.len() {
+        if held[i].input == input { return .Some(i) }
+    }
+    .None
+}
+
+priv fn given_output_at(given: [Extra], input: transaction.Input) -> Option<u64> {
+    for i in 0..given.len() {
+        if given[i].input == input { return .Some(i) }
+    }
+    .None
+}
+
+// Whether two outputs are one output to the ledger: their address as it keeps it, value, datum and
+// script.
+priv fn same_output(a_kind: u8, a: [u8], b_kind: u8, b: [u8]) -> bool fails { apitypes.Error } {
+    // A Byron output of the chain has no form in the era of a given one.
+    if b_kind < SHELLEY { return false }
+    try {
+        let x = outputs.parse(a_kind, a)?
+        let y = outputs.parse(b_kind, b)?
+        std.bytes.eq(address.ledger_bytes(a_kind, x.address)?.view_of(),
+            address.ledger_bytes(b_kind, y.address)?.view_of())
+            && x.value == y.value && x.datum == y.datum && x.script == y.script
+    } catch {
+        // Both decoded before: the given one for this request, the other one by the ledger.
+        _ => fail .Internal { reason: "an output does not decode" },
+    }
+}
+
+// The text of one redeemer pointer as Ogmios v7 names its purpose.
+priv fn purpose_name(purpose: u8) -> str {
+    match purpose {
+        0 => "spend",
+        1 => "mint",
+        2 => "publish",
+        3 => "withdraw",
+        4 => "vote",
+        _ => "propose",
+    }
+}
+
+priv fn put_pointer(purpose: u8, index: u32, mut out: str) {
+    out.push("{\"index\":")
+    std.text.push_u64(mut out, index.to_u64())
+    out.push(",\"purpose\":\"")
+    out.push(purpose_name(purpose))
+    out.push("\"}")
+}
+
+// The reason of a context failure, in the words of the ledger for a missing input.
+priv fn context_reason(reason: str) -> str {
+    let prefix = "unknown input "
+    if !reason.starts_with(prefix) { return reason.clone() }
+    "Unknown transaction input (missing from UTxO set): ${reason[prefix.len()..]}"
+}
+
+priv fn plutus_name(language: u8) -> str { "plutus:v$language" }
+
+// `[{"validator", "budget"}]`, the `result` of Ogmios v7.
+priv fn put_budgets(costs: [ledger.Estimate], mut out: str) {
+    out.push("[")
+    for i in 0..costs.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"validator\":")
+        put_pointer(costs[i].purpose, costs[i].index, mut out)
+        if costs[i].cost is .Units(units) {
+            out.push(",\"budget\":{\"memory\":${units.memory},\"cpu\":${units.cpu}}")
+        }
+        out.push("}")
+    }
+    out.push("]")
+}
+
+priv fn all_priced(costs: [ledger.Estimate]) -> bool {
+    for i in 0..costs.len() {
+        if costs[i].cost is .Failed(_) { return false }
+    }
+    true
+}
+
+// The `code`, `message` and `data` of one failed redeemer, as Ogmios v7 reports it.
+priv fn script_failure(e: ledger.Estimate, failure: ledger.Failure, unpriced: [u8]) -> (i64, str, str) {
+    let pointer = ""
+    put_pointer(e.purpose, e.index, mut pointer)
+    match failure {
+        .UnknownPointer => (
+            3110,
+            "Extraneous redeemers: they point at no script of the transaction.",
+            "{\"extraneousRedeemers\":[$pointer]}",
+        ),
+        .MissingScript => (
+            3011,
+            "A script of the transaction is missing: no witness or reference input gives it.",
+            "{\"missingScripts\":[$pointer]}",
+        ),
+        .NoCostModel => {
+            let names = [std.json.encode(plutus_name(language)) for language in unpriced]
+            (
+                3115,
+                "The ledger has no cost model for a language of the transaction's scripts.",
+                "{\"missingCostModels\":[${std.text.join(names, ",")}]}",
+            )
+        },
+        .Context { reason } => (
+            3004,
+            "Unable to create the evaluation context from the given transaction.",
+            "{\"reason\":${std.json.encode(context_reason(reason))}}",
+        ),
+        .ScriptFailure => (
+            3012,
+            "A script failed on its arguments.",
+            "{\"validationError\":\"The Plutus script failed.\",\"traces\":[]}",
+        ),
+        .BudgetExceeded => (
+            3012,
+            "A script failed on its arguments.",
+            "{\"validationError\":\"The Plutus script needs more than the maximum execution units of a transaction.\",\"traces\":[]}",
+        ),
+    }
+}
+
+// The `data` of the code 3010: each redeemer that failed.
+priv fn put_failures(costs: [ledger.Estimate], unpriced: [u8], mut out: str) {
+    out.push("[")
+    let count: u64 = 0
+    for i in 0..costs.len() {
+        let .Failed(failure) = costs[i].cost else { continue }
+        if count > 0 { out.push(",") }
+        count += 1
+        let (code, message, data) = script_failure(costs[i], failure, unpriced)
+        out.push("{\"validator\":")
+        put_pointer(costs[i].purpose, costs[i].index, mut out)
+        out.push(",\"error\":{\"code\":$code,\"message\":${std.json.encode(message)},\"data\":$data}}")
+    }
+    out.push("]")
+}
+
+// The `result` of Ogmios v7, or its error.
+priv fn ogmios_evaluation(move found: Evaluation) -> str fails { apitypes.Error } {
+    match move found {
+        .Costs { costs, unpriced } => {
+            let out = ""
+            if all_priced(costs.view_of()) {
+                put_budgets(costs.view_of(), mut out)
+                return out
+            }
+            put_failures(costs.view_of(), unpriced.view_of(), mut out)
+            fail .Rpc { code: 3010, message: "Some scripts of the transactions terminated with error(s).", data: out }
+        },
+        .Overlap(inputs) => {
+            let out = "{\"overlappingOutputReferences\":["
+            for i in 0..inputs.len() {
+                if i > 0 { out.push(",") }
+                put_reference(inputs[i], mut out)
+            }
+            out.push("]}")
+            fail .Rpc {
+                code: 3002,
+                message: "Some user-provided additional UTxO entries overlap with those that exist in the ledger.",
+                data: out,
+            }
+        },
+        .OldLedger(kind) => fail .Rpc {
+            code: 3003,
+            message: "The node is still synchronizing and the ledger isn't yet in an era with scripts.",
+            data: "{\"currentNodeEra\":\"${era_name(kind)}\",\"minimumRequiredEra\":\"alonzo\"}",
+        },
+        .IncompatibleEra(kind) => fail .Rpc {
+            code: 3000,
+            message: "Trying to evaluate a transaction from an old era (prior to Alonzo).",
+            data: "{\"incompatibleEra\":\"${era_name(kind)}\"}",
+        },
+        .UnsupportedEra(kind) => fail .Rpc {
+            code: 3001,
+            message: "The transaction is of an era that the ledger has not reached.",
+            data: "{\"unsupportedEra\":\"${era_name(kind)}\"}",
+        },
+        .Undecodable(why) => fail undecodable(why),
+        .NoContext(reason) => fail .Rpc {
+            code: 3004,
+            message: "Unable to create the evaluation context from the given transaction.",
+            data: "{\"reason\":${std.json.encode(reason)}}",
+        },
+    }
+}
+
+// The deserialisation failure of Ogmios: one message for each of the newest eras.
+priv fn undecodable(why: Unreadable) -> apitypes.Error {
+    let data = "{\"alonzo\":${std.json.encode(why.alonzo)},\"babbage\":${std.json.encode(why.babbage)},\"conway\":${std.json.encode(why.conway)}}"
+    .Rpc { code: -32602, message: "Invalid transaction: it does not decode in any era.", data }
+}

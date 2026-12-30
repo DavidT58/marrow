@@ -11,6 +11,7 @@ pub struct Network {
     priv conway: str
     /// The system start in Unix milliseconds.
     priv start_ms: u64
+    priv start_json: str
     priv magic: u32
     priv version: str
 }
@@ -32,6 +33,7 @@ pub fn Network.new(launch: genesis.Launch, profile: profiles.Profile, version: s
         alonzo: "{\"era\":\"alonzo\",\"updatableParameters\":${ogparams.alonzo_updatable(parsed.alonzo)}}",
         conway: conway_genesis(parsed.conway),
         start_ms,
+        start_json: quoted_time(start_ms),
         magic: p.network_magic,
         version: version.clone(),
     }
@@ -40,6 +42,8 @@ pub fn Network.new(launch: genesis.Launch, profile: profiles.Profile, version: s
 @derive(Copy)
 priv enum Method {
     GenesisConfiguration
+    NetworkTip
+    LedgerTip
     BlockHeight
     StartTime
     Epoch
@@ -47,9 +51,8 @@ priv enum Method {
     EraSummaries
 }
 
-/// The result of `method`, or `.None` when it is not one of queryNetwork/genesisConfiguration,
-/// queryNetwork/blockHeight, queryNetwork/startTime, queryLedgerState/epoch,
-/// queryLedgerState/eraStart and queryLedgerState/eraSummaries.
+/// Answer the network, tip and era queries, or return `.None` for a method
+/// that needs another source.
 ///
 /// `params` is the raw `params` object. `tip` is the tip of the queried ledger state: the
 /// validated tip, or the tip of an acquired point. `time` is the timeline of the validated chain
@@ -59,6 +62,8 @@ pub fn Network.query(n: Network, time: eras.Timeline, tip: wire.Tip, method: str
 {
     let which: Method = match method {
         "queryNetwork/genesisConfiguration" => .GenesisConfiguration,
+        "queryNetwork/tip" => .NetworkTip,
+        "queryLedgerState/tip" => .LedgerTip,
         "queryNetwork/blockHeight" => .BlockHeight,
         "queryNetwork/startTime" => .StartTime,
         "queryLedgerState/epoch" => .Epoch,
@@ -67,24 +72,46 @@ pub fn Network.query(n: Network, time: eras.Timeline, tip: wire.Tip, method: str
         _ => return .None,
     }
     let requested = read_params(which, params)?
-    let view = view_of(n, time, tip)?
-    // Ogmios first asks for the current era. It has no query for Byron.
-    if view.era == .Byron {
+    let slot: Option<u64> = if tip.point is .At { slot, .. } { .Some(slot) } else { .None }
+    if time.tip() == slot { return .Some(at_point(n, time, tip, which, requested)?) }
+    let past = time.clone()
+    past.rollback(slot) catch {
+        eras.Error.BadTip => fail apitypes.Error.NotReady,
+        _ => fail internal("no era history holds the tip"),
+    }
+    .Some(at_point(n, past, tip, which, requested)?)
+}
+
+// Most reads use the live timeline or the one already held by a session.
+// Neither needs a copy of the era history or a database snapshot.
+priv fn at_point(n: Network, time: eras.Timeline, tip: wire.Tip, which: Method, requested: str)
+    -> str fails { apitypes.Error } {
+    let .Some(era) = localquery.Era.from_index(time.current_era()) else { fail internal("unknown era") }
+    if era == .Byron {
         fail apitypes.Error.Rpc { code: 2002, message: "Query unavailable in the current era.", data: "null" }
     }
-    .Some(match which {
+    match which {
+        .NetworkTip => ogchain.network_tip(tip),
+        .LedgerTip => ogchain.ledger_tip(tip),
         .GenesisConfiguration => genesis_result(n, requested)?,
         .BlockHeight => if tip.point is .Origin { "\"origin\"" } else { "${tip.number}" },
-        .StartTime => quoted_time(n.start_ms),
-        .Epoch => "${epoch_of(view)}",
-        .EraStart => bound_json(view.history[view.era.index()].start),
-        .EraSummaries => summaries_json(view.history),
-    })
+        .StartTime => n.start_json.clone(),
+        .Epoch => {
+            let at = time.epoch_of(time.tip() ?? 0) catch { _ => fail internal("epoch of the tip") }
+            "${at.epoch}"
+        },
+        .EraStart => {
+            let .Some(summary) = time.era(era.index()) else { fail internal("missing era") }
+            bound_json(summary.start)
+        },
+        .EraSummaries => summaries_json(time),
+    }
 }
 
 /// The era of the genesis configuration that `params` asks for, in lower case. Each other method
 /// takes an empty object, as the server requires.
 priv fn read_params(which: Method, params: str) -> str fails { apitypes.Error } {
+    if params == "{}" && !(which is .GenesisConfiguration) { return "" }
     let bytes = std.bytes.of_str(params)
     let doc = try { parameters.parse_json(bytes.view_of())? } catch {
         std.json.Bad { .. } => fail apitypes.Error.Invalid { reason: "params is not JSON" },
@@ -118,34 +145,18 @@ priv fn genesis_result(n: Network, era: str) -> str fails { apitypes.Error } {
     }
 }
 
-priv fn view_of(n: Network, time: eras.Timeline, tip: wire.Tip) -> localquery.View fails { apitypes.Error } {
-    try {
-        acquire.view_at(time, tip, localquery.SystemStart.from_unix_ms(n.start_ms))?
-    } catch {
-        eras.Error.BadTip => fail apitypes.Error.NotReady,
-        _ => fail internal("no era history holds the tip"),
-    }
-}
-
-/// The epoch of the ledger state at the tip of `view`.
-priv fn epoch_of(view: localquery.View) -> u64 {
-    let index = view.era.index()
-    let start = view.history[index].start
-    let slot = if view.tip.point is .At { slot, .. } { slot } else { start.slot }
-    start.epoch + (slot - start.slot) / view.history[index].params.epoch_length
-}
-
-priv fn bound_json(b: localquery.Bound) -> str {
+priv fn bound_json(b: eras.Bound) -> str {
     "{\"time\":{\"seconds\":${b.time_ms / 1000}},\"slot\":${b.slot},\"epoch\":${b.epoch}}"
 }
 
-priv fn summaries_json(history: [localquery.EraSummary]) -> str {
+priv fn summaries_json(history: eras.Timeline) -> str {
     let out = "["
-    for i in 0..history.len() {
+    for i in 0..history.era_count() {
+        let .Some(entry) = history.era(i) else { break }
         if i > 0 { out.push(",") }
-        out.push("{\"start\":${bound_json(history[i].start)}")
-        if history[i].end is .Some(end) { out.push(",\"end\":${bound_json(end)}") }
-        let params = history[i].params
+        out.push("{\"start\":${bound_json(entry.start)}")
+        if entry.end is .Some(end) { out.push(",\"end\":${bound_json(end)}") }
+        let params = entry.params
         let zone = if params.safe_zone is .Some(slots) { "$slots" } else { "null" }
         out.push(",\"parameters\":{\"epochLength\":${params.epoch_length},")
         out.push("\"slotLength\":{\"milliseconds\":${params.slot_length_ms}},\"safeZone\":$zone}}")

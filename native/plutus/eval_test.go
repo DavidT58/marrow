@@ -148,7 +148,6 @@ func TestRefusals(t *testing.T) {
 		want int32
 	}{
 		{"no cost model", func(r *request) { r.costs = nil }, statusBadCostModel},
-		{"empty cost model", func(r *request) { r.costs = []byte{0x80} }, statusBadCostModel},
 		{"cost model not an array", func(r *request) { r.costs = []byte{0x01} }, statusBadCostModel},
 		{"cost model null", func(r *request) { r.costs = []byte{0x81, 0xf6} }, statusBadCostModel},
 		{"cost model float", func(r *request) { r.costs = []byte{0x81, 0xfa, 0x3f, 0x80, 0, 0} }, statusBadCostModel},
@@ -177,6 +176,23 @@ func TestRefusals(t *testing.T) {
 				t.Fatalf("got %+v, want status %d and no units", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestConwayEmptyModel(t *testing.T) {
+	v := loadVectors(t)
+	r := v.request(t, v.find(t, "BI-consByteString-arg0-255-V3"))
+	r.program = flat(t, `(program 1.1.0 (con unit ()))`)
+	r.arguments = array(t)
+	r.costs = []byte{0x80}
+	r.protocolMajor = 9
+	want := verdict{status: statusBudgetExhausted, used: cek.ExBudget{Cpu: math.MaxInt64, Mem: math.MaxInt64}}
+	if got := evaluate(r); got != want {
+		t.Fatalf("got %+v for an empty Conway model, want %+v", got, want)
+	}
+	r.language, r.protocolMajor = 2, 8
+	if got := evaluate(r); got != (verdict{status: statusBadCostModel}) {
+		t.Fatalf("got %+v for an empty Babbage model", got)
 	}
 }
 

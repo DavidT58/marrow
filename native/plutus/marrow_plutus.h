@@ -39,8 +39,9 @@ typedef const uint8_t marrow_plutus_byte;
  * arguments       CBOR array of Data, applied in order (0x80 = none); Data
  *                 bytestrings longer than 64 bytes must be chunked
  * costs           CBOR array of the protocol's cost model integers for the
- *                 language. There is no default. Parameters missing at the end
- *                 cost the maximum, as in the reference ledger.
+ *                 language. No bytes means no model. In Conway an empty
+ *                 array is a model with all costs missing. Missing trailing
+ *                 parameters cost the maximum, not a default.
  * cpu, memory     the redeemer's ExUnits
  * timeout_ms      wall-clock limit of the call; 0 = already canceled
  * used_cpu,       consumed budget on OK, BUDGET_EXHAUSTED and SCRIPT_FAILURE

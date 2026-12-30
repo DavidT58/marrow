@@ -140,7 +140,10 @@ func evalContextFor(language, protocolMajor uint32, costs []byte) (*cek.EvalCont
 		return m.context, true
 	}
 	items, ok := decodeList(costs)
-	if !ok || len(items) == 0 {
+	// Conway preserves the exact parameter list, even an empty one. Plutigo
+	// charges maxBound for each missing parameter, including CEK startup.
+	// No CBOR item at all still means there is no model for the language.
+	if !ok || (protocolMajor < 9 && len(items) == 0) {
 		return nil, false
 	}
 	params := make([]int64, len(items))

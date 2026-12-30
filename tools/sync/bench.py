@@ -2,10 +2,11 @@
 """Time a sync from origin to a fixed block against a frozen, private reference peer, for
 Marrow, cardano-node and Dingo v0.103.3 (ROADMAP M6, "Genesis sync").
 
-    bench.py --network NAME [--source DIR] [--chunks N] --node NODE [--node NODE]...
+    bench.py --network NAME [--source DIR] [--chunks N] [--node NODE]...
              [--runs R] [--tracing quiet|pinned] [--state full|light] [--cores N]
              [--memory GIB] [--timeout S] [--stall S] [--source-timeout S] [--work DIR]
              [--report FILE] [--env NODE:NAME=VALUE]... [--keep]
+             [--publish LOCAL PEER PORT | --connect LOCAL PEER PORT] [--token-file FILE]
 
 NODE is cardano-node, dingo or marrow=PATH (.build/bin/marrow of a workspace, or bin/marrow
 of a release bundle). NAME, --source and --chunks are those of tools/reference/reference.py.
@@ -14,7 +15,15 @@ For example, on a build host:
     python3 tools/sync/bench.py --network vector-mainnet --source "$HOME/ogmios-lab/src-db" \\
         --chunks 1 --node cardano-node --node dingo --node marrow=.build/bin/marrow
 
-reference.py starts the stock cardano-node of the network as the source peer of the first N
+For a separate source machine, first use --publish without --node on the machine
+that has the chain. Once it reports ready, use --connect without --source on the
+candidate machine. Swap LOCAL and PEER. Both must be private IPv4 addresses on
+the same WireGuard link. Use the same network, chunks and state mode and a fresh
+32-byte random token file, readable only by the owner on each machine. The
+reference and all candidates still run in isolated network namespaces. Only a
+node-to-node stream, frozen verification data and CPU samples cross this link.
+
+reference.py starts the stock cardano-node pinned in the profile as the source peer of the first N
 chunks, in a network namespace with loopback only. Each run starts one node with an empty
 data volume and that peer as its only upstream, and times from the node's start:
 
@@ -111,7 +120,11 @@ def parse_args(argv):
     parser.add_argument("--network", required=True, choices=sorted(reference.NODE_RELEASES))
     parser.add_argument("--source", type=Path, help="closed ImmutableDB (see reference.py)")
     parser.add_argument("--chunks", type=int, help="chunks of the prefix")
-    parser.add_argument("--node", type=node_spec, action="append", required=True)
+    parser.add_argument("--node", type=node_spec, action="append", default=[])
+    role = parser.add_mutually_exclusive_group()
+    role.add_argument("--publish", nargs=3, metavar=("LOCAL", "PEER", "PORT"))
+    role.add_argument("--connect", nargs=3, metavar=("LOCAL", "PEER", "PORT"))
+    parser.add_argument("--token-file", type=Path, help="one private 32-byte token for this run")
     parser.add_argument("--runs", type=int, help="runs of each node (default: at least 3, "
                         "a multiple of the number of nodes)")
     parser.add_argument("--tracing", choices=("quiet", "pinned"), default="quiet")
@@ -131,17 +144,27 @@ def parse_args(argv):
     parser.add_argument("--keep", action="store_true", help="keep data volumes and logs")
     args = parser.parse_args(argv)
     kinds = [kind for kind, _ in args.node]
+    if bool(args.token_file) != bool(args.publish or args.connect):
+        parser.error("--token-file is required only with --connect or --publish")
+    if args.connect and args.source:
+        parser.error("the chain directory belongs on the publisher, not on the candidate")
+    if bool(args.publish) == bool(kinds):
+        parser.error("--publish runs no candidate; all other runs need at least one --node")
+    if args.publish and args.runs is not None:
+        parser.error("set --runs on the candidate host only")
+    if min(args.source_timeout, args.timeout, args.stall) <= 0:
+        parser.error("timeouts must be positive")
     if len(set(kinds)) != len(kinds):
         parser.error("each node once")
     if unused := {node for node, _, _ in args.env} - set(kinds):
         parser.error(f"--env for a node that is not run: {', '.join(sorted(unused))}")
     if args.runs is None:
-        args.runs = len(kinds) * -(-report.MIN_RUNS // len(kinds))
+        args.runs = len(kinds) * -(-report.MIN_RUNS // len(kinds)) if kinds else 1
     if args.runs < 1 or (args.cores is not None and args.cores < 1) or args.memory < 1:
         parser.error("--runs, --cores and --memory must be positive")
     if args.chunks is not None and args.chunks < 1:
         parser.error("--chunks must be at least 1")
-    if args.source is None and args.network not in reference.CARDANO_NETWORKS:
+    if not args.connect and args.source is None and args.network not in reference.CARDANO_NETWORKS:
         parser.error(f"--source is required for {args.network}")
     return args
 
@@ -181,7 +204,8 @@ def host():
 def candidate(kind, path, root, manifest, profile, args, chunks):
     """(binary, default environment, pinned configuration files or None) of a node kind."""
     if kind != "marrow":
-        tools, files, _ = reference.inputs(root, manifest, kind, profile, args.source, chunks)
+        tools, files, _ = reference.inputs(root, manifest, kind, profile, args.source, chunks,
+                                           profile_release=True, tools_only=True)
         return tools["node"], {}, files
     binary = Path(path).resolve()
     if not os.access(binary, os.X_OK):
@@ -215,7 +239,7 @@ def prepare(args):
                        "version": version.stdout.strip(), "env": env}
     if files is None:
         _, files, _ = reference.inputs(root, manifest, "cardano-node", profile, args.source,
-                                       served)
+                                       served, profile_release=True, tools_only=True)
     cpus, others = split_cpus(args.cores)
     work = (args.work or root / "sync" /
             f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}").resolve()
@@ -227,9 +251,12 @@ def prepare(args):
         source = args.source.resolve()
         source = source / "immutable" if (source / "immutable").is_dir() else source
         available = len(list(source.glob("*.chunk")))
-    order = report.orders([kind for kind, _ in args.node], args.runs)
+    order = report.orders([kind for kind, _ in args.node], args.runs) if specs else []
     plan = {
         "network": args.network, "chunks": chunks, "served_chunks": served,
+        "magic": profile["network_magic"], "manifest_sha256": reference.sha256(reference.MANIFEST),
+        "stock": f"cardano-node {profile['reference']['node']}",
+        "source_timeout": args.source_timeout,
         "available_chunks": available, "genesis_mode": genesis,
         "nodes": specs, "files": [[relative, str(path)] for relative, path in files],
         "config": profile["config"]["path"], "peers": profile["peers"],
@@ -244,7 +271,7 @@ def prepare(args):
     plan_file.write_text(json.dumps(plan, indent=1) + "\n")
 
     def lab(prefix, mode):
-        command = [sys.executable, str(REFERENCE / "reference.py"), "--network", args.network,
+        command = [sys.executable, str(REFERENCE / "reference.py"), "--profile-release", "--network", args.network,
                    "--chunks", str(prefix), "--port", str(SOURCE_PORT),
                    "--timeout", str(args.source_timeout)]
         if args.source:
@@ -253,10 +280,35 @@ def prepare(args):
                 str(plan_file)]
 
     os.sched_setaffinity(0, others)  # the lab and the harness stay off the candidate's cores
-    if served != chunks:  # the stock answers at the end block, from a peer that ends there
+    if args.connect:
+        import bridge
+        local, peer, port = args.connect
+        with bridge.client(local, peer, int(port), args.token_file) as path:
+            return supervised([*reference.UNSHARE, "--", sys.executable, str(Path(__file__).resolve()),
+                               "--consumer", str(plan_file), str(path)])
+    if served != chunks:  # get answers at the end block from a peer that ends there
         if status := subprocess.run(lab(chunks, "--collect")).returncode:
             raise reference.Failure(f"no answers at the end block: status {status}")
+    if args.publish:
+        import bridge
+        local, peer, port = args.publish
+        with bridge.source(local, peer, int(port), args.token_file) as path:
+            return supervised([*lab(served, "--publisher"), str(path)])
     os.execv(sys.executable, lab(served, "--inside"))
+
+
+def supervised(command):
+    """Keep the authenticated socket broker alive only for this namespace."""
+    with subprocess.Popen(command) as lab:
+        try:
+            return lab.wait()
+        except (reference.Stop, KeyboardInterrupt):
+            lab.terminate()
+            try:
+                lab.wait(timeout=75)
+            except subprocess.TimeoutExpired:
+                lab.kill()
+            raise
 
 
 def loopback_bytes():
@@ -292,7 +344,7 @@ def lab_ready():
 def observe(plan, info):
     """The end block of the prefix, its work, and the stock node's ledger answers there."""
     immutable = Path(os.environ["REFERENCE_IMMUTABLE"])
-    eras, digest, block = probe.work(immutable, plan["chunks"])
+    capture = probe.commitment(immutable, plan["chunks"])
     requests = probe.queries(info["tip"]["era"], plan["state"] == "full")
     answers = probe.ask(info["socket"], info["magic"], probe.N2C_VERSIONS[plan["network"]],
                         requests)
@@ -300,9 +352,10 @@ def observe(plan, info):
                if name in probe.STRICT and isinstance(value, str)]
     if missing:
         raise reference.Failure("the source did not answer " + "; ".join(missing))
-    return {"tip": info["tip"], "work": eras, "digest": digest, "block": block.hex(),
-            "answers": {name: value.hex() if isinstance(value, bytes) else f"!{value}"
-                        for name, value in answers.items()}}
+    return {"tip": info["tip"], **capture,
+            "answers": {name: value.hex() if isinstance(value, bytes) else value
+                        for name, value in answers.items() if not isinstance(value, str)},
+            "unavailable": {name: value for name, value in answers.items() if isinstance(value, str)}}
 
 
 def collect(plan_path):
@@ -313,28 +366,48 @@ def collect(plan_path):
     return 0
 
 
+def local_source(plan):
+    info = lab_ready()
+    if plan["served_chunks"] > plan["chunks"]:
+        target = json.loads((Path(plan["work"]) / "target.json").read_text())
+        # The peer serves more history than the measured segment.
+        for path in Path(os.environ["REFERENCE_IMMUTABLE"]).iterdir():
+            with path.open("rb") as stream:
+                while stream.read(1 << 20):
+                    pass
+    else:
+        target = observe(plan, info)
+    return info, target, source_process(info["socket"])
+
+
 class Lab:
     """The source peer of this run and what every candidate is compared with."""
 
-    def __init__(self, plan):
-        self.plan, self.info = plan, lab_ready()
+    def __init__(self, plan, source=None):
+        self.plan, self.remote = plan, source
+        if source is None:
+            self.info, target, self.source_pid = local_source(plan)
+            self.source_cpus = plan["source_cpus"]
+        else:
+            self.info, target = source.record["info"], source.record["target"]
+            self.info["port"] = SOURCE_PORT
+            self.source_cpus = source.record["cpus"]
+            plan["available_chunks"] = source.record["available_chunks"]
         self.magic = self.info["magic"]
         self.version = probe.N2C_VERSIONS[plan["network"]]
-        self.immutable = Path(os.environ["REFERENCE_IMMUTABLE"])
-        for path in self.immutable.iterdir():  # in the page cache for every run alike
-            path.read_bytes()
+        self.proof = target["proof"]
         self.headroom = plan["served_chunks"] > plan["chunks"]
-        target = (json.loads((Path(plan["work"]) / "target.json").read_text())
-                  if self.headroom else observe(plan, self.info))
         self.end = target["tip"]
         self.tip = (self.end["slot"], bytes.fromhex(self.end["hash"]))
         self.tip_block = bytes.fromhex(target["block"])
         self.work, self.digest = target["work"], target["digest"]
         self.blocks = sum(entry["blocks"] for entry in self.work.values())
         self.requests = probe.queries(self.end["era"], plan["state"] == "full")
-        self.answers = {name: value[1:] if value.startswith("!") else bytes.fromhex(value)
+        self.answers = {name: value if name == "UTxO" else bytes.fromhex(value)
                         for name, value in target["answers"].items()}
-        self.source_pid = source_process(self.info["socket"])
+        self.answers.update(target["unavailable"])
+        if self.answers.keys() != self.requests.keys():
+            raise reference.Failure("the reference and the candidates have different query sets")
         self.scopes = nodes.scopes_available()
         if not self.scopes:
             say("no user systemd scope: candidates run without a memory limit")
@@ -451,21 +524,26 @@ def verify(lab, node, run, record):
     answers = probe.ask(run / "node.socket", lab.magic, lab.version, lab.requests,
                         lab.tip if lab.headroom else None)
     checks["state"] = probe.compare(lab.answers, answers)
+    if isinstance(answers.get("UTxO"), dict):
+        checks["utxo"] = answers["UTxO"]
     checks["differences"] = {
-        name: {"source": lab.answers[name][:1024].hex(), "node": answers[name][:1024].hex()}
+        name: {"source": lab.answers[name], "node": answers[name]} if name == "UTxO" else
+              {"source": lab.answers[name][:1024].hex(), "node": answers[name][:1024].hex()}
         for name, result in checks["state"].items() if result == "different"}
     if problems := probe.state_problems(checks["state"], node):
         raise reference.Failure("the state differs from the source: " + "; ".join(problems))
     # Up to the end block: behind a longer source the candidate holds more.
-    headers, blocks = probe.serving_proof(lab.plan["port"], lab.magic, lab.immutable,
-                                          lab.plan["chunks"], lab.blocks)
+    headers, blocks = probe.check_commitment(lab.plan["port"], lab.magic, lab.proof, lab.blocks)
     checks["serving"] = {"chainsync_headers": headers, "blockfetch_blocks": blocks}
 
 
 def counters(lab):
-    """Cumulative (source CPU s, loopback bytes, busy s of the candidate's CPUs)."""
-    return (nodes.cpu_seconds(lab.source_pid), loopback_bytes(),
-            nodes.busy_seconds(lab.plan["cpus"]))
+    """Source work, streams, loopback bytes and busy time on the candidate cores."""
+    if lab.remote:
+        source = lab.remote.sample()
+    else:
+        source = (nodes.cpu_seconds(lab.source_pid), 0, nodes.busy_seconds(lab.source_cpus), 0)
+    return (*source, loopback_bytes(), nodes.busy_seconds(lab.plan["cpus"]))
 
 
 def stop_and_measure(lab, process, run, before):
@@ -473,13 +551,19 @@ def stop_and_measure(lab, process, run, before):
     during the same window."""
     out = process.usage()
     window = process.elapsed()
-    source, lo, busy = (after - start for after, start in zip(counters(lab), before))
-    process.kill()  # at once: behind a longer source it syncs on past the end block
+    process.kill()  # do not leave a candidate running for a remote counter round trip
+    source, relay, used, streams, lo, busy = (end - start for end, start in zip(counters(lab), before))
+    if lab.remote and not streams:
+        raise reference.Failure("a candidate reached the tip without a connection to the remote peer")
+    source_window = window * len(lab.source_cpus)
+    if lab.remote:
+        out.update(remote_sessions=streams, source_forward_cpu_s=round(relay, 3))
     foreign = max(0.0, busy - out["cpu_s"]) / window / len(lab.plan["cpus"])
     out.update(window_s=window, data_bytes=nodes.tree_bytes(run / "db"),
                log_bytes=(run / "node.log").stat().st_size, lo_bytes=lo,
                source_cpu_s=round(source, 3),
-               source_cpu_fraction=round(source / window / len(lab.plan["source_cpus"]), 3),
+               source_cpu_fraction=round((source + relay) / source_window, 3),
+               source_busy_fraction=round(used / source_window, 3),
                foreign_cpu_fraction=round(foreign, 3), load_average=os.getloadavg()[0])
     return out
 
@@ -513,6 +597,9 @@ def run_once(lab, node, sequence):
         verify(lab, node, run, record)
         process.check()
         record["stop"] = dict(zip(("status", "seconds"), process.stop()))
+        status = record["stop"]["status"]
+        if status not in (0, -signal.SIGINT):
+            raise reference.Failure(f"the node did not stop on SIGINT: exit status {status}")
         record["ok"] = True
     except Exception as error:  # a candidate's fault fails its run, not the benchmark
         record["failure"] = f"{type(error).__name__}: {error}"
@@ -528,8 +615,9 @@ def run_once(lab, node, sequence):
 
 def notes(lab):
     plan = lab.plan
-    out = ["the source peer and the candidates share the host, its disk and memory bandwidth; "
-           "the link is loopback without shaping",
+    placement = ("independent source host; one authenticated WireGuard path for all candidates"
+                 if lab.remote else "source and candidates share one host and disk; unshaped loopback")
+    out = [placement,
            f"source: {lab.info['node']}; the profile publishes node {plan['published_node']}",
            "work is counted from the frozen prefix: every node reached its tip; the nodes "
            "expose no comparable validation counters",
@@ -552,21 +640,25 @@ def save(document, path):
     part.replace(path)
 
 
-def inside(plan_path):
-    plan = json.loads(Path(plan_path).read_text())
-    lab = Lab(plan)
+def inside(plan, source=None):
+    lab = Lab(plan, source)
     document = {
         "schema": "marrow-sync-bench/1", "network": plan["network"], "chunks": plan["chunks"],
         "source": {"node": lab.info["node"], "tip": lab.end, "prefix_sha256": lab.digest,
                    "served_chunks": plan["served_chunks"], "served_tip": lab.info["tip"],
                    "available_chunks": plan["available_chunks"]},
         "work": lab.work, "host": plan["host"],
-        "limits": {"candidate_cpus": plan["cpus"], "source_cpus": plan["source_cpus"],
+        "limits": {"candidate_cpus": plan["cpus"], "source_cpus": lab.source_cpus,
+                   "harness_cpus": plan["source_cpus"], "link": "wireguard" if source else "loopback",
                    "memory_bytes": plan["memory"], "filesystem": plan["filesystem"],
                    "timeout_s": plan["timeout"], "stall_s": plan["stall"]},
         "tracing": plan["tracing"], "state_check": plan["state"], "nodes": plan["nodes"],
         "order": plan["order"], "runs": [], "notes": notes(lab),
     }
+    if "UTxO" in lab.answers:
+        document["source"]["utxo"] = lab.answers["UTxO"]
+    if source:
+        document["source"]["host"] = source.record["host"]
     planned = sum(map(len, plan["order"]))
     path = Path(plan["report"])
     try:
@@ -594,11 +686,21 @@ def inside(plan_path):
 
 def main(argv):
     try:
-        if argv[:1] in (["--inside"], ["--collect"]):
-            for number in reference.SIGNALS:
-                signal.signal(number, reference.interrupt)
-            return (inside if argv[0] == "--inside" else collect)(argv[1])
-        prepare(parse_args(argv))  # replaces this process with the reference lab
+        for number in reference.SIGNALS:
+            signal.signal(number, reference.interrupt)
+        if argv[:1] == ["--collect"]:
+            return collect(argv[1])
+        if argv[:1] == ["--inside"]:
+            return inside(json.loads(Path(argv[1]).read_bytes()))
+        if argv[:1] in (["--publisher"], ["--consumer"]):
+            import remote
+            plan = json.loads(Path(argv[1]).read_bytes())
+            if argv[0] == "--publisher":
+                return remote.publish(argv[2], plan, *local_source(plan))
+            reference.activate_loopback()
+            with remote.connect(argv[2], plan, SOURCE_PORT) as source:
+                return inside(plan, source)
+        return prepare(parse_args(argv))
     except reference.Stop as stop:
         return 128 + stop.signum
     except (reference.Failure, OSError, subprocess.SubprocessError, KeyError,

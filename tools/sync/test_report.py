@@ -74,6 +74,20 @@ class Gate(unittest.TestCase):
                          ("cardano-node", False))
         self.assertEqual(verdict["verdict"], "pass")
 
+    def test_source_cores_on_another_machine_require_a_real_session(self):
+        value = document(self.seconds)
+        value["limits"].update(link="wireguard", source_cpus=[0], harness_cpus=[1])
+        value["source"]["host"] = {"cpus": 2}
+        self.assertEqual(gate(value)["verdict"], "unproven")
+        for row in value["runs"]:
+            row["resources"]["remote_sessions"] = 1
+        self.assertEqual(gate(value)["verdict"], "pass")
+        value["runs"][0]["resources"]["source_busy_fraction"] = 0.99
+        self.assertEqual(gate(value)["verdict"], "unproven")
+        value["runs"][0]["resources"]["source_busy_fraction"] = 0.1
+        value["limits"]["harness_cpus"] = [0]
+        self.assertEqual(gate(value)["verdict"], "unproven")
+
     def test_unmatched_conditions_are_unproven(self):
         def busy(value):
             value["runs"][0]["resources"]["source_cpu_fraction"] = 0.95

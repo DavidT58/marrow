@@ -1,11 +1,12 @@
-"""What the harness asks a candidate over node-to-client and node-to-node, and the work
-that the frozen prefix holds."""
+"""What the harness asks a candidate over node-to-client and node-to-node, and the commitment
+to the frozen prefix that a candidate on another host is checked against."""
 
 import hashlib
 
 import minicbor
 import n2c
 import reference
+import utxo
 
 # The node-to-client version offered to the nodes of each network, as in tests/relay.py.
 N2C_VERSIONS = {"vector-mainnet": 20, "vector-testnet": 20, "prime-mainnet": 18,
@@ -39,21 +40,46 @@ def transactions(block):
     return count
 
 
-def work(immutable, chunks):
-    """(blocks, transactions and bytes by era; SHA-256 of the prefix files; tip block).
-    Reading every file also leaves the source's chunks in the page cache for all runs."""
-    eras, digest, tip = {}, hashlib.sha256(), b""
+def range_digest(blocks):
+    """(count, SHA-256) of the blocks in order, each preceded by its length."""
+    digest, count = hashlib.sha256(), 0
+    for block in blocks:
+        digest.update(len(block).to_bytes(8))
+        digest.update(block)
+        count += 1
+    return count, digest.hexdigest()
+
+
+def commitment(immutable, chunks):
+    """The prefix, ready for JSON: "work", blocks, transactions and bytes by era; "digest",
+    SHA-256 of its files; "block", its end block; and "proof" for check_commitment: the number
+    of blocks, SHA-256 over all header hashes in chain order and, for each range that
+    reference.compare_blocks fetches, [first point, last point, blocks, range_digest], a point
+    being [slot, header hash]. Reading every file also leaves the source's chunks in the page
+    cache for all runs."""
+    eras, files, headers, ranges, tip = {}, hashlib.sha256(), hashlib.sha256(), [], b""
     for chunk in range(chunks):
         for suffix in reference.SUFFIXES:
-            digest.update((immutable / f"{chunk:05}.{suffix}").read_bytes())
-        for _, block in reference.chunk_blocks(immutable, chunk):
+            files.update((immutable / f"{chunk:05}.{suffix}").read_bytes())
+        blocks = list(reference.chunk_blocks(immutable, chunk))
+        for (_, block_hash), block in blocks:
             entry = eras.setdefault(ERAS[block[1]],
                                     {"blocks": 0, "transactions": 0, "bytes": 0})
             entry["blocks"] += 1
             entry["transactions"] += transactions(block)
             entry["bytes"] += len(block)
+            headers.update(block_hash)
             tip = block
-    return eras, digest.hexdigest(), tip
+        # Both ends of the chunk, or all of a small one, as reference.compare_blocks does.
+        ends = ((blocks[:reference.SAMPLE], blocks[-reference.SAMPLE:])
+                if len(blocks) > 2 * reference.SAMPLE else (blocks,))
+        for part in filter(None, ends):
+            (first, first_hash), (last, last_hash) = part[0][0], part[-1][0]
+            ranges.append([[first, first_hash.hex()], [last, last_hash.hex()],
+                           *range_digest(block for _, block in part)])
+    count = sum(entry["blocks"] for entry in eras.values())
+    return {"work": eras, "digest": files.hexdigest(), "block": tip.hex(),
+            "proof": {"count": count, "headers": headers.hexdigest(), "ranges": ranges}}
 
 
 class Watcher:
@@ -114,13 +140,30 @@ def connect(path, magic, version, at):
     return client
 
 
+def output_commitment(answer):
+    """GetUTxOWhole can exceed the private link's entire manifest limit. Retain
+    both the exact encoding and the canonical result as digests, not the map.
+    The canonical digest is the same one reported by tools/state/utxo.py."""
+    if answer[:1] != b"\x81":
+        raise n2c.Bad("the UTxO query did not return a result in the measured era")
+    rows = utxo.from_cbor(memoryview(answer)[1:])
+    digest = hashlib.blake2b(digest_size=32)
+    for row in rows:
+        digest.update(f"{utxo.row_line(row)}\n".encode())
+    return {"outputs": len(rows), "rows_blake2b256": digest.hexdigest(),
+            "wire_sha256": hashlib.sha256(answer).hexdigest()}
+
+
 def ask(path, magic, version, requests, at=None):
-    """{name: answer bytes, or the reason why there is none}."""
+    """{name: answer bytes, UTxO commitment, or the reason why there is no result}."""
     answers, client = {}, None
     for name, request in requests.items():
         try:
             client = client or connect(path, magic, version, at)
-            answers[name] = client.query(request)
+            if name == "UTxO":
+                answers[name] = output_commitment(client.query(request))
+            else:
+                answers[name] = client.query(request)
         except (OSError, n2c.Bad) as error:
             answers[name] = str(error)
             if client:
@@ -148,6 +191,10 @@ def compare(expected, actual):
             results[name] = f"unavailable: {answer}"
         elif answer == stock:
             results[name] = "exact"
+        elif name == "UTxO":
+            same = (answer["outputs"] == stock["outputs"]
+                    and answer["rows_blake2b256"] == stock["rows_blake2b256"])
+            results[name] = "equivalent" if same else "different"
         else:  # another encoding of the same value, e.g. another map order
             ours, theirs = minicbor.value(answer), minicbor.value(stock)
             if name == "protocol parameters":  # Dingo writes the version as two fields
@@ -180,12 +227,13 @@ class Downstream(reference.Client):
         del self.pending[:end]
         return message
 
-    def follow(self, hashes, count):
-        """ChainSync from origin: every one of `count` headers, in the source order."""
+    def follow(self, count):
+        """ChainSync from origin through `count` blocks: SHA-256 over their header hashes in
+        order. Fails if the candidate does not roll forward through all of them."""
         self.send(2, b"\x82\x04\x81\x80")  # MsgFindIntersect [origin]
         if (reply := self.message())[:2] != b"\x83\x05":
             raise reference.Failure(f"ChainSync did not find origin: {reply.hex()}")
-        sent = 0
+        headers, sent = hashlib.sha256(), 0
         # MsgRequestNext: the first answer rolls back to origin, each later one forward.
         for received in range(count + 1):
             while sent < count + 1 and sent - received < PIPELINE:
@@ -196,8 +244,9 @@ class Downstream(reference.Client):
             if reply[:2] != expected:
                 raise reference.Failure(f"ChainSync answered {reply[:16].hex()} after "
                                         f"{received} of {count} headers")
-            if received and header_hash(reply) != next(hashes):
-                raise reference.Failure(f"header {received} differs from the source")
+            if received:
+                headers.update(header_hash(reply))
+        return headers.hexdigest()
 
 
 def header_hash(roll_forward):
@@ -209,19 +258,23 @@ def header_hash(roll_forward):
     return hashlib.blake2b(payload, digest_size=32).digest()
 
 
-def hashes(immutable, chunks):
-    for chunk in range(chunks):
-        for _, block_hash, _ in reference.index_entries(immutable, chunk):
-            yield block_hash
-
-
-def serving_proof(port, magic, immutable, chunks, count):
-    """Headers of the whole chain and the blocks at both ends of each chunk, from the
-    candidate, must be the source's. Returns (headers, blocks)."""
+def check_commitment(port, magic, proof, count):
+    """The candidate's `count` headers from origin and every committed range of blocks, byte
+    for byte, must be those of the proof of a commitment(). Returns (headers, blocks)."""
+    if proof["count"] != count:
+        raise reference.Failure(f"the commitment holds {proof['count']} blocks, not {count}")
     with Downstream(port, magic) as downstream:
-        downstream.follow(hashes(immutable, chunks), count)
+        if downstream.follow(count) != proof["headers"]:
+            raise reference.Failure(f"the {count} headers differ from the source")
+    blocks = 0
     with reference.Client(port, magic) as client:
-        blocks = reference.compare_blocks(client, immutable, chunks)
+        for first, last, length, digest in proof["ranges"]:
+            fetched = client.fetch((first[0], bytes.fromhex(first[1])),
+                                   (last[0], bytes.fromhex(last[1])))
+            if range_digest(fetched) != (length, digest):
+                raise reference.Failure(f"blocks from slot {first[0]} to {last[0]} differ "
+                                        "from the source")
+            blocks += length
     return count, blocks
 
 

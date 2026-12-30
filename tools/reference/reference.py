@@ -310,7 +310,8 @@ def public_prefix(root, name, chunks, stage):
     return folder.parent
 
 
-def inputs(root, manifest, node, profile, source, chunks, stage=False, profile_release=False):
+def inputs(root, manifest, node, profile, source, chunks, stage=False, profile_release=False,
+           *, tools_only=False):
     """Fetch and verify the node, the CLIs and the network files. This needs the network.
 
     "node" is the peer, "cli" the CLI for its socket (REFERENCE_CLI), "stock_cli" the CLI
@@ -340,7 +341,7 @@ def inputs(root, manifest, node, profile, source, chunks, stage=False, profile_r
         tools["release"] = pin["sha256"]
         tools["node_version"] = version
         files = profile_files(root, profile)
-    if source is None and name in CARDANO_NETWORKS:
+    if not tools_only and source is None and name in CARDANO_NETWORKS:
         source = public_prefix(root, name, chunks, stage)
     return tools, files, source
 
@@ -948,11 +949,18 @@ def stage(args, root, profile, tools, files, source):
         shutil.rmtree(run)
 
 
-def serve(args, root, profile, tools, files):
-    """Runs inside the private network namespace."""
+def activate_loopback():
+    """Bring up only the private loopback of a fresh network namespace."""
+    if {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise Failure("the lab requires an isolated network namespace")
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     # --keep-caps made the capabilities ambient for ip; the node and COMMAND get none.
     ctypes.CDLL(None).prctl(47, 4, 0, 0, 0)  # PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL
+
+
+def serve(args, root, profile, tools, files):
+    """Runs inside the private network namespace."""
+    activate_loopback()
 
     immutable = check_source(args.source, args.chunks, profile, files)
     tip = expected_tip(immutable, args.chunks)

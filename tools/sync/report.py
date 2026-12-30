@@ -80,10 +80,17 @@ def lab_gate(report):
     done = [run for run in runs if run["ok"]]
     most, aim = THRESHOLDS.get(report["network"], (1.0, None))
     reasons = []
-    if not balanced(report["order"], names):
-        reasons.append("the run order is not balanced: use --runs as a multiple of the "
+    if len(runs) != sum(map(len, report["order"])) or not balanced(report["order"], names):
+        reasons.append("the run order is incomplete or unbalanced: use --runs as a multiple of the "
                        "number of nodes")
-    if set(limits["candidate_cpus"]) & set(limits["source_cpus"]):
+    separated = limits.get("link") == "wireguard"
+    if separated:
+        if not report["source"].get("host") or any(
+                run["resources"].get("remote_sessions", 0) < 1 for run in done):
+            reasons.append("no proof of the independent source peer")
+        if set(limits["candidate_cpus"]) & set(limits["harness_cpus"]):
+            reasons.append("the test driver shares CPUs with the candidates")
+    elif set(limits["candidate_cpus"]) & set(limits["source_cpus"]):
         reasons.append("the candidates share CPUs with the source peer")
     if not all(run["resources"].get("memory_limit") for run in done):
         reasons.append("no memory limit: no user systemd scope")
@@ -92,7 +99,8 @@ def lab_gate(report):
                        "time on Vector mainnet); compare with --tracing quiet")
     if limits["filesystem"] in ("tmpfs", "ramfs"):
         reasons.append("the data volumes are in memory")
-    if any(run["resources"]["source_cpu_fraction"] > BUSY_SOURCE for run in done):
+    if any(max(run["resources"]["source_cpu_fraction"], run["resources"].get("source_busy_fraction", 0))
+           > BUSY_SOURCE for run in done):
         reasons.append("the source peer was busy: it may have limited a candidate")
     if foreign := max((run["resources"]["foreign_cpu_fraction"] for run in done), default=0):
         if foreign > FOREIGN_WORK:
@@ -148,7 +156,9 @@ def evaluate(report, planned):
     report["complete"] = len(runs) == planned and all(run["ok"] for run in runs)
     report["summary"] = {name: summarize(name, runs) for name in report["nodes"]}
     report["lab_gate"] = lab_gate(report)
-    report["release_gate"] = RELEASE_GATE
+    report["release_gate"] = (
+        "not awarded: check the pinned end block, validation work and release gates separately"
+        if report["limits"].get("link") == "wireguard" else RELEASE_GATE)
     return report
 
 
@@ -169,7 +179,7 @@ def render(report):
         f"{tip['slot']} block {tip['block']} ({tip['era']}), tracing {report['tracing']}",
         f"limits: candidate CPUs {limits['candidate_cpus']}, source CPUs "
         f"{limits['source_cpus']}, memory {limits['memory_bytes'] >> 30} GiB without swap, "
-        f"data on {limits['filesystem']}, loopback unshaped",
+        f"data on {limits['filesystem']}, {limits.get('link', 'loopback')} unshaped",
         "work by era: " + ", ".join(
             f"{era} {entry['blocks']} blocks {entry['transactions']} transactions"
             for era, entry in report["work"].items()),

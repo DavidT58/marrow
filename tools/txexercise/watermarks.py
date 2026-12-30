@@ -10,10 +10,9 @@ above 10800 is not admitted. A transaction is charged the CBOR it was submitted 
 CBOR of each output it produces. Metadata pads each payment to an exact charge, so the checks
 stand on the thresholds to the byte. The stock cardano-cli builds and signs the payments from one
 confirmed fan-out. Stock producers make blocks, but every TxSubmission2 path between them and the
-relay is held until the end, so none of the relay's transactions reaches a block before that. A
-relay also serves its pool over the producers' own connections (duplex), as Dingo does. A payment
-that does not fit gets no verdict on its content: the relay leaves it waiting, as it does when
-the pool is full, ends the session, or, as Dingo does, answers MsgRejectTx with a bare text.
+relay is held until the end, so none of the relay's transactions reaches a block before that.
+A payment over the rejection watermark must get Dingo's immediate infrastructure refusal, not
+a ledger failure or a wait for a block.
 
 The lab stops at the first failed check: each step starts from the pool that the one before left.
 stdout and exit status as those of run.py.
@@ -35,7 +34,9 @@ EVICTION, REJECTION = 0.5, 0.9
 EVICT_ABOVE, REFUSE_ABOVE = int(CAPACITY * EVICTION), int(CAPACITY * REJECTION)  # 6000, 10800
 SETTINGS = run.DINGO_SETTINGS.format(capacity=CAPACITY) + (
     f"      evictionWatermark: {EVICTION}\n      rejectionWatermark: {REJECTION}\n")
-WAITED = 3  # seconds without an answer: the relay leaves the submission waiting
+WAITED = 3  # seconds allowed for a pressure reply
+# Raw CBOR reason from Dingo v0.103.3, without the MsgRejectTx envelope.
+UNAVAILABLE = b"\x78\x28local transaction submission unavailable"
 BURIED = 4  # blocks over the fan-out: deeper than the short forks of this network
 INBOUND = 4700  # the taps on the producers' own connections to the relay
 
@@ -57,8 +58,9 @@ class Inbound(tap.Tap):
 
 def padding(size):
     """Metadata strings whose CBOR array takes exactly `size` bytes, from 27 on."""
-    for count in range(254):
-        last = size - (1 if count < 23 else 2) - 40 * count - 2  # the array, `count` full strings
+    for count in range(1 + size // 40):
+        head = 1 if count < 23 else 2 if count < 255 else 3
+        last = size - head - 40 * count - 2
         if 24 <= last <= 64:  # a string header of two bytes
             return ["p" * 38] * count + ["p" * last]
     raise ValueError(f"no metadata of {size} bytes")
@@ -161,9 +163,7 @@ class Watermarks(run.Exercise):
         return tx
 
     def offer(self, tx, wait=30):
-        """What the relay does with `tx` of a local client, and its answer: "accepted",
-        "refused" with the ledger's verdict, or "no verdict" (no answer within `wait` seconds, the
-        session ends, or MsgRejectTx carries only a text). The client then goes away."""
+        """What the relay does with a payment, including a Dingo capacity refusal."""
         with self.submission("relay") as session:
             session.submit(tx.cbor)
             try:
@@ -171,11 +171,11 @@ class Watermarks(run.Exercise):
             except ConnectionError:
                 answer = None
         if answer is None:
-            return "no verdict", None
+            return "no answer", None
         if answer[0]:
             outcome = "accepted"
         else:
-            outcome = "no verdict" if isinstance(peers.decode(answer[1])[0], str) else "refused"
+            outcome = "unavailable" if answer[1] == UNAVAILABLE else "refused"
         return outcome, run.described(answer)
 
     def admit(self, *txs):
@@ -221,7 +221,11 @@ class Watermarks(run.Exercise):
         y = payment("y", out[3], REFUSE_ABOVE + 1 - charged(full))
         outcome, answer = self.offer(y, WAITED)
         self.expect("a payment one byte over the rejection watermark is not admitted and evicts "
-                    "nothing", full, outcome == "no verdict", outcome=outcome, answer=answer)
+                    "nothing", full, outcome == "unavailable", outcome=outcome, answer=answer)
+        bigger = payment("larger than the rejection limit alone", out[3], REFUSE_ABOVE + 1)
+        outcome, answer = self.offer(bigger, WAITED)
+        self.expect("a payment above the standalone limit gets the same answer", full,
+                    outcome == "unavailable", outcome=outcome, answer=answer)
 
         # z needs the pool at 4000 bytes or less: a and b, the oldest, go, and with a its
         # descendants d and e. b goes although a, d and e alone would free enough; c and its child
@@ -253,7 +257,7 @@ class Watermarks(run.Exercise):
         y1 = payment("y1", out[5], REFUSE_ABOVE + 1 - charged(after))
         outcome, answer = self.offer(y1, WAITED)
         self.expect("one byte over the rejection watermark is not admitted, though eviction would "
-                    "make room", after, outcome == "no verdict", outcome=outcome, answer=answer)
+                    "make room", after, outcome == "unavailable", outcome=outcome, answer=answer)
         w = payment("w", out[6], REFUSE_ABOVE - charged(after))
         self.admit(w)
         self.expect("a payment up to the rejection watermark, larger than the eviction watermark, "
@@ -270,7 +274,7 @@ class Watermarks(run.Exercise):
         self.expect("one byte over the eviction watermark evicts the oldest only", [h, i])
         self.admit(j)
         self.expect("usage back at the eviction watermark keeps all", [h, i, j])
-        self.delivery([h, i, j], [a, b, c, x, d, e, f, y, z, y1, w, g])
+        self.delivery([h, i, j], [a, b, c, x, d, e, f, y, bigger, z, y1, w, g])
 
     def delivery(self, survivors, others):
         """The producers, held back until now, learn of exactly the survivors, oldest first, and
@@ -281,7 +285,7 @@ class Watermarks(run.Exercise):
         for link in links:
             link.release()
         ids = [tx.id for tx in survivors]
-        self.included(ids, 120)  # a producer first asks a new peer after about 60 s
+        self.included(ids, 120, resubmit=False)  # the producers must receive them from the relay
         self.until("an empty pool", lambda: self.pool("relay")[1][1:] == (0, 0), 15)
         told = [list(dict.fromkeys(tx for _, tx in link.announced())) for link in links]
         sent = {tx for link in links for _, tx in link.delivered()}

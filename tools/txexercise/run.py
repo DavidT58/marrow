@@ -426,9 +426,9 @@ class Exercise(cluster.Cluster):
     def resubmit(self, missing):
         """A producer drops a transaction whose block a fork removed, and a relay announces it
         only once in a session. Give the producers, parents first, those that the relay already
-        sent them. Marrow must still hold them: it takes back what a fork of its own removed.
-        A stock relay does not, so it gets those again too."""
-        pending, stock = set(self.pool("relay")[2]), self.args.relay == "stock"
+        sent them. Only the Dingo launch restores a transaction from its own lost branch.
+        The stock relay and Marrow in run mode need the submission again."""
+        pending, stock = set(self.pool("relay")[2]), self.args.mode == "run"
         sent = {tx for p in self.producers for _, tx in self.taps[f"relay>{p}"].delivered()}
         for tx_id in missing:
             if tx_id not in sent or (tx_id not in pending and not stock):

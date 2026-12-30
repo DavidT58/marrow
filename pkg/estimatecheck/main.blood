@@ -1,0 +1,177 @@
+namespace estimatecheck
+
+priv const USAGE: str = "usage: estimatecheck IMMUTABLE_DIR NETWORK RECORD..."
+
+priv const MANIFEST: str = "fixtures/profiles/manifest.json"
+
+// The parts of a record of fixtures/estimate that the replay needs.
+@derive(std.Json)
+priv struct Record {
+    era: u8
+    tip: Tip
+    tx: str
+}
+
+@derive(std.Json)
+priv struct Tip { slot: u64, hash: str }
+
+priv struct Target { name: str, record: Record }
+
+/// The state at a record's slot is not on the block that the record names.
+pub struct Diverged { pub detail: str }
+
+/// The proof executable of `ledger.State.estimate`. It replays the closed ImmutableDB of NETWORK
+/// from genesis with the ledger and, at the tip of each RECORD (fixtures/estimate), writes one JSON
+/// line: the conditions that the committed state gives the record's transaction and the estimate of
+/// that transaction. tools/estimate/compare.py compares the lines with the stock answers. Run from
+/// the repository root; the genesis files come from the profile cache.
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails {
+        std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, immutable.Error,
+        ledger.Error, headers.NativeFault, cbor.Error, Diverged,
+    }
+{
+    let args = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    provide { headers.Native, plutus.Native, std.tasks.PoolTasks } { replay(args)? }
+    0
+}
+
+priv fn replay(args: Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, headers.Native, plutus.Native, std.tasks.Tasks }
+    fails {
+        std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, immutable.Error,
+        ledger.Error, headers.NativeFault, cbor.Error, Diverged,
+    }
+{
+    let targets: Vec<Target> = []
+    for i in 2..args.len() {
+        let record = std.json.decode_bytes<Record>(std.sys.Fs.read(args[i])?)?
+        targets.push(Target { name: args[i].clone(), record })
+    }
+    targets.sort_by { a, b => std.Ord.cmp(a.record.tip.slot, b.record.tip.slot) }
+    let network = args[1].clone()
+    let manifest = profiles.load(std.sys.Fs.read_text(MANIFEST)?)?
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let launch = genesis.load(manifest, "$cache/profiles/$network/configuration.yaml", .Some(network.clone()))?
+    let state = ledger.start(launch, manifest.profiles[launch.profile], [7; 16])?
+    let store = immutable.Store.open(args[0], immutable.Options { chunk_slots: launch.parameters.byron.per_epoch })?
+
+    let next: u64 = 0
+    for n in 0..store.len() {
+        if next == targets.len() { return }
+        let chunk = store.chunk(n)?
+        let i: u64 = 0
+        while i < chunk.len() && next < targets.len() {
+            let tip = targets[next].record.tip.slot
+            if chunk.entry(i).slot > tip {
+                report(state, targets[next])?
+                next += 1
+                continue
+            }
+            let end = i + 1
+            while end < chunk.len() && chunk.entry(end).slot <= tip { end += 1 }
+            apply_range(mut state, chunk, i, end)?
+            i = end
+        }
+    }
+    while next < targets.len() {
+        report(state, targets[next])?
+        next += 1
+    }
+}
+
+// Blocks `from` to `to` of `chunk`. As `marrow replay`, it checks header proofs in parallel.
+priv fn apply_range(mut s: ledger.State, chunk: immutable.Chunk, from: u64, to: u64)
+    needs { headers.Native, plutus.Native, std.tasks.Tasks } fails { ledger.Error, headers.NativeFault }
+{
+    let i = from
+    while i < to {
+        if to - i < 8 || !s.can_prepare(chunk.entry(i).slot) || std.tasks.Tasks.width() < 2 {
+            let _ = s.apply(chunk.block(i))?
+            i += 1
+            continue
+        }
+        let proofs = prepare(s, chunk, i, std.num.min(2048, to - i))
+        for proof in proofs {
+            let _ = s.apply_prepared(chunk.block(i), proof)?
+            i += 1
+        }
+    }
+}
+
+priv fn prepare(s: ledger.State, chunk: immutable.Chunk, first: u64, count: u64) -> Vec<forecast.Prepared>
+    needs { std.tasks.Tasks, headers.Native }
+{
+    std.tasks.for_n_bounded(count, 16, { n => s.prepare(chunk.header(first + n)) })
+}
+
+priv fn report(s: ledger.State, target: Target)
+    needs { std.sys.Stdio, headers.Native, plutus.Native }
+    fails { std.sys.IoError, std.Malformed, ledger.Error, headers.NativeFault, cbor.Error, Diverged }
+{
+    let record = target.record
+    let reached = match s.point().point {
+        .Origin => "",
+        .At { hash, .. } => std.enc.hex_32(hash),
+    }
+    if reached != record.tip.hash {
+        fail Diverged { detail: "${target.name}: the state is at $reached, not at ${record.tip.hash}" }
+    }
+    let c = ledger.Conditions.of(record.era, s.protocol.current, s.gov.params())?
+    let version = s.protocol.current.protocol_version
+    let models: Vec<str> = []
+    if c.models.v1 is .Some(values) { models.push("\"PlutusV1\":${numbers(values)}") }
+    if c.models.v2 is .Some(values) { models.push("\"PlutusV2\":${numbers(values)}") }
+    if c.models.v3 is .Some(values) { models.push("\"PlutusV3\":${numbers(values)}") }
+    let line = "{\"record\":${std.json.encode(target.name)},\"protocol_version\":[${version.major},${version.minor}],\"max_tx_units\":[${c.max_units.memory},${c.max_units.cpu}],\"cost_models\":{${std.text.join(models, ",")}}"
+
+    let raw = std.enc.hex_decode_vec(record.tx)?
+    let tx = txenvelope.parse(record.era, .Required, raw)?
+    let costs = s.estimate(tx)?
+    let measured: Vec<str> = []
+    let failed: Vec<str> = []
+    for i in 0..costs.len() {
+        let e = costs[i]
+        let pointer = "\"validator\":{\"purpose\":\"${purpose_name(e.purpose)}\",\"index\":${e.index}}"
+        match e.cost {
+            .Units(u) => measured.push("{$pointer,\"budget\":{\"memory\":${u.memory},\"cpu\":${u.cpu}}}"),
+            .Failed(f) => failed.push("{$pointer,\"kind\":\"${kind_name(f)}\"}"),
+        }
+    }
+    line.push(",\"result\":[${std.text.join(measured, ",")}],\"failed\":[${std.text.join(failed, ",")}]}\n")
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn numbers(values: [i64]) -> str {
+    let found: Vec<str> = []
+    for value in values { found.push("$value") }
+    "[${std.text.join(found, ",")}]"
+}
+
+priv fn purpose_name(purpose: u8) -> str {
+    match purpose {
+        0 => "spend",
+        1 => "mint",
+        2 => "publish",
+        3 => "withdraw",
+        4 => "vote",
+        5 => "propose",
+        _ => "$purpose",
+    }
+}
+
+priv fn kind_name(f: ledger.Failure) -> str {
+    match f {
+        .UnknownPointer => "UnknownPointer",
+        .MissingScript => "MissingScript",
+        .NoCostModel => "NoCostModel",
+        .Context { .. } => "Context",
+        .ScriptFailure => "ScriptFailure",
+        .BudgetExceeded => "BudgetExceeded",
+    }
+}

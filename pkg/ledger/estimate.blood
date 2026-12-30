@@ -1,0 +1,250 @@
+// Script cost estimation, as `evalTxExUnitsWithLogs` of cardano-ledger
+// (eras/alonzo/impl Plutus/Evaluate.hs) measures it for cardano-cli and Ogmios: each redeemer's
+// script runs on the arguments that the ledger derives from the whole transaction, with the cost
+// model of its language and `maxTxExecutionUnits` as its budget. It reads the ledger and changes
+// nothing, and it is not validation: signatures, fees, the declared budgets and every other rule
+// of a block are out of scope.
+namespace ledger
+
+/// Why a redeemer has no cost, as `TransactionScriptFailure` of cardano-ledger names it.
+@derive(Eq, Show)
+pub enum Failure {
+    /// `RedeemerPointsToUnknownScriptHash`: the body has no script purpose at the pointer.
+    UnknownPointer
+    /// `MissingScript`: no witness or reference script gives a Plutus script for the purpose.
+    MissingScript
+    /// `NoCostModelInLedgerState`: the parameters have no model of the language.
+    NoCostModel
+    /// `ContextError`: the ledger cannot show the transaction to a script of this language.
+    Context { reason: str }
+    /// `ValidationFailure`: the script fails on its arguments.
+    ScriptFailure
+    /// `ValidationFailure` out of budget: the script needs more than `maxTxExecutionUnits`.
+    BudgetExceeded
+}
+
+@derive(Eq, Show)
+pub enum Cost {
+    /// What the script uses.
+    Units(plutus.ExUnits)
+    Failed(Failure)
+}
+
+/// The cost of one redeemer of the witness set.
+@derive(Eq, Show)
+pub struct Estimate {
+    /// [[purposes.SPEND]] to [[purposes.PROPOSAL]].
+    pub purpose: u8
+    pub index: u32
+    pub cost: Cost
+}
+
+/// The protocol parameters that price a transaction.
+pub struct Conditions {
+    /// The block kind of the era of the transaction: 5 Alonzo, 6 Babbage, 7 Conway.
+    pub era: u8
+    pub protocol_major: u32
+    pub models: integrity.CostModels
+    /// `maxTxExecutionUnits`, the budget of each script of an estimate.
+    pub max_units: plutus.ExUnits
+}
+
+/// The conditions of the protocol parameters `protocol` and, for Plutus V3, of `conway`, in the
+/// era of the block kind `era`. It fails before Alonzo, which has no scripts.
+pub fn Conditions.of(era: u8, protocol: updates.Params, conway: govstate.Params) -> Conditions from { protocol, conway }
+    fails { Error }
+{
+    if era >= blocks.ALONZO && protocol.scripts is .Some(scripts) {
+        return Conditions {
+            era,
+            protocol_major: protocol.protocol_version.major.to_u32(),
+            models: cost_models(protocol, conway),
+            max_units: plutus.ExUnits {
+                memory: scripts.max_tx_units.memory.to_i64(), cpu: scripts.max_tx_units.steps.to_i64(),
+            },
+        }
+    }
+    fail .Unsupported { feature: "script costs before Alonzo" }
+}
+
+/// One output that a transaction spends or reads.
+@derive(Copy)
+pub struct Resolved {
+    pub input: transaction.Input
+    /// The block kind whose decoder reads `output`: that of the block that made it.
+    pub kind: u8
+    pub output: [u8]
+}
+
+/// The cost of each redeemer of `tx`, in (purpose, index) order. `resolved` holds the outputs of
+/// the spending and reference inputs, in any order, and can hold others; `time` is the era history
+/// at the point of those outputs. As for the ledger, an input without an output needs no script,
+/// and no script that runs then has a context. A transaction that does not decode is `Refused`.
+pub fn estimate(c: Conditions, time: eras.Timeline, tx: txseq.Tx, resolved: [Resolved]) -> Vec<Estimate>
+    needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault }
+{
+    price_redeemers(c, time, tx, estimate_body(c.era, tx.body)?, resolved)?
+}
+
+/// [[estimate]] at the committed tip of this branch: its UTxO, protocol parameters and era
+/// history. A state with pending transactions is refused, so that no mempool output counts.
+pub fn State.estimate(s: State, tx: txseq.Tx) -> Vec<Estimate>
+    needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault }
+{
+    if s.has_pending() { fail Error.Internal { reason: "an estimate needs the committed ledger" } }
+    let c = Conditions.of(s.protocol.era, s.protocol.current, s.gov.params())?
+    let body = estimate_body(c.era, tx.body)?
+    let resolved: Vec<Resolved> = []
+    committed(s.coins, body.inputs, mut resolved)?
+    committed(s.coins, body.reference_inputs, mut resolved)?
+    price_redeemers(c, s.time, tx, body, resolved)?
+}
+
+// Adds the outputs of those of `keys` that the UTxO holds.
+priv fn committed(coins: utxo.Utxo, keys: [transaction.Input], mut resolved: Vec<Resolved>) fails { Error } {
+    for key in keys {
+        if !coins.contains(key) { continue }
+        let cell = coins.lookup(key) catch { e => fail Error.Internal { reason: "UTxO: $e" } }
+        resolved.push(Resolved { input: key, kind: cell.kind, output: cell.bytes() })
+    }
+}
+
+priv fn estimate_body(era: u8, data: [u8]) -> transaction.Body fails { Error } {
+    transaction.parse_body(era, data) catch { cbor.Error { at, fault } => fail malformed(at, fault) }
+}
+
+priv fn resolution(resolved: [Resolved], key: transaction.Input) -> Option<u64> {
+    for i in 0..resolved.len() {
+        if resolved[i].input == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn given_output(given: Resolved) -> outputs.Output from { given } fails { Error } {
+    outputs.parse(given.kind, given.output) catch {
+        cbor.Error { at, fault } => fail .Refused {
+            rule: "output", detail: "${std.enc.hex_32(given.input.id)}#${given.input.index}: $fault at byte $at",
+        },
+    }
+}
+
+priv fn price_redeemers(c: Conditions, time: eras.Timeline, tx: txseq.Tx, body: transaction.Body,
+    resolved: [Resolved]) -> Vec<Estimate>
+    needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault }
+{
+    // `owners` follows `body.inputs`, with `.None` for an input without an output.
+    let owners = Vec.with_capacity<Option<authorise.Resolved>>(body.inputs.len())
+    let spent: Vec<outputs.Output> = []
+    let refs: Vec<outputs.Output> = []
+    let unknown: Option<transaction.Input> = .None
+    for key in body.inputs {
+        let .Some(at) = resolution(resolved, key) else {
+            owners.push(.None)
+            if unknown.is_none() { unknown = .Some(key) }
+            continue
+        }
+        let output = given_output(resolved[at])?
+        owners.push(.Some(authorise.Resolved { kind: resolved[at].kind, address: output.address, datum: output.datum }))
+        spent.push(output)
+    }
+    for key in body.reference_inputs {
+        let .Some(at) = resolution(resolved, key) else {
+            if unknown.is_none() { unknown = .Some(key) }
+            continue
+        }
+        refs.push(given_output(resolved[at])?)
+    }
+    let w = witnesses.parse(body.kind, tx.witnesses) catch { cbor.Error { at, fault } => fail malformed(at, fault) }
+    let needed = authorise.script_needs(body, tx.body, owners) catch {
+        cbor.Error { at, fault } => fail malformed(at, fault),
+        e => fail Error.Refused { rule: "address", detail: "$e" },
+    }
+    let targets = purposes.targets(w, spent, refs, needed)?
+    let id: [u8; 32] = [0; 32]
+    headers.blake2b(tx.body, mut id)?
+    let costs = Vec.with_capacity<Cost>(targets.len())
+    for i in 0..targets.len() {
+        costs.push(match targets[i] {
+            .NoPurpose => .Failed(.UnknownPointer),
+            _ => .Failed(.MissingScript),
+        })
+    }
+    // The ledger builds the context of each language once, for all its scripts, and a language
+    // whose context fails leaves the others as they are.
+    let languages: [u8; 3] = [1, 2, 3]
+    for language in languages {
+        let at: Vec<u64> = []
+        let runs: Vec<purposes.Run> = []
+        for i in 0..targets.len() {
+            if targets[i] is .Plutus(run) && run.language == language {
+                at.push(i)
+                runs.push(run)
+            }
+        }
+        if runs.is_empty() { continue }
+        let model = match language { 1 => c.models.v1, 2 => c.models.v2, _ => c.models.v3 }
+        if model is .None {
+            for i in at { costs[i] = .Failed(.NoCostModel) }
+            continue
+        }
+        // `TranslationLogicMissingInput`: every context holds all the inputs.
+        if unknown is .Some(input) {
+            let reason = "unknown input ${std.enc.hex_32(input.id)}#${input.index}"
+            for i in at { costs[i] = .Failed(.Context { reason: reason.clone() }) }
+            continue
+        }
+        match translate_runs(c, time, tx, body, id, w, spent, refs, runs)? {
+            .Arguments(arguments) => {
+                for k in 0..at.len() { costs[at[k]] = price(c, runs[k], arguments[k])? }
+            },
+            .Untranslatable { reason } => {
+                for i in at { costs[i] = .Failed(.Context { reason: reason.clone() }) }
+            },
+        }
+    }
+    let found = Vec.with_capacity<Estimate>(costs.len())
+    for i in 0..costs.len() {
+        found.push(Estimate { purpose: w.redeemers[i].purpose, index: w.redeemers[i].index, cost: costs[i].clone() })
+    }
+    found
+}
+
+// The script arguments of the runs of one language, or why the ledger cannot build them.
+priv enum Translation {
+    Arguments(Vec<Vec<Vec<u8>>>)
+    Untranslatable { reason: str }
+}
+
+priv fn translate_runs(c: Conditions, time: eras.Timeline, tx: txseq.Tx, body: transaction.Body, id: [u8; 32],
+    w: witnesses.Witnesses, spent: [outputs.Output], refs: [outputs.Output], runs: Vec<purposes.Run>)
+    -> Translation needs { headers.Native } fails { Error, headers.NativeFault }
+{
+    let arguments = script_arguments(time, tx, body, id, w, spent, refs, runs, c.protocol_major) catch {
+        cbor.Error { at, fault } => fail malformed(at, fault),
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        Error.Refused { detail, .. } => return .Untranslatable { reason: detail },
+        e => fail e,
+    }
+    .Arguments(arguments)
+}
+
+priv fn price(c: Conditions, run: purposes.Run, args: [Vec<u8>]) -> Cost needs { plutus.Native } fails { Error } {
+    let .Some(lang) = plutus.Language.from_tag(run.language.to_u32()) else {
+        fail .Internal { reason: "Plutus V${run.language}" }
+    }
+    // A program that the ledger cannot read makes the script fail.
+    if plutus.flat_program(lang, run.script) is .None { return .Failed(.ScriptFailure) }
+    let outcome = evaluate_run(run, args, c.protocol_major, c.models, c.max_units, EVALUATION_MS) catch {
+        e => {
+            if plutus.well_formed(lang, c.protocol_major.to_u64(), run.script) is .Malformed {
+                return .Failed(.ScriptFailure)
+            }
+            fail e
+        },
+    }
+    match outcome.status {
+        .Valid => .Units(outcome.used),
+        .BudgetExhausted => .Failed(.BudgetExceeded),
+        _ => .Failed(.ScriptFailure),
+    }
+}

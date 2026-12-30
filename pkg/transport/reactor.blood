@@ -197,9 +197,18 @@ pub fn Reactor.open(limits: Limits) -> Reactor
 pub fn Reactor.listen_tcp(mut r: Reactor, addr: std.sys.SocketAddr) -> u16
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
 {
-    let index: u64 = r.listeners.len_linear()
-    r.add_listener(std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })?)?
-    std.sys.Net.local_port(r.listeners[index])?
+    let fd: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })?
+    let found: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(fd)
+    match found {
+        .Ok(port) => {
+            r.add_listener(move fd)?
+            port
+        },
+        .Err(e) => {
+            r.discard(move fd)
+            fail e
+        },
+    }
 }
 
 /// Claims `path` and listens on it with permission bits `mode`. See [[UnixClaim.listen]].
@@ -208,8 +217,13 @@ pub fn Reactor.listen_unix(mut r: Reactor, path: str, mode: u32)
     fails { std.sys.IoError, ClaimError }
 {
     let (claim, fd) = UnixClaim.listen(path, 128, mode)?
+    if (try r.add_listener(move fd)) is .Err(e) {
+        if !claim.release() {
+            r.cleanup_failures += 1
+        }
+        fail e
+    }
     r.claims.push_linear(move claim)
-    r.add_listener(move fd)?
 }
 
 /// Takes over a connected stream socket, such as an outbound dial, and answers its id.
@@ -228,11 +242,23 @@ pub fn Reactor.adopt(mut r: Reactor, move fd: std.os.Fd) -> u64
 pub fn Reactor.send(mut r: Reactor, conn: u64, bytes: [u8]) -> bool
     needs { std.sys.Poll } fails { std.sys.IoError }
 {
+    r.send_with(conn) { mut tx => tx.push_bytes(bytes) }?
+}
+
+/// Lets `fill` write output of `conn` in place, without a copy, under the rules of
+/// [[Reactor.send]]. `fill` only appends. `false`, and no call of `fill`, when the reactor does not
+/// [[Reactor.admits]] `conn`.
+pub fn Reactor.send_with(mut r: Reactor, conn: u64, fill: (mut std.bytes.Bytes) -> ()) -> bool
+    needs { std.sys.Poll } fails { std.sys.IoError }
+{
     if !r.admits(conn) {
         return false
     }
     let slot: u64 = conn & SLOT
-    r.peers[slot].tx.push_bytes(bytes)
+    let queued: u64 = r.peers[slot].tx.len()
+    fill(mut r.peers[slot].tx)
+    // A shorter queue would lose bytes that are not sent yet.
+    assert r.peers[slot].tx.len() >= queued
     r.stats.peak_out = std.num.max(r.stats.peak_out, r.peers[slot].pending())
     r.watch(slot)?
     true
@@ -243,6 +269,14 @@ pub fn Reactor.send(mut r: Reactor, conn: u64, bytes: [u8]) -> bool
 pub fn Reactor.admits(r: Reactor, conn: u64) -> bool {
     let slot: u64 = conn & SLOT
     r.holds(conn) && r.peers[slot].closing is .None && r.peers[slot].pending() < r.limits.out_high
+}
+
+/// Output bytes of `conn` that are not written to its socket yet. `0` when it is gone.
+pub fn Reactor.pending(r: Reactor, conn: u64) -> u64 {
+    if !r.holds(conn) {
+        return 0
+    }
+    r.peers[conn & SLOT].pending()
 }
 
 /// Closes `conn` now and discards what is pending. `false` when it is already gone.
@@ -409,21 +443,30 @@ priv fn Reactor.holds(r: Reactor, id: u64) -> bool {
     slot < r.peers.len() && r.peers[slot].id == id && r.fds[slot] is .Some(_)
 }
 
-/// Keeps `fd` from here on: shutdown closes it even when registration fails.
+/// Watches `fd` and keeps it. On a failure `fd` is closed and not counted, so the listener indices
+/// stay those of the successful listen calls.
 priv fn Reactor.add_listener(mut r: Reactor, move fd: std.os.Fd)
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
 {
     let index: u64 = r.listeners.len_linear()
-    r.listeners.push_linear(move fd)
-    std.sys.Net.set_nonblocking(r.listeners[index], true)?
-    if r.full_at is .None {
-        r.watch_listener(index)?
+    let ready: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        if r.full_at is .None {
+            register_listener(mut r.poller, fd, index)?
+        }
     }
+    if ready is .Err(e) {
+        r.discard(move fd)
+        fail e
+    }
+    r.listeners.push_linear(move fd)
 }
 
-priv fn Reactor.watch_listener(mut r: Reactor, index: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+priv fn register_listener(mut poller: std.sys.Poller, fd: std.os.Fd, index: u64)
+    needs { std.sys.Poll } fails { std.sys.IoError }
+{
     let token = std.sys.Token { raw: LISTENER | index }
-    std.sys.Poll.register_fd(mut r.poller, r.listeners[index].borrow(), token, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable))?
 }
 
 priv fn Reactor.stop_accept(mut r: Reactor) needs { std.sys.Poll } fails { std.sys.IoError } {
@@ -435,7 +478,7 @@ priv fn Reactor.stop_accept(mut r: Reactor) needs { std.sys.Poll } fails { std.s
 
 priv fn Reactor.resume_accept(mut r: Reactor) needs { std.sys.Poll } fails { std.sys.IoError } {
     for i in 0..r.listeners.len_linear() {
-        r.watch_listener(i)?
+        register_listener(mut r.poller, r.listeners[i], i)?
     }
     r.full_at = .None
 }

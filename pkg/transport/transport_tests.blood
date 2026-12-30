@@ -621,3 +621,109 @@ test "finish sends what is queued, reads nothing more and closes" {
         let _ = r.shutdown(0, mut events)
     }
 }
+
+@timeout(ms: 20000)
+test "send_with writes in place only for an open connection that admits output" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "mt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = tmp.join("s")?
+        let events: Vec<Event> = []
+        let r = Reactor.open(Limits { out_high: 8_192, out_low: 1_024 })?
+        errdefer { let _ = r.shutdown(0, mut events) }
+        r.listen_unix(path, 384)?
+        let client = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move client)
+        let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+        while accepted(events).is_empty() {
+            assert std.perf.now_ns() < deadline
+            echo_turn(mut r, mut events)?
+        }
+        let id: u64 = accepted(events)[0]
+
+        let calls: u64 = 0
+        // An empty write queues nothing.
+        assert r.send_with(id, { mut _tx => calls += 1 })?
+        assert r.send_with(id, { mut tx => tx.push_bytes(b"ab") })?
+        // Past `out_high` with one write, then no more calls.
+        assert r.send_with(id, { mut tx =>
+            for _ in 0..8_192u64 {
+                tx.push_byte(7)
+            }
+        })?
+        assert !r.send_with(id, { mut _tx => calls += 1 })? && !r.admits(id)
+        assert !r.send_with(id + 1, { mut _tx => calls += 1 })?
+        assert r.pending(id) == 8_194 && r.pending(id + 1) == 0
+
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        while got.len() < 8_194 {
+            assert std.perf.now_ns() < deadline
+            echo_turn(mut r, mut events)?
+            assert pull(client, mut got)?
+        }
+        assert got.view_of()[..2].eq(b"ab") && got.byte(2) == 7 && got.byte(8_193) == 7
+        assert r.pending(id) == 0
+
+        // A closed connection, even after its slot is taken again.
+        assert r.drop_conn(id, mut events)
+        let other = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move other)
+        while accepted(events).len() < 2 {
+            assert std.perf.now_ns() < deadline
+            echo_turn(mut r, mut events)?
+        }
+        assert !r.send_with(id, { mut _tx => calls += 1 })?
+        assert calls == 1
+        let _ = r.shutdown(0, mut events)
+    }
+}
+
+/// The socket of a non-blocking connect to `127.0.0.1:port`, which may still be in progress.
+priv fn start_tcp(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    match std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port))? {
+        .Connected { fd } => fd,
+        .InProgress { fd } => fd,
+    }
+}
+
+@timeout(ms: 20000)
+test "adopt takes a socket that is still connecting; a refused connect closes it as failed" {
+    provide { std.sys.Host } {
+        let events: Vec<Event> = []
+        let r = Reactor.open(Limits {})?
+        errdefer { let _ = r.shutdown(0, mut events) }
+        let port: u16 = r.listen_tcp(std.sys.SocketAddr.localhost(0))?
+        // Queued at once: the reactor writes it when the connect completes.
+        let out: u64 = r.adopt(start_tcp(port)?)?
+        assert r.send(out, b"ping")?
+        let echoed: std.bytes.Bytes = std.bytes.Bytes.new()
+        let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+        while echoed.len() < 4 {
+            assert std.perf.now_ns() < deadline
+            r.turn(.Some(1_000_000), mut events) { conn, input, mut reply =>
+                if conn == out {
+                    echoed.push_bytes(input)
+                } else {
+                    reply.push_bytes(input)
+                }
+                .Took(input.len())
+            }?
+        }
+        assert echoed.view_of().eq(b"ping")
+
+        // A port that nobody listens on once the block ends.
+        let closed_port: u16 = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.local_port(listener)?
+        }
+        let refused: u64 = r.adopt(start_tcp(closed_port)?)?
+        assert r.send(refused, b"ping")?
+        while closed_with(events, .Failed) == 0 {
+            assert std.perf.now_ns() < deadline
+            echo_turn(mut r, mut events)?
+        }
+        assert r.pending(refused) == 0 && !r.admits(refused)
+        let _ = r.shutdown(0, mut events)
+    }
+}

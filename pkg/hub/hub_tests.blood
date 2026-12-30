@@ -1,0 +1,618 @@
+/// The hub over real Unix and TCP sockets. Each test turns the hub itself and drives non-blocking
+/// clients between turns. Handshake bytes are the reference vectors of the `handshake` tests.
+namespace hub
+
+// Vector, Prime mainnet and Cardano mainnet share this magic.
+priv const MAGIC: u32 = 764824073
+priv const SECOND: u64 = 1_000_000_000
+
+/// MsgProposeVersions of a node-to-client client with versions 22 and 23.
+priv fn local_proposal() -> Vec<u8> {
+    b"\x82\x00\xa2\x19\x80\x16\x82\x1a\x2d\x96\x4a\x09\xf4\x19\x80\x17\x82\x1a\x2d\x96\x4a\x09\xf4"
+}
+
+/// MsgProposeVersions of a node-to-node peer with versions 14 and 15.
+priv fn peer_proposal() -> Vec<u8> {
+    b"\x82\x00\xa2\x0e\x84\x1a\x2d\x96\x4a\x09\xf4\x00\xf4\x0f\x84\x1a\x2d\x96\x4a\x09\xf4\x00\xf4"
+}
+
+/// Profile 0 serves local programs, profile 1 peers.
+priv fn profiles() -> Vec<ingress.Profile> fails { handshake.Error } {
+    let limit: u64 = 65_536
+    let local = ingress.Profile {
+        offer: handshake.Offer.local([16, 17, 18, 19, 20, 21, 22, 23], MAGIC)?,
+        protocols: [
+            ingress.Protocol { number: 5, limit },
+            ingress.Protocol { number: 7, limit },
+            ingress.Protocol { number: 9, limit },
+        ],
+    }
+    let peer = ingress.Profile {
+        offer: handshake.Offer.peer([14, 15], MAGIC, false)?,
+        protocols: [
+            ingress.Protocol { number: 2, limit },
+            ingress.Protocol { number: 8, limit },
+            ingress.Protocol { number: 8, ours: true, limit },
+        ],
+    }
+    [local, peer]
+}
+
+@derive(Eq)
+priv enum Note {
+    Accepted { conn: u64, listener: u64, profile: u64 },
+    Opened { conn: u64, version: u16, initiator_only: bool },
+    Message { conn: u64, protocol: u16, ours: bool, bytes: Vec<u8> },
+    Closed { conn: u64, cause: Cause },
+}
+
+priv fn record(notice: Notice, mut notes: Vec<Note>) {
+    match notice {
+        .Accepted(c) => notes.push(.Accepted { conn: c.id, listener: c.listener, profile: c.profile }),
+        .Opened(s) => notes.push(.Opened { conn: s.conn.id, version: s.version, initiator_only: s.data.initiator_only }),
+        .Message { session, protocol, ours, bytes } =>
+            notes.push(.Message { conn: session.conn.id, protocol, ours, bytes: bytes.to_vec() }),
+        .Closed { conn, cause } => notes.push(.Closed { conn: conn.id, cause }),
+    }
+}
+
+/// One turn that echoes every message and records each notice.
+priv fn turn(mut h: Hub, mut notes: Vec<Note>) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    h.turn(.Some(1_000_000)) { notice, mut reply =>
+        if notice is .Message { bytes, .. } {
+            reply.push_bytes(bytes)
+        }
+        record(notice, mut notes)
+        .Continue
+    }?
+}
+
+/// What the hub told about connection `id`, in order.
+priv fn history(notes: Vec<Note>, id: u64) -> Vec<Note> {
+    let mine: Vec<Note> = []
+    for note in notes {
+        let of: u64 = match note {
+            .Accepted { conn, .. } => conn,
+            .Opened { conn, .. } => conn,
+            .Message { conn, .. } => conn,
+            .Closed { conn, .. } => conn,
+        }
+        if of == id {
+            mine.push(note.clone())
+        }
+    }
+    mine
+}
+
+priv fn last_accepted(notes: Vec<Note>) -> u64 {
+    let id: u64 = 0
+    for note in notes {
+        if note is .Accepted { conn, .. } {
+            id = conn
+        }
+    }
+    id
+}
+
+priv fn cause_of(notes: Vec<Note>, id: u64) -> Option<Cause> {
+    for note in notes {
+        if note is .Closed { conn, cause } && conn == id {
+            return .Some(cause)
+        }
+    }
+    .None
+}
+
+priv fn dial_unix(path: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Unix.connect(path)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+priv fn dial_tcp(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// One SDU with `payload`.
+priv fn sdu(protocol: u16, responder: bool, payload: [u8]) -> std.bytes.Bytes fails { cbor.Error } {
+    let b = std.bytes.Bytes.new()
+    wire.frame(mut b, 0, protocol, responder, payload)?
+    b
+}
+
+/// Writes all of `bytes`, which fit in the socket buffer.
+priv fn write_all(fd: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        at += std.sys.Net.send_from(fd, bytes, at)?
+    }
+}
+
+/// Appends at most `room` bytes of what `fd` holds to `into`. `false` once the stream has ended.
+priv fn pull(fd: std.os.Fd, mut into: std.bytes.Bytes, room: u64 = 65_536) -> bool needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(fd, mut into, room)) {
+        .Ok(n) => n > 0,
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+/// The whole SDUs at the front of `got`: protocol, responder bit and payload.
+priv fn cut(got: std.bytes.Bytes) -> Vec<(u16, bool, Vec<u8>)> fails { cbor.Error } {
+    let at: u64 = 0
+    let found: Vec<(u16, bool, Vec<u8>)> = []
+    while wire.segment(got.view_of()[at..])? is .Some(header) {
+        let start: u64 = at + wire.PREFIX
+        found.push((header.protocol, header.responder, got.view_of()[start..start + header.length].to_vec()))
+        at = start + header.length
+    }
+    found
+}
+
+/// Turns `h` until `fd` received `count` SDUs, and takes them.
+priv fn receive(mut h: Hub, fd: std.os.Fd, count: u64, mut notes: Vec<Note>)
+    -> Vec<(u16, bool, Vec<u8>)>
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, cbor.Error }
+{
+    let deadline: u64 = std.perf.now_ns() + 10 * SECOND
+    let got = std.bytes.Bytes.new()
+    loop {
+        let sdus = cut(got)?
+        if sdus.len() >= count {
+            break sdus
+        }
+        assert std.perf.now_ns() < deadline
+        turn(mut h, mut notes)?
+        assert pull(fd, mut got)
+    }
+}
+
+/// Turns `h` until `conn` is closed, and answers why.
+priv fn closing(mut h: Hub, conn: u64, mut notes: Vec<Note>) -> Cause
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let deadline: u64 = std.perf.now_ns() + 10 * SECOND
+    loop {
+        if cause_of(notes, conn) is .Some(cause) {
+            break cause
+        }
+        assert std.perf.now_ns() < deadline
+        turn(mut h, mut notes)?
+    }
+}
+
+/// Sends `proposal`, turns until it is accepted and answers the new connection.
+priv fn connect(mut h: Hub, fd: std.os.Fd, proposal: [u8], mut notes: Vec<Note>) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, cbor.Error }
+{
+    write_all(fd, sdu(0, false, proposal)?)?
+    let reply = receive(mut h, fd, 1, mut notes)?
+    assert reply.len() == 1 && reply[0].0 == 0 && reply[0].1
+    last_accepted(notes)
+}
+
+@timeout(ms: 20000)
+test "each connection is announced, opened before its messages and closed once, on Unix and TCP" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "mt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = tmp.join("s")?
+        let notes: Vec<Note> = []
+        let h = Hub.open(profiles()?, Limits {})?
+        errdefer { let _ = h.shutdown(0, { _, _ => .Continue }) }
+        h.listen_unix(path, 384, 0, 8)?
+        let port: u16 = h.listen_tcp(std.sys.SocketAddr.localhost(0), 1, 8)?
+
+        let peer = dial_tcp(port)?
+        defer std.sys.Net.close_quiet(move peer)
+        let peer_id: u64 = connect(mut h, peer, peer_proposal().view_of(), mut notes)?
+
+        let local_id: u64 = {
+            let local = dial_unix(path)?
+            defer std.sys.Net.close_quiet(move local)
+            // The proposal and the first requests in one write: split and joined messages.
+            let tx = sdu(0, false, local_proposal().view_of())?
+            wire.frame(mut tx, 0, 7, false, b"\x82\x03")?
+            wire.frame(mut tx, 0, 7, false, b"\x81\x01")?
+            wire.frame(mut tx, 0, 9, false, b"\x81\x01\x81\x05")?
+            write_all(local, tx)?
+            let got = receive(mut h, local, 4, mut notes)?
+            assert got.len() == 4 && got[0].0 == 0
+            assert got[1].0 == 7 && got[1].1 && got[1].2 == b"\x82\x03\x81\x01"
+            assert got[2].0 == 9 && got[2].1 && got[2].2 == b"\x81\x01"
+            assert got[3].0 == 9 && got[3].1 && got[3].2 == b"\x81\x05"
+            let id: u64 = last_accepted(notes)
+            let session: Option<Session> = h.session(id)
+            assert session is .Some(s) && s.version == 23 && s.conn.listener == 0 && s.conn.profile == 0
+
+            // Messages that come later, and the ones that the profile does not allow.
+            assert h.admits(id)
+            assert h.send(id, 7, false, b"\x81\x01")?
+            assert !h.send(id, 8, false, b"\x81\x01")? && !h.send(id, 7, true, b"\x81\x01")?
+            assert !h.send(id, 7, false, b"")? && !h.send(id + 1000, 7, false, b"\x81\x01")?
+            let later = receive(mut h, local, 1, mut notes)?
+            assert later.len() == 1 && later[0].0 == 7 && later[0].1 && later[0].2 == b"\x81\x01"
+            id
+        }
+        assert closing(mut h, local_id, mut notes)? == .Socket(.Eof)
+        assert h.session(local_id) == .None && !h.admits(local_id)
+        let expected: Vec<Note> = [
+            .Accepted { conn: local_id, listener: 0, profile: 0 },
+            .Opened { conn: local_id, version: 23, initiator_only: false },
+            .Message { conn: local_id, protocol: 7, ours: false, bytes: b"\x82\x03\x81\x01" },
+            .Message { conn: local_id, protocol: 9, ours: false, bytes: b"\x81\x01" },
+            .Message { conn: local_id, protocol: 9, ours: false, bytes: b"\x81\x05" },
+            .Closed { conn: local_id, cause: .Socket(.Eof) },
+        ]
+        assert history(notes, local_id) == expected
+
+        // This side starts keep alive on a duplex peer, but not on an initiator-only one.
+        assert h.send(peer_id, 8, true, b"\x82\x00\x19\x00\x01")?
+        let own = receive(mut h, peer, 1, mut notes)?
+        assert own[0].0 == 8 && !own[0].1
+        let quiet = dial_tcp(port)?
+        defer std.sys.Net.close_quiet(move quiet)
+        let only = handshake.Offer.peer([14], MAGIC, true)?
+        let quiet_id: u64 = connect(mut h, quiet, only.propose(false).view_of(), mut notes)?
+        assert !h.send(quiet_id, 8, true, b"\x82\x00\x19\x00\x01")?
+        assert h.send(quiet_id, 8, false, b"\x82\x01\x19\x00\x01")?
+
+        let drain: transport.Drain = h.shutdown(SECOND) { notice, _ =>
+            record(notice, mut notes)
+            .Continue
+        }
+        assert drain.cleanup_failures == 0 && !(std.sys.Fs.exists(path) ?? true)
+        let at_shutdown: Vec<Note> = [
+            .Accepted { conn: peer_id, listener: 1, profile: 1 },
+            .Opened { conn: peer_id, version: 15, initiator_only: false },
+            .Closed { conn: peer_id, cause: .Socket(.Shutdown) },
+        ]
+        assert history(notes, peer_id) == at_shutdown
+        assert cause_of(notes, quiet_id) == .Some(.Socket(.Shutdown))
+    }
+}
+
+@timeout(ms: 20000)
+test "version queries and refusals are answered on both listeners, without a session" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "mt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = tmp.join("s")?
+        let notes: Vec<Note> = []
+        let h = Hub.open(profiles()?, Limits {})?
+        errdefer { let _ = h.shutdown(0, { _, _ => .Continue }) }
+        h.listen_unix(path, 384, 0, 8)?
+        let port: u16 = h.listen_tcp(std.sys.SocketAddr.localhost(0), 1, 8)?
+
+        // Magic 3311 (Prime testnet) instead of the offered one.
+        let offers: Vec<(handshake.Offer, bool, bool)> = [
+            (handshake.Offer.local([23], MAGIC)?, true, false),
+            (handshake.Offer.local([23], 3311)?, false, false),
+            (handshake.Offer.peer([15], MAGIC, false)?, true, true),
+            (handshake.Offer.peer([15], 3311, false)?, false, true),
+        ]
+        for case in offers {
+            let fd = if case.2 { dial_tcp(port)? } else { dial_unix(path)? }
+            defer std.sys.Net.close_quiet(move fd)
+            write_all(fd, sdu(0, false, case.0.propose(case.1).view_of())?)?
+            let got = std.bytes.Bytes.new()
+            let deadline: u64 = std.perf.now_ns() + 10 * SECOND
+            // The answer and then the end of the stream.
+            while pull(fd, mut got) {
+                assert std.perf.now_ns() < deadline
+                turn(mut h, mut notes)?
+            }
+            let sent = cut(got)?
+            assert sent.len() == 1 && sent[0].0 == 0 && sent[0].1
+            let reply = case.0.verify(case.1, sent[0].2.view_of())?
+            if case.1 {
+                assert reply is .Table { .. }
+            } else {
+                assert reply is .Refused { .. }
+            }
+            let id: u64 = last_accepted(notes)
+            assert closing(mut h, id, mut notes)? == .Declined
+            let seen = history(notes, id)
+            assert seen.len() == 2 && seen[0] is .Accepted { .. }
+        }
+        let _ = h.shutdown(0, { _, _ => .Continue })
+    }
+}
+
+@timeout(ms: 20000)
+test "clients that do not read are dropped, and each turn still answers the others" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "mt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = tmp.join("s")?
+        let notes: Vec<Note> = []
+        let limits = Limits {
+            socket: transport.Limits { out_high: 32_768, out_low: 8_192 },
+            mux: ingress.Limits { stall_ns: 300_000_000 },
+        }
+        let h = Hub.open(profiles()?, limits)?
+        errdefer { let _ = h.shutdown(0, { _, _ => .Continue }) }
+        h.listen_unix(path, 384, 0, 8)?
+        let fast = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move fast)
+        let fast_id: u64 = connect(mut h, fast, local_proposal().view_of(), mut notes)?
+        let a = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move a)
+        let a_id: u64 = connect(mut h, a, local_proposal().view_of(), mut notes)?
+        let b = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move b)
+        let b_id: u64 = connect(mut h, b, local_proposal().view_of(), mut notes)?
+        let c = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move c)
+        let c_id: u64 = connect(mut h, c, local_proposal().view_of(), mut notes)?
+
+        let slow: Vec<u64> = [a_id, b_id, c_id]
+        let block = Vec.filled<u8>(16_000, 3)
+        let got = std.bytes.Bytes.new()
+        let rounds: u64 = 0
+        let deadline: u64 = std.perf.now_ns() + 10 * SECOND
+        while cause_of(notes, a_id) == .None || cause_of(notes, b_id) == .None || cause_of(notes, c_id) == .None {
+            assert std.perf.now_ns() < deadline
+            for id in slow {
+                while h.send(id, 5, false, block.view_of())? {}
+            }
+            write_all(fast, sdu(7, false, b"\x81\x08")?)?
+            turn(mut h, mut notes)?
+            // The answer came in that one turn.
+            got.clear()
+            assert pull(fast, mut got) && cut(got)?.len() == 1
+            rounds += 1
+        }
+        for id in slow {
+            assert cause_of(notes, id) == .Some(.Expired)
+        }
+        assert rounds > 10 && cause_of(notes, fast_id) == .None
+        let drain = h.shutdown(0, { _, _ => .Continue })
+        assert drain.stats.peak_out <= 32_768 + 16_000 + 2 * wire.PREFIX
+    }
+}
+
+@timeout(ms: 20000)
+test "output that makes progress is not stalled, however long it stays above out_high" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "mt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = tmp.join("s")?
+        let notes: Vec<Note> = []
+        let limits = Limits {
+            socket: transport.Limits { out_high: 32_768, out_low: 8_192 },
+            mux: ingress.Limits { stall_ns: 500_000_000 },
+        }
+        let h = Hub.open(profiles()?, limits)?
+        errdefer { let _ = h.shutdown(0, { _, _ => .Continue }) }
+        h.listen_unix(path, 384, 0, 8)?
+        let fd = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move fd)
+        let id: u64 = connect(mut h, fd, local_proposal().view_of(), mut notes)?
+
+        // One large reply to a client that reads 16 KiB every 10 ms, so for more than a second.
+        let block = Vec.filled<u8>(2_000_000, 5)
+        assert h.send(id, 5, false, block.view_of())? && h.finish(id)
+        let got = std.bytes.Bytes.new()
+        let started: u64 = std.perf.now_ns()
+        let next_read: u64 = started
+        let open: bool = true
+        while open {
+            assert std.perf.now_ns() < started + 10 * SECOND
+            h.turn(.Some(10_000_000)) { notice, _ =>
+                record(notice, mut notes)
+                .Continue
+            }?
+            if std.perf.now_ns() >= next_read {
+                open = pull(fd, mut got, 16_384)
+                next_read = std.perf.now_ns() + 10_000_000
+            }
+        }
+        let total: u64 = 0
+        for one in cut(got)? {
+            total += one.2.len()
+        }
+        assert total == block.len() && std.perf.now_ns() - started > 1_000_000_000
+        assert closing(mut h, id, mut notes)? == .Local
+        let _ = h.shutdown(0, { _, _ => .Continue })
+    }
+}
+
+@timeout(ms: 20000)
+test "a paused connection gets no more sends, so its input is read while it drains" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "mt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = tmp.join("s")?
+        let notes: Vec<Note> = []
+        let limits = Limits {
+            socket: transport.Limits { out_low: 1_024 },
+            mux: ingress.Limits { stall_ns: SECOND },
+        }
+        let h = Hub.open(profiles()?, limits)?
+        errdefer { let _ = h.shutdown(0, { _, _ => .Continue }) }
+        h.listen_unix(path, 384, 0, 8)?
+        let fd = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move fd)
+        let id: u64 = connect(mut h, fd, local_proposal().view_of(), mut notes)?
+
+        // A stream that never ends. First nothing is read, so the socket fills.
+        let block = Vec.filled<u8>(16_000, 3)
+        for _ in 0..20u64 {
+            while h.send(id, 5, false, block.view_of())? {}
+            turn(mut h, mut notes)?
+        }
+        // Then a request, while the client reads more slowly than the server sends.
+        write_all(fd, sdu(7, false, b"\x81\x08")?)?
+        let got = std.bytes.Bytes.new()
+        let answered: bool = false
+        let deadline: u64 = std.perf.now_ns() + 10 * SECOND
+        while !answered {
+            assert std.perf.now_ns() < deadline && cause_of(notes, id) == .None
+            while h.send(id, 5, false, block.view_of())? {}
+            turn(mut h, mut notes)?
+            assert pull(fd, mut got, 4_096)
+            while wire.segment(got.view_of())? is .Some(header) {
+                if header.protocol == 7 {
+                    answered = true
+                }
+                got.consume(wire.PREFIX + header.length)
+            }
+        }
+        let drain = h.shutdown(0, { _, _ => .Continue })
+        assert drain.stats.pauses > 0
+    }
+}
+
+@timeout(ms: 20000)
+test "a deadline ends the wait of an idle hub" {
+    provide { std.sys.Host } {
+        let notes: Vec<Note> = []
+        let h = Hub.open(profiles()?, Limits { mux: ingress.Limits { handshake_ns: 200_000_000 } })?
+        errdefer { let _ = h.shutdown(0, { _, _ => .Continue }) }
+        let port: u16 = h.listen_tcp(std.sys.SocketAddr.localhost(0), 1, 8)?
+        let silent = dial_tcp(port)?
+        defer std.sys.Net.close_quiet(move silent)
+        let started: u64 = std.perf.now_ns()
+        // Nothing arrives: only the handshake deadline can end these waits.
+        while cause_of(notes, last_accepted(notes)) == .None {
+            h.turn(.None) { notice, _ =>
+                record(notice, mut notes)
+                .Continue
+            }?
+        }
+        assert cause_of(notes, last_accepted(notes)) == .Some(.Expired)
+        assert std.perf.now_ns() - started >= 200_000_000
+        let _ = h.shutdown(0, { _, _ => .Continue })
+    }
+}
+
+@timeout(ms: 20000)
+test "faults and refusals by the caller end only their connection, a full listener turns away" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "mt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = tmp.join("s")?
+        let notes: Vec<Note> = []
+        let h = Hub.open(profiles()?, Limits {})?
+        errdefer { let _ = h.shutdown(0, { _, _ => .Continue }) }
+        h.listen_unix(path, 384, 0, 8)?
+        let port: u16 = h.listen_tcp(std.sys.SocketAddr.localhost(0), 1, 1)?
+
+        let kept = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move kept)
+        let kept_id: u64 = connect(mut h, kept, local_proposal().view_of(), mut notes)?
+
+        // A protocol that the local profile does not enable.
+        let wrong = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move wrong)
+        let wrong_id: u64 = connect(mut h, wrong, local_proposal().view_of(), mut notes)?
+        write_all(wrong, sdu(2, false, b"\x81\x00")?)?
+        assert closing(mut h, wrong_id, mut notes)? == .Fault(.Disabled { protocol: 2, ours: false })
+
+        // The caller rejects a message (here MsgDone), then a whole listener.
+        let bad = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move bad)
+        let bad_id: u64 = connect(mut h, bad, local_proposal().view_of(), mut notes)?
+        write_all(bad, sdu(7, false, b"\x81\x07")?)?
+        let refused = dial_tcp(port)?
+        defer std.sys.Net.close_quiet(move refused)
+        write_all(refused, sdu(0, false, peer_proposal().view_of())?)?
+        let deadline: u64 = std.perf.now_ns() + 10 * SECOND
+        while cause_of(notes, bad_id) == .None || cause_of(notes, last_accepted(notes)) == .None {
+            assert std.perf.now_ns() < deadline
+            h.turn(.Some(1_000_000)) { notice, _ =>
+                record(notice, mut notes)
+                match notice {
+                    .Accepted(c) => if c.listener == 1 { .Reject } else { .Continue },
+                    .Message { bytes, .. } => if bytes.eq(b"\x81\x07") { .Reject } else { .Continue },
+                    _ => .Continue,
+                }
+            }?
+        }
+        assert cause_of(notes, bad_id) == .Some(.Fault(.Caller { protocol: 7 }))
+        let refused_id: u64 = last_accepted(notes)
+        let refused_seen: Vec<Note> = [
+            .Accepted { conn: refused_id, listener: 1, profile: 1 },
+            .Closed { conn: refused_id, cause: .Local },
+        ]
+        assert history(notes, refused_id) == refused_seen
+
+        // The TCP listener holds one connection. The next one is closed at the accept.
+        let first = dial_tcp(port)?
+        defer std.sys.Net.close_quiet(move first)
+        let first_id: u64 = connect(mut h, first, peer_proposal().view_of(), mut notes)?
+        let second = dial_tcp(port)?
+        defer std.sys.Net.close_quiet(move second)
+        let got = std.bytes.Bytes.new()
+        while pull(second, mut got) {
+            assert std.perf.now_ns() < deadline
+            turn(mut h, mut notes)?
+        }
+        assert got.is_empty() && h.turned_away() == 1 && last_accepted(notes) == first_id
+        assert h.session(kept_id) is .Some(_) && h.session(first_id) is .Some(_)
+        let _ = h.shutdown(0, { _, _ => .Continue })
+    }
+}
+
+@timeout(ms: 20000)
+test "finish sends the output first, drop_conn discards it, and a control handle stops the loop" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "mt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = tmp.join("s")?
+        let notes: Vec<Note> = []
+        let h = Hub.open(profiles()?, Limits {})?
+        errdefer { let _ = h.shutdown(0, { _, _ => .Continue }) }
+        h.listen_unix(path, 384, 0, 8)?
+        let done = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move done)
+        let done_id: u64 = connect(mut h, done, local_proposal().view_of(), mut notes)?
+        let gone = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move gone)
+        let gone_id: u64 = connect(mut h, gone, local_proposal().view_of(), mut notes)?
+
+        // More than one socket buffer takes.
+        let block = Vec.filled<u8>(200_000, 5)
+        assert h.send(done_id, 5, false, block.view_of())?
+        assert h.finish(done_id)
+        assert !h.finish(done_id) && !h.admits(done_id)
+        let got = std.bytes.Bytes.new()
+        let deadline: u64 = std.perf.now_ns() + 10 * SECOND
+        while pull(done, mut got) {
+            assert std.perf.now_ns() < deadline
+            turn(mut h, mut notes)?
+        }
+        let sdus = cut(got)?
+        let total: u64 = 0
+        for one in sdus {
+            total += one.2.len()
+        }
+        assert total == block.len()
+        assert closing(mut h, done_id, mut notes)? == .Local
+
+        assert h.drop_conn(gone_id) && !h.drop_conn(gone_id)
+        assert closing(mut h, gone_id, mut notes)? == .Local
+
+        let control = h.control()
+        defer control.release()
+        assert !h.stop_requested()
+        control.stop()
+        turn(mut h, mut notes)?
+        assert h.stop_requested() && h.take_wake()
+        let _ = h.shutdown(0, { notice, _ =>
+            record(notice, mut notes)
+            .Continue
+        })
+        let closes: u64 = 0
+        for note in notes {
+            if note is .Closed { .. } {
+                closes += 1
+            }
+        }
+        assert closes == 2
+    }
+}

@@ -1,0 +1,107 @@
+namespace ledger
+
+priv fn cold_members(state: govstate.State) -> Vec<address.Credential> {
+    let result = Vec.new<address.Credential>()
+    if state.committee() is .Some(committee) {
+        for member in committee.members { result.push(member.cold) }
+    }
+    result
+}
+
+/// After the epoch's rewards and pool changes, enact the previous snapshot's
+/// decisions, then ratify against the new snapshot. Votes later in this epoch
+/// cannot affect the decision that the next boundary will enact.
+priv fn govern_epoch(mut s: State, epoch: u64, mut j: Journal) fails { Error } {
+    let outcome = s.gov.boundary(epoch, mut s.protocol, mut s.stake, mut j.stake, mut j.governance) catch {
+        e => fail .Refused { rule: "enactment", detail: "$e" },
+    }
+    s.account.govern(outcome.withdrawn, outcome.unclaimed, mut j.account) catch {
+        e => fail .Refused { rule: "treasury", detail: "$e" },
+    }
+    let version = s.protocol.current.protocol_version
+    s.voters.boundary(outcome.dormant, cold_members(s.gov), version.major, mut j.voters)
+    if s.gov.proposals().is_empty() { return }
+    let deposits = s.gov.deposits()
+    let snapshot = s.voters.snapshot(s.stake, deposits, epoch) catch {
+        e => fail .Refused { rule: "voting stake", detail: "$e" },
+    }
+    let dreps = Vec.with_capacity<(certificates.DRep, u64)>(snapshot.dreps.len())
+    for item in snapshot.dreps { dreps.push((item.drep, item.stake)) }
+    let pools = govstate.pool_distribution(s.account.snapshots().mark, s.stake, deposits)
+    s.gov.ratify(epoch, version, s.account.pots().treasury, dreps, pools,
+        |cold| snapshot.hot_credential(cold), mut j.governance)
+}
+
+priv fn procedures(mut gov: govstate.State, registrations: voters.State, stake: staking.State,
+    txid: [u8; 32], votes: [governance.VoterBallots], proposals: [governance.Entry],
+    removed: [address.Credential], env: govstate.Env, mut undo: govstate.Undo) fails { Error } {
+    gov.apply(txid, votes, proposals, removed, env, stake,
+        |cold| registrations.hot_credential(cold), |hot| registrations.hot_authorized(hot),
+        |credential| registrations.drep(credential).is_some(), mut undo) catch {
+        e => fail .Refused { rule: "governance", detail: "$e" },
+    }
+}
+
+priv fn conway_certs(mut s: State, certs: [certificates.Entry], withdrawals: [staking.Withdrawal],
+    votes: [governance.VoterBallots], proposals: [governance.Entry], id: [u8; 32], tx_index: u16,
+    env: staking.Env, mut j: Journal) -> staking.Amounts fails { Error } {
+    let members = cold_members(s.gov)
+    let proposed = s.gov.proposed_members()
+    let context = voters.Context { drep_activity: s.gov.params().drep_activity.to_u64(), members, proposed }
+    let voting = Vec.new<address.Credential>()
+    for ballots in votes {
+        if ballots.voter is .Drep { credential } { voting.push(credential) }
+    }
+    let amounts = s.voters.apply(mut s.stake, certs, withdrawals, !proposals.is_empty(), voting,
+        tx_index, env, context, mut j.voters) catch {
+        voters.Error.IncorrectDeposit { stated, due } => fail .Refused { rule: "DRep deposit", detail: "$stated instead of $due" },
+        voters.Error.IncorrectRefund { stated, due } => fail .Refused { rule: "DRep refund", detail: "$stated instead of $due" },
+        voters.Error.CommitteeResigned { .. } => fail .Refused { rule: "committee", detail: "member resigned" },
+        voters.Error.CommitteeUnknown { .. } => fail .Refused { rule: "committee", detail: "unknown member" },
+        e => fail .Refused { rule: "certificates", detail: "$e" },
+    }
+    let removed = Vec.new<address.Credential>()
+    for entry in certs {
+        if entry.certificate is .DrepDeregistration { credential, .. } { removed.push(credential) }
+    }
+    if !votes.is_empty() || !proposals.is_empty() || !removed.is_empty() {
+        let gov_env = govstate.Env { epoch: env.epoch, version: s.protocol.current.protocol_version, network: env.network }
+        procedures(mut s.gov, s.voters, s.stake, id, votes, proposals, removed, gov_env, mut j.governance)?
+    }
+    amounts
+}
+
+/// A transaction whose scripts fail does not move rewards, register credentials
+/// or cast votes. Its ordinary balance still includes deposits, including the
+/// protocol deposit for every proposal rather than a value the sender chose.
+priv fn certificates_and_votes(mut s: State, tx: txseq.Tx, body: transaction.Body, id: [u8; 32],
+    tx_index: u16, env: staking.Env, mut j: Journal) -> utxo.Accounting fails { Error, cbor.Error } {
+    if tx.phase2_valid {
+        governance.check_treasury(body.current_treasury, env.treasury) catch {
+            e => fail .Refused { rule: "treasury", detail: "$e" },
+        }
+    }
+    if body.certificates.is_none() && body.withdrawals.is_none() && body.proposal_procedures.is_none() &&
+        body.voting_procedures.is_none() { return utxo.Accounting {} }
+    let certs: Vec<certificates.Entry> = []
+    if body.certificates is .Some(span) { certs = certificates.parse(body.kind, span.of(tx.body))? }
+    let withdrawn: Vec<staking.Withdrawal> = []
+    if body.withdrawals is .Some(span) { withdrawn = staking.parse_withdrawals(body.kind, span.of(tx.body))? }
+    let votes: Vec<governance.VoterBallots> = []
+    if body.voting_procedures is .Some(span) { votes = governance.parse_votes(span.of(tx.body))? }
+    let proposals: Vec<governance.Entry> = []
+    if body.proposal_procedures is .Some(span) { proposals = governance.parse_proposals(span.of(tx.body))? }
+    let deposits = s.gov.params().action_deposit.checked_mul(proposals.len()) catch {
+        std.Overflow => fail .Refused { rule: "proposal deposits", detail: "sum overflows" },
+    }
+    let paid = if !tx.phase2_valid {
+        s.stake.amounts(certs, withdrawn, env) catch { e => fail .Refused { rule: "deposits", detail: "$e" } }
+    } else if body.kind < blocks.CONWAY {
+        s.stake.apply(certs, withdrawn, tx_index, env, mut j.stake) catch {
+            e => fail .Refused { rule: "certificates", detail: "$e" },
+        }
+    } else {
+        conway_certs(mut s, certs, withdrawn, votes, proposals, id, tx_index, env, mut j)?
+    }
+    utxo.Accounting { withdrawals: paid.withdrawn, deposits: paid.deposits, refunds: paid.refunds, proposals: deposits }
+}

@@ -55,12 +55,12 @@ priv fn commit_chain(mut db: store.Store, mut history: store.Store, chain: [Vec<
     needs { store.Native, headers.Native }
     fails { store.Error, cbor.Error, headers.NativeFault, apitypes.Error } {
     let batch = bfrows.Batch.new()
-    for height in 1..=chain.len() {
-        let data = chain[height - 1].view_of()
+    for block in chain {
+        let data = block.view_of()
         let at = blocks.inspect(data, 21_600)?
         let kind = at.header.kind
         let hash = headers.header_hash(kind, data[at.start..at.end])?
-        let position = bfrows.number(height)
+        let position = bfrows.number(db.height() + 1)
         batch.put(bfrows.key(bfrows.HASH, hash), position.clone())
         if kind != blocks.BYRON_BOUNDARY {
             batch.put(bfrows.key(bfrows.SLOT, bfrows.number(at.header.slot).view_of()), position.clone())
@@ -86,10 +86,16 @@ priv fn commit_chain(mut db: store.Store, mut history: store.Store, chain: [Vec<
         let tip = db.tip().point
         let parent: [u8; 32] = match tip { .At { hash: previous, .. } => previous, .Origin => [0; 32] }
         let _ = db.commit(tip, tip, [store.Block {
-            slot: at.header.slot, number: at.header.number, hash, parent, bytes: chain[height - 1].clone(), writes: [],
+            slot: at.header.slot, number: at.header.number, hash, parent, bytes: block.clone(), writes: [],
         }])?
     }
     add_rows(mut history, move batch)?
+}
+
+// Takes `db` back to its first `height` blocks.
+priv fn rewind(mut db: store.Store, height: u64) needs { store.Native } fails { store.Error } {
+    let to = db.tip_at_height(height)?.point
+    let _ = db.commit(db.tip().point, to, [])?
 }
 
 // Marks the blocks of these hashes as blocks of genesis delegates.
@@ -103,15 +109,29 @@ priv fn ask(
     history: store.Store, db: store.Store, pin: store.Pin, time: eras.Timeline, path: str,
     page: apitypes.Page = .{},
 ) -> str needs { store.Native, headers.Native } fails { apitypes.Error } {
-    query(history, db, pin, time, 21_600, path, page)? ?? "none"
+    let fresh = Cache.new()
+    fresh.query(history, db, pin, time, 21_600, path, page)? ?? "none"
 }
 
 priv fn refused(history: store.Store, db: store.Store, pin: store.Pin, time: eras.Timeline, path: str)
     -> Option<apitypes.Error> needs { store.Native, headers.Native } {
-    match try query(history, db, pin, time, 21_600, path, apitypes.Page {}) {
+    let fresh = Cache.new()
+    match try fresh.query(history, db, pin, time, 21_600, path, apitypes.Page {}) {
         .Ok(_) => .None,
         .Err(error) => .Some(error),
     }
+}
+
+// The answer of a fresh cache for `path`, which `cache` gives too, at first and from what it kept.
+priv fn agrees(
+    mut cache: Cache, history: store.Store, db: store.Store, pin: store.Pin, time: eras.Timeline, path: str,
+    page: apitypes.Page = .{},
+) -> str needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let answer = ask(history, db, pin, time, path, page)?
+    for _ in 0..2u64 {
+        assert (cache.query(history, db, pin, time, 21_600, path, page)? ?? "none") == answer
+    }
+    answer
 }
 
 // The hash and the BLAKE2b-256 of the CBOR of the transaction at `i` of a CBOR listing.
@@ -413,7 +433,8 @@ priv fn body(
 
 // A synthetic Conway block whose header commits to its body; no signature in it holds. `invalid`
 // lists the transactions whose scripts failed.
-priv fn conway_block(bodies: [Vec<u8>], invalid: [u64]) -> Vec<u8> needs { headers.Native } fails { headers.NativeFault } {
+priv fn conway_block(bodies: [Vec<u8>], invalid: [u64], number: u64 = 1, slot: u64 = 100) -> Vec<u8>
+    needs { headers.Native } fails { headers.NativeFault } {
     let txs = cbor.Encoder.new()
     txs.array(bodies.len())
     for one in bodies { txs.raw(one.view_of()) }
@@ -441,8 +462,8 @@ priv fn conway_block(bodies: [Vec<u8>], invalid: [u64]) -> Vec<u8> needs { heade
     e.array(5)
     e.array(2)
     e.array(10)
-    e.u64(1)
-    e.u64(100)
+    e.u64(number)
+    e.u64(slot)
     e.bytes([0u8; 32])
     e.bytes([1u8; 32])
     e.bytes([2u8; 32])
@@ -549,6 +570,83 @@ test "only the block routes answer, and only to well-formed block names" {
         // A block hash is found only in lower case.
         assert refused(history, db, pin, time, "/blocks/C566261B9E2778B0A893E8BF31EA10EF41FB1872EE35630DB8644A2BE01D2A0E")
             == .Some(.Missing)
+    }
+}
+
+test "Vector mainnet: a cache answers as a fresh one does, with the next block and confirmations of the pin" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfblocks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        commit_chain(mut db, mut history, chain_of(VECTOR)?.view_of())?
+        let time = vector_time(33)?
+        let pins = [db.pin(4)?, db.pin(8)?]
+
+        // The second cache holds less than a page. Both see the pin move forward and back.
+        let large = Cache.new()
+        let small = Cache { limit: 2 }
+        for which in [0u64, 1, 0] {
+            let pin = pins[which]
+            let height = pin.height()
+            let _ = agrees(mut large, history, db, pin, time, "/blocks/$EBB")?
+            let _ = agrees(mut small, history, db, pin, time, "/blocks/$EBB/next")?
+            for n in 1..height {
+                for path in ["/blocks/$n", "/blocks/$n/next", "/blocks/$n/previous"] {
+                    let _ = agrees(mut large, history, db, pin, time, path)?
+                    let _ = agrees(mut small, history, db, pin, time, path, apitypes.Page { number: 2, count: 3 })?
+                }
+            }
+        }
+        assert large.blocks.len() == 8 && small.blocks.len() == 2 && small.order.len() == 2
+    }
+}
+
+test "Prime mainnet: a cache follows rollbacks and keeps nothing from a history that lost its blocks" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfblocks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        let chain = chain_of(PRIME)?
+        let time = shelley_from(1_715_622_000_000, 2)?
+        // Blocks 113 to 116 end the chain; a genesis delegate made block 113.
+        let genesis = ["8471e88606639f4b5712a12a0aa373bae8f28b43e220a55e0d59b33a0da5ac75"]
+        commit_chain(mut db, mut history, chain.view_of()[0..113])?
+        commit_chain(mut db, mut history, chain.view_of()[113..117])?
+        mark(mut history, genesis)?
+        let first = db.pin(117)?
+        let kept = Cache.new()
+        let ends = agrees(mut kept, history, db, first, time, "/blocks/112/next")?
+        assert ends.contains("\"slot_leader\":\"ShelleyGenesis-ffcea81631e52237\"")
+
+        // Another branch, of two blocks without transactions, takes heights 114 and 115.
+        rewind(mut db, 113)?
+        rewind(mut history, 1)?
+        let fork = [conway_block([], [], 113, 43_600)?, conway_block([], [], 114, 43_620)?]
+        commit_chain(mut db, mut history, fork)?
+        let branch = db.pin(115)?
+        let other = agrees(mut kept, history, db, branch, time, "/blocks/112/next")?
+        assert other != ends
+        let _ = agrees(mut kept, history, db, branch, time, "/blocks/latest")?
+
+        // The first pin still shows its branch, but the history no longer marks block 113. The
+        // kept blocks answer as before. A new cache answers as a fresh one does, and keeps nothing.
+        assert (kept.query(history, db, first, time, 21_600, "/blocks/112/next", apitypes.Page {})? ?? "") == ends
+        let late = Cache.new()
+        assert agrees(mut late, history, db, first, time, "/blocks/112/next")? != ends
+
+        rewind(mut db, 113)?
+        rewind(mut history, 1)?
+        commit_chain(mut db, mut history, chain.view_of()[113..117])?
+        mark(mut history, genesis)?
+        let again = db.pin(117)?
+        assert agrees(mut late, history, db, again, time, "/blocks/112/next")? == ends
+        assert agrees(mut kept, history, db, again, time, "/blocks/112/next")? == ends
     }
 }
 

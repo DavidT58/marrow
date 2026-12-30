@@ -1,6 +1,7 @@
 """A commitment to a frozen prefix must reject every candidate that does not serve it:
 python3 -m unittest discover -s tools/sync"""
 
+import binascii
 import contextlib
 import hashlib
 import itertools
@@ -52,8 +53,9 @@ def store(folder, chunks):
     folder.mkdir()
     for number, blocks in enumerate(chunks):
         offset, index, data = 0, b"", b""
-        for slot, block_hash, _, block in blocks:
-            index += offset.to_bytes(8) + bytes(8) + block_hash + slot.to_bytes(8)
+        for slot, block_hash, header, block in blocks:
+            index += struct.pack(">QHHI32sQ", offset, block.index(header), len(header),
+                                 binascii.crc32(block), block_hash, slot)
             offset += len(block)
             data += block
         (folder / f"{number:05}.chunk").write_bytes(data)
@@ -325,6 +327,15 @@ class Commitment(unittest.TestCase):
                 "bytes": sum(len(block) for *_, block in self.chain)}
         self.assertEqual([self.commitment[key] for key in ("work", "digest", "block")],
                          [{"Conway": work}, files.hexdigest(), self.chain[-1][3].hex()])
+
+    def test_rejects_an_index_with_the_right_slot_but_the_wrong_header_extent(self):
+        folder = store(self.folder / "short-header", self.chunks[:1])
+        index = folder / "00000.secondary"
+        data = bytearray(index.read_bytes())
+        data[11] -= 1  # the low byte of the header length; block CRC is still correct
+        index.write_bytes(data)
+        with self.assertRaisesRegex(reference.Failure, "header hash mismatch"):
+            probe.commitment(folder, 1)
 
     def test_the_source_chain_passes_on_the_ranges_of_compare_blocks(self):
         with Candidate(self.chain) as candidate:

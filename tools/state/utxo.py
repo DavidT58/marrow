@@ -28,7 +28,8 @@ at the point of the lab, the two answers agree in all that the JSON keeps exactl
 hash of a native reference script), and known outputs agree: the Byron genesis balances and
 the public blocks of fixtures/txseq. For cardano-cli 10.1 (Prime), dump asks the node directly
 for CBOR. That CLI adds a byte string around the Plutus program in JSON. Use --wrapped-plutus
-to normalize a saved JSON answer from that release.
+to normalize a saved JSON answer from that release. Version 10.8 supplies unwrapped JSON
+and CBOR hex instead of binary CBOR.
 """
 
 import argparse
@@ -52,6 +53,8 @@ FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "txseq"
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 COLUMNS = ("txid", "index", "address", "coin", "assets", "datum", "script")
+# Block offset, header offset and size, block CRC, header hash, slot or Byron epoch.
+SECONDARY = struct.Struct(">QHHI32sQ")
 HEADER = "# marrow-utxo 1"
 ASSET = r"[0-9a-f]{56}\.(?:[0-9a-f]{2}){0,32}=[1-9][0-9]{0,19}"
 ROW = re.compile(
@@ -714,15 +717,14 @@ def terminal_control(unspent, directory, tip_slot, tip_hash):
     immutable tip. Check the signed commitments before using a recent output."""
     expected = tip_hash
     consumed = set()
-    record = struct.Struct(">QHHI32sQ")
     for index in sorted(Path(directory).glob("*.secondary"), reverse=True):
         table = index.read_bytes()
-        if len(table) % record.size:
+        if len(table) % SECONDARY.size:
             raise Bad("partial secondary index")
         with index.with_suffix(".chunk").open("rb") as chunk:
             end = chunk.seek(0, os.SEEK_END)
-            for pos in range(len(table) - record.size, -1, -record.size):
-                start, offset, size, crc, digest, slot = record.unpack_from(table, pos)
+            for pos in range(len(table) - SECONDARY.size, -1, -SECONDARY.size):
+                start, offset, size, crc, digest, slot = SECONDARY.unpack_from(table, pos)
                 if digest.hex() != expected or slot > tip_slot or not 0 <= start < end:
                     raise Bad("secondary index does not follow the reference tip")
                 chunk.seek(start)
@@ -873,21 +875,24 @@ def dump_command(args):
     with tempfile.TemporaryDirectory(prefix="utxo.") as scratch:
         document, binary = Path(scratch, "answer.json"), Path(scratch, "answer.cbor")
         query("utxo", "--whole-utxo", "--output-json", "--out-file", str(document))
-        wrapped = False
-        try:
-            query("utxo", "--whole-utxo", "--output-cbor-bin", "--out-file", str(binary))
-            rows = from_cbor(binary.read_bytes())
-        except Bad as error:
-            if "--output-cbor-bin" not in str(error):  # cardano-cli 10.1 has no CBOR output
-                raise
+        # The CLI that writes the text envelope, not the node behind its socket,
+        # determines both the CBOR output option and the JSON representation.
+        cli = args.cli or os.environ["REFERENCE_CLI"]
+        version = subprocess.check_output([cli, "--version"], timeout=args.timeout, text=True).split()[1]
+        if version.startswith("10.1."):
             import n2c
             socket = args.socket or os.environ["REFERENCE_SOCKET"]
             magic = int(args.magic or os.environ["REFERENCE_MAGIC"])
             with n2c.Client(socket, magic, args.timeout, version=18) as node:
                 rows = from_cbor(node.current_cbor(tip["era"], [7]))  # GetUTxOWhole
-            wrapped = True
+        elif version.startswith("10.8."):
+            query("utxo", "--whole-utxo", "--output-cbor", "--out-file", str(binary))
+            rows = from_cbor(binascii.unhexlify(binary.read_bytes().strip()))
+        else:
+            query("utxo", "--whole-utxo", "--output-cbor-bin", "--out-file", str(binary))
+            rows = from_cbor(binary.read_bytes())
         with document.open(encoding="utf-8") as stream:
-            check_json(stream, rows, wrapped)
+            check_json(stream, rows, wrapped_plutus=version.startswith("10.1."))
     if lab_tip(query)["hash"] != tip["hash"]:
         raise Bad("the tip moved during the queries")
 

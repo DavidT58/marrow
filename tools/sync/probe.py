@@ -1,6 +1,7 @@
 """What the harness asks a candidate over node-to-client and node-to-node, and the commitment
 to the frozen prefix that a candidate on another host is checked against."""
 
+import binascii
 import hashlib
 import heapq
 import struct
@@ -27,14 +28,11 @@ ERAS = ("Byron", "Byron", "Shelley", "Allegra", "Mary", "Alonzo", "Babbage", "Co
 RUN_BYTES = 32 << 20
 
 
-def transactions(block):
-    """The number of transactions in a stored block [era, block]."""
+def transactions(block, at):
+    """The transaction count in a stored block, starting just after its checked header."""
     era = block[1]
     if era == 0:  # Byron epoch boundary block
         return 0
-    _, _, at = minicbor.head(block, 0)
-    _, _, at = minicbor.head(block, minicbor.skip(block, at))  # the block itself
-    at = minicbor.skip(block, at)  # its header
     if era == 1:  # a Byron body is [tx payload, ssc, delegation, update]
         _, _, at = minicbor.head(block, at)
     _, count, at = minicbor.head(block, at)
@@ -56,6 +54,51 @@ def range_digest(blocks):
     return count, digest.hexdigest()
 
 
+def _inspect_chunk(immutable, chunk, files, eras, headers):
+    """Read each file once. Retain only the two samples, not the entire chunk's blocks."""
+    parts = {}
+    for suffix in reference.SUFFIXES:
+        raw = (immutable / f"{chunk:05}.{suffix}").read_bytes()
+        files.update(raw)
+        if suffix != "primary":
+            parts[suffix] = raw
+    data, table = memoryview(parts["chunk"]), parts["secondary"]
+    if len(table) % utxo.SECONDARY.size:
+        raise reference.Failure(f"chunk {chunk}: partial secondary entry")
+    entries = list(utxo.SECONDARY.iter_unpack(table))
+    if (entries and entries[0][0]) or (not entries and data):
+        raise reference.Failure(f"chunk {chunk}: unindexed first block")
+    sample = reference.SAMPLE
+    groups = [[]] if len(entries) <= 2 * sample else [[], []]
+    for i, (start, offset, size, crc, digest, slot) in enumerate(entries):
+        end = entries[i + 1][0] if i + 1 < len(entries) else len(data)
+        block = data[start:end]
+        # [era, [header, ...]]. The index gives the end of the header without a
+        # CBOR walk through every certificate. Check the span before using it.
+        if (not start < end <= len(data) or offset != 3 or not size or offset + size >= len(block)
+                or block[0] != 0x82 or block[1] >= len(ERAS) or block[2] >> 5 != 4
+                or binascii.crc32(block) != crc):
+            raise reference.Failure(f"chunk {chunk}, block {i}: invalid block or index")
+        header = hashlib.blake2b(digest_size=32)
+        if block[1] <= 1:  # The Byron hash includes [kind, header].
+            header.update(block[:2])
+        header.update(block[offset:offset + size])
+        if header.digest() != digest:
+            raise reference.Failure(f"chunk {chunk}, block {i}: header hash mismatch")
+        headers.update(digest)
+        era = ERAS[block[1]]
+        if era not in eras:
+            eras[era] = {"blocks": 0, "transactions": 0, "bytes": 0}
+        entry = eras[era]
+        entry["blocks"] += 1
+        entry["transactions"] += transactions(block, offset + size)
+        entry["bytes"] += len(block)
+        if i < sample or i >= len(entries) - sample:
+            point = reference.block_slot(chunk, i, slot), digest
+            groups[0 if i < sample else -1].append((point, block))
+    return groups
+
+
 def commitment(immutable, chunks):
     """The prefix, ready for JSON: "work", blocks, transactions and bytes by era; "digest",
     SHA-256 of its files; "block", its end block; and "proof" for check_commitment: the number
@@ -63,28 +106,18 @@ def commitment(immutable, chunks):
     reference.compare_blocks fetches, [first point, last point, blocks, range_digest], a point
     being [slot, header hash]. Reading every file also leaves the source's chunks in the page
     cache for all runs."""
-    eras, files, headers, ranges, tip = {}, hashlib.sha256(), hashlib.sha256(), [], b""
+    eras, files, headers, ranges, tip = {}, hashlib.sha256(), hashlib.sha256(), [], ""
     for chunk in range(chunks):
-        for suffix in reference.SUFFIXES:
-            files.update((immutable / f"{chunk:05}.{suffix}").read_bytes())
-        blocks = list(reference.chunk_blocks(immutable, chunk))
-        for (_, block_hash), block in blocks:
-            entry = eras.setdefault(ERAS[block[1]],
-                                    {"blocks": 0, "transactions": 0, "bytes": 0})
-            entry["blocks"] += 1
-            entry["transactions"] += transactions(block)
-            entry["bytes"] += len(block)
-            headers.update(block_hash)
-            tip = block
-        # Both ends of the chunk, or all of a small one, as reference.compare_blocks does.
-        ends = ((blocks[:reference.SAMPLE], blocks[-reference.SAMPLE:])
-                if len(blocks) > 2 * reference.SAMPLE else (blocks,))
-        for part in filter(None, ends):
+        samples = _inspect_chunk(immutable, chunk, files, eras, headers)
+        for part in filter(None, samples):
             (first, first_hash), (last, last_hash) = part[0][0], part[-1][0]
             ranges.append([[first, first_hash.hex()], [last, last_hash.hex()],
                            *range_digest(block for _, block in part)])
+        if samples[-1]:
+            tip = samples[-1][-1][1].hex()
+            del part, samples  # release the backing chunk before reading the next
     count = sum(entry["blocks"] for entry in eras.values())
-    return {"work": eras, "digest": files.hexdigest(), "block": tip.hex(),
+    return {"work": eras, "digest": files.hexdigest(), "block": tip,
             "proof": {"count": count, "headers": headers.hexdigest(), "ranges": ranges}}
 
 

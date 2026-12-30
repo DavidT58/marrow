@@ -1,0 +1,434 @@
+// Transaction metadata as the API writes it. JSON follows metadataValueToJsonNoSchema of
+// cardano-api and db-sync: bytes are "0x" and hex, map keys are text, and the key of a list or a
+// map is its JSON. Like db-sync, a value whose structured keys nest deeper than KEY_NESTING has
+// no JSON, as each level escapes the keys below once more and so doubles their text. db-sync also
+// drops the JSON of a text with a NUL and of a value nested past 2000 levels, which PostgreSQL
+// cannot keep; this renders those. CBOR is the map of the one label, as db-sync stores it.
+namespace bfmetadata
+
+priv const KEY_NESTING: u64 = 6
+// Far above real pages of at most 100 transactions.
+priv const MAX_RESPONSE: u64 = 33_554_432
+priv const HEX: [u8; 16] = b"0123456789abcdef"
+
+/// The body of `/txs/{hash}/metadata` for one transaction: `kind` is the era of its block (2
+/// Shelley to 7 Conway), `data` its auxiliary data as the block holds it and `valid` false when it
+/// failed phase 2, as db-sync keeps no metadata of such a transaction. The labels are in numeric
+/// order; `[]` without metadata. A value whose structured keys nest too deeply is `null`.
+pub fn tx_json(kind: u8, data: Option<[u8]>, valid: bool) -> str fails { apitypes.Error } {
+    tx_rows(kind, data, valid, false)?
+}
+
+/// The body of `/txs/{hash}/metadata/cbor`, with the arguments of [[tx_json]].
+pub fn tx_cbor(kind: u8, data: Option<[u8]>, valid: bool) -> str fails { apitypes.Error } {
+    tx_rows(kind, data, valid, true)?
+}
+
+priv fn tx_rows(kind: u8, data: Option<[u8]>, valid: bool, binary: bool) -> str fails { apitypes.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    if data is .Some(bytes) && valid {
+        let parsed = parse(kind, bytes)?
+        for i in 0..parsed.metadata.len() {
+            let label = parsed.metadata[i].label
+            if i > 0 { out.push_byte(',') }
+            out.push_str("{\"label\":\"")
+            out.push_u64(label)
+            out.push_byte('"')
+            if binary {
+                cbor_fields(mut out, label, parsed.metadata[i].value)?
+            } else {
+                json_field(mut out, parsed.metadata[i].value)?
+            }
+            out.push_byte('}')
+            check_size(out.len())?
+        }
+    }
+    out.push_byte(']')
+    finish(move out)?
+}
+
+// The auxiliary data of one transaction, read as the ledger reads it.
+priv fn parse(kind: u8, data: [u8]) -> auxiliary.Auxiliary from { data } fails { apitypes.Error } {
+    auxiliary.parse(kind, data) catch {
+        cbor.Error { at, fault } => fail internal("auxiliary data: $fault at byte $at"),
+    }
+}
+
+// Appends the `json_metadata` field of the metadatum `value`.
+priv fn json_field(mut out: std.bytes.Bytes, value: [u8]) fails { apitypes.Error } {
+    out.push_str(",\"json_metadata\":")
+    let tree = read(value)?
+    if tree.nodes[0].keys > KEY_NESTING {
+        out.push_str("null")
+    } else {
+        write_json(tree, value, 0, false, mut out)
+    }
+}
+
+// Appends the `cbor_metadata` field, in the `\x` form of a PostgreSQL bytea, and `metadata`.
+priv fn cbor_fields(mut out: std.bytes.Bytes, label: u64, value: [u8]) fails { apitypes.Error } {
+    let encoded = canonical(label, value)?
+    out.push_str(",\"cbor_metadata\":\"\\\\x")
+    push_hex(mut out, encoded.view_of())
+    out.push_str("\",\"metadata\":\"")
+    push_hex(mut out, encoded.view_of())
+    out.push_byte('"')
+}
+
+// The map `{label: value}` with definite lengths and the shortest integers, as the ledger encodes
+// metadata.
+priv fn canonical(label: u64, value: [u8]) -> Vec<u8> fails { apitypes.Error } {
+    let tree = read(value)?
+    let e = cbor.Encoder.with_capacity(value.len() + 10)
+    e.map(1)
+    e.u64(label)
+    // The nodes are in the order of the CBOR items.
+    for i in 0..tree.nodes.len() {
+        let node = tree.nodes[i]
+        match node.shape {
+            .Unsigned => e.u64(node.at),
+            .Negative => e.neg(node.at),
+            .Bytes => e.bytes(tree.string(value, node)),
+            .Text => {
+                e.text_bytes(tree.string(value, node)) catch {
+                    cbor.Error { at, fault } => fail internal("metadata text: $fault at byte $at"),
+                }
+            }
+            .List => e.array(node.items),
+            .Map => e.map(node.items / 2),
+        }
+    }
+    e.finish()
+}
+
+// One item of a metadatum. The nodes are in the order of the CBOR: a container is followed by
+// its items.
+@derive(Copy)
+priv struct Node {
+    priv shape: Shape
+    // The value of `.Unsigned`, the `n` of `-1 - n` for `.Negative`, or where a string starts.
+    priv at: u64
+    // The length of a string.
+    priv len: u64
+    // The index after the last node of this one.
+    priv end: u64
+    // The number of items of a container, twice the number of pairs of a map.
+    priv items: u64
+    // The most structured map keys nested in one another at or below this item.
+    priv keys: u64
+    // The string is in the joined chunks of the tree, not in the data.
+    priv joined: bool
+}
+
+@derive(Copy, Eq)
+priv enum Shape {
+    Unsigned
+    Negative
+    Bytes
+    Text
+    List
+    Map
+}
+
+priv struct Tree {
+    priv nodes: Vec<Node>
+    // The chunks of the indefinite strings, put together.
+    priv joined: std.bytes.Bytes
+}
+
+// A container whose items are not all read.
+@derive(Copy)
+priv struct Open {
+    priv node: u64
+    // The items still to read, `.None` until the break of an indefinite container.
+    priv left: Option<u64>
+}
+
+// Reads a metadatum that the ledger accepted, nested to any depth.
+priv fn read(data: [u8]) -> Tree fails { apitypes.Error } {
+    build(data) catch {
+        cbor.Error { at, fault } => fail internal("metadatum: $fault at byte $at"),
+    }
+}
+
+priv fn build(data: [u8]) -> Tree fails { cbor.Error } {
+    let d = decoder(data)?
+    let tree = Tree { nodes: [], joined: std.bytes.Bytes.new() }
+    let open: Vec<Open> = []
+    loop {
+        let at = d.at()
+        let done = match d.next(data)? {
+            .Unsigned(value) => {
+                tree.add(.Unsigned, value, 0, false)
+                true
+            }
+            .Negative(value) => {
+                tree.add(.Negative, value, 0, false)
+                true
+            }
+            .Bytes { start, len } => {
+                tree.add(.Bytes, start, len, false)
+                true
+            }
+            .Text { start, len } => {
+                tree.add(.Text, start, len, false)
+                true
+            }
+            .BytesIndef => {
+                join(mut d, data, mut tree, .Bytes)?
+                true
+            }
+            .TextIndef => {
+                join(mut d, data, mut tree, .Text)?
+                true
+            }
+            .Array(length) => tree.enter(.List, length, mut open),
+            .Map(length) => {
+                let items: Option<u64> = if length is .Some(pairs) { .Some(2 * pairs) } else { .None }
+                tree.enter(.Map, items, mut open)
+            }
+            .Break => {
+                let .Some(top) = open.try_pop() else { fail wire.invalid(at) }
+                if top.left.is_some() { fail wire.invalid(at) }
+                tree.close(top.node)?
+                true
+            }
+            _ => fail wire.invalid(at),
+        }
+        // A finished item is one of the innermost container, which may end with it.
+        if done {
+            while !open.is_empty() {
+                let top = open.len() - 1
+                let .Some(left) = open[top].left else { break }
+                if left > 1 {
+                    open[top].left = .Some(left - 1)
+                    break
+                }
+                tree.close(open[top].node)?
+                open.truncate(top)
+            }
+        }
+        if open.is_empty() { break }
+    }
+    d.expect_end()?
+    tree
+}
+
+priv fn Tree.add(mut t: Tree, shape: Shape, at: u64, len: u64, joined: bool) {
+    let end = t.nodes.len() + 1
+    t.nodes.push(Node { shape, at, len, end, items: 0, keys: 0, joined })
+}
+
+// Adds a container of `left` items, and says whether it is finished at once, as an empty one is.
+priv fn Tree.enter(mut t: Tree, shape: Shape, left: Option<u64>, mut open: Vec<Open>) -> bool {
+    let node = t.nodes.len()
+    t.add(shape, 0, 0, false)
+    if left is .Some(0) { return true }
+    open.push(Open { node, left })
+    false
+}
+
+// Ends the container at `at` after the last node, and counts its items and the structured keys
+// nested in it.
+priv fn Tree.close(mut t: Tree, at: u64) fails { cbor.Error } {
+    let end = t.nodes.len()
+    let map = t.nodes[at].shape is .Map
+    let items: u64 = 0
+    let keys: u64 = 0
+    let child = at + 1
+    while child < end {
+        let node = t.nodes[child]
+        // The keys of a map are its items at even places.
+        let structured = map && items % 2 == 0 && node.shape is .List | .Map
+        keys = std.num.max(keys, if structured { node.keys + 1 } else { node.keys })
+        items += 1
+        child = node.end
+    }
+    if map && items % 2 != 0 { fail wire.invalid(0) }
+    t.nodes[at].end = end
+    t.nodes[at].items = items
+    t.nodes[at].keys = keys
+}
+
+// Puts the chunks of an indefinite string of `shape` together.
+priv fn join(mut d: cbor.Decoder, data: [u8], mut tree: Tree, shape: Shape) fails { cbor.Error } {
+    let from = tree.joined.len()
+    loop {
+        let at = d.at()
+        match d.next(data)? {
+            .Bytes { start, len } if shape is .Bytes => tree.joined.push_bytes(data[start..start + len]),
+            .Text { start, len } if shape is .Text => tree.joined.push_bytes(data[start..start + len]),
+            .Break => break,
+            _ => fail wire.invalid(at),
+        }
+    }
+    let len = tree.joined.len() - from
+    tree.add(shape, from, len, true)
+}
+
+priv fn Tree.string(t: Tree, data: [u8], node: Node) -> [u8] from { t, data } {
+    if node.joined {
+        t.joined.view_range(node.at, node.at + node.len)
+    } else {
+        data[node.at..node.at + node.len]
+    }
+}
+
+// What [[write_json]] writes next.
+@derive(Copy)
+priv enum Task {
+    Item(u64)
+    Char(u8)
+    // A key in `names`, and its colon.
+    Key { start: u64, end: u64 }
+}
+
+// A pair of a JSON object: its key in `names` and the node of its value.
+@derive(Copy)
+priv struct Pair {
+    priv start: u64
+    priv end: u64
+    priv value: u64
+}
+
+// Appends the JSON of the node `root`. Keys keep the order written, or are in byte order when
+// `sorted`, as cardano-api writes the JSON of a structured key; the last of a repeated key stays.
+// It walks with its own stack, as metadata nests thousands of levels deep.
+priv fn write_json(tree: Tree, data: [u8], root: u64, sorted: bool, mut out: std.bytes.Bytes) {
+    let names = std.bytes.Bytes.new()
+    let tasks: Vec<Task> = [.Item(root)]
+    while tasks.try_pop() is .Some(task) {
+        match task {
+            .Char(c) => out.push_byte(c),
+            .Key { start, end } => {
+                std.json.push_str_bytes(mut out, names.view_range(start, end))
+                out.push_byte(':')
+            }
+            .Item(at) => {
+                let node = tree.nodes[at]
+                match node.shape {
+                    .Unsigned => out.push_u64(node.at),
+                    .Negative => push_negative(mut out, node.at),
+                    .Bytes => {
+                        out.push_str("\"0x")
+                        push_hex(mut out, tree.string(data, node))
+                        out.push_byte('"')
+                    }
+                    .Text => std.json.push_str_bytes(mut out, tree.string(data, node)),
+                    .List => {
+                        out.push_byte('[')
+                        tasks.push(.Char(']'))
+                        let items = children(tree, at)
+                        for i in 0..items.len() {
+                            if i > 0 { tasks.push(.Char(',')) }
+                            tasks.push(.Item(items[items.len() - 1 - i]))
+                        }
+                    }
+                    .Map => {
+                        out.push_byte('{')
+                        tasks.push(.Char('}'))
+                        let pairs = object(tree, data, at, sorted, mut names)
+                        for i in 0..pairs.len() {
+                            let pair = pairs[pairs.len() - 1 - i]
+                            if i > 0 { tasks.push(.Char(',')) }
+                            tasks.push(.Item(pair.value))
+                            tasks.push(.Key { start: pair.start, end: pair.end })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The items of the container at `at`.
+priv fn children(tree: Tree, at: u64) -> Vec<u64> {
+    let items = Vec.with_capacity<u64>(tree.nodes[at].items)
+    let child = at + 1
+    while child < tree.nodes[at].end {
+        items.push(child)
+        child = tree.nodes[child].end
+    }
+    items
+}
+
+// The pairs that JSON keeps of the map at `at`, their keys appended to `names`.
+priv fn object(tree: Tree, data: [u8], at: u64, sorted: bool, mut names: std.bytes.Bytes) -> Vec<Pair> {
+    let pairs: Vec<Pair> = []
+    let key = at + 1
+    while key < tree.nodes[at].end {
+        let value = tree.nodes[key].end
+        let start = names.len()
+        key_name(tree, data, key, mut names)
+        pairs.push(Pair { start, end: names.len(), value })
+        key = tree.nodes[value].end
+    }
+    // By key, equal keys in the order written, so that the last of each run stays.
+    let order: Vec<u64> = [i for i in 0..pairs.len()]
+    order.sort_by { a, b =>
+        std.bytes.cmp(names.view_range(pairs[a].start, pairs[a].end), names.view_range(pairs[b].start, pairs[b].end))
+    }
+    let kept: Vec<u64> = []
+    for i in 0..order.len() {
+        if i + 1 < order.len() && same_key(names, pairs[order[i]], pairs[order[i + 1]]) { continue }
+        kept.push(order[i])
+    }
+    if !sorted { kept.sort_unstable() }
+    [pairs[kept[i]] for i in 0..kept.len()]
+}
+
+priv fn same_key(names: std.bytes.Bytes, a: Pair, b: Pair) -> bool {
+    std.bytes.eq(names.view_range(a.start, a.end), names.view_range(b.start, b.end))
+}
+
+// Appends the text that the key at `at` becomes: its number, `0x` and its bytes, its text, or the
+// JSON of a list or map. json_field renders no value that nests such keys deeper than
+// KEY_NESTING, which bounds the recursion.
+priv fn key_name(tree: Tree, data: [u8], at: u64, mut names: std.bytes.Bytes) {
+    let node = tree.nodes[at]
+    match node.shape {
+        .Unsigned => names.push_u64(node.at),
+        .Negative => push_negative(mut names, node.at),
+        .Bytes => {
+            names.push_str("0x")
+            push_hex(mut names, tree.string(data, node))
+        }
+        .Text => names.push_bytes(tree.string(data, node)),
+        .List | .Map => write_json(tree, data, at, true, mut names),
+    }
+}
+
+// The decimal of `-1 - n`.
+priv fn push_negative(mut out: std.bytes.Bytes, n: u64) {
+    if n == std.u64.MAX {
+        out.push_str("-18446744073709551616")
+    } else {
+        out.push_byte('-')
+        out.push_u64(n + 1)
+    }
+}
+
+priv fn push_hex(mut out: std.bytes.Bytes, data: [u8]) {
+    for b in data {
+        out.push_byte(HEX[b >> 4])
+        out.push_byte(HEX[b & 15])
+    }
+}
+
+// Metadata of real transactions nests thousands of levels deep; the length of the data bounds the
+// depth and the items.
+priv fn decoder(data: [u8]) -> cbor.Decoder fails { cbor.Error } {
+    let n = data.len()
+    cbor.Decoder.new(data, cbor.Options { max_bytes: n, max_depth: n, max_items: n, max_string_bytes: n })?
+}
+
+priv fn check_size(size: u64) fails { apitypes.Error } {
+    if size > MAX_RESPONSE { fail .TooLarge }
+}
+
+priv fn finish(move out: std.bytes.Bytes) -> str fails { apitypes.Error } {
+    out.into_str() catch { std.Malformed { at } => fail internal("response is not UTF-8 at byte $at") }
+}
+
+priv fn internal(move reason: str) -> apitypes.Error { .Internal { reason } }

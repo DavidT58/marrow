@@ -1,0 +1,190 @@
+// The history rows of transaction metadata and the `/metadata/txs/labels` routes. The reference
+// server is blockfrost-backend-ryo 6.8.3 (openapi 0.1.93) over cardano-db-sync: one row for each
+// label of a transaction whose scripts succeeded, listed in chain order.
+namespace bfmetadata
+
+// The number of transactions that use a label, by label.
+priv const LABELS: u8 = 140
+// By label and location: the transaction id, then the metadatum as the block writes it.
+priv const ENTRIES: u8 = 141
+
+priv const ROOT: str = "/metadata/txs/labels"
+
+// The auxiliary data of the transaction at `tx` in a block.
+@derive(Copy)
+priv struct Listed {
+    priv tx: u64
+    priv data: [u8]
+}
+
+/// Stages the metadata of the stored block `raw`, whose transactions `block` lists. Call it once
+/// for each block, in order. Byron blocks have none, and neither has a transaction that failed
+/// phase 2, as db-sync keeps none of those.
+pub fn project(history: store.Store, block: bfrows.Block, raw: [u8], mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error }
+{
+    if block.kind < blocks.SHELLEY { return }
+    let listed = auxiliary_map(raw) catch {
+        cbor.Error { at, fault } => fail internal("stored block: $fault at byte $at"),
+    }
+    // Before Conway the last of a repeated index stays.
+    let found: Vec<Option<[u8]>> = []
+    for _ in 0..block.effects.len() { found.push(.None) }
+    for entry in listed {
+        if entry.tx >= found.len() { fail internal("auxiliary data of transaction ${entry.tx} of ${found.len()}") }
+        found[entry.tx] = .Some(entry.data)
+    }
+    for tx in 0..found.len() {
+        let .Some(data) = found[tx] else { continue }
+        if !block.effects[tx].valid { continue }
+        let parsed = parse(block.kind, data)?
+        for i in 0..parsed.metadata.len() {
+            let label = bfrows.number(parsed.metadata[i].label)
+            let counter = bfrows.key(LABELS, label.view_of())
+            let count: u64 = if batch.get(history, counter.view_of())? is .Some(stored) {
+                bfrows.uint(stored.view_of())?
+            } else {
+                0
+            }
+            batch.put(move counter, bfrows.number(count + 1))
+            let row = std.bytes.Bytes.with_capacity(32 + parsed.metadata[i].value.len())
+            row.push_bytes(block.effects[tx].id)
+            row.push_bytes(parsed.metadata[i].value)
+            batch.put(bfrows.item(ENTRIES, label.view_of(), block.height, tx, 0), row.into_vec())
+        }
+    }
+}
+
+/// Answers the metadata routes: `path` is the route below `/api/v0` and `page` its `page`, `count`
+/// and `order`. `.None` for the paths of other packages. A label that no transaction uses, and a
+/// page past the last entry of one, fail `.Missing`, as Blockfrost answers 404.
+pub fn query(history: store.Store, path: str, page: apitypes.Page) -> Option<str>
+    needs { store.Native } fails { apitypes.Error }
+{
+    if path == ROOT { return .Some(labels(history, page)?) }
+    if !path.starts_with(ROOT) || path.byte(ROOT.len()) != '/' { return .None }
+    let rest: view str = path[ROOT.len() + 1..]
+    let binary = rest.ends_with("/cbor")
+    let text: view str = if binary { rest[..rest.len() - 5] } else { rest }
+    if text.contains("/") { return .None }
+    .Some(entries(history, label_number(text)?, binary, page)?)
+}
+
+priv fn labels(history: store.Store, page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error }
+{
+    let rows = bfrows.page(history, [LABELS], page)?
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..rows.len() {
+        let key = rows[i].key.view_of()
+        // The table, the length of the id and the label.
+        if key.len() != 13 { fail internal("metadata label row of ${key.len()} bytes") }
+        let label = bfrows.uint(key[5..])?
+        let count = bfrows.uint(rows[i].value.view_of())?
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"label\":\"")
+        out.push_u64(label)
+        out.push_str("\",\"cip10\":")
+        if cip10(label) is .Some(description) {
+            std.json.push_str(mut out, description)
+        } else {
+            out.push_str("null")
+        }
+        out.push_str(",\"count\":\"")
+        out.push_u64(count)
+        out.push_str("\"}")
+    }
+    out.push_byte(']')
+    finish(move out)?
+}
+
+// One page of the entries of `label`, with their JSON or their CBOR.
+priv fn entries(history: store.Store, label: u64, binary: bool, page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error }
+{
+    let prefix = bfrows.key(ENTRIES, bfrows.number(label).view_of())
+    let rows = bfrows.page(history, prefix.view_of(), page)?
+    if rows.is_empty() { fail .Missing }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..rows.len() {
+        let row = rows[i].value.view_of()
+        if row.len() <= 32 { fail internal("metadata entry of ${row.len()} bytes") }
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"tx_hash\":\"")
+        push_hex(mut out, row[..32])
+        out.push_byte('"')
+        if binary {
+            cbor_fields(mut out, label, row[32..])?
+        } else {
+            json_field(mut out, row[32..])?
+        }
+        out.push_byte('}')
+        check_size(out.len())?
+    }
+    out.push_byte(']')
+    finish(move out)?
+}
+
+priv fn label_number(text: str) -> u64 fails { apitypes.Error } {
+    // The number parser takes a sign, which the reference server does not.
+    if text.is_empty() || text.byte(0) == '+' { fail bad_label() }
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } => fail bad_label(),
+        std.Overflow { .. } => fail bad_label(),
+    }
+}
+
+// Blockfrost's message for a label that is not a number.
+priv fn bad_label() -> apitypes.Error {
+    .Invalid { reason: "Missing, out of range or malformed label." }
+}
+
+// The descriptions of the CIP-10 registry, as backend-ryo 6.8.3 holds them.
+priv fn cip10(label: u64) -> Option<str> {
+    match label {
+        87 => .Some("milkomeda.com - The protocol magic for the milkomeda protocol"),
+        88 => .Some("milkomeda.com - the destination address in the sidechain"),
+        309 => .Some("Proof of Existence record"),
+        674 => .Some("CIP-0020 - Transaction message/comment metadata"),
+        721 => .Some("CIP-0025 - NFT Metadata Standard"),
+        777 => .Some("CIP-0027 - Royalties Standard"),
+        1188 => .Some("paradiso.app marketplace metadata"),
+        1189 => .Some("paradiso.app services metadata"),
+        1870 => .Some("Open Badges v2.0 compliant metadata"),
+        1967 => .Some("nut.link metadata oracles registry"),
+        1968 => .Some("nut.link metadata oracles data points"),
+        1988 => .Some("cardahub.io marketplace metadata"),
+        1989 => .Some("cardahub.io services metadata"),
+        6770 => .Some("fortunes.coconutpool.com fortune teller"),
+        61284 | 61285 | 61286 => .Some("CIP-0015 - Catalyst registration"),
+        _ => .None,
+    }
+}
+
+// The auxiliary data map of a block [kind, [header, bodies, witnesses, auxiliary, ..]] of an era
+// after Byron, in the order written.
+priv fn auxiliary_map(raw: [u8]) -> Vec<Listed> from { raw } fails { cbor.Error } {
+    let d = decoder(raw)?
+    let _ = d.array(raw)?
+    let _ = d.u64(raw)?
+    let _ = d.array(raw)?
+    for _ in 0..3 { d.skip(raw)? }
+    let length = d.map(raw)?
+    let listed: Vec<Listed> = []
+    while more(mut d, raw, length, listed.len())? {
+        let tx = d.u64(raw)?
+        listed.push(Listed { tx, data: wire.raw(mut d, raw)? })
+    }
+    listed
+}
+
+// Whether the map of `length` entries, `read` of them done, has one more. It consumes the break
+// of an indefinite one.
+priv fn more(mut d: cbor.Decoder, data: [u8], length: Option<u64>, read: u64) -> bool fails { cbor.Error } {
+    if length is .Some(count) { return read < count }
+    if !(d.peek_kind(data)? is .Break) { return true }
+    d.break_code(data)?
+    false
+}

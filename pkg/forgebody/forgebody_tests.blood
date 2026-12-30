@@ -1,0 +1,275 @@
+namespace forgebody
+
+// The samples are blocks of the public Apex Vector chains, as the ImmutableDB stores them.
+
+// A block: its slot, its transactions as the mempool holds them, and what follows its header.
+priv struct Real {
+    kind: u8
+    slot: u64
+    items: Vec<Vec<u8>>
+    valid: Vec<bool>
+    segments: Vec<u8>
+    size: u64
+    hash: [u8; 32]
+}
+
+priv fn read(path: str) -> Real needs { std.sys.Fs, headers.Native } fails {
+    std.sys.IoError, cbor.Error, headers.Malformed, txseq.Malformed, txseq.Mismatch, headers.NativeFault
+} {
+    let data = std.sys.Fs.read(path)?
+    let info = blocks.inspect(data.view_of(), 86_400)?
+    let header = headers.parse(data[info.start..info.end])?
+    let kind = info.header.kind
+    let items: Vec<Vec<u8>> = []
+    let valid: Vec<bool> = []
+    let txs = txseq.parse(data.view_of(), kind, info.end, header.body_size, header.body_hash)?
+    for i in 0..txs.len() {
+        items.push(txenvelope.wire_item(kind, txs[i])?)
+        valid.push(txs[i].phase2_valid)
+    }
+    let segments = data[info.end..info.end + header.body_size].to_vec()
+    Real { kind, slot: info.header.slot, items, valid, segments, size: header.body_size, hash: header.body_hash }
+}
+
+priv fn pending(real: Real) -> Vec<Pending> from { real } fails { cbor.Error } {
+    let out: Vec<Pending> = []
+    for i in 0..real.items.len() {
+        let tx = txwire.Tx.parse(real.items[i].view_of())?
+        out.push(Pending { tx, phase2_valid: real.valid[i], ref_script_bytes: 0 })
+    }
+    out
+}
+
+priv fn roomy() -> Limits {
+    Limits {
+        body_bytes: std.u64.MAX,
+        ex_units: updates.ExUnits { memory: std.u64.MAX, steps: std.u64.MAX },
+        ref_script_bytes: std.u64.MAX,
+    }
+}
+
+priv fn segments(body: Body) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    body.put(mut e)
+    e.finish()
+}
+
+// The phase 2 claims that txseq reads from a block with this body. It also checks the size and the
+// hash of the body. The header is a placeholder item.
+priv fn claims(kind: u8, body: Body) -> Vec<bool> needs { headers.Native } fails {
+    txseq.Malformed, txseq.Mismatch, headers.NativeFault
+} {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(kind.to_u64())
+    e.array(5)
+    e.array(0)
+    let start = e.len()
+    body.put(mut e)
+    let txs = txseq.parse(e.view_of(), kind, start, body.size, body.hash)?
+    let out: Vec<bool> = []
+    for i in 0..txs.len() { out.push(txs[i].phase2_valid) }
+    out
+}
+
+// The number of transactions and the body size under a body size limit.
+priv fn under_size(kind: u8, txs: [Pending], body_bytes: u64) -> (u64, u64)
+    needs { headers.Native }
+    fails { Error, headers.NativeFault }
+{
+    let body = build(kind, txs, Limits { body_bytes, ..roomy() })?
+    assert body.size == segments(body).len()
+    (body.count, body.size)
+}
+
+test "the body of each real block is rebuilt from its transactions, with the commitments of its header" {
+    provide { std.sys.Host, headers.Native } {
+        let paths: [str; 11] = [
+            "fixtures/blocks/vector-mainnet-babbage.block",
+            "fixtures/blocks/vector-mainnet-conway.block",
+            "fixtures/blocks/vector-mainnet-conway-tx.block",
+            "fixtures/txseq/vector-testnet-babbage-13223208.cbor",
+            "fixtures/txseq/vector-testnet-conway-38586337.cbor",
+            "fixtures/txseq/vector-testnet-conway-21244087.cbor",
+            "fixtures/witnesses/vector-testnet-babbage-data-12644992.cbor",
+            "fixtures/witnesses/vector-testnet-babbage-redeemers-1834663.cbor",
+            "fixtures/witnesses/vector-testnet-conway-data-21215242.cbor",
+            "fixtures/witnesses/vector-testnet-conway-plutus-v2-21824202.cbor",
+            "fixtures/witnesses/vector-testnet-conway-redeemer-list-20142138.cbor",
+        ]
+        for path in paths {
+            let real = read(path)?
+            let txs = pending(real)?
+            let body = build(real.kind, txs.view_of(), roomy())?
+            assert body.count == real.items.len()
+            assert std.bytes.eq(segments(body).view_of(), real.segments.view_of())
+            assert body.size == real.size && body.hash == real.hash
+        }
+    }
+}
+
+test "the body size limit takes the longest prefix that fits, to the byte" {
+    provide { std.sys.Host, headers.Native } {
+        // 25 transactions of 225 bytes each. Arrays of up to 23 entries are definite.
+        let real = read("fixtures/txseq/vector-testnet-conway-21244087.cbor")?
+        let txs = pending(real)?
+        assert under_size(real.kind, txs.view_of(), 5631)? == (25, 5631)
+        assert under_size(real.kind, txs.view_of(), 5630)? == (24, 5406)
+        assert under_size(real.kind, txs.view_of(), 5406)? == (24, 5406)
+        assert under_size(real.kind, txs.view_of(), 5405)? == (23, 5179)
+
+        let body = build(real.kind, txs.view_of(), Limits { body_bytes: 5405, ..roomy() })?
+        assert body.bodies[0] == 0x97 && body.witnesses[0] == 0x97
+        assert claims(real.kind, body)?.len() == 23
+    }
+}
+
+test "auxiliary data is indexed by the position in the block, with indefinite maps past 23 entries" {
+    provide { std.sys.Host, headers.Native } {
+        // One transaction with auxiliary data, repeated: the producer checks no conflict.
+        let real = read("fixtures/blocks/vector-mainnet-conway-tx.block")?
+        let one = pending(real)?
+        let txs: Vec<Pending> = []
+        for _ in 0..25 { txs.push(Pending { tx: one[0].tx, phase2_valid: true, ref_script_bytes: 0 }) }
+        assert under_size(real.kind, txs.view_of(), 38208)? == (25, 38208)
+        assert under_size(real.kind, txs.view_of(), 38207)? == (24, 36679)
+
+        let body = build(real.kind, txs.view_of(), roomy())?
+        assert body.auxiliary[0] == 0xbf && body.auxiliary[body.auxiliary.len() - 1] == 0xff
+        assert claims(real.kind, body)?.len() == 25
+    }
+}
+
+test "the invalid list holds the positions of the failed verdicts" {
+    provide { std.sys.Host, headers.Native } {
+        let real = read("fixtures/txseq/vector-testnet-conway-21244087.cbor")?
+        let txs = pending(real)?
+        txs[1].phase2_valid = false
+        txs[3].phase2_valid = false
+        let body = build(real.kind, txs.view_of(), roomy())?
+        assert std.bytes.eq(body.invalid.view_of(), b"\x82\x01\x03")
+        let read_back = claims(real.kind, body)?
+        for i in 0..read_back.len() { assert read_back[i] == (i != 1 && i != 3) }
+
+        // More than 23 failures give an indefinite list, and the index 24 takes two bytes.
+        for i in 0..txs.len() { txs[i].phase2_valid = false }
+        let body = build(real.kind, txs.view_of(), roomy())?
+        let expected: Vec<u8> = [0x9f]
+        for i in 0..24u8 { expected.push(i) }
+        expected.push(0x18)
+        expected.push(24)
+        expected.push(0xff)
+        assert std.bytes.eq(body.invalid.view_of(), expected.view_of())
+        for valid in claims(real.kind, body)? { assert !valid }
+        assert under_size(real.kind, txs.view_of(), 5658)? == (25, 5658)
+        assert under_size(real.kind, txs.view_of(), 5657)? == (24, 5431)
+    }
+}
+
+test "the execution units of the redeemers bound the block, in memory and in steps" {
+    provide { std.sys.Host, headers.Native } {
+        // Redeemers of (132638, 63548173), (500000, 200000000) and (1100, 230100).
+        let first = read("fixtures/witnesses/vector-testnet-conway-redeemer-list-20142138.cbor")?
+        let second = read("fixtures/witnesses/vector-testnet-conway-data-21215242.cbor")?
+        let third = read("fixtures/witnesses/vector-testnet-conway-plutus-v2-21824202.cbor")?
+        let a = pending(first)?
+        let b = pending(second)?
+        let c = pending(third)?
+        let txs: Vec<Pending> = [a[0], b[0], c[0]]
+
+        let total = updates.ExUnits { memory: 633_738, steps: 263_778_273 }
+        let body = build(blocks.CONWAY, txs.view_of(), Limits { ex_units: total, ..roomy() })?
+        assert body.count == 3 && body.ex_units == total
+
+        let less_memory = updates.ExUnits { memory: total.memory - 1, ..total }
+        assert build(blocks.CONWAY, txs.view_of(), Limits { ex_units: less_memory, ..roomy() })?.count == 2
+        let less_steps = updates.ExUnits { steps: total.steps - 1, ..total }
+        assert build(blocks.CONWAY, txs.view_of(), Limits { ex_units: less_steps, ..roomy() })?.count == 2
+
+        // The third would fit beside the first, but the second does not: the choice ends there.
+        let skipping = updates.ExUnits { memory: 133_738, ..total }
+        assert build(blocks.CONWAY, txs.view_of(), Limits { ex_units: skipping, ..roomy() })?.count == 1
+    }
+}
+
+priv fn params() -> updates.Params {
+    let scripts = updates.Scripts {
+        cost_models: updates.CostModels {},
+        prices: updates.Prices { memory: updates.Ratio.new(577, 10_000), steps: updates.Ratio.new(721, 10_000_000) },
+        max_tx_units: updates.ExUnits { memory: 16_000_000, steps: 10_000_000_000 },
+        max_block_units: updates.ExUnits { memory: 80_000_000, steps: 40_000_000_000 },
+        max_value_size: 5_000,
+        collateral_percentage: 150,
+        max_collateral_inputs: 3,
+    }
+    updates.Params {
+        min_fee_a: 45,
+        min_fee_b: 156_253,
+        max_block_body_size: 180_224,
+        max_tx_size: 16_384,
+        max_block_header_size: 1_100,
+        key_deposit: 0,
+        pool_deposit: 0,
+        e_max: 18,
+        n_opt: 100,
+        a0: updates.Ratio.new(0, 1),
+        rho: updates.Ratio.new(1, 100_000),
+        tau: updates.Ratio.new(1, 1_000_000),
+        protocol_version: updates.Version { major: 10, minor: 0 },
+        min_pool_cost: 0,
+        coins_per_utxo_byte: .Some(4_310),
+        scripts: .Some(move scripts),
+    }
+}
+
+test "the parameters give the limits, and only Conway bounds the reference scripts" {
+    let conway = Limits.of(blocks.CONWAY, params())?
+    assert conway.body_bytes == 180_224
+    assert conway.ex_units == updates.ExUnits { memory: 80_000_000, steps: 40_000_000_000 }
+    assert conway.ref_script_bytes == 1_048_576
+    assert Limits.of(blocks.BABBAGE, params())?.ref_script_bytes == std.u64.MAX
+    assert (try Limits.of(blocks.ALONZO, params())) is .Err(_)
+    let without = params()
+    without.scripts = .None
+    assert (try Limits.of(blocks.CONWAY, without)) is .Err(_)
+}
+
+test "the reference script bytes that the ledger charged bound the block" {
+    provide { std.sys.Host, headers.Native } {
+        let real = read("fixtures/txseq/vector-testnet-conway-21244087.cbor")?
+        let txs = pending(real)?
+        txs[0].ref_script_bytes = 600_000
+        txs[1].ref_script_bytes = 448_576
+        txs[2].ref_script_bytes = 1
+        let max = Limits.of(blocks.CONWAY, params())?
+        let body = build(real.kind, txs.view_of(), max)?
+        assert body.count == 2 && body.ref_script_bytes == 1_048_576
+        txs[1].ref_script_bytes = 448_577
+        assert build(real.kind, txs.view_of(), max)?.count == 1
+    }
+}
+
+// Why [[build]] gives no body, or `.None`.
+priv fn refusal(kind: u8, txs: [Pending]) -> Option<Error> needs { headers.Native } fails { headers.NativeFault } {
+    try {
+        let _ = build(kind, txs, roomy())?
+        .None
+    } catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        e => .Some(e),
+    }
+}
+
+test "another block era, a transaction of another era and a broken transaction are refused" {
+    provide { std.sys.Host, headers.Native } {
+        let real = read("fixtures/txseq/vector-testnet-babbage-13223208.cbor")?
+        let txs = pending(real)?
+        assert refusal(blocks.ALONZO, [])? == .Some(.Era { kind: blocks.ALONZO })
+        assert refusal(blocks.CONWAY, txs.view_of())? == .Some(.TxEra { index: 0 })
+
+        // A ledger transaction of one item.
+        let item: Vec<u8> = b"\x82\x06\xd8\x18\x42\x81\x01"
+        let broken = Pending { tx: txwire.Tx.parse(item.view_of())?, phase2_valid: true, ref_script_bytes: 0 }
+        assert refusal(blocks.CONWAY, [broken])? is .Some(.Malformed { index: 0, .. })
+    }
+}

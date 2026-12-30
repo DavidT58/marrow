@@ -1,0 +1,153 @@
+namespace forgebody
+
+// The pool checks no ledger rule: these tests admit the transactions of real blocks in block order,
+// with the effects of their bytes and a chosen measure.
+
+priv const ROOM: mempool.Cost = mempool.Cost {
+    bytes: 1_000_000, ex_memory: 1_000_000, ex_steps: 1_000_000, ref_script_bytes: 1_000_000,
+    validation_micros: 1_000_000,
+}
+
+priv fn measure(bytes: u64) -> mempool.Cost {
+    mempool.Cost { bytes, ex_memory: 10, ex_steps: 1_000, ref_script_bytes: 1_000, validation_micros: 1 }
+}
+
+// The base of the block of `real`: a parent of these tests and the slot of the block.
+priv fn base_of(real: Real) -> mempool.Base {
+    mempool.Base { point: wire.Point.At { slot: real.slot - 1, hash: [3; 32] }, slot: real.slot }
+}
+
+// A pool on [[base_of]] with the transactions of `real`.
+priv fn filled(
+    real: Real, cost: mempool.Cost, capacity: mempool.Cost, marks: mempool.Watermarks = mempool.Watermarks {},
+) -> mempool.Pool
+    needs { headers.Native }
+    fails { cbor.Error, mempool.Refused, headers.NativeFault }
+{
+    let pool = mempool.Pool.new(base_of(real), capacity, [7; 16], marks)
+    for i in 0..real.items.len() {
+        let tx = txwire.Tx.parse(real.items[i].view_of())?
+        let id: [u8; 32] = [0; 32]
+        headers.blake2b(txenvelope.parse(real.kind, .Optional, tx.payload)?.body, mut id)?
+        let effects = mempool.Effects.from_tx(tx, real.valid[i])?
+        let revision = pool.revision()
+        let _ = pool.admit(revision, txwire.TxId { era: tx.era, kind: 0, hash: id }, tx, effects, cost)?
+    }
+    pool
+}
+
+// Why [[from_pool]] gives no body, or `.None`.
+priv fn unready(pool: mempool.Pool, base: mempool.Base, kind: u8) -> Option<mempool.Unready>
+    needs { headers.Native }
+    fails { Error, headers.NativeFault }
+{
+    try {
+        let _ = from_pool(pool, base, kind, roomy())?
+        .None
+    } catch {
+        mempool.Unready.Base { found } => .Some(.Base { found }),
+        mempool.Unready.Revalidating { backlog } => .Some(.Revalidating { backlog }),
+        mempool.Unready.Evicting => .Some(.Evicting),
+        _ => ?,
+    }
+}
+
+test "the transactions of the pool rebuild each real block in their order" {
+    provide { std.sys.Host, headers.Native } {
+        let paths: [str; 4] = [
+            "fixtures/blocks/vector-mainnet-conway-tx.block",
+            "fixtures/txseq/vector-testnet-babbage-13223208.cbor",
+            "fixtures/txseq/vector-testnet-conway-38586337.cbor",
+            "fixtures/txseq/vector-testnet-conway-21244087.cbor",
+        ]
+        for path in paths {
+            let real = read(path)?
+            let pool = filled(real, measure(1), ROOM)?
+            let body = from_pool(pool, base_of(real), real.kind, roomy())?
+            assert body.count == real.items.len()
+            assert std.bytes.eq(segments(body).view_of(), real.segments.view_of())
+            assert body.hash == real.hash
+        }
+    }
+}
+
+test "the sizes of the pool leave 1,024 bytes of the block free" {
+    provide { std.sys.Host, headers.Native } {
+        let real = read("fixtures/txseq/vector-testnet-conway-21244087.cbor")?
+        // The segments of 8 of these transactions fit in 1,924 bytes, their sizes of the pool do not.
+        let pool = filled(real, measure(300), ROOM)?
+        let at = base_of(real)
+        assert from_pool(pool, at, real.kind, Limits { body_bytes: 1_924, ..roomy() })?.count == 3
+        assert from_pool(pool, at, real.kind, Limits { body_bytes: 1_923, ..roomy() })?.count == 2
+        assert from_pool(pool, at, real.kind, Limits { body_bytes: 1_023, ..roomy() })?.count == 0
+    }
+}
+
+test "the units and reference script bytes of the pool bound the choice" {
+    provide { std.sys.Host, headers.Native } {
+        let real = read("fixtures/txseq/vector-testnet-conway-21244087.cbor")?
+        let pool = filled(real, measure(1), ROOM)?
+        let at = base_of(real)
+        let memory = updates.ExUnits { memory: 25, steps: 1_000_000 }
+        assert from_pool(pool, at, real.kind, Limits { ex_units: memory, ..roomy() })?.count == 2
+        let steps = updates.ExUnits { memory: 1_000_000, steps: 2_999 }
+        assert from_pool(pool, at, real.kind, Limits { ex_units: steps, ..roomy() })?.count == 2
+        let body = from_pool(pool, at, real.kind, Limits { ref_script_bytes: 3_000, ..roomy() })?
+        assert body.count == 3 && body.ref_script_bytes == 3_000
+    }
+}
+
+test "no body unless the pool stands on the parent and the slot of the block" {
+    provide { std.sys.Host, headers.Native } {
+        let real = read("fixtures/txseq/vector-testnet-babbage-13223208.cbor")?
+        let pool = filled(real, measure(1), ROOM)?
+        let at = base_of(real)
+        assert unready(pool, at, real.kind)? == .None
+        let later = mempool.Base { slot: at.slot + 1, ..at }
+        assert unready(pool, later, real.kind)? == .Some(.Base { found: at })
+        let other = mempool.Base { point: wire.Point.Origin, ..at }
+        assert unready(pool, other, real.kind)? == .Some(.Base { found: at })
+    }
+}
+
+test "no body while transactions wait to be validated again" {
+    provide { std.sys.Host, headers.Native } {
+        let real = read("fixtures/txseq/vector-testnet-babbage-13223208.cbor")?
+        let pool = filled(real, measure(1), ROOM)?
+        let at = base_of(real)
+        let _ = pool.restart()
+        assert unready(pool, at, real.kind)? == .Some(.Revalidating { backlog: 2 })
+        let revision = pool.revision()
+        let _ = pool.keep(revision)?
+        assert unready(pool, at, real.kind)? == .Some(.Revalidating { backlog: 1 })
+        let revision = pool.revision()
+        let _ = pool.keep(revision)?
+        let body = from_pool(pool, at, real.kind, roomy())?
+        assert std.bytes.eq(segments(body).view_of(), real.segments.view_of())
+    }
+}
+
+test "no body while an eviction waits for its new transaction" {
+    provide { std.sys.Host, headers.Native } {
+        let real = read("fixtures/txseq/vector-testnet-babbage-13223208.cbor")?
+        let cost = mempool.Cost { retained_bytes: 60, ..measure(1) }
+        let capacity = mempool.Cost { retained_bytes: 1_000, ..ROOM }
+        let pool = filled(real, cost, capacity, mempool.Watermarks { evict: .Some(100) })?
+        assert pool.try_eviction(1, 10)
+        let revision = pool.revision()
+        let _ = pool.keep(revision)?
+        assert unready(pool, base_of(real), real.kind)? == .Some(.Evicting)
+    }
+}
+
+test "the verdict of the pool decides the invalid list, not the claim of the bytes" {
+    provide { std.sys.Host, headers.Native } {
+        let real = read("fixtures/txseq/vector-testnet-babbage-13223208.cbor")?
+        real.valid[1] = false
+        let pool = filled(real, measure(1), ROOM)?
+        let body = from_pool(pool, base_of(real), real.kind, roomy())?
+        assert std.bytes.eq(body.invalid.view_of(), b"\x81\x01")
+        let read_back = claims(real.kind, body)?
+        assert read_back[0] && !read_back[1]
+    }
+}

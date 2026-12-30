@@ -1,0 +1,315 @@
+// `queryLedgerState/utxo` of Ogmios v7: the unspent outputs at a pinned height, by output
+// reference, by address, or all of them. The queries of `ledgerindex` give them in output reference
+// order, as the ledger writes them in the queried era; `render.blood` writes them as Ogmios JSON.
+namespace ogutxo
+
+/// The largest result of [[query]], in bytes. A larger one fails `.TooLarge`: [[open]] gives it in
+/// parts.
+pub const MAX_RESULT_BYTES: u64 = 16_777_216
+
+// The answers to the three UTxO queries do not depend on the local version.
+priv const LOCAL_VERSION: u16 = 23
+// The block kind whose lenient decoder reads the query addresses.
+priv const SHELLEY: u8 = 2
+// Output references that one part of a result looks up.
+priv const REFERENCE_PAGE: u64 = 128
+
+// What the params of a request ask for.
+priv enum Filter {
+    // In output reference order, once each.
+    References { inputs: Vec<acquire.TxIn> }
+    // As the ledger keeps them.
+    Addresses { kept: Vec<Vec<u8>> }
+    Whole
+}
+
+// What is left to read.
+priv enum Source {
+    // The references of the request, in order; those before `at` are answered.
+    References { inputs: Vec<acquire.TxIn>, at: u64 }
+    // The pages of a query by address or of the whole set.
+    Pages { map: ledgerindex.MapScan }
+}
+
+/// The result of one query in parts: each [[Scan.next]] does bounded work. All calls take the pin
+/// of [[open]], so the whole result is the set at its height, whatever the chain does meanwhile.
+pub struct Scan {
+    priv era: localquery.Era
+    // The block kind of the era, in whose form the index writes the outputs.
+    priv kind: u8
+    // `.None` once the result is complete, and after a failure.
+    priv source: Option<Source>
+    // The next part of the CBOR map of the outputs.
+    priv page: cbor.Encoder
+    // Whether the header of that map is read, and the outputs written so far.
+    priv header: bool = false
+    priv count: u64 = 0
+    priv opened: bool = false
+    priv done: bool = false
+}
+
+/// The result of `queryLedgerState/utxo` at the height that `pin` holds: the JSON array of the
+/// outputs that the raw JSON `params` of the request ask for (`{}` or `null`: all of them), in
+/// output reference order. `era` is that of the ledger at the pin. For bounded requests: a result
+/// over [[MAX_RESULT_BYTES]] fails `.TooLarge`. Other failures: see [[open]].
+pub fn query(db: store.Store, pin: store.Pin, era: localquery.Era, params: str) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let scan = open(db, pin, era, params)?
+    let out = ""
+    let done = false
+    while !done {
+        done = scan.next(db, pin, mut out)?
+        if out.len() > MAX_RESULT_BYTES { fail .TooLarge }
+    }
+    out
+}
+
+/// Starts the result of [[query]] for a caller that sends it in parts: call [[Scan.next]] until it
+/// is true. Fails `.Invalid` for params that Ogmios refuses, `.Rpc` 2002 in an era without the
+/// query (Byron), and `.NotReady` at the origin, where the index has no records (see [[origin]]),
+/// or once the pin has expired.
+pub fn open(db: store.Store, pin: store.Pin, era: localquery.Era, params: str) -> Scan
+    needs { store.Native } fails { apitypes.Error } {
+    let filter = parse_params(params)?
+    let kind = block_kind(era)?
+    if !pin.active(db) || pin.tip().point is .Origin { fail .NotReady }
+    // The index reads `raw` only for a query that it does not type: here `[7]`, GetUTxOWhole.
+    let whole: Vec<u8> = [0x81, 0x07]
+    let source: Source = match move filter {
+        .References { inputs } => .References { inputs, at: 0 },
+        .Addresses { kept } => {
+            let addresses: Vec<[u8]> = []
+            for at in kept { addresses.push(at.view_of()) }
+            let request = acquire.LedgerRequest { era, query: .UtxoByAddress { addresses }, raw: whole.view_of() }
+            .Pages { map: paged(db, pin, request)? }
+        },
+        .Whole => {
+            let request = acquire.LedgerRequest { era, query: .Other, raw: whole.view_of() }
+            .Pages { map: paged(db, pin, request)? }
+        },
+    }
+    Scan { era, kind, source: .Some(source), page: cbor.Encoder.new() }
+}
+
+/// The result at the origin, where the store has no records: from `state`, a ledger that has
+/// applied no block and holds no pending transaction. The genesis set comes whole, within the
+/// bounds of `localanswers.Limits`, else `.TooLarge`. Fails as [[open]] does, and `.NotReady`
+/// once `state` has applied a block.
+pub fn origin(state: ledger.State, params: str) -> str fails { apitypes.Error } {
+    let filter = parse_params(params)?
+    let .Some(era) = localquery.Era.from_index(state.time.current_era()) else {
+        fail .Internal { reason: "the ledger is in an unknown era" }
+    }
+    let kind = block_kind(era)?
+    if state.height != 0 { fail .NotReady }
+    let page = cbor.Encoder.new()
+    let limits = localanswers.Limits {}
+    try {
+        match move filter {
+            .References { inputs } => {
+                localanswers.utxo_by_inputs(state.coins, era, inputs.view_of(), limits, mut page)?
+            },
+            .Addresses { kept } => {
+                let addresses: Vec<[u8]> = []
+                for at in kept { addresses.push(at.view_of()) }
+                localanswers.utxo_by_addresses(state.coins, era, addresses.view_of(), limits, mut page)?
+            },
+            .Whole => localanswers.utxo_whole(state.coins, era, limits, mut page)?,
+        }
+    } catch {
+        localanswers.Error.TooLarge => fail .TooLarge,
+        _ => fail .Internal { reason: "cannot write the genesis outputs" },
+    }
+    let out = "["
+    let header = false
+    let count: u64 = 0
+    put_entries(kind, page.view_of(), mut header, mut count, mut out)?
+    out.push("]")
+    out
+}
+
+/// Appends the next part of the result to `out`, possibly nothing. True when the JSON array is
+/// complete; a later call appends nothing. Each call takes the `db` and `pin` of [[open]]. After
+/// a failure the result cannot be completed: abandon it (a later call fails `.NotReady`).
+pub fn Scan.next(mut s: Scan, db: store.Store, pin: store.Pin, mut out: str) -> bool
+    needs { store.Native } fails { apitypes.Error } {
+    if s.done { return true }
+    // A scan that failed keeps no source, so it cannot complete a partial result.
+    let .Some(source) = s.source.take() else { fail .NotReady }
+    let (rest, done): (Source, bool) = match move source {
+        .References { inputs, at } => {
+            let end = std.num.min(at + REFERENCE_PAGE, inputs.len())
+            let wanted: Vec<acquire.TxIn> = inputs.view_of()[at..end].to_vec()
+            let whole: Vec<u8> = [0x81, 0x07]
+            let request = acquire.LedgerRequest { era: s.era, query: .UtxoByTxIn { inputs: wanted }, raw: whole.view_of() }
+            // Each answer is a map of its own.
+            s.header = false
+            let version = local_version()?
+            ledgerindex.answer(db, pin, request, version, mut s.page) catch { e => fail ledger_error(move e) }
+            let last = end == inputs.len()
+            (.References { inputs, at: end }, last)
+        },
+        .Pages { map } => {
+            let last = map.next(db, pin, mut s.page) catch { e => fail ledger_error(move e) }
+            (.Pages { map }, last)
+        },
+    }
+    if !s.opened {
+        out.push("[")
+        s.opened = true
+    }
+    put_entries(s.kind, s.page.view_of(), mut s.header, mut s.count, mut out)?
+    s.page.clear()
+    if done {
+        out.push("]")
+        s.done = true
+    } else {
+        s.source = .Some(rest)
+    }
+    done
+}
+
+priv fn local_version() -> localquery.Version fails { apitypes.Error } {
+    localquery.Version.new(LOCAL_VERSION) catch { _ => fail .Internal { reason: "no local version of the index" } }
+}
+
+priv fn paged(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest)
+    -> ledgerindex.MapScan needs { store.Native } fails { apitypes.Error } {
+    let version = local_version()?
+    let opened = ledgerindex.map_scan(db, pin, request, version) catch { e => fail ledger_error(move e) }
+    let .Some(scan) = move opened else { fail .Internal { reason: "the index gives no pages for the query" } }
+    scan
+}
+
+// Writes the outputs of the next part of a CBOR map `[txid, index] => output`. Its header comes
+// with the first output, and a break ends an indefinite map.
+priv fn put_entries(kind: u8, part: [u8], mut header: bool, mut count: u64, mut out: str)
+    fails { apitypes.Error } {
+    if part.is_empty() { return }
+    try {
+        let d = cbor.Decoder.new(part, cbor.Options { max_bytes: part.len(), max_depth: part.len(), max_items: part.len() })?
+        if !header {
+            let _ = d.map(part)?
+            header = true
+        }
+        while d.at() < part.len() {
+            if d.peek_kind(part)? is .Break {
+                d.break_code(part)?
+                break
+            }
+            let _ = d.array(part)?
+            let id = d.bytes_slice(part)?
+            let index = d.u64(part)?
+            let data = wire.raw(mut d, part)?
+            if count > 0 { out.push(",") }
+            out.push(r#"{"transaction":{"id":""#)
+            std.enc.push_hex(mut out, id, id.len())
+            out.push(r#""},"index":"#)
+            std.text.push_u64(mut out, index)
+            out.push(",")
+            let output = read_output(kind, data)?
+            // The index writes the address as the ledger keeps it.
+            put_members(output, output.address, mut out)?
+            out.push("}")
+            count += 1
+        }
+        d.expect_end()?
+    } catch {
+        cbor.Error { .. } => fail .Internal { reason: "the index gives a malformed map of outputs" },
+        e => fail e,
+    }
+}
+
+// The block kind of the outputs of `era`. Ogmios has no UTxO query in Byron, and the ledger here
+// has no Dijkstra.
+priv fn block_kind(era: localquery.Era) -> u8 fails { apitypes.Error } {
+    match era {
+        .Shelley => 2,
+        .Allegra => 3,
+        .Mary => 4,
+        .Alonzo => 5,
+        .Babbage => 6,
+        .Conway => 7,
+        .Byron | .Dijkstra => fail .Rpc { code: 2002, message: "Query unavailable in the current era.", data: "null" },
+    }
+}
+
+priv fn ledger_error(move e: ledgerindex.Error) -> apitypes.Error {
+    match move e {
+        .Store { error } => match error {
+            // The pin expired: the result would no longer be that of its height.
+            .SnapshotGone => .NotReady,
+            _ => .Internal { reason: error.describe() },
+        },
+        .Corrupt { reason } => .Internal { reason },
+        .Ledger { reason } => .Internal { reason },
+        .Unsupported => .Internal { reason: "the index does not answer the query" },
+        .Query { reason } => .Invalid { reason },
+        .TooLarge => .TooLarge,
+    }
+}
+
+// The params as Ogmios 7.0.0 reads them: output references, else addresses, else no member at all.
+// Other members beside the first two are ignored.
+priv fn parse_params(params: str) -> Filter fails { apitypes.Error } {
+    let doc = std.json.Doc.parse(params) catch { _ => fail .Invalid { reason: "params is not JSON" } }
+    let root = doc.root()
+    if root.is_null() { return .Whole }
+    if !root.is_object() { fail .Invalid { reason: "params must be an object" } }
+    if root.get("outputReferences") is .Some(list) { return .References { inputs: read_references(list)? } }
+    if root.get("addresses") is .Some(list) { return .Addresses { kept: read_addresses(list)? } }
+    if root.len() != 0 { fail .Invalid { reason: "params takes outputReferences, addresses or nothing" } }
+    .Whole
+}
+
+// The node takes a set of references: in order, once each.
+priv fn read_references(list: std.json.DocNode) -> Vec<acquire.TxIn> fails { apitypes.Error } {
+    if !list.is_array() { fail .Invalid { reason: "outputReferences must be an array" } }
+    let inputs: Vec<transaction.Input> = []
+    let items = list.elems()
+    while items.next(list) is .Some(item) { inputs.push(read_reference(item)?) }
+    inputs.sort()
+    inputs.dedup()
+    [acquire.TxIn { id: input.id, index: input.index } for input in inputs]
+}
+
+// `{"transaction": {"id": hex}, "index": n}`.
+priv fn read_reference(item: std.json.DocNode) -> transaction.Input fails { apitypes.Error } {
+    let .Some(tx) = item.get("transaction") else { fail no_reference() }
+    let .Some(named) = tx.get("id") else { fail no_reference() }
+    let .Some(text) = named.as_str() else { fail no_reference() }
+    let .Some(number) = item.get("index") else { fail no_reference() }
+    let .Some(index) = number.as_u64() else { fail no_reference() }
+    if text.len() != 64 || index > std.u16.MAX.to_u64() { fail no_reference() }
+    let id: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode(text, mut id) catch { _ => fail no_reference() }
+    transaction.Input { id, index: index.to_u16() }
+}
+
+priv fn no_reference() -> apitypes.Error {
+    .Invalid { reason: "an output reference needs transaction.id (64 hex digits) and an index up to 65535" }
+}
+
+priv fn read_addresses(list: std.json.DocNode) -> Vec<Vec<u8>> fails { apitypes.Error } {
+    if !list.is_array() { fail .Invalid { reason: "addresses must be an array of strings" } }
+    let kept: Vec<Vec<u8>> = []
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+        let .Some(text) = item.as_str() else { fail .Invalid { reason: "addresses must be an array of strings" } }
+        kept.push(read_address(text)?)
+    }
+    kept
+}
+
+// Ogmios takes an address as bech32 under any prefix, base58 or base16, and reads the bytes with
+// its lenient decoder: trailing bytes drop and a pointer takes its shortest form.
+priv fn read_address(text: str) -> Vec<u8> fails { apitypes.Error } {
+    let decoded = try apiaddr.decode(text)
+    let raw = match move decoded {
+        .Ok(bytes) => bytes,
+        .Err(error) => try { address.bech32_decode(text)?.1 } catch {
+            _ => std.enc.hex_decode_vec(text) catch { _ => fail error },
+        },
+    }
+    address.ledger_bytes(SHELLEY, raw.view_of()) catch { _ => fail .Invalid { reason: "not a payment address" } }
+}

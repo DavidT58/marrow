@@ -1,0 +1,448 @@
+namespace ogutxo
+
+// A Prime testnet ledger applies the first stored block of that chain, then holds outputs that the
+// test chose in place of its own. Its index records come from `ledgerindex.writes`, as a relay
+// commits them. The block is in pkg/ledgerindex/testdata; the ledger starts from the genesis files
+// of the prime-testnet profile (`make fetch`).
+
+// One output of the ledger under test.
+priv struct Held {
+    input: transaction.Input
+    kind: u8
+    data: Vec<u8>
+}
+
+priv fn prefix() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("pkg/ledgerindex/testdata/prime-testnet-prefix.blocks")?
+    let d = cbor.Decoder.standard(data)?
+    let chain: Vec<Vec<u8>> = []
+    while d.at() < data.len() {
+        let start = d.at()
+        d.skip(data)?
+        chain.push(data[start..d.at()].to_vec())
+    }
+    chain
+}
+
+priv fn prime() -> ledger.State
+    needs { std.sys.Fs, std.sys.Env, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, headers.NativeFault } {
+    let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let launch = genesis.load(manifest, "$cache/profiles/prime-testnet/configuration.yaml", .Some("prime-testnet"))?
+    ledger.start(launch, manifest.profiles[launch.profile], [9; 16])?
+}
+
+priv fn identity() -> store.Identity {
+    let digest: [u8; 32] = [0x77; 32]
+    store.Identity { network: "ogutxo/prime-testnet", magic: 3311, genesis: [digest], rollback_window: 8 }
+}
+
+// Distinct references in their order, four to a transaction, with indexes past one byte.
+priv fn place(n: u64) -> transaction.Input {
+    let id: [u8; 32] = [(0xa0 + n / 4).to_u8(); 32]
+    transaction.Input { id, index: ((n % 4) * 300).to_u16() }
+}
+
+// The recorded outputs that a Babbage ledger can hold, in output reference order.
+priv fn recorded() -> Vec<Held> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let held: Vec<Held> = []
+    for s in samples()? {
+        if s.kind > 6 { continue }
+        let input = place(held.len())
+        held.push(Held { input, kind: s.kind, data: unhex(s.cbor)? })
+    }
+    held
+}
+
+priv fn enterprise_of(fill: u8) -> Vec<u8> {
+    let bytes: Vec<u8> = [0x60]
+    for _ in 0..28u64 { bytes.push(fill) }
+    bytes
+}
+
+// An address that no output is at.
+priv fn absent_address(n: u64) -> Vec<u8> {
+    let bytes = enterprise_of(0xee)
+    bytes[27] = (n >> 8).to_u8()
+    bytes[28] = (n & 0xff).to_u8()
+    bytes
+}
+
+// 300 coin outputs, every twentieth at one address and the others at another.
+priv fn crowd() -> Vec<Held> {
+    let held: Vec<Held> = []
+    for n in 0..300u64 {
+        let fill: u8 = if n % 20 == 0 { 0xaa } else { 0xbb }
+        let at = enterprise_of(fill)
+        let e = cbor.Encoder.new()
+        e.array(2)
+        e.bytes(at.view_of())
+        e.u64(1_000_000 + n)
+        held.push(Held { input: place(n), kind: 6, data: e.finish() })
+    }
+    held
+}
+
+// Gives the ledger these outputs in place of its own, as a resume record does.
+priv fn hold(mut state: ledger.State, held: [Held]) fails { cbor.Error, checkpoint.Error } {
+    let total: u64 = 0
+    for h in held { total += outputs.parse(h.kind, h.data.view_of())?.value.coin }
+    let w = checkpoint.Writer.new()
+    w.word(total)
+    w.word(held.len())
+    for h in held {
+        w.fixed(h.input.id)
+        w.uint(h.input.index.to_u32())
+        w.byte(h.kind)
+        w.bytes(h.data.view_of())
+    }
+    let record = w.finish()
+    let r = checkpoint.Reader.new(record.view_of())
+    let load = state.coins.begin_resume(mut r)?
+    while !load.advance(mut state.coins, mut r)? {}
+}
+
+// Commits the first block of the chain with the index records of the ledger that then holds `held`,
+// and gives the hash of that block.
+priv fn adopt(mut db: store.Store, mut state: ledger.State, held: [Held]) -> [u8; 32]
+    needs { std.sys.Fs, headers.Native, plutus.Native, store.Native }
+    fails { std.sys.IoError, cbor.Error, checkpoint.Error, ledger.Error, ledgerindex.Error, store.Error, headers.NativeFault } {
+    let chain = prefix()?
+    let change = state.apply(chain[0].view_of())?
+    hold(mut state, held)?
+    let writes = ledgerindex.writes(state, change)?
+    let header = change.block.header
+    let block = store.Block {
+        slot: header.slot, number: header.number, hash: change.hash, parent: header.previous ?? [0; 32],
+        bytes: chain[0].clone(), writes,
+    }
+    let tip = db.tip().point
+    let _ = db.commit(tip, tip, [block])?
+    change.hash
+}
+
+// The records that the next block writes when it spends `h`: it deletes the output and its address
+// index entry, under the keys of `ledgerindex`.
+priv fn spending(h: Held) -> Vec<store.Write> fails { cbor.Error, address.Error } {
+    let at = localanswers.ledger_address(h.kind, h.data.view_of())?
+    let reference: Vec<u8> = []
+    reference.push_bytes(h.input.id)
+    reference.push((h.input.index >> 8).to_u8())
+    reference.push((h.input.index & 0xff).to_u8())
+    let output: Vec<u8> = [0x75]
+    output.push_bytes(reference.view_of())
+    let listed: Vec<u8> = [0x78, (at.len() >> 8).to_u8(), (at.len() & 0xff).to_u8()]
+    listed.push_bytes(at.view_of())
+    listed.push_bytes(reference.view_of())
+    [.Delete { key: output }, .Delete { key: listed }]
+}
+
+// Commits `writes` as block `number` after the block of `parent`.
+priv fn follow(mut db: store.Store, parent: [u8; 32], move writes: Vec<store.Write>)
+    needs { store.Native } fails { store.Error } {
+    let block = store.Block { slot: 232, number: 1, hash: [2; 32], parent, bytes: [], writes }
+    let tip = db.tip().point
+    let _ = db.commit(tip, tip, [block])?
+}
+
+// The result that holds the outputs `chosen` of `held`, in that order.
+priv fn result_of(held: [Held], chosen: [u64]) -> str fails { apitypes.Error } {
+    let out = "["
+    for i in chosen {
+        if out.len() > 1 { out.push(",") }
+        out.push(entry(held[i].input, held[i].kind, held[i].data.view_of())?)
+    }
+    out.push("]")
+    out
+}
+
+// The outputs of `held` at one of the ledger addresses `wanted`.
+priv fn at_addresses(held: [Held], wanted: [Vec<u8>]) -> Vec<u64> fails { cbor.Error, address.Error } {
+    let found: Vec<u64> = []
+    for i in 0..held.len() {
+        let at = localanswers.ledger_address(held[i].kind, held[i].data.view_of())?
+        for w in wanted {
+            if std.bytes.eq(w.view_of(), at.view_of()) {
+                found.push(i)
+                break
+            }
+        }
+    }
+    found
+}
+
+priv fn by_references(references: [transaction.Input]) -> str {
+    let out = "{\"outputReferences\":["
+    for i in 0..references.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"transaction\":{\"id\":\"")
+        out.push(std.enc.hex_str(references[i].id))
+        out.push("\"},\"index\":")
+        std.text.push_u64(mut out, references[i].index.to_u64())
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn by_addresses(addresses: [str]) -> str {
+    let out = "{\"addresses\":["
+    for i in 0..addresses.len() {
+        if i > 0 { out.push(",") }
+        out.push("\"")
+        out.push(addresses[i])
+        out.push("\"")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn refusal(db: store.Store, pin: store.Pin, era: localquery.Era, params: str) -> Option<apitypes.Error>
+    needs { store.Native } {
+    match try query(db, pin, era, params) {
+        .Ok(_) => .None,
+        .Err(error) => .Some(error),
+    }
+}
+
+test "the stored index answers each filter at the pinned height as Ogmios writes it" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("ogutxo")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let held = recorded()?
+        let state = prime()?
+        let _ = adopt(mut db, mut state, held.view_of())?
+        let pin = db.pin(1)?
+        defer db.unpin(move pin)
+
+        let everything: Vec<u64> = []
+        for i in 0..held.len() { everything.push(i) }
+        let whole = result_of(held.view_of(), everything.view_of())?
+        std.test.assert_eq("whole set", query(db, pin, .Babbage, "{}")?, whole.clone())
+        std.test.assert_eq("null params", query(db, pin, .Babbage, "null")?, whole)
+
+        // Unordered, twice, unknown and at a wrong index.
+        let a = held[1].input
+        let b = held[5].input
+        let unknown = transaction.Input { id: [0xfe; 32], index: 0 }
+        let other = transaction.Input { id: a.id, index: a.index + 1 }
+        let asked = by_references([b, a, unknown, other, b])
+        std.test.assert_eq("references", query(db, pin, .Babbage, asked)?, result_of(held.view_of(), [1, 5])?)
+        let upper = "{\"outputReferences\":[{\"transaction\":{\"id\":\""
+        upper.push(std.enc.hex_str_in(a.id, .Upper))
+        upper.push("\"},\"index\":300}]}")
+        std.test.assert_eq("upper case", query(db, pin, .Babbage, upper)?, result_of(held.view_of(), [1])?)
+        std.test.assert_eq("unknown", query(db, pin, .Babbage, by_references([unknown]))?, "[]")
+        std.test.assert_eq("no reference", query(db, pin, .Babbage, "{\"outputReferences\":[]}")?, "[]")
+
+        // The golden outputs of all eras share their addresses. The pointer address comes as base16
+        // with trailing bytes, which the lenient decoder drops.
+        let base = localanswers.ledger_address(held[0].kind, held[0].data.view_of())?
+        let pointer = localanswers.ledger_address(held[1].kind, held[1].data.view_of())?
+        let enterprise = localanswers.ledger_address(held[2].kind, held[2].data.view_of())?
+        let bootstrap = localanswers.ledger_address(held[3].kind, held[3].data.view_of())?
+        let base_text = apiaddr.encode(base.view_of())?
+        let pointer_hex = std.enc.hex_str(pointer.view_of())
+        pointer_hex.push("0102")
+        let enterprise_text = apiaddr.encode(enterprise.view_of())?
+        let bootstrap_text = apiaddr.encode(bootstrap.view_of())?
+        let absent_text = apiaddr.encode(absent_address(0).view_of())?
+        let addresses = by_addresses([base_text.clone(), pointer_hex, enterprise_text, bootstrap_text, absent_text, base_text])
+        let wanted = at_addresses(held.view_of(), [base, pointer, enterprise, bootstrap])?
+        assert wanted.len() > 4
+        std.test.assert_eq("addresses", query(db, pin, .Babbage, addresses)?, result_of(held.view_of(), wanted.view_of())?)
+        std.test.assert_eq("no address", query(db, pin, .Babbage, "{\"addresses\":[]}")?, "[]")
+        // Ogmios reads bech32 under any prefix: a testnet address as `addr1` or `pool1`.
+        let at_base = at_addresses(held.view_of(), [localanswers.ledger_address(held[0].kind, held[0].data.view_of())?])?
+        let base_result = result_of(held.view_of(), at_base.view_of())?
+        for prefix in ["addr", "pool"] {
+            let text = apiaddr.bech32(prefix, localanswers.ledger_address(held[0].kind, held[0].data.view_of())?.view_of())
+            std.test.assert_msg(query(db, pin, .Babbage, by_addresses([text]))? == base_result, prefix)
+        }
+    }
+}
+
+test "requests that Ogmios refuses fail as it fails them" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("ogutxo")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        // At the origin the store has no records.
+        let at_origin = db.pin(0)?
+        assert refusal(db, at_origin, .Babbage, "{}") == .Some(.NotReady)
+        db.unpin(move at_origin)
+        let held = recorded()?
+        let state = prime()?
+        let _ = adopt(mut db, mut state, held.view_of())?
+        let pin = db.pin(1)?
+        defer db.unpin(move pin)
+
+        let id = std.enc.hex_str([0xa0u8; 32])
+        let not_hex = ""
+        for _ in 0..64u64 { not_hex.push("g") }
+        let reward: Vec<u8> = [0xe0]
+        for _ in 0..28u64 { reward.push(0x11) }
+        let stake = apiaddr.encode(reward.view_of())?
+        let stake_hex = std.enc.hex_str(reward.view_of())
+        for params in [
+            "", "{", "[]", "1", "\"addresses\"", "{\"other\":[]}", "{\"outputReferences\":{}}",
+            "{\"outputReferences\":[{}]}",
+            "{\"outputReferences\":[{\"transaction\":{\"id\":\"a0\"},\"index\":0}]}",
+            "{\"outputReferences\":[{\"transaction\":{\"id\":\"$not_hex\"},\"index\":0}]}",
+            "{\"outputReferences\":[{\"transaction\":{\"id\":\"$id\"}}]}",
+            "{\"outputReferences\":[{\"transaction\":{\"id\":\"$id\"},\"index\":65536}]}",
+            "{\"outputReferences\":[{\"transaction\":{\"id\":\"$id\"},\"index\":-1}]}",
+            "{\"addresses\":\"$stake\"}", "{\"addresses\":[1]}", "{\"addresses\":[\"\"]}",
+            "{\"addresses\":[\"addr_test1\"]}", "{\"addresses\":[\"$stake\"]}", "{\"addresses\":[\"$stake_hex\"]}",
+        ] {
+            std.test.assert_msg(refusal(db, pin, .Babbage, params) is .Some(.Invalid { .. }), params)
+        }
+        let unavailable: apitypes.Error = .Rpc { code: 2002, message: "Query unavailable in the current era.", data: "null" }
+        assert refusal(db, pin, .Byron, "{}") == .Some(unavailable.clone())
+        assert refusal(db, pin, .Dijkstra, "{}") == .Some(unavailable)
+        // The index holds Babbage records.
+        assert refusal(db, pin, .Conway, "{}") is .Some(.Internal { .. })
+    }
+}
+
+test "a pin keeps its outputs when a later block spends one" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("ogutxo")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let held = recorded()?
+        let state = prime()?
+        let first = adopt(mut db, mut state, held.view_of())?
+        let before = db.pin(1)?
+        follow(mut db, first, spending(held[5])?)?
+        let after = db.pin(2)?
+        let history = db.pin(1)?
+
+        let everything: Vec<u64> = []
+        let left: Vec<u64> = []
+        for i in 0..held.len() {
+            everything.push(i)
+            if i != 5 { left.push(i) }
+        }
+        let spent = by_references([held[5].input])
+        std.test.assert_eq("before", query(db, before, .Babbage, spent)?, result_of(held.view_of(), [5])?)
+        std.test.assert_eq("history", query(db, history, .Babbage, spent)?, result_of(held.view_of(), [5])?)
+        std.test.assert_eq("spent", query(db, after, .Babbage, spent)?, "[]")
+        std.test.assert_eq("whole before", query(db, before, .Babbage, "{}")?, result_of(held.view_of(), everything.view_of())?)
+        std.test.assert_eq("whole after", query(db, after, .Babbage, "{}")?, result_of(held.view_of(), left.view_of())?)
+        let at = localanswers.ledger_address(held[5].kind, held[5].data.view_of())?
+        let address_of_spent = by_addresses([std.enc.hex_str(at.view_of())])
+        let there = at_addresses(held.view_of(), [at])?
+        let remaining: Vec<u64> = []
+        for i in there {
+            if i != 5 { remaining.push(i) }
+        }
+        assert remaining.len() + 1 == there.len()
+        std.test.assert_eq("address before", query(db, before, .Babbage, address_of_spent)?,
+            result_of(held.view_of(), there.view_of())?)
+        std.test.assert_eq("address after", query(db, after, .Babbage, address_of_spent)?,
+            result_of(held.view_of(), remaining.view_of())?)
+        db.unpin(move before)
+        db.unpin(move after)
+        db.unpin(move history)
+    }
+}
+
+// The result of `params` in parts, which must take several steps, and in one piece are `want`.
+priv fn in_parts(db: store.Store, pin: store.Pin, params: str, want: str)
+    needs { store.Native, std.test.Asserts } fails { apitypes.Error } {
+    let scan = open(db, pin, .Babbage, params)?
+    let out = ""
+    let steps: u64 = 1
+    while !scan.next(db, pin, mut out)? { steps += 1 }
+    assert steps > 1
+    // A later call appends nothing.
+    let length = out.len()
+    assert scan.next(db, pin, mut out)? && out.len() == length
+    std.test.assert_eq("parts", out, want.clone())
+    std.test.assert_eq("one piece", query(db, pin, .Babbage, params)?, want.clone())
+}
+
+test "a result in parts is the result in one piece, and ends with its pin" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("ogutxo")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // One commit after a pin passes this limit and expires it.
+        let db = store.open(dir.join("db")?, identity(), true, store.SnapshotLimits { bytes: 1 })?
+        defer db.close()
+        let held = crowd()
+        let state = prime()?
+        let first = adopt(mut db, mut state, held.view_of())?
+        let pin = db.pin(1)?
+
+        let everything: Vec<u64> = []
+        let frequent: Vec<u64> = []
+        let rare: Vec<u64> = []
+        let inputs: Vec<transaction.Input> = []
+        for i in 0..held.len() {
+            everything.push(i)
+            inputs.push(held[i].input)
+            if i % 20 == 0 { rare.push(i) } else { frequent.push(i) }
+        }
+        in_parts(db, pin, "{}", result_of(held.view_of(), everything.view_of())?)?
+        in_parts(db, pin, by_references(inputs.view_of()), result_of(held.view_of(), everything.view_of())?)?
+        // Pages of the address index, more than 23 outputs: an indefinite map.
+        in_parts(db, pin, by_addresses([std.enc.hex_str(enterprise_of(0xbb).view_of())]),
+            result_of(held.view_of(), frequent.view_of())?)?
+        // More addresses than the address index takes: the whole set is read and filtered. The 15
+        // matches wait for the last page, whose map is definite.
+        let many: Vec<str> = [apiaddr.encode(enterprise_of(0xaa).view_of())?]
+        for n in 0..1100u64 { many.push(std.enc.hex_str(absent_address(n).view_of())) }
+        in_parts(db, pin, by_addresses(many.view_of()), result_of(held.view_of(), rare.view_of())?)?
+
+        let scan = open(db, pin, .Babbage, "{}")?
+        let out = ""
+        assert !scan.next(db, pin, mut out)?
+        follow(mut db, first, spending(held[0])?)?
+        match try scan.next(db, pin, mut out) {
+            .Ok(_) => std.test.fail_msg("the pin expired"),
+            .Err(error) => assert error == .NotReady,
+        }
+        // A failed scan never completes the partial result.
+        match try scan.next(db, pin, mut out) {
+            .Ok(_) => std.test.fail_msg("a failed scan went on"),
+            .Err(error) => assert error == .NotReady,
+        }
+        assert !out.ends_with("]")
+        assert refusal(db, pin, .Babbage, by_references([held[1].input])) == .Some(.NotReady)
+        db.unpin(move pin)
+    }
+}
+
+test "at the origin the genesis outputs of the ledger answer" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let state = prime()?
+        // Prime testnet starts in Babbage with initial funds.
+        let whole = origin(state, "{}")?
+        let doc = std.json.Doc.parse(whole)?
+        assert state.coins.len() > 0 && doc.root().len() == state.coins.len()
+        let first: Option<(transaction.Input, u8, Vec<u8>)> = .None
+        state.coins.ordered().for_each { input, cell =>
+            if first is .None { first = .Some((input, cell.kind, cell.bytes().to_vec())) }
+        }
+        let .Some((input, kind, data)) = move first else { fail Absent { key: "genesis" } }
+        let want = "["
+        want.push(entry(input, kind, data.view_of())?)
+        want.push("]")
+        std.test.assert_eq("reference", origin(state, by_references([input]))?, want)
+        let at = localanswers.ledger_address(kind, data.view_of())?
+        let found = origin(state, by_addresses([std.enc.hex_str(at.view_of())]))?
+        assert found.contains(std.enc.hex_str(input.id))
+
+        let _ = state.apply(prefix()?[0].view_of())?
+        match try origin(state, "{}") {
+            .Ok(_) => std.test.fail_msg("the ledger left the origin"),
+            .Err(error) => assert error == .NotReady,
+        }
+    }
+}

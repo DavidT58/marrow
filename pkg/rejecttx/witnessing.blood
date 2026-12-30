@@ -1,0 +1,497 @@
+// The `UTXOW` rule of Babbage and Conway (signatures, required keys, scripts, redeemers, datums,
+// script integrity and auxiliary data), the `CollectErrors` of `UTXOS` for a redeemer that lacks,
+// and the Conway `LEDGER` checks of the treasury and of undelegated withdrawals. Required keys and
+// scripts come from `authorise`, so they are those that the ledger checks.
+namespace rejecttx
+
+// One script that the body needs, with the position that a redeemer names.
+@derive(Copy)
+priv struct Need {
+    priv purpose: u8
+    priv index: u32
+    priv hash: [u8; 28]
+}
+
+// A script that the witness set or a reference script provides, each hash once.
+priv struct Provided {
+    priv hash: [u8; 28]
+    // 0 is a native script.
+    priv language: u8
+    priv witness: bool
+    priv reference: bool
+    // The native script; empty for Plutus.
+    priv native: Vec<u8>
+}
+
+priv fn check_witnesses(
+    s: ledger.State, tx: txseq.Tx, body: transaction.Body, wits: witnesses.Witnesses, spend: [Found],
+    collateral: [Found], referenced: [Found], made: [Made], certs: [certificates.Entry],
+    withdrawals: [staking.Withdrawal], proposals: [governance.Entry], mut faults: Vec<rejection.Fault>,
+) needs { headers.Native } fails { Error, headers.NativeFault } {
+    let signatures = witnesses.verify(wits, tx.body)?
+    check_signatures(wits, signatures, mut faults)
+    let present: Vec<[u8; 28]> = []
+    for signature in signatures.keys { present.push(signature.hash) }
+    for signature in signatures.bootstraps { present.push(signature.hash) }
+    let (missing, needed) = required(s, tx, body, spend, collateral, present)?
+    if !missing.is_empty() { faults.push(.MissingKeyWitnesses { hashes: missing }) }
+    if body.kind == blocks.BABBAGE { check_quorum(s, certs, present, mut faults) }
+    let scripts = provided(wits, spend, referenced)?
+    check_scripts(body, scripts, needed, signatures.key_hashes(), mut faults)?
+    check_redeemers(body, tx.body, wits, scripts, needed, spend, referenced, made, certs, withdrawals, proposals, mut faults)?
+    check_datums(wits, scripts, spend, referenced, made, mut faults)?
+    check_integrity(s, body, wits, scripts, needed, mut faults)?
+}
+
+// `InvalidWitnessesUTXOW` names the keys in the order of the sets of the witness set:
+// verification-key witnesses by key hash and signature, then bootstrap witnesses by address root.
+priv fn check_signatures(
+    wits: witnesses.Witnesses, signatures: witnesses.Signatures, mut faults: Vec<rejection.Fault>,
+) {
+    let failing: Vec<u64> = []
+    for i in 0..signatures.keys.len() { if !signatures.keys[i].valid { failing.push(i) } }
+    failing.sort_by { a, b =>
+        match std.bytes.cmp(signatures.keys[a].hash, signatures.keys[b].hash) {
+            .Equal => std.bytes.cmp(wits.keys[a].signature, wits.keys[b].signature),
+            order => order,
+        }
+    }
+    let keys: Vec<[u8; 32]> = []
+    for j in 0..failing.len() {
+        let i = failing[j]
+        // The same witness twice is one member of the set.
+        if j > 0 && std.bytes.eq(wits.keys[failing[j - 1]].key, wits.keys[i].key)
+            && std.bytes.eq(wits.keys[failing[j - 1]].signature, wits.keys[i].signature) { continue }
+        keys.push(vkey(wits.keys[i].key))
+    }
+    let roots: Vec<u64> = []
+    for i in 0..signatures.bootstraps.len() { if !signatures.bootstraps[i].valid { roots.push(i) } }
+    roots.sort_by { a, b => std.bytes.cmp(signatures.bootstraps[a].hash, signatures.bootstraps[b].hash) }
+    for i in roots { keys.push(vkey(wits.bootstraps[i].key)) }
+    if !keys.is_empty() { faults.push(.InvalidSignatures { keys }) }
+}
+
+// `witnesses.parse` checked that the key has 32 bytes.
+priv fn vkey(key: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = key[i] }
+    out
+}
+
+// The required key hashes and address roots that no witness has, and the needed scripts in the
+// order of `getScriptsNeeded`. `authorise` derives them for the inputs that the state has: the
+// reference takes none of an absent input.
+priv fn required(
+    s: ledger.State, tx: txseq.Tx, body: transaction.Body, spend: [Found], collateral: [Found],
+    present: [[u8; 28]],
+) -> (Vec<[u8; 28]>, Vec<Need>) fails { Error } {
+    let resolved = transaction.parse_body(body.kind, tx.body) catch {
+        e => fail Error.Malformed { reason: "body: $e" },
+    }
+    let spent_inputs: Vec<transaction.Input> = []
+    let owners: Vec<authorise.Resolved> = []
+    for i in 0..spend.len() {
+        spent_inputs.push(spend[i].input)
+        owners.push(authorise.Resolved {
+            kind: spend[i].kind, address: spend[i].output.address, datum: spend[i].output.datum,
+        })
+    }
+    let collateral_inputs: Vec<transaction.Input> = []
+    let guards: Vec<authorise.Resolved> = []
+    for i in 0..collateral.len() {
+        collateral_inputs.push(collateral[i].input)
+        guards.push(authorise.Resolved {
+            kind: collateral[i].kind, address: collateral[i].output.address, datum: collateral[i].output.datum,
+        })
+    }
+    resolved.inputs = spent_inputs
+    resolved.collateral = collateral_inputs
+    let delegates: Vec<updates.GenesisDelegate> = []
+    for pair in s.stake.genesis_delegations() {
+        delegates.push(updates.GenesisDelegate { genesis: pair.genesis, delegate: pair.delegate })
+    }
+    // Every witness hash counts as present, whatever its signature: the ledger reports a bad
+    // signature apart. The quorum of an instantaneous reward is checked apart too.
+    let hashes = present.to_vec()
+    let witnessed = assumed(hashes)
+    let missing: Vec<[u8; 28]> = try {
+        let _ = authorise.authorise(resolved, tx.body, owners, guards, witnessed, delegates, 0)?
+        []
+    } catch {
+        authorise.Refusal.Missing { hashes: lacking } => lacking,
+        cbor.Error { at, fault } => fail Error.Malformed { reason: "body field: ${cbor.Error { at, fault }}" },
+        _ => fail Error.Fault { reason: "authorise refused the assumed witnesses" },
+    }
+    for hash in missing { hashes.push(hash) }
+    let needed = needs_of(resolved, tx.body, owners, guards, assumed(hashes), delegates, spend)?
+    (missing, needed)
+}
+
+// The scripts that the body needs, with the position of a spend in the whole input set.
+priv fn needs_of(
+    resolved: transaction.Body, raw: [u8], owners: [authorise.Resolved], guards: [authorise.Resolved],
+    signatures: witnesses.Signatures, delegates: [updates.GenesisDelegate], spend: [Found],
+) -> Vec<Need> fails { Error } {
+    let requirements = authorise.authorise(resolved, raw, owners, guards, signatures, delegates, 0) catch {
+        _ => fail Error.Fault { reason: "authorise refused the complete witnesses" },
+    }
+    let needed: Vec<Need> = []
+    for requirement in requirements {
+        let index = if requirement.purpose == purposes.SPEND {
+            spend[requirement.index.to_u64()].position.to_u32()
+        } else {
+            requirement.index
+        }
+        needed.push(Need { purpose: requirement.purpose, index, hash: requirement.hash })
+    }
+    needed.sort_by { a, b => std.Ord.cmp(rank(a), rank(b)) }
+    needed
+}
+
+priv fn assumed(hashes: [[u8; 28]]) -> witnesses.Signatures {
+    let keys: Vec<witnesses.Signature> = []
+    for hash in hashes { keys.push(witnesses.Signature { hash, valid: true }) }
+    witnesses.Signatures { id: [0; 32], keys, bootstraps: [] }
+}
+
+// Spending, withdrawals, certificates, minting, votes and proposals, each by position.
+priv fn rank(need: Need) -> u64 {
+    let group: u64 = match need.purpose {
+        0 => 0,
+        3 => 1,
+        2 => 2,
+        1 => 3,
+        4 => 4,
+        _ => 5,
+    }
+    (group << 32) | need.index.to_u64()
+}
+
+// `MIRInsufficientGenesisSigsUTXOW`: a genesis delegate counts once, whatever its signature.
+priv fn check_quorum(
+    s: ledger.State, certs: [certificates.Entry], present: [[u8; 28]], mut faults: Vec<rejection.Fault>,
+) {
+    let moves = false
+    for i in 0..certs.len() { if certs[i].certificate is .Mir { .. } { moves = true } }
+    if !moves { return }
+    let signers: Vec<[u8; 28]> = []
+    for pair in s.stake.genesis_delegations() {
+        if has(present, pair.delegate) && !signers.contains(pair.delegate) { signers.push(pair.delegate) }
+    }
+    signers.sort_by { a, b => std.bytes.cmp(a, b) }
+    if signers.len() < s.protocol.quorum { faults.push(.MirGenesisSignatures { signers }) }
+}
+
+priv fn has(hashes: [[u8; 28]], hash: [u8; 28]) -> bool {
+    for found in hashes { if found == hash { return true } }
+    false
+}
+
+// The witness scripts and the reference scripts of the spending and reference inputs.
+priv fn provided(wits: witnesses.Witnesses, spend: [Found], referenced: [Found])
+    -> Vec<Provided> needs { headers.Native } fails { headers.NativeFault }
+{
+    let scripts: Vec<Provided> = []
+    for script in wits.native_scripts { add_script(mut scripts, 0, script, true)? }
+    for i in 0..wits.plutus_scripts.len() {
+        add_script(mut scripts, wits.plutus_scripts[i].language, wits.plutus_scripts[i].bytes, true)?
+    }
+    for i in 0..spend.len() {
+        if spend[i].output.script is .Some(script) {
+            add_script(mut scripts, script.language, script.bytes, false)?
+        }
+    }
+    for i in 0..referenced.len() {
+        if referenced[i].output.script is .Some(script) {
+            add_script(mut scripts, script.language, script.bytes, false)?
+        }
+    }
+    scripts
+}
+
+priv fn add_script(mut scripts: Vec<Provided>, language: u8, bytes: [u8], witness: bool)
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    let hash = integrity.script_hash(language, bytes)?
+    if find(scripts, hash) is .Some(at) {
+        if witness { scripts[at].witness = true } else { scripts[at].reference = true }
+        return
+    }
+    let native: Vec<u8> = if language == 0 { bytes.to_vec() } else { [] }
+    scripts.push(Provided { hash, language, witness, reference: !witness, native })
+}
+
+priv fn find(scripts: [Provided], hash: [u8; 28]) -> Option<u64> {
+    for i in 0..scripts.len() { if scripts[i].hash == hash { return .Some(i) } }
+    .None
+}
+
+priv fn needs_script(needed: [Need], hash: [u8; 28]) -> bool {
+    for need in needed { if need.hash == hash { return true } }
+    false
+}
+
+// Failed native scripts, extraneous witness scripts and missing scripts.
+priv fn check_scripts(
+    body: transaction.Body, scripts: [Provided], needed: [Need], signers: [[u8; 28]],
+    mut faults: Vec<rejection.Fault>,
+) needs { headers.Native } fails { Error } {
+    let signed = nativescript.Signers.new(signers)
+    let interval = nativescript.Interval {
+        invalid_before: body.invalid_before, invalid_hereafter: body.invalid_hereafter,
+    }
+    let failing: Vec<[u8; 28]> = []
+    let extra: Vec<[u8; 28]> = []
+    for i in 0..scripts.len() {
+        let wanted = needs_script(needed, scripts[i].hash)
+        if scripts[i].language == 0 && wanted {
+            let holds = nativescript.evaluate(body.kind, scripts[i].native, signed, interval) catch {
+                cbor.Error { at, fault } => fail Error.Malformed { reason: "native script: ${cbor.Error { at, fault }}" },
+            }
+            if !holds { failing.push(scripts[i].hash) }
+        }
+        if scripts[i].witness && (scripts[i].reference || !wanted) { extra.push(scripts[i].hash) }
+    }
+    let lacking: Vec<[u8; 28]> = []
+    for need in needed {
+        if find(scripts, need.hash).is_none() && !lacking.contains(need.hash) { lacking.push(need.hash) }
+    }
+    if !failing.is_empty() { faults.push(.FailedNativeScripts { scripts: failing }) }
+    if !extra.is_empty() { faults.push(.ExtraneousScripts { scripts: extra }) }
+    if !lacking.is_empty() { faults.push(.MissingScripts { scripts: lacking }) }
+}
+
+// The redeemers must be exactly those of the needed Plutus scripts (`hasExactSetOfRedeemers`), and
+// `UTXOS` collects the errors of the scripts that it cannot run.
+priv fn check_redeemers(
+    body: transaction.Body, raw: [u8], wits: witnesses.Witnesses, scripts: [Provided], needed: [Need],
+    spend: [Found], referenced: [Found], made: [Made], certs: [certificates.Entry],
+    withdrawals: [staking.Withdrawal], proposals: [governance.Entry], mut faults: Vec<rejection.Fault>,
+) fails { Error } {
+    let plutus: Vec<Need> = []
+    for need in needed {
+        if find(scripts, need.hash) is .Some(at) && scripts[at].language != 0 { plutus.push(need) }
+    }
+    let extra: Vec<rejection.Pointer> = []
+    for redeemer in wits.redeemers {
+        let used = false
+        for need in plutus { if need.purpose == redeemer.purpose && need.index == redeemer.index { used = true } }
+        if !used { extra.push(rejection.Pointer { purpose: redeemer.purpose, index: redeemer.index }) }
+    }
+    if !extra.is_empty() { faults.push(.ExtraRedeemers { pointers: extra }) }
+    if plutus.is_empty() { return }
+    let votes: Vec<governance.VoterBallots> = []
+    if body.voting_procedures is .Some(span) {
+        votes = governance.parse_votes(span.of(raw)) catch { e => fail Error.Malformed { reason: "votes: $e" } }
+    }
+    let lacking: Vec<rejection.Needed> = []
+    // `collectPlutusScriptsWithContext` translates no further script after the first error.
+    let errors: Vec<rejection.Uncollected> = []
+    for need in plutus {
+        let found = false
+        for redeemer in wits.redeemers {
+            if need.purpose == redeemer.purpose && need.index == redeemer.index { found = true }
+        }
+        if !found {
+            let purpose = purpose_of(need, body, certs, withdrawals, proposals, votes)?
+            lacking.push(rejection.Needed { purpose, script: need.hash })
+            errors.push(.NoRedeemer { purpose: purpose_of(need, body, certs, withdrawals, proposals, votes)? })
+        } else if errors.is_empty() {
+            let .Some(at) = find(scripts, need.hash) else { continue }
+            let language = scripts[at].language
+            let fault = context_fault(language, need, body, raw, wits, spend, referenced, made, certs,
+                withdrawals, proposals, votes)?
+            if fault is .Some(found_fault) { errors.push(.BadTranslation { error: found_fault }) }
+        }
+    }
+    if !lacking.is_empty() { faults.push(.MissingRedeemers { needed: lacking }) }
+    if !errors.is_empty() { faults.push(.CollectErrors { errors }) }
+}
+
+// The purpose with its item, as the ledger names what a redeemer points at.
+priv fn purpose_of(
+    need: Need, body: transaction.Body, certs: [certificates.Entry], withdrawals: [staking.Withdrawal],
+    proposals: [governance.Entry], votes: [governance.VoterBallots],
+) -> rejection.Purpose fails { Error } {
+    let at = need.index.to_u64()
+    match need.purpose {
+        0 => rejection.Purpose.spend(body.inputs[at]),
+        1 => rejection.Purpose.mint(need.hash),
+        2 => rejection.Purpose { purpose: 2, item: certs[at].raw.to_vec() },
+        3 => rejection.Purpose.reward(withdrawals[at].account.bytes()),
+        4 => rejection.Purpose { purpose: 4, item: voter_item(votes[at].voter) },
+        5 => rejection.Purpose { purpose: 5, item: proposals[at].raw.to_vec() },
+        other => fail Error.Fault { reason: "script purpose $other" },
+    }
+}
+
+priv fn voter_item(voter: governance.Voter) -> Vec<u8> {
+    let (tag, hash) = match voter {
+        .Committee { hot } => match hot {
+            .Key { hash } => (0u64, hash),
+            .Script { hash } => (1u64, hash),
+        },
+        .Drep { credential } => match credential {
+            .Key { hash } => (2u64, hash),
+            .Script { hash } => (3u64, hash),
+        },
+        .StakePool { pool } => (4u64, pool),
+    }
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(tag)
+    e.bytes(hash)
+    e.finish()
+}
+
+// `missingRequiredDatums`: datums that lack, that are not allowed, and script inputs without one.
+priv fn check_datums(
+    wits: witnesses.Witnesses, scripts: [Provided], spend: [Found], referenced: [Found], made: [Made],
+    mut faults: Vec<rejection.Fault>,
+) needs { headers.Native } fails { Error, headers.NativeFault } {
+    let unspendable: Vec<transaction.Input> = []
+    let wanted: Vec<[u8; 32]> = []
+    for i in 0..spend.len() {
+        let .Script { hash } = stored_payment(spend[i])? else { continue }
+        let .Some(at) = find(scripts, hash) else { continue }
+        let language = scripts[at].language
+        if language == 0 { continue }
+        match spend[i].output.datum {
+            // CIP-69: a Plutus V3 script spends without a datum.
+            .None => if language < 3 { unspendable.push(spend[i].input) },
+            .Hash { hash: datum } => if !wanted.contains(datum) { wanted.push(datum) },
+            .Inline { .. } => {},
+        }
+    }
+    let present: Vec<[u8; 32]> = []
+    for datum in wits.data {
+        let hash = integrity.data_hash(datum)?
+        if !present.contains(hash) { present.push(hash) }
+    }
+    let lacking: Vec<[u8; 32]> = []
+    for hash in wanted { if !present.contains(hash) { lacking.push(hash) } }
+    // Outputs and reference inputs allow the datums that they name by hash.
+    let named: Vec<[u8; 32]> = []
+    for i in 0..made.len() { if made[i].output.datum is .Hash { hash } { named.push(hash) } }
+    for i in 0..referenced.len() { if referenced[i].output.datum is .Hash { hash } { named.push(hash) } }
+    let refused: Vec<[u8; 32]> = []
+    let allowed: Vec<[u8; 32]> = []
+    for hash in present {
+        if wanted.contains(hash) { continue }
+        if named.contains(hash) { allowed.push(hash) } else { refused.push(hash) }
+    }
+    if !unspendable.is_empty() { faults.push(.UnspendableInputs { inputs: unspendable }) }
+    if !lacking.is_empty() { faults.push(.MissingDatums { missing: lacking, received: present }) }
+    if !refused.is_empty() { faults.push(.SupplementalDatums { refused, allowed }) }
+}
+
+// `ppViewHashesMatch`: the script data hash over the redeemers, the datums and the language views
+// of the needed Plutus scripts that are provided.
+priv fn check_integrity(
+    s: ledger.State, body: transaction.Body, wits: witnesses.Witnesses, scripts: [Provided], needed: [Need],
+    mut faults: Vec<rejection.Fault>,
+) needs { headers.Native } fails { headers.NativeFault } {
+    let languages = integrity.Languages {}
+    for need in needed {
+        if find(scripts, need.hash) is .Some(at) { languages.add(scripts[at].language) }
+    }
+    let models = cost_models(s.protocol.current, s.gov.params())
+    let computed = integrity.script_data_hash(body.kind, wits, languages, models)?
+    if computed != body.script_data_hash {
+        let data: Option<Vec<u8>> = if computed.is_some() {
+            .Some(preimage(body.kind, wits, languages, models))
+        } else {
+            .None
+        }
+        faults.push(.ScriptIntegrity { stated: body.script_data_hash, computed, data })
+    }
+}
+
+priv fn cost_models(p: updates.Params, conway: govstate.Params) -> integrity.CostModels from { p, conway } {
+    let models = integrity.CostModels { v1: .None, v2: .None, v3: .None }
+    if p.scripts is .Some(params) {
+        if params.cost_models.v1 is .Some(values) { models.v1 = .Some(values.view_of()) }
+        if params.cost_models.v2 is .Some(values) { models.v2 = .Some(values.view_of()) }
+    }
+    // The genesis model counts also when it is empty: its language view is `2: []`.
+    if p.protocol_version.major >= 9 && conway.plutus_v3 is .Some(v3) { models.v3 = .Some(v3.view_of()) }
+    models
+}
+
+// The bytes that `integrity.script_data_hash` hashes, which node 11 states from protocol 11.
+priv fn preimage(kind: u8, wits: witnesses.Witnesses, languages: integrity.Languages, models: integrity.CostModels)
+    -> Vec<u8>
+{
+    let out: Vec<u8> = []
+    if wits.redeemers_field is .Some(field) {
+        out.push_bytes(field)
+    } else {
+        out.push(if kind >= blocks.CONWAY { 0xa0 } else { 0x80 })
+    }
+    if wits.data_field is .Some(field) && !wits.data.is_empty() { out.push_bytes(field) }
+    let views = integrity.language_views(languages, models)
+    out.push_bytes(views.view_of())
+    out
+}
+
+// The auxiliary data and its hash in the body.
+priv fn check_auxiliary(
+    s: ledger.State, tx: txseq.Tx, body: transaction.Body, mut faults: Vec<rejection.Fault>,
+) needs { headers.Native } fails { Error, headers.NativeFault } {
+    let version = s.protocol.current.protocol_version
+    try {
+        let _ = auxiliary.validate(body.kind, version, tx.auxiliary, body.auxiliary_data_hash)?
+    } catch {
+        auxiliary.Rejection.MissingData { claimed } => faults.push(.MissingAuxiliaryData { hash: claimed }),
+        auxiliary.Rejection.MissingHash { actual } => faults.push(.MissingAuxiliaryHash { hash: actual }),
+        auxiliary.Rejection.HashMismatch { claimed, actual } => {
+            faults.push(.ConflictingAuxiliaryHash { stated: claimed, computed: actual })
+            // The reference also checks the metadata of data with a wrong hash.
+            try {
+                let _ = auxiliary.validate(body.kind, version, tx.auxiliary, .Some(actual))?
+            } catch {
+                auxiliary.Rejection.LongString { .. } => faults.push(.InvalidMetadata),
+                headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+                _ => fail Error.Fault { reason: "auxiliary data checked twice differs" },
+            }
+        },
+        auxiliary.Rejection.LongString { .. } => faults.push(.InvalidMetadata),
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        cbor.Error { at, fault } => fail Error.Malformed { reason: "auxiliary data: ${cbor.Error { at, fault }}" },
+    }
+}
+
+// The Conway `LEDGER` checks that need only the state: a stated treasury value and, from protocol
+// 10, withdrawals of key accounts that delegate to no DRep.
+priv fn check_governance(
+    s: ledger.State, body: transaction.Body, withdrawals: [staking.Withdrawal], mut faults: Vec<rejection.Fault>,
+) {
+    let treasury = s.account.pots().treasury
+    if body.current_treasury is .Some(stated) && stated != treasury {
+        faults.push(.TreasuryValueMismatch { treasury, stated })
+    }
+    if s.protocol.current.protocol_version.major < 10 { return }
+    let keys: Vec<[u8; 28]> = []
+    for i in 0..withdrawals.len() {
+        let credential = withdrawals[i].account.credential
+        if credential is .Key { hash } {
+            let delegated = if s.stake.account(credential) is .Some(account) { account.drep.is_some() } else { false }
+            if !delegated { keys.push(hash) }
+        }
+    }
+    if !keys.is_empty() { faults.push(.WithdrawalsNotDelegated { keys }) }
+}
+
+// The node checks both maps against the state before any certificate. An
+// account of a different network is missing even if its credential is known.
+priv fn check_withdrawals(s: ledger.State, withdrawals: [staking.Withdrawal], mut faults: Vec<rejection.Fault>) {
+    let missing: Vec<([u8; 29], u64)> = []
+    let incomplete: Vec<([u8; 29], u64, u64)> = []
+    for w in withdrawals {
+        if w.account.network == s.network && s.stake.account(w.account.credential) is .Some(account) {
+            if w.amount != account.balance { incomplete.push((w.account.bytes(), w.amount, account.balance)) }
+        } else { missing.push((w.account.bytes(), w.amount)) }
+    }
+    if !missing.is_empty() { faults.push(.WithdrawalsMissingAccounts { amounts: missing }) }
+    if !incomplete.is_empty() { faults.push(.IncompleteWithdrawals { amounts: incomplete }) }
+}

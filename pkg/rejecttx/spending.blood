@@ -1,0 +1,341 @@
+// The `UTXO` rule of Babbage and Conway: inputs, interval, networks, outputs, sizes, fee,
+// collateral and conservation of value. Each check sees only the inputs that the state has, as the
+// reference restricts its UTxO set to them.
+namespace rejecttx
+
+// An input of one set of the body that the state holds, with its stored output.
+priv struct Found {
+    // Its position in the set, which a spending redeemer names.
+    priv position: u64
+    priv input: transaction.Input
+    // The era of the stored output, and its bytes.
+    priv kind: u8
+    priv bytes: [u8]
+    priv output: outputs.Output
+}
+
+// An output of the body; the collateral return is the last one.
+priv struct Made {
+    priv bytes: [u8]
+    priv output: outputs.Output
+    priv returned: bool
+}
+
+// Amounts added up exactly: a sum past 64 bits is refused rather than rounded.
+priv struct Sum {
+    priv coin: u64
+    priv assets: Vec<outputs.Asset>
+}
+
+priv fn resolve(s: ledger.State, inputs: [transaction.Input]) -> Vec<Found> from { s } fails { Error } {
+    let found: Vec<Found> = []
+    for i in 0..inputs.len() {
+        if !s.coins.contains(inputs[i]) { continue }
+        let cell = s.coins.lookup(inputs[i]) catch { e => fail Error.Fault { reason: "UTxO: $e" } }
+        let output = cell.output() catch { e => fail Error.Fault { reason: "stored output: $e" } }
+        found.push(Found { position: i, input: inputs[i], kind: cell.kind, bytes: cell.bytes(), output })
+    }
+    found
+}
+
+priv fn outputs_of(body: transaction.Body, raw: [u8]) -> Vec<Made> from { raw } fails { Error } {
+    let made: Vec<Made> = []
+    for span in body.outputs { made.push(read_made(body.kind, span.of(raw), false)?) }
+    if body.collateral_return is .Some(span) { made.push(read_made(body.kind, span.of(raw), true)?) }
+    made
+}
+
+priv fn read_made(kind: u8, bytes: [u8], returned: bool) -> Made from { bytes } fails { Error } {
+    let output = outputs.parse(kind, bytes) catch { e => fail Error.Malformed { reason: "output: $e" } }
+    Made { bytes, output, returned }
+}
+
+priv fn output_address(kind: u8, bytes: [u8]) -> address.Address fails { Error } {
+    address.parse(kind, bytes) catch { e => fail Error.Malformed { reason: "output address: $e" } }
+}
+
+priv fn stored_payment(found: Found) -> address.Credential fails { Error } {
+    let decoded = address.parse(found.kind, found.output.address) catch {
+        e => fail Error.Fault { reason: "stored address: $e" },
+    }
+    decoded.payment()
+}
+
+priv fn check_inputs(
+    s: ledger.State, body: transaction.Body, slot: u64, mut faults: Vec<rejection.Fault>,
+) {
+    if body.inputs.is_empty() { faults.push(.NoInputs) }
+    let missing: Vec<transaction.Input> = []
+    for input in body.inputs { if !s.coins.contains(input) { missing.push(input) } }
+    for input in body.collateral { if !s.coins.contains(input) { missing.push(input) } }
+    for input in body.reference_inputs { if !s.coins.contains(input) { missing.push(input) } }
+    if !missing.is_empty() { faults.push(.BadInputs { inputs: missing }) }
+    let protocol = s.protocol.current.protocol_version.major
+    if protocol == 9 || protocol == 10 {
+        let shared: Vec<transaction.Input> = []
+        for input in body.reference_inputs { if body.inputs.contains(input) { shared.push(input) } }
+        if !shared.is_empty() { faults.push(.SharedReferenceInputs { inputs: shared }) }
+    }
+    let early = if body.invalid_before is .Some(from) { slot < from } else { false }
+    let late = if body.invalid_hereafter is .Some(until) { slot >= until } else { false }
+    if early || late {
+        faults.push(.OutsideValidity { from: body.invalid_before, until: body.invalid_hereafter, slot })
+    }
+}
+
+priv fn check_networks(
+    s: ledger.State, body: transaction.Body, made: [Made], withdrawals: [staking.Withdrawal],
+    mut faults: Vec<rejection.Fault>,
+) fails { Error } {
+    let network = s.network.id()
+    let addresses: Vec<Vec<u8>> = []
+    for i in 0..made.len() {
+        if output_address(body.kind, made[i].output.address)?.network() != s.network {
+            addresses.push(made[i].output.address.to_vec())
+        }
+    }
+    if !addresses.is_empty() { faults.push(.WrongNetwork { network, addresses }) }
+    let accounts: Vec<[u8; 29]> = []
+    for i in 0..withdrawals.len() {
+        if withdrawals[i].account.network != s.network { accounts.push(withdrawals[i].account.bytes()) }
+    }
+    if !accounts.is_empty() { faults.push(.WrongNetworkWithdrawal { network, accounts }) }
+    if body.network_id is .Some(stated) && stated != network {
+        faults.push(.WrongNetworkInBody { network, stated })
+    }
+}
+
+priv fn check_outputs(s: ledger.State, kind: u8, made: [Made], mut faults: Vec<rejection.Fault>)
+    fails { Error }
+{
+    let pp = s.protocol.current
+    let .Some(per_byte) = pp.coins_per_utxo_byte else { fail .Fault { reason: "no coinsPerUTxOByte" } }
+    let .Some(scripts) = pp.scripts else { fail .Fault { reason: "no script parameters" } }
+    let params = fees.CoinParams { min_utxo_value: 0, coins_per_word: 0, coins_per_byte: per_byte }
+    let max_value = scripts.max_value_size.to_u64()
+    let small: Vec<rejection.SmallOutput> = []
+    let attributes: Vec<Vec<u8>> = []
+    for i in 0..made.len() {
+        let cost = fees.output_cost(kind, made[i].bytes, made[i].output)
+        let least = fees.min_coin(kind, params, cost) catch {
+            e => fail Error.Unsupported { reason: "minimum coin: $e" },
+        }
+        if !fees.coin_sufficient(kind, made[i].output.value.coin, made[i].output.value.assets.len(), least) {
+            small.push(rejection.SmallOutput { output: made[i].bytes.to_vec(), least })
+        }
+        if output_address(kind, made[i].output.address)? is .Byron(bootstrap) && bootstrap.attributes_size() > 64 {
+            attributes.push(made[i].bytes.to_vec())
+        }
+    }
+    // `validateOutputTooBigUTxO` collects them from the last output to the first.
+    let big: Vec<rejection.BigOutput> = []
+    for j in 0..made.len() {
+        let i = made.len() - 1 - j
+        let size = limits.value_size(made[i].output.value)
+        if size > max_value {
+            big.push(rejection.BigOutput { size, max: max_value, output: made[i].bytes.to_vec() })
+        }
+    }
+    if !small.is_empty() { faults.push(.OutputsTooSmall { small }) }
+    if !big.is_empty() { faults.push(.OutputsTooBig { big }) }
+    if !attributes.is_empty() { faults.push(.BootstrapAttributesTooBig { outputs: attributes }) }
+}
+
+priv fn execution_units(wits: witnesses.Witnesses) -> fees.ExUnits fails { Error } {
+    let units = fees.ExUnits { memory: 0, steps: 0 }
+    for redeemer in wits.redeemers {
+        units.memory = add(units.memory, redeemer.memory)?
+        units.steps = add(units.steps, redeemer.steps)?
+    }
+    units
+}
+
+// The reference scripts of the spending and reference inputs, each input once: Conway bounds and
+// charges them.
+priv fn reference_script_bytes(body: transaction.Body, spend: [Found], referenced: [Found]) -> u64 {
+    let bytes: u64 = 0
+    for i in 0..referenced.len() {
+        if body.inputs.contains(referenced[i].input) { continue }
+        if referenced[i].output.script is .Some(script) { bytes += script.bytes.len() }
+    }
+    for i in 0..spend.len() {
+        if spend[i].output.script is .Some(script) { bytes += script.bytes.len() }
+    }
+    bytes
+}
+
+priv fn transaction_size(tx: txseq.Tx) -> u64 fails { Error } {
+    let auxiliary: Option<u64> = if tx.auxiliary is .Some(data) { .Some(data.len()) } else { .None }
+    fees.tx_size(tx.body.len(), tx.witnesses.len(), auxiliary) catch {
+        e => fail Error.Unsupported { reason: "size: $e" },
+    }
+}
+
+// The count of collateral inputs, the reference script limit of Conway's `LEDGER` rule and the fee.
+priv fn check_fee(
+    s: ledger.State, tx: txseq.Tx, body: transaction.Body, wits: witnesses.Witnesses, spend: [Found],
+    referenced: [Found], mut faults: Vec<rejection.Fault>,
+) fails { Error } {
+    let kind = body.kind
+    let pp = s.protocol.current
+    let .Some(scripts) = pp.scripts else { fail .Fault { reason: "no script parameters" } }
+    let count = body.collateral.len()
+    let max_count = scripts.max_collateral_inputs.to_u64()
+    if count > max_count { faults.push(.TooManyCollateralInputs { max: max_count, count }) }
+    let script_bytes = if kind == blocks.CONWAY { reference_script_bytes(body, spend, referenced) } else { 0 }
+    if tx.phase2_valid && script_bytes > limits.MAX_TX_REF_SCRIPT_BYTES {
+        faults.push(.RefScriptsTooBig { size: script_bytes, max: limits.MAX_TX_REF_SCRIPT_BYTES })
+    }
+    let params = fees.FeeParams {
+        per_byte: pp.min_fee_a,
+        fixed: pp.min_fee_b,
+        prices: fees.Prices { memory: price(scripts.prices.memory), steps: price(scripts.prices.steps) },
+        ref_script_per_byte: price(s.gov.params().ref_script_fee),
+    }
+    let cost = fees.TxCost {
+        size: transaction_size(tx)?, ex_units: execution_units(wits)?, ref_script_bytes: script_bytes,
+    }
+    let least = fees.min_fee(kind, params, cost) catch { e => fail Error.Unsupported { reason: "fee: $e" } }
+    if body.fee < least { faults.push(.FeeTooSmall { least, fee: body.fee }) }
+}
+
+// `feesOK` of a transaction with redeemers: the collateral that it puts up.
+priv fn check_collateral(
+    s: ledger.State, body: transaction.Body, collateral: [Found], made: [Made],
+    mut faults: Vec<rejection.Fault>,
+) fails { Error } {
+    let .Some(scripts) = s.protocol.current.scripts else { fail .Fault { reason: "no script parameters" } }
+    let locked: Vec<rejection.Spent> = []
+    let paid = Sum.new()
+    for i in 0..collateral.len() {
+        if stored_payment(collateral[i])? is .Script { .. } {
+            locked.push(rejection.Spent { input: collateral[i].input, output: collateral[i].bytes.to_vec() })
+        }
+        paid.add_value(collateral[i].output.value)?
+    }
+    if !locked.is_empty() { faults.push(.ScriptCollateral { entries: locked }) }
+    let back = Sum.new()
+    let has_return = false
+    for i in 0..made.len() {
+        if made[i].returned {
+            back.add_value(made[i].output.value)?
+            has_return = true
+        }
+    }
+    let inputs = paid.value()?
+    let returned = back.value()?
+    let balance = signed(inputs.coin)? - signed(returned.coin)?
+    let percent = scripts.collateral_percentage.to_u64()
+    if !fees.collateral_sufficient(inputs.coin, returned.coin, body.fee, percent) {
+        let required = fees.required_collateral(body.fee, percent) catch {
+            e => fail Error.Unsupported { reason: "required collateral: $e" },
+        }
+        faults.push(.InsufficientCollateral { balance, required })
+    }
+    if body.total_collateral is .Some(stated) && signed(stated)? != balance {
+        faults.push(.TotalCollateral { balance, stated })
+    }
+    if collateral.is_empty() { faults.push(.NoCollateralInputs) }
+    // The return must take back every asset. The reference states the return when only it holds
+    // assets, and the inputs otherwise.
+    if inputs.assets != returned.assets {
+        let balance = if has_return && inputs.assets.is_empty() { move returned } else { move inputs }
+        faults.push(.CollateralAssets { balance })
+    }
+}
+
+// `ValueNotConservedUTxO`: inputs, refunds, withdrawals and minted assets against outputs, fee,
+// deposits, donation and burned assets.
+priv fn check_value(
+    s: ledger.State, body: transaction.Body, raw: [u8], spend: [Found], made: [Made],
+    certs: [certificates.Entry], withdrawals: [staking.Withdrawal], proposals: u64, slot: u64,
+    mut faults: Vec<rejection.Fault>,
+) fails { Error } {
+    let amounts = s.stake.amounts(certs, withdrawals, stake_env(s, slot)) catch {
+        e => fail Error.Unsupported { reason: "certificate amounts: $e" },
+    }
+    let deposits = s.gov.params().action_deposit.checked_mul(proposals) catch {
+        std.Overflow => fail Error.Unsupported { reason: "proposal deposits pass 64 bits" },
+    }
+    let consumed = Sum.new()
+    let produced = Sum.new()
+    for i in 0..spend.len() { consumed.add_value(spend[i].output.value)? }
+    consumed.add_coin(amounts.refunds)?
+    consumed.add_coin(amounts.withdrawn)?
+    for i in 0..made.len() {
+        if !made[i].returned { produced.add_value(made[i].output.value)? }
+    }
+    produced.add_coin(body.fee)?
+    produced.add_coin(amounts.deposits)?
+    produced.add_coin(deposits)?
+    produced.add_coin(body.donation ?? 0)?
+    if body.mint is .Some(span) {
+        let mint = outputs.parse_mint(body.kind, span.of(raw)) catch {
+            e => fail Error.Malformed { reason: "mint: $e" },
+        }
+        for change in mint {
+            if change.quantity > 0 {
+                consumed.add_asset(change.id, change.quantity.to_u64())
+            } else {
+                produced.add_asset(change.id, 0u64.wrapping_sub(change.quantity.to_u64()))
+            }
+        }
+    }
+    let consumed = consumed.value()?
+    let produced = produced.value()?
+    if consumed != produced { faults.push(.ValueNotConserved { consumed, produced }) }
+}
+
+// [[staking.State.amounts]] reads only the deposits of this environment.
+priv fn stake_env(s: ledger.State, slot: u64) -> staking.Env {
+    let pp = s.protocol.current
+    let pots = s.account.pots()
+    staking.Env {
+        epoch: 0, slot, next_epoch_slot: 0, stability_window: 0,
+        protocol_major: pp.protocol_version.major, protocol_minor: pp.protocol_version.minor.to_u64(),
+        network: s.network, key_deposit: pp.key_deposit, pool_deposit: pp.pool_deposit,
+        drep_deposit: s.gov.params().drep_deposit, min_pool_cost: pp.min_pool_cost, e_max: pp.e_max.to_u64(),
+        reserves: pots.reserves, treasury: pots.treasury,
+    }
+}
+
+priv fn Sum.new() -> Sum { Sum { coin: 0, assets: [] } }
+
+priv fn Sum.add_coin(mut sum: Sum, amount: u64) fails { Error } { sum.coin = add(sum.coin, amount)? }
+
+priv fn Sum.add_asset(mut sum: Sum, id: outputs.AssetId, quantity: u64) {
+    sum.assets.push(outputs.Asset { id, quantity })
+}
+
+priv fn Sum.add_value(mut sum: Sum, value: outputs.Value) fails { Error } {
+    sum.add_coin(value.coin)?
+    for i in 0..value.assets.len() { sum.add_asset(value.assets[i].id, value.assets[i].quantity) }
+}
+
+// The total in the order of `outputs.Value`: each asset once, in `AssetId` order.
+priv fn Sum.value(mut sum: Sum) -> outputs.Value fails { Error } {
+    sum.assets.sort_by { a, b => a.id.cmp(b.id) }
+    let assets: Vec<outputs.Asset> = []
+    for i in 0..sum.assets.len() {
+        let id = sum.assets[i].id
+        let quantity = sum.assets[i].quantity
+        if assets.len() > 0 && assets[assets.len() - 1].id == id {
+            let last = assets.len() - 1
+            assets[last].quantity = add(assets[last].quantity, quantity)?
+        } else {
+            assets.push(outputs.Asset { id, quantity })
+        }
+    }
+    outputs.Value { coin: sum.coin, assets }
+}
+
+priv fn add(a: u64, b: u64) -> u64 fails { Error } {
+    a.checked_add(b) catch { std.Overflow {} => fail Error.Unsupported { reason: "a sum passes 64 bits" } }
+}
+
+priv fn signed(amount: u64) -> i64 fails { Error } {
+    if amount > 0x7fff_ffff_ffff_ffff { fail .Unsupported { reason: "a collateral amount passes 63 bits" } }
+    amount.to_i64()
+}
+
+priv fn price(ratio: updates.Ratio) -> fees.Price { fees.Price { numerator: ratio.num, denominator: ratio.den } }

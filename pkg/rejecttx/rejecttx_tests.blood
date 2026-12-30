@@ -1,0 +1,164 @@
+// Each case is a transaction that a stock node of the release refused over LocalTxSubmission, with
+// the `error` bytes that it answered, or the connection that it closed (fixtures/rejecttx/capture.py).
+// The test stages the same transactions on Marrow's ledger and encodes each refusal.
+namespace rejecttx
+
+@derive(std.Json)
+priv struct Piece { n: u64, hex: str }
+
+@derive(std.Json)
+priv struct Case { name: str, tx: str, error: Option<str>, closed: Option<bool>, setup: Option<u64> }
+
+@derive(std.Json)
+priv struct Capture { release: str, era: str, slot: u64, setup: Vec<Vec<Piece>>, cases: Vec<Case> }
+
+priv fn capture(path: str) -> Capture needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Capture>(std.sys.Fs.read_text(path)?)?
+}
+
+priv fn unpack(pieces: [Piece]) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    for i in 0..pieces.len() {
+        let bytes = std.enc.hex_decode_vec(pieces[i].hex)?
+        for _ in 0..pieces[i].n { out.push_bytes(bytes.view_of()) }
+    }
+    out
+}
+
+// A started ledger of the profile whose configuration is at `config`.
+priv fn started(manifest: str, config: str, name: str) -> ledger.State
+    needs { std.sys.Fs, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, headers.NativeFault }
+{
+    let found = profiles.load(std.sys.Fs.read_text(manifest)?)?
+    let launch = genesis.load(found, config, .Some(name.clone()))?
+    ledger.start(launch, found.profiles[launch.profile], [19; 16])?
+}
+
+priv fn devnet(folder: str) -> ledger.State
+    needs { std.sys.Fs, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, headers.NativeFault }
+{
+    let base = "fixtures/rejecttx/$folder"
+    started("$base/manifest.json", "$base/config.json", "reject-devnet")?
+}
+
+priv fn release_of(name: str) -> rejection.Release {
+    if name == "10.1.4" { return .Node10_1 }
+    if name == "10.5.3" { return .Node10_5 }
+    .Node11_2
+}
+
+// Replays one capture and returns one line for each case that differs from the node.
+priv fn replay(mut s: ledger.State, seen: Capture) -> Vec<str>
+    needs { headers.Native, plutus.Native }
+    fails { std.Malformed, ledger.Error, ledger.Predicate, cbor.Error, headers.NativeFault }
+{
+    let kind = s.begin_pending(seen.slot)?
+    let era: localtx.Era = if seen.era == "Babbage" { .Babbage } else { .Conway }
+    let release = release_of(seen.release)
+    let differ: Vec<str> = []
+    let staged: u64 = 0
+    for i in 0..seen.cases.len() {
+        let case = seen.cases[i]
+        let wanted = case.setup ?? seen.setup.len()
+        while staged < wanted {
+            let raw = unpack(seen.setup[staged])?
+            let tx = txenvelope.parse(kind, .Required, raw.view_of())?
+            let _ = s.stage(tx, .Check)?
+            staged += 1
+        }
+        let raw = std.enc.hex_decode_vec(case.tx)?
+        let tx = txenvelope.parse(kind, .Required, raw.view_of())?
+        let predicate: Option<ledger.Predicate> = try {
+            let _ = s.stage(tx, .Check)?
+            differ.push("${case.name}: Marrow accepted it")
+            .None
+        } catch {
+            ledger.Error.Refused { rule, detail } => {
+                differ.push("${case.name}: refused without a predicate: $rule: $detail")
+                .None
+            },
+            ledger.Error.Unsupported { feature } => {
+                differ.push("${case.name}: unsupported: $feature")
+                .None
+            },
+            ledger.Error.Internal { reason } => {
+                differ.push("${case.name}: internal: $reason")
+                .None
+            },
+            ledger.Error.Configuration { reason } => {
+                differ.push("${case.name}: configuration: $reason")
+                .None
+            },
+            headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+            e => .Some(e),
+        }
+        let .Some(refused) = predicate else { continue }
+        let dialect = rejection.Dialect { release, era, protocol: s.protocol.current.protocol_version.major }
+        try {
+            let reason = encode(dialect, s, tx, seen.slot, refused)?
+            // The whole reason of MsgRejectTx, as LocalTxSubmission wraps the ledger's error.
+            let e = cbor.Encoder.new()
+            localtx.Submission.Reply.put(.Reject { reason: .Ledger { era, error: reason.view_of() } }, mut e)
+            let message = e.finish()
+            let got = std.enc.hex_str(message.view_of()[2..])
+            match case.error {
+                .Some(want) => if got != want { differ.push("${case.name}: \n  got  $got\n  want $want") },
+                .None => differ.push("${case.name}: the node closed the connection, Marrow answered $got"),
+            }
+        } catch {
+            Error.Malformed { reason } => {
+                if !(case.closed ?? false) { differ.push("${case.name}: malformed: $reason") }
+            },
+            Error.Dialect { reason } => differ.push("${case.name}: dialect: $reason"),
+            Error.Unsupported { reason } => differ.push("${case.name}: unsupported: $reason"),
+            Error.Fault { reason } => differ.push("${case.name}: fault: $reason"),
+            headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        }
+    }
+    s.clear_pending()?
+    differ
+}
+
+priv fn report(differ: [str]) -> bool needs { std.sys.Stdio } {
+    for i in 0..differ.len() { std.sys.Stdio.eprintln(differ[i].clone()) }
+    differ.is_empty()
+}
+
+test "Prime testnet: real payments, altered and spent twice, answer as node 10.1.4" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+        let s = started("fixtures/profiles/manifest.json", "$cache/profiles/prime-testnet/configuration.yaml", "prime-testnet")?
+        let differ = replay(mut s, capture("fixtures/rejecttx/prime-testnet.json")?)?
+        assert report(differ)
+    }
+}
+
+test "a private Babbage chain answers as node 10.1.4" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let s = devnet("devnet-10.1.4-pv8")?
+        assert report(replay(mut s, capture("fixtures/rejecttx/devnet-10.1.4-pv8/cases.json")?)?)
+    }
+}
+
+test "a private Conway chain answers as node 10.5.3" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let s = devnet("devnet-10.5.3-pv10")?
+        assert report(replay(mut s, capture("fixtures/rejecttx/devnet-10.5.3-pv10/cases.json")?)?)
+    }
+}
+
+test "a private Conway chain at protocol 10 answers as node 11.2.4" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let s = devnet("devnet-11.2.4-pv10")?
+        assert report(replay(mut s, capture("fixtures/rejecttx/devnet-11.2.4-pv10/cases.json")?)?)
+    }
+}
+
+test "a private Conway chain at protocol 11 answers as node 11.2.4" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let s = devnet("devnet-11.2.4-pv11")?
+        assert report(replay(mut s, capture("fixtures/rejecttx/devnet-11.2.4-pv11/cases.json")?)?)
+    }
+}

@@ -1,0 +1,315 @@
+// The `ApplyTxError` of cardano-ledger states every failed rule of the `MEMPOOL`, `LEDGER`,
+// `UTXOW`, `UTXO` and `UTXOS` rules, as cardano-node 10.1.4 (Babbage), 10.5.3 and 11.2.4 (Conway)
+// apply them to a transaction of a local client. `rejection` orders and encodes the failures; this
+// package finds them on the state that judged.
+namespace rejecttx
+
+priv const BLOCK_OVERHEAD_BYTES: u64 = 4
+priv const BABBAGE_UTXO: [u8; 4] = [0x82, 0x00, 0x82, 0x02]
+priv const MEMPOOL_BABBAGE_UTXO: [u8; 8] = [0x82, 0x00, 0x82, 0x01, 0x82, 0x00, 0x82, 0x04]
+
+/// Why a refusal has no local `ApplyTxError`.
+@derive(Eq, Show)
+pub enum Error {
+    /// The body, the witness set or an item of them does not decode. A node answers such a message
+    /// with no MsgRejectTx: the server closes the session.
+    Malformed { reason: str }
+    /// The dialect is not that of the ledger: its era or its protocol version differ.
+    Dialect { reason: str }
+    /// A refusal that no local error of this package states.
+    Unsupported { reason: str }
+    /// The state does not confirm the refusal: a fault of this node.
+    Fault { reason: str }
+}
+
+pub fn Error.describe(error: Error) -> str {
+    match error {
+        .Malformed { reason } => "malformed transaction: $reason",
+        .Dialect { reason } => "wrong rejection dialect: $reason",
+        .Unsupported { reason } => "no local error for this refusal: $reason",
+        .Fault { reason } => "inconsistent refusal: $reason",
+    }
+}
+
+/// The `error` of MsgRejectTx for `tx`, which `ledger.State.stage` refused with `predicate` in the
+/// pending state at `slot`. `s` is that state: the refusal left it unchanged, with every earlier
+/// pending transaction in it. `dialect` names the node release of the client, and the era and the
+/// protocol version of `s`.
+pub fn encode(
+    dialect: rejection.Dialect, s: ledger.State, tx: txseq.Tx, slot: u64, predicate: ledger.Predicate,
+) -> Vec<u8> needs { headers.Native } fails { Error, headers.NativeFault } {
+    screen(predicate)?
+    if dialect.release != .Node11_2 && predicate is .WithdrawalMissing | .WithdrawalIncomplete {
+        fail .Unsupported { reason: "withdrawal failure of the previous certificate rule" }
+    }
+    let kind = era_kind(dialect, s)?
+    let body = transaction.parse_body(kind, tx.body) catch { e => fail Error.Malformed { reason: "body: $e" } }
+    let wits = witnesses.parse(kind, tx.witnesses) catch { e => fail Error.Malformed { reason: "witnesses: $e" } }
+    if dialect.release == .Node11_2 && kind == blocks.CONWAY { decode_metadata_of_node11(s, tx)? }
+    let bounded = check_mempool(dialect.release, s, tx, body, wits)?
+    if !bounded.is_empty() { return encode_mempool(dialect, bounded)? }
+    let faults = diagnose(dialect.release, s, tx, body, wits, slot)?
+    match predicate {
+        // Scripts run only after every other rule passed, so they are the only failure.
+        .ScriptsFailed { reason } => {
+            if !faults.is_empty() { fail .Fault { reason: "scripts failed, but the state has other failures" } }
+            faults.push(.ScriptsFailed { messages: [reason.clone()] })
+        },
+        .ScriptsPassed => {
+            if !faults.is_empty() { fail .Fault { reason: "scripts passed, but the state has other failures" } }
+            faults.push(.ScriptsPassed)
+        },
+        _ => {
+            // With every input spent, the node 11 mempool states nothing else.
+            if !confirms(predicate, faults) {
+                fail .Fault { reason: "the state does not confirm ${predicate.refusal()}" }
+            }
+        },
+    }
+    rejection.encode(dialect, faults) catch { e => fail unencoded(e) }
+}
+
+priv fn unencoded(error: rejection.Error) -> Error {
+    match error {
+        .Era => .Dialect { reason: "no local error in this era" },
+        other => .Unsupported { reason: "$other" },
+    }
+}
+
+// The refusals that no local error states.
+priv fn screen(predicate: ledger.Predicate) fails { Error } {
+    match predicate {
+        .Unspent(error) => match error {
+            .Duplicate(_) | .OutOfOrder | .Supply | .StaleUndo => fail .Fault { reason: "UTxO state: $error" },
+            _ => {},
+        },
+        .Limits(error) => match error {
+            .BlockExUnitsTooBig { .. } | .BlockRefScriptsTooBig { .. } => {
+                fail .Unsupported { reason: "a block total: $error" }
+            },
+            .Cost(cost) => fail .Unsupported { reason: "a cost without a value: $cost" },
+            .MissingParams => fail .Fault { reason: "the parameters lack a value of their era" },
+            .Malformed(found) => fail .Malformed { reason: "output: $found" },
+            _ => {},
+        },
+        _ => {},
+    }
+}
+
+priv fn era_kind(dialect: rejection.Dialect, s: ledger.State) -> u8 fails { Error } {
+    let kind: u8 = match dialect.era {
+        .Babbage => blocks.BABBAGE,
+        .Conway => blocks.CONWAY,
+        other => fail .Dialect { reason: "no local error for $other" },
+    }
+    if s.protocol.era != kind { fail .Dialect { reason: "the ledger is in era ${s.protocol.era}" } }
+    let protocol = s.protocol.current.protocol_version.major
+    if dialect.protocol != protocol { fail .Dialect { reason: "the ledger is at protocol version $protocol" } }
+    kind
+}
+
+/// The old consensus limit includes the four bytes that the block must
+/// reserve. The ledger checks the fee size without this overhead.
+pub fn pool_size(release: rejection.Release, tx: txseq.Tx) -> u64 fails { Error } {
+    transaction_size(tx)? + if release == .Node10_1 { BLOCK_OVERHEAD_BYTES } else { 0 }
+}
+
+// The consensus mempool bounds each transaction before any ledger rule (`txMeasure`), and states
+// these failures alone and in this order: size, execution units and, on node 11, reference scripts
+// (node 10 leaves them to the `LEDGER` rule). The consensus of node 10.1 counts the four bytes of
+// overhead of a transaction in a block as part of its size.
+priv fn check_mempool(
+    release: rejection.Release, s: ledger.State, tx: txseq.Tx, body: transaction.Body, wits: witnesses.Witnesses,
+) -> Vec<rejection.Fault> fails { Error } {
+    let pp = s.protocol.current
+    let .Some(scripts) = pp.scripts else { fail .Fault { reason: "no script parameters" } }
+    let faults: Vec<rejection.Fault> = []
+    let size = pool_size(release, tx)?
+    if size > pp.max_tx_size.to_u64() { faults.push(.TxTooBig { size, max: pp.max_tx_size.to_u64() }) }
+    let units = execution_units(wits)?
+    let most = scripts.max_tx_units
+    if units.memory > most.memory || units.steps > most.steps {
+        faults.push(.ExUnitsTooBig {
+            max_memory: most.memory, max_steps: most.steps, memory: units.memory, steps: units.steps,
+        })
+    }
+    if release == .Node11_2 && body.kind == blocks.CONWAY {
+        let bytes = reference_script_bytes(body, resolve(s, body.inputs)?, resolve(s, body.reference_inputs)?)
+        if bytes > limits.MAX_TX_REF_SCRIPT_BYTES {
+            faults.push(.RefScriptsTooBig { size: bytes, max: limits.MAX_TX_REF_SCRIPT_BYTES })
+        }
+    }
+    faults
+}
+
+// `rejection` orders faults as the ledger lists them, so each mempool failure is written alone and
+// the items are joined in the order of the mempool.
+priv fn encode_mempool(dialect: rejection.Dialect, faults: [rejection.Fault]) -> Vec<u8> fails { Error } {
+    let items: Vec<u8> = []
+    let indefinite = false
+    for i in 0..faults.len() {
+        let one = rejection.encode(dialect, faults[i..i + 1]) catch { e => fail unencoded(e) }
+        indefinite = one[0] == 0x9f
+        let item = one.view_of()[1..if indefinite { one.len() - 1 } else { one.len() }]
+        if faults[i] is .ExUnitsTooBig && dialect.era == .Babbage && dialect.release == .Node10_1 {
+            // The mempool of node 10.1 wraps this Babbage failure as an Alonzo one: the ledger's
+            // `[0, [2, ..]]` becomes `[0, [1, [0, [4, ..]]]]`.
+            if item.len() < 4 || !std.bytes.eq(item[..4], BABBAGE_UTXO) {
+                fail .Fault { reason: "unexpected form of the Babbage execution units failure" }
+            }
+            items.push_bytes(MEMPOOL_BABBAGE_UTXO)
+            items.push_bytes(item[4..])
+        } else {
+            items.push_bytes(item)
+        }
+    }
+    // At most three failures: the count fits in the head byte of a definite list.
+    let out: Vec<u8> = [if indefinite { 0x9f } else { 0x80 + faults.len().to_u8() }]
+    out.push_bytes(items.view_of())
+    if indefinite { out.push(0xff) }
+    out
+}
+
+// Every failure of the ledger rules for a transaction before its Plutus scripts run.
+priv fn diagnose(
+    release: rejection.Release, s: ledger.State, tx: txseq.Tx, body: transaction.Body,
+    wits: witnesses.Witnesses, slot: u64,
+) -> Vec<rejection.Fault> needs { headers.Native } fails { Error, headers.NativeFault } {
+    let kind = body.kind
+    let faults: Vec<rejection.Fault> = []
+    if release == .Node11_2 && kind == blocks.CONWAY {
+        let unspent = false
+        for input in body.inputs { if s.coins.contains(input) { unspent = true } }
+        if !unspent {
+            faults.push(.AllInputsSpent)
+            return faults
+        }
+    }
+    let spend = resolve(s, body.inputs)?
+    let collateral = resolve(s, body.collateral)?
+    let referenced = resolve(s, body.reference_inputs)?
+    let made = outputs_of(body, tx.body)?
+    let certs: Vec<certificates.Entry> = []
+    if body.certificates is .Some(span) {
+        certs = certificates.parse(kind, span.of(tx.body)) catch {
+            e => fail Error.Malformed { reason: "certificates: $e" },
+        }
+    }
+    let withdrawals: Vec<staking.Withdrawal> = []
+    if body.withdrawals is .Some(span) {
+        withdrawals = staking.parse_withdrawals(kind, span.of(tx.body)) catch {
+            e => fail Error.Malformed { reason: "withdrawals: $e" },
+        }
+    }
+    let proposals: Vec<governance.Entry> = []
+    if body.proposal_procedures is .Some(span) {
+        proposals = governance.parse_proposals(span.of(tx.body)) catch {
+            e => fail Error.Malformed { reason: "proposals: $e" },
+        }
+    }
+
+    check_inputs(s, body, slot, mut faults)
+    check_networks(s, body, made, withdrawals, mut faults)?
+    check_outputs(s, kind, made, mut faults)?
+    check_fee(s, tx, body, wits, spend, referenced, mut faults)?
+    if !wits.redeemers.is_empty() { check_collateral(s, body, collateral, made, mut faults)? }
+    check_value(s, body, tx.body, spend, made, certs, withdrawals, proposals.len(), slot, mut faults)?
+    check_witnesses(s, tx, body, wits, spend, collateral, referenced, made, certs, withdrawals, proposals, mut faults)?
+    check_auxiliary(s, tx, body, mut faults)?
+    if kind == blocks.CONWAY && tx.phase2_valid {
+        check_governance(s, body, withdrawals, mut faults)
+        if release == .Node11_2 { check_withdrawals(s, withdrawals, mut faults) }
+    }
+    faults
+}
+
+// Node 11 does not decode a metadata byte string or text of more than 64 bytes; earlier releases
+// decode it and refuse it as `InvalidMetadata`.
+priv fn decode_metadata_of_node11(s: ledger.State, tx: txseq.Tx) needs { headers.Native } fails { Error, headers.NativeFault } {
+    let .Some(data) = tx.auxiliary else { return }
+    let hash: [u8; 32] = [0; 32]
+    headers.blake2b(data, mut hash)?
+    try {
+        let _ = auxiliary.validate(blocks.CONWAY, s.protocol.current.protocol_version, tx.auxiliary, .Some(hash))?
+    } catch {
+        auxiliary.Rejection.LongString { .. } => fail Error.Malformed { reason: "a metadata string of more than 64 bytes" },
+        cbor.Error { at, fault } => fail Error.Malformed { reason: "auxiliary data: ${cbor.Error { at, fault }}" },
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        _ => fail Error.Fault { reason: "auxiliary data does not match its own hash" },
+    }
+}
+
+// Whether one of `faults` states the refusal of the ledger.
+priv fn confirms(predicate: ledger.Predicate, faults: [rejection.Fault]) -> bool {
+    for i in 0..faults.len() {
+        if faults[i] is .AllInputsSpent { return true }
+        if states(faults[i], predicate) { return true }
+    }
+    false
+}
+
+priv fn states(fault: rejection.Fault, predicate: ledger.Predicate) -> bool {
+    match predicate {
+        .Unspent(error) => match error {
+            .Missing(key) => match fault { .BadInputs { inputs } => inputs.contains(key), _ => false },
+            .EmptyInputs => fault is .NoInputs,
+            .WrongNetwork => match fault {
+                .WrongNetwork { .. } | .WrongNetworkInBody { .. } | .WrongNetworkWithdrawal { .. } => true,
+                _ => false,
+            },
+            .BadInterval => fault is .OutsideValidity { .. },
+            .TooManyOutputs => fault is .TxTooBig { .. },
+            .SharedReference(_) => fault is .SharedReferenceInputs { .. },
+            .Unbalanced => fault is .ValueNotConserved { .. },
+            .MissingCollateral => fault is .NoCollateralInputs,
+            .BadCollateral => match fault { .ScriptCollateral { .. } | .CollateralAssets { .. } => true, _ => false },
+            .CollateralReturn => match fault {
+                .TotalCollateral { .. } | .InsufficientCollateral { .. } | .CollateralAssets { .. } => true,
+                _ => false,
+            },
+            .BootstrapAttributes => fault is .BootstrapAttributesTooBig { .. },
+            _ => false,
+        },
+        .Limits(error) => match error {
+            .MissingInput(key) => match fault { .BadInputs { inputs } => inputs.contains(key), _ => false },
+            .RefScriptsTooBig { .. } => fault is .RefScriptsTooBig { .. },
+            .FeeTooSmall { .. } => fault is .FeeTooSmall { .. },
+            .InsufficientCollateral { .. } => fault is .InsufficientCollateral { .. },
+            .OutputTooSmall { .. } => fault is .OutputsTooSmall { .. },
+            .OutputTooBig { .. } => fault is .OutputsTooBig { .. },
+            .TxTooBig { .. } => fault is .TxTooBig { .. },
+            .ExUnitsTooBig { .. } => fault is .ExUnitsTooBig { .. },
+            .TooManyCollateralInputs { .. } => fault is .TooManyCollateralInputs { .. },
+            _ => false,
+        },
+        .Witness(refusal) => match refusal {
+            .BadSignature { .. } | .BadBootstrap { .. } => fault is .InvalidSignatures { .. },
+            .Missing { .. } => fault is .MissingKeyWitnesses { .. },
+            .MirQuorum { .. } => fault is .MirGenesisSignatures { .. },
+        },
+        .Script(refusal) => match refusal {
+            .MissingScript { .. } => fault is .MissingScripts { .. },
+            .ExtraScript { .. } => fault is .ExtraneousScripts { .. },
+            .NativeScript { .. } => fault is .FailedNativeScripts { .. },
+            .MissingRedeemer { .. } => fault is .MissingRedeemers { .. },
+            .ExtraRedeemer { .. } => fault is .ExtraRedeemers { .. },
+        },
+        .Integrity(refusal) => match refusal {
+            .ScriptDataHash { .. } => fault is .ScriptIntegrity { .. },
+            .NoDatumHash { .. } => fault is .UnspendableInputs { .. },
+            .MissingDatum { .. } => fault is .MissingDatums { .. },
+            .ExtraDatum { .. } => fault is .SupplementalDatums { .. },
+        },
+        .Auxiliary(refusal) => match refusal {
+            .MissingData { .. } => fault is .MissingAuxiliaryData { .. },
+            .MissingHash { .. } => fault is .MissingAuxiliaryHash { .. },
+            .HashMismatch { .. } => fault is .ConflictingAuxiliaryHash { .. },
+            .LongString { .. } => fault is .InvalidMetadata,
+        },
+        .WithdrawalMissing => fault is .WithdrawalsMissingAccounts { .. },
+        .WithdrawalIncomplete => fault is .IncompleteWithdrawals { .. },
+        .WithdrawalNotDelegated => fault is .WithdrawalsNotDelegated { .. },
+        .TreasuryMismatch => fault is .TreasuryValueMismatch { .. },
+        .ScriptsFailed { .. } | .ScriptsPassed => false,
+    }
+}

@@ -15,10 +15,10 @@ The first release is a six-network relay. **No release gate has authorized a dep
 | M4 | Bidirectional relay and fork choice | Stock downstream sync, competing producers, rollback and recovery under load |
 | M5 | Mempool, node socket and operator compatibility | Unmodified clients and launch configurations pass in both modes |
 | M6 | Relay v1.0 | All six networks pass correctness, recovery and sync speed gates |
-| A1–A2 | Built-in Ogmios, then Blockfrost | Endpoint coverage, state agreement and API speed gates |
+| A1–A2 | Built-in Ogmios and Blockfrost | Endpoint coverage, state agreement and API speed gates |
 | P1–P2 | Test forging, then a Vector producer | Independent acceptance, safe key handover and separate production approval |
 
-M0 and M1 can share fixtures. Start the reference runs as soon as the profiles are pinned. Build the replay engine and network follower against the same block input. Join them before testing fork choice. After M6, P1 can run alongside A1–A2. P2 requires **both** API stages and P1.
+M0 and M1 can share fixtures. Start the reference runs as soon as the profiles are pinned. Build the replay engine and network follower against the same block input. Join them before testing fork choice. Develop A1 and A2 in parallel with M6. Test unsigned candidate bodies and producer controls in isolation. Keep the relay release independent of both APIs. P2 requires **both** API stages and P1.
 
 ## Feasibility results
 
@@ -287,7 +287,7 @@ Use the same Vector mainnet data, point, hardware, payloads, connection reuse an
 
 Compare latency at the same offered load and throughput at the same latency and error limits. No p99 regression in either workload. No regression in relay propagation under load. Report CPU per correct response, index delay and individual slow endpoints. Wrong, stale or failed answers never count as fast successes. If Dingo lacks a route or returns incorrect data, publish that separately. Do not claim a speed ratio for it.
 
-## After relay parity
+## Optional APIs and block production
 
 ### A1 — Ogmios
 

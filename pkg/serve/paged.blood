@@ -1,0 +1,75 @@
+namespace serve
+
+/// One outstanding LocalStateQuery response. Do not borrow an address or other
+/// data from a message buffer across reactor turns.
+priv struct Paged {
+    scan: ledgerindex.MapScan
+    wrappers: u64
+    measured: u64 = 0
+}
+
+/// Byte strings have the same length head as unsigned integers with a different
+/// major type. `GetCBOR` wraps each result in tag 24 and a definite string.
+priv fn envelopes(depth: u64, size: u64, mut out: cbor.Encoder) {
+    let length = size
+    let heads: Vec<Vec<u8>> = []
+    for _ in 0..depth {
+        let e = cbor.Encoder.new()
+        e.u64(length)
+        let bytes = e.finish()
+        bytes[0] |= 0x40
+        length += 2 + bytes.len()
+        heads.push(move bytes)
+    }
+    while heads.try_pop() is .Some(head) {
+        out.tag(24)
+        out.raw(head.view_of())
+    }
+}
+
+/// Unlike the queried map, a GetCBOR result must give its length up front.
+/// Count once, then write from the same immutable view, not from the live tip.
+priv fn page(mut work: Paged, db: store.Store, pin: store.Pin, mut out: cbor.Encoder) -> bool
+    needs { store.Native } fails { QueryError } {
+    let done = work.scan.next(db, pin, mut out) catch { e => fail index_error(e) }
+    if work.wrappers == 0 { return done }
+    work.measured += out.len()
+    out.clear()
+    if done {
+        envelopes(work.wrappers, work.measured, mut out)
+        work.wrappers = 0
+        work.scan.rewind() catch { e => fail index_error(e) }
+    }
+    false
+}
+
+/// Limit one turn to one page per reader, and at most about a millisecond of
+/// scanning in total. Slow readers do no work until their output queue drains.
+priv fn flush_pages(mut s: Server, mut h: hub.Hub, db: store.Store) -> bool
+    needs { store.Native, std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let until = std.perf.now_ns() + 1_000_000
+    let made_progress = false
+    for _ in 0..s.clients.len() {
+        if s.next_reader >= s.clients.len() { s.next_reader = 0 }
+        let i = s.next_reader
+        s.next_reader += 1
+        if s.clients[i].paged.is_none() { continue }
+        let id = s.clients[i].id
+        if !h.admits(id) { continue }
+        let .Some(pin) = s.clients[i].server.pin() else { fail Error { reason: "missing pin of an active query" } }
+        let .Some(work) = s.clients[i].paged.take() else { continue }
+        s.output.clear()
+        let done = page(mut work, db, pin, mut s.output) catch {
+            QueryError.Stop { detail } => fail Error { reason: detail },
+            QueryError.Close => { let _ = h.drop_conn(id); continue },
+        }
+        if !s.output.is_empty() && !h.send(id, localquery.PROTOCOL, false, s.output.view_of())? {
+            let _ = h.drop_conn(id)
+            continue
+        }
+        if !done { s.clients[i].paged = .Some(move work) }
+        made_progress = true
+        if std.perf.now_ns() >= until { break }
+    }
+    made_progress
+}

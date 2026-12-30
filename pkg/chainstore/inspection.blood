@@ -1,0 +1,80 @@
+namespace chainstore
+
+/// Work space of one whole-ledger query, not the running ledger. The owner
+/// must hold the pin until the answer has finished. A store snapshot records
+/// the branch at acquisition, which can extend past the requested point.
+pub struct Inspection {
+    pub state: ledger.State
+    priv snapshot: store.Snapshot
+    priv target: u64
+    priv expected: wire.Tip
+}
+
+/// The highest retained journal at which both branches agree. Hash equality
+/// at a height implies equality of every predecessor, also across an EBB.
+priv fn shared(h: History, db: store.Store, snapshot: store.Snapshot, target: u64) -> u64
+    needs { store.Native } fails { store.Error } {
+    if target < h.base || db.point_at(h.base, .Some(snapshot))? != .Some(h.base_point) { return 0 }
+    let low = h.base
+    let high = std.num.min(h.base + h.journals.len(), target)
+    while low < high {
+        let mid = low + (high - low + 1) / 2
+        if db.point_at(mid)? == db.point_at(mid, .Some(snapshot))? { low = mid } else { high = mid - 1 }
+    }
+    low
+}
+
+/// Use this only if the requested state cannot be borrowed directly. Do not
+/// copy the writer's ledger on every acquisition, admission or block. Rewind
+/// a private copy to the intersection. If that point has since left the
+/// volatile window, the pinned history still suffices to rebuild from origin.
+pub fn History.inspect(h: History, db: store.Store, live: ledger.State, pin: store.Pin,
+    launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> Inspection
+    needs { store.Native, headers.Native } fails { Error } {
+    if h.unusable || h.head != live.point() || h.head != db.tip() { fail Error.Unusable }
+    let snapshot = pin.snapshot()
+    let expected = pin.tip()
+    let resolved = db.height_of(expected.point, .Some(snapshot)) catch { e => fail .Store { error: e } }
+    let .Some(target) = resolved else {
+        fail Error.Diverged { reason: "acquired block absent at its snapshot" }
+    }
+    let at = if h.fork_height(expected.point) == .Some(target) { target } else {
+        shared(h, db, snapshot, target) catch { e => fail Error.Store { error: e } }
+    }
+    let state = if at == 0 {
+        ledger.start(launch, profile, seed) catch {
+            headers.NativeFault { call, code } => fail Error.Native { call, code },
+            e => fail Error.Ledger { error: e },
+        }
+    } else {
+        let old = live.clone()
+        old.clear_pending() catch { e => fail Error.Ledger { error: e } }
+        while old.height > at {
+            let .Some(change) = h.change(old.height) else { fail Error.Diverged { reason: "missing volatile journal" } }
+            old.revert(change.to_owned()) catch { e => fail Error.Ledger { error: e } }
+        }
+        old
+    }
+    Inspection { state, snapshot, target, expected }
+}
+
+/// Work in bounded turns. Never follow the current branch to fill a gap in
+/// the acquired one. The snapshot lease applies even during a long replay.
+pub fn Inspection.advance(mut r: Inspection, db: store.Store) -> bool
+    needs { store.Native, headers.Native, plutus.Native } fails { Error } {
+    let deadline = std.perf.now_ns() + 2_000_000
+    while r.state.height < r.target {
+        let height = r.state.height + 1
+        let block = db.block_at(height, .Some(r.snapshot)) catch { e => fail Error.Store { error: e } }
+        let .Some(raw) = block else {
+            fail Error.Corrupt { height, reason: "missing acquired block" }
+        }
+        let _ = r.state.apply(raw.view_of()) catch {
+            headers.NativeFault { call, code } => fail Error.Native { call, code },
+            e => fail Error.Ledger { error: e },
+        }
+        if std.perf.now_ns() >= deadline { return false }
+    }
+    if r.state.point() != r.expected { fail Error.Diverged { reason: "reconstructed another ledger point" } }
+    true
+}

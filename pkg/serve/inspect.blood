@@ -1,0 +1,102 @@
+namespace serve
+
+/// Only whole-state queries need a private branch when the user acquired an
+/// earlier point. Ordinary queries continue to use their own indexed pins.
+@derive(Copy)
+priv struct Detail {
+    version: localquery.Version
+    tag: u64
+    wrappers: u64
+}
+
+priv enum Deferred { Map(Paged), Inspection(Detail) }
+
+/// Only one client can hold a historical reconstruction or a whole reply.
+/// Backpressure on that client never blocks the mux or the ledger writer.
+priv struct Reader {
+    client: u64
+    branch: Option<chainstore.Inspection> = .None
+    body: Vec<u8> = []
+    sent: u64 = 0
+}
+
+priv fn encode_detail(state: ledger.State, request: Detail) -> Vec<u8> fails { QueryError } {
+    let out = cbor.Encoder.new()
+    epochcodec.query(state, request.version, request.tag, mut out) catch {
+        epochcodec.Error.Ledger { reason } => fail QueryError.Stop { detail: reason },
+        _ => fail QueryError.Close,
+    }
+    out.finish()
+}
+
+priv fn build_detail(mut r: Reader, db: store.Store, pin: store.Pin, request: Detail, history: chainstore.History,
+    live: ledger.State, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> bool
+    needs { store.Native, headers.Native, plutus.Native } fails { QueryError } {
+    // Most requests are at the committed tip. No copy, revalidation or
+    // assumption about the state of a pending transaction is necessary.
+    let tip = pin.tip()
+    let _ = db.height_of(tip.point, .Some(pin.snapshot())) catch { e => fail stop(e) }
+    if live.point() == tip && !live.has_pending() {
+        r.body = encode_detail(live, request)?
+        return true
+    }
+    try {
+        let branch = if r.branch.take() is .Some(kept) { move kept } else {
+            history.inspect(db, live, pin, launch, profile, seed)?
+        }
+        if !branch.advance(db)? {
+            r.branch = .Some(move branch)
+            return false
+        }
+        r.body = encode_detail(branch.state, request)?
+        true
+    } catch {
+        chainstore.Error.Store { error } => fail stop(error),
+        QueryError.Close => fail QueryError.Close,
+        QueryError.Stop { detail } => fail QueryError.Stop { detail },
+        e => fail QueryError.Stop { detail: e.describe() },
+    }
+}
+
+/// At most one work slice or 128 KiB of output per turn. A disconnected
+/// client loses both its pin and the work done on its behalf.
+pub fn Server.inspections(mut s: Server, mut h: hub.Hub, db: store.Store, history: chainstore.History,
+    state: ledger.State, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> bool
+    needs { store.Native, headers.Native, plutus.Native, std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    if s.clients.is_empty() { return false }
+    let i = if s.reader is .Some(reader) {
+        let .Some(i) = s.clients.find_index({ c => c.id == reader.client }) else {
+            s.reader = .None
+            return true
+        }
+        i
+    } else {
+        let .Some(i) = s.clients.find_index({ c => c.detail.is_some() }) else { return false }
+        i
+    }
+    let id = s.clients[i].id
+    if !h.admits(id) { return false }
+    let .Some(request) = s.clients[i].detail else { fail Error { reason: "missing inspection request" } }
+    let .Some(pin) = s.clients[i].server.pin() else { fail Error { reason: "missing inspection pin" } }
+    let reader = s.reader.take() ?? Reader { client: id }
+    s.output.clear()
+    if reader.body.is_empty() {
+        let done = build_detail(mut reader, db, pin, request, history, state, launch, profile, seed) catch {
+            QueryError.Close => { let _ = h.drop_conn(id); return true },
+            QueryError.Stop { detail } => fail Error { reason: detail },
+        }
+        if !done { s.reader = .Some(move reader); return true }
+        if request.wrappers != 0 { envelopes(request.wrappers, reader.body.len(), mut s.output) }
+    }
+    let end = std.num.min(reader.sent + 131_072, reader.body.len())
+    s.output.raw(reader.body.view_of()[reader.sent..end])
+    if !h.send(id, localquery.PROTOCOL, false, s.output.view_of())? {
+        let _ = h.drop_conn(id)
+    } else if end == reader.body.len() {
+        s.clients[i].detail = .None
+    } else {
+        reader.sent = end
+        s.reader = .Some(move reader)
+    }
+    true
+}

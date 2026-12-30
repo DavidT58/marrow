@@ -1,0 +1,279 @@
+namespace chainstore
+
+// The store holds only block bytes. The ledger state lives in memory, so a restart replays
+// every block from origin. The journals of the blocks that can still be undone stay in memory,
+// so a switch undoes them and, when it fails, replays them from the store.
+
+/// Why a call failed. After a failure the ledger is on the stored branch, unless restoring it
+/// failed too.
+pub enum Error {
+    /// The expected tip is not the stored tip.
+    StaleTip
+    /// The ledger, the store and this history do not hold the same branch.
+    Diverged { reason: str }
+    /// The fork point is not on the stored chain.
+    UnknownPoint
+    /// The fork point is below the immutable point.
+    BeyondRollback
+    /// A commit failed, or the ledger could not be restored. Reopen the store and recover into
+    /// a fresh ledger.
+    Unusable
+    /// A stored block does not replay to its recorded point.
+    Corrupt { height: u64, reason: str }
+    Store { error: store.Error }
+    /// A local failure of the ledger, not a refusal of a block.
+    Ledger { error: ledger.Error }
+    Native { call: str, code: i32 }
+}
+
+pub fn Error.describe(e: Error) -> str {
+    match e {
+        .StaleTip => "the expected tip is not the stored tip",
+        .Diverged { reason } => "the ledger and the store differ: $reason",
+        .UnknownPoint => "the fork point is not on the stored chain",
+        .BeyondRollback => "the fork point is below the immutable point",
+        .Unusable => "history is unusable after a failed write; reopen the store and recover",
+        .Corrupt { height, reason } => "stored block at height $height does not replay: $reason",
+        .Store { error } => error.describe(),
+        .Ledger { error } => "ledger: $error",
+        .Native { call, code } => "native call $call failed with code $code",
+    }
+}
+
+/// What [[History.adopt]] did with a candidate.
+pub enum Outcome {
+    /// The candidate is now the stored branch.
+    Adopted { rolled_back: u64, applied: u64 }
+    /// Chain selection keeps the current tip.
+    NotPreferred
+    /// The ledger refused `candidate[index]`.
+    Invalid { index: u64, rule: str, detail: str }
+}
+
+/// A ledger that follows one store.
+pub struct History {
+    priv k: u64
+    priv head: wire.Tip
+    // The immutable point: its height, point and block number.
+    priv base: u64
+    priv base_point: wire.Point
+    priv base_number: u64
+    // The blocks above the immutable point, oldest first.
+    priv journals: std.VecDeque<ledger.Change>
+    // Set while the ledger may differ from the stored branch.
+    priv unusable: bool
+}
+
+/// Replays every stored block from origin into `state`, which must be fresh from
+/// `ledger.start`, and checks each block against its recorded point. A rollback can go back `k`
+/// block numbers, and never below the store's immutable height.
+pub fn History.recover(db: store.Store, mut state: ledger.State, k: u64) -> History
+    needs { store.Native, headers.Native, plutus.Native } fails { Error } {
+    if state.height != 0 || state.point().point != .Origin { fail .Diverged { reason: "the ledger is not at origin" } }
+    let h = History {
+        k,
+        head: state.point(),
+        base: 0,
+        base_point: .Origin,
+        base_number: 0,
+        journals: std.VecDeque.new(),
+        unusable: false,
+    }
+    let floor = db.immutable_height()
+    for height in 1..=db.height() {
+        h.replay(db, mut state, height)?
+        h.trim(state.point().number, floor)
+    }
+    if state.point() != db.tip() {
+        fail .Corrupt { height: db.height(), reason: "the replayed tip is not the stored tip" }
+    }
+    h.head = db.tip()
+    h
+}
+
+pub fn History.head(h: History) -> wire.Tip { h.head }
+
+/// The newest block that no rollback can undo.
+pub fn History.immutable(h: History) -> wire.Point { h.base_point }
+
+/// The height that a rollback to `point` leaves, `.None` when `point` is not on the branch at
+/// or above the immutable point.
+pub fn History.fork_height(h: History, point: wire.Point) -> Option<u64> {
+    if point == h.base_point { return .Some(h.base) }
+    let .At { slot, hash } = point else { return .None }
+    // Forks are usually near the tip.
+    for back in 1..=h.journals.len() {
+        let i = h.journals.len() - back
+        if h.journals.get(i) is .Some(change) && change.hash == hash && change.block.header.slot == slot {
+            return .Some(h.base + i + 1)
+        }
+    }
+    .None
+}
+
+/// Makes `fork` plus `candidate`, blocks in their original bytes, the stored branch when the
+/// ledger accepts every block and chain selection prefers the new tip to `expected`, the current
+/// one. The store changes only then, in one synced write; otherwise `state` is back on the
+/// current branch on return.
+pub fn History.adopt(
+    mut h: History,
+    mut db: store.Store,
+    mut state: ledger.State,
+    expected: wire.Tip,
+    fork: wire.Point,
+    candidate: [Vec<u8>],
+) -> Outcome needs { store.Native, headers.Native, plutus.Native } fails { Error } {
+    if h.unusable { fail .Unusable }
+    if expected != h.head { fail .StaleTip }
+    if db.tip() != h.head || db.height() != h.base + h.journals.len() {
+        fail .Diverged { reason: "the store is not where the history left it" }
+    }
+    if state.point() != h.head { fail .Diverged { reason: "the ledger is not on the stored branch" } }
+    let .Some(target) = h.fork_height(fork) else {
+        let stored = try { db.height_of(fork)? } catch { e => fail .Store { error: e } }
+        if stored.is_some() { fail .BeyondRollback }
+        fail .UnknownPoint
+    }
+    // Chain selection never prefers a shorter chain, so no block is undone for one. An
+    // extension with a lower number is invalid, and the ledger says why.
+    let forks = target < db.height()
+    if candidate.is_empty() || (forks && claims_below(candidate[candidate.len() - 1], h.head.number)) {
+        return .NotPreferred
+    }
+
+    let ours = state.selection()
+    let old_height = db.height()
+    // Until the ledger is on the stored branch again.
+    h.unusable = true
+    while h.base + h.journals.len() > target {
+        let .Some(change) = h.journals.pop_back() else { break }
+        undo(mut state, move change)?
+    }
+    let applied: std.VecDeque<ledger.Change> = std.VecDeque.new()
+    let refused = try {
+        judge(mut state, ours, candidate, mut applied)?
+    } catch {
+        e => {
+            h.restore(db, mut state, mut applied, old_height)?
+            h.unusable = false
+            fail e
+        },
+    }
+    match move refused {
+        .Some(outcome) => {
+            h.restore(db, mut state, mut applied, old_height)?
+            h.unusable = false
+            return outcome
+        },
+        .None => {},
+    }
+
+    let blocks: Vec<store.Block> = []
+    for i in 0..candidate.len() {
+        let .Some(change) = applied.get(i) else { break }
+        blocks.push(stored_block(candidate[i], change))
+    }
+    let head = try { db.commit(h.head.point, fork, blocks)? } catch {
+        e => {
+            // The write is not acknowledged. The history stays unusable: the store decides on
+            // reopening which branch it holds.
+            h.restore(db, mut state, mut applied, old_height)?
+            fail .Store { error: e }
+        },
+    }
+    h.head = head
+    while applied.pop_front() is .Some(change) { h.journals.push_back(move change) }
+    h.trim(head.number, db.immutable_height())
+    h.unusable = false
+    .Adopted { rolled_back: old_height - target, applied: candidate.len() }
+}
+
+/// Applies `candidate` to the forked ledger, keeping the journals in `applied`. `.None` when
+/// chain selection prefers the result to `ours`, otherwise why the store keeps its branch.
+priv fn judge(
+    mut state: ledger.State,
+    ours: Option<consensus.SelectView>,
+    candidate: [Vec<u8>],
+    mut applied: std.VecDeque<ledger.Change>,
+) -> Option<Outcome> needs { headers.Native, plutus.Native } fails { Error } {
+    for i in 0..candidate.len() {
+        try {
+            applied.push_back(state.apply(candidate[i])?)
+        } catch {
+            headers.NativeFault { call, code } => fail .Native { call, code },
+            ledger.Error.Refused { rule, detail } => return .Some(.Invalid { index: i, rule, detail }),
+            e => fail .Ledger { error: e },
+        }
+    }
+    let theirs = state.selection()
+    let preferred = match ours {
+        .None => theirs.is_some(),
+        .Some(mine) => theirs is .Some(new) && consensus.prefer(mine, new).is_some(),
+    }
+    if preferred { .None } else { .Some(.NotPreferred) }
+}
+
+/// Undoes the candidate blocks and replays the original ones up to `height` from the store.
+priv fn History.restore(
+    mut h: History,
+    db: store.Store,
+    mut state: ledger.State,
+    mut applied: std.VecDeque<ledger.Change>,
+    height: u64,
+) needs { store.Native, headers.Native, plutus.Native } fails { Error } {
+    while applied.pop_back() is .Some(change) { undo(mut state, move change)? }
+    for at in h.base + h.journals.len() + 1..=height { h.replay(db, mut state, at)? }
+    if state.point() != h.head { fail .Corrupt { height, reason: "the replayed tip is not the stored tip" } }
+}
+
+/// Applies the stored block at `height` and keeps its journal.
+priv fn History.replay(mut h: History, db: store.Store, mut state: ledger.State, height: u64)
+    needs { store.Native, headers.Native, plutus.Native } fails { Error } {
+    let raw = try { db.block_at(height)? } catch { e => fail .Store { error: e } }
+    let recorded = try { db.point_at(height)? } catch { e => fail .Store { error: e } }
+    let .Some(bytes) = raw else { fail .Corrupt { height, reason: "the block is missing" } }
+    let change = try { state.apply(bytes)? } catch {
+        headers.NativeFault { call, code } => fail .Native { call, code },
+        ledger.Error.Refused { rule, detail } => fail .Corrupt { height, reason: "$rule: $detail" },
+        e => fail .Ledger { error: e },
+    }
+    if recorded != .Some(state.point().point) { fail .Corrupt { height, reason: "the block is not at its recorded point" } }
+    h.journals.push_back(move change)
+}
+
+/// Drops the journals of blocks that can no longer be undone: those up to height `floor`, and
+/// those more than `k` block numbers behind `tip`. As in the store, a Byron boundary block
+/// repeats the number before it.
+priv fn History.trim(mut h: History, tip: u64, floor: u64) {
+    loop {
+        let reachable = if h.base == 0 { tip < h.k } else { tip <= h.base_number.saturating_add(h.k) }
+        if h.base >= floor && reachable { break }
+        let .Some(change) = h.journals.pop_front() else { break }
+        h.base += 1
+        h.base_point = .At { slot: change.block.header.slot, hash: change.hash }
+        h.base_number = change.block.header.number
+    }
+}
+
+priv fn undo(mut state: ledger.State, move change: ledger.Change) fails { Error } {
+    try { state.revert(move change)? } catch { e => fail .Ledger { error: e } }
+}
+
+/// Whether the header of `block` claims a number below `number`. A block that does not parse
+/// claims nothing; the ledger refuses it.
+priv fn claims_below(block: [u8], number: u64) -> bool {
+    // Only the number is read, so any Byron epoch length above the slot in the epoch works.
+    try { blocks.inspect(block, 1 << 32)?.header.number < number } catch { cbor.Error { .. } => false }
+}
+
+priv fn stored_block(raw: [u8], change: ledger.Change) -> store.Block {
+    let header = change.block.header
+    store.Block {
+        slot: header.slot,
+        number: header.number,
+        hash: change.hash,
+        parent: header.previous ?? [0; 32],
+        bytes: raw.to_vec(),
+        writes: [],
+    }
+}

@@ -1,0 +1,226 @@
+namespace chainstore
+
+// testdata/vector-mainnet-prefix.blocks: the first eight stored blocks of Vector mainnet, as
+// cardano-node wrote them: the boundary block of epoch 0 (number 0), then blocks 1 to 7. Each
+// test starts its ledger from the genesis files of the vector-mainnet profile (`make fetch`).
+
+priv fn prefix() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("pkg/chainstore/testdata/vector-mainnet-prefix.blocks")?
+    let d = cbor.Decoder.standard(data)?
+    let chain: Vec<Vec<u8>> = []
+    while d.at() < data.len() {
+        let start = d.at()
+        d.skip(data)?
+        chain.push(data[start..d.at()].to_vec())
+    }
+    chain
+}
+
+priv fn vector() -> ledger.State
+    needs { std.sys.Fs, std.sys.Env, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, headers.NativeFault } {
+    let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let launch = genesis.load(manifest, "$cache/profiles/vector-mainnet/configuration.yaml", .Some("vector-mainnet"))?
+    ledger.start(launch, manifest.profiles[launch.profile], [7; 16])?
+}
+
+priv fn identity(k: u64) -> store.Identity {
+    let digest: [u8; 32] = [0x4F; 32]
+    store.Identity { network: "ledger/1/vector-mainnet", magic: 764824073, genesis: [digest], rollback_window: k }
+}
+
+/// A new store at `path` holding `chain`, adopted from origin.
+priv fn build(path: str, k: u64, mut state: ledger.State, chain: [Vec<u8>]) -> (store.Store, History)
+    needs { std.sys.Fs, store.Native, headers.Native, plutus.Native } fails { store.Error, Error } {
+    let db = store.open(path, identity(k), true)?
+    errdefer db.close()
+    let h = History.recover(db, mut state, k)?
+    let tip = h.head()
+    let outcome = h.adopt(mut db, mut state, tip, .Origin, chain)?
+    if !(outcome is .Adopted { .. }) { fail Error.Diverged { reason: "the prefix was not adopted" } }
+    (db, h)
+}
+
+priv fn point(db: store.Store, height: u64) -> wire.Point needs { store.Native } fails { store.Error } {
+    db.point_at(height)? ?? .Origin
+}
+
+priv fn attempt(
+    mut h: History,
+    mut db: store.Store,
+    mut state: ledger.State,
+    fork: wire.Point,
+    candidate: [Vec<u8>],
+    expected: Option<wire.Tip> = .None,
+) -> str needs { store.Native, headers.Native, plutus.Native } {
+    try {
+        let tip = expected ?? h.head()
+        match h.adopt(mut db, mut state, tip, fork, candidate)? {
+            .Adopted { rolled_back, applied } => "adopted $rolled_back $applied",
+            .NotPreferred => "not preferred",
+            .Invalid { index, rule, .. } => "invalid $index $rule",
+        }
+    } catch {
+        e => e.describe()
+    }
+}
+
+/// Builds `chain` in a store that is closed again on return, and says where it ended.
+priv fn written(path: str, k: u64, chain: [Vec<u8>]) -> (wire.Tip, wire.Point)
+    needs { std.sys.Fs, std.sys.Env, store.Native, headers.Native, plutus.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, headers.NativeFault, store.Error, Error } {
+    let state = vector()?
+    let (db, h) = build(path, k, mut state, chain)?
+    defer db.close()
+    (h.head(), h.immutable())
+}
+
+test "recovery replays the stored blocks to the same head and immutable point" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("chainstore")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        let (head, immutable) = written(path, 3, prefix()?[0..6])?
+        assert head.number == 5
+
+        let db = store.open(path, identity(3), false)?
+        defer db.close()
+        let state = vector()?
+        let h = History.recover(db, mut state, 3)?
+        assert h.head() == head && state.point() == head && db.tip() == head
+        // Blocks within three numbers of the tip can be undone: block 2, at height 3, cannot.
+        assert immutable == point(db, 3)? && h.immutable() == immutable && db.immutable_height() == 3
+        assert h.fork_height(point(db, 3)?) == .Some(3)
+        assert h.fork_height(head.point) == .Some(6)
+        assert h.fork_height(point(db, 2)?) == .None && h.fork_height(.Origin) == .None
+    }
+}
+
+test "a switch replaces the blocks above the fork, and a weaker candidate changes nothing" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("chainstore")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        let chain = prefix()?
+        let head = {
+            let state = vector()?
+            let (db, h) = build(path, 3, mut state, chain[0..5])?
+            defer db.close()
+            let before = h.head()
+            let fork = point(db, 3)?
+            assert attempt(mut h, mut db, mut state, fork, chain[3..5]) == "not preferred"
+            assert attempt(mut h, mut db, mut state, fork, chain[3..4]) == "not preferred"
+            assert attempt(mut h, mut db, mut state, fork, []) == "not preferred"
+            assert h.head() == before && state.point() == before && db.tip() == before
+            assert attempt(mut h, mut db, mut state, fork, chain[3..7]) == "adopted 2 4"
+            assert h.head().number == 6 && state.point() == h.head() && db.tip() == h.head()
+            assert h.immutable() == point(db, 4)?
+            h.head()
+        }
+        let db = store.open(path, identity(3), false)?
+        defer db.close()
+        let state = vector()?
+        assert History.recover(db, mut state, 3)?.head() == head && state.point() == head
+    }
+}
+
+test "a refused candidate leaves the current branch in the ledger and the store" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("chainstore")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = prefix()?
+        let state = vector()?
+        let (db, h) = build(dir.join("db")?, 3, mut state, chain[0..5])?
+        defer db.close()
+        let before = h.head()
+        let fork = point(db, 3)?
+        // Block 3 is applied, then block 5 does not link to it.
+        let skipped: Vec<Vec<u8>> = [chain[3].clone(), chain[5].clone()]
+        assert attempt(mut h, mut db, mut state, fork, skipped) == "invalid 1 link"
+        assert attempt(mut h, mut db, mut state, fork, chain[4..5]) == "invalid 0 link"
+        let tampered = chain[5].clone()
+        tampered[tampered.len() - 40] ^= 1
+        let changed: Vec<Vec<u8>> = [move tampered]
+        assert attempt(mut h, mut db, mut state, before.point, changed).starts_with("invalid 0 ")
+        assert h.head() == before && state.point() == before && db.tip() == before
+        assert attempt(mut h, mut db, mut state, before.point, chain[5..6]) == "adopted 0 1"
+    }
+}
+
+test "rollbacks stop at the immutable point, and the caller's tip must be current" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("chainstore")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = prefix()?
+        let state = vector()?
+        let (db, h) = build(dir.join("db")?, 2, mut state, chain[0..5])?
+        defer db.close()
+        let before = h.head()
+        assert h.immutable() == point(db, 3)?
+        assert attempt(mut h, mut db, mut state, point(db, 2)?, chain[2..7]) == "the fork point is below the immutable point"
+        assert attempt(mut h, mut db, mut state, .Origin, chain[0..7]) == "the fork point is below the immutable point"
+        let unknown = wire.Point.At { slot: 1, hash: [0; 32] }
+        assert attempt(mut h, mut db, mut state, unknown, chain[0..7]) == "the fork point is not on the stored chain"
+        let stale = wire.Tip { point: point(db, 4)?, number: 3 }
+        assert attempt(mut h, mut db, mut state, stale.point, chain[4..6], .Some(stale)) == "the expected tip is not the stored tip"
+        let fresh = vector()?
+        assert attempt(mut h, mut db, mut fresh, before.point, chain[5..6]) == "the ledger and the store differ: the ledger is not on the stored branch"
+        assert h.head() == before && state.point() == before && db.tip() == before
+        assert attempt(mut h, mut db, mut state, point(db, 3)?, chain[3..7]) == "adopted 2 4"
+    }
+}
+
+// A boundary block is unsigned and its body proof is unchecked, as in the reference, so a
+// changed one is another valid block with its own hash. That gives distinct branches.
+
+/// Another boundary block of epoch 0.
+priv fn forged(boundary: [u8]) -> Vec<u8> {
+    let block = boundary.to_vec()
+    block[60] ^= 1
+    block
+}
+
+/// A boundary block of epoch 1 (number 1) after the block `parent`.
+priv fn next_boundary(boundary: [u8], parent: wire.Point) -> Vec<u8> {
+    let block = boundary.to_vec()
+    if parent is .At { hash, .. } {
+        for i in 0..32u64 { block[11 + i] = hash[i] }
+    }
+    block[78] = 1
+    block[80] = 1
+    block
+}
+
+test "switches between distinct branches follow chain selection" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("chainstore")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        let chain = prefix()?
+        let head = {
+            let state = vector()?
+            let other: Vec<Vec<u8>> = [forged(chain[0])]
+            let (db, h) = build(path, 5, mut state, other)?
+            defer db.close()
+            // Two boundary blocks of one number: neither is preferred.
+            assert attempt(mut h, mut db, mut state, .Origin, chain[0..1]) == "not preferred"
+            assert state.point() == h.head() && db.tip() == h.head()
+            assert attempt(mut h, mut db, mut state, .Origin, chain[0..2]) == "adopted 1 2"
+            // A boundary block beats a regular tip with the same number, not the reverse.
+            let after = [next_boundary(chain[0], point(db, 2)?)]
+            assert attempt(mut h, mut db, mut state, point(db, 2)?, after) == "adopted 0 1"
+            assert h.head().number == 1
+            assert attempt(mut h, mut db, mut state, point(db, 1)?, chain[1..2]) == "not preferred"
+            assert state.point() == h.head() && db.tip() == h.head()
+            assert attempt(mut h, mut db, mut state, point(db, 2)?, chain[2..4]) == "adopted 1 2"
+            assert attempt(mut h, mut db, mut state, .Origin, other) == "not preferred"
+            assert h.head().number == 3 && state.point() == h.head() && db.tip() == h.head()
+            h.head()
+        }
+        let db = store.open(path, identity(5), false)?
+        defer db.close()
+        let state = vector()?
+        assert History.recover(db, mut state, 5)?.head() == head && state.point() == head
+    }
+}

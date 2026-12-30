@@ -290,6 +290,7 @@ def release_points():
 def check_point(findings, document, point, release):
     """The report measured the release point against the release of the profile."""
     source = document["source"]
+    findings.require(point["node"] == release, f"the release point was not pinned with cardano-node {release}")
     findings.require(document["chunks"] == point["chunks"],
                      f"{document['chunks']} chunks, not the {point['chunks']} of the release point")
     findings.require(source["node"] == f"cardano-node {release}", f"the source is not cardano-node {release}")

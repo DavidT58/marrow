@@ -23,7 +23,8 @@ def anchor(ref):
                if row['network'] == ref['profile'] and row['chunks'] == ref['chunks']]
     assert len(matches) == 1, f'need one anchor for {ref["profile"]}, {ref["chunks"]} chunks'
     point = matches[0]
-    assert ref['node'] == f'cardano-node {point["node"]}', (ref['node'], point['node'])
+    controls = (point['node'], *point.get('also_checked', ()))
+    assert ref['node'] in {f'cardano-node {version}' for version in controls}, (ref['node'], controls)
     assert ref['tip'] == dict(point['tip'], era=point['era']), (ref['tip'], point)
     return point
 

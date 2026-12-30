@@ -122,7 +122,7 @@ The [long fork test](tools/cluster/contested.py) used two independent branches w
 
 The [Byron check](tests/byron.py) sent four original historical payments through two Marrow relays to a stock node in the isolated lab. The [pool check](tools/txexercise/run.py) uses a separate private network. The Dingo limit counts the submitted bytes and the outputs that the pool retains. The monitor reports the ledger measure. A payment can fit the second limit and wait at the first.
 
-The [watermark checks](tools/txexercise/watermarks.py) cover eviction of an oldest payment, removal of its dependent, immediate refusal above the rejection threshold and reuse of the same session. Separate full-pool runs passed 33 checks in Babbage and 33 in Conway with the `serve` rollback policy. The `run` check passed 33 in Babbage.
+The [watermark checks](tools/txexercise/watermarks.py) cover eviction of an oldest payment, removal of its dependent, immediate refusal above the rejection threshold and reuse of the same session. All 33 checks passed in each of Babbage and Conway in `serve` mode. The separate `run` scenarios passed all 32 checks in each era. These scenarios keep the different rollback rules of the two launch modes.
 
 The [restart checks](tests/relay_restart.py) cover interrupted writes, restart from a partial log, client reads across stops and signals during recovery. They model loss of data without a completed sync. They do not simulate a disk that fails to preserve a completed sync.
 

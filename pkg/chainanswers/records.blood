@@ -1,0 +1,195 @@
+// The records of the chain dependent state in the ledger state of the store:
+//
+// `b0`          [format, era index, release form, nonces] (nonces as `nonces.State.encode`)
+// `b1` pool id  the issue number of the pool's last operational certificate
+//
+// Every block from Shelley on changes `b0`; a `b1` record changes only with its number. Pool ids
+// sort as the keys of the ledger's map, so a scan of `b1` gives the map in its order. Byron and
+// the origin have no records.
+namespace chainanswers
+
+priv const STATE: u8 = 0xb0
+priv const COUNTER: u8 = 0xb1
+/// The first key byte after those of this package.
+priv const END: u8 = 0xc0
+priv const FORMAT: u64 = 1
+// Entries that one scan of the store reads.
+priv const PAGE: u64 = 512
+
+/// Why the records cannot be written, checked or answered.
+pub enum Error {
+    /// The store failed.
+    Store { error: store.Error }
+    /// The stored records do not fit the chain: do not serve from this store.
+    Corrupt { reason: str }
+    /// The ledger state cannot be indexed or answered: a fault of the node.
+    Ledger { reason: str }
+    /// A query that the reference does not read: end the client's session.
+    Query { reason: str }
+    /// The answer passes a limit.
+    TooLarge
+    /// A query that the node does not answer: end the client's session.
+    Unsupported
+}
+
+pub fn Error.describe(e: Error) -> str {
+    match e {
+        .Store { error } => error.describe(),
+        .Corrupt { reason } => "chain state records are corrupt: $reason",
+        .Ledger { reason } => "chain state records: $reason",
+        .Query { reason } => "malformed chain state query: $reason",
+        .TooLarge => "the chain state passes its limit",
+        .Unsupported => "unsupported chain state query",
+    }
+}
+
+// The releases whose encodings of the chain dependent state differ.
+@derive(Copy, Eq)
+priv enum Release {
+    /// 10.1.4, 10.4.1 and 10.5.3: Praos has 7 fields; the TPraos slot is `[1, slot]` or `[0]`.
+    Node10
+    /// 11.2.4: Praos also has the previous epoch nonce; the TPraos slot is `[slot]` or `[]`.
+    Node11
+}
+
+priv fn release(rules: consensus.NodeRules) -> Release {
+    if rules.max_major >= 11 { .Node11 } else { .Node10 }
+}
+
+// The record `b0`.
+priv struct Chain {
+    /// The era index of the last block, Shelley (1) to Conway (6).
+    era: u64
+    release: Release
+    nonces: nonces.State
+}
+
+priv fn chain_of(s: ledger.State) -> Chain {
+    Chain { era: s.time.current_era(), release: release(s.node), nonces: s.nonce_state().to_owned() }
+}
+
+priv fn encode_chain(chain: Chain) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(4)
+    e.u64(FORMAT)
+    e.u64(chain.era)
+    e.u64(match chain.release { .Node10 => 10, .Node11 => 11 })
+    chain.nonces.encode(mut e)
+    e.finish()
+}
+
+priv fn decode_chain(record: [u8]) -> Chain fails { Error } {
+    try {
+        let d = cbor.Decoder.standard(record)?
+        if d.array(record)? != .Some(4) || d.u64(record)? != FORMAT { fail .Corrupt { reason: "unknown record format" } }
+        let era = d.u64(record)?
+        let release: Release = match d.u64(record)? {
+            10 => .Node10,
+            11 => .Node11,
+            _ => fail .Corrupt { reason: "unknown release form" },
+        }
+        let nonces = nonces.State.decode(mut d, record)?
+        d.expect_end()?
+        Chain { era, release, nonces }
+    } catch {
+        cbor.Error { .. } => fail .Corrupt { reason: "a bad chain state record" },
+        e => fail e,
+    }
+}
+
+priv fn counter_key(pool: [u8; 28]) -> Vec<u8> {
+    let key: Vec<u8> = [COUNTER]
+    key.push_bytes(pool)
+    key
+}
+
+priv fn counter_pool(key: [u8]) -> Option<[u8; 28]> {
+    if key.len() != 29 || key[0] != COUNTER { return .None }
+    let pool: [u8; 28] = [0; 28]
+    for i in 0..28u64 { pool[i] = key[i + 1] }
+    .Some(pool)
+}
+
+priv fn counter_value(issue_number: u64) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.u64(issue_number)
+    e.finish()
+}
+
+priv fn read_counter(value: [u8]) -> u64 fails { Error } {
+    try {
+        let d = cbor.Decoder.standard(value)?
+        let number = d.u64(value)?
+        d.expect_end()?
+        number
+    } catch {
+        cbor.Error { .. } => fail .Corrupt { reason: "a bad counter record" },
+    }
+}
+
+/// Appends the records that the block which `s` applied last changes, as `change` records it:
+/// call it right after that block, before the next one. At height 1 it appends every record. The
+/// store commits them with the block, so its undo records keep them for each height that it can
+/// roll back to.
+pub fn writes(s: ledger.State, change: ledger.Change, mut out: Vec<store.Write>) fails { Error } {
+    if s.time.current_era() == 0 { return }
+    out.push(.Put { key: [STATE], value: encode_chain(chain_of(s)) })
+    if s.height == 1 {
+        for count in s.header_state().counters().entries() {
+            out.push(.Put { key: counter_key(count.pool), value: counter_value(count.issue_number) })
+        }
+        return
+    }
+    let .Some(delta) = change.counter() else { fail .Ledger { reason: "a block without a certificate counter" } }
+    if delta.previous != .Some(delta.issue_number) {
+        out.push(.Put { key: counter_key(delta.pool), value: counter_value(delta.issue_number) })
+    }
+}
+
+/// Checks the records of the stored tip against `s`, which recovery replayed from the stored
+/// blocks: each record that the state needs is there with its bytes, and no other record of this
+/// package is. A store that fails it must not serve queries.
+pub fn verify(db: store.Store, s: ledger.State) needs { store.Native } fails { Error } {
+    if s.point() != db.tip() || s.height != db.height() { fail .Ledger { reason: "the ledger is not at the stored tip" } }
+    let live = s.height != 0 && s.time.current_era() != 0
+    let state: Vec<u8> = if live { encode_chain(chain_of(s)) } else { [] }
+    let counters = s.header_state().counters()
+    let has_state = false
+    let found: u64 = 0
+    let from: Vec<u8> = [STATE]
+    let done = false
+    while !done {
+        let page = try { db.state_scan(from.view_of(), PAGE)? } catch { e => fail .Store { error: e } }
+        done = page.len() < PAGE
+        for entry in page {
+            let key = entry.key.view_of()
+            if key[0] >= END {
+                done = true
+                break
+            }
+            let value = entry.value.view_of()
+            if live && key.len() == 1 && key[0] == STATE {
+                if !std.bytes.eq(value, state.view_of()) { fail .Corrupt { reason: "the chain state differs from the ledger" } }
+                has_state = true
+                continue
+            }
+            let number: Option<u64> = match counter_pool(key) {
+                .Some(pool) => if live { counters.get(pool) } else { .None },
+                .None => .None,
+            }
+            let same = match number {
+                .Some(n) => std.bytes.eq(value, counter_value(n).view_of()),
+                .None => false,
+            }
+            if !same { fail .Corrupt { reason: "a record that the ledger does not have" } }
+            found += 1
+        }
+        if !done {
+            from = page[page.len() - 1].key.clone()
+            from.push(0)
+        }
+    }
+    if live && (!has_state || found != counters.entries().len()) {
+        fail .Corrupt { reason: "records of the chain state are missing" }
+    }
+}

@@ -1,0 +1,235 @@
+namespace chainanswers
+
+// The fixtures/chainanswers/*.json files hold the DebugChainDepState results of the stock nodes
+// of each release, made by capture.py.
+
+@derive(std.Json)
+priv struct Capture {
+    network: str
+    release: str
+    era: str
+    slot: Option<u64>
+    hash: Option<str>
+    state: str
+    cbor: str
+}
+
+priv fn capture(path: str) -> Capture needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Capture>(std.sys.Fs.read_text(path)?)?
+}
+
+// Every capture, with its file name.
+priv fn captures() -> Vec<(str, Capture)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let found: Vec<(str, Capture)> = []
+    for entry in std.sys.Fs.list("fixtures/chainanswers")? {
+        if !entry.name.ends_with(".json") { continue }
+        found.push((entry.name.clone(), capture("fixtures/chainanswers/${entry.name}")?))
+    }
+    found
+}
+
+priv fn era_of(name: str) -> localquery.Era {
+    for i in 1..8u64 {
+        if localquery.Era.from_index(i) is .Some(era) && era.name() == name { return era }
+    }
+    .Byron
+}
+
+priv fn identity(network: str, magic: u32) -> store.Identity {
+    let digest: [u8; 32] = [0xCD; 32]
+    store.Identity { network: "chainanswers/$network", magic, genesis: [digest], rollback_window: 1_000_000_000 }
+}
+
+priv fn hex_answer(db: store.Store, pin: store.Pin, era: localquery.Era) -> str
+    needs { store.Native } fails { localquery.Error, Error } {
+    let raw: Vec<u8> = [0x81, 0x0d]
+    let request = acquire.LedgerRequest { era, query: .Other, raw: raw.view_of() }
+    let out = cbor.Encoder.new()
+    answer(db, pin, request, localquery.Version.new(16)?, mut out)?
+    std.enc.hex_str(out.view_of())
+}
+
+priv fn pool_of(bytes: [u8]) -> [u8; 28] {
+    let pool: [u8; 28] = [0; 28]
+    let _ = std.slice.copy_from(mut pool, bytes)
+    pool
+}
+
+priv fn read_nonce(mut d: cbor.Decoder, data: [u8]) -> nonces.Nonce fails { cbor.Error } {
+    let len = d.array(data)?
+    let tag = d.u64(data)?
+    if len == .Some(1) && tag == 0 { return .Neutral }
+    .Hash { bytes: wire.digest(d.bytes_slice(data)?)? }
+}
+
+// The records that answer a capture, read back from its own result: the inverse of the encoder.
+priv fn records_of(c: Capture) -> Vec<store.Write> fails { std.Malformed, cbor.Error } {
+    let owned = std.enc.hex_decode_vec(c.state)?
+    let data = owned.view_of()
+    let release: Release = if c.release.starts_with("11.") { .Node11 } else { .Node10 }
+    let d = cbor.Decoder.standard(data)?
+    let _ = d.array(data)?
+    let praos = d.u64(data)? == 0
+    let _ = d.array(data)?
+    // `[1, slot]` or `[0]`; the TPraos of node 11 writes `[slot]` or `[]`.
+    let length = d.array(data)? ?? 0
+    let slot: Option<u64> = if length == 0 || (length == 1 && (praos || release == .Node10)) {
+        if length == 1 { let _ = d.u64(data)? }
+        .None
+    } else {
+        if length == 2 { let _ = d.u64(data)? }
+        .Some(d.u64(data)?)
+    }
+    if !praos {
+        let _ = d.array(data)?
+        let _ = d.array(data)?
+    }
+    let writes: Vec<store.Write> = []
+    let count = d.map(data)?
+    let seen: u64 = 0
+    loop {
+        if count is .Some(total) {
+            if seen == total { break }
+        } else if d.peek_kind(data)? is .Break {
+            d.break_code(data)?
+            break
+        }
+        let pool = pool_of(d.bytes_slice(data)?)
+        writes.push(.Put { key: counter_key(pool), value: counter_value(d.u64(data)?) })
+        seen += 1
+    }
+    let evolving = read_nonce(mut d, data)?
+    let candidate = read_nonce(mut d, data)?
+    if !praos { let _ = d.array(data)? }
+    let epoch_nonce = read_nonce(mut d, data)?
+    let previous = if praos && release == .Node11 { read_nonce(mut d, data)? } else { epoch_nonce }
+    let first = read_nonce(mut d, data)?
+    let second = read_nonce(mut d, data)?
+    let (lab, last_epoch_block) = if praos { (first, second) } else { (second, first) }
+    let state = nonces.State {
+        epoch: 0, slot, evolving, candidate, epoch_nonce,
+        previous_epoch_nonce: previous, lab, last_epoch_block,
+    }
+    writes.push(.Put { key: [STATE], value: encode_chain(Chain { era: era_of(c.era).index(), release, nonces: state }) })
+    writes
+}
+
+test "every captured result of the stock nodes is re-encoded byte for byte" {
+    provide { std.sys.Host, store.Native } {
+        let all = captures()?
+        assert all.len() > 0
+        for (name, c) in all {
+            let dir = std.test.TempDir.with_prefix("chainanswers")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let db = store.open(dir.join("db")?, identity("encode", 1), true)?
+            defer db.close()
+            let block = store.Block { slot: 1, number: 1, hash: [1; 32], parent: [0; 32], bytes: [], writes: records_of(c)? }
+            let _ = db.commit(.Origin, .Origin, [block])?
+            let pin = db.pin(1)?
+            let got = hex_answer(db, pin, era_of(c.era))?
+            db.unpin(move pin)
+            std.test.assert_eq(name, got, c.state)
+            // GetCBOR of the query is tag 24 around the same bytes.
+            let wrapped = cbor.Encoder.new()
+            wrapped.tag(24)
+            let inner = std.enc.hex_decode_vec(got)?
+            wrapped.bytes(inner.view_of())
+            std.test.assert_eq("$name GetCBOR", std.enc.hex_str(wrapped.view_of()), c.cbor)
+        }
+    }
+}
+
+test "counters past a scan page keep the map's order; only node 11 TPraos goes indefinite" {
+    provide { std.sys.Host, store.Native } {
+        let nonce: nonces.Nonce = .Hash { bytes: [7; 32] }
+        let state = nonces.State {
+            epoch: 0, slot: .Some(9), evolving: nonce, candidate: nonce, epoch_nonce: nonce,
+            previous_epoch_nonce: nonce, lab: .Neutral, last_epoch_block: .Neutral,
+        }
+        let cases: Vec<(Release, u64, u64, bool)> = [
+            (.Node10, 5, 600, false), (.Node10, 4, 24, false), (.Node11, 4, 23, false), (.Node11, 4, 24, true),
+        ]
+        for (release, era, count, indefinite) in cases {
+            let writes: Vec<store.Write> = [
+                .Put { key: [STATE], value: encode_chain(Chain { era, release, nonces: state.clone() }) },
+            ]
+            // Pool ids written in descending order.
+            for i in 0..count {
+                let n = count - 1 - i
+                let pool: [u8; 28] = [0; 28]
+                pool[0] = (n >> 8).to_u8()
+                pool[1] = (n & 0xff).to_u8()
+                writes.push(.Put { key: counter_key(pool), value: counter_value(n) })
+            }
+            let dir = std.test.TempDir.with_prefix("chainanswers")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let db = store.open(dir.join("db")?, identity("pages", 1), true)?
+            defer db.close()
+            let block = store.Block { slot: 1, number: 1, hash: [1; 32], parent: [0; 32], bytes: [], writes }
+            let _ = db.commit(.Origin, .Origin, [block])?
+            let pin = db.pin(1)?
+            let raw: Vec<u8> = [0x81, 0x0d]
+            let era_name: localquery.Era = if era == 5 { .Babbage } else { .Alonzo }
+            let request = acquire.LedgerRequest { era: era_name, query: .Other, raw: raw.view_of() }
+            let out = cbor.Encoder.new()
+            answer(db, pin, request, localquery.Version.new(16)?, mut out)?
+            db.unpin(move pin)
+            let bytes = out.view_of()
+            let d = cbor.Decoder.standard(bytes)?
+            let _ = d.array(bytes)?
+            let _ = d.u64(bytes)?
+            let _ = d.array(bytes)?
+            d.skip(bytes)?
+            if era == 4 {
+                let _ = d.array(bytes)?
+                let _ = d.array(bytes)?
+            }
+            let length = d.map(bytes)?
+            assert length == if indefinite { .None } else { .Some(count) }
+            for i in 0..count {
+                let pool = d.bytes_slice(bytes)?
+                assert (pool[0].to_u64() << 8 | pool[1].to_u64()) == i && d.u64(bytes)? == i
+            }
+            if indefinite { d.break_code(bytes)? }
+        }
+    }
+}
+
+test "the chain state query has no parameters and no Byron form" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("chainanswers")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity("refuse", 1), true)?
+        defer db.close()
+        let block = store.Block { slot: 1, number: 1, hash: [1; 32], parent: [0; 32], bytes: [], writes: [] }
+        let _ = db.commit(.Origin, .Origin, [block])?
+        let pin = db.pin(1)?
+        let version = localquery.Version.new(16)?
+        let cases: Vec<(localquery.Era, Vec<u8>)> = [
+            (.Byron, [0x81, 0x0d]),
+            (.Babbage, [0x81, 0x0c]),
+            (.Babbage, [0x82, 0x0d, 0x01]),
+            (.Babbage, [0x9f, 0x0d, 0xff]),
+            (.Babbage, [0xff]),
+            (.Babbage, [0x81, 0x0d]),
+        ]
+        let got: Vec<str> = []
+        for (era, raw) in cases {
+            let request = acquire.LedgerRequest { era, query: .Other, raw: raw.view_of() }
+            let out = cbor.Encoder.new()
+            let done: Result<(), Error> = try answer(db, pin, request, version, mut out)
+            assert out.is_empty()
+            if done is .Err(e) { got.push(e.describe()) }
+        }
+        db.unpin(move pin)
+        assert got == [
+            "unsupported chain state query",
+            "unsupported chain state query",
+            "malformed chain state query: a chain state query has no parameters",
+            "malformed chain state query: an unreadable query",
+            "malformed chain state query: an unreadable query",
+            // A state without a record is not answered from the latest one.
+            "chain state records are corrupt: no chain state at the pinned height",
+        ]
+    }
+}

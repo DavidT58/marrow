@@ -14,13 +14,20 @@ pub struct Change {
 /// within the block. Read its final value from the ledger before applying more.
 pub fn Change.outputs(c: Change) -> [utxo.Undo] from { c } {
     if c.journal.byron is .Some(delta) { return delta.txs.view_of() }
-    c.journal.coins.view_of()
+    c.journal.effects.coins.view_of()
 }
 
-pub fn Change.accounts(c: Change) -> Vec<address.Credential> { c.journal.voters.accounts(c.journal.stake) }
-pub fn Change.pools(c: Change) -> Vec<[u8; 28]> { c.journal.voters.pools(c.journal.stake) }
+pub fn Change.accounts(c: Change) -> Vec<address.Credential> {
+    let e = c.journal.effects
+    e.voters.accounts(e.stake)
+}
+
+pub fn Change.pools(c: Change) -> Vec<[u8; 28]> {
+    let e = c.journal.effects
+    e.voters.pools(e.stake)
+}
 pub fn Change.epoch_changed(c: Change) -> bool { c.crossed_epoch }
-pub fn Change.parameters_changed(c: Change) -> bool { c.crossed_epoch || c.journal.protocol.is_some() }
+pub fn Change.parameters_changed(c: Change) -> bool { c.crossed_epoch || c.journal.effects.protocol.is_some() }
 
 priv struct Journal {
     tip: Option<consensus.Link>
@@ -32,8 +39,12 @@ priv struct Journal {
     byron: Option<ByronUndo> = .None
     header: Option<headerstate.Delta> = .None
     before_shelley: Option<epochs.State> = .None
-    stake: staking.Undo = staking.Undo.new()
+    effects: Effects = Effects {}
     account: epochs.Undo = epochs.Undo.new()
+}
+
+priv struct Effects {
+    stake: staking.Undo = staking.Undo.new()
     voters: voters.Undo = voters.Undo.new()
     governance: govstate.Undo = govstate.Undo.new()
     protocol: Option<updates.State> = .None
@@ -44,20 +55,33 @@ priv fn malformed(at: u64, fault: cbor.Fault) -> Error {
     .Refused { rule: "CBOR", detail: "$fault at byte $at" }
 }
 
-priv fn remember(protocol: updates.State, mut journal: Journal) {
+priv fn remember(protocol: updates.State, mut journal: Effects) {
     if journal.protocol.is_none() { journal.protocol = .Some(protocol.clone()) }
 }
 
-priv fn rollback(mut s: State, move j: Journal) fails { Error } {
-    if j.byron is .Some(delta) {
-        s.byron.revert(mut s.coins, move delta) catch { e => fail .Internal { reason: "Byron undo: $e" } }
+priv fn journal(mut s: State) -> Journal {
+    Journal {
+        tip: s.tip.clone(), height: s.height, transactions: s.transactions,
+        selected: s.selected.take(),
+        script_runs: s.script_runs, collateral_transactions: s.collateral_transactions,
     }
+}
+
+priv fn undo_effects(mut s: State, move j: Effects) fails { Error } {
     while j.coins.try_pop() is .Some(undo) {
         s.coins.revert(move undo) catch { e => fail .Internal { reason: "UTxO undo: $e" } }
     }
     s.gov.revert(move j.governance)
     s.voters.revert(mut s.stake, move j.voters)
     s.stake.revert(move j.stake)
+    if j.protocol is .Some(earlier) { s.protocol = move earlier }
+}
+
+priv fn rollback(mut s: State, move j: Journal) fails { Error } {
+    if j.byron is .Some(delta) {
+        s.byron.revert(mut s.coins, move delta) catch { e => fail .Internal { reason: "Byron undo: $e" } }
+    }
+    undo_effects(mut s, move j.effects)?
     s.account.revert(move j.account)
     if j.header is .Some(delta) {
         s.headers.revert(move delta) catch { _ => fail .Internal { reason: "header undo out of order" } }
@@ -66,7 +90,6 @@ priv fn rollback(mut s: State, move j: Journal) fails { Error } {
         s.account = move account
         s.headers = headerstate.State.start(s.nonce, .None, 0)
     }
-    if j.protocol is .Some(earlier) { s.protocol = move earlier }
     let slot: Option<u64> = match j.tip { .Some(previous) => .Some(previous.slot), .None => .None }
     s.time.rollback(slot) catch { e => fail .Internal { reason: "clock undo: $e" } }
     s.tip = move j.tip
@@ -79,6 +102,7 @@ priv fn rollback(mut s: State, move j: Journal) fails { Error } {
 }
 
 pub fn State.revert(mut s: State, move change: Change) fails { Error } {
+    if s.pending.is_some() { fail .Internal { reason: "clear pending transactions before a rollback" } }
     let .Some(tip) = s.tip else { fail .Internal { reason: "cannot revert origin" } }
     if tip.hash != change.hash || s.height != change.journal.height + 1 {
         fail .Internal { reason: "not the latest block of this branch" }
@@ -122,14 +146,11 @@ pub fn State.apply(mut s: State, raw: [u8]) -> Change
 /// Prepared data for another block, era or nonce cannot authorize this block.
 pub fn State.apply_prepared(mut s: State, raw: [u8], prepared: Prepared) -> Change
     needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
+    if s.pending.is_some() { fail .Internal { reason: "clear pending transactions before applying a block" } }
     let info = blocks.inspect(raw, s.byron_slots) catch { cbor.Error { at, fault } => fail malformed(at, fault) }
     let prior = s.time.current_era()
     let epoch = s.account.epoch()
-    let j = Journal {
-        tip: s.tip.clone(), height: s.height, transactions: s.transactions,
-        selected: s.selected.take(),
-        script_runs: s.script_runs, collateral_transactions: s.collateral_transactions,
-    }
+    let j = journal(mut s)
     let link = try {
         advance(mut s, info, raw, prior, mut j, prepared)?
     } catch {
@@ -157,7 +178,8 @@ priv fn advance(mut s: State, info: blocks.Block, raw: [u8], prior: u64, mut j: 
     }
     if era == 0 { return byron_block(mut s, info, raw, mut j, prepared)? }
     let at = s.time.epoch_of(h.slot) catch { e => fail .Refused { rule: "epoch", detail: "$e" } }
-    let position = begin_slot(mut s, prior, h, at, mut j)?
+    let position = begin_slot(mut s, prior, h.kind, h.slot, at, mut j)?
+    if s.view.is_none() { s.view = .Some(leader_view(s.time, s.protocol, s.stake, s.account.leader_snapshot())?) }
     let .Some(view) = s.view else { fail .Internal { reason: "no ledger view after tick" } }
     let bytes = raw[info.start..info.end]
     let headerstate.Applied { header, delta } = try {
@@ -179,7 +201,7 @@ priv fn advance(mut s: State, info: blocks.Block, raw: [u8], prior: u64, mut j: 
         e => fail .Refused { rule: "TxSeq", detail: "$e" },
     }
     let total = if transactions.is_empty() { Totals {} } else {
-        apply_transactions(mut s, position, transactions, mut j)?
+        apply_transactions(mut s, position, transactions, mut j.effects)?
     }
     let producer: Option<[u8; 28]> = if header.leader is .Pool { .. } { .Some(header.pool) } else { .None }
     s.account.record(producer, total.fees, total.donations, mut j.account) catch {

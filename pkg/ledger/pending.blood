@@ -1,0 +1,124 @@
+namespace ledger
+
+/// The peer supplies transactions, not the ledger's verdict on phase 2. A local
+/// wallet, in contrast, must not lose its collateral because we changed its flag.
+@derive(Copy, Eq)
+pub enum Policy { Check, Peer }
+
+/// A transaction rejection, before conversion to the error of a block or local
+/// submission. Keep the data needed to encode a client reply, not just a message.
+pub enum Predicate {
+    Unspent(utxo.Error)
+    Limits(limits.Error)
+    Witness(authorise.Refusal)
+    Script(purposes.Refusal)
+    Integrity(integrity.Refusal)
+    Auxiliary(auxiliary.Rejection)
+    ScriptsFailed { reason: str }
+    ScriptsPassed
+}
+
+pub fn Predicate.refusal(e: Predicate) -> Error {
+    match e {
+        .Unspent(error) => .Refused { rule: "UTxO", detail: "$error" },
+        .Limits(error) => .Refused { rule: "limits", detail: "$error" },
+        .Witness(error) => .Refused { rule: "witness", detail: "$error" },
+        .Script(error) => .Refused { rule: "scripts", detail: "$error" },
+        .Integrity(error) => match error {
+            .NoDatumHash { input } => .Refused { rule: "datum", detail: "no datum for input $input" },
+            .MissingDatum { hash } => .Refused { rule: "datum", detail: "missing ${std.enc.hex_32(hash)}" },
+            .ExtraDatum { hash } => .Refused { rule: "datum", detail: "unexpected ${std.enc.hex_32(hash)}" },
+            .ScriptDataHash { .. } => .Refused { rule: "integrity", detail: "wrong script data hash" },
+        },
+        .Auxiliary(error) => .Refused { rule: "auxiliary", detail: "$error" },
+        .ScriptsFailed { reason } => .Refused { rule: "phase 2", detail: reason.clone() },
+        .ScriptsPassed => .Refused { rule: "validity", detail: "no script failed" },
+    }
+}
+
+/// The actual measure includes the sizes of all reference scripts used for
+/// charging and the sum of the budgets in the original redeemers.
+pub struct Receipt {
+    pub id: [u8; 32]
+    pub used: limits.Used
+    pub phase2_valid: bool
+    pub fee: u64
+    pub donation: u64
+    pub runs: u64
+}
+
+/// Transactions share one prospective tick. They use the real branch's lookup
+/// tables and record only the changes, without copying or publishing the ledger.
+priv struct Pending {
+    tick: Journal
+    position: updates.Position
+}
+
+pub fn State.pending_count(s: State) -> u64 { s.staged.len() }
+
+/// Select the prospective slot once for each pool revision. The caller must
+/// clear the overlay before moving the branch or changing the slot. Readers use
+/// only the committed index, never these tables.
+pub fn State.begin_pending(mut s: State, slot: u64) -> u8 fails { Error } {
+    if s.pending is .Some(p) {
+        if slot != p.position.slot { fail .Internal { reason: "pool slot changed without a rebase" } }
+        return s.protocol.era
+    }
+    if s.tip is .Some(t) && slot <= t.slot { fail .Internal { reason: "pool slot must follow the selected tip" } }
+    let era = s.time.era_of(slot) catch { e => fail .Internal { reason: "pool forecast: $e" } }
+    if era.index == 0 { return blocks.BYRON_MAIN }
+    let prior = s.time.current_era()
+    let kind = (era.index + 1).to_u8()
+    let tick = journal(mut s)
+    let position = try {
+        s.time.advance(slot) catch { e => fail Error.Internal { reason: "pool clock: $e" } }
+        let at = s.time.epoch_of(slot) catch { e => fail Error.Internal { reason: "pool epoch: $e" } }
+        begin_slot(mut s, prior, kind, slot, at, mut tick)?
+    } catch {
+        e => {
+            rollback(mut s, move tick)?
+            fail e
+        },
+    }
+    s.pending = .Some(Pending { tick, position })
+    kind
+}
+
+/// Check all the block transaction rules in admission order. A success is
+/// immediately visible to the next dependent transaction. A refusal has no
+/// effect on an earlier admission.
+pub fn State.stage(mut s: State, tx: txseq.Tx, policy: Policy) -> Receipt
+    needs { headers.Native, plutus.Native } fails { Error, Predicate, headers.NativeFault } {
+    let position = if s.pending is .Some(p) { p.position } else {
+        fail Error.Internal { reason: "no prospective ledger" }
+    }
+    let changed = Effects {}
+    let meter = limits.Block.new()
+    let env = stake_env(s, position)
+    let delegates = genesis_delegates(s.stake)
+    let receipt = try {
+        // mkMempoolEnv uses the minimum transaction index, not a block offset.
+        transact(mut s, position, env, delegates, tx, 0, policy, mut meter, mut changed)?
+    } catch {
+        e => {
+            undo_effects(mut s, move changed)?
+            fail e
+        },
+    }
+    s.staged.push(move changed)
+    receipt
+}
+
+/// A pool that moved or ran out of room did not take the last successful trial.
+pub fn State.unstage(mut s: State) fails { Error } {
+    let .Some(changed) = s.staged.try_pop() else { fail .Internal { reason: "no transaction to unstage" } }
+    undo_effects(mut s, move changed)?
+}
+
+/// Rewind every transaction and the forecast tick before applying a block,
+/// choosing another branch or revalidating transactions at another point.
+pub fn State.clear_pending(mut s: State) fails { Error } {
+    let .Some(pending) = s.pending.take() else { return }
+    while s.staged.try_pop() is .Some(changed) { undo_effects(mut s, move changed)? }
+    rollback(mut s, move pending.tick)?
+}

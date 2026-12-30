@@ -40,51 +40,76 @@ priv fn transfer_stake(mut stake: staking.State, coins: utxo.Utxo, change: utxo.
     }
 }
 
-priv fn apply_transactions(mut s: State, position: updates.Position, txs: [txseq.Tx], mut j: Journal) -> Totals
+priv fn genesis_delegates(stake: staking.State) -> Vec<updates.GenesisDelegate> {
+    let delegates = Vec.new<updates.GenesisDelegate>()
+    for pair in stake.genesis_delegations() {
+        delegates.push(updates.GenesisDelegate { genesis: pair.genesis, delegate: pair.delegate })
+    }
+    delegates
+}
+
+/// A single transaction uses precisely the same accounting for a pending
+/// overlay as for a block. The caller owns the meter and rolls back on failure.
+priv fn transact(mut s: State, position: updates.Position, env: staking.Env, delegates: [updates.GenesisDelegate],
+    item: txseq.Tx, index: u16, policy: Policy, mut meter: limits.Block, mut j: Effects) -> Receipt
+    needs { headers.Native, plutus.Native } fails { Error, Predicate, headers.NativeFault } {
+    let tx = item
+    if policy == .Peer { tx.phase2_valid = true }
+    let body = transaction.parse_body(s.protocol.era, tx.body) catch {
+        cbor.Error { at, fault } => fail malformed(at, fault),
+    }
+    let checked = validate(s, tx, body, position.slot, delegates, policy, mut meter) catch {
+        cbor.Error { at, fault } => fail malformed(at, fault),
+        _ => ?,
+    }
+    tx.phase2_valid = checked.context.phase2_valid
+    let accounting = certificates_and_votes(mut s, tx, body, checked.id, index, env, mut j) catch {
+        cbor.Error { at, fault } => fail malformed(at, fault),
+        _ => ?,
+    }
+    if tx.phase2_valid && body.update is .Some(span) {
+        remember(s.protocol, mut j)
+        s.protocol.submit(span.of(tx.body), position, delegates) catch {
+            cbor.Error { at, fault } => fail malformed(at, fault),
+            e => fail Error.Refused { rule: "update", detail: "$e" },
+        }
+    }
+    let applied = s.coins.apply(checked.id, body, tx.body, checked.context, accounting) catch {
+        cbor.Error { at, fault } => fail malformed(at, fault),
+        e => fail Predicate.Unspent(e),
+    }
+    let fee = applied.fee
+    j.coins.push(move applied.undo)
+    transfer_stake(mut s.stake, s.coins, j.coins[j.coins.len() - 1], mut j.stake)?
+    Receipt {
+        id: checked.id, used: checked.used, phase2_valid: tx.phase2_valid, fee,
+        donation: if tx.phase2_valid { body.donation ?? 0 } else { 0 }, runs: checked.runs,
+    }
+}
+
+priv fn apply_transactions(mut s: State, position: updates.Position, txs: [txseq.Tx], mut j: Effects) -> Totals
     needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
     if txs.len() > 65_536 { fail .Refused { rule: "BBODY", detail: "transaction index overflow" } }
     let meter = limits.Block.new()
     let env = stake_env(s, position)
-    let delegates = Vec.new<updates.GenesisDelegate>()
-    for pair in s.stake.genesis_delegations() {
-        delegates.push(updates.GenesisDelegate { genesis: pair.genesis, delegate: pair.delegate })
-    }
+    let delegates = genesis_delegates(s.stake)
     let totals = Totals {}
     for index in 0..txs.len() {
-        let tx = txs[index]
-        let body = transaction.parse_body(s.protocol.era, tx.body) catch {
-            cbor.Error { at, fault } => fail malformed(at, fault),
-        }
-        let checked = validate(s, tx, body, position.slot, delegates, mut meter) catch {
-            cbor.Error { at, fault } => fail malformed(at, fault),
+        let receipt = transact(mut s, position, env, delegates, txs[index], index.to_u16(), .Check, mut meter, mut j) catch {
             headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
             Error.Refused { rule, detail } => fail .Refused { rule, detail: "transaction $index: $detail" },
             Error.Unsupported { feature } => fail .Unsupported { feature },
             Error.Internal { reason } => fail .Internal { reason },
             Error.Configuration { reason } => fail .Configuration { reason },
-            err => fail .Refused { rule: "inputs", detail: "transaction $index: $err" },
+            e => match move e.refusal() {
+                .Refused { rule, detail } => fail .Refused { rule, detail: "transaction $index: $detail" },
+                other => fail other,
+            },
         }
-        let accounting = certificates_and_votes(mut s, tx, body, checked.id, index.to_u16(), env, mut j) catch {
-            cbor.Error { at, fault } => fail malformed(at, fault),
-            _ => ?,
-        }
-        if tx.phase2_valid && body.update is .Some(span) {
-            remember(s.protocol, mut j)
-            s.protocol.submit(span.of(tx.body), position, delegates) catch {
-                cbor.Error { at, fault } => fail malformed(at, fault),
-                e => fail .Refused { rule: "update", detail: "$e" },
-            }
-        }
-        let applied = s.coins.apply(checked.id, body, tx.body, checked.context, accounting) catch {
-            cbor.Error { at, fault } => fail malformed(at, fault),
-            e => fail .Refused { rule: "balance", detail: "transaction $index: $e" },
-        }
-        let fee = applied.fee
-        j.coins.push(move applied.undo)
-        transfer_stake(mut s.stake, s.coins, j.coins[j.coins.len() - 1], mut j.stake)?
-        totals.fees += fee
-        totals.runs += checked.runs
-        if tx.phase2_valid { totals.donations += body.donation ?? 0 } else { totals.collateral += 1 }
+        totals.fees += receipt.fee
+        totals.runs += receipt.runs
+        totals.donations += receipt.donation
+        if !receipt.phase2_valid { totals.collateral += 1 }
     }
     totals
 }

@@ -1,10 +1,10 @@
 namespace ledger
 
-@derive(Copy)
 priv struct Checked {
     id: [u8; 32]
     context: utxo.Context
     runs: u64
+    used: limits.Used
 }
 
 priv fn cost_models(p: updates.Params, conway: govstate.Params) -> integrity.CostModels from { p, conway } {
@@ -31,11 +31,11 @@ priv fn stored_program(language: u8, version: u64, bytes: [u8], source: str) nee
 }
 
 priv fn check_metadata(tx: txseq.Tx, body: transaction.Body, version: updates.Version)
-    needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault, cbor.Error } {
+    needs { headers.Native, plutus.Native } fails { Error, Predicate, headers.NativeFault, cbor.Error } {
     let extra = auxiliary.validate(body.kind, version, tx.auxiliary, body.auxiliary_data_hash) catch {
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
         cbor.Error { at, fault } => fail cbor.Error { at, fault },
-        e => fail .Refused { rule: "auxiliary", detail: "$e" },
+        e => fail Predicate.Auxiliary(e),
     }
     if extra is .Some(data) {
         for program in data.plutus_scripts { stored_program(program.language, version.major, program.bytes, "auxiliary")? }
@@ -44,67 +44,71 @@ priv fn check_metadata(tx: txseq.Tx, body: transaction.Body, version: updates.Ve
 
 priv fn check_integrity(kind: u8, w: witnesses.Witnesses, plan: purposes.Plan, models: integrity.CostModels,
     declared: Option<[u8; 32]>, spent: [outputs.Output], refs: [outputs.Output], created: [outputs.Output])
-    needs { headers.Native } fails { Error, headers.NativeFault } {
+    needs { headers.Native } fails { Predicate, headers.NativeFault } {
     try {
         integrity.check_datums(w, spent, refs, created)?
         integrity.check_script_data_hash(kind, w, plan.languages, models, declared)?
     } catch {
-        integrity.Refusal.NoDatumHash { input } => fail .Refused { rule: "datum", detail: "no datum for input $input" },
-        integrity.Refusal.MissingDatum { hash } => fail .Refused { rule: "datum", detail: "missing ${std.enc.hex_32(hash)}" },
-        integrity.Refusal.ExtraDatum { hash } => fail .Refused { rule: "datum", detail: "unexpected ${std.enc.hex_32(hash)}" },
-        integrity.Refusal.ScriptDataHash { .. } => fail .Refused { rule: "integrity", detail: "wrong script data hash" },
+        integrity.Refusal.NoDatumHash { input } => fail Predicate.Integrity(.NoDatumHash { input }),
+        integrity.Refusal.MissingDatum { hash } => fail Predicate.Integrity(.MissingDatum { hash }),
+        integrity.Refusal.ExtraDatum { hash } => fail Predicate.Integrity(.ExtraDatum { hash }),
+        integrity.Refusal.ScriptDataHash { expected, declared } => fail Predicate.Integrity(.ScriptDataHash { expected, declared }),
         _ => ?,
     }
+}
+
+priv fn resolve(coins: utxo.Utxo, key: transaction.Input) -> view utxo.Cell from { coins } fails { Predicate } {
+    coins.lookup(key) catch { e => fail Predicate.Unspent(e) }
 }
 
 /// Resolve every input against the same branch before changing any of its state.
 /// None of these views outlive this transaction or its original block bytes.
 priv fn validate(s: State, tx: txseq.Tx, body: transaction.Body, slot: u64,
-    delegates: [updates.GenesisDelegate], mut meter: limits.Block) -> Checked
-    needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault, cbor.Error, utxo.Error } {
+    delegates: [updates.GenesisDelegate], policy: Policy, mut meter: limits.Block) -> Checked
+    needs { headers.Native, plutus.Native } fails { Error, Predicate, headers.NativeFault, cbor.Error } {
     let p = s.protocol.current
     let w = witnesses.parse(body.kind, tx.witnesses)?
     let context = utxo.Context {
         slot, network: s.network, protocol_major: p.protocol_version.major,
         has_redeemers: !w.redeemers.is_empty(), phase2_valid: tx.phase2_valid,
     }
-    utxo.check_inputs(s.coins, body, context)?
+    utxo.check_inputs(s.coins, body, context) catch { e => fail Predicate.Unspent(e) }
     let signatures = witnesses.verify(w, tx.body)?
     let price = s.gov.params().ref_script_fee
     let per_byte = fees.Price { numerator: price.num, denominator: price.den }
-    let _ = limits.charge(mut meter, p, per_byte, signatures.id, tx, body, w, s.coins) catch {
-        e => fail .Refused { rule: "limits", detail: "$e" },
+    let used = limits.charge(mut meter, p, per_byte, signatures.id, tx, body, w, s.coins) catch {
+        e => fail Predicate.Limits(e),
     }
     check_metadata(tx, body, p.protocol_version)?
     let spent = Vec.with_capacity<outputs.Output>(body.inputs.len())
     let owners = Vec.with_capacity<authorise.Resolved>(body.inputs.len())
     for key in body.inputs {
-        let cell = s.coins.lookup(key)?
+        let cell = resolve(s.coins, key)?
         let output = cell.output()?
         owners.push(authorise.Resolved { kind: cell.kind, address: output.address, datum: output.datum })
         spent.push(output)
     }
     let collateral = Vec.with_capacity<authorise.Resolved>(body.collateral.len())
     for key in body.collateral {
-        let cell = s.coins.lookup(key)?
+        let cell = resolve(s.coins, key)?
         let out = cell.output()?
         collateral.push(authorise.Resolved { kind: cell.kind, address: out.address, datum: out.datum })
     }
     let needed = authorise.authorise(body, tx.body, owners, collateral, signatures, delegates, s.protocol.quorum) catch {
         cbor.Error { at, fault } => fail cbor.Error { at, fault },
-        authorise.Refusal.BadSignature { hash } => fail .Refused { rule: "key signature", detail: std.enc.hex_str(hash) },
-        authorise.Refusal.BadBootstrap { root } => fail .Refused { rule: "bootstrap signature", detail: std.enc.hex_str(root) },
-        authorise.Refusal.Missing { hashes } => fail .Refused { rule: "witness", detail: "missing ${hashes.len()} keys" },
-        authorise.Refusal.MirQuorum { signed, quorum } => fail .Refused { rule: "MIR", detail: "$signed of $quorum" },
+        authorise.Refusal.BadSignature { hash } => fail Predicate.Witness(.BadSignature { hash }),
+        authorise.Refusal.BadBootstrap { root } => fail Predicate.Witness(.BadBootstrap { root }),
+        authorise.Refusal.Missing { hashes } => fail Predicate.Witness(.Missing { hashes }),
+        authorise.Refusal.MirQuorum { signed, quorum } => fail Predicate.Witness(.MirQuorum { signed, quorum }),
         e => fail .Internal { reason: "stored address: $e" },
     }
     let refs = Vec.with_capacity<outputs.Output>(body.reference_inputs.len())
-    for key in body.reference_inputs { refs.push(s.coins.lookup(key)?.output()?) }
+    for key in body.reference_inputs { refs.push(resolve(s.coins, key)?.output()?) }
     let interval = nativescript.Interval { invalid_before: body.invalid_before, invalid_hereafter: body.invalid_hereafter }
     let plan = purposes.plan(w, spent, refs, needed, signatures.key_hashes(), interval, body.kind) catch {
         cbor.Error { at, fault } => fail cbor.Error { at, fault },
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
-        e => fail .Refused { rule: "scripts", detail: "$e" },
+        e => fail Predicate.Script(e),
     }
     if body.kind >= blocks.ALONZO {
         let created = Vec.with_capacity<outputs.Output>(body.outputs.len() + 1)
@@ -121,7 +125,7 @@ priv fn validate(s: State, tx: txseq.Tx, body: transaction.Body, slot: u64,
         }
         let models = cost_models(p, s.gov.params())
         check_integrity(body.kind, w, plan, models, body.script_data_hash, spent, refs, created)?
-        execute(s.time, tx, body, signatures.id, w, spent, refs, plan, version.to_u32(), models)?
+        context.phase2_valid = execute(s.time, tx, body, signatures.id, w, spent, refs, plan, version.to_u32(), models, policy)?
     }
-    Checked { id: signatures.id, context, runs: plan.runs.len() }
+    Checked { id: signatures.id, context, runs: plan.runs.len(), used }
 }

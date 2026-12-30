@@ -1184,6 +1184,7 @@ def exercise(args, work):
             args.samples.mkdir(parents=True)
             check('capture on-chain methods', lambda: subprocess.run([
                 sys.executable, lab / 'sample.py', '--values', args.inputs / 'values.json',
+                '--server-binary', f'/proc/{process.pid}/exe',
                 '--out', args.samples, '--ogmios-port', str(OGMIOS_PORT),
                 '--blockfrost-port', str(BLOCKFROST_PORT)], check=True, timeout=600).returncode)
             check('contract of recorded answers', lambda: subprocess.run([

@@ -710,7 +710,7 @@ def inside(args, run):
         flow.keep(args.keep.resolve(), report)
     print(json.dumps(report, indent=1, default=str), flush=True)
     if flow.samples is not None and flow.samples.lines:  # a run that fails early has none
-        flow.samples.save(args.samples.resolve())
+        flow.samples.save(args.samples.resolve(), flow.marrow_bin)
     return status
 
 

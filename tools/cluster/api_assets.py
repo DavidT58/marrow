@@ -768,7 +768,7 @@ def inside(args, run):
     if args.keep and flow.config.is_dir():
         flow.keep(args.keep.resolve(), report)
     if args.samples and flow.answered:
-        flow.samples.save(args.samples)
+        flow.samples.save(args.samples, flow.marrow_bin)
     print(json.dumps(report, indent=1, default=str), flush=True)
     return status
 

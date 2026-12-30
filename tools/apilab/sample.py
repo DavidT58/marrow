@@ -2,7 +2,7 @@
 """Capture answers of a private lab server as samples for `contracts.py check`.
 
     sample.py --values FILE --out DIR [--ogmios-port N] [--blockfrost-port N] [--cases FILE]
-              [--timeout SECONDS] [--max-mib N] [--cache DIR]
+              [--timeout SECONDS] [--max-mib N] [--cache DIR] [--server-binary FILE]
 
 The server is on 127.0.0.1; only the ports can be chosen. Blockfrost is under /api/v0, Ogmios
 on / (HTTP and WebSocket), /health and /metrics. The driver only reads: it never calls
@@ -18,6 +18,8 @@ epoch_slot, tx_hash, output_index, address, unused_address, asset, policy_id, la
 for the other routes: stake_address, pool_id, drep_id, cc_id, gov_action_id, proposal_tx_hash,
 proposal_index, metadata_label, script_hash, datum_hash, tx_cbor. A request without its facts is
 skipped and listed.
+When the lab starts the server it can give its executable to record the SHA-256 in run.json.
+This identifies the file under test. It does not authenticate an endpoint.
 
 DIR gets samples.jsonl (written after each answer), cases.json and run.json (skipped and failed
 requests). Exit status: 0 every request got an answer, 1 some failed, 2 usage or input error.
@@ -320,8 +322,14 @@ def refusal(ogmios, blockfrost, api, step):
     return None
 
 
+def executable_digest(path):
+    with open(path, "rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
 class Run:
-    def __init__(self, folder):
+    def __init__(self, folder, binary=None):
+        self.server = executable_digest(binary) if binary else None
         self.folder = folder
         self.samples = open(folder / "samples.jsonl", "x")
         self.count, self.skipped, self.failed = 0, [], []
@@ -339,8 +347,11 @@ class Run:
 
     def close(self):
         self.samples.close()
-        contracts.emit({"schema": RUN_SCHEMA, "samples": self.count, "skipped": self.skipped,
-                        "failed": self.failed}, self.folder / "run.json")
+        record = {"schema": RUN_SCHEMA, "samples": self.count, "skipped": self.skipped,
+                  "failed": self.failed}
+        if self.server:
+            record["server_sha256"] = self.server
+        contracts.emit(record, self.folder / "run.json")
 
 
 class Observations:
@@ -356,7 +367,7 @@ class Observations:
             raise contracts.Failure("an observation has no headers: they can hold keys")
         self.lines[json.dumps(record, sort_keys=True)] = None
 
-    def save(self, folder):
+    def save(self, folder, binary=None):
         """Write the observations as a capture folder; never over one, never an empty one."""
         if not self.lines:
             raise contracts.Failure("no observation to save")
@@ -365,7 +376,7 @@ class Observations:
         for name in ("samples.jsonl", "cases.json", "run.json"):
             if (folder / name).exists():
                 raise FileExistsError(f"{folder / name} exists")
-        run = Run(folder)
+        run = Run(folder, binary)
         for line in self.lines:
             run.sample(json.loads(line))
         contracts.emit({"schema": contracts.CASES_SCHEMA, "sources": sources, "cases": self.cases,
@@ -451,6 +462,7 @@ def main(argv=None):
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--max-mib", type=int, default=64)
     parser.add_argument("--cache")
+    parser.add_argument("--server-binary", type=Path)
     args = parser.parse_args(argv)
     ports = {api: port for api, port in (("ogmios", args.ogmios_port),
                                          ("blockfrost", args.blockfrost_port)) if port is not None}
@@ -475,7 +487,7 @@ def main(argv=None):
             cases = fill(given, cases)
         folder = Path(args.out)
         folder.mkdir(parents=True, exist_ok=True)
-        run = Run(folder)  # refuses to overwrite the samples of an earlier run
+        run = Run(folder, args.server_binary)  # refuses to overwrite an earlier run
         contracts.emit(cases, folder / "cases.json")
     except (contracts.Failure, OSError, ValueError) as error:
         print(f"sample: {error}", file=sys.stderr)

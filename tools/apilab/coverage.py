@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Coverage matrix of the Ogmios and Blockfrost routes over captures of sample.py.
 
-    coverage.py [LABEL=]DIR... [--out FILE] [--cache DIR]
+    coverage.py [LABEL=]DIR... [--out FILE] [--cache DIR] [--server-binary FILE]
+                [--require cases] [--require answers]
 
 Each DIR holds samples.jsonl, cases.json and run.json of one sample.py run. LABEL, by default the
 folder name, names it in the output. contracts.py checks every sample again; a grade.json is
@@ -25,9 +26,11 @@ capture, a route is
 and a case is satisfied, failed, mixed (over captures) or unexercised. These are schema and case
 expectation checks of recorded answers, not value parity with the ledger or another server.
 
---out writes the JSON report. Exit status: 0 nothing wrong and no failed request; 1 otherwise, and
-the report is still complete; 2 usage or input error: an unreadable or repeated capture, a run.json
-that does not count its samples, or a cases.json made for other pins.
+--server-binary requires each lab run to record that executable's SHA-256. --require cases
+requires all current named cases with their fixed expectations. --require answers requires a
+successful result on every included route. A refusal alone does not meet this last condition.
+--out writes the JSON report. Exit status: 0 pass, 1 a failed check or request, 2 incomplete
+evidence or a usage or input error.
 """
 import argparse
 from collections import Counter, defaultdict, namedtuple
@@ -69,12 +72,16 @@ def read_capture(argument, pins):
         raise contracts.Failure(f"{label}: cases.json was made for other pins than pins.json")
     if len({case["id"] for case in cases["cases"]}) != len(cases["cases"]):
         raise contracts.Failure(f"{label}: cases.json repeats a case id")
+    if any(not case.get("steps") for case in cases["cases"]):
+        raise contracts.Failure(f"{label}: a case has no steps")
     if not (isinstance(run, dict) and run.get("schema") == sample.RUN_SCHEMA and all(
             isinstance(run.get(key), list) and all(
                 isinstance(item, dict) and isinstance(item.get("id"), str)
                 and isinstance(item.get("reason"), str) for item in run[key])
             for key in ("skipped", "failed"))):
         raise contracts.Failure(f"{label}: run.json is not the output of `sample.py`")
+    if "server_sha256" in run and not re.fullmatch(r"[0-9a-f]{64}", str(run["server_sha256"])):
+        raise contracts.Failure(f"{label}: invalid server_sha256")
     lines = [(number, line) for number, line in
              enumerate(data["samples.jsonl"].decode().splitlines(), 1) if line.strip()]
     if run.get("samples") != len(lines):
@@ -99,7 +106,7 @@ def refuse_repeats(captures):
 
 
 def planned(pins, ogmios, blockfrost):
-    """plan id -> (api, entry, steps) of every plan that sample.py can build from any values."""
+    """The route and steps of every plan, and the current named cases."""
     full = {name: kind() for name, kind in (contracts.VALUE_TYPES | sample.EXTRA_TYPES).items()}
     cases = contracts.build_cases(pins, blockfrost,
                                   {name: full[name] for name in contracts.VALUE_TYPES})
@@ -109,7 +116,7 @@ def planned(pins, ogmios, blockfrost):
                                 ("blockfrost", sample.blockfrost_plans, blockfrost)):
             for plan_id, entry, _, steps, _, _ in make(spec, values):
                 plans[plan_id] = api, entry, steps
-    return plans
+    return plans, cases["cases"]
 
 
 def step_route(step, entry):
@@ -211,13 +218,19 @@ def case_status(states):
     return "satisfied" if "satisfied" in found else "unexercised"
 
 
-def coverage(pins, ogmios, blockfrost, captures):
+def fixed(case):
+    return (case["api"], case["entry"], case["transport"],
+            tuple((step_route(step, case["entry"]),
+                   *(step["expect"].get(k) for k in FIXED_EXPECTATIONS)) for step in case["steps"]))
+
+
+def coverage(pins, ogmios, blockfrost, captures, require=()):
     methods = [m for m in ogmios.requests if m not in contracts.OGMIOS_EXCLUDED]
     operations = [k for k in blockfrost.operations if not blockfrost.excluded(k)]
     tables = {"ogmios": ("ogmios", methods), "ogmios_http": ("ogmios", HTTP_ROUTES),
               "blockfrost": ("blockfrost", operations)}
     routes = {"ogmios": {*methods, *HTTP_ROUTES}, "blockfrost": set(operations)}
-    plans = planned(pins, ogmios, blockfrost)
+    plans, current = planned(pins, ogmios, blockfrost)
     graded = {c.label: grade(c, ogmios, blockfrost, plans, routes) for c in captures}
 
     matrix, totals, by_capture = {}, {}, {label: {} for label in graded}
@@ -241,8 +254,7 @@ def coverage(pins, ogmios, blockfrost, captures):
     entries, expected = {}, defaultdict(set)
     for case in (case for c in captures for case in c.cases["cases"]):
         entries[case["id"]] = case["entry"]
-        expected[case["id"]].add(tuple(tuple(step["expect"].get(k) for k in FIXED_EXPECTATIONS)
-                                       for step in case["steps"]))
+        expected[case["id"]].add(fixed(case))
     judged = {case_id: case_status(found.values()) for case_id, found in states.items()}
     cases = {"totals": Counter(judged.values()), "not_satisfied": {
         case_id: {"entry": entries.get(case_id, plans.get(case_id, (None, None))[1]),
@@ -250,8 +262,18 @@ def coverage(pins, ogmios, blockfrost, captures):
         for case_id, status in judged.items() if status != "satisfied"},
         "expectations_differ": sorted(i for i, found in expected.items() if len(found) > 1)}
 
+    unverified = []
+    if "cases" in require:
+        for case in current:
+            name = case["id"]
+            if judged.get(name) != "satisfied" or expected[name] != {fixed(case)}:
+                unverified.append(f"case {name}")
+    if "answers" in require:
+        unverified.extend(f"{table} {name}" for table, rows in matrix.items()
+                          for name, row in rows.items() if row["status"] != "answered")
     summaries = {c.label: {
         "files": c.digests, "samples": len(c.lines),
+        "server_sha256": c.run.get("server_sha256"),
         "findings": len(graded[c.label].findings),
         "skipped": Counter(item["reason"] for item in c.run["skipped"]),
         "failed": c.run["failed"], "unattributed": graded[c.label].unattributed,
@@ -262,7 +284,9 @@ def coverage(pins, ogmios, blockfrost, captures):
     findings = [f for g in graded.values() for f in g.findings]
     return {"schema": SCHEMA, "basis": BASIS, "sources": pins["sources"], "captures": summaries,
             "totals": totals, "routes": matrix, "cases": cases, "findings": findings,
-            "verdict": "fail" if findings or any(c.run["failed"] for c in captures) else "pass"}
+            "require": sorted(set(require)), "unverified": unverified,
+            "verdict": ("fail" if findings or any(c.run["failed"] for c in captures)
+                        else "unproven" if unverified else "pass")}
 
 
 def summary(report):
@@ -270,6 +294,9 @@ def summary(report):
     lines += [f"  {label}: {c['samples']} samples, {c['findings']} findings, "
               f"{sum(c['skipped'].values())} skipped, {len(c['failed'])} failed requests"
               for label, c in report["captures"].items()]
+    for label, capture in report["captures"].items():
+        if digest := capture["server_sha256"]:
+            lines.append(f"  {label}: server {digest}")
     lines.append(f"{'routes':<12}" + "".join(f"{table:>13}" for table in report["totals"]))
     lines += [f"{state:<12}" + "".join(f"{seen[state]:>13}" for seen in report["totals"].values())
               for state in ROUTE_STATES]
@@ -286,6 +313,8 @@ def summary(report):
             f"{label}: " + " ".join(f"{k}={v}" for k, v in sorted(cell.items()) if k != "status")
             for label, cell in row["captures"].items() if len(cell) > 1)
         lines.append(f"  {name}: {row['status']} ({cells})")
+    if missing := report["unverified"]:
+        lines.append(f"unverified: {len(missing)} ({', '.join(missing[:5])})")
     lines.append(f"verdict: {report['verdict']}")
     return "\n".join(lines)
 
@@ -296,20 +325,27 @@ def main(argv=None):
     parser.add_argument("captures", nargs="+", metavar="[LABEL=]DIR")
     parser.add_argument("--out", help="file of the JSON report")
     parser.add_argument("--cache", help="folder of the pinned documents")
+    parser.add_argument("--server-binary", type=Path)
+    parser.add_argument("--require", action="append", choices=("cases", "answers"), default=[])
     args = parser.parse_args(argv)
     try:
         pins = contracts.load_pins()
         ogmios, blockfrost = contracts.load(contracts.cache_root(args.cache), pins)
         captures = sorted((read_capture(a, pins) for a in args.captures), key=lambda c: c.label)
         refuse_repeats(captures)
-        report = coverage(pins, ogmios, blockfrost, captures)
+        if args.server_binary:
+            digest = sample.executable_digest(args.server_binary)
+            for capture in captures:
+                if capture.run.get("server_sha256") != digest:
+                    raise contracts.Failure(f"{capture.label}: missing or different server digest")
+        report = coverage(pins, ogmios, blockfrost, captures, args.require)
         if args.out:
             contracts.emit(report, args.out)
     except (contracts.Failure, OSError, ValueError) as error:
         print(f"coverage: {error}", file=sys.stderr)
         return 2
     print(summary(report))
-    return 0 if report["verdict"] == "pass" else 1
+    return {"pass": 0, "fail": 1, "unproven": 2}[report["verdict"]]
 
 
 if __name__ == "__main__":

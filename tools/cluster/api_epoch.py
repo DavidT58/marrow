@@ -913,7 +913,7 @@ def inside(options, run):
         lab.keep(options.keep.resolve(), report)
     print(json.dumps(report, indent=1, default=str), flush=True)
     if samples is not None and samples.lines:
-        samples.save(options.samples.resolve())
+        samples.save(options.samples.resolve(), lab.marrow_bin)
     return status
 
 

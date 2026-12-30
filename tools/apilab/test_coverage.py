@@ -141,6 +141,27 @@ class Matrix(unittest.TestCase):
         self.assertEqual(self.matrix(first, third)[1]["cases"]["expectations_differ"],
                          ["bf-blocks-latest"])
 
+    def test_the_requested_binary_must_match_every_run(self):
+        source = self.root / "server"
+        source.write_bytes(b"one")
+        run = self.root / "lab"
+        seen = sample.Observations()
+        seen.record(tip(1))
+        seen.save(run, source)
+        option = ["--server-binary", str(source)]
+        self.assertEqual(self.matrix(str(run), *option)[0], 0)
+        other = self.capture("unknown", [tip(2)])
+        self.assertEqual(self.matrix(str(run), other, *option)[:2], (2, None))
+        source.write_bytes(b"two")
+        self.assertEqual(self.matrix(str(run), *option)[:2], (2, None))
+
+    def test_a_valid_refusal_is_not_a_success_or_a_complete_case_set(self):
+        path = self.capture("lab", [answer(BLOCK, 404, path=f"/blocks/{HASH}")])
+        status, report, _ = self.matrix(path, "--require", "cases", "--require", "answers")
+        self.assertEqual((status, report["verdict"]), (2, "unproven"))
+        self.assertIn(f"blockfrost {BLOCK}", report["unverified"])
+        self.assertIn("case bf-blocks-latest", report["unverified"])
+
     def test_repeated_or_inconsistent_captures_are_refused(self):
         one, other = self.capture("x/lab", [tip(1)]), self.capture("y/lab", [tip(2)])
         refusals = {
@@ -149,6 +170,7 @@ class Matrix(unittest.TestCase):
             "a sample count": [self.capture("short", [tip(1)], samples=2)],
             "other pins": [self.capture("old", [tip(1)], cases(sources={}))],
             "a repeated sample": [self.capture("twice", [tip(3), tip(3)])],
+            "no steps": [self.capture("empty", [], cases(cases=[{"id": "x", "steps": []}]))],
         }
         for why, captures in refusals.items():
             with self.subTest(why):

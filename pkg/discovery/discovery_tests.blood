@@ -249,7 +249,7 @@ priv fn hub_turn(mut r: Run, mut h: hub.Hub)
 priv fn deliver(mut m: Manager, mut replies: u64, now: u64, notice: uplink.Notice) -> ingress.Verdict {
     match notice {
         .Opened(session) => m.opened(now, session),
-        .Closed { peer, opened, .. } => m.closed(now, peer, opened),
+        .Closed { peer, .. } => m.closed(now, peer),
         .Message { session, protocol, bytes } => if protocol == uplink.PEER_SHARING {
             if !m.received(now, session.peer.id, bytes) { return .Reject }
             replies += 1
@@ -385,7 +385,7 @@ priv fn status_of(e: Event) -> Option<selector.Status> {
     if e is .Status(status) { .Some(status) } else { .None }
 }
 
-test "a named local root turns hot, comes back after a loss and stays warm when demoted" {
+test "a named local root turns hot, comes back after a loss and stays warm on its connection when demoted" {
     provide { std.sys.Host, std.os.Libc } {
         let peer = Remote.open(1)?
         defer Remote.close(move peer)
@@ -422,24 +422,24 @@ test "a named local root turns hot, comes back after a loss and stays warm when 
         steps(mut r, mut dns, mut links, mut peer, mut names, 100)?
         assert r.m.candidates()[0].shareable()
 
-        // Without its local root the peer is demoted: stop, close and a warm replacement.
+        // Without its local root the peer is demoted: its hot protocols end, the connection stays.
+        let gone = peer.gone.len()
         r.m.reconfigure(r.now(), parsed(NO_ROOTS)?)?
         let demoted = r.log.len()
-        let stopped = until(mut r, mut dns, mut links, mut peer, mut names, demoted, { e => e is .Stopped { .. } })?
-        assert stopped == .Some(.Stopped { id: second })
-        let warm = until(mut r, mut dns, mut links, mut peer, mut names, demoted, { e =>
-            status_of(e) is .Some(s) && s.warmth == .Warm && s.peer != second
-        })?
-        assert warm is .Some(e) && status_of(e) is .Some(s) && !s.trustable_local_root
+        assert until(mut r, mut dns, mut links, mut peer, mut names, demoted, { e => e == .Quiesce { id: second } })? is .Some(_)
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        assert r.m.status(second) is .Some(s) && s.warmth == .Warm && !s.trustable_local_root
+        r.m.quiesced(r.now(), second)
         steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
         for e in r.log[demoted..] { assert !is_active(e) }
-        assert r.m.status(second) is .None
-        // A planned replacement is no failure: the peer is still shared.
+        assert r.m.status(second) is .Some(s) && s.warmth == .Warm
+        assert peer.conns.len() == 1 && peer.gone.len() == gone && links.up.stats().conns == 2
+        // A planned demotion is no failure: the peer is still shared.
         assert r.m.candidates()[0].shareable()
     }
 }
 
-test "hot again before the replacement is open: the new connection turns hot" {
+test "hot again before the drain ends: the same connection turns hot only after it" {
     provide { std.sys.Host, std.os.Libc } {
         let peer = Remote.open(1)?
         defer Remote.close(move peer)
@@ -455,19 +455,102 @@ test "hot again before the replacement is open: the new connection turns hot" {
         let first = active_id(until(mut r, mut dns, mut links, mut peer, mut names, 0, { e => is_active(e) })?)
         r.m.reconfigure(r.now(), parsed(NO_ROOTS)?)?
         let mark = r.log.len()
-        assert until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => e is .Stopped { .. } })? is .Some(_)
-        // Back in the local roots before the poll that closes the old connection.
+        assert until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => e == .Quiesce { id: first } })? is .Some(_)
         r.m.reconfigure(r.now(), parsed(text)?)?
-        let second = active_id(until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => is_active(e) })?)
-        assert second != first
-        // The old connection goes cold before the new one is hot.
-        let cold_at: u64 = r.log.len()
-        let active_at: u64 = 0
-        for i in mark..r.log.len() {
-            if status_of(r.log[i]) is .Some(s) && s.peer == first && s.warmth == .Cold { cold_at = i }
-            if is_active(r.log[i]) { active_at = i }
-        }
-        assert cold_at < active_at
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        for e in r.log[mark..] { assert !is_active(e) }
+        r.m.quiesced(r.now(), first)
+        let again = r.log.len()
+        assert active_id(until(mut r, mut dns, mut links, mut peer, mut names, again, { e => is_active(e) })?) == first
+        assert peer.conns.len() == 1 && peer.gone.is_empty()
+    }
+}
+
+test "a drain that loses its connection or does not end in time leaves no session and is retried" {
+    provide { std.sys.Host, std.os.Libc } {
+        let peer = Remote.open(1)?
+        defer Remote.close(move peer)
+        let names = Names.open()?
+        defer Names.close(move names)
+        let dns = open_resolver(names.address)?
+        defer close_resolver(move dns)
+        let text = local_root(peer.ports[0])
+        let r = run(text)?
+        let links = open_links(r.m.shares())?
+        defer close_links(move links)
+
+        let first = active_id(until(mut r, mut dns, mut links, mut peer, mut names, 0, { e => is_active(e) })?)
+        r.m.reconfigure(r.now(), parsed(NO_ROOTS)?)?
+        let mark = r.log.len()
+        assert until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => e == .Quiesce { id: first } })? is .Some(_)
+        peer.hang_up()
+        assert until(mut r, mut dns, mut links, mut peer, mut names, mark, { e =>
+            status_of(e) is .Some(s) && s.peer == first && s.warmth == .Cold
+        })? is .Some(_)
+        // Too late: the session ended with its connection.
+        r.m.quiesced(r.now(), first)
+        r.ahead += 30_000
+        assert until(mut r, mut dns, mut links, mut peer, mut names, mark, { e =>
+            status_of(e) is .Some(s) && s.peer != first && s.warmth == .Warm
+        })? is .Some(_)
+
+        // Demoted on the new connection and not drained within the reference's 300 s, it drops.
+        r.m.reconfigure(r.now(), parsed(text)?)?
+        let hot = r.log.len()
+        let second = active_id(until(mut r, mut dns, mut links, mut peer, mut names, hot, { e => is_active(e) })?)
+        r.m.reconfigure(r.now(), parsed(NO_ROOTS)?)?
+        let last = r.log.len()
+        assert until(mut r, mut dns, mut links, mut peer, mut names, last, { e => e == .Quiesce { id: second } })? is .Some(_)
+        r.ahead += 299_000
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        assert r.m.status(second) is .Some(_) && peer.gone.len() == 1
+        r.ahead += 2_000
+        assert until(mut r, mut dns, mut links, mut peer, mut names, last, { e =>
+            status_of(e) is .Some(s) && s.peer == second && s.warmth == .Cold
+        })? is .Some(_)
+        r.ahead += 30_000
+        assert until(mut r, mut dns, mut links, mut peer, mut names, last, { e =>
+            status_of(e) is .Some(s) && s.peer != second && s.warmth == .Warm
+        })? is .Some(_)
+        assert peer.gone.len() == 2 && links.up.stats().conns == 3
+        for e in r.log[last..] { assert !is_active(e) }
+    }
+}
+
+priv fn producers(port: Option<u16>) -> str {
+    if port is .Some(p) {
+        """
+        {"Producers": [{"addr": "127.0.0.1", "port": $p, "valency": 1}]}
+        """
+    } else { r#"{"Producers": []}"# }
+}
+
+test "a removed legacy producer's connection closes after its drain" {
+    provide { std.sys.Host, std.os.Libc } {
+        let peer = Remote.open(1)?
+        defer Remote.close(move peer)
+        let names = Names.open()?
+        defer Names.close(move names)
+        let dns = open_resolver(names.address)?
+        defer close_resolver(move dns)
+        // A legacy subscription has no other targets: the removed producer goes cold.
+        let listed = topology.parse(producers(.Some(peer.ports[0])), .Legacy)?
+        let r = Run { m: Manager.new(peers.Config { seed: 7 }, listed)? }
+        let links = open_links(r.m.shares())?
+        defer close_links(move links)
+
+        let first = active_id(until(mut r, mut dns, mut links, mut peer, mut names, 0, { e => is_active(e) })?)
+        r.m.reconfigure(r.now(), topology.parse(producers(.None), .Legacy)?)?
+        let mark = r.log.len()
+        assert until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => e == .Quiesce { id: first } })? is .Some(_)
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        assert peer.gone.is_empty()
+        r.m.quiesced(r.now(), first)
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        r.ahead += 60_000
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        assert peer.gone.len() == 1 && peer.conns.len() == 1 && r.m.status(first) is .None
+        assert r.m.counts().established == 0 && links.up.stats().conns == 1
     }
 }
 
@@ -609,13 +692,30 @@ test "an InitiatorOnly root is dialed initiator-only, other roots duplex, also w
         assert peer.modes.len() == 2
         for (listener, initiator_only) in peer.modes { assert initiator_only == (listener == 1) }
 
-        // Demoted to warm, both get a new connection.
-        r.m.reconfigure(r.now(), parsed(two_groups(peer.ports[0], peer.ports[1], 0))?)?
-        while peer.modes.len() < 4 {
+        // Lost, both are dialed again in their modes.
+        peer.hang_up()
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        r.ahead += 30_000
+        while r.log.count(is_active) < 4 {
             assert millis() < limit + 5_000
             step(mut r, mut dns, mut links, mut peer, mut names)?
         }
+        assert peer.modes.len() == 4
         for (listener, initiator_only) in peer.modes { assert initiator_only == (listener == 1) }
+
+        // Demoted to warm, both keep their connections.
+        r.m.reconfigure(r.now(), parsed(two_groups(peer.ports[0], peer.ports[1], 0))?)?
+        let mark = r.log.len()
+        while r.log.count({ e => e is .Quiesce { .. } }) < 2 {
+            assert millis() < limit + 10_000
+            step(mut r, mut dns, mut links, mut peer, mut names)?
+        }
+        for i in mark..r.log.len() {
+            if r.log[i] is .Quiesce { id } { r.m.quiesced(r.now(), id) }
+        }
+        steps(mut r, mut dns, mut links, mut peer, mut names, 300)?
+        assert peer.modes.len() == 4 && peer.gone.len() == 2 && links.up.stats().conns == 4
+        assert r.m.counts().established == 2 && r.m.counts().active == 0
     }
 }
 
@@ -663,13 +763,15 @@ test "a stock node is resolved, dialed, redialed, asked for peers and churned" {
         r.ahead += 301_000
         steps(mut r, mut dns, mut links, mut peer, mut names, 2_000)?
         assert r.replies == 1 && r.m.status(second) is .Some(_)
-        // Churn demotes the only hot peer, then promotes it again on a new connection.
+        // Churn demotes the only hot peer, then promotes it again on the same connection.
         r.ahead += 3_900_000
         let churn = r.log.len()
-        let stopped = until(mut r, mut dns, mut links, mut peer, mut names, churn, { e => e is .Stopped { .. } })?
-        assert stopped == .Some(.Stopped { id: second })
+        let quiesce = until(mut r, mut dns, mut links, mut peer, mut names, churn, { e => e is .Quiesce { .. } })?
+        assert quiesce == .Some(.Quiesce { id: second })
+        // This test runs no hot protocol on it, so there is nothing to drain.
+        r.m.quiesced(r.now(), second)
         let third = active_id(until(mut r, mut dns, mut links, mut peer, mut names, churn, { e => is_active(e) })?)
-        assert third != second
+        assert third == second
         assert r.m.counts().established == 1 && r.m.counts().active == 1
     }
 }
@@ -818,7 +920,7 @@ test "a demoted firewalled root stays on its connection and turns hot on it only
         let pongs = r.pongs
         r.ahead += 10_000
         steps(mut r, mut dns, mut links, mut peer, mut names, 300)?
-        for e in r.log[mark..] { assert !is_active(e) && !(e is .Stopped { .. }) }
+        for e in r.log[mark..] { assert !is_active(e) }
         assert r.pongs == pongs + 2 && peer.gone.is_empty() && r.m.promoted_inbound() == 2
         r.m.quiesced(r.now(), demoted)
         let again = r.log.len()

@@ -50,7 +50,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'tests')] + [str(ROOT / 'tools' / part) for part in ('reference', 'state', 'cluster')]
 import duplex
-from duplex import BLOCK_FETCH, CHAIN_SYNC, KEEP_ALIVE, NAMES, PEER_SHARING, TX_SUBMISSION
+from duplex import BLOCK_FETCH, CHAIN_SYNC, DONE, HOLD, KEEP_ALIVE, NAMES, PEER_SHARING, TX_SUBMISSION
 import n2c
 import peers
 import reference
@@ -61,9 +61,6 @@ OTHER_PORT = 24655  # the same host and another port, not in the topology
 SAMPLE = 10  # blocks of each BlockFetch of the lab peer
 ADOPT = 100  # blocks that the target adopts on the first connection before the reset
 PING = 5.0  # seconds between the KeepAlive pings of the lab peer on each connection
-HOLD = 3  # seconds that stock replies wait, below the 10 s ChainSync reply limit of both targets
-DONE = {CHAIN_SYNC: 7, BLOCK_FETCH: 1, TX_SUBMISSION: 4}  # the MsgDone of each hot protocol
-FIRST = {CHAIN_SYNC: 4, TX_SUBMISSION: 6}  # the first message of each session that has one
 
 
 def bound(port):
@@ -93,10 +90,7 @@ class Connection:
         self.intersections = []  # stock MsgIntersectFound points for the target
         self.hold_blocks_after = None  # stock blocks, then the BlockFetch replies stay here
         self.held = None  # stock ChainSync and BlockFetch replies that wait here
-        self.due_replies = collections.Counter()  # mini-protocol: requests of the target without reply
-        self.blocking = False  # a blocking MsgRequestTxIds without its reply
-        self.ended = set()  # the hot mini-protocols that the target ended
-        self.passed = duplex.Stream('the replies to the target', None)  # decodes what the target got
+        self.sessions = duplex.Sessions(name)  # the hot protocols of the target as the stock node sees them
         self.chain_sync = bytearray()  # stock ChainSync replies that wait for their end
         self.target = duplex.Stream(name, lab.dial(port))
         data = [lab.magic, initiator_only, 0, False]
@@ -170,26 +164,9 @@ class Connection:
                     f'{self.name}: the target sent {label} message {message[0]} with the initiator bit'
                 if protocol == TX_SUBMISSION and not self.requests[TX_SUBMISSION, 6]:
                     assert message == [6], f'{self.name}: TxSubmission2 began with {message}, not MsgInit'
-                if protocol in DONE:
-                    self.follow(protocol, message[0])
+                self.sessions.request(protocol, message[0])
                 self.requests[protocol, message[0]] += 1
             self.upstream().sock.sendall(sdu)
-
-    def follow(self, protocol, tag):
-        """The state of the target's hot protocols as the stock node sees them: MsgDone only with no
-        reply due, and a new session after it."""
-        label = NAMES[protocol]
-        if protocol in self.ended:
-            assert tag == FIRST.get(protocol, tag), f'{self.name}: {label} message {tag} after MsgDone'
-            self.ended.discard(protocol)
-        if tag == DONE[protocol]:
-            assert self.blocking if protocol == TX_SUBMISSION else not self.due_replies[protocol], \
-                f'{self.name}: the target ended {label} with {self.due_replies[protocol]} replies due'
-            self.ended.add(protocol)
-        elif protocol != TX_SUBMISSION:
-            self.due_replies[protocol] += 1
-        elif tag in (1, 3):
-            self.blocking = False
 
     def from_stock(self):
         for mode, protocol, sdu in self.stock.read():
@@ -222,27 +199,16 @@ class Connection:
         """Pass on the stock ChainSync replies. A stock target reads the real time and
         disconnects on the MsgAwaitReply of an old chain (tests/relay.py), so for it pass them on
         message by message and keep that one. The frozen chain sends nothing after it."""
-        self.chain_sync += sdu[8:]
-        while self.chain_sync:
-            try:
-                message, end = peers.decode(self.chain_sync)
-            except peers.Truncated:
-                break
+        for message, reply in duplex.chain_sync_replies(self.chain_sync, sdu):
             if message[0] == 5:  # MsgIntersectFound
                 self.intersections.append(message[1])
             if self.lab.hold_await and message[0] != 1:
-                header = struct.pack('>IHH', 0, 0x8000 | CHAIN_SYNC, end)
-                self.pass_on(CHAIN_SYNC, header + self.chain_sync[:end])
-            del self.chain_sync[:end]
+                self.pass_on(CHAIN_SYNC, reply)
         if not self.lab.hold_await:
             self.pass_on(CHAIN_SYNC, sdu)
 
     def pass_on(self, protocol, sdu):
-        for message in self.passed.messages(1, protocol, sdu):
-            if protocol == CHAIN_SYNC and message[0] != 1 or protocol == BLOCK_FETCH and message[0] in (3, 5):
-                self.due_replies[protocol] -= 1  # MsgAwaitReply does not answer a request
-            elif protocol == TX_SUBMISSION and message[0] == 0:
-                self.blocking = message[1]
+        self.sessions.reply(protocol, sdu)
         self.lab.note(self.name, 'stock', 1, protocol, sdu)
         self.target.sock.sendall(sdu)
 
@@ -440,17 +406,18 @@ def demote_and_promote(lab, args, process, info, chain, root, topology, target):
     hot valency 1 again, it starts them anew on the same connection."""
     name = info['profile']
     root.held = []
-    lab.pump(lambda: root.due_replies[BLOCK_FETCH], 'BlockFetch range of the target without its reply', process)
+    due_replies = root.sessions.due
+    lab.pump(lambda: due_replies[BLOCK_FETCH], 'BlockFetch range of the target without its reply', process)
     local_root(topology, name, True, hot=0)
     process.send_signal(signal.SIGHUP)
     lab.quiet(HOLD, process)
-    due = dict(root.due_replies)
-    assert due.get(BLOCK_FETCH) and BLOCK_FETCH not in root.ended
+    due = dict(due_replies)
+    assert due.get(BLOCK_FETCH) and BLOCK_FETCH not in root.sessions.ended
     root.fetch(chain[:SAMPLE], process)
     intersects, inits = root.requests[CHAIN_SYNC, 4], root.requests[TX_SUBMISSION, 6]
     root.release()
     started = time.monotonic()
-    lab.pump(lambda: root.ended == set(DONE), 'MsgDone of ChainSync, BlockFetch and TxSubmission2', process)
+    lab.pump(lambda: root.sessions.ended == set(DONE), 'MsgDone of ChainSync, BlockFetch and TxSubmission2', process)
     drained = time.monotonic() - started
 
     hot = lambda: [root.requests[key] for key in sorted(root.requests) if key[0] in DONE]

@@ -1,6 +1,6 @@
 # Marrow implementation roadmap
 
-**Current stage: M1 and the first M2 integration.** M0 passed on Linux x86-64. The remaining milestones are requirements, not results. A milestone passes on evidence from a named revision, not on the number of completed tasks.
+**Current stage: M3, ledger replay.** M0, M1 and the M2 follower checks passed on Linux x86-64. Later milestones are requirements, not results. A milestone passes on evidence from a named revision, not on the number of completed tasks.
 
 The first useful demo is a restartable Vector testnet follower. The first release is a six-network relay. Do not put a follower in a relay pool.
 
@@ -27,13 +27,30 @@ M0 and M1 can share fixtures. Start the reference runs as soon as the profiles a
 | Proof | Observed result | Limit |
 | --- | --- | --- |
 | Native build | Blood 0.0.26, Clang 18.1.3, Rust 1.95.0, Go 1.27.5 and RocksDB 8.9.1 | Requires the tested Linux ABI. No release binary yet. |
-| Network identity | The four reference CLI versions agree on all 24 genesis hashes. The profile harness accepts 18 cases and refuses 51. | The harness supplies the observed digests. This does not certify live network behavior. |
-| Headers | Real Babbage and Conway headers pass. The harness checks 44 cases. TPraos tests also cover the first Shelley and Alonzo headers on both Vector networks. | Requires an independently computed ledger view. It does not prove leader eligibility. |
-| Scripts | 49 cases on 19 scripts match: 27 node-recorded results, 17 derived cases and 5 interface checks. | Protocol 11 only. Cancellation is cooperative. The evaluator uses a Go runtime. |
+| Network identity | The four reference CLI versions agree on all 24 genesis hashes. The profile harness accepts 18 cases and refuses 55. The loader passes 207 cases on the six pinned networks. | A profile identifies a chain, not a peer's actual history. |
+| Headers | The harness passes 60 checks. TPraos tests cover the first Shelley and Alonzo headers on both Vector networks. | Signature verification alone cannot establish the right to produce a block. |
+| Scripts | 53 evaluations and 55 admission checks on 50 scripts match: 47 node-recorded cases, 51 derived and 10 interface checks. | Cancellation is cooperative. The evaluator uses a Go runtime. |
 | Sockets | TCP and Unix peers make progress under backpressure. The process drains or closes blocked connections at the configured deadline and rebinds both endpoints. | The reactor proof uses a frame echo service, not a complete peer. |
-| Storage | All 13 checks pass, including 37 interruption points during a branch switch, 44 during database creation, a failed sync and a full filesystem. | Process termination is not power loss. Block bytes are in the database, not separate segments. |
+| Storage | The store passes 37 interruption points during a branch switch and 44 during creation. It recovers after a failed sync and a full filesystem. | Process termination is not power loss. Deletion of the live write-ahead log can lose the last commits. |
 
 The checks are feasibility evidence. They do not establish production safety, a full historical replay or a speed advantage.
+
+### Protocol and history results
+
+`make m1` checks the network codecs and the [recordings of stock releases](fixtures/offers). The follower and immutable importer use the same checks for chain links and body commitments. The private peer tests compare each byte with the original immutable history, then restart twice. The Vector tests also interrupt a block, withdraw an announced header and refuse an unavailable range.
+
+| Profile | Stock peer | Peer version | Last slot checked | Blocks compared |
+| --- | --- | ---: | ---: | ---: |
+| Vector testnet | 10.5.3 | 14 | 64,796 | 48,385 |
+| Vector mainnet | 10.5.3 | 14 | 107,996 | 66,145 |
+| Prime testnet | 10.1.4 | 14 | 43,189 | 2,165 |
+| Prime mainnet | 10.1.4 | 14 | 16,459,203 | 20,214 |
+| Cardano preprod | 11.2.4 | 15 | 107,980 | 1,126 |
+| Cardano mainnet | 11.2.4 | 15 | 43,199 | 43,177 |
+
+The Vector testnet configuration comes from 10.4.1. Its recording uses that release. The history test uses 10.5.3. A separate Dingo 0.103.3 peer serves the first 21,417 Vector testnet blocks over version 15. Each byte matches. These tests establish interoperability at the given points, not relay parity.
+
+The independent ledger run also reaches these six networks. All 150 unspent outputs at Vector testnet slot 2,915,999 match the reference, including seven inline datums and twelve Plutus V2 reference scripts. The first Cardano mainnet run covers only Byron. The reference CLI cannot return a Byron UTxO set. The full-chain M3 gate remains open.
 
 ## First work queue
 

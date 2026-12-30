@@ -265,6 +265,9 @@ def exercise(args, work):
             print(f'{name}: network sync counters {sync}', flush=True)
         if info['node'].startswith('cardano-node'):
             compare_local(sock, info, version)
+        if args.spent:
+            subprocess.run([sys.executable, ROOT / 'fixtures/earlyreply/capture.py',
+                            '--compare', sock], check=True, timeout=180)
         if args.downstream:
             source = Path(os.environ['REFERENCE_CLI']).with_name('cardano-node')
             only = work / 'only-relay.json'
@@ -335,6 +338,8 @@ if __name__ == '__main__':
     parser.add_argument('--timeout', type=int, default=120)
     parser.add_argument('--downstream', action='store_true')
     parser.add_argument('--clients', action='store_true')
+    parser.add_argument('--spent', action='store_true',
+                        help='compare historical spent transaction errors at the recorded tip')
     parser.add_argument('--client-report', help='write the client check results as JSON')
     parser.add_argument('--recovery-health', action='store_true',
                         help='check startup HTTP probes in serve mode on a long prefix')

@@ -1,0 +1,297 @@
+namespace store
+
+priv fn text(value: Option<Vec<u8>>) -> str {
+    if value is .Some(bytes) { std.text.from_utf8_lossy(bytes) } else { "<none>" }
+}
+
+priv fn render(entries: Vec<Entry>) -> str {
+    let out = ""
+    for entry in entries { out.push("${std.enc.hex_str(entry.key)}=${std.text.from_utf8_lossy(entry.value)} ") }
+    out
+}
+
+/// The whole pinned state, read in pages of `limit`.
+priv fn pages(pin: Pin, db: Store, limit: u64) -> str needs { Native } fails { Error } {
+    let out = ""
+    let from: Vec<u8> = []
+    loop {
+        let page = pin.scan(db, from, limit)?
+        if page.is_empty() { break }
+        assert page.len() <= limit
+        from = page[page.len() - 1].key.clone()
+        from.push(0)
+        out.push(render(page))
+    }
+    out
+}
+
+priv fn scanned(pin: Pin, db: Store) -> str needs { Native } {
+    try { render(pin.scan(db, "", 100)?) } catch { e => e.describe() }
+}
+
+priv fn read(pin: Pin, db: Store, key: str) -> str needs { Native } {
+    try { text(pin.get(db, std.bytes.of_str(key))?) } catch { e => e.describe() }
+}
+
+priv fn pin_error(mut db: Store, height: u64) -> str needs { Native } {
+    try {
+        let pin = db.pin(height)?
+        db.unpin(move pin)
+        "pinned"
+    } catch {
+        e => e.describe()
+    }
+}
+
+/// The hex of a text key.
+priv fn hex(key: str) -> str { std.enc.hex_str(std.bytes.of_str(key)) }
+
+priv const GONE_PIN: str = "the snapshot is released or expired"
+
+test "a pin shows the state after its height, on the branch it was taken on" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("pin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open(dir.join("db")?, lab(8), true)?
+        defer db.close()
+        let first = made("P1", "", 1, [put("a", "1"), put("b", "1"), put("gone", "1")])
+        // Two writes of one key, a create and spend, and a delete of an older key.
+        let second = made("P2", "P1", 2, [put("a", "2"), put("a", "3"), put("tmp", "x"), del("tmp"), del("gone"), put("new", "n")])
+        let third = made("P3", "P2", 3, [put("a", "4"), put("gone", "back"), del("b")])
+        db.commit(.Origin, .Origin, [first, second, third])?
+        let zero = db.pin(0)?
+        let one = db.pin(1)?
+        let two = db.pin(2)?
+        let head = db.pin(3)?
+        // Switch to another branch above block 1, then move on.
+        db.commit(at("P3", 3), at("P1", 1), [made("Q2", "P1", 2, [put("a", "q"), del("gone")])])?
+        db.commit(at("Q2", 2), at("Q2", 2), [made("Q3", "Q2", 3, [put("tmp", "t")])])?
+
+        assert zero.tip() == wire.Tip { point: .Origin, number: 0 }
+        assert scanned(zero, db) == "" && read(zero, db, "a") == "<none>"
+        assert one.tip() == wire.Tip { point: at("P1", 1), number: 1 }
+        assert scanned(one, db) == "${hex("a")}=1 ${hex("b")}=1 ${hex("gone")}=1 "
+        assert read(one, db, "a") == "1" && read(one, db, "tmp") == "<none>" && read(one, db, "new") == "<none>"
+        assert scanned(two, db) == "${hex("a")}=3 ${hex("b")}=1 ${hex("new")}=n "
+        assert read(two, db, "gone") == "<none>" && read(two, db, "tmp") == "<none>"
+        assert head.tip() == wire.Tip { point: at("P3", 3), number: 3 }
+        assert scanned(head, db) == "${hex("a")}=4 ${hex("gone")}=back ${hex("new")}=n "
+        // The lower bound is inclusive; a bound between keys starts at the next one.
+        assert render(two.scan(db, std.bytes.of_str("b"), 1)?) == "${hex("b")}=1 "
+        assert render(two.scan(db, std.bytes.of_str("bb"), 5)?) == "${hex("new")}=n "
+        assert render(head.scan(db, std.bytes.of_str("gone"), 5)?) == "${hex("gone")}=back ${hex("new")}=n "
+        assert two.scan(db, std.bytes.of_str("z"), 5)?.is_empty() && two.scan(db, "", 0)?.is_empty()
+        assert value(db, "a")? == "q"
+        db.unpin(move zero)
+        db.unpin(move one)
+        db.unpin(move two)
+        db.unpin(move head)
+    }
+}
+
+test "pins stay within the retained window and the limits" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("pin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open(dir.join("db")?, lab(2), true, .{ count: 2 })?
+        defer db.close()
+        extend(mut db, "A", "", 1, 4)?
+        assert db.immutable_height() == 2
+        assert pin_error(mut db, 1) == "rollback point is beyond the rollback window"
+        assert pin_error(mut db, 5) == "rollback point is not on the stored chain"
+        let low = db.pin(2)?
+        let high = db.pin(4)?
+        assert pin_error(mut db, 3) == "too many live snapshots"
+        assert db.take_snapshot_error() == "too many live snapshots"
+        assert read(low, db, "last") == "A2" && read(high, db, "last") == "A4"
+        // Released pins are gone, and their place is free again.
+        db.unpin(move high)
+        assert pin_error(mut db, 3) == "pinned"
+        // The immutable height passing a pin leaves it readable.
+        extend(mut db, "A", "A4", 5, 7)?
+        assert db.immutable_height() == 5 && read(low, db, "last") == "A2"
+        db.unpin(move low)
+    }
+}
+
+test "a pin expires by size or age, and never shows another state" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("pin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        let large = made("B1", "", 1, [put("big", std.text.repeat("x", 3000))])
+        {
+            let db = open(path, lab(8), true, .{ bytes: 2000 })?
+            defer db.close()
+            db.commit(.Origin, .Origin, [large])?
+            extend(mut db, "B", "B1", 2, 2)?
+            // Its overlay is larger than the byte bound.
+            db.commit(at("B2", 2), at("B2", 2), [made("B3", "B2", 3, [del("big")])])?
+            assert pin_error(mut db, 2) == "too many live snapshots"
+            let small = db.pin(3)?
+            assert read(small, db, "last") == "B2"
+            let huge = made("B4", "B3", 4, [put("last", "B4")])
+            huge.bytes = Vec.filled(4000, 0u8)
+            db.commit(at("B3", 3), at("B3", 3), [huge])?
+            assert read(small, db, "last") == GONE_PIN
+            db.unpin(move small)
+        }
+        let db = open(path, lab(8), false, .{ count: 1, lease_ms: 0 })?
+        defer db.close()
+        let aged = db.pin(4)?
+        assert read(aged, db, "last") == GONE_PIN && scanned(aged, db) == GONE_PIN
+        // An expired pin does not hold a place.
+        let next = db.pin(4)?
+        db.unpin(move aged)
+        db.unpin(move next)
+    }
+}
+
+test "a pin belongs to one opening of one store" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("pin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        let old = pinned_then_closed(path)?
+        let db = open(path, lab(8), false)?
+        defer db.close()
+        let fresh = db.pin(1)?
+        assert read(old, db, "last") == GONE_PIN && read(fresh, db, "last") == "A1"
+        db.unpin(move old)
+        assert read(fresh, db, "last") == "A1"
+        db.unpin(move fresh)
+    }
+}
+
+priv fn pinned_then_closed(path: str) -> Pin needs { Native, std.sys.Fs } fails { Error } {
+    let db = open(path, lab(8), true)?
+    defer db.close()
+    extend(mut db, "A", "", 1, 1)?
+    db.pin(1)?
+}
+
+priv fn Store.take_snapshot_error(mut s: Store) -> str needs { Native } {
+    try {
+        let _ = s.snapshot()?
+        "taken"
+    } catch {
+        e => e.describe()
+    }
+}
+
+// The model test: random blocks and branch switches, every retained height read back.
+
+priv struct Op {
+    key: u64
+    value: Option<str>
+}
+
+/// The keys in byte order; the third ends in a zero byte, so it follows its own prefix.
+priv fn model_key(i: u64) -> Vec<u8> {
+    let keys: Vec<str> = ["", "a", "a", "aa", "ab", "b", "ba", "z"]
+    let key = std.bytes.of_str(keys[i])
+    if i == 2 { key.push(0) }
+    key
+}
+
+priv const KEYS: u64 = 8
+
+priv fn expected(chain: Vec<Vec<Op>>, height: u64) -> str {
+    let state = std.BTreeMap.new<Vec<u8>, str>()
+    for i in 0..height {
+        for op in chain[i] {
+            match op.value {
+                .Some(value) => state.insert(model_key(op.key), value.clone()),
+                .None => { let _ = state.remove(model_key(op.key)) },
+            }
+        }
+    }
+    let out = ""
+    for (key, value) in state.entries_cloned() { out.push("${std.enc.hex_str(key)}=$value ") }
+    out
+}
+
+priv fn roll(mut seed: u64, bound: u64) -> u64 {
+    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (seed >> 33) % bound
+}
+
+priv fn check_pin(pin: Pin, db: Store, chain: Vec<Vec<Op>>, height: u64, limit: u64) needs { Native } fails { Error } {
+    let state = expected(chain, height)
+    assert pages(pin, db, limit)? == state
+    let found = ""
+    for i in 0..KEYS {
+        if pin.get(db, model_key(i))? is .Some(value) {
+            found.push("${std.enc.hex_str(model_key(i))}=${std.text.from_utf8_lossy(value)} ")
+        }
+    }
+    assert found == state
+}
+
+test "every retained height reads as the model, through random blocks and switches" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("pin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open(dir.join("db")?, lab(5), true, .{ count: 64 })?
+        defer db.close()
+        let seed: u64 = 7
+        let chain: Vec<Vec<Op>> = []
+        let names: Vec<str> = []
+        let held: Vec<(Pin, str)> = []
+        let serial: u64 = 0
+        let switches: u64 = 0
+        for step in 0..80 {
+            let height = db.height()
+            let target = if height > 0 && roll(mut seed, 3) == 0 {
+                db.immutable_height() + roll(mut seed, height - db.immutable_height() + 1)
+            } else {
+                height
+            }
+            if target < height { switches += 1 }
+            chain.truncate(target)
+            names.truncate(target)
+            let blocks: Vec<Block> = []
+            for _ in 0..1 + roll(mut seed, 3) {
+                serial += 1
+                let name = "N$serial"
+                let ops: Vec<Op> = []
+                let writes: Vec<Write> = []
+                for n in 0..roll(mut seed, 5) {
+                    let key = roll(mut seed, KEYS)
+                    if roll(mut seed, 3) == 0 {
+                        ops.push(Op { key, value: .None })
+                        writes.push(.Delete { key: model_key(key) })
+                    } else {
+                        let value = "$serial.$n"
+                        ops.push(Op { key, value: .Some(value.clone()) })
+                        writes.push(.Put { key: model_key(key), value: std.bytes.of_str(value) })
+                    }
+                }
+                let parent = if names.is_empty() { "" } else { names[names.len() - 1].clone() }
+                blocks.push(made(name, parent, chain.len() + 1, move writes))
+                chain.push(ops)
+                names.push(name)
+            }
+            let base = db.tip().point
+            let back = if target == 0 { wire.Point.Origin } else { at(names[target - 1], target) }
+            db.commit(base, back, blocks)?
+
+            for h in db.immutable_height()..=db.height() {
+                let pin = db.pin(h)?
+                check_pin(pin, db, chain, h, 1 + roll(mut seed, 4))?
+                db.unpin(move pin)
+            }
+            // Pins taken earlier still show their own branch.
+            for entry in held { assert pages(entry.0, db, 3)? == entry.1 }
+            if roll(mut seed, 4) == 0 {
+                let h = db.immutable_height() + roll(mut seed, db.height() - db.immutable_height() + 1)
+                held.push((db.pin(h)?, expected(chain, h)))
+            }
+            if held.len() > 6 {
+                let (pin, _) = held.swap_remove(roll(mut seed, held.len()))?
+                db.unpin(move pin)
+            }
+        }
+        assert switches > 10 && held.len() > 0
+    }
+}

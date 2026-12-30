@@ -1,0 +1,127 @@
+namespace store
+
+// A pin is a snapshot of the current state plus the values that the blocks above the pinned
+// height replaced, taken from their undo records. It shows the ledger state at that height.
+
+/// A state entry as it was at a pinned height: `old` is `.None` when it did not exist.
+priv struct Past {
+    // As stored, with the kind prefix.
+    key: Vec<u8>
+    // The block height and the position in its undo record.
+    order: u64
+    old: Option<Vec<u8>>
+}
+
+/// A read view of the ledger state at one height of the retained window. It keeps showing that
+/// height of that branch, whatever is committed or rolled back later, until it is released or
+/// expires under [[SnapshotLimits]]. A read then fails `SnapshotGone`; it never shows another
+/// state.
+pub struct Pin {
+    priv view: Snapshot
+    priv tip: wire.Tip
+}
+
+/// Pins the ledger state after the first `height` blocks, at or above the immutable height.
+pub fn Store.pin(mut s: Store, height: u64) -> Pin needs { Native } fails { Error } {
+    if height < s.immutable { fail .BeyondRollback }
+    if height > s.height { fail .UnknownPoint }
+    // The store is borrowed exclusively, so these reads and the snapshot see one state.
+    let tip = tip_at(s.db, s.read, height)?
+    let (past, held) = past_above(s, height)?
+    let view = register(mut s, past, held)?
+    Pin { view, tip }
+}
+
+pub fn Store.unpin(mut s: Store, move pin: Pin) needs { Native } { s.release(pin.view) }
+
+pub fn Pin.tip(p: Pin) -> wire.Tip { p.tip }
+
+/// The value of the ledger state entry `key` at the pinned height.
+pub fn Pin.get(p: Pin, db: Store, key: [u8]) -> Option<Vec<u8>> needs { Native } fails { Error } {
+    let full = prefixed_key(KIND_STATE, key)
+    if live(db, p.view) is .Some(slot) && db.views[slot] is .Some(pinned) {
+        let at = std.slice.partition_point(pinned.past, { entry => std.bytes.cmp(entry.key, full) is .Less })
+        if at < pinned.past.len() && std.bytes.eq(pinned.past[at].key, full) { return pinned.past[at].old.clone() }
+        return db_get(db.db, pinned.read, full)?
+    }
+    fail .SnapshotGone
+}
+
+/// Ledger state entries at the pinned height with keys at or after `from`, in byte order, at
+/// most `limit`. Continue a page with the last key followed by a zero byte.
+pub fn Pin.scan(p: Pin, db: Store, from: [u8], limit: u64) -> Vec<Entry> needs { Native } fails { Error } {
+    if live(db, p.view) is .Some(slot) && db.views[slot] is .Some(pinned) {
+        return merged(db.db, pinned.read, pinned.past, prefixed_key(KIND_STATE, from), limit)?
+    }
+    fail .SnapshotGone
+}
+
+/// The snapshot's state entries from `from`, with those of `past` in place of the newer ones.
+priv fn merged(db: DbRef, read: ReadRef, past: [Past], from: Vec<u8>, limit: u64) -> Vec<Entry>
+    needs { Native } fails { Error } {
+    let at = std.slice.partition_point(past, { entry => std.bytes.cmp(entry.key, from) is .Less })
+    let iter = Native.iter_create(db, read)
+    defer Native.iter_destroy(iter)
+    Native.iter_seek(iter, from)
+    let stored = state_key_at(iter)
+    let out: Vec<Entry> = []
+    while out.len() < limit {
+        let order: std.Ordering = if at == past.len() {
+            if stored.is_none() { break }
+            .Greater
+        } else if stored is .Some(key) {
+            std.bytes.cmp(past[at].key, key)
+        } else {
+            .Less
+        }
+        if order is .Greater {
+            if stored is .Some(key) { out.push(Entry { key: key[1..].to_vec(), value: iter_value(iter) }) }
+        } else {
+            if past[at].old is .Some(value) {
+                out.push(Entry { key: past[at].key.view_of()[1..].to_vec(), value: value.clone() })
+            }
+            at += 1
+        }
+        if order is .Greater || order is .Equal {
+            Native.iter_next(iter)
+            stored = state_key_at(iter)
+        }
+    }
+    let error: u64 = 0
+    Native.iter_error(iter, mut error)
+    check(error, "scan")?
+    out
+}
+
+/// The key at the iterator, `.None` past the ledger state entries.
+priv fn state_key_at(iter: IterRef) -> Option<Vec<u8>> needs { Native } {
+    if Native.iter_valid(iter) == 0 { return .None }
+    let key = iter_key(iter)
+    if key.is_empty() || key[0] != KIND_STATE { return .None }
+    .Some(key)
+}
+
+/// The entries that the blocks above `height` changed, as they were at `height`, sorted by key,
+/// and their size.
+priv fn past_above(s: Store, height: u64) -> (Vec<Past>, u64) needs { Native } fails { Error } {
+    let past: Vec<Past> = []
+    for at in height + 1..=s.height {
+        let .Some(record) = db_get(s.db, s.read, height_key(KIND_UNDO, at))? else {
+            fail corrupt("undo record is missing")
+        }
+        let entries = decode_undo(record)?
+        while entries.try_pop() is .Some(entry) {
+            let Undo { key, old } = move entry
+            past.push(Past { key, order: (at << 32) | entries.len(), old })
+        }
+    }
+    // Per key, the lowest block that changed it, at its first change, holds the old value.
+    std.slice.sort_unstable_by(mut past, { a, b => std.bytes.cmp(a.key, b.key).then(a.order.cmp(b.order)) })
+    past.dedup_by({ a, b => std.bytes.eq(a.key, b.key) })
+    let held: u64 = 0
+    for entry in past {
+        held += 64 + entry.key.len()
+        if entry.old is .Some(value) { held += value.len() }
+    }
+    (past, held)
+}

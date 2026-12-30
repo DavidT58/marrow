@@ -1,0 +1,241 @@
+namespace bfreplay
+
+// The first eight stored blocks of Vector mainnet, of `chainstore`: the boundary block of epoch 0
+// (number 0), then blocks 1 to 7. The ledger starts from the genesis files of the vector-mainnet
+// profile (`make fetch`).
+
+priv fn prefix() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("pkg/chainstore/testdata/vector-mainnet-prefix.blocks")?
+    let d = cbor.Decoder.standard(data)?
+    let chain: Vec<Vec<u8>> = []
+    while d.at() < data.len() {
+        let start = d.at()
+        d.skip(data)?
+        chain.push(data[start..d.at()].to_vec())
+    }
+    chain
+}
+
+priv fn vector() -> (genesis.Launch, profiles.Profile)
+    needs { std.sys.Fs, std.sys.Env, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, headers.NativeFault } {
+    let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let launch = genesis.load(manifest, "$cache/profiles/vector-mainnet/configuration.yaml", .Some("vector-mainnet"))?
+    let profile = manifest.profiles[launch.profile].clone()
+    (launch, profile)
+}
+
+priv fn database(path: str, window: u64) -> store.Store needs { std.sys.Fs, store.Native } fails { store.Error } {
+    store.open(path, store.Identity {
+        network: "replay/vector-mainnet", magic: 764824073, genesis: [[0x52; 32]], rollback_window: window,
+    }, true)?
+}
+
+/// Replaces the blocks of `db` above `height` with `chain`, without index records.
+priv fn put(mut db: store.Store, launch: genesis.Launch, height: u64, chain: [Vec<u8>])
+    needs { store.Native, headers.Native } fails { store.Error, cbor.Error, headers.NativeFault } {
+    let fork = db.point_at(height)? ?? .Origin
+    let records: Vec<store.Block> = []
+    for raw in chain {
+        let info = blocks.inspect(raw, launch.parameters.byron.per_epoch)?
+        let header = info.header
+        records.push(store.Block {
+            slot: header.slot, number: header.number,
+            hash: headers.header_hash(header.kind, raw[info.start..info.end])?,
+            parent: header.previous ?? [0; 32], bytes: raw.clone(), writes: [],
+        })
+    }
+    let _ = db.commit(db.tip().point, fork, records)?
+}
+
+/// A boundary block of epoch 1 (number 1) after the block `parent`. Boundary blocks are unsigned
+/// and their body proof is unchecked, so a changed one is another valid block.
+priv fn next_boundary(boundary: [u8], parent: wire.Point) -> Vec<u8> {
+    let block = boundary.to_vec()
+    if parent is .At { hash, .. } {
+        for i in 0..32u64 { block[11 + i] = hash[i] }
+    }
+    block[78] = 1
+    block[80] = 1
+    block
+}
+
+/// The turns until the source stands after the stored block at `height`, 0 if it does not
+/// within 100.
+priv fn reach(mut s: Source, db: store.Store, height: u64) -> u64
+    needs { store.Native, headers.Native, plutus.Native } fails { store.Error, apitypes.Error } {
+    let expected = db.point_at(height)? ?? .Origin
+    let raw = db.block_at(height)? ?? []
+    for turn in 1..=100u64 {
+        if s.prepare(db, height, expected, raw)? { return turn }
+    }
+    0
+}
+
+/// Whether the source shows the ledger and the change right after the block at `height`.
+priv fn after(s: Source, db: store.Store, height: u64) -> bool needs { store.Native } fails { store.Error } {
+    let expected = db.point_at(height)? ?? .Origin
+    if s.state().height != height || s.state().point().point != expected { return false }
+    let .Some(change) = s.change() else { return false }
+    expected == wire.Point.At { slot: change.block.header.slot, hash: change.hash }
+}
+
+priv fn digest(data: [u8]) -> [u8; 32] needs { headers.Native } fails { headers.NativeFault } {
+    let hash: [u8; 32] = [0; 32]
+    headers.blake2b(data, mut hash)?
+    hash
+}
+
+/// Saves the checkpoint of `state` as the relay writes it: the checksum of the rest, the digest
+/// of the blocks up to it, then the ledger. `damage` changes that digest.
+priv fn checkpoint_of(mut db: store.Store, state: ledger.State, damage: bool)
+    needs { store.Native, headers.Native } fails { store.Error, headers.NativeFault, ledger.Error } {
+    let prefix: [u8; 32] = [0; 32]
+    for height in 1..=state.height {
+        let tip = db.tip_at_height(height)?
+        let .At { slot, hash } = tip.point else { continue }
+        let body = digest(db.block_at(height)? ?? [])?
+        let row: [u8; 112] = [0; 112]
+        for i in 0..32u64 {
+            row[i] = prefix[i]
+            row[32 + i] = hash[i]
+            row[64 + i] = body[i]
+        }
+        std.bytes.store_u64_be_slice(mut row, 96, slot)
+        std.bytes.store_u64_be_slice(mut row, 104, tip.number)
+        prefix = digest(row)?
+    }
+    if damage { prefix[0] ^= 1 }
+    let w = checkpoint.Writer.new()
+    w.fixed([0; 32])
+    w.fixed(prefix)
+    state.save_resume(mut w)?
+    let data = w.finish()
+    let check = digest(data.view_of()[32..])?
+    for i in 0..32u64 { data[i] = check[i] }
+    let pending = db.begin_checkpoint(state.height, state.point(), move data)?
+    while !pending.advance(mut db)? {}
+}
+
+/// Whether preparing the block at `height` fails as an internal error before it is ready.
+priv fn refused(mut s: Source, db: store.Store, height: u64, raw: [u8]) -> bool
+    needs { store.Native, headers.Native, plutus.Native } fails { store.Error } {
+    let expected = db.point_at(height)? ?? .Origin
+    for _ in 0..100u64 {
+        let turn = try s.prepare(db, height, expected, raw)
+        if turn is .Err(.Internal { .. }) { return true }
+        if !(turn is .Ok(false)) { break }
+    }
+    false
+}
+
+test "the ledger after each stored block is ready in bounded turns" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfreplay")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = prefix()?
+        let (launch, profile) = vector()?
+        let db = database(dir.join("db")?, 10)?
+        defer db.close()
+        put(mut db, launch, 0, chain)?
+        let s = Source.new(launch, profile, [3; 16])?
+        assert !s.current(db) && s.change().is_none()
+        for height in 1..=8u64 { assert reach(mut s, db, height)? == 1 && after(s, db, height)? }
+        assert s.current(db)
+
+        let other = Source.new(launch, profile, [4; 16])?
+        other.turn = 3
+        assert reach(mut other, db, 8)? == 3 && after(other, db, 8)? && other.current(db)
+        assert other.state().selection() == s.state().selection() && other.state().coins.total() == s.state().coins.total()
+        // A retry, after the history refused to commit, is ready at once.
+        assert reach(mut other, db, 8)? == 1 && after(other, db, 8)?
+    }
+}
+
+test "a switch across the source takes back the abandoned blocks and stale requests get nothing" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfreplay")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = prefix()?
+        let (launch, profile) = vector()?
+        let db = database(dir.join("db")?, 10)?
+        defer db.close()
+        put(mut db, launch, 0, chain[0..3])?
+        let s = Source.new(launch, profile, [3; 16])?
+        assert reach(mut s, db, 3)? == 1
+        let old = db.point_at(3)? ?? .Origin
+
+        let other = next_boundary(chain[0], db.point_at(2)? ?? .Origin)
+        put(mut db, launch, 2, [other])?
+        assert !s.prepare(db, 3, old, chain[2])? && s.state().point().point == old
+        assert reach(mut s, db, 3)? == 1 && after(s, db, 3)?
+
+        put(mut db, launch, 2, chain[2..8])?
+        assert reach(mut s, db, 5)? == 1 && after(s, db, 5)?
+        // The history lags behind the source: the journals take it back.
+        assert reach(mut s, db, 2)? == 1 && after(s, db, 2)?
+
+        // A switch while the source is still catching up.
+        s.turn = 3
+        let far = db.point_at(8)? ?? .Origin
+        assert !s.prepare(db, 8, far, chain[7])? && s.state().height == 5
+        put(mut db, launch, 2, [next_boundary(chain[0], db.point_at(2)? ?? .Origin)])?
+        assert !s.prepare(db, 8, far, chain[7])?
+        assert reach(mut s, db, 3)? == 1 && after(s, db, 3)?
+    }
+}
+
+test "a height that the journals do not reach is replayed from origin" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfreplay")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // A window of three block numbers: blocks up to height 5 are immutable.
+        let (launch, profile) = vector()?
+        let db = database(dir.join("db")?, 3)?
+        defer db.close()
+        put(mut db, launch, 0, prefix()?)?
+        let s = Source.new(launch, profile, [3; 16])?
+        assert reach(mut s, db, 8)? == 1 && db.immutable_height() == 5
+        assert reach(mut s, db, 5)? == 1 && after(s, db, 5)?
+        assert reach(mut s, db, 1)? == 1 && after(s, db, 1)?
+        assert reach(mut s, db, 8)? == 1 && after(s, db, 8)?
+    }
+}
+
+test "far ahead the source starts from the checkpoint of the database after checking it" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfreplay")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = prefix()?
+        let (launch, profile) = vector()?
+        for damage in [false, true] {
+            let db = database(dir.join(if damage { "damaged" } else { "db" })?, 3)?
+            defer db.close()
+            put(mut db, launch, 0, chain[0..3])?
+            let writer = ledger.start(launch, profile, [9; 16])?
+            for i in 0..3u64 { let _ = writer.apply(chain[i])? }
+            checkpoint_of(mut db, writer, damage)?
+            put(mut db, launch, 3, chain[3..8])?
+
+            let s = Source.new(launch, profile, [3; 16])?
+            s.gain = 0
+            if damage {
+                assert refused(mut s, db, 8, chain[7])? && !s.current(db)
+                continue
+            }
+            assert reach(mut s, db, 8)? > 1 && after(s, db, 8)? && s.current(db)
+            let plain = Source.new(launch, profile, [4; 16])?
+            assert reach(mut plain, db, 8)? == 1
+            assert s.state().selection() == plain.state().selection() && s.state().coins.total() == plain.state().coins.total()
+            // At or below the checkpoint only the replay from origin gives the block.
+            assert reach(mut s, db, 3)? == 1 && after(s, db, 3)?
+            // A restore under way is dropped when the history asks for an earlier block.
+            let late = Source.new(launch, profile, [5; 16])?
+            late.gain = 0
+            let tip = db.point_at(8)? ?? .Origin
+            assert !late.prepare(db, 8, tip, chain[7])?
+            assert reach(mut late, db, 2)? == 1 && after(late, db, 2)?
+        }
+    }
+}

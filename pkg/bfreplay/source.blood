@@ -1,0 +1,213 @@
+namespace bfreplay
+
+// One turn replays at most these blocks, and stops early once their bytes pass the second bound,
+// so that the relay keeps serving its peers while the source catches up.
+priv const TURN_BLOCKS: u64 = 256
+priv const TURN_BYTES: u64 = 2 * 1024 * 1024
+// A restore of a checkpoint must save at least these blocks of replay, and a thirty-second of
+// its height: it reads every block up to the checkpoint to check it.
+priv const RESTORE_GAIN: u64 = 1024
+
+/// A ledger of the blocks of the ledger database, apart from the live one. It never holds
+/// pending transactions.
+pub struct Source {
+    priv launch: genesis.Launch
+    priv profile: profiles.Profile
+    priv seed: [u8; 16]
+    priv state: ledger.State
+    // The changes of the newest blocks, oldest first: those that a rollback can still undo, and
+    // always that of the current block.
+    priv journals: std.VecDeque<ledger.Change> = std.VecDeque.new()
+    // The block number of the newest block without a journal.
+    priv base_number: u64 = 0
+    // A checkpoint of the ledger database on its way into `state`.
+    priv loading: Option<Loading> = .None
+    priv turn: u64 = TURN_BLOCKS
+    priv gain: u64 = RESTORE_GAIN
+}
+
+priv struct Loading {
+    recovery: chainstore.Recovery
+    // The height of the checkpoint.
+    height: u64
+}
+
+/// A source at origin. `seed` is local entropy for its maps.
+pub fn Source.new(launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> Source
+    needs { headers.Native } fails { apitypes.Error } {
+    let state = origin(launch, profile, seed)?
+    Source { launch: launch.clone(), profile: profile.clone(), seed, state }
+}
+
+/// One bounded turn towards the ledger right after the block at `height` of `db`, whose bytes are
+/// `raw` and whose point is `expected`. True once [[Source.state]] and [[Source.change]] show
+/// that block; false to call again on a later turn. False also when `db` no longer holds
+/// `expected` at `height`: the request is stale, so ask for a new one. A long way ahead, it
+/// starts from the checkpoint of `db`. Only reads `db`.
+pub fn Source.prepare(mut s: Source, db: store.Store, height: u64, expected: wire.Point, raw: [u8]) -> bool
+    needs { store.Native, headers.Native, plutus.Native } fails { apitypes.Error } {
+    if point_at(db, height)? != .Some(expected) { return false }
+    if !s.load(db, height)? { return false }
+    s.reconcile(db, height)?
+    if s.start_load(db, height)? { return false }
+    let floor = db.immutable_height()
+    let bytes: u64 = 0
+    for _ in 0..s.turn {
+        if s.state.height == height || bytes >= TURN_BYTES { break }
+        let next = s.state.height + 1
+        if next == height {
+            s.apply(raw, expected, floor)?
+        } else {
+            let .Some(point) = point_at(db, next)? else { fail .Internal { reason: "no block at height $next" } }
+            let found = db.block_at(next) catch { e => fail database_failed(e) }
+            let .Some(block) = found else { fail .Internal { reason: "no block at height $next" } }
+            bytes += block.len()
+            s.apply(block, point, floor)?
+        }
+    }
+    s.state.height == height
+}
+
+/// The ledger right after the block of the last [[Source.prepare]] that returned true.
+pub fn Source.state(s: Source) -> view ledger.State from { s } { s.state }
+
+/// The change of that block.
+pub fn Source.change(s: Source) -> Option<view ledger.Change> from { s } {
+    let .Some(change) = s.journals.back() else { return .None }
+    .Some(change)
+}
+
+/// Whether the source stands at the tip of `db`.
+pub fn Source.current(s: Source, db: store.Store) -> bool {
+    s.loading.is_none() && s.state.height == db.height() && s.state.point() == db.tip()
+}
+
+/// Takes one step of a restore that is under way. True when none is left.
+priv fn Source.load(mut s: Source, db: store.Store, height: u64) -> bool
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let .Some(loading) = s.loading.take() else { return true }
+    // A block at or below the checkpoint cannot come after it.
+    if height <= loading.height {
+        s.restart()?
+        return true
+    }
+    let done = loading.recovery.restore(db, mut s.state) catch {
+        // A newer checkpoint took its slot.
+        chainstore.Error.Store { error: .SnapshotGone } => {
+            s.restart()?
+            return false
+        },
+        e => {
+            s.restart()?
+            fail restore_failed(e)
+        },
+    }
+    if !done {
+        s.loading = .Some(move loading)
+        return false
+    }
+    s.base_number = s.state.point().number
+    true
+}
+
+/// Starts to restore the newest checkpoint of `db` below `height` when that saves enough replay.
+/// True when it did.
+priv fn Source.start_load(mut s: Source, db: store.Store, height: u64) -> bool
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    if height <= s.state.height + s.gain { return false }
+    let newest = db.latest_checkpoint() catch { e => fail database_failed(e) }
+    let .Some(found) = newest else { return false }
+    let at = found.height
+    if at >= height || at <= s.state.height + s.gain + at / 32 { return false }
+    s.restart()?
+    let recovery = chainstore.Recovery.new(s.state, s.launch.parameters.security_param) catch {
+        e => fail restore_failed(e)
+    }
+    recovery.use_local(db) catch { e => fail restore_failed(e) }
+    s.loading = .Some(Loading { recovery, height: at })
+    true
+}
+
+/// Takes back the blocks that `db` no longer holds and those above `height`. Starts again from
+/// origin when the journals do not reach that far.
+priv fn Source.reconcile(mut s: Source, db: store.Store, height: u64)
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    // Only above the oldest journal, or at origin, is the state at `height` still within reach.
+    let base = s.state.height - s.journals.len()
+    if base > 0 && height <= base {
+        s.restart()?
+        return
+    }
+    // Both chains are hash linked: a shared block means that every block below it is shared.
+    while s.state.height > height || point_at(db, s.state.height)? != .Some(s.state.point().point) {
+        let .Some(change) = s.journals.pop_back() else {
+            s.restart()?
+            return
+        }
+        s.undo(move change)?
+    }
+}
+
+/// Back to a new ledger at origin.
+priv fn Source.restart(mut s: Source) needs { headers.Native } fails { apitypes.Error } {
+    let state = origin(s.launch, s.profile, s.seed)?
+    s.state = move state
+    s.journals.clear()
+    s.base_number = 0
+}
+
+/// Applies `raw`, the block at the next height, which the database records at `point`.
+priv fn Source.apply(mut s: Source, raw: [u8], point: wire.Point, floor: u64)
+    needs { headers.Native, plutus.Native } fails { apitypes.Error } {
+    let height = s.state.height + 1
+    let change = s.state.apply(raw) catch {
+        headers.NativeFault { call, code } => fail native_failed(call, code),
+        e => fail .Internal { reason: "stored block at height $height does not replay: $e" },
+    }
+    if s.state.point().point != point {
+        s.undo(move change)?
+        fail .Internal { reason: "block at height $height is not at its recorded point" }
+    }
+    s.journals.push_back(move change)
+    s.trim(floor)
+}
+
+priv fn Source.undo(mut s: Source, move change: ledger.Change) fails { apitypes.Error } {
+    s.state.revert(move change) catch { e => fail .Internal { reason: "replay ledger rollback: $e" } }
+}
+
+/// Drops the journals of blocks that can no longer be undone, those at or below `floor` or more
+/// than k block numbers behind the tip. The newest journal stays.
+priv fn Source.trim(mut s: Source, floor: u64) {
+    let tip = s.state.point().number
+    let k = s.launch.parameters.security_param
+    while s.journals.len() > 1 {
+        let base = s.state.height - s.journals.len()
+        let reachable = if base == 0 { tip < k } else { tip <= s.base_number.saturating_add(k) }
+        if base >= floor && reachable { break }
+        let .Some(change) = s.journals.pop_front() else { break }
+        s.base_number = change.block.header.number
+    }
+}
+
+priv fn origin(launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> ledger.State
+    needs { headers.Native } fails { apitypes.Error } {
+    ledger.start(launch, profile, seed) catch {
+        headers.NativeFault { call, code } => fail native_failed(call, code),
+        e => fail .Internal { reason: "genesis ledger: $e" },
+    }
+}
+
+priv fn point_at(db: store.Store, height: u64) -> Option<wire.Point> needs { store.Native } fails { apitypes.Error } {
+    db.point_at(height) catch { e => fail database_failed(e) }
+}
+
+priv fn database_failed(e: store.Error) -> apitypes.Error { .Internal { reason: "ledger database: ${e.describe()}" } }
+
+priv fn restore_failed(e: chainstore.Error) -> apitypes.Error {
+    .Internal { reason: "replay checkpoint: ${e.describe()}" }
+}
+
+priv fn native_failed(call: str, code: i32) -> apitypes.Error {
+    .Internal { reason: "native call $call failed with code $code" }
+}

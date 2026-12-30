@@ -1,0 +1,201 @@
+// `block_content`: what one stored block holds, its totals and its JSON.
+namespace bfblocks
+
+/// The parts of a stored block that the routes read.
+priv struct Block {
+    kind: u8
+    slot: u64
+    /// The number that the header gives: a boundary block repeats the one before it.
+    number: u64
+    /// Where the body starts, after the header.
+    body: u64
+    /// The hash of the block before; the first block of a chain with Byron history names its
+    /// genesis, the first block of another chain names nothing.
+    previous: Option<[u8; 32]>
+    /// The bytes of a Byron block, or the body size that a later header commits to.
+    size: u64
+    producer: Producer
+}
+
+priv enum Producer {
+    /// No one signs an epoch boundary block.
+    Boundary
+    /// The Ed25519 genesis key that a Byron block is signed for.
+    Byron([u8; 32])
+    /// The header of a Shelley or later block.
+    Issuer(headers.Header)
+}
+
+/// What the transactions of a block sum to.
+@derive(Copy)
+priv struct Totals {
+    count: u64
+    output: uint.U128
+    fees: uint.U128
+}
+
+priv fn decode(data: [u8], epoch_slots: u64) -> Block fails { apitypes.Error } {
+    let at = blocks.inspect(data, epoch_slots) catch { _ => fail internal("a stored block does not decode") }
+    let kind = at.header.kind
+    let header = data[at.start..at.end]
+    let (previous, size, producer) = if kind >= blocks.SHELLEY {
+        let parsed = shelley_header(kind, header) catch { _ => fail internal("a stored header does not decode") }
+        (parsed.prev_hash, parsed.body_size, Producer.Issuer(parsed))
+    } else {
+        let (previous, producer) = byron_header(kind, header) catch { _ => fail internal("a stored Byron header does not decode") }
+        let size = inner_size(data) catch { _ => fail internal("a stored block does not decode") }
+        (Option.Some(previous), size, producer)
+    }
+    Block { kind, slot: at.header.slot, number: at.header.number, body: at.end, previous, size, producer }
+}
+
+// Shelley to Alonzo headers are TPraos, later ones Praos.
+priv fn shelley_header(kind: u8, data: [u8]) -> headers.Header fails { headers.Malformed } {
+    if kind >= blocks.BABBAGE { return headers.parse(data)? }
+    let headers.TPraosHeader { header, .. } = headers.parse_tpraos(data)?
+    header
+}
+
+// `[magic, previous, proof, consensus, extra]`. The consensus data of a main block is
+// `[slot, genesis key, difficulty, signature]`; the first half of the extended genesis key is its
+// Ed25519 key.
+priv fn byron_header(kind: u8, data: [u8]) -> ([u8; 32], Producer) fails { cbor.Error } {
+    let d = cbor.Decoder.standard(data)?
+    let _ = d.array(data)?
+    d.skip(data)?
+    let previous = wire.digest(d.bytes_slice(data)?)?
+    if kind == blocks.BYRON_BOUNDARY { return (previous, .Boundary) }
+    d.skip(data)?
+    let _ = d.array(data)?
+    d.skip(data)?
+    let at = d.at()
+    let key = d.bytes_slice(data)?
+    if key.len() != 64 { fail wire.invalid(at) }
+    (previous, .Byron(wire.digest(key[0..32])?))
+}
+
+// The bytes of the block inside its `[kind, block]` wrapper.
+priv fn inner_size(data: [u8]) -> u64 fails { cbor.Error } {
+    let d = cbor.Decoder.standard(data)?
+    let _ = d.array(data)?
+    let _ = d.u64(data)?
+    data.len() - d.at()
+}
+
+// The outputs and fees of `txs` as the reference database sums them.
+priv fn totals(history: store.Store, txs: Txs, kind: u8) -> Totals
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let sums = Totals { count: count_of(txs), output: uint.U128.ZERO, fees: uint.U128.ZERO }
+    match txs {
+        .Segmented(items) => {
+            for tx in items {
+                let body = applied(kind, tx)?
+                let made: u64 = 0
+                for span in body.outputs { made += output_of(kind, span.of(tx.body))?.value.coin }
+                // A failed script pays its total collateral, or else all that the collateral
+                // holds past the return.
+                let fee: u64 = if tx.phase2_valid {
+                    body.fee
+                } else if body.total_collateral is .Some(paid) {
+                    paid
+                } else {
+                    held(history, body.inputs.view_of())?.saturating_sub(made)
+                }
+                sums.output = sums.output.wrapping_add(uint.U128.from_u64(made))
+                sums.fees = sums.fees.wrapping_add(uint.U128.from_u64(fee))
+            }
+        },
+        .Byron(items) => {
+            for item in items {
+                // A Byron transaction pays what its inputs hold past its outputs.
+                let tx = byron_tx(item)?
+                let made: u64 = 0
+                for output in tx.outputs { made += output.lovelace }
+                let fee = held(history, tx.inputs.view_of())?.saturating_sub(made)
+                sums.output = sums.output.wrapping_add(uint.U128.from_u64(made))
+                sums.fees = sums.fees.wrapping_add(uint.U128.from_u64(fee))
+            }
+        },
+    }
+    sums
+}
+
+priv fn put_content(
+    block: Block, sums: Totals, time: eras.Timeline, genesis: bool, hash: [u8; 32],
+    next: Option<[u8; 32]>, tip: u64, mut out: str,
+) needs { headers.Native } fails { apitypes.Error } {
+    let slot = block.slot
+    let at = time.epoch_of(slot) catch { e => fail internal("epoch of slot $slot: $e") }
+    let ms = time.time_of(slot) catch { e => fail internal("time of slot $slot: $e") }
+    // A boundary block has neither a height nor a slot of its own.
+    let boundary = block.kind == blocks.BYRON_BOUNDARY
+    out.push("{\"time\":${ms / 1000},\"height\":")
+    put_number(if boundary { Option.None } else { Option.Some(block.number) }, mut out)
+    out.push(",\"hash\":")
+    put_hex(hash, mut out)
+    out.push(",\"slot\":")
+    put_number(if boundary { Option.None } else { Option.Some(slot) }, mut out)
+    out.push(",\"epoch\":${at.epoch},\"epoch_slot\":")
+    put_number(if boundary { Option.None } else { Option.Some(at.slot_in_epoch) }, mut out)
+    out.push(",\"slot_leader\":\"")
+    put_leader(block.producer, genesis, mut out)?
+    out.push("\",\"size\":${block.size},\"tx_count\":${sums.count},\"output\":")
+    if sums.count == 0 {
+        out.push("null,\"fees\":null")
+    } else {
+        out.push("\"${sums.output}\",\"fees\":\"${sums.fees}\"")
+    }
+    match block.producer {
+        .Issuer(header) => {
+            let vrf = apiaddr.bech32("vrf_vk", header.vrf_vkey)
+            out.push(",\"block_vrf\":\"$vrf\",\"op_cert\":")
+            put_hex(header.hot_vkey, mut out)
+            out.push(",\"op_cert_counter\":\"${header.opcert_counter}\"")
+        },
+        .Boundary | .Byron(_) => out.push(",\"block_vrf\":null,\"op_cert\":null,\"op_cert_counter\":null"),
+    }
+    out.push(",\"previous_block\":")
+    put_hash(block.previous, mut out)
+    out.push(",\"next_block\":")
+    put_hash(next, mut out)
+    out.push(",\"confirmations\":${tip - block.number}}")
+}
+
+// A pool is named by the hash of its cold key, a genesis key by the first eight bytes of the hash
+// that the reference database keeps for it. `genesis` marks the block of a genesis delegate.
+priv fn put_leader(producer: Producer, genesis: bool, mut out: str)
+    needs { headers.Native } fails { apitypes.Error } {
+    match producer {
+        .Boundary => out.push("Epoch boundary slot leader"),
+        .Byron(key) => {
+            let id: [u8; 32] = [0; 32]
+            headers.blake2b(key, mut id) catch { _ => fail internal("BLAKE2b failed") }
+            out.push("ByronGenesis-")
+            std.enc.push_hex(mut out, id, 8)
+        },
+        .Issuer(header) => {
+            let id: [u8; 28] = [0; 28]
+            headers.blake2b(header.issuer_vkey, mut id) catch { _ => fail internal("BLAKE2b failed") }
+            if genesis {
+                out.push("ShelleyGenesis-")
+                std.enc.push_hex(mut out, id, 8)
+            } else {
+                out.push(apiaddr.pool(id))
+            }
+        },
+    }
+}
+
+priv fn put_number(value: Option<u64>, mut out: str) {
+    if value is .Some(n) { out.push("$n") } else { out.push("null") }
+}
+
+priv fn put_hex(bytes: [u8], mut out: str) {
+    out.push("\"")
+    std.enc.push_hex(mut out, bytes, bytes.len())
+    out.push("\"")
+}
+
+priv fn put_hash(hash: Option<[u8; 32]>, mut out: str) {
+    if hash is .Some(bytes) { put_hex(bytes, mut out) } else { out.push("null") }
+}

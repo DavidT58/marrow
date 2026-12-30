@@ -1,0 +1,615 @@
+namespace bfblocks
+
+// Real stored blocks: the first eight blocks of Vector mainnet (the boundary block of epoch 0 and
+// blocks 1 to 7), the first 117 blocks of Prime mainnet, the first 51 blocks of Cardano preprod, a
+// Conway block of Vector mainnet with a transaction, and the golden Byron blocks of the reference.
+// The expected values were computed from the same bytes without this package.
+
+priv const VECTOR: str = "pkg/chainstore/testdata/vector-mainnet-prefix.blocks"
+priv const PRIME: str = "fixtures/chainanswers/prime-mainnet.blocks"
+priv const EBB: str = "b4a31a49bbd6c12e073bfcbf2c38fc8a36a404cf0197803a416aea160188374c"
+
+priv fn chain_of(path: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read(path)?
+    let d = cbor.Decoder.standard(data)?
+    let chain: Vec<Vec<u8>> = []
+    while d.at() < data.len() {
+        let start = d.at()
+        d.skip(data)?
+        chain.push(data[start..d.at()].to_vec())
+    }
+    chain
+}
+
+priv fn identity() -> store.Identity {
+    let digest: [u8; 32] = [0xbf; 32]
+    store.Identity { network: "bfblocks/tests", magic: 764824073, genesis: [digest], rollback_window: 4096 }
+}
+
+priv fn digest(text: str) -> [u8; 32] fails { std.Malformed } {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode(text, mut out)?
+    out
+}
+
+// Commits `batch` as one block of the history store.
+priv fn add_rows(mut history: store.Store, move batch: bfrows.Batch) needs { store.Native } fails { store.Error } {
+    let height = history.height()
+    let tip = history.tip().point
+    let parent: [u8; 32] = match tip { .At { hash, .. } => hash, .Origin => [0; 32] }
+    let hash: [u8; 32] = [0; 32]
+    hash[31] = height.to_u8()
+    let _ = history.commit(tip, tip, [store.Block {
+        slot: height, number: height, hash, parent, bytes: [], writes: batch.finish(),
+    }])?
+}
+
+priv fn put_coin(mut batch: bfrows.Batch, coin: bfrows.Coin) {
+    batch.put(bfrows.key(bfrows.OUTPUT, bfrows.outref(coin.id, coin.index).view_of()), coin.encode())
+}
+
+// Commits `chain` to `db` and, to `history`, the rows that the base projection writes for its
+// blocks: where each one is, and the outputs of the Shelley and later transactions whose scripts
+// ran well.
+priv fn commit_chain(mut db: store.Store, mut history: store.Store, chain: [Vec<u8>])
+    needs { store.Native, headers.Native }
+    fails { store.Error, cbor.Error, headers.NativeFault, apitypes.Error } {
+    let batch = bfrows.Batch.new()
+    for height in 1..=chain.len() {
+        let data = chain[height - 1].view_of()
+        let at = blocks.inspect(data, 21_600)?
+        let kind = at.header.kind
+        let hash = headers.header_hash(kind, data[at.start..at.end])?
+        let position = bfrows.number(height)
+        batch.put(bfrows.key(bfrows.HASH, hash), position.clone())
+        if kind != blocks.BYRON_BOUNDARY {
+            batch.put(bfrows.key(bfrows.SLOT, bfrows.number(at.header.slot).view_of()), position.clone())
+            batch.put(bfrows.key(bfrows.NUMBER, bfrows.number(at.header.number).view_of()), position.clone())
+        }
+        if kind >= blocks.SHELLEY {
+            match transactions(data, decode(data, 21_600)?)? {
+                .Segmented(items) => {
+                    for tx in items {
+                        if !tx.phase2_valid { continue }
+                        let id: [u8; 32] = [0; 32]
+                        headers.blake2b(tx.body, mut id)?
+                        let body = transaction.parse_body(kind, tx.body)?
+                        for index in 0..body.outputs.len() {
+                            let raw = body.outputs[index].of(tx.body).to_vec()
+                            put_coin(mut batch, bfrows.Coin { id, index, kind, raw })
+                        }
+                    }
+                },
+                .Byron(_) => {},
+            }
+        }
+        let tip = db.tip().point
+        let parent: [u8; 32] = match tip { .At { hash: previous, .. } => previous, .Origin => [0; 32] }
+        let _ = db.commit(tip, tip, [store.Block {
+            slot: at.header.slot, number: at.header.number, hash, parent, bytes: chain[height - 1].clone(), writes: [],
+        }])?
+    }
+    add_rows(mut history, move batch)?
+}
+
+// Marks the blocks of these hashes as blocks of genesis delegates.
+priv fn mark(mut history: store.Store, hashes: [str]) needs { store.Native } fails { store.Error, std.Malformed } {
+    let batch = bfrows.Batch.new()
+    for hash in hashes { batch.put(bfrows.key(GENESIS_ISSUED, digest(hash)?), []) }
+    add_rows(mut history, move batch)?
+}
+
+priv fn ask(
+    history: store.Store, db: store.Store, pin: store.Pin, time: eras.Timeline, path: str,
+    page: apitypes.Page = .{},
+) -> str needs { store.Native, headers.Native } fails { apitypes.Error } {
+    query(history, db, pin, time, 21_600, path, page)? ?? "none"
+}
+
+priv fn refused(history: store.Store, db: store.Store, pin: store.Pin, time: eras.Timeline, path: str)
+    -> Option<apitypes.Error> needs { store.Native, headers.Native } {
+    match try query(history, db, pin, time, 21_600, path, apitypes.Page {}) {
+        .Ok(_) => .None,
+        .Err(error) => .Some(error),
+    }
+}
+
+// The hash and the BLAKE2b-256 of the CBOR of the transaction at `i` of a CBOR listing.
+priv fn listed(listing: str, i: u64) -> (str, str)
+    needs { headers.Native } fails { std.json.Bad, std.Malformed, headers.NativeFault } {
+    let text = std.bytes.of_str(listing)
+    let item = std.json.Cursor.new(text.view_of()).index(i)?
+    let bytes = std.enc.hex_decode_vec(item.field("cbor")?.as_str()?)?
+    let out: [u8; 32] = [0; 32]
+    headers.blake2b(bytes.view_of(), mut out)?
+    (item.field("tx_hash")?.as_str()?, std.enc.hex_str(out))
+}
+
+// Era histories with the genesis parameters of each chain, as in the tests of `eras`.
+priv fn vector_time(tip: u64) -> eras.Timeline fails { eras.Error } {
+    let shelley = eras.Params.shelley(86_400, 1000, 2160, 1, 4)?
+    let byron = eras.Params.byron(2160, 1000)?
+    let t = eras.Timeline.new(1_756_485_600_000, [byron, shelley, shelley, shelley, shelley, shelley, shelley])?
+    let epochs: [u64; 6] = [4, 9, 17, 19, 25, 205]
+    for i in 0..6u64 { t.confirm(i + 1, epochs[i], .None)? }
+    t.advance(tip)?
+    t
+}
+
+// Byron, then Shelley from `epoch` on.
+priv fn shelley_from(start_ms: u64, epoch: u64) -> eras.Timeline fails { eras.Error } {
+    let shelley = eras.Params.shelley(432_000, 1000, 2160, 1, 20)?
+    let t = eras.Timeline.new(start_ms, [eras.Params.byron(2160, 20_000)?, shelley])?
+    t.confirm(1, epoch, .None)?
+    t
+}
+
+test "Vector mainnet: a boundary block, Byron blocks and their lookups" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfblocks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        commit_chain(mut db, mut history, chain_of(VECTOR)?.view_of())?
+        let time = vector_time(33)?
+        let pin = db.pin(8)?
+
+        // A boundary block has an epoch, but neither a height nor a slot; no one signs it.
+        let boundary = ask(history, db, pin, time, "/blocks/$EBB")?
+        assert boundary == "{\"time\":1756485600,\"height\":null,\"hash\":\"$EBB\",\"slot\":null,\"epoch\":0,\"epoch_slot\":null,\"slot_leader\":\"Epoch boundary slot leader\",\"size\":85,\"tx_count\":0,\"output\":null,\"fees\":null,\"block_vrf\":null,\"op_cert\":null,\"op_cert_counter\":null,\"previous_block\":\"4f0f35eb49562354c5b686e381ff6159d651616e6b83efee2f6d8bcc60d0cded\",\"next_block\":\"c566261b9e2778b0a893e8bf31ea10ef41fb1872ee35630db8644a2be01d2a0e\",\"confirmations\":7}"
+        let first = ask(history, db, pin, time, "/blocks/1")?
+        assert first == "{\"time\":1756485603,\"height\":1,\"hash\":\"c566261b9e2778b0a893e8bf31ea10ef41fb1872ee35630db8644a2be01d2a0e\",\"slot\":3,\"epoch\":0,\"epoch_slot\":3,\"slot_leader\":\"ByronGenesis-390d9e35253d6a76\",\"size\":627,\"tx_count\":0,\"output\":null,\"fees\":null,\"block_vrf\":null,\"op_cert\":null,\"op_cert_counter\":null,\"previous_block\":\"$EBB\",\"next_block\":\"ed181da46852843a9a622775183292a54d1ef9223ec8eb1d3c5e8b4eeeea983e\",\"confirmations\":6}"
+        assert ask(history, db, pin, time, "/blocks/latest")? == "{\"time\":1756485633,\"height\":7,\"hash\":\"e9c7038dd3cb3e64684f85756599c1007bdb272a08b067dc99a3dce053697395\",\"slot\":33,\"epoch\":0,\"epoch_slot\":33,\"slot_leader\":\"ByronGenesis-390d9e35253d6a76\",\"size\":628,\"tx_count\":0,\"output\":null,\"fees\":null,\"block_vrf\":null,\"op_cert\":null,\"op_cert_counter\":null,\"previous_block\":\"57acbbe0a6408980e91e7f51cb82e2b202dd3504d29c99176163306ed304fd61\",\"next_block\":null,\"confirmations\":0}"
+        assert ask(history, db, pin, time, "/blocks/slot/3")? == first
+        assert ask(history, db, pin, time, "/blocks/epoch/0/slot/3")? == first
+        assert ask(history, db, pin, time, "/blocks/c566261b9e2778b0a893e8bf31ea10ef41fb1872ee35630db8644a2be01d2a0e")? == first
+        for path in ["/blocks/$EBB/txs", "/blocks/1/addresses", "/blocks/latest/txs", "/blocks/1/txs/cbor"] {
+            assert ask(history, db, pin, time, path)? == "[]"
+        }
+        // The boundary block has number 0 and slot 0, but answers to neither.
+        let unknown = "/blocks/0000000000000000000000000000000000000000000000000000000000000000"
+        for path in [
+            "/blocks/0", "/blocks/8", "/blocks/slot/0", "/blocks/slot/4", "/blocks/epoch/0/slot/21600",
+            "/blocks/epoch/1/slot/3", "/blocks/epoch/999999/slot/0", unknown,
+        ] {
+            assert refused(history, db, pin, time, path) == .Some(.Missing)
+        }
+    }
+}
+
+test "Vector mainnet: the pages of next and previous blocks stop at the ends of the pinned chain" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfblocks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        commit_chain(mut db, mut history, chain_of(VECTOR)?.view_of())?
+        let time = vector_time(33)?
+        let pin = db.pin(8)?
+
+        // Each entry is the block's own answer, so the values are those of the lookups.
+        let boundary = ask(history, db, pin, time, "/blocks/$EBB")?
+        let numbered: Vec<str> = []
+        for n in 1..=7u64 { numbered.push(ask(history, db, pin, time, "/blocks/$n")?) }
+        assert ask(history, db, pin, time, "/blocks/$EBB/next")? == "[${std.text.join(numbered, ",")}]"
+        assert ask(history, db, pin, time, "/blocks/1/next", apitypes.Page { number: 2, count: 2 })?
+            == "[${numbered[3]},${numbered[4]}]"
+        assert ask(history, db, pin, time, "/blocks/7/next")? == "[]"
+        assert ask(history, db, pin, time, "/blocks/1/previous")? == "[$boundary]"
+        // The page nearest to the block comes first, and each page is oldest first.
+        let pages = ["[${numbered[3]},${numbered[4]},${numbered[5]}]", "[${numbered[0]},${numbered[1]},${numbered[2]}]", "[$boundary]", "[]"]
+        for i in 0..4u64 {
+            assert ask(history, db, pin, time, "/blocks/7/previous", apitypes.Page { number: i + 1, count: 3 })? == pages[i]
+        }
+        assert ask(history, db, pin, time, "/blocks/$EBB/previous")? == "[]"
+
+        // A pin below the tip shows no block above it, and counts confirmations from it.
+        let low = db.pin(4)?
+        assert ask(history, db, low, time, "/blocks/latest")? == "{\"time\":1756485613,\"height\":3,\"hash\":\"2d3f3d569bc99e1e348986bf81a645b981e1a845b3788bc03177d95947fed3a7\",\"slot\":13,\"epoch\":0,\"epoch_slot\":13,\"slot_leader\":\"ByronGenesis-390d9e35253d6a76\",\"size\":627,\"tx_count\":0,\"output\":null,\"fees\":null,\"block_vrf\":null,\"op_cert\":null,\"op_cert_counter\":null,\"previous_block\":\"ed181da46852843a9a622775183292a54d1ef9223ec8eb1d3c5e8b4eeeea983e\",\"next_block\":null,\"confirmations\":0}"
+        assert ask(history, db, low, time, "/blocks/1")? == "{\"time\":1756485603,\"height\":1,\"hash\":\"c566261b9e2778b0a893e8bf31ea10ef41fb1872ee35630db8644a2be01d2a0e\",\"slot\":3,\"epoch\":0,\"epoch_slot\":3,\"slot_leader\":\"ByronGenesis-390d9e35253d6a76\",\"size\":627,\"tx_count\":0,\"output\":null,\"fees\":null,\"block_vrf\":null,\"op_cert\":null,\"op_cert_counter\":null,\"previous_block\":\"$EBB\",\"next_block\":\"ed181da46852843a9a622775183292a54d1ef9223ec8eb1d3c5e8b4eeeea983e\",\"confirmations\":2}"
+        assert ask(history, db, low, time, "/blocks/3/next")? == "[]"
+        assert refused(history, db, low, time, "/blocks/4") == .Some(.Missing)
+        assert refused(history, db, low, time, "/blocks/slot/18") == .Some(.Missing)
+    }
+}
+
+test "Prime mainnet: transactions, their CBOR and their addresses, in pages" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfblocks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        commit_chain(mut db, mut history, chain_of(PRIME)?.view_of())?
+        mark(mut history, ["8471e88606639f4b5712a12a0aa373bae8f28b43e220a55e0d59b33a0da5ac75"])?
+        let time = shelley_from(1_715_622_000_000, 2)?
+        let pin = db.pin(117)?
+
+        // Only block 113 is marked here as a genesis delegate's: block 115 names its issuer as a pool.
+        assert ask(history, db, pin, time, "/blocks/113")? == "{\"time\":1716486342,\"height\":113,\"hash\":\"8471e88606639f4b5712a12a0aa373bae8f28b43e220a55e0d59b33a0da5ac75\",\"slot\":43542,\"epoch\":2,\"epoch_slot\":342,\"slot_leader\":\"ShelleyGenesis-ffcea81631e52237\",\"size\":1909,\"tx_count\":5,\"output\":\"5243999993000000\",\"fees\":\"5000000\",\"block_vrf\":\"vrf_vk1t3nnj25yunke6s7avdu6uqwpxn6sas5zlzr0d98pufkrd4nqnt5qvvpdnd\",\"op_cert\":\"0cfa7b50f0b9af914fed1bf60189fe575fd240a05a96d461ff8e4230bab5df7b\",\"op_cert_counter\":\"0\",\"previous_block\":\"1f6d1c19a14bc92061145bff0ccb98bf1365e03526e208a2a5c5b82e612d8e94\",\"next_block\":\"6ca8f0201d94dbcfcb39891446565f1ac66ec71eb0dca4ecf5a42503d3b831f0\",\"confirmations\":3}"
+        let later = ask(history, db, pin, time, "/blocks/115")?
+        assert later == "{\"time\":1716486685,\"height\":115,\"hash\":\"489883a7736c6b3a2d1b0344dae48f86735027ed36a616a4f937d4ded9175af3\",\"slot\":43885,\"epoch\":2,\"epoch_slot\":685,\"slot_leader\":\"pool1ll82s933u53rwasfslhpsdfdlfxa257qd2qxm6x7apmrumedjug\",\"size\":581,\"tx_count\":2,\"output\":\"306000296000000\",\"fees\":\"2000000\",\"block_vrf\":\"vrf_vk1t3nnj25yunke6s7avdu6uqwpxn6sas5zlzr0d98pufkrd4nqnt5qvvpdnd\",\"op_cert\":\"0cfa7b50f0b9af914fed1bf60189fe575fd240a05a96d461ff8e4230bab5df7b\",\"op_cert_counter\":\"0\",\"previous_block\":\"6ca8f0201d94dbcfcb39891446565f1ac66ec71eb0dca4ecf5a42503d3b831f0\",\"next_block\":\"f7c1fe1926402b7b113d2be10386fa4f256a6d26643300acbd9a6e88ff0d4714\",\"confirmations\":1}"
+        assert ask(history, db, pin, time, "/blocks/epoch/2/slot/685")? == later
+
+        let ids = [
+            "\"143770bb5638d86ac0fb2de46d10587d6ab6603afcfb87a2c42ff46572c2dfdd\"",
+            "\"60dabaa3753b611b3b4f62c2cae9121d0aa3383539620f92cee878a6992df905\"",
+            "\"cbe727cb468231da7c75fe35d1d0adea7ff8ab78cfc8732738993ee2c8780a8a\"",
+            "\"0ea5136ab23015c11991203cf1c97afeed084879173a9c8f6e163eeac4441af2\"",
+            "\"69974dd1b8f12b6c43616f1ffa5924645990c5f17db18c6e2a6c62684bf6c847\"",
+        ]
+        assert ask(history, db, pin, time, "/blocks/113/txs")? == "[${ids[0]},${ids[1]},${ids[2]},${ids[3]},${ids[4]}]"
+        assert ask(history, db, pin, time, "/blocks/113/txs", apitypes.Page { number: 2, count: 2, descending: true })?
+            == "[${ids[2]},${ids[1]}]"
+        assert ask(history, db, pin, time, "/blocks/113/txs", apitypes.Page { number: 3, count: 2 })? == "[${ids[4]}]"
+        assert ask(history, db, pin, time, "/blocks/113/txs", apitypes.Page { number: 4, count: 2 })? == "[]"
+        assert ask(history, db, pin, time, "/blocks/latest/txs")? == "[]"
+
+        let listing = ask(history, db, pin, time, "/blocks/115/txs/cbor")?
+        let (first_tx, first_digest) = listed(listing, 0)?
+        assert first_tx == "c26b81284b5e5263f106c9d02f36448d76823fecdd69f93fbfb8498a829a1a10"
+        assert first_digest == "bc3d11b31b8524f2a495a3e236685315c46d7e40f81a774ffb9de86eaa500f2f"
+        let (second_tx, second_digest) = listed(listing, 1)?
+        assert second_tx == "a5e8ef4351b1d2f706476d037938c920ef56bec9479168e4a1cf8443031ac27d"
+        assert second_digest == "cd9e13b7532a1ee1c93e974fc732749cc21519d64139c552926e3200576ac7d8"
+
+        // The addresses come in byte order, each with its transactions in block order. The first
+        // transaction returns its change and pays the last address, which the second one spends.
+        let change = "{\"address\":\"addr1qxwa3z0tqankkdglzdnljudry0w4ztkeyv9csn4pt2lpu7d05c4avkfwefreh9m2tvyu9tqsm9u84987x3nnm028jtgq7nv4h2\",\"transactions\":[{\"tx_hash\":\"c26b81284b5e5263f106c9d02f36448d76823fecdd69f93fbfb8498a829a1a10\"}]}"
+        let paid = "{\"address\":\"addr1qy96c6zrh98j0y9dwsv38rcl2s99pg0zelzs9f423uds4vl3y0ms7s5vrtqyppkm2z479npykcl3w8nnwtfv5x6vt6jsgtwr32\",\"transactions\":[{\"tx_hash\":\"a5e8ef4351b1d2f706476d037938c920ef56bec9479168e4a1cf8443031ac27d\"}]}"
+        let both = "{\"address\":\"addr1qya9gha2nesctpw3sqqcmkfp4ud7fnk08kc33xpfkf8vfdn6253fxllyxu55xaj20l9n9r9e7m4p4u85q9ycez6djzsqpyegc7\",\"transactions\":[{\"tx_hash\":\"c26b81284b5e5263f106c9d02f36448d76823fecdd69f93fbfb8498a829a1a10\"},{\"tx_hash\":\"a5e8ef4351b1d2f706476d037938c920ef56bec9479168e4a1cf8443031ac27d\"}]}"
+        assert ask(history, db, pin, time, "/blocks/115/addresses")? == "[$change,$paid,$both]"
+
+        // Block 115 is the latest one of a pin below the tip.
+        let before = db.pin(116)?
+        assert ask(history, db, before, time, "/blocks/latest/txs", apitypes.Page { descending: true })?
+            == "[\"a5e8ef4351b1d2f706476d037938c920ef56bec9479168e4a1cf8443031ac27d\",\"c26b81284b5e5263f106c9d02f36448d76823fecdd69f93fbfb8498a829a1a10\"]"
+    }
+}
+
+test "Cardano preprod: the first Shelley blocks by epoch and slot, and their addresses" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfblocks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        commit_chain(mut db, mut history, chain_of("fixtures/epochcodec/preprod-prefix.blocks")?.view_of())?
+        mark(mut history, [
+            "c971bfb21d2732457f9febf79d9b02b20b9a3bef12c561a78b818bcb8b35a574",
+            "49ef96c51afd2fbef46a73e6b535d7aea10a079a84df19d730e1a127be7e76f2",
+        ])?
+        let time = shelley_from(1_654_041_600_000, 4)?
+        let pin = db.pin(51)?
+
+        let first = ask(history, db, pin, time, "/blocks/epoch/4/slot/0")?
+        assert first == "{\"time\":1655769600,\"height\":46,\"hash\":\"c971bfb21d2732457f9febf79d9b02b20b9a3bef12c561a78b818bcb8b35a574\",\"slot\":86400,\"epoch\":4,\"epoch_slot\":0,\"slot_leader\":\"ShelleyGenesis-aae9293510344ddd\",\"size\":3,\"tx_count\":0,\"output\":null,\"fees\":null,\"block_vrf\":\"vrf_vk12xv47ct03gp9l96tyqes557qeq0ga22ew0tn690l77at2avfxywsmylaaj\",\"op_cert\":\"2b9a5add912f3edc5c325d6250b9cc154de8f35e2924f5b1c707a4123808d064\",\"op_cert_counter\":\"0\",\"previous_block\":\"45899e8002b27df291e09188bfe3aeb5397ac03546a7d0ead93aa2500860f1af\",\"next_block\":\"664b6ec8a708b9cf90b87c904e688477887b55cbf4ee6c36877166a2ef216665\",\"confirmations\":4}"
+        assert ask(history, db, pin, time, "/blocks/slot/86400")? == first
+        assert refused(history, db, pin, time, "/blocks/epoch/4/slot/1") == .Some(.Missing)
+        assert ask(history, db, pin, time, "/blocks/48")? == "{\"time\":1655769640,\"height\":48,\"hash\":\"49ef96c51afd2fbef46a73e6b535d7aea10a079a84df19d730e1a127be7e76f2\",\"slot\":86440,\"epoch\":4,\"epoch_slot\":40,\"slot_leader\":\"ShelleyGenesis-b3b539e9e7ed1b32\",\"size\":1880,\"tx_count\":1,\"output\":\"29999998493561943\",\"fees\":\"238057\",\"block_vrf\":\"vrf_vk1ny8dyz3pa9u7v7h8l5evsmxxjq07dk6j5uda60lxe3zsya5ea20s2c6jph\",\"op_cert\":\"8c5c56fa647f8fc1b2bb165f7ac54b16d6cae30625f74f4cab86e048ba442a84\",\"op_cert_counter\":\"0\",\"previous_block\":\"664b6ec8a708b9cf90b87c904e688477887b55cbf4ee6c36877166a2ef216665\",\"next_block\":\"216d41a801d018b991664886ed641958ca938023ef5817b2ea0d55e38430b406\",\"confirmations\":2}"
+        // Its input and first output share an address, which is listed once.
+        let with_tx = "\",\"transactions\":[{\"tx_hash\":\"a3d6f2627a56fe7921eeda546abfe164321881d41549b7f2fbf09ea0b718d758\"}]}"
+        assert ask(history, db, pin, time, "/blocks/48/addresses")? == "[{\"address\":\"addr_test1qz09v9yfxguvlp0zsnrpa3tdtm7el8xufp3m5lsm7qxzcl03xqsyk5v0wrqen92yncmn0m0d8k0lcvwt2rkqu3gppw3sdexkvh$with_tx,{\"address\":\"addr_test1qz09v9yfxguvlp0zsnrpa3tdtm7el8xufp3m5lsm7qxzclfe9t57q689t694cfavck9sh2uw545vp2hz7m7yn03r57kslz5rjf$with_tx,{\"address\":\"addr_test1qz09v9yfxguvlp0zsnrpa3tdtm7el8xufp3m5lsm7qxzclvk35gzr67hz78plv88jemfs2p9e2780xm98cfrf4vvu0rq83pdz2$with_tx,{\"address\":\"addr_test1vz09v9yfxguvlp0zsnrpa3tdtm7el8xufp3m5lsm7qxzclgmzkket$with_tx]"
+    }
+}
+
+test "the golden Byron transaction: its fee from the spent output, its CBOR and addresses" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfblocks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        let chain: Vec<Vec<u8>> = [
+            std.sys.Fs.read("fixtures/blocks/golden-byron-ebb.block")?,
+            std.sys.Fs.read("fixtures/blocks/golden-byron-main.block")?,
+        ]
+        commit_chain(mut db, mut history, chain.view_of())?
+        // The spent output, at a published Byron address, with 1,000,000 lovelace more than the
+        // transaction pays on.
+        let coin = cbor.Encoder.new()
+        coin.array(2)
+        coin.bytes(std.enc.hex_decode_vec("82d818582183581cb8340f839cc48449e2ee6085bf1ab6f152fb20d2e071f429085bbe13a0001a5bf6bee1")?.view_of())
+        coin.u64(1_000_047)
+        let batch = bfrows.Batch.new()
+        let id = digest("4ba839c420b3d2bd439530f891cae9a5d4c4d812044630dac72e8e0962feeecc")?
+        put_coin(mut batch, bfrows.Coin { id, index: 47, kind: 2, raw: coin.finish() })
+        add_rows(mut history, move batch)?
+        let time = eras.Timeline.new(0, [eras.Params.byron(2160, 20_000)?])?
+        let pin = db.pin(2)?
+
+        assert ask(history, db, pin, time, "/blocks/1")? == "{\"time\":20,\"height\":1,\"hash\":\"93e9c624e615f90e7a78fb8eb12c4520befc1a3379ad98b8218833cc77b9c26f\",\"slot\":1,\"epoch\":0,\"epoch_slot\":1,\"slot_leader\":\"ByronGenesis-6e45b00900db3ae3\",\"size\":860,\"tx_count\":1,\"output\":\"47\",\"fees\":\"1000000\",\"block_vrf\":null,\"op_cert\":null,\"op_cert_counter\":null,\"previous_block\":\"88900fba40903da0b4a38d06a3d2bdadff6d49a8a6b804efe1b4522890e3b82c\",\"next_block\":null,\"confirmations\":0}"
+        let tx = "376293e16cf87c377dce58ea6efd256276f86454fc13d390f673db789dcd7104"
+        assert ask(history, db, pin, time, "/blocks/1/txs")? == "[\"$tx\"]"
+        // The CBOR of a Byron transaction is its `Tx` without the witnesses, whose hash is its id.
+        let (encoded_tx, cbor_digest) = listed(ask(history, db, pin, time, "/blocks/1/txs/cbor")?, 0)?
+        assert encoded_tx == tx && cbor_digest == tx
+        let with_tx = "\",\"transactions\":[{\"tx_hash\":\"$tx\"}]}"
+        assert ask(history, db, pin, time, "/blocks/1/addresses")?
+            == "[{\"address\":\"Ae2tdPwUPEZDoUnyXuAgqzhkjNXNJeiZ5nqwprg9sArZmRNjySfJ5uz4FjB$with_tx,{\"address\":\"Ae2tdPwUPEZFBnsqpm2RkDQfwJseUrBKrTECCDom4bAqNsxTNwbMPCZtbyJ$with_tx]"
+    }
+}
+
+test "a Conway block of Vector mainnet: its Praos header and its transaction" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfblocks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        let chain: Vec<Vec<u8>> = [std.sys.Fs.read("fixtures/blocks/vector-mainnet-conway-tx.block")?]
+        commit_chain(mut db, mut history, chain.view_of())?
+        let time = vector_time(17_500_812)?
+        let pin = db.pin(1)?
+
+        assert ask(history, db, pin, time, "/blocks/latest")? == "{\"time\":1773986412,\"height\":4250905,\"hash\":\"bb3985142e1c22cc6c77931d228c25de719a9791c32648ff564de4d18a538699\",\"slot\":17500812,\"epoch\":205,\"epoch_slot\":48012,\"slot_leader\":\"pool164uxgd3yp5puavg7jmne8zzfwnfps70gq73hrszhlaw8yluzatd\",\"size\":1532,\"tx_count\":1,\"output\":\"2898947101118830\",\"fees\":\"270733\",\"block_vrf\":\"vrf_vk1r007y4ce699fye9fww0wasep5n57p2s46nxrnnfwpxnvt4tfmnsshks032\",\"op_cert\":\"8e10a087ec11bd643a8cf109653516263c73288d0209007f3d125215eae4ab24\",\"op_cert_counter\":\"2\",\"previous_block\":\"8871a02443b15d746a700db2001cc71e37240d563056764cda27e0b1dfe0c76e\",\"next_block\":null,\"confirmations\":0}"
+        let (encoded_tx, cbor_digest) = listed(ask(history, db, pin, time, "/blocks/4250905/txs/cbor")?, 0)?
+        assert encoded_tx == "338bff465aab0459b4ceb3f94e24788f8433e97977ebceccc5caba8b3cc49265"
+        assert cbor_digest == "89f88de0b8498ef9a2062ccd820175b88e36b1672ef348fbed32f961e31693b9"
+    }
+}
+
+// An enterprise address of a test network.
+priv fn test_address(byte: u8) -> Vec<u8> {
+    let bytes: Vec<u8> = [0x60]
+    for _ in 0..28u64 { bytes.push(byte) }
+    bytes
+}
+
+priv fn payment(byte: u8, lovelace: u64) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.bytes(test_address(byte).view_of())
+    e.u64(lovelace)
+    e.finish()
+}
+
+priv fn put_inputs(mut e: cbor.Encoder, inputs: [transaction.Input]) {
+    e.array(inputs.len())
+    for input in inputs {
+        e.array(2)
+        e.bytes(input.id)
+        e.u64(input.index.to_u64())
+    }
+}
+
+// A Conway transaction body; with `returned`, it declares `collateral` and returns that output.
+priv fn body(
+    inputs: [transaction.Input], outputs: [Vec<u8>], fee: u64, collateral: [transaction.Input],
+    returned: Option<Vec<u8>>, total: Option<u64>,
+) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    let extra: u64 = if returned.is_some() { 2 } else { 0 }
+    let declared: u64 = if total.is_some() { 1 } else { 0 }
+    e.map(3 + extra + declared)
+    e.u64(0)
+    put_inputs(mut e, inputs)
+    e.u64(1)
+    e.array(outputs.len())
+    for out in outputs { e.raw(out.view_of()) }
+    e.u64(2)
+    e.u64(fee)
+    if returned is .Some(out) {
+        e.u64(13)
+        put_inputs(mut e, collateral)
+        e.u64(16)
+        e.raw(out.view_of())
+    }
+    if total is .Some(paid) {
+        e.u64(17)
+        e.u64(paid)
+    }
+    e.finish()
+}
+
+// A synthetic Conway block whose header commits to its body; no signature in it holds. `invalid`
+// lists the transactions whose scripts failed.
+priv fn conway_block(bodies: [Vec<u8>], invalid: [u64]) -> Vec<u8> needs { headers.Native } fails { headers.NativeFault } {
+    let txs = cbor.Encoder.new()
+    txs.array(bodies.len())
+    for one in bodies { txs.raw(one.view_of()) }
+    let witnesses = cbor.Encoder.new()
+    witnesses.array(bodies.len())
+    for _ in bodies { witnesses.map(0) }
+    let auxiliary = cbor.Encoder.new()
+    auxiliary.map(0)
+    let failed = cbor.Encoder.new()
+    failed.array(invalid.len())
+    for index in invalid { failed.u64(index) }
+    let segments: Vec<Vec<u8>> = [txs.finish(), witnesses.finish(), auxiliary.finish(), failed.finish()]
+    let hashes: [u8; 128] = [0; 128]
+    let size: u64 = 0
+    for i in 0..4u64 {
+        headers.blake2b(segments[i].view_of(), mut hashes[i * 32..i * 32 + 32])?
+        size += segments[i].len()
+    }
+    let body_hash: [u8; 32] = [0; 32]
+    headers.blake2b(hashes, mut body_hash)?
+
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(blocks.CONWAY.to_u64())
+    e.array(5)
+    e.array(2)
+    e.array(10)
+    e.u64(1)
+    e.u64(100)
+    e.bytes([0u8; 32])
+    e.bytes([1u8; 32])
+    e.bytes([2u8; 32])
+    e.array(2)
+    e.bytes([3u8; 64])
+    e.bytes([4u8; 80])
+    e.u64(size)
+    e.bytes(body_hash)
+    e.array(4)
+    e.bytes([5u8; 32])
+    e.u64(0)
+    e.u64(0)
+    e.bytes([6u8; 64])
+    e.array(2)
+    e.u64(10)
+    e.u64(0)
+    e.bytes([7u8; 448])
+    for segment in segments { e.raw(segment.view_of()) }
+    e.finish()
+}
+
+// An entry of an address listing with one transaction.
+priv fn entry(address: str, tx: str) -> str {
+    "{\"address\":\"$address\",\"transactions\":[{\"tx_hash\":\"$tx\"}]}"
+}
+
+test "a failed script spends the collateral in place of its inputs and makes only the return" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let spend = transaction.Input { id: [0xa1; 32], index: 0 }
+        let idle = transaction.Input { id: [0xb2; 32], index: 1 }
+        let pledged = transaction.Input { id: [0xc3; 32], index: 2 }
+        let other = transaction.Input { id: [0xd4; 32], index: 3 }
+        let unused = transaction.Input { id: [0xe5; 32], index: 0 }
+        // A valid transaction, a failed one with a total collateral of 20, and a failed one
+        // without it, whose collateral of 80 returns 70.
+        let bodies: Vec<Vec<u8>> = [
+            body([spend], [payment(1, 100), payment(2, 200)], 7, [], .None, .None),
+            body([idle], [payment(3, 999)], 5, [pledged], .Some(payment(4, 30)), .Some(20)),
+            body([unused], [payment(5, 999)], 6, [other], .Some(payment(6, 70)), .None),
+        ]
+        let dir = std.test.TempDir.with_prefix("bfblocks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        let chain: Vec<Vec<u8>> = [conway_block(bodies.view_of(), [1, 2])?]
+        commit_chain(mut db, mut history, chain.view_of())?
+        // The outputs that are spent; the inputs of the failed transactions are not among them.
+        let batch = bfrows.Batch.new()
+        for (input, byte, lovelace) in [(spend, 0x0au8, 1000u64), (pledged, 0x0cu8, 50u64), (other, 0x0du8, 80u64)] {
+            let coin = bfrows.Coin { id: input.id, index: input.index.to_u64(), kind: blocks.CONWAY, raw: payment(byte, lovelace) }
+            put_coin(mut batch, coin)
+        }
+        add_rows(mut history, move batch)?
+        let time = eras.Timeline.new(0, [eras.Params.shelley(432_000, 1000, 2160, 1, 20)?])?
+        let pin = db.pin(1)?
+
+        assert ask(history, db, pin, time, "/blocks/1")? == "{\"time\":100,\"height\":1,\"hash\":\"f969280cc28ed2d3963cc5663f2a9f039924c881a42215147dba0ada00a3e1bf\",\"slot\":100,\"epoch\":0,\"epoch_slot\":100,\"slot_leader\":\"pool1l2ljw9g83le3xjlmrx5a9r6xc37xz3aemswudmdl00tpklvgxe3\",\"size\":424,\"tx_count\":3,\"output\":\"400\",\"fees\":\"37\",\"block_vrf\":\"vrf_vk1qgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpq0csljm\",\"op_cert\":\"0505050505050505050505050505050505050505050505050505050505050505\",\"op_cert_counter\":\"0\",\"previous_block\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"next_block\":null,\"confirmations\":0}"
+        let valid = "60329bc09985cd6e44ef523fd5a6183f3a34a26677e8f9b1ce22d9a28ad7114f"
+        let declared = "6b65c549fecd06eb9de47a1f8e3d608380913c774ae977af254c725f4f3102d5"
+        let computed = "f666d2aea07cb6c731e4835def1a9f34c3a8704a5803048824e26ad128eae3e1"
+        let items: Vec<str> = [
+            entry("addr_test1vq9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2lvzys", valid),
+            entry("addr_test1vqpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqsw74k48", valid),
+            entry("addr_test1vqqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgasfzjt", valid),
+            entry("addr_test1vqrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpszmk0da", computed),
+            entry("addr_test1vqxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrq9p39ax", declared),
+            entry("addr_test1vqxs6rgdp5xs6rgdp5xs6rgdp5xs6rgdp5xs6rgdp5xs6rg45n0mx", computed),
+            entry("addr_test1vqzqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqpqg3v3", declared),
+        ]
+        assert ask(history, db, pin, time, "/blocks/1/addresses")? == "[${std.text.join(items, ",")}]"
+        // The CBOR of a failed transaction says so.
+        let encoded = ask(history, db, pin, time, "/blocks/1/txs/cbor", apitypes.Page { number: 2, count: 1 })?
+        assert encoded == "[{\"tx_hash\":\"$declared\",\"cbor\":\"84${std.enc.hex_str(bodies[1].view_of())}a0f4f6\"}]"
+    }
+}
+
+test "only the block routes answer, and only to well-formed block names" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfblocks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        commit_chain(mut db, mut history, chain_of(VECTOR)?.view_of())?
+        let time = vector_time(33)?
+        let pin = db.pin(8)?
+
+        for path in ["/epochs/1/blocks", "/blocksx", "/blocks/1/foo", "/blocks/slot/3/txs", "/blocks/epoch/0"] {
+            assert ask(history, db, pin, time, path)? == "none"
+        }
+        let hash: Option<apitypes.Error> = .Some(.Invalid { reason: "Missing or malformed block hash." })
+        for path in ["/blocks/latest/next", "/blocks/latest/addresses", "/blocks/abc", "/blocks/slot"] {
+            assert refused(history, db, pin, time, path) == hash
+        }
+        assert refused(history, db, pin, time, "/blocks/2147483648")
+            == .Some(.Invalid { reason: "Missing, out of range or malformed block number." })
+        assert refused(history, db, pin, time, "/blocks/slot/-1")
+            == .Some(.Invalid { reason: "Missing, out of range or malformed slot_number." })
+        assert refused(history, db, pin, time, "/blocks/epoch/x/slot/1")
+            == .Some(.Invalid { reason: "Missing, out of range or malformed epoch_number." })
+        // A block hash is found only in lower case.
+        assert refused(history, db, pin, time, "/blocks/C566261B9E2778B0A893E8BF31EA10EF41FB1872EE35630DB8644A2BE01D2A0E")
+            == .Some(.Missing)
+    }
+}
+
+priv fn prime_ledger() -> ledger.State
+    needs { std.sys.Fs, std.sys.Env, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, headers.NativeFault } {
+    let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let launch = genesis.load(manifest, "$cache/profiles/prime-mainnet/configuration.yaml", .Some("prime-mainnet"))?
+    ledger.start(launch, manifest.profiles[launch.profile], [0xbf; 16])?
+}
+
+// The row that the base projection gives [[project]] for `data` at `height`.
+priv fn row(height: u64, data: [u8]) -> bfrows.Block
+    needs { headers.Native } fails { cbor.Error, apitypes.Error, headers.NativeFault } {
+    let at = blocks.inspect(data, 21_600)?
+    let pool: Option<[u8; 28]> = match decode(data, 21_600)?.producer {
+        .Issuer(header) => {
+            let id: [u8; 28] = [0; 28]
+            headers.blake2b(header.issuer_vkey, mut id)?
+            .Some(id)
+        },
+        .Boundary | .Byron(_) => .None,
+    }
+    bfrows.Block {
+        height, slot: at.header.slot, number: at.header.number,
+        hash: headers.header_hash(at.header.kind, data[at.start..at.end])?,
+        epoch: 0, epoch_slot: 0, kind: at.header.kind, pool, effects: [],
+    }
+}
+
+test "the ledger state marks the blocks of genesis delegates that are no pool" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let chain = chain_of(PRIME)?
+        let state = prime_ledger()?
+        let dir = std.test.TempDir.with_prefix("bfblocks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        let batch = bfrows.Batch.new()
+        for at in 0..chain.len() {
+            let data = chain[at].view_of()
+            let change = state.apply(data)?
+            let real = row(at + 1, data)?
+            let hash = real.hash
+            project(history, real, data, state, change, mut batch)
+            // The Shelley blocks from 111 on are those of the genesis delegates; Byron has none.
+            assert batch.get(history, bfrows.key(GENESIS_ISSUED, hash).view_of())?.is_some() == (at >= 111)
+            if at == 111 {
+                // Neither a pool's block nor a Praos block of the delegate's key is marked.
+                let pooled = row(at + 1, data)?
+                pooled.hash = [9; 32]
+                pooled.pool = Option.Some([9; 28])
+                project(history, pooled, data, state, change, mut batch)
+                let praos = row(at + 1, data)?
+                praos.hash = [8; 32]
+                praos.kind = blocks.BABBAGE
+                project(history, praos, data, state, change, mut batch)
+                for unmarked in [[9u8; 32], [8u8; 32]] {
+                    assert batch.get(history, bfrows.key(GENESIS_ISSUED, unmarked).view_of())?.is_none()
+                }
+            }
+        }
+    }
+}

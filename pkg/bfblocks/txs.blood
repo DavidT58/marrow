@@ -1,0 +1,232 @@
+// The transactions of a block, their CBOR and the addresses that they spend from and pay to.
+namespace bfblocks
+
+/// The transactions of one block, as views into its bytes.
+priv enum Txs {
+    /// Shelley and later.
+    Segmented(Vec<txseq.Tx>)
+    /// The `TxAux` items of a Byron block; a boundary block has none.
+    Byron(Vec<[u8]>)
+}
+
+/// An address that a transaction spends from or pays to.
+priv struct Use {
+    address: str
+    tx: u64
+}
+
+priv fn transactions(data: [u8], block: Block) -> Txs from { data }
+    needs { headers.Native } fails { apitypes.Error } {
+    match block.producer {
+        .Boundary => .Byron([]),
+        .Byron(_) => {
+            let items = byron_items(data) catch { _ => fail internal("a stored Byron block does not decode") }
+            .Byron(items)
+        },
+        .Issuer(header) => {
+            let items = txseq.parse(data, block.kind, block.body, header.body_size, header.body_hash) catch {
+                _ => fail internal("a stored block body does not match its header"),
+            }
+            .Segmented(items)
+        },
+    }
+}
+
+// The items of a Byron main block `[1, [header, [transactions, ssc, delegation, update], extra]]`.
+priv fn byron_items(data: [u8]) -> Vec<[u8]> from { data } fails { cbor.Error } {
+    let n = data.len()
+    let d = cbor.Decoder.new(data, cbor.Options { max_bytes: n, max_depth: n, max_items: n })?
+    let _ = d.array(data)?
+    let _ = d.u64(data)?
+    let _ = d.array(data)?
+    d.skip(data)?
+    let _ = d.array(data)?
+    let length = d.array(data)?
+    let items: Vec<[u8]> = []
+    loop {
+        if length is .Some(count) {
+            if items.len() == count { break }
+        } else if d.peek_kind(data)? is .Break {
+            break
+        }
+        items.push(wire.raw(mut d, data)?)
+    }
+    items
+}
+
+// A method named `len` is for the built-in collections only.
+priv fn count_of(txs: Txs) -> u64 {
+    match txs {
+        .Segmented(items) => items.len(),
+        .Byron(items) => items.len(),
+    }
+}
+
+priv fn Txs.id(txs: Txs, i: u64) -> [u8; 32] needs { headers.Native } fails { apitypes.Error } {
+    match txs {
+        .Segmented(items) => {
+            let id: [u8; 32] = [0; 32]
+            headers.blake2b(items[i].body, mut id) catch { _ => fail internal("BLAKE2b failed") }
+            id
+        },
+        .Byron(items) => byron_tx(items[i])?.id,
+    }
+}
+
+priv fn byron_tx(data: [u8]) -> byrontx.Tx needs { headers.Native } fails { apitypes.Error } {
+    byrontx.parse(data) catch { _ => fail internal("a stored Byron transaction does not decode") }
+}
+
+// The body of `tx` as the ledger applied it: after a failed script the collateral is spent in
+// place of the inputs, and the collateral return is the only output.
+priv fn applied(kind: u8, tx: txseq.Tx) -> transaction.Body fails { apitypes.Error } {
+    let body = transaction.parse_body(kind, tx.body) catch { _ => fail internal("a stored transaction does not decode") }
+    if !tx.phase2_valid {
+        body.inputs = body.collateral.clone()
+        body.outputs.clear()
+        if body.collateral_return is .Some(span) { body.outputs.push(span) }
+    }
+    body
+}
+
+// The first item of an array: the `Tx` of a `TxAux` `[tx, witnesses]`.
+priv fn first_item(data: [u8]) -> [u8] from { data } fails { cbor.Error } {
+    let n = data.len()
+    let d = cbor.Decoder.new(data, cbor.Options { max_bytes: n, max_depth: n, max_items: n })?
+    let _ = d.array(data)?
+    wire.raw(mut d, data)?
+}
+
+priv fn output_of(kind: u8, data: [u8]) -> outputs.Output from { data } fails { apitypes.Error } {
+    outputs.parse(kind, data) catch { _ => fail internal("a stored output does not decode") }
+}
+
+priv fn spent(history: store.Store, input: transaction.Input) -> bfrows.Coin
+    needs { store.Native } fails { apitypes.Error } {
+    let found = bfrows.output(history, input.id, input.index.to_u64())?
+    let .Some(coin) = found else { fail internal("the history has no output ${std.enc.hex_32(input.id)}#${input.index}") }
+    coin
+}
+
+// The lovelace of the spent outputs that `inputs` name.
+priv fn held(history: store.Store, inputs: [transaction.Input]) -> u64
+    needs { store.Native } fails { apitypes.Error } {
+    let total: u64 = 0
+    for input in inputs {
+        let coin = spent(history, input)?
+        total += output_of(coin.kind, coin.raw.view_of())?.value.coin
+    }
+    total
+}
+
+// The hashes of the transactions on `page`, newest first when it is descending, with their CBOR
+// for the CBOR route. The reference database keeps a Shelley or later transaction whole, from
+// Alonzo on with the validity flag, and a Byron transaction without its witnesses, as the ledger
+// encodes it again.
+priv fn put_transactions(txs: Txs, kind: u8, page: apitypes.Page, encoded: bool, mut out: str)
+    needs { headers.Native } fails { apitypes.Error } {
+    let count = count_of(txs)
+    let skip = skipped(page)
+    let end = std.num.min(count, skip.saturating_add(page.count))
+    out.push("[")
+    for k in skip..end {
+        let i = if page.descending { count - 1 - k } else { k }
+        if k > skip { out.push(",") }
+        let id = txs.id(i)?
+        if encoded {
+            out.push("{\"tx_hash\":")
+            put_hex(id, mut out)
+            out.push(",\"cbor\":\"")
+            match txs {
+                .Segmented(items) => {
+                    let e = cbor.Encoder.new()
+                    txenvelope.put(kind, items[i], mut e) catch { _ => fail internal("a transaction of an unknown era") }
+                    std.enc.push_hex(mut out, e.view_of(), e.len())
+                },
+                .Byron(items) => {
+                    let whole = byrontx.canonical(items[i]) catch { _ => fail internal("a stored Byron transaction does not decode") }
+                    let body = first_item(whole.view_of()) catch { _ => fail internal("a stored Byron transaction does not decode") }
+                    std.enc.push_hex(mut out, body, body.len())
+                },
+            }
+            out.push("\"}")
+        } else {
+            put_hex(id, mut out)
+        }
+    }
+    out.push("]")
+}
+
+// The addresses of the block in byte order of their text, each with the transactions that spend
+// from it or pay to it, in block order.
+priv fn put_addresses(history: store.Store, txs: Txs, kind: u8, page: apitypes.Page, mut out: str)
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let uses: Vec<Use> = []
+    let ids: Vec<[u8; 32]> = []
+    match txs {
+        .Segmented(items) => {
+            for i in 0..items.len() {
+                let tx = items[i]
+                ids.push(txs.id(i)?)
+                let body = applied(kind, tx)?
+                for input in body.inputs {
+                    let coin = spent(history, input)?
+                    let source = output_of(coin.kind, coin.raw.view_of())?
+                    uses.push(Use { address: address_text(coin.kind, source.address)?, tx: i })
+                }
+                for span in body.outputs {
+                    let made = output_of(kind, span.of(tx.body))?
+                    uses.push(Use { address: address_text(kind, made.address)?, tx: i })
+                }
+            }
+        },
+        .Byron(items) => {
+            for i in 0..items.len() {
+                let tx = byron_tx(items[i])?
+                ids.push(tx.id)
+                for input in tx.inputs {
+                    let coin = spent(history, input)?
+                    let source = output_of(coin.kind, coin.raw.view_of())?
+                    uses.push(Use { address: address_text(coin.kind, source.address)?, tx: i })
+                }
+                for output in tx.outputs {
+                    uses.push(Use { address: address_text(blocks.BYRON_MAIN, output.address.view_of())?, tx: i })
+                }
+            }
+        },
+    }
+    uses.sort_by { a, b => match std.text.cmp(a.address, b.address) { .Equal => a.tx.cmp(b.tx), order => order } }
+
+    let skip = skipped(page)
+    let group: u64 = 0
+    let shown: u64 = 0
+    let from: u64 = 0
+    out.push("[")
+    while from < uses.len() && shown < page.count {
+        let to = from + 1
+        while to < uses.len() && uses[to].address == uses[from].address { to += 1 }
+        if group >= skip {
+            if shown > 0 { out.push(",") }
+            out.push("{\"address\":\"${uses[from].address}\",\"transactions\":[")
+            for k in from..to {
+                if k == from || uses[k].tx != uses[k - 1].tx {
+                    if k > from { out.push(",") }
+                    out.push("{\"tx_hash\":")
+                    put_hex(ids[uses[k].tx], mut out)
+                    out.push("}")
+                }
+            }
+            out.push("]}")
+            shown += 1
+        }
+        group += 1
+        from = to
+    }
+    out.push("]")
+}
+
+// The address text of output bytes of a block of `kind`, in the form that the ledger keeps.
+priv fn address_text(kind: u8, raw: [u8]) -> str fails { apitypes.Error } {
+    let kept = address.ledger_bytes(kind, raw) catch { _ => fail internal("a stored address does not decode") }
+    apiaddr.encode(kept.view_of()) catch { _ => fail internal("a stored address has no text") }
+}

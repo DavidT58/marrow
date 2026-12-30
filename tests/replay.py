@@ -80,6 +80,11 @@ if __name__ == '__main__':
     parser.add_argument('--epoch', action='store_true', help='also compare stake, rewards and parameters')
     parser.add_argument('--persist', action='store_true', help='exercise resume and storage isolation on a short prefix')
     parser.add_argument('--timeout', type=int, default=300, help='seconds for the whole replay')
+    parser.add_argument('--results', type=Path, help='retain both state dumps in a new private directory')
     options = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix='marrow-replay-') as root:
-        exercise(options.binary, Path(root), options.epoch, options.timeout, options.persist)
+    if options.results:
+        options.results.mkdir(parents=True, mode=0o700)
+        exercise(options.binary, options.results, options.epoch, options.timeout, options.persist)
+    else:
+        with tempfile.TemporaryDirectory(prefix='marrow-replay-') as root:
+            exercise(options.binary, Path(root), options.epoch, options.timeout, options.persist)

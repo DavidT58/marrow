@@ -1,0 +1,211 @@
+// `/txs/{hash}` and its sub-resources: the lookups in the history and the stored block, and the
+// choice of the renderer.
+namespace bftx
+
+// The table of `bfepochs` that keeps, at `bfrows.item(POOL_CERTIFICATES, pool, height, tx, index)`,
+// each pool registration certificate: its kind 1, the epoch in which it takes effect, big-endian,
+// and the transaction id.
+priv const POOL_CERTIFICATES: u8 = 80
+priv const POOL_ROW_BYTES: u64 = 41
+
+@derive(Copy, Eq)
+priv enum Resource {
+    Content
+    Utxos
+    Stakes
+    Delegations
+    Withdrawals
+    Mirs
+    PoolUpdates
+    PoolRetires
+    Metadata
+    MetadataCbor
+    Redeemers
+    RequiredSigners
+    Cbor
+}
+
+/// Answers `/txs/{hash}` and its sub-resources; `path` is the route below `/api/v0`, and `.None`
+/// is for the paths of other packages. `history` must be at the tip of `pin`. `epoch_slots` is the
+/// Byron epoch length and `network` 0 for a testnet or 1 for mainnet. A hash that no transaction
+/// has fails `.Missing`.
+pub fn query(
+    history: store.Store, db: store.Store, pin: store.Pin, time: eras.Timeline, epoch_slots: u64,
+    network: u8, path: str,
+) -> Option<str> needs { store.Native, headers.Native } fails { apitypes.Error } {
+    if !path.starts_with("/txs/") { return .None }
+    let rest: view str = path[5..]
+    let cut = std.text.find(rest, "/") ?? rest.len()
+    let found: Option<Resource> = if cut < rest.len() { resource(rest[cut + 1..]) } else { .Some(.Content) }
+    let .Some(wanted) = found else { return .None }
+    let name: view str = rest[..cut]
+    if name.len() != 64 || !std.enc.is_lower_hex(name) { fail .Missing }
+    let id: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode(name, mut id) catch { _ => fail .Missing }
+
+    let .Some(at) = bfrows.transaction(history, id)? else { fail .Missing }
+    let stored = db.block_at(at.height, .Some(pin.snapshot())) catch { e => fail .Internal { reason: e.describe() } }
+    let .Some(raw) = stored else { fail .Internal { reason: "history places a transaction in a missing block" } }
+    let block = blocks.inspect(raw.view_of(), epoch_slots) catch { _ => fail undecodable() }
+    if block.header.kind == BYRON_MAIN {
+        return .Some(byron_route(history, raw.view_of(), block, id, at, time, wanted)?)
+    }
+
+    let tx = shelley_tx(raw.view_of(), block, at.tx)?
+    if tx.id != id { fail misplaced() }
+    let answer: str = match wanted {
+        .Content => {
+            let spent = outputs_of(history, tx.consumed())?
+            content(tx, place(raw.view_of(), block, time, at.tx)?, spent.view_of())?
+        },
+        .Utxos => shelley_utxos(history, tx)?,
+        .Stakes => stakes(tx, chain_network(network)?)?,
+        .Delegations => delegations(tx, chain_network(network)?, epoch_of(time, block.header.slot)?)?,
+        .Withdrawals => withdrawals(tx)?,
+        .Mirs => mirs(tx, chain_network(network)?)?,
+        .PoolUpdates => {
+            let active = activations(history, tx, at)?
+            pool_updates(tx, chain_network(network)?, active.view_of())?
+        },
+        .PoolRetires => pool_retires(tx)?,
+        .Metadata => bfmetadata.tx_json(tx.kind, tx.parts.auxiliary, tx.parts.phase2_valid)?,
+        .MetadataCbor => bfmetadata.tx_cbor(tx.kind, tx.parts.auxiliary, tx.parts.phase2_valid)?,
+        .Redeemers => {
+            let pointers = tx.redeemer_entries()?
+            if pointers.is_empty() {
+                "[]"
+            } else {
+                let spent = outputs_of(history, tx.body.inputs.view_of())?
+                let epoch = epoch_of(time, block.header.slot)?
+                let .Some(prices) = bfrows.prices(history, epoch)? else {
+                    fail .Internal { reason: "history lacks the execution prices" }
+                }
+                redeemer_rows(tx, mut pointers, spent.view_of(), prices)?
+            }
+        },
+        .RequiredSigners => required_signers(tx)?,
+        .Cbor => cbor_object(tx.bytes()?.view_of()),
+    }
+    .Some(answer)
+}
+
+priv fn byron_route(
+    history: store.Store, raw: [u8], block: blocks.Block, id: [u8; 32], at: bfrows.Location,
+    time: eras.Timeline, wanted: Resource,
+) -> str needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let tx = byron_tx(raw, at.tx)?
+    if tx.parsed.id != id { fail misplaced() }
+    match wanted {
+        .Content => {
+            let spent = outputs_of(history, tx.parsed.inputs.view_of())?
+            byron_content(tx, place(raw, block, time, at.tx)?, spent.view_of())?
+        },
+        .Utxos => {
+            let spent = outputs_of(history, tx.parsed.inputs.view_of())?
+            let consumers: Vec<Option<[u8; 32]>> = []
+            for i in 0..tx.parsed.outputs.len() { consumers.push(spender(history, id, i)?) }
+            byron_utxos(tx, spent.view_of(), consumers.view_of())?
+        },
+        .Cbor => cbor_object(tx.bytes()),
+        // A Byron transaction has no certificates, withdrawals, metadata, scripts or signers.
+        _ => "[]",
+    }
+}
+
+priv fn shelley_utxos(history: store.Store, tx: Tx) -> str
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let spent: Vec<bfrows.Coin> = []
+    let referenced: Vec<bfrows.Coin> = []
+    // A failed transaction consumes neither its spending nor its reference inputs.
+    if tx.parts.phase2_valid {
+        spent = outputs_of(history, tx.body.inputs.view_of())?
+        referenced = outputs_of(history, tx.body.reference_inputs.view_of())?
+    }
+    let collateral = outputs_of(history, tx.body.collateral.view_of())?
+    let consumers: Vec<Option<[u8; 32]>> = []
+    for made in tx.created() { consumers.push(spender(history, tx.id, made.index)?) }
+    utxos(tx, spent.view_of(), referenced.view_of(), collateral.view_of(), consumers.view_of())?
+}
+
+// The outputs that `refs` name, in their order.
+priv fn outputs_of(history: store.Store, refs: [transaction.Input]) -> Vec<bfrows.Coin>
+    needs { store.Native } fails { apitypes.Error } {
+    let coins = Vec.with_capacity<bfrows.Coin>(refs.len())
+    for input in refs {
+        let .Some(coin) = bfrows.output(history, input.id, input.index.to_u64())? else {
+            fail .Internal { reason: "history lacks a spent output" }
+        }
+        coins.push(move coin)
+    }
+    coins
+}
+
+// The transaction that spent output `index` of `id`.
+priv fn spender(history: store.Store, id: [u8; 32], index: u64) -> Option<[u8; 32]>
+    needs { store.Native } fails { apitypes.Error } {
+    let out = bfrows.outref(id, index)
+    let .Some(data) = bfrows.get(history, bfrows.key(bfrows.SPENT, out.view_of()).view_of())? else { return .None }
+    if data.len() != 32 { fail .Internal { reason: "invalid history spend" } }
+    let hash: [u8; 32] = [0; 32]
+    for i in 0..32u64 { hash[i] = data[i] }
+    .Some(hash)
+}
+
+// The epoch in which each pool registration certificate of `tx` takes effect.
+priv fn activations(history: store.Store, tx: Tx, at: bfrows.Location) -> Vec<u64>
+    needs { store.Native } fails { apitypes.Error } {
+    let entries = tx.certificate_entries()?
+    let active: Vec<u64> = []
+    for i in 0..entries.len() {
+        if entries[i].certificate is .PoolRegistration { pool } {
+            let key = bfrows.item(POOL_CERTIFICATES, pool.operator, at.height, at.tx, i)
+            let .Some(row) = bfrows.get(history, key.view_of())? else {
+                fail .Internal { reason: "history lacks a pool certificate" }
+            }
+            if row.len() != POOL_ROW_BYTES || row[0] != 1 { fail .Internal { reason: "invalid history pool certificate" } }
+            active.push(std.bytes.load_u64_be(row.view_of(), 1))
+        }
+    }
+    active
+}
+
+priv fn resource(name: str) -> Option<Resource> {
+    match name {
+        "utxos" => .Some(.Utxos),
+        "stakes" => .Some(.Stakes),
+        "delegations" => .Some(.Delegations),
+        "withdrawals" => .Some(.Withdrawals),
+        "mirs" => .Some(.Mirs),
+        "pool_updates" => .Some(.PoolUpdates),
+        "pool_retires" => .Some(.PoolRetires),
+        "metadata" => .Some(.Metadata),
+        "metadata/cbor" => .Some(.MetadataCbor),
+        "redeemers" => .Some(.Redeemers),
+        "required_signers" => .Some(.RequiredSigners),
+        "cbor" => .Some(.Cbor),
+        _ => .None,
+    }
+}
+
+priv fn place(raw: [u8], block: blocks.Block, time: eras.Timeline, position: u64) -> Place
+    needs { headers.Native } fails { apitypes.Error } {
+    let hash = headers.header_hash(block.header.kind, raw[block.start..block.end]) catch { _ => fail hashing() }
+    let ms = time.time_of(block.header.slot) catch { _ => fail outside_history() }
+    Place { block: hash, number: block.header.number, slot: block.header.slot, time: ms / 1000, position }
+}
+
+priv fn epoch_of(time: eras.Timeline, slot: u64) -> u64 fails { apitypes.Error } {
+    let at = time.epoch_of(slot) catch { _ => fail outside_history() }
+    at.epoch
+}
+
+priv fn chain_network(id: u8) -> address.Network fails { apitypes.Error } {
+    let .Some(network) = address.Network.from_id(id) else { fail .Internal { reason: "unknown network id" } }
+    network
+}
+
+priv fn cbor_object(bytes: [u8]) -> str { "{\"cbor\":\"${std.enc.hex_str(bytes)}\"}" }
+
+priv fn misplaced() -> apitypes.Error { .Internal { reason: "history places another transaction there" } }
+
+priv fn outside_history() -> apitypes.Error { .Internal { reason: "slot is outside the era history" } }

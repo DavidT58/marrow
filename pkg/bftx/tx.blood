@@ -1,0 +1,214 @@
+// The transactions of stored blocks: standalone bytes and the facts that the routes read from
+// them. As db-sync records it, a transaction that failed phase 2 has no effect but its collateral:
+// no certificates, withdrawals, mint, redeemers or signers, and no output but the return.
+namespace bftx
+
+priv const BYRON_MAIN: u8 = 1
+priv const SHELLEY: u8 = 2
+priv const ALONZO: u8 = 5
+priv const BABBAGE: u8 = 6
+
+/// One Shelley to Conway transaction, as views into the bytes that hold it.
+pub struct Tx {
+    /// The block kind of its era, 2 Shelley to 7 Conway.
+    pub kind: u8
+    /// BLAKE2b-256 of the body as the chain writes it.
+    pub id: [u8; 32]
+    pub parts: txseq.Tx
+    pub body: transaction.Body
+}
+
+/// Decodes the transaction `parts` of a block of `kind`.
+pub fn Tx.read(kind: u8, move parts: txseq.Tx) -> Tx from { parts } needs { headers.Native } fails { apitypes.Error } {
+    if kind < SHELLEY { fail undecodable() }
+    let body = transaction.parse_body(kind, parts.body) catch { _ => fail undecodable() }
+    Tx { kind, id: hash32(parts.body)?, parts, body }
+}
+
+/// The ledger size: `[body, witness_set, auxiliary / null]`, without the validity flag.
+pub fn Tx.size(tx: Tx) -> u64 fails { apitypes.Error } {
+    let auxiliary: Option<u64> = if tx.parts.auxiliary is .Some(data) { .Some(data.len()) } else { .None }
+    fees.tx_size(tx.parts.body.len(), tx.parts.witnesses.len(), auxiliary) catch { _ => fail undecodable() }
+}
+
+/// The transaction as db-sync stores it, and `/txs/{hash}/cbor` gives it:
+/// `[body, witness_set, auxiliary / null]`, from Alonzo on with the validity before the last.
+pub fn Tx.bytes(tx: Tx) -> Vec<u8> fails { apitypes.Error } {
+    let e = cbor.Encoder.new()
+    txenvelope.put(tx.kind, tx.parts, mut e) catch { _ => fail undecodable() }
+    e.finish()
+}
+
+/// An output that a transaction created, as written, with its index.
+@derive(Copy)
+pub struct Made {
+    pub index: u64
+    pub raw: [u8]
+}
+
+/// The outputs that the ledger created: those of the body, or the collateral return after a
+/// phase-2 failure. Its index is then the number of body outputs.
+pub fn Tx.created(tx: Tx) -> Vec<Made> from { tx } {
+    if !tx.parts.phase2_valid {
+        if tx.body.collateral_return is .Some(span) {
+            return [Made { index: tx.body.outputs.len(), raw: span.of(tx.parts.body) }]
+        }
+        return []
+    }
+    let made = Vec.with_capacity<Made>(tx.body.outputs.len())
+    for i in 0..tx.body.outputs.len() {
+        made.push(Made { index: i, raw: tx.body.outputs[i].of(tx.parts.body) })
+    }
+    made
+}
+
+/// The inputs that the ledger consumed: the spending inputs, or the collateral after a phase-2
+/// failure.
+pub fn Tx.consumed(tx: Tx) -> [transaction.Input] from { tx } {
+    if tx.parts.phase2_valid { tx.body.inputs.view_of() } else { tx.body.collateral.view_of() }
+}
+
+/// The certificates that took effect, in body order: the position is the certificate index.
+pub fn Tx.certificate_entries(tx: Tx) -> Vec<certificates.Entry> from { tx } fails { apitypes.Error } {
+    if !tx.parts.phase2_valid { return [] }
+    let .Some(span) = tx.body.certificates else { return [] }
+    certificates.parse(tx.kind, span.of(tx.parts.body)) catch { _ => fail undecodable() }
+}
+
+/// The withdrawals that took effect, in ledger order.
+pub fn Tx.withdrawal_entries(tx: Tx) -> Vec<staking.Withdrawal> fails { apitypes.Error } {
+    if !tx.parts.phase2_valid { return [] }
+    let .Some(span) = tx.body.withdrawals else { return [] }
+    staking.parse_withdrawals(tx.kind, span.of(tx.parts.body)) catch { _ => fail undecodable() }
+}
+
+/// The minted and burned assets that took effect, in ledger order.
+pub fn Tx.mint_entries(tx: Tx) -> Vec<outputs.Minted> fails { apitypes.Error } {
+    if !tx.parts.phase2_valid { return [] }
+    let .Some(span) = tx.body.mint else { return [] }
+    outputs.parse_mint(tx.kind, span.of(tx.parts.body)) catch { _ => fail undecodable() }
+}
+
+/// The redeemers of a transaction whose scripts ran, in (purpose, index) order.
+pub fn Tx.redeemer_entries(tx: Tx) -> Vec<witnesses.Redeemer> from { tx } fails { apitypes.Error } {
+    if !tx.parts.phase2_valid || tx.kind < ALONZO { return [] }
+    let found = witnesses.parse(tx.kind, tx.parts.witnesses) catch { _ => fail undecodable() }
+    let witnesses.Witnesses { redeemers, .. } = move found
+    redeemers
+}
+
+/// The treasury donation that took effect.
+pub fn Tx.donation(tx: Tx) -> u64 {
+    if tx.parts.phase2_valid { tx.body.donation ?? 0 } else { 0 }
+}
+
+/// The Shelley to Conway transaction at `position` of the stored block `raw`, which `block`
+/// describes.
+pub fn shelley_tx(raw: [u8], block: blocks.Block, position: u64) -> Tx from { raw }
+    needs { headers.Native } fails { apitypes.Error } {
+    let kind = block.header.kind
+    if kind < SHELLEY { fail undecodable() }
+    let span = raw[block.start..block.end]
+    // The commitments to the body, which the splitter checks.
+    let (size, body_hash) = if kind >= BABBAGE {
+        let header = headers.parse(span) catch { _ => fail undecodable() }
+        (header.body_size, header.body_hash)
+    } else {
+        let wrapped = headers.parse_tpraos(span) catch { _ => fail undecodable() }
+        (wrapped.header.body_size, wrapped.header.body_hash)
+    }
+    let txs = txseq.parse(raw, kind, block.end, size, body_hash) catch {
+        headers.NativeFault { .. } => fail hashing(),
+        _ => fail undecodable(),
+    }
+    if position >= txs.len() { fail past_the_block() }
+    txs.truncate(position + 1)
+    let parts = txs.pop() catch { std.NotFound { .. } => fail past_the_block() }
+    Tx.read(kind, move parts)?
+}
+
+/// One Byron transaction. db-sync keeps it without its witnesses, in the canonical encoding that
+/// its ID is the hash of: its size and its CBOR are those bytes.
+pub struct ByronTx {
+    pub parsed: byrontx.Tx
+    priv encoded: Vec<u8>
+    priv start: u64
+    priv end: u64
+}
+
+/// Reads one `TxAux`, as a Byron block holds it.
+pub fn ByronTx.read(aux: [u8]) -> ByronTx needs { headers.Native } fails { apitypes.Error } {
+    let tx = byrontx.parse(aux) catch {
+        headers.NativeFault { .. } => fail hashing(),
+        _ => fail undecodable(),
+    }
+    let encoded = byrontx.canonical(aux) catch { _ => fail undecodable() }
+    let (start, end) = first_item(encoded.view_of()) catch { _ => fail undecodable() }
+    ByronTx { parsed: tx, encoded, start, end }
+}
+
+/// The canonical transaction `[inputs, outputs, attributes]`.
+pub fn ByronTx.bytes(b: ByronTx) -> [u8] from { b } { b.encoded[b.start..b.end] }
+
+/// The Byron transaction at `position` of the stored main block `raw`.
+pub fn byron_tx(raw: [u8], position: u64) -> ByronTx needs { headers.Native } fails { apitypes.Error } {
+    let found = byron_aux(raw, position) catch { _ => fail undecodable() }
+    let .Some(aux) = found else { fail past_the_block() }
+    ByronTx.read(aux)?
+}
+
+/// The standalone bytes of the transaction at `position` of the stored block `raw`, as
+/// `/txs/{hash}/cbor` gives them. `epoch_slots` is the Byron epoch length of the network.
+pub fn standalone(raw: [u8], position: u64, epoch_slots: u64) -> Vec<u8>
+    needs { headers.Native } fails { apitypes.Error } {
+    let block = blocks.inspect(raw, epoch_slots) catch { _ => fail undecodable() }
+    if block.header.kind == BYRON_MAIN {
+        let tx = byron_tx(raw, position)?
+        return tx.bytes().to_vec()
+    }
+    let tx = shelley_tx(raw, block, position)?
+    tx.bytes()?
+}
+
+// The `TxAux` at `position` of a Byron main block
+// `[1, [header, [txAux, ssc, delegation, update], extra]]`.
+priv fn byron_aux(raw: [u8], position: u64) -> Option<[u8]> from { raw } fails { cbor.Error } {
+    let n = raw.len()
+    let d = cbor.Decoder.new(raw, cbor.Options { max_bytes: n, max_depth: n, max_items: n, max_string_bytes: n })?
+    let _ = d.array(raw)?
+    let _ = d.u64(raw)?
+    let _ = d.array(raw)?
+    d.skip(raw)?
+    let _ = d.array(raw)?
+    // The list of transactions has an indefinite length.
+    let _ = d.array(raw)?
+    let at: u64 = 0
+    while !(d.peek_kind(raw)? is .Break) {
+        if at == position { return .Some(wire.raw(mut d, raw)?) }
+        d.skip(raw)?
+        at += 1
+    }
+    .None
+}
+
+// The bounds of the first item of the array `data`.
+priv fn first_item(data: [u8]) -> (u64, u64) fails { cbor.Error } {
+    let n = data.len()
+    let d = cbor.Decoder.new(data, cbor.Options { max_bytes: n, max_depth: n, max_items: n, max_string_bytes: n })?
+    let _ = d.array(data)?
+    let start = d.at()
+    d.skip(data)?
+    (start, d.at())
+}
+
+priv fn hash32(data: [u8]) -> [u8; 32] needs { headers.Native } fails { apitypes.Error } {
+    let out: [u8; 32] = [0; 32]
+    headers.blake2b(data, mut out) catch { _ => fail hashing() }
+    out
+}
+
+priv fn undecodable() -> apitypes.Error { .Internal { reason: "stored transaction does not decode" } }
+
+priv fn hashing() -> apitypes.Error { .Internal { reason: "BLAKE2b failed" } }
+
+priv fn past_the_block() -> apitypes.Error { .Internal { reason: "history position is past the block" } }

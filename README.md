@@ -40,9 +40,13 @@ node=.build/bin/marrow
 
 The second example uses the Vector testnet profile. `serve` uses Dingo launch settings. It does not run Dingo. A request for a producer or an unavailable API stops the launch.
 
+The launch mode also selects the rollback policy. `run` checks pending transactions again. It does not submit the contents of removed blocks. `serve` first checks the pending list. It then tries transactions from removed blocks in their original order. A local acceptance is not a confirmation.
+
+In `serve` mode, `localStateQueryViewMaxLifetime` limits each database view. The default is five minutes. A later query can reopen the same block only while it is available. The node never substitutes its current tip. At origin or after the block leaves the acquisition window, use an explicit reacquisition instead.
+
 Marrow saves local checkpoints after it validates and commits blocks. On restart it checks the original block bytes and points against the last immutable checkpoint, then replays the rest. Without a checkpoint it starts from genesis. Use `run --validate-db` for a full replay. Do not import a checkpoint from another node.
 
-Use the same node release and network profile on restart. The development database records the validation rules. If the identity differs, keep the old directory and replay the original blocks into a new directory. `--validate-db` does not convert a database.
+Use the same node release and network profile on restart. The development database records the validation rules. The current rules use `ledger/6`. Earlier rules did not check every withdrawal network on the collateral path. Keep the old directory and replay the original blocks into a new directory. `--validate-db` does not convert a database.
 
 Health checks can run before the ledger is ready. Peer and node socket listeners open only after the ledger and its query records agree. `SIGHUP` reloads the topology. `SIGINT` and `SIGTERM` stop the relay.
 
@@ -78,6 +82,8 @@ python3 tools/reference/reference.py --network vector-testnet --profile-release 
   -- python3 tests/relay.py .build/bin/marrow --downstream --clients --matrix /tmp/marrow-queries.json
 python3 tools/cluster/genesis11.py --marrow .build/bin/marrow
 python3 tools/cluster/script_fork.py --marrow .build/bin/marrow --protocol 8
+python3 tools/cluster/clients_flow.py --marrow .build/bin/marrow
+python3 tools/cluster/dormancy.py --marrow .build/bin/marrow
 python3 tools/cluster/cluster.py --relay marrow --marrow .build/bin/marrow --scenario bad-body
 ```
 

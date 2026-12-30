@@ -60,14 +60,18 @@ Marrow replayed each prefix from genesis. At the same slot and block hash, the [
 | Vector testnet | 2,132 | 46,051,199 | Conway | 10,858,699 | 8,020 |
 | Prime mainnet | 3,794 | 81,950,340 | Babbage | 3,040,313 | 5,201 |
 | Prime testnet | 3,821 | 82,533,577 | Babbage | 3,060,563 | 54,243 |
-| Cardano preprod | 3,187 | 68,839,186 | Conway | 2,622,666 | 1,491,713 |
-| Cardano mainnet | 1,069 | 23,090,396 | Mary | 5,407,975 | 1,415,268 |
+| Cardano preprod | 4,200 | 90,719,996 | Conway | 3,445,289 | 1,964,965 |
+| Cardano mainnet | 1,849 | 39,938,290 | Alonzo | 6,237,279 | 3,226,589 |
 
 These are fixed points, not today's heads. The control for both Vector histories was 10.5.3. The Prime control was 10.1.4. Cardano used 11.2.4 and [pinned block archives](tools/reference/prefixes.json). Its control used `db-analyser` to validate the original blocks, not a downloaded ledger snapshot.
 
-The Cardano mainnet comparison also matched at the Shelley and Allegra points. The Mary run processed 4,659,531 transactions. The [transition checks](tools/transitions) compare the state at the end of the first chunk in each era. They record changes that share a boundary.
+The Cardano mainnet comparison also matched at the Shelley, Allegra and Mary points. The Alonzo run processed 12,933,262 transactions. The [transition checks](tools/transitions) compare the state at the end of the first chunk in each era. They record changes that share a boundary. For Byron, the [reference reader](tools/state/byron.py) reads the stock node's ledger snapshot instead of using a Shelley query.
 
-The preprod run included 2,253,170 script executions and 1,903 transactions that took the collateral path. The Vector mainnet run included 128,749 script executions. A correct output set alone does not prove the cost of each execution or all refusal rules.
+The earlier preprod run through chunk count 3,187 included 2,253,170 script executions and 1,903 transactions that took the collateral path. The Vector mainnet run included 128,749 script executions. A correct output set alone does not prove the cost of each execution or all refusal rules.
+
+The [Conway corpus](tools/conformance/ledger_rules.py) checks 375 block transaction decisions: 142 acceptances and 233 refusals. All decisions agree. Some transactions fail more than one rule. The [test](pkg/ledger/conformance_tests.blood) lists the cases where the first refusal differs. It excludes 30 witness cases and three decoding cases. It starts from the recorded state at each slot. It does not run an epoch boundary.
+
+The private [governance](tools/cluster/vote_cycle.py) and [dormancy](tools/cluster/dormancy.py) tests compare answers with node 11.2.4. They cover protocol 10 to 11, deposit returns, DRep expiry, a vote of no confidence and a replacement committee. In the dormancy test all 54 measured boundaries matched. A separate run shortened the checkpoint interval to exercise recovery during those 18 epochs.
 
 The [execution comparison](tools/estimate/compare.py) covers 27 transactions on the two Vector networks and Prime testnet. It checks historical inputs and derived cases. The results match 45 individual execution budgets and 14 reported failures. The cases cover Plutus V1, V2 and V3 and all six purposes. When Ogmios reports only failures, the test cannot compare the budgets of successful scripts in the same transaction.
 
@@ -92,9 +96,13 @@ Each stock downstream reached the expected hash with only Marrow as its peer. Th
 
 The checks include expected error replies, not only successful reads. They do not cover every query in every era. The Cardano prefixes use a process-local historical clock for Marrow. The test delays the last historical `AwaitReply` to the stock reader until outstanding bodies arrive. The relay has one trusted root and no peer sharing in this test. This is not a live Genesis bootstrap test.
 
-The [two-mode check](tools/qualification/qualify.py) ran `run` and `serve` for all six profiles with build digest `90202751fbfa`. The Prime testnet prefix for that check ended at slot 21,594. Across 12 launches, 5,310 protocol checks, 242 CLI checks, 426 external Ogmios checks and 172 local answers passed. The client totals include 210 expected refusals for the current era. These results do not cover the wallet or db-sync services.
+The [two-mode check](tools/qualification/qualify.py) ran `run` and `serve` for all six profiles at revision `80e78c2`. Both hosts produced the same Linux and OCI archives. The Prime testnet prefix for that check ended at slot 21,594. Across 12 launches, 5,276 raw replies matched. The other 34 handshake checks confirmed the extra version offer. The tests also passed 242 CLI checks, 426 external Ogmios checks and 172 local answers. These results do not cover the wallet or db-sync services.
+
+`serve` also offers local version 23 on Prime and Vector. At that revision 383 checks used converted stock replies and 209 used derived values. Another 16 came from the clients themselves and 22 had no independent answer. None of these counts establishes direct equality with node 11 on those chains. The [read-only socket comparison](fixtures/dingowire/mapping.json) records differences between Dingo, Marrow and the stock release.
 
 The [connection tests](tests/duplex.py) ran both protocol directions on one TCP connection. On Prime testnet the relay served 1,069 headers and 20 blocks while it synchronized. It respected initiator-only roots and the peer-sharing setting. In a separate preprod test a root behind a firewall opened the only upstream connection. Both launch modes resumed from the same point after a disconnect. Neither used an unrelated peer on the same host.
+
+In the [firewalled root test](tests/inbound.py), the relay demoted a peer with ChainSync and BlockFetch replies outstanding. It finished those exchanges, kept the TCP connection, served blocks in the reverse direction and restarted the initiator protocols on that connection. Both launch modes passed.
 
 The [Genesis check](tests/bootstrap.py) used preprod and 11.2.4 without trusted local roots. With a minimum of 3, 5 or 6 ledger peers, both nodes stopped at block 2,159 when one peer was missing. Both resumed when the missing peer became available. The endpoints used one stock source. This tests the peer threshold, not independent sources of stake.
 
@@ -102,7 +110,11 @@ The [closed cluster](tools/cluster/cluster.py) uses two or three independent sto
 
 The [arrival test](tools/arrivals/arrivals.py) releases two blocks from the same slot in eight orders. This includes a header that arrives during a disk write. The relay and its reader selected the same block as the stock control. The [transaction test](tools/txexercise/run.py) also checks expiry, conflicting and dependent payments, a full pool, held monitor snapshots and resubmission after a fork.
 
+The [external client test](tools/cluster/clients_flow.py) uses Ogmios 6.8.0 and three stock producers. It checks payment, delegation, mint evaluation, submission, held states and followers across a fork and forced restarts. All 134 checks passed with the `run` rollback policy. The [Dingo policy](DESIGN.md#selection-and-validation) intentionally differs.
+
 The [fork comparison](tools/forkproof/forkproof.py) uses a stock relay as a control. It checks payments, stake registrations, deposits and governance records on competing branches. It also checks which state the client sees during a switch, after a forced stop and at later epoch boundaries. The private chain uses a short rollback window. A pass there does not prove full-size fork behavior.
+
+The [long fork test](tools/cluster/contested.py) used two independent branches with a rollback limit of 2,160 blocks. Both relays moved from that limit on the sparse branch to the same tip 5,401 blocks past the fork on the dense branch. Marrow took 3.44 s. The stock node missed the 30 s deadline. A separate observation recorded its switch at 47.99 s. The stock timing check remains a failure. One trial does not establish a speed ratio.
 
 The [Byron check](tests/byron.py) sent four original historical payments through two Marrow relays to a stock node in the isolated lab. The [pool check](tools/txexercise/run.py) uses a separate private network. The Dingo limit counts the submitted bytes and the outputs that the pool retains. The monitor reports the ledger measure. A payment can fit the second limit and wait at the first.
 
@@ -141,6 +153,8 @@ The second check used 429,497 Vector mainnet blocks through slot 1,922,398. Afte
 | Marrow | 86.51 s | 84.63–86.61 s |
 
 Both prefixes end in Babbage. The testnet prefix contains 17 transactions and the mainnet prefix contains 11. The nodes do not expose the same internal validation counters. These results do not establish full-chain speed or release eligibility.
+
+One longer Vector mainnet trial used build `a51e65df8069` and a separate 10.5.3 source host. Marrow reached the pinned Conway point at slot 41,493,598 in 1,906.01 s. It recovered in 41.02 s after `SIGKILL`. All 12 state checks, 10,248,852 headers and 122,944 sampled blocks matched. The peak process size was 322 MiB. The memory group peaked at 6,114 MiB, including the file cache. This trial has no paired controls or repeats. It does not pass the release gate.
 
 ## First work queue
 

@@ -1,0 +1,189 @@
+// The certificate step of the LEDGER rule, DRep expiry and the voters part of the epoch boundary.
+namespace voters
+
+/// Applies one certificate, the `cert_index`-th of transaction `tx_index`: DRep and committee
+/// certificates here, all others in `accounts`. It changes nothing when a rule refuses.
+pub fn State.certificate(
+    mut s: State,
+    mut accounts: staking.State,
+    certificate: certificates.Certificate,
+    tx_index: u16,
+    cert_index: u16,
+    env: staking.Env,
+    context: Context,
+    mut undo: Undo,
+) fails { Error, staking.Error } {
+    let mark = undo.changes.len()
+    errdefer revert_to(mut s, mut accounts, mut undo, mark)
+    certify(mut s, mut accounts, certificate, tx_index, cert_index, env, context, mut undo)?
+}
+
+/// The ledger step of one transaction that passed its phase-2 check: the withdrawals, in Conway
+/// the DRep expiries for its proposals and votes, then its certificates in order. It returns the
+/// amounts for the balance of its value, without proposal deposits. `proposes` says that it has
+/// proposal procedures and `drep_voters` are the DReps that vote in it. When a rule refuses, it
+/// changes nothing.
+pub fn State.apply(
+    mut s: State,
+    mut accounts: staking.State,
+    entries: [certificates.Entry],
+    withdrawals: [staking.Withdrawal],
+    proposes: bool,
+    drep_voters: [address.Credential],
+    tx_index: u16,
+    env: staking.Env,
+    context: Context,
+    mut undo: Undo,
+) -> staking.Amounts fails { Error, staking.Error } {
+    // The amounts come from the state before the transaction, as the ledger's value rule does.
+    let amounts = accounts.amounts(entries, withdrawals, env)?
+    let mark = undo.changes.len()
+    errdefer revert_to(mut s, mut accounts, mut undo, mark)
+    if env.protocol_major >= CONWAY_MAJOR {
+        // A transaction with a proposal ends the dormancy before the votes renew their DReps.
+        if proposes { end_dormancy(mut s, env.epoch, mut undo) }
+        for voter in drep_voters {
+            if s.dreps.get_cloned(voter) is .Some(current) {
+                let drep = current
+                drep.expiry = expiry(s, env.epoch, context.drep_activity)
+                set_drep(mut s, mut undo, voter, .Some(drep))
+            }
+        }
+    }
+    let changed = staking.Undo.new()
+    accounts.withdraw(withdrawals, env, mut changed)?
+    undo.changes.push(.Accounts { undo: changed })
+    for i in 0..entries.len() {
+        certify(mut s, mut accounts, entries[i].certificate, tx_index, i.to_u16(), env, context, mut undo)?
+    }
+    amounts
+}
+
+/// [[State.apply]] for the body that [[transaction.parse_body]] read from `raw`.
+pub fn State.apply_body(
+    mut s: State,
+    mut accounts: staking.State,
+    body: transaction.Body,
+    raw: [u8],
+    tx_index: u16,
+    env: staking.Env,
+    context: Context,
+    mut undo: Undo,
+) -> staking.Amounts fails { Error, staking.Error, cbor.Error } {
+    let entries: Vec<certificates.Entry> = []
+    if body.certificates is .Some(span) { entries = certificates.parse(body.kind, span.of(raw))? }
+    let withdrawals: Vec<staking.Withdrawal> = []
+    if body.withdrawals is .Some(span) { withdrawals = staking.parse_withdrawals(body.kind, span.of(raw))? }
+    let drep_voters: Vec<address.Credential> = []
+    if body.voting_procedures is .Some(span) {
+        for ballots in governance.parse_votes(span.of(raw))? {
+            if ballots.voter is .Drep { credential } { drep_voters.push(credential) }
+        }
+    }
+    let proposes = body.proposal_procedures.is_some()
+    s.apply(mut accounts, entries, withdrawals, proposes, drep_voters, tx_index, env, context, mut undo)?
+}
+
+/// The voters part of the boundary into a new epoch, after enactment (EPOCH): `dormant` says that
+/// no proposal is left whose lifetime reaches the new epoch, and `members` are the cold
+/// credentials of the committee now in office. Authorizations of other credentials go.
+pub fn State.boundary(
+    mut s: State, dormant: bool, members: [address.Credential], protocol_major: u64, mut undo: Undo,
+) {
+    if protocol_major < CONWAY_MAJOR { return }
+    if dormant { set_dormant(mut s, mut undo, s.dormant.wrapping_add(1)) }
+    let gone: Vec<address.Credential> = []
+    s.committee.for_each { cold, _ => if !listed(members, cold) { gone.push(cold) } }
+    for cold in gone { set_committee(mut s, mut undo, cold, .None) }
+}
+
+// The expiry of a DRep that is active now: registration from protocol 10, update and vote.
+priv fn expiry(s: State, epoch: u64, activity: u64) -> u64 {
+    epoch.wrapping_add(activity).wrapping_sub(s.dormant)
+}
+
+// `updateDormantDRepExpiry`: each DRep not yet expired gains the dormant epochs.
+priv fn end_dormancy(mut s: State, epoch: u64, mut undo: Undo) {
+    if s.dormant == 0 { return }
+    let dormant = s.dormant
+    let extended: Vec<address.Credential> = []
+    s.dreps.for_each { credential, drep =>
+        if drep.expiry.wrapping_add(dormant) >= epoch { extended.push(credential) }
+    }
+    for credential in extended {
+        let .Some(current) = s.dreps.get_cloned(credential) else { continue }
+        let drep = current
+        drep.expiry = drep.expiry.wrapping_add(dormant)
+        set_drep(mut s, mut undo, credential, .Some(drep))
+    }
+    set_dormant(mut s, mut undo, 0)
+}
+
+priv fn certify(
+    mut s: State,
+    mut accounts: staking.State,
+    certificate: certificates.Certificate,
+    tx_index: u16,
+    cert_index: u16,
+    env: staking.Env,
+    context: Context,
+    mut undo: Undo,
+) fails { Error, staking.Error } {
+    let conway = env.protocol_major >= CONWAY_MAJOR
+    let changed = staking.Undo.new()
+    match certificate {
+        .DrepRegistration { credential, deposit, anchor } => {
+            if !conway { fail staking.Error.WrongEra }
+            if s.dreps.contains(credential) { fail staking.Error.DrepAlreadyRegistered(credential) }
+            if deposit != env.drep_deposit { fail Error.IncorrectDeposit { stated: deposit, due: env.drep_deposit } }
+            // The bootstrap phase forgot the dormant epochs on registration.
+            let expiry = if env.protocol_major == CONWAY_MAJOR {
+                env.epoch.wrapping_add(context.drep_activity)
+            } else {
+                expiry(s, env.epoch, context.drep_activity)
+            }
+            accounts.register_drep(credential, mut changed)?
+            undo.changes.push(.Accounts { undo: changed })
+            set_drep(mut s, mut undo, credential, .Some(Drep { expiry, anchor: owned(anchor), deposit }))
+        },
+        .DrepDeregistration { credential, refund } => {
+            if !conway { fail staking.Error.WrongEra }
+            let .Some(drep) = s.dreps.get_cloned(credential) else { fail staking.Error.DrepNotRegistered(credential) }
+            if refund != drep.deposit { fail Error.IncorrectRefund { stated: refund, due: drep.deposit } }
+            accounts.deregister_drep(credential, mut changed)?
+            undo.changes.push(.Accounts { undo: changed })
+            set_drep(mut s, mut undo, credential, .None)
+        },
+        .DrepUpdate { credential, anchor } => {
+            if !conway { fail staking.Error.WrongEra }
+            let .Some(current) = s.dreps.get_cloned(credential) else { fail staking.Error.DrepNotRegistered(credential) }
+            let drep = current
+            drep.expiry = expiry(s, env.epoch, context.drep_activity)
+            drep.anchor = owned(anchor)
+            set_drep(mut s, mut undo, credential, .Some(drep))
+        },
+        .CommitteeAuthorization { cold, hot } => {
+            if !conway { fail staking.Error.WrongEra }
+            check_seat(s, cold, context)?
+            set_committee(mut s, mut undo, cold, .Some(.Hot { credential: hot }))
+        },
+        .CommitteeResignation { cold, anchor } => {
+            if !conway { fail staking.Error.WrongEra }
+            check_seat(s, cold, context)?
+            set_committee(mut s, mut undo, cold, .Some(.Resigned { anchor: owned(anchor) }))
+        },
+        _ => {
+            accounts.certificate(certificate, tx_index, cert_index, env, mut changed)?
+            undo.changes.push(.Accounts { undo: changed })
+        },
+    }
+}
+
+// `checkAndOverwriteCommitteeMemberState`: a resignation is final, and only a current or a
+// proposed member can speak.
+priv fn check_seat(s: State, cold: address.Credential, context: Context) fails { Error } {
+    if s.committee.get_view(cold) is .Some(authorization) && authorization is .Resigned { .. } {
+        fail .CommitteeResigned { cold }
+    }
+    if !listed(context.members, cold) && !listed(context.proposed, cold) { fail .CommitteeUnknown { cold } }
+}

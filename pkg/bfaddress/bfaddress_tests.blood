@@ -442,3 +442,200 @@ test "sums past 64 bits keep every digit" {
     assert difference(Wide { hi: 1 }, Wide { lo: 1 }) == .Some(Wide { lo: std.u64.MAX })
     assert difference(Wide { lo: 1 }, Wide { hi: 1 }) == .None
 }
+
+// Token `n` of the asset tests is the name "T" under the policy of number `n`, so that the units
+// sort by `n`.
+priv fn policy_of(n: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(28)
+    out.push_u64_be(n)
+    out.push_bytes(filled(0, 20).view_of())
+    out.into_vec()
+}
+
+priv fn token_unit(n: u64) -> Vec<u8> {
+    let out = policy_of(n)
+    out.push('T')
+    out
+}
+
+// A Conway output with the tokens of `tokens`, each a number and a quantity.
+priv fn bundle(address: [u8], tokens: [(u64, u64)]) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.bytes(address)
+    e.array(2)
+    e.u64(1_000_000)
+    e.map(tokens.len())
+    for i in 0..tokens.len() {
+        let (n, quantity) = tokens[i]
+        e.bytes(policy_of(n).view_of())
+        e.map(1)
+        e.bytes(b"T")
+        e.u64(quantity)
+    }
+    e.finish()
+}
+
+priv fn listed_assets(list: [(u64, u64)]) -> str {
+    let out = "["
+    for i in 0..list.len() {
+        let (n, quantity) = list[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"unit\":\"${std.enc.hex_str(token_unit(n).view_of())}\",\"quantity\":\"$quantity\"}")
+    }
+    out.push("]")
+    out
+}
+
+// A page of the assets of `cred` through its cursor, and the calls that it took.
+priv fn drive(history: store.Store, cred: [u8; 29], page: apitypes.Page, at: Option<store.Snapshot> = .None)
+    -> (str, u64) needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let cursor = AssetPage.new(cred, page)?
+    let calls: u64 = 1
+    loop {
+        if cursor.next(history, at)? is .Some(body) { break (body, calls) }
+        calls += 1
+    }
+}
+
+// One transaction pays the stake key `STAKE` 74 outputs, more than one call reads: token 4;
+// tokens 2 and 3; 70 outputs of lovelace alone; tokens 1 and 4; token 3.
+priv fn spread() -> Vec<bfrows.Coin> {
+    let out: Vec<bfrows.Coin> = [
+        coin(0xe0, 0, bundle(a1().view_of(), [(4, 5)])),
+        coin(0xe0, 1, bundle(a2().view_of(), [(2, 1), (3, 2)])),
+    ]
+    for i in 2..72u64 { out.push(coin(0xe0, i, plain(a1().view_of(), 1_000_000))) }
+    out.push(coin(0xe0, 72, bundle(a1().view_of(), [(1, 7), (4, 10)])))
+    out.push(coin(0xe0, 73, bundle(a2().view_of(), [(3, 3)])))
+    out
+}
+
+test "asset pages follow the oldest or newest holder, then the unit, and stop at the last asset" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("bfaddress-assets")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("db")?, identity(), true)?
+        defer history.close()
+        add_block(mut history, staking.State.new([1; 16]), 1, one_tx(0xe0, [], spread()))?
+        let account = credential(0, STAKE)
+
+        let oldest: Vec<(u64, u64)> = [(4, 15), (2, 1), (3, 5), (1, 7)]
+        let newest: Vec<(u64, u64)> = [(3, 5), (1, 7), (4, 15), (2, 1)]
+        assert account_assets(history, account, .{})? == listed_assets(oldest.view_of())
+        assert account_assets(history, account, .{ descending: true })? == listed_assets(newest.view_of())
+        for i in 0..4u64 {
+            let number = i + 1
+            assert account_assets(history, account, .{ count: 1, number })? == listed_assets(oldest[i..number])
+            assert account_assets(history, account, .{ count: 1, number, descending: true })? ==
+                listed_assets(newest[i..number])
+        }
+        assert account_assets(history, account, .{ count: 2, number: 2 })? == listed_assets(oldest[2..4])
+        assert account_assets(history, account, .{ count: 2, number: 2, descending: true })? == listed_assets(newest[2..4])
+        assert account_assets(history, account, .{ count: 1, number: 5 })? == "[]"
+
+        // The last asset of either order lies behind more outputs than one call reads. The first
+        // three of the ascending order are in the first two outputs, so their page takes one call.
+        let (_, calls) = drive(history, account, .{})?
+        assert calls == 2
+        let (_, calls) = drive(history, account, .{ descending: true })?
+        assert calls == 2
+        let (body, calls) = drive(history, account, .{ count: 3 })?
+        assert body == listed_assets(oldest[0..3]) && calls == 1
+    }
+}
+
+test "an asset page reads its snapshot while blocks change the account or roll back, and fails without it" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("bfaddress-assets-snapshot")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("db")?, identity(), true)?
+        defer history.close()
+        let accounts = staking.State.new([1; 16])
+        add_block(mut history, accounts, 1, one_tx(0xe0, [], spread()))?
+        let account = credential(0, STAKE)
+        let oldest: Vec<(u64, u64)> = [(4, 15), (2, 1), (3, 5), (1, 7)]
+
+        let held = history.snapshot()?
+        let cursor = AssetPage.new(account, .{})?
+        assert cursor.next(history, .Some(held))? == .None
+        // Block 2 spends both outputs of token 4, which leaves the account, and pays token 1.
+        let spent: Vec<bfrows.Coin> = [
+            coin(0xe0, 0, bundle(a1().view_of(), [(4, 5)])),
+            coin(0xe0, 72, bundle(a1().view_of(), [(1, 7), (4, 10)])),
+        ]
+        let paid: Vec<bfrows.Coin> = [coin(0xe1, 0, bundle(a1().view_of(), [(1, 100)]))]
+        add_block(mut history, accounts, 2, one_tx(0xe1, move spent, move paid))?
+        assert cursor.next(history, .Some(held))? == .Some(listed_assets(oldest.view_of()))
+        let (old, _) = drive(history, account, .{ descending: true }, .Some(held))?
+        assert old == listed_assets([(3, 5), (1, 7), (4, 15), (2, 1)])
+        let changed: Vec<(u64, u64)> = [(2, 1), (3, 5), (1, 100)]
+        assert account_assets(history, account, .{})? == listed_assets(changed.view_of())
+        assert account_assets(history, account, .{ descending: true })? == listed_assets([(1, 100), (3, 5), (2, 1)])
+
+        // A rollback of block 2 takes its output from the chain, not from a snapshot of it.
+        let after = history.snapshot()?
+        let cursor = AssetPage.new(account, .{})?
+        assert cursor.next(history, .Some(after))? == .None
+        let back = history.tip_at_height(1)?.point
+        let tip = history.tip().point
+        let _ = history.commit(tip, back, [])?
+        assert cursor.next(history, .Some(after))? == .Some(listed_assets(changed.view_of()))
+        assert account_assets(history, account, .{})? == listed_assets(oldest.view_of())
+
+        // Without its snapshot an unfinished page fails.
+        let gone = history.snapshot()?
+        let cursor = AssetPage.new(account, .{})?
+        assert cursor.next(history, .Some(gone))? == .None
+        history.release(gone)
+        assert (try cursor.next(history, .Some(gone))) is .Err(.NotReady)
+        assert (try drive(history, account, .{}, .Some(gone))) is .Err(.NotReady)
+    }
+}
+
+test "a page of many assets counts them over more than one call" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("bfaddress-assets-many")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("db")?, identity(), true)?
+        defer history.close()
+        // Thirty outputs of forty tokens each: token `n` has the quantity `n`.
+        let paid: Vec<bfrows.Coin> = []
+        for output in 0..30u64 {
+            let tokens: Vec<(u64, u64)> = []
+            for n in output * 40 + 1..output * 40 + 41 { tokens.push((n, n)) }
+            paid.push(coin(0xe0, output, bundle(a1().view_of(), tokens.view_of())))
+        }
+        add_block(mut history, staking.State.new([1; 16]), 1, one_tx(0xe0, [], move paid))?
+        let account = credential(0, STAKE)
+
+        let cursor = AssetPage.new(account, .{ count: 2, number: 600 })?
+        assert cursor.next(history, .None)? == .None
+        assert cursor.next(history, .None)? == .Some(listed_assets([(1199, 1199), (1200, 1200)]))
+        // Newest first, the tokens of the oldest output come last, still in unit order.
+        assert account_assets(history, account, .{ count: 2, number: 600, descending: true })? ==
+            listed_assets([(39, 39), (40, 40)])
+        assert account_assets(history, account, .{ number: 13 })? == "[]"
+    }
+}
+
+test "a page that needs more assets than an answer holds is refused" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("bfaddress-assets-bound")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("db")?, identity(), true)?
+        defer history.close()
+        // The balances alone, of one asset more than the bound.
+        let account = credential(0, STAKE)
+        let subject = stake_subject(account)
+        let batch = bfrows.Batch.new()
+        for n in 0..=MAX_UNITS {
+            batch.put(pair_key(BALANCE, subject.view_of(), token_unit(n).view_of()), wide_record(Wide { lo: 1 }))
+        }
+        commit(mut history, move batch)?
+        assert account_assets(history, account, .{ number: 1000 })? == "[]"
+        assert (try account_assets(history, account, .{ number: 1001 })) is .Err(.TooLarge)
+        // A page past the bound is refused too, though the count stops before its end.
+        assert (try account_assets(history, account, .{ number: 2000 })) is .Err(.TooLarge)
+    }
+}

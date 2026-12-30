@@ -4,8 +4,10 @@
 // Conway. The orders are those of blockfrost-backend-ryo.
 namespace bfaddress
 
-// An account with more unspent outputs is too large for a list of its assets.
-priv const MAX_UTXOS: u64 = 100_000
+// The balance records that one call of [[AssetPage.next]] counts, and the unspent outputs that it
+// reads. They bound a call, whatever page is asked.
+priv const COUNTED_PER_CALL: u64 = 1024
+priv const OUTPUTS_PER_CALL: u64 = 64
 
 /// What the addresses of a stake credential have received and sent, as JSON arrays of amounts,
 /// and their transactions.
@@ -15,12 +17,26 @@ pub struct Totals {
     pub tx_count: u64
 }
 
-/// Where the current holding of one asset is made and last added to, and its sum.
-priv struct Holding {
-    unit: Vec<u8>
-    oldest: Vec<u8>
-    newest: Vec<u8>
-    quantity: Wide
+/// One page of [[account_assets]] in the making. Each [[AssetPage.next]] reads a bounded part of
+/// the history: first it counts the assets that the account holds, as far as the page needs, then
+/// it reads the unspent outputs in the order of the page until it has met the assets that the page
+/// and those before it take.
+pub struct AssetPage {
+    priv subject: Vec<u8>
+    // The keys that are still to read are in [first, before): of the balances of the assets while
+    // they are counted, then of the unspent outputs.
+    priv first: Vec<u8>
+    priv before: Vec<u8>
+    priv counting: bool
+    priv descending: bool
+    // The assets before the page.
+    priv skip: u64
+    // The assets that the page and those before it take; once counted, at most those held.
+    priv want: u64
+    priv held: u64
+    // The assets met so far, at most `want`, which is at most MAX_UNITS.
+    priv met: std.BTreeSet<Vec<u8>>
+    priv out: str
 }
 
 /// Whether an output has ever counted for `cred`.
@@ -58,24 +74,100 @@ pub fn account_addresses(history: store.Store, cred: [u8; 29], page: apitypes.Pa
 /// `[{"unit":…,"quantity":…}]`, by the oldest output that holds each, or by the newest first for a
 /// descending page, then by unit.
 pub fn account_assets(history: store.Store, cred: [u8; 29], page: apitypes.Page) -> str
-    needs { store.Native } fails { apitypes.Error } {
-    let offset = offset_of(page)?
-    let assets = unspent_assets(history, stake_subject(cred).view_of())?
-    if page.descending {
-        assets.sort_by { a, b => by_place(b.newest, a.newest, a.unit, b.unit) }
-    } else {
-        assets.sort_by { a, b => by_place(a.oldest, b.oldest, a.unit, b.unit) }
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let cursor = AssetPage.new(cred, page)?
+    loop {
+        if cursor.next(history, .None)? is .Some(body) { break body }
     }
-    let out = "["
-    if offset < assets.len() {
-        let end = offset + std.num.min(page.count, assets.len() - offset)
-        for i in offset..end {
-            if i > offset { out.push(",") }
-            out.push("{\"unit\":\"${unit_name(assets[i].unit.view_of())}\",\"quantity\":\"${decimal(assets[i].quantity)}\"}")
+}
+
+/// The page `page` of [[account_assets]] for `cred`, of which nothing is read yet.
+pub fn AssetPage.new(cred: [u8; 29], page: apitypes.Page) -> AssetPage fails { apitypes.Error } {
+    let skip = offset_of(page)?
+    let subject = stake_subject(cred)
+    let balances = bfrows.key(BALANCE, subject.view_of())
+    let before = upper_bound(balances.view_of())
+    // The balance of lovelace has no unit: a longer key starts after it.
+    balances.push(0)
+    AssetPage {
+        subject, first: move balances, before, counting: true, descending: page.descending, skip,
+        want: skip.saturating_add(page.count), held: 0, met: std.BTreeSet.new(), out: "[",
+    }
+}
+
+/// Reads on. `.None` means that there is more to read: call again. `.Some` is the JSON of the
+/// whole page, also an empty one; do not call again after it. Give each call the same `at`: a
+/// snapshot that is gone makes it fail `.NotReady`. Without one, no block may be committed
+/// between the calls.
+pub fn AssetPage.next(mut c: AssetPage, history: store.Store, at: Option<store.Snapshot>) -> Option<str>
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    if c.counting {
+        // One asset more than MAX_UNITS refuses a page that needs them all.
+        let bound = std.num.min(c.want, MAX_UNITS + 1)
+        let limit = std.num.min(bound - c.held, COUNTED_PER_CALL)
+        let rows = range(history, c.first.view_of(), c.before.view_of(), limit, false, at)?
+        c.held += rows.len()
+        if rows.len() == COUNTED_PER_CALL && c.held < bound {
+            c.advance(move rows, false)
+            return .None
+        }
+        c.want = std.num.min(c.want, c.held)
+        // The count stops at MAX_UNITS + 1: more can follow, so a page past them is refused too.
+        if c.want > MAX_UNITS { fail .TooLarge }
+        if c.want <= c.skip { c.want = 0 }
+        let unspent = bfrows.key(UTXO, c.subject.view_of())
+        c.before = upper_bound(unspent.view_of())
+        c.first = move unspent
+        c.counting = false
+    }
+    if c.met.len() < c.want {
+        let rows = range(history, c.first.view_of(), c.before.view_of(), OUTPUTS_PER_CALL, c.descending, at)?
+        for row in rows {
+            c.meet(history, row, at)?
+            if c.met.len() == c.want { break }
+        }
+        if c.met.len() < c.want && rows.len() == OUTPUTS_PER_CALL {
+            c.advance(move rows, c.descending)
+            return .None
         }
     }
-    out.push("]")
-    out
+    c.out.push("]")
+    .Some(std.mem.replace(mut c.out, ""))
+}
+
+// The next call goes on after the last of `rows`, which are in ascending or descending key order.
+priv fn AssetPage.advance(mut c: AssetPage, move rows: Vec<store.Entry>, descending: bool) {
+    let .Some(store.Entry { key, .. }) = rows.try_pop() else { return }
+    if descending {
+        c.before = move key
+    } else {
+        key.push(0)
+        c.first = move key
+    }
+}
+
+// Meets the assets of the unspent output of `row` and writes those of the page. An output lists
+// its assets in unit order, which decides between the assets of one output.
+priv fn AssetPage.meet(mut c: AssetPage, history: store.Store, row: store.Entry, at: Option<store.Snapshot>)
+    needs { store.Native } fails { apitypes.Error } {
+    let index = bfrows.locate(row.key.view_of())?.index
+    let coin = coin_of(history, row_from(row.value.view_of())?.id, index, at)?
+    let output = outputs.parse(coin.kind, coin.raw.view_of()) catch {
+        cbor.Error { at: byte, fault } => fail internal("history output: $fault at byte $byte"),
+    }
+    for asset in output.value.assets {
+        if c.met.len() == c.want { return }
+        let unit = asset_unit(asset.id)
+        if c.met.contains(unit) { continue }
+        if c.met.len() >= c.skip {
+            let key = pair_key(BALANCE, c.subject.view_of(), unit.view_of())
+            let .Some(data) = bfrows.get(history, key.view_of(), at)? else { fail corrupt() }
+            if c.out.len() > 1 { c.out.push(",") }
+            let quantity = decimal(wide_from(data.view_of())?)
+            c.out.push("{\"unit\":\"${unit_name(unit.view_of())}\",\"quantity\":\"$quantity\"}")
+        }
+        let _ = c.met.insert(move unit)
+    }
 }
 
 /// The sums and the transaction count of the addresses of `cred`.
@@ -121,40 +213,4 @@ pub fn account_transactions(
     }
     out.push("]")
     out
-}
-
-// The assets of the unspent outputs of `subject`. The outputs come in chain order.
-priv fn unspent_assets(history: store.Store, subject: [u8]) -> Vec<Holding>
-    needs { store.Native } fails { apitypes.Error } {
-    let prefix = bfrows.key(UTXO, subject)
-    let rows = scan(history, prefix.view_of(), prefix.len(), MAX_UTXOS + 1)?
-    if rows.len() > MAX_UTXOS { fail .TooLarge }
-    let held = std.BTreeMap.new<Vec<u8>, Holding>()
-    for row in rows {
-        let index = bfrows.locate(row.key.view_of())?.index
-        let coin = coin_of(history, row_from(row.value.view_of())?.id, index)?
-        let output = outputs.parse(coin.kind, coin.raw.view_of()) catch {
-            cbor.Error { at, fault } => fail internal("history output: $fault at byte $at"),
-        }
-        let place: view [u8] = row.key[prefix.len()..]
-        for asset in output.value.assets {
-            let unit = asset_unit(asset.id)
-            let holding = if held.remove(unit) is .Some(found) {
-                found
-            } else {
-                Holding { unit: unit.clone(), oldest: place.to_vec(), newest: [], quantity: .{} }
-            }
-            holding.newest = place.to_vec()
-            holding.quantity = plus(holding.quantity, asset.quantity)
-            held.insert(move unit, move holding)
-        }
-    }
-    let out = Vec.with_capacity<Holding>(held.len())
-    while held.pop_first() is .Some((_, holding)) { out.push(move holding) }
-    out
-}
-
-priv fn by_place(a: Vec<u8>, b: Vec<u8>, left: Vec<u8>, right: Vec<u8>) -> std.Ordering {
-    let order = std.bytes.cmp(a, b)
-    if order is .Equal { std.bytes.cmp(left, right) } else { order }
 }

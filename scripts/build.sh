@@ -28,6 +28,9 @@ case ${1-} in
             LD_RUN_PATH="$PWD/pkg/plutus/lib:$MARROW_TOOLCHAIN/usr/lib/x86_64-linux-gnu" \
                 blood --frozen test --engine native --release "${packages[@]}"
             python3 tests/launch.py "$bin/marrow"
+            if [[ $1 == check ]]; then
+                python3 tests/operator_contract.py "$bin/marrow"
+            fi
         fi
         ;;
     m0)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Blockfrost v0's script, datum, asset, policy and address data against the stock ledger.
 
-    api_assets.py --marrow PATH [--cip68] [--mode run|serve] [--keep DIR] [--samples DIR]
+    api_assets.py --marrow PATH [--cip68 | --large-account] [--mode run|serve] [--keep DIR] [--samples DIR]
 
 The private network of api_payments: loopback only, disposable keys on a tmpfs, the pinned
 cardano-node 10.5.3, Conway from genesis, one stock producer, Marrow with its built-in APIs and
@@ -21,6 +21,10 @@ With --cip68 the load is instead two CIP-68 pairs of the native-script policy, a
 user token, each with its reference token (100) on a key address. One transaction mints them, the
 second gives both reference tokens a new inline datum, the third moves one to an output without a
 datum and burns the other, and the last burns the first.
+
+With --large-account a base address receives 72 outputs with 1,153 distinct assets. Check the
+holdings and the totals of the address and its stake credential, then spend the first and last
+outputs and compare again. One unit occurs in every output, across every page of the query.
 
 The checks run with the outputs locked and after they are spent; with --cip68, after each of its
 transactions. The expected values come from the stock CLI, the signed transactions and the stock
@@ -770,6 +774,64 @@ class Assets(api_payments.Payments):
             "/addresses/nothing", f"/addresses/{issuer}/utxos/zz")])
 
 
+class LargeAccount(Assets):
+    """Cross the scan limits for unspent outputs, units, totals and metadata."""
+
+    not_covered = ["stake registration", "off-chain metadata", "forks and restarts"]
+
+    def drive(self):
+        self.setup()
+        batches, per_batch, distinct = 6, 12, 16
+        policy = self.scripts["native"]
+        native = ["--mint-script-file", policy.file, "--witness-override", "3"]
+        fund = self.place("fund", [(self.genesis_input(), [])],
+                          [Out(self.actors["issuer"], 200)] * batches, [self.genesis_key],
+                          change=self.genesis_address)
+        for batch in range(batches):
+            mint, outs = {policy.hash + "ffff": per_batch}, []
+            for i in range(per_batch):
+                start = (batch * per_batch + i) * distinct
+                assets = {policy.hash + f"{n:04x}": n + 1 for n in range(start, start + distinct)}
+                mint.update(assets)
+                outs.append(Out(self.actors["alice"], 12, assets | {policy.hash + "ffff": 1}))
+            self.place(f"mint-{batch}", [(f"{fund}#{batch}", [])], outs, mint=mint, extra=native)
+        self.balances("minted")
+        owned = [row for row in self.live() if row.address == self.actors["alice"]]
+        self.place("send", [(owned[0].ref, []), (owned[-1].ref, [])], [],
+                   [self.folder / "alice.skey"], change=self.actors["bob"])
+        self.balances("spent")
+        self.conclude()
+
+    def balances(self, phase):
+        address, stake = self.actors["alice"], self.stake["alice"]
+        made = [row for row in self.ledger.values() if row.address == address]
+        unspent = [row for row in made if row.ref not in self.spent]
+        held = total(unspent)
+        touched = {row.tx for row in made} | {self.spent[row.ref] for row in made if row.ref in self.spent}
+        sums = {"received_sum": total(made),
+                "sent_sum": total(row for row in made if row.ref in self.spent),
+                "tx_count": len(touched)}
+        self.results[phase] = {"units": len(held) - 1, "outputs": len(unspent),
+                               "transactions": len(touched)}
+        base, account = f"/addresses/{address}", f"/accounts/{stake}/addresses"
+        with self.quiet():
+            info = self.address_facts("alice")
+            self.expect_each(f"{phase}: all balances, metadata and totals match the stock outputs", [
+                (base, {**info, "amount": held}),
+                (f"{base}/extended", {**info, "amount": self.extended_amount(held, {})}),
+                (f"{base}/total", {"address": address, **sums}),
+                (f"{account}/total", {"stake_address": stake, **sums})])
+            for order, outputs in (("asc", unspent), ("desc", reversed(unspent))):
+                # First output in this direction, then unit. A repeated unit occurs
+                # only once, with its balance across all outputs.
+                units = dict.fromkeys(unit for row in outputs for unit in sorted(row.units)
+                                      if unit != "lovelace")
+                rows = [{"unit": key, "quantity": str(held[key])} for key in units]
+                self.expect_each(f"{phase}: {order} pages of the assets of the stake address", [
+                    (f"{account}/assets?order={order}&count=100&page={at // 100 + 1}", rows[at:at + 100])
+                    for at in range(0, len(rows) + 100, 100)])
+
+
 class Cip68(Assets):
     """The pairs of CIP68 as blockfrost-backend-ryo (97ed2674) reads them. The metadata of a user
     token is the datum, first seen last, of any output that ever held its reference token, spent
@@ -881,12 +943,13 @@ def inside(args, run):
         raise cluster.Failure(f"cannot mount a tmpfs: {os.strerror(ctypes.get_errno())}")
     libc.prctl(47, 4, 0, 0, 0)  # PR_CAP_AMBIENT_CLEAR_ALL: the nodes get no capabilities
     os.umask(0o077)
+    scenario, flow_type = args.scenario
     network = argparse.Namespace(
         name="api-assets", producers=1, relay="marrow", marrow=args.marrow, mode=args.mode,
-        scenario="api-cip68" if args.cip68 else "api-assets", k=10, f=0.5, epoch=500,
+        scenario=scenario, k=10, f=0.5, epoch=500,
         conway_epoch=0, magic=4242, delay=0.02, order="minority", depth="k", keep=args.keep,
         tx=False, reference_spend=False)
-    flow = (Cip68 if args.cip68 else Assets)(network, run, *cluster.pinned_inputs())
+    flow = flow_type(network, run, *cluster.pinned_inputs())
     if args.samples:
         import sample
         flow.samples = sample.Observations()
@@ -941,8 +1004,13 @@ def parse_args(argv):
                         help="marrow binary or release prefix")
     parser.add_argument("--mode", choices=("run", "serve"), default="run",
                         help="marrow run (default) or marrow serve --storage-mode api")
-    parser.add_argument("--cip68", action="store_true",
-                        help="prove the CIP-68 reference and user tokens instead")
+    scenario = parser.add_mutually_exclusive_group()
+    parser.set_defaults(scenario=("api-assets", Assets))
+    scenario.add_argument("--cip68", dest="scenario", action="store_const", const=("api-cip68", Cip68),
+                          help="prove the CIP-68 reference and user tokens instead")
+    scenario.add_argument("--large-account", dest="scenario", action="store_const",
+                          const=("api-large-account", LargeAccount),
+                          help="check one account with more than 1,024 units instead")
     parser.add_argument("--keep", type=Path,
                         help="copy configurations, manifest, logs and report to DIR (never keys)")
     parser.add_argument("--samples", type=Path,

@@ -7,6 +7,11 @@ namespace bfaddress
 // and so is a page of the assets of an account that needs more.
 priv const MAX_UNITS: u64 = 100_000
 
+// The records that one call of [[Amounts.next]] reads. An amount of `/extended` reads the
+// metadata of its asset too, so a call reads fewer of them.
+priv const LISTED_PER_CALL: u64 = 1024
+priv const DESCRIBED_PER_CALL: u64 = 128
+
 @derive(Copy)
 priv enum Route {
     Summary
@@ -30,12 +35,6 @@ priv struct Target {
     stake: Option<str>
 }
 
-/// What a subject holds of one unit; the empty unit is lovelace.
-priv struct Amount {
-    unit: Vec<u8>
-    quantity: Wide
-}
-
 /// Answers `/addresses/...` and gives `.None` for other paths. `path` has no query; `query` is the
 /// raw query string, which only `from` and `to` need; `network` is the network id, 0 or 1; `page`
 /// is checked already.
@@ -50,17 +49,13 @@ pub fn query(
     // The unit is checked before the address is looked for.
     let unit: Vec<u8> = []
     if route is .UtxosOf { unit = unit_of(parts[4])? }
-    let .Some(counter) = counter_of(history, target.subject.view_of())? else { fail .Missing }
-    // db-sync gives the stake address that the address's outputs count for.
-    if target.pointer {
-        let key = bfrows.key(POINTED, target.subject.view_of())
-        if bfrows.get(history, key.view_of())? is .Some(reward) { target.stake = .Some(apiaddr.encode(reward.view_of())?) }
-    }
+    let counter = look_up(history, mut target)?
     let subject = target.subject.view_of()
     let body = match route {
-        .Summary => summary(history, target)?,
-        .Extended => extended(history, target)?,
-        .Total => address_total(history, target, counter)?,
+        .Summary | .Extended | .Total => {
+            let amounts = Amounts.of_address(route, target, counter)
+            whole(mut amounts, history)?
+        }
         .Transactions => {
             let (from, to) = bfroute.ranges(query)?
             let (low, high) = window(history, subject, counter.entries, from, to)?
@@ -77,6 +72,20 @@ pub fn query(
         }
     }
     .Some(body)
+}
+
+/// The answer of `/addresses/{address}`, `…/extended` or `…/total` in the making, after the checks
+/// of [[query]]; `.None` for other paths. Its [[Amounts.next]] gives the body of [[query]] in
+/// bounded steps.
+pub fn amounts_page(history: store.Store, network: u8, path: str) -> Option<Amounts>
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    if !path.starts_with("/addresses/") { return .None }
+    let parts = path.split("/")
+    let .Some(route) = route_of(parts) else { return .None }
+    if !(route is .Summary || route is .Extended || route is .Total) { return .None }
+    let target = target_of(parts[2], network)?
+    let counter = look_up(history, mut target)?
+    .Some(Amounts.of_address(route, target, counter))
 }
 
 // The route of the segments of a path under `/addresses/`.
@@ -159,64 +168,159 @@ priv fn counter_of(history: store.Store, subject: [u8]) -> Option<Counter>
     .Some(counter_from(data.view_of())?)
 }
 
+/// The counters of the subject of `target`, which is 404 until an output names it. A pointer
+/// address gets the stake address that its outputs count for, as db-sync gives it.
+priv fn look_up(history: store.Store, mut target: Target) -> Counter
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(counter) = counter_of(history, target.subject.view_of())? else { fail .Missing }
+    if target.pointer {
+        let key = bfrows.key(POINTED, target.subject.view_of())
+        if bfrows.get(history, key.view_of())? is .Some(reward) { target.stake = .Some(apiaddr.encode(reward.view_of())?) }
+    }
+    counter
+}
+
 // --- amounts -------------------------------------------------------------------------------
 
-// The records of `table` for `subject`, with the unit of each.
-priv fn unit_records(history: store.Store, table: u8, subject: [u8]) -> Vec<store.Entry>
-    needs { store.Native } fails { apitypes.Error } {
-    let prefix = bfrows.key(table, subject)
-    // At most one record of lovelace and MAX_UNITS of assets.
-    let rows = scan(history, prefix.view_of(), prefix.len(), MAX_UNITS + 2)?
-    if rows.len() > MAX_UNITS + 1 { fail .TooLarge }
-    let out = Vec.with_capacity<store.Entry>(rows.len())
-    for row in move rows {
-        let unit = row.key[prefix.len()..].to_vec()
-        out.push(store.Entry { key: unit, value: row.value })
-    }
-    out
+/// The answer of a route that lists the amounts of one subject, in the making: what an address
+/// holds, or what an address or an account has received and sent. Each [[Amounts.next]] reads a
+/// bounded part of the records and writes their amounts: lovelace first, even zero, then the assets
+/// by policy and name. The target, its stake address and the transaction count are those of when
+/// the answer was made.
+pub struct Amounts {
+    // `.Summary`, `.Extended` or `.Total`.
+    priv route: Route
+    // The records still to read have keys in [first, before); the unit follows `unit_at` bytes.
+    priv first: Vec<u8>
+    priv before: Vec<u8>
+    priv unit_at: u64
+    // The records read. More than the one of lovelace and MAX_UNITS of assets refuse the answer.
+    priv read: u64
+    // The answer up to the end of its first list, the second list of `.Total`, and what closes
+    // the answer.
+    priv out: str
+    priv sent: str
+    priv end: str
 }
 
-/// What `subject` holds now: lovelace first, even zero, then its assets by policy and name.
-priv fn holdings(history: store.Store, subject: [u8]) -> Vec<Amount>
+/// The answer of `/accounts/{stake_address}/addresses/total` for `cred`, whose stake address is
+/// `stake`, in the making.
+pub fn Amounts.account_totals(history: store.Store, stake: str, cred: [u8; 29]) -> Amounts
     needs { store.Native } fails { apitypes.Error } {
-    let out: Vec<Amount> = [Amount { unit: [], quantity: .{} }]
-    for row in move unit_records(history, BALANCE, subject)? {
-        let quantity = wide_from(row.value.view_of())?
-        if row.key.is_empty() { out[0].quantity = quantity } else { out.push(Amount { unit: row.key, quantity }) }
-    }
-    out
+    let subject = stake_subject(cred)
+    let counter: Counter = .{}
+    if counter_of(history, subject.view_of())? is .Some(found) { counter = found }
+    let head = "{\"stake_address\":\"$stake\",\"received_sum\":["
+    Amounts.start(.Total, subject.view_of(), move head, ",\"tx_count\":${counter.txs}}")
 }
 
-/// What `subject` has received and sent: lovelace first in each, then the assets it has received,
-/// and of those the assets that it has sent.
-priv fn sums(history: store.Store, subject: [u8]) -> (Vec<Amount>, Vec<Amount>)
+// The answer of the address route `route` for `target`.
+priv fn Amounts.of_address(route: Route, target: Target, counter: Counter) -> Amounts {
+    let list = if route is .Total { "received_sum" } else { "amount" }
+    let head = "{\"address\":\"${target.shown}\",\"$list\":["
+    let end = if route is .Total {
+        ",\"tx_count\":${counter.txs}}"
+    } else {
+        let kind = if target.byron { "byron" } else { "shelley" }
+        ",\"stake_address\":${quoted(target.stake)},\"type\":\"$kind\",\"script\":${target.script}}"
+    }
+    Amounts.start(route, target.subject.view_of(), move head, move end)
+}
+
+// An answer that opens with `head` and lists the records of `subject`: its balances, or its sums
+// for `.Total`.
+priv fn Amounts.start(route: Route, subject: [u8], move head: str, move end: str) -> Amounts {
+    let first = bfrows.key(if route is .Total { TOTAL } else { BALANCE }, subject)
+    let before = upper_bound(first.view_of())
+    let unit_at = first.len()
+    Amounts { route, first: move first, before: move before, unit_at, read: 0, out: move head, sent: "", end: move end }
+}
+
+/// Reads on. `.None` means that there is more to read: call again. `.Some` is the whole JSON; do
+/// not call again after it. Give each call the same `at`; only the first can read the current
+/// state, without one, when the later calls read a snapshot taken right after it with no block
+/// committed between. A snapshot that is gone makes it fail `.NotReady`.
+pub fn Amounts.next(mut c: Amounts, history: store.Store, at: Option<store.Snapshot>) -> Option<str>
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let most = if c.route is .Extended { DESCRIBED_PER_CALL } else { LISTED_PER_CALL }
+    // One record past that of lovelace and MAX_UNITS of assets is enough to refuse.
+    let limit = std.num.min(most, MAX_UNITS + 2 - c.read)
+    let rows = range(history, c.first.view_of(), c.before.view_of(), limit, false, at)?
+    let unit_at = c.unit_at
+    // Lovelace, the empty unit, opens each list, as zero when no record holds it.
+    if c.read == 0 && (rows.is_empty() || rows[0].key.len() > unit_at) {
+        let zero = Vec.filled<u8>(if c.route is .Total { 32 } else { 16 }, 0)
+        c.add(history, [], zero.view_of(), at)?
+    }
+    c.read += rows.len()
+    if c.read > MAX_UNITS + 1 { fail .TooLarge }
+    for i in 0..rows.len() { c.add(history, rows[i].key.view_of()[unit_at..], rows[i].value.view_of(), at)? }
+    if rows.len() == limit {
+        // More can follow: the next call goes on after the last of these.
+        let .Some(store.Entry { key, .. }) = rows.try_pop() else { return .None }
+        key.push(0)
+        c.first = move key
+        return .None
+    }
+    c.out.push("]")
+    if c.route is .Total {
+        c.out.push(",\"sent_sum\":[")
+        c.out.push(c.sent)
+        c.out.push("]")
+    }
+    c.out.push(c.end)
+    .Some(std.mem.replace(mut c.out, ""))
+}
+
+// The whole answer of `c`, read from the current state.
+priv fn whole(mut c: Amounts, history: store.Store) -> str
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    loop { if c.next(history, .None)? is .Some(body) { break body } }
+}
+
+// Writes the amounts of the record of `unit` into the lists.
+priv fn Amounts.add(mut c: Amounts, history: store.Store, unit: [u8], record: [u8], at: Option<store.Snapshot>)
     needs { store.Native } fails { apitypes.Error } {
-    let received: Vec<Amount> = [Amount { unit: [], quantity: .{} }]
-    let sent: Vec<Amount> = [Amount { unit: [], quantity: .{} }]
-    for row in unit_records(history, TOTAL, subject)? {
-        let total = total_from(row.value.view_of())?
-        if row.key.is_empty() {
-            received[0].quantity = total.received
-            sent[0].quantity = total.sent
-        } else {
-            received.push(Amount { unit: row.key.clone(), quantity: total.received })
-            if !is_zero(total.sent) { sent.push(Amount { unit: row.key.clone(), quantity: total.sent }) }
+    if c.route is .Total {
+        let total = total_from(record)?
+        open_amount(mut c.out, unit, total.received)
+        c.out.push("}")
+        // Of the assets that were received, the second list names those that were sent.
+        if unit.is_empty() || !is_zero(total.sent) {
+            open_amount(mut c.sent, unit, total.sent)
+            c.sent.push("}")
         }
+        return
     }
-    (received, sent)
+    open_amount(mut c.out, unit, wide_from(record)?)
+    if c.route is .Extended {
+        let (decimals, described) = description(history, unit, at)?
+        let places = if decimals is .Some(n) { "$n" } else { "null" }
+        c.out.push(",\"decimals\":$places,\"has_nft_onchain_metadata\":$described")
+    }
+    c.out.push("}")
+}
+
+// `{"unit":…,"quantity":…` of one amount of a list, which the caller closes. Every asset follows
+// lovelace, so it takes a comma.
+priv fn open_amount(mut out: str, unit: [u8], quantity: Wide) {
+    if !unit.is_empty() { out.push(",") }
+    out.push("{\"unit\":\"${unit_name(unit)}\",\"quantity\":\"${decimal(quantity)}\"")
+}
+
+// The decimals of the asset of `unit` and whether on-chain metadata describes it; lovelace has six
+// decimals and none.
+priv fn description(history: store.Store, unit: [u8], at: Option<store.Snapshot>) -> (Option<u64>, bool)
+    needs { store.Native } fails { apitypes.Error } {
+    if unit.is_empty() { return (.Some(6), false) }
+    if unit.len() < 28 { fail corrupt() }
+    let policy: [u8; 28] = [0; 28]
+    let _ = std.slice.copy_bytes(mut policy, unit[..28])
+    bfassets.onchain(history, policy, unit[28..], at)?
 }
 
 priv fn unit_name(unit: [u8]) -> str {
     if unit.is_empty() { "lovelace" } else { std.enc.hex_str(unit) }
-}
-
-priv fn push_amounts(mut out: str, amounts: [Amount]) {
-    out.push("[")
-    for i in 0..amounts.len() {
-        if i > 0 { out.push(",") }
-        out.push("{\"unit\":\"${unit_name(amounts[i].unit.view_of())}\",\"quantity\":\"${decimal(amounts[i].quantity)}\"}")
-    }
-    out.push("]")
 }
 
 priv fn quoted(value: Option<str>) -> str {
@@ -224,57 +328,6 @@ priv fn quoted(value: Option<str>) -> str {
         .Some(text) => "\"$text\"",
         .None => "null",
     }
-}
-
-// --- the address routes --------------------------------------------------------------------
-
-priv fn summary(history: store.Store, target: Target) -> str needs { store.Native } fails { apitypes.Error } {
-    let amounts = holdings(history, target.subject.view_of())?
-    let out = "{\"address\":\"${target.shown}\",\"amount\":"
-    push_amounts(mut out, amounts.view_of())
-    finish_address(mut out, target)
-    out
-}
-
-priv fn finish_address(mut out: str, target: Target) {
-    let kind = if target.byron { "byron" } else { "shelley" }
-    out.push(",\"stake_address\":${quoted(target.stake)},\"type\":\"$kind\",\"script\":${target.script}}")
-}
-
-priv fn extended(history: store.Store, target: Target) -> str
-    needs { store.Native, headers.Native } fails { apitypes.Error } {
-    let amounts = holdings(history, target.subject.view_of())?
-    let out = "{\"address\":\"${target.shown}\",\"amount\":["
-    for i in 0..amounts.len() {
-        let unit = amounts[i].unit.view_of()
-        let decimals: Option<u64> = .Some(6)
-        let described = false
-        if !unit.is_empty() {
-            if unit.len() < 28 { fail corrupt() }
-            let policy: [u8; 28] = [0; 28]
-            let _ = std.slice.copy_bytes(mut policy, unit[..28])
-            let (scale, metadata) = bfassets.onchain(history, policy, unit[28..])?
-            decimals = scale
-            described = metadata
-        }
-        if i > 0 { out.push(",") }
-        let places = if decimals is .Some(n) { "$n" } else { "null" }
-        out.push("{\"unit\":\"${unit_name(unit)}\",\"quantity\":\"${decimal(amounts[i].quantity)}\",\"decimals\":$places,\"has_nft_onchain_metadata\":$described}")
-    }
-    out.push("]")
-    finish_address(mut out, target)
-    out
-}
-
-priv fn address_total(history: store.Store, target: Target, counter: Counter) -> str
-    needs { store.Native } fails { apitypes.Error } {
-    let (received, sent) = sums(history, target.subject.view_of())?
-    let out = "{\"address\":\"${target.shown}\",\"received_sum\":"
-    push_amounts(mut out, received.view_of())
-    out.push(",\"sent_sum\":")
-    push_amounts(mut out, sent.view_of())
-    out.push(",\"tx_count\":${counter.txs}}")
-    out
 }
 
 // --- unspent outputs -----------------------------------------------------------------------

@@ -1,0 +1,735 @@
+namespace operator
+
+// `dingo`: flags over environment over `dingo.yaml` over defaults, as Dingo v0.103.3 merges them,
+// and the Dingo image entrypoint `/bin/entrypoint.sh`.
+
+/// A value that a source gives a setting.
+priv struct Given {
+    priv origin: Origin
+    /// The flag, variable or YAML path that gave it.
+    priv name: str
+    priv text: str
+}
+
+priv enum DingoLine {
+    Run { command: str, config: str, debug: bool, flags: Vec<(u64, Given)> }
+    Help
+    Version
+    Unreadable
+}
+
+priv fn parse_dingo(entry: Entry, args: [str]) -> Command needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let report = new_report()
+    let image = entry == .DingoImage
+    // What the image entrypoint exports, by variable.
+    let exported: Map<str, Given> = []
+    let argv: Vec<str> = [a.clone() for a in args]
+    if image { dingo_image(mut argv, mut exported, mut report) }
+
+    let table = knobs()
+    let by_key: Map<str, u64> = []
+    let by_flag: Map<str, u64> = []
+    for i in 0..table.len() {
+        by_key.insert(table[i].key.clone(), i)
+        if !table[i].flag.is_empty() { by_flag.insert(table[i].flag.clone(), i) }
+    }
+    let command: str = ""
+    let config_flag: str = ""
+    let debug = false
+    let flags: Vec<(u64, Given)> = []
+    match command_line(argv, table, by_flag, mut report) {
+        .Run { command: c, config, debug: d, flags: f } => {
+            command = c.clone()
+            config_flag = config.clone()
+            debug = d
+            flags = f.clone()
+        }
+        .Help => return .Help,
+        .Version => return .Version,
+        .Unreadable => fail Refused { problems: report.problems.clone() },
+    }
+
+    // Lowest precedence first, so that a later source replaces an earlier one.
+    let values: Vec<Option<Given>> = []
+    for _ in 0..table.len() { values.push(.None) }
+    if config_file(config_flag, mut report) is .Some(path) { yaml_values(path, table, by_key, mut values, mut report) }
+    env_values(table, exported, mut values, mut report)
+    for (i, given) in flags {
+        let knob = table[i].clone()
+        let .Some(value) = normalized(knob, given, mut report) else { continue }
+        // A repeated list flag adds to the list.
+        if knob.kind == .List && values[i] is .Some(earlier) && earlier.origin == .Flag {
+            values[i] = .Some(Given { origin: .Flag, name: value.name.clone(), text: "${earlier.text},${value.text}" })
+        } else {
+            values[i] = .Some(value)
+        }
+    }
+    apply_rules(table, values, mut report)
+    dingo_settings(entry, command, debug, by_key, values, mut report)?
+}
+
+/// The Dingo image entrypoint: the variables that it exports, and the command that it runs.
+priv fn dingo_image(mut args: Vec<str>, mut exported: Map<str, Given>, mut report: Report) needs { std.sys.Env } {
+    let network = env_value("CARDANO_NETWORK", mut report) ?? ""
+    if network.is_empty() {
+        exported.insert("CARDANO_NETWORK", Given { origin: .Default, name: "CARDANO_NETWORK", text: "preview" })
+    }
+    if (env_value("CARDANO_DATABASE_PATH", mut report) ?? "").is_empty() {
+        exported.insert("CARDANO_DATABASE_PATH", Given { origin: .Default, name: "CARDANO_DATABASE_PATH", text: "/data/db" })
+    }
+    let chosen = env_value("DINGO_SOCKET_PATH", mut report) ?? ""
+    let socket = if chosen.is_empty() {
+        Given { origin: .Default, name: "DINGO_SOCKET_PATH", text: "/ipc/dingo.socket" }
+    } else {
+        Given { origin: .Env, name: "DINGO_SOCKET_PATH", text: chosen }
+    }
+    let replaced = env_value("CARDANO_SOCKET_PATH", mut report) ?? ""
+    if !replaced.is_empty() && replaced != socket.text {
+        note(mut report, .Env, "CARDANO_SOCKET_PATH", "the image replaces it with DINGO_SOCKET_PATH")
+    }
+    exported.insert("CARDANO_SOCKET_PATH", socket)
+    if (env_value("CARDANO_CONFIG", mut report) ?? "").is_empty() {
+        let effective = if network.is_empty() { "preview" } else { network.clone() }
+        if effective == "mainnet" || effective == "preprod" || effective == "preview" || effective == "dijkstra" {
+            exported.insert("CARDANO_CONFIG", Given {
+                origin: .Default, name: "CARDANO_CONFIG", text: "/opt/cardano/config/$effective/config.json",
+            })
+        }
+    }
+    if !(env_value("RESTORE_SNAPSHOT", mut report) ?? "").is_empty() {
+        refuse(mut report, .Unsupported, .Env, "RESTORE_SNAPSHOT",
+            "Marrow validates from origin and restores no Mithril snapshot; unset it")
+    }
+    if !(env_value("DINGO_LOG_FILE", mut report) ?? "").is_empty() {
+        refuse(mut report, .Unsupported, .Env, "DINGO_LOG_FILE", "Marrow logs to standard output; unset it")
+    }
+    if args.is_empty() { args.push("serve") }
+    if !(env_value("DINGO_DEBUG", mut report) ?? "").is_empty() {
+        let out: Vec<str> = ["--debug"]
+        for a in args { out.push(a.clone()) }
+        args = out
+    }
+}
+
+/// Cobra and pflag: long flags, the shorthands `-b`, `-m`, `-n`, `-D` and `-h`, and one command.
+priv fn command_line(args: Vec<str>, table: Vec<Knob>, by_flag: Map<str, u64>, mut report: Report) -> DingoLine {
+    let flags: Vec<(u64, Given)> = []
+    let words: Vec<str> = []
+    let config: str = ""
+    let debug = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--" {
+            for j in i..args.len() { words.push(args[j].clone()) }
+            break
+        }
+        let name: str = ""
+        let value: str = ""
+        let inline: Option<str> = .None
+        if arg.starts_with("--") {
+            let (option, given) = split_option(arg)
+            name = option[2..].clone()
+            inline = given
+        } else if arg.starts_with("-") && arg.len() > 1 {
+            let j: u64 = 1
+            // A `-D` before another shorthand is the only way a cluster carries two.
+            while j < arg.len() && arg.byte(j) == 'D' && !(j + 1 < arg.len() && arg.byte(j + 1) == '=') {
+                debug = true
+                j += 1
+            }
+            if j == arg.len() { continue }
+            name = match arg.byte(j) {
+                'h' => return .Help,
+                'D' => "debug",
+                'n' => "network",
+                'b' => "blob",
+                'm' => "metadata",
+                _ => "",
+            }
+            if name.is_empty() {
+                refuse(mut report, .Unknown, .Flag, arg, "Dingo has no such flag; remove it")
+                return .Unreadable
+            }
+            let rest: str = arg[j + 1..].clone()
+            if rest.starts_with("=") { inline = .Some(rest[1..].clone()) }
+            else if !rest.is_empty() { inline = .Some(rest) }
+        } else {
+            words.push(arg)
+            continue
+        }
+        let shown = "--$name"
+        if name == "help" { return .Help }
+        let knob_index = by_flag.lookup(name)
+        let boolean = name == "debug" || (knob_index is .Some(k) && table[k].kind == .Bool)
+        let known = name == "debug" || name == "config" || name == "cpuprofile" || name == "memprofile" || knob_index is .Some(_)
+        if !known {
+            refuse(mut report, .Unknown, .Flag, shown, "Dingo has no such flag; remove it")
+            return .Unreadable
+        }
+        if inline is .Some(text) {
+            value = text.clone()
+        } else if boolean {
+            value = "true"
+        } else if i < args.len() {
+            value = args[i].clone()
+            i += 1
+        } else {
+            refuse(mut report, .Value, .Flag, shown, "needs a value")
+            return .Unreadable
+        }
+        if name == "debug" {
+            match go_bool(value) {
+                .Some(on) => debug = on,
+                .None => refuse(mut report, .Value, .Flag, shown, "not true or false"),
+            }
+        } else if name == "config" {
+            config = value
+        } else if name == "cpuprofile" || name == "memprofile" {
+            refuse(mut report, .Unsupported, .Flag, shown, "Marrow writes no Go profiles; remove it")
+        } else if knob_index is .Some(k) {
+            flags.push((k, Given { origin: .Flag, name: shown, text: value }))
+        }
+    }
+    let command: str = if words.is_empty() { "" } else { words[0].clone() }
+    match command {
+        "" | "serve" => {},
+        "help" => return .Help,
+        "version" => return .Version,
+        "load" | "list" | "devnet" | "mithril" | "sync" | "database" | "completion" =>
+            refuse(mut report, .Unsupported, .Flag, command, "Marrow runs a node only; use `serve`"),
+        _ => refuse(mut report, .Command, .Flag, command, "Dingo has no such command; use `serve`"),
+    }
+    if words.len() > 1 { refuse(mut report, .Command, .Flag, words[1], "an unexpected argument; remove it") }
+    .Run { command, config, debug, flags }
+}
+
+/// The `dingo.yaml` that Dingo reads: `--config`, else `~/.dingo/dingo.yaml`, else
+/// `/etc/dingo/dingo.yaml`.
+priv fn config_file(flag: str, mut report: Report) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !flag.is_empty() { return .Some(flag.clone()) }
+    let home = env_value("HOME", mut report) ?? ""
+    if !home.is_empty() {
+        let user = std.path.join(home, ".dingo/dingo.yaml")
+        if std.sys.Fs.exists(user) ?? false { return .Some(user) }
+    }
+    if std.sys.Fs.exists("/etc/dingo/dingo.yaml") ?? false { return .Some("/etc/dingo/dingo.yaml") }
+    .None
+}
+
+priv fn yaml_values(path: str, table: Vec<Knob>, by_key: Map<str, u64>, mut values: Vec<Option<Given>>,
+    mut report: Report) needs { std.sys.Fs }
+{
+    let .Some(doc) = read_yaml(path, mut report) else { return }
+    let .Some(root) = doc.root_id() else { return }
+    if doc.kind(root) != .Map { return }
+    let top = root
+    if doc.get(root, "config") is .Some(section) {
+        for (name, _) in pairs(path, doc, root, mut report) {
+            if name != "config" {
+                refuse(mut report, .Unknown, .Yaml, name, "beside `config`, Dingo accepts no other key at the top")
+            }
+        }
+        if doc.kind(section) != .Map {
+            refuse(mut report, .Value, .Yaml, "config", "not a mapping")
+            return
+        }
+        top = section
+    }
+    walk(path, doc, top, "", table, by_key, mut values, mut report)
+}
+
+/// Whether some setting lies below `key`.
+priv fn is_section(table: Vec<Knob>, key: str) -> bool {
+    let prefix = "$key."
+    for knob in table {
+        if knob.key.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn walk(path: str, doc: yaml.Doc, map: yaml.NodeId, prefix: str, table: Vec<Knob>, by_key: Map<str, u64>,
+    mut values: Vec<Option<Given>>, mut report: Report)
+{
+    for (name, id) in pairs(path, doc, map, mut report) {
+        let key: str = if prefix.is_empty() { name.clone() } else { "$prefix.$name" }
+        if key == "chains" {
+            refuse(mut report, .Unsupported, .Yaml, key, "Marrow runs one chain; give each chain its own configuration")
+        } else if by_key.lookup(key) is .Some(i) {
+            if yaml_value(doc, id, table[i], mut report) is .Some(text) {
+                values[i] = .Some(Given { origin: .Yaml, name: key, text })
+            }
+        } else if is_section(table, key) {
+            if doc.is_null(id) { continue }
+            if doc.kind(id) != .Map {
+                refuse(mut report, .Value, .Yaml, key, "not a mapping")
+                continue
+            }
+            walk(path, doc, id, key, table, by_key, mut values, mut report)
+        } else if key.starts_with("plugins.") && (key.contains(".config.") || (key.ends_with(".config") && is_section(table, prefix))) {
+            if !doc.is_null(id) { note(mut report, .Yaml, key, "Marrow does not use this plugin setting") }
+        } else if key.starts_with("plugins.") {
+            refuse(mut report, .Unsupported, .Yaml, key, "Marrow has no external plugins; remove it")
+        } else {
+            refuse(mut report, .Unknown, .Yaml, key, "Dingo has no such setting; remove it or correct its name")
+        }
+    }
+}
+
+priv fn bool_word(on: bool) -> str {
+    if on { "true" } else { "false" }
+}
+
+/// Go reads a signed number with base 0.
+priv fn go_int(text: str) -> bool {
+    let digits_at: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    go_uint(text[digits_at..]) is .Some(_)
+}
+
+/// A value of `dingo.yaml`, as yaml.v3 reads it into the field. `.None` when null or refused.
+priv fn yaml_value(doc: yaml.Doc, id: yaml.NodeId, knob: Knob, mut report: Report) -> Option<str> {
+    if doc.is_null(id) { return .None }
+    let value: Option<str> = match knob.kind {
+        .Text => scalar(doc, id),
+        .Secret => if scalar(doc, id) is .Some(text) { .Some(if text.is_empty() { "" } else { "set" }) } else { .None },
+        .Bool => if plain(doc, id) is .Some(text) && yaml_bool(text) is .Some(on) { .Some(bool_word(on)) } else { .None },
+        .Uint => if plain(doc, id) is .Some(text) && go_uint(text) is .Some(_) { .Some(text) } else { .None },
+        .Int => if plain(doc, id) is .Some(text) && go_int(text) { .Some(text) } else { .None },
+        .Float => if plain(doc, id) is .Some(text) && (try std.num.parse_f64(text)).is_ok() { .Some(text) } else { .None },
+        .Duration => if scalar(doc, id) is .Some(text) && go_duration(text) { .Some(text) } else { .None },
+        .List => yaml_list(doc, id),
+        .Nested => if doc.kind(id) == .Map || doc.kind(id) == .Seq {
+            .Some(if doc.child_count(id) == 0 { "" } else { "set" })
+        } else {
+            .None
+        },
+    }
+    if value is .None { refuse(mut report, .Value, .Yaml, knob.key, expected(knob.kind)) }
+    value
+}
+
+priv fn yaml_list(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    if doc.kind(id) != .Seq { return .None }
+    let items: Vec<str> = []
+    for i in 0..doc.child_count(id) {
+        let item = doc.at(id, i)?
+        items.push(scalar(doc, item)?)
+    }
+    .Some(std.text.join(items, ","))
+}
+
+priv fn expected(kind: Kind) -> str {
+    match kind {
+        .Text | .Secret => "not a text value",
+        .Bool => "not true or false",
+        .Uint => "not a whole number in plain decimal",
+        .Int => "not a number in plain decimal",
+        .Float => "not a number",
+        .Duration => "not a duration such as 30s",
+        .List => "not a list of values",
+        .Nested => "not a list or a mapping",
+    }
+}
+
+/// A flag or variable value, checked as pflag and envconfig parse it.
+priv fn normalized(knob: Knob, given: Given, mut report: Report) -> Option<Given> {
+    let text = given.text.clone()
+    let value: Option<str> = match knob.kind {
+        // pflag lower-cases these flags; envconfig and yaml.v3 do not.
+        .Text => if given.origin == .Flag && (knob.key == "runMode" || knob.key == "storageMode" || knob.key == "startEra" ||
+            knob.key.starts_with("logging.")) { .Some(lower(text)) } else { .Some(text) },
+        .Secret => .Some(if text.is_empty() { "" } else { "set" }),
+        .Bool => match go_bool(text) { .Some(on) => .Some(bool_word(on)), .None => .None },
+        .Uint => if go_uint(text) is .Some(_) { .Some(text) } else { .None },
+        .Int => if go_int(text) { .Some(text) } else { .None },
+        .Float => if (try std.num.parse_f64(text)).is_ok() { .Some(text) } else { .None },
+        .Duration => if go_duration(text) { .Some(text) } else { .None },
+        .List => .Some(text),
+        .Nested => .None,
+    }
+    let .Some(value) = value else {
+        refuse(mut report, .Value, given.origin, given.name, expected(knob.kind))
+        return .None
+    }
+    .Some(Given { origin: given.origin, name: given.name.clone(), text: value })
+}
+
+priv fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn upper(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// The variables of a setting in the order that Dingo consults them.
+priv fn env_names(knob: Knob) -> Vec<str> {
+    if knob.env.is_empty() { return [] }
+    if knob.env.contains("|") { return [n.clone() for n in knob.env.split("|")] }
+    if knob.env.starts_with("CARDANO_") || knob.env.starts_with("DINGO_PLUGINS_") { return [knob.env.clone()] }
+    // An envconfig tag: the section names precede it in the first name.
+    let path = knob.key.split(".")
+    let first: str = "CARDANO_"
+    for i in 0..path.len() - 1 {
+        first.push(upper(path[i]))
+        first.push("_")
+    }
+    first.push(knob.env)
+    [first, knob.env.clone()]
+}
+
+priv fn env_values(table: Vec<Knob>, exported: Map<str, Given>, mut values: Vec<Option<Given>>, mut report: Report)
+    needs { std.sys.Env }
+{
+    for i in 0..table.len() {
+        for name in env_names(table[i]) {
+            let given: Option<Given> = if exported.lookup(name) is .Some(set) {
+                .Some(set)
+            } else if env_value(name, mut report) is .Some(text) {
+                .Some(Given { origin: .Env, name: name.clone(), text })
+            } else {
+                .None
+            }
+            if given is .Some(found) {
+                if normalized(table[i], found, mut report) is .Some(value) { values[i] = .Some(value) }
+                break
+            }
+        }
+    }
+}
+
+priv fn accepts(allowed: str, text: str) -> bool {
+    for option in allowed.split("|") {
+        if option == text { return true }
+    }
+    false
+}
+
+priv fn remedy(allowed: str) -> str {
+    let first = allowed.split("|")[0].clone()
+    if first.is_empty() { "remove it" } else { "remove it or set it to $first" }
+}
+
+priv fn idle_reason(key: str) -> str {
+    match key {
+        "slotsPerKESPeriod" | "maxKESEvolutions" => "the genesis files set the KES parameters",
+        "genesisBootstrap.enabled" => "Marrow follows the consensus mode of the network profile",
+        "immutableDbPath" => "Marrow imports no ImmutableDB at start",
+        "advertiseAddress" => "Marrow does not advertise its own address",
+        "maxConnectionsPerIP" | "maxInboundConns" | "maxNtCConns" | "maxNtCConnectionsPerIP" | "maxTrustedLocalNtCConns" |
+        "txSubmissionMaxPerSecond" => "Marrow does not enforce this limit",
+        _ => "Marrow does not use this Dingo setting",
+    }
+}
+
+/// The settings that Marrow refuses or ignores.
+priv fn apply_rules(table: Vec<Knob>, values: Vec<Option<Given>>, mut report: Report) {
+    for i in 0..table.len() {
+        let .Some(given) = values[i] else { continue }
+        let knob = table[i].clone()
+        if knob.rule == .Used || accepts(knob.value, given.text) { continue }
+        match knob.rule {
+            .Used => {},
+            .Idle => note(mut report, given.origin, given.name, idle_reason(knob.key)),
+            .Off => refuse(mut report, .Unsupported, given.origin, given.name,
+                "Marrow does not have this feature; ${remedy(knob.value)}"),
+            .Check => refuse(mut report, .Insecure, given.origin, given.name,
+                "turns off a mandatory check; ${remedy(knob.value)}"),
+            .Producer => refuse(mut report, .Unsupported, given.origin, given.name,
+                "Marrow is a relay only and does not produce blocks; ${remedy(knob.value)}"),
+        }
+    }
+}
+
+/// The value of the setting at `key`, if a source gave it.
+priv fn given_at(by_key: Map<str, u64>, values: Vec<Option<Given>>, key: str) -> Option<Given> {
+    let .Some(i) = by_key.lookup(key) else { return .None }
+    values[i].clone()
+}
+
+priv fn text_at(by_key: Map<str, u64>, values: Vec<Option<Given>>, key: str, fallback: str) -> str {
+    match given_at(by_key, values, key) {
+        .Some(given) => given.text.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn port_at(by_key: Map<str, u64>, values: Vec<Option<Given>>, key: str, fallback: u16, mut report: Report) -> u16 {
+    let .Some(given) = given_at(by_key, values, key) else { return fallback }
+    let .Some(port) = port_number(given.text) else {
+        refuse(mut report, .Value, given.origin, given.name, "not a port number up to 65535")
+        return fallback
+    }
+    port
+}
+
+priv fn peers_at(by_key: Map<str, u64>, values: Vec<Option<Given>>, key: str, mut report: Report) -> Option<u32> {
+    let given = given_at(by_key, values, key)?
+    let count = digits(given.text)
+    if count is .Some(n) && n <= std.u32.MAX.to_u64() {
+        return if n == 0 { .None } else { .Some(n.to_u32()) }
+    }
+    refuse(mut report, .Value, given.origin, given.name, "not a count of peers")
+    .None
+}
+
+/// The pinned profile that a Dingo network name stands for.
+priv fn profile_of(network: str) -> Option<str> {
+    match network {
+        "mainnet" => .Some("cardano-mainnet"),
+        "preprod" => .Some("cardano-preprod"),
+        "prime-mainnet" | "prime-testnet" | "vector-mainnet" | "vector-testnet" => .Some(network.clone()),
+        _ => .None,
+    }
+}
+
+priv const NETWORKS: str = "mainnet, preprod, prime-mainnet, prime-testnet, vector-mainnet or vector-testnet"
+
+/// The profile that the launch names. `.None` when the genesis files of a configuration that the
+/// operator names choose it.
+priv fn network(by_key: Map<str, u64>, values: Vec<Option<Given>>, image: bool, mut report: Report) -> Option<str> {
+    let config = given_at(by_key, values, "cardanoConfig")
+    let named_config = if config is .Some(c) { c.origin != .Default && !c.text.is_empty() } else { false }
+    match given_at(by_key, values, "network") {
+        .Some(given) if given.origin != .Default && !given.text.is_empty() => {
+            let .Some(profile) = profile_of(given.text) else {
+                refuse(mut report, .Network, given.origin, given.name, "${given.text} is not supported; use $NETWORKS")
+                return .None
+            }
+            // The image picks the configuration from CARDANO_NETWORK, not from --network.
+            if config is .Some(c) && c.origin == .Default && !c.text.contains("/${given.text}/") {
+                refuse(mut report, .Network, given.origin, given.name,
+                    "the image reads ${c.text} unless CARDANO_NETWORK names the network; set CARDANO_NETWORK=${given.text}")
+            }
+            .Some(profile)
+        }
+        .Some(given) => {
+            if !named_config {
+                let reason = if image && given.origin == .Default {
+                    "the image sets CARDANO_NETWORK=preview, which Marrow does not support; set CARDANO_NETWORK to $NETWORKS"
+                } else {
+                    "no network is named, and a network magic alone identifies no chain; set --network or --cardano-config"
+                }
+                refuse(mut report, .Network, given.origin, "network", reason)
+            } else {
+                note(mut report, given.origin, "network", "no network is named: the genesis files choose it")
+            }
+            .None
+        }
+        .None => {
+            if !named_config {
+                refuse(mut report, .Network, .Default, "network",
+                    "Dingo's default network preview is not supported; set --network, CARDANO_NETWORK or `network` to $NETWORKS")
+            } else {
+                note(mut report, .Default, "network",
+                    "no network is named: the genesis files choose it (Dingo would use preview)")
+            }
+            .None
+        }
+    }
+}
+
+/// Dingo starts the API listeners that have a port: UTxO RPC, MCP and Ogmios in core storage mode,
+/// Blockfrost, Kupo and Mesh only in api mode.
+priv fn check_apis(by_key: Map<str, u64>, values: Vec<Option<Given>>, mut report: Report) {
+    let apis: Vec<(str, str, u16)> = [
+        ("blockfrost", "Blockfrost", 3000), ("kupo", "Kupo", 0), ("mesh", "Mesh", 8080),
+        ("utxorpc", "UTxO RPC", 9090), ("mcp", "MCP", 0), ("ogmios", "Ogmios", 0),
+    ]
+    for (api, title, standard) in apis {
+        let provider = given_at(by_key, values, "plugins.api.$api.provider")
+        if provider is .Some(p) && p.text.is_empty() { continue }
+        let chosen = given_at(by_key, values, "plugins.api.$api.config.port")
+        let port = port_at(by_key, values, "plugins.api.$api.config.port", standard, mut report)
+        if port == 0 { continue }
+        if provider is .Some(p) && p.text != "builtin" {
+            refuse(mut report, .Unsupported, p.origin, p.name, "Marrow has no external API providers; remove it")
+        } else if chosen is .Some(given) {
+            if api == "utxorpc" || api == "mcp" || api == "ogmios" {
+                refuse(mut report, .Unsupported, given.origin, given.name, "Marrow does not serve $title; set its port to 0")
+            } else {
+                note(mut report, given.origin, given.name, "Dingo serves $title only in api storage mode; Marrow does not serve it")
+            }
+        } else if api == "utxorpc" {
+            note(mut report, .Default, "plugins.api.utxorpc.config.port",
+                "Dingo serves UTxO RPC on port 9090 by default; Marrow does not")
+        }
+    }
+}
+
+priv fn dingo_log(by_key: Map<str, u64>, values: Vec<Option<Given>>, debug: bool, mut report: Report) -> Log {
+    let json = false
+    if given_at(by_key, values, "logging.format") is .Some(given) {
+        match lower(given.text) {
+            "json" => json = true,
+            "text" | "" => {},
+            _ => note(mut report, given.origin, given.name, "not text or json, so text is used"),
+        }
+    }
+    let level: Level = .Info
+    if given_at(by_key, values, "logging.level") is .Some(given) {
+        match lower(given.text) {
+            "debug" => level = .Debug,
+            "info" | "" => {},
+            "warn" | "warning" => level = .Warn,
+            "error" => level = .Error,
+            _ => note(mut report, given.origin, given.name, "not debug, info, warn or error, so info is used"),
+        }
+    }
+    if debug { level = .Debug }
+    Log { json, level }
+}
+
+priv fn dingo_settings(entry: Entry, command: str, debug: bool, by_key: Map<str, u64>, values: Vec<Option<Given>>,
+    mut report: Report) -> Command fails { Refused }
+{
+    let image = entry == .DingoImage
+    let profile = network(by_key, values, image, mut report)
+
+    if given_at(by_key, values, "runMode") is .Some(given) {
+        match given.text {
+            "" | "serve" => {},
+            "load" => if command.is_empty() {
+                refuse(mut report, .Unsupported, given.origin, given.name, "Marrow does not import with load; remove it")
+            } else {
+                note(mut report, given.origin, given.name, "`serve` runs the node")
+            },
+            "dev" | "leios" => refuse(mut report, .Unsupported, given.origin, given.name,
+                "development and Leios modes produce blocks; remove it"),
+            _ => refuse(mut report, .Value, given.origin, given.name, "not serve, load, dev or leios"),
+        }
+    }
+    if given_at(by_key, values, "storageMode") is .Some(given) {
+        match given.text {
+            "" | "core" => {},
+            "api" => refuse(mut report, .Unsupported, given.origin, given.name,
+                "Marrow has no data APIs; use storage mode core"),
+            _ => refuse(mut report, .Value, given.origin, given.name, "not core or api"),
+        }
+    }
+    check_apis(by_key, values, mut report)
+
+    let magic: Option<u32> = .None
+    let magic_origin: Origin = .Default
+    if given_at(by_key, values, "networkMagic") is .Some(given) {
+        match digits(given.text) {
+            .Some(n) if n <= std.u32.MAX.to_u64() => {
+                if n != 0 { magic = .Some(n.to_u32()) }
+                magic_origin = given.origin
+            }
+            _ => refuse(mut report, .Value, given.origin, given.name, "not a network magic"),
+        }
+    }
+
+    let database = text_at(by_key, values, "databasePath", ".dingo")
+    if database.is_empty() { refuse(mut report, .Value, .Default, "databasePath", "not a path") }
+    let socket_path = text_at(by_key, values, "socketPath", "dingo.socket")
+    let mode_text = text_at(by_key, values, "socketMode", "0600")
+    let mode = socket_mode(if mode_text.is_empty() { "0600" } else { mode_text })
+    if mode is .None && given_at(by_key, values, "socketMode") is .Some(given) {
+        refuse(mut report, .Value, given.origin, given.name,
+            "not an octal permission mode that keeps other users from writing")
+    }
+
+    let bind = text_at(by_key, values, "bindAddr", "0.0.0.0")
+    let relay_port = port_at(by_key, values, "relayPort", 3001, mut report)
+    if relay_port == 0 && given_at(by_key, values, "relayPort") is .Some(given) {
+        refuse(mut report, .Value, given.origin, given.name, "the relay port cannot be 0")
+    }
+    let relay = Listen { hosts: go_hosts(bind), port: relay_port }
+    let private_port = port_at(by_key, values, "privatePort", 0, mut report)
+    let private: Option<Listen> = if private_port == 0 {
+        .None
+    } else {
+        .Some(Listen { hosts: go_hosts(text_at(by_key, values, "privateBindAddr", "127.0.0.1")), port: private_port })
+    }
+    let metrics_port = port_at(by_key, values, "metricsPort", 12798, mut report)
+    let metrics_bind = text_at(by_key, values, "metricsBindAddr", "127.0.0.1")
+    let metrics: Option<Listen> = if metrics_port == 0 {
+        .None
+    } else {
+        .Some(Listen { hosts: go_hosts(if metrics_bind.is_empty() { "127.0.0.1" } else { metrics_bind }), port: metrics_port })
+    }
+    let health_port = port_at(by_key, values, "healthPort", 12799, mut report)
+    let gap: u64 = 1000
+    if given_at(by_key, values, "healthReadyGapSlots") is .Some(given) && digits(given.text) is .Some(n) && n != 0 { gap = n }
+    let health: Option<Health> = if health_port == 0 {
+        .None
+    } else {
+        .Some(Health { listen: Listen { hosts: go_hosts(bind), port: health_port }, ready_gap_slots: gap })
+    }
+
+    let listeners: Vec<(str, Listen)> = [("the relay port", relay.clone())]
+    if private is .Some(l) { listeners.push(("privatePort", l.clone())) }
+    if metrics is .Some(l) { listeners.push(("metricsPort", l.clone())) }
+    if health is .Some(h) { listeners.push(("healthPort", h.listen.clone())) }
+    for i in 0..listeners.len() {
+        for j in 0..i {
+            if overlaps(listeners[i].1, listeners[j].1) {
+                refuse(mut report, .Value, .Default, listeners[i].0,
+                    "takes the same address and port ${listeners[i].1.port} as ${listeners[j].0}")
+            }
+        }
+    }
+
+    let sharing: Option<bool> = match given_at(by_key, values, "peerSharing") {
+        .Some(given) => .Some(given.text == "true"),
+        .None => .None,
+    }
+    let peers = Peers {
+        sharing,
+        known: peers_at(by_key, values, "targetNumberOfKnownPeers", mut report),
+        established: peers_at(by_key, values, "targetNumberOfEstablishedPeers", mut report),
+        active: peers_at(by_key, values, "targetNumberOfActivePeers", mut report),
+        root: peers_at(by_key, values, "targetNumberOfRootPeers", mut report),
+    }
+    let mempool: Option<u64> = .None
+    if given_at(by_key, values, "plugins.mempool.config.capacity") is .Some(given) {
+        match digits(given.text) {
+            .Some(n) if n > 0 => mempool = .Some(n),
+            _ => refuse(mut report, .Value, given.origin, given.name, "not a positive number of bytes"),
+        }
+    }
+    let log = dingo_log(by_key, values, debug, mut report)
+    let node_config: Option<str> = match given_at(by_key, values, "cardanoConfig") {
+        .Some(given) if !given.text.is_empty() => .Some(given.text.clone()),
+        _ => .None,
+    }
+    let topology: Option<str> = match given_at(by_key, values, "topology") {
+        .Some(given) if !given.text.is_empty() => .Some(given.text.clone()),
+        _ => .None,
+    }
+    checked(report)?
+    .Run(Settings {
+        entry,
+        profile,
+        node_config,
+        topology,
+        database_path: database,
+        socket: if socket_path.is_empty() { .None } else { .Some(Socket { path: socket_path, mode }) },
+        relay: .Some(relay),
+        private,
+        network_magic: magic,
+        magic_origin,
+        peers,
+        mempool_bytes: mempool,
+        metrics,
+        health,
+        node_monitoring: .None,
+        log,
+        validate_db: false,
+        make_socket_dir: image,
+        notes: report.notes.clone(),
+    })
+}

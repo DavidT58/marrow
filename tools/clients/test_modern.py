@@ -149,8 +149,6 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(how, "derived")
         (result, _), asked = self.answer(BABBAGE, [0, [1, [0], 7]], {})
         self.assertEqual((result, asked), (b"\x80", []))
-        with self.assertRaises(modern.Uncomparable):
-            self.answer(BABBAGE, [0, [0, [BABBAGE, [12]]]], {})
 
     def test_stock_sets_and_the_empty_sets_that_mean_all_accounts(self):
         # Before Conway the stock reads the set of UTxO by TxIn without a tag, others with it.

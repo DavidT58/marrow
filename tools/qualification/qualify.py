@@ -57,7 +57,7 @@ RESULTS = ("reference.log", "reference.json", "passes.json", "raw.log", "clients
 # The code and pins that decide a result. A record of other bytes is stale.
 HARNESS = ("tests/relay.py", "tools/reference/reference.py", "tools/reference/labclock.c",
            "tools/reference/prefixes.json", "tools/clients/check.py", "tools/clients/matrix.py",
-           "tools/clients/modern.py", "tools/clients/peer_oracle.py",
+           "tools/clients/modern.py", "tools/clients/peer_oracle.py", "tools/clients/epoch_oracle.py",
            "fixtures/configanswer/prime-testnet-11.2.4.json",
            "fixtures/configanswer/prime-mainnet-11.2.4.json",
            "tools/clients/ogmios.py", "tools/clients/n2c.py", "tools/clients/chain.py",

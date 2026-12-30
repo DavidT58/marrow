@@ -25,6 +25,8 @@ cardano-ledger 8af7a3a9, which cardano-node 11.2.4 links:
   keys of the accounts in the stock's DebugNewEpochState). GetDRepDelegations is the inverse of
   the delegatees, or for registered DReps the delegators of their DRepState (peer_oracle.py);
 - GetLedgerPeerSnapshot comes from nesPd and the pool state (peer_oracle.py).
+- DebugEpochState and DebugNewEpochState use the node 11 layouts for the ledger state of the
+  stock node (epoch_oracle.py).
 
 DebugLedgerConfig depends on the node release and the genesis files only. On a Prime network
 its expected answer is the recorded answer of cardano-node 11.2.4 (fixtures/configanswer).
@@ -66,6 +68,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "reference")]
 import check  # noqa: E402  (before matrix: its "n2c" is the tracing proxy)
 import matrix  # noqa: E402
+import epoch_oracle  # noqa: E402  (after matrix: it uses it)
 import peer_oracle  # noqa: E402  (after matrix: it uses it)
 
 chain, ogmios, reference, utxo = check.chain, check.ogmios, check.reference, matrix.utxo
@@ -276,6 +279,8 @@ class Converter:
         self.release = release
         self.version, self.max_major = STOCK[release]
         self.era = era
+        self.shelley = genesis
+        self.epoch_chain = None  # read GetInterpreter for the first ledger dump
         self.supply = genesis["maxLovelaceSupply"]
         self.genesis_pools = {bytes.fromhex(pool) for pool
                               in genesis.get("staking", {}).get("pools", {})}
@@ -336,6 +341,19 @@ class Converter:
         accounts = items(items(certificates[2], 4)[0], 2)[0]  # [accounts, pointers]
         return [matrix.Credential(n2c.decode(key)) for key, _ in pairs(accounts)]
 
+    def dump(self, tag, era, stock, query, ask):
+        """DebugEpochState (8) or DebugNewEpochState (12), in the node 11 format."""
+        if self.epoch_chain is None:
+            history = n2c.decode(ask(n2c.encode([0, [2, [0]]])))
+            self.epoch_chain = epoch_oracle.Chain.of(self.shelley, history)
+        try:
+            if tag == 12:
+                return epoch_oracle.new_epoch_state(stock(query), era, self.epoch_chain, gov_state)
+            epoch = self.new_epoch_state(stock)[0]
+            return epoch_oracle.epoch_state(stock(query), epoch, era, self.epoch_chain, gov_state)
+        except epoch_oracle.NotDerivable as error:
+            raise Uncomparable(f"no derivable ledger dump: {error}") from None
+
     def ledger(self, era, query, ask):
         """(result of the encoded era query at version 23, how), without the [result] wrapper."""
         parts = items(query)
@@ -350,7 +368,7 @@ class Converter:
             value, how = self.ledger(era, parts[1], ask)
             return cbor_wrapper(value), how
         if tag in (8, 12):
-            raise Uncomparable("node 11.2.4 writes the ledger state dumps with another structure")
+            return self.dump(tag, era, stock, query, ask), "derived"
         if tag == 34:
             node10 = matrix.supported(matrix.RELEASES[self.release], self.version, era, tag)
             value, listed = peer_oracle.ledger_peers(stock, self.new_epoch_state(stock), self.magic,

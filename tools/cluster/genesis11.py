@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unmodified cardano-cli 11.2.4 genesis files on the stock node 11.2.4 and on Marrow.
 
-    genesis11.py [--marrow PATH] [--case NAME]... [--blocks N] [--keep DIR]
+    genesis11.py [--marrow PATH] [--case NAME]... [--blocks N] [--operator] [--keep DIR]
 
 Each case runs `cardano-cli conway genesis create-testnet-data` with --committee-keys and
 --drep-keys inside private user, network, mount and pid namespaces (loopback only) on a
@@ -17,6 +17,14 @@ cardano-cli queries (balances, protocol parameters, deposits and stake, governan
 whole ledger state is read as raw bytes, and tools/clients/matrix.py asks every era query.
 All answers must be equal. At origin the reference's answers are also checked against the
 genesis files.
+
+--operator adds, at the end of the chain phase of each epoch case, the two client queries that
+need a pool's private files: `query kes-period-info` with each pool's operational certificate
+and `query leadership-schedule --current` with its VRF key. Both are new and disposable, on the
+tmpfs. Both nodes must give the same answers, and the reference's must fit the certificates,
+the genesis and its chain: each block of the current epoch at an eligible slot of its pool. The
+receipt has counts, never a slot of a schedule. A schedule costs a VRF proof per slot of the
+epoch, so the cases with the default 432000-slot epoch leave the mode out.
 
 Cases (default: cli and cli-epoch):
   cli           the CLI's files (default specs)
@@ -49,6 +57,7 @@ sys.path[:0] = [str(HERE.parent / part) for part in ("cluster", "reference", "st
 import cluster  # noqa: E402  nodes, configurations and manifests of a private network
 import matrix  # noqa: E402  all era queries, compared byte for byte
 import n2c  # noqa: E402  tools/state/n2c.py
+import peers  # noqa: E402  chain followers
 import reference  # noqa: E402  the pinned stock releases
 
 NODE_RELEASE = "11.2.4"
@@ -153,6 +162,19 @@ def compare_answers(reference_answer, target_answer):
     text = json.dumps(value, default=str, sort_keys=True)
     receipt = {"match": True, "sha256": sha256(text.encode()).hexdigest()}
     return {**receipt, "value": value} if len(text) <= 600 else receipt
+
+
+def compare_schedules(reference_answer, target_answer):
+    """The receipt of one leadership-schedule, with counts only: never a slot."""
+    answers = {"reference": reference_answer, "target": target_answer}
+    if any(status != "ok" for status, _ in answers.values()):
+        return {"match": False, **{side: "ok" if status == "ok" else value
+                                   for side, (status, value) in answers.items()}}
+    mine, theirs = reference_answer[1], target_answer[1]  # {slot: time}
+    return {"match": mine == theirs, "eligible_slots": [len(mine), len(theirs)],
+            "only_reference": len(mine.keys() - theirs.keys()),
+            "only_target": len(theirs.keys() - mine.keys()),
+            "other_times": sum(mine[slot] != theirs[slot] for slot in mine.keys() & theirs.keys())}
 
 
 def compare_bytes(stock, target):
@@ -432,8 +454,93 @@ class Lab(cluster.Cluster):
                 "Conway", 0),
         }
 
-    def phase(self, name, scale, keep):
-        """Start the nodes of `name`, reach its point, compare the two nodes."""
+    def chain_to(self, point):
+        """The blocks of the reference's chain up to `point`, over node-to-node (node 11.2.4
+        offers no node-to-client version that peers.Observer speaks)."""
+        follower = peers.Observer("operator", ("127.0.0.1", REFERENCE_PORT), MAGIC)
+        follower.start()
+        try:
+            if not self.wait(lambda: any(block["hash"] == point[1].hex()
+                                         for block in follower.snapshot()[-1:]), 30):
+                raise cluster.Failure("the reference does not serve its chain to the point: "
+                                      f"{follower.failures[-1:]}")
+        finally:
+            follower.stop()
+            follower.join()
+        return follower.snapshot()
+
+    def pool_answers(self, node, keys, pool):
+        """The answers of `pool` on `node` to kes-period-info and to the current
+        leadership-schedule, each ("ok", answer) or ("refused", error). The certificate and the
+        VRF key are in `keys`. A schedule, {slot: time}, serves counts and checks only."""
+        out = self.run / "kes-period-info.json"
+        out.unlink(missing_ok=True)
+        answers = []
+        for argv in (("kes-period-info", "--op-cert-file", keys / "opcert.cert", "--out-file", out),
+                     ("leadership-schedule", "--genesis", self.genesis["shelley"][0],
+                      "--stake-pool-id", pool, "--vrf-signing-key-file", keys / "vrf.skey",
+                      "--current")):
+            try:
+                text = self.cli("conway", "query", *argv, "--testnet-magic", MAGIC,
+                                "--socket-path", self.socket(node))
+            except (cluster.Failure, subprocess.TimeoutExpired) as error:
+                answers.append(("refused", str(error)[-400:]))
+                continue
+            if argv[0] == "kes-period-info":  # stdout: the CLI's verdicts, a ✓ or ✗ a line
+                verdicts = [line.startswith("✓") for line in text.splitlines()
+                            if line.startswith(("✓", "✗"))]
+                answers.append(("ok", {**exact_json(out.read_bytes()), "verdicts": verdicts}))
+            else:
+                answers.append(("ok", {entry["slotNumber"]: entry["slotTime"]
+                                       for entry in json.loads(text)}))
+        return answers
+
+    def operator(self, point):
+        """(comparisons, checks) of the two operator queries of every pool on both nodes at
+        `point`. The checks are of the reference's answers against the certificate, the genesis
+        and the blocks of its chain. Neither holds a slot of a schedule."""
+        shelley = exact_json(self.genesis["shelley"][0].read_bytes())
+        per_period, evolutions = shelley["slotsPerKESPeriod"], shelley["maxKESEvolutions"]
+        chain = self.chain_to(point)
+        issuers = {block["issuer"] for block in chain}
+        made = {(block["issuer"], block["slot"]) for block in chain
+                if block["slot"] // self.args.epoch == point[0] // self.args.epoch}
+        compared, pools = {}, {}  # pool id: its certificate's counter and KES period, answers
+        for index in range(1, POOLS + 1):
+            keys = self.run / f"testnet/pools-keys/pool{index}"
+            certificate = json.loads((keys / "opcert.cert").read_bytes())["cborHex"]
+            # [[hot key, counter, KES period, signature], cold key]
+            (_, counter, first, _), cold = peers.decode(bytes.fromhex(certificate))[0]
+            pool = blake2b(cold, digest_size=28).hexdigest()
+            stock, target = (self.pool_answers(node, keys, pool) for node in ("reference", "relay"))
+            pools[pool] = counter, first, stock
+            blocks = {slot for issuer, slot in made if issuer == pool}
+            eligible = stock[1][1] if stock[1][0] == "ok" else {}
+            compared[f"kes-period-info pool{index}"] = compare_answers(stock[0], target[0])
+            compared[f"leadership-schedule pool{index}"] = {
+                **compare_schedules(stock[1], target[1]), "blocks_in_epoch": len(blocks),
+                "of_these_eligible": len(blocks & set(eligible))}
+        return compared, {
+            "operator: kes-period-info has the tip's period in the certificate's interval": lambda:
+                all(info["qKesCurrentKesPeriod"] == point[0] // per_period
+                    and info["qKesSlotsPerKesPeriod"] == per_period
+                    and info["qKesMaxKESEvolutions"] == evolutions
+                    and info["qKesStartKesInterval"] == first <= info["qKesCurrentKesPeriod"]
+                    < info["qKesEndKesInterval"] == first + evolutions
+                    for _, first, ((_, info), _) in pools.values()),
+            "operator: kes-period-info has the certificate's counter, on the chain once a pool "
+            "made a block": lambda: all(
+                (info["qKesOnDiskOperationalCertificateNumber"],
+                 info["qKesNodeStateOperationalCertificateNumber"]) == (
+                     counter, counter if pool in issuers else None)
+                for pool, (counter, _, ((_, info), _)) in pools.items()),
+            "operator: every block of the epoch is at an eligible slot of its pool": lambda:
+                bool(made) and all(slot in pools[issuer][2][1][1] for issuer, slot in made),
+        }
+
+    def phase(self, name, scale, keep, operator=False):
+        """Start the nodes of `name`, reach its point, compare the two nodes. `operator`
+        adds the operator queries to the chain phase of an epoch case."""
         for node in self.nodes.values():
             node.start()
         try:
@@ -458,10 +565,14 @@ class Lab(cluster.Cluster):
             for category, label, _ in STATE:
                 categories.setdefault(category, {})[label] = compare_bytes(stock_state[label],
                                                                            target_state[label])
+            expected = self.expectations(name, scale, stock, stock_state)
+            if operator and scale and name == "chain":
+                categories["operator"], checked = self.operator(point)
+                expected |= checked
             receipt["compared"] = categories
             receipt["every_era_query"] = self.sweep(point)
             checks = {}
-            for check, run_check in self.expectations(name, scale, stock, stock_state).items():
+            for check, run_check in expected.items():
                 try:
                     checks[check] = bool(run_check())
                 except (KeyError, IndexError, TypeError, ValueError, AttributeError,
@@ -521,7 +632,7 @@ def run_case(args, run, name, stock, release, pinned):
             if phase == "origin":
                 lab.plan(phase)
             try:
-                receipt[phase] = lab.phase(phase, scale, keep)
+                receipt[phase] = lab.phase(phase, scale, keep, args.operator)
             except (cluster.Failure, n2c.Bad, OSError, subprocess.SubprocessError, ValueError,
                     KeyError) as error:
                 log(f"{name}: {phase} failed: {error}")
@@ -574,9 +685,14 @@ def parse_args(argv):
                         "prefix (default: a second stock node, the control)")
     parser.add_argument("--case", action="append", choices=CASES, help="repeatable")
     parser.add_argument("--blocks", type=int, default=2, help="least blocks of the chain phase")
+    parser.add_argument("--operator", action="store_true", help="in the epoch cases, also compare "
+                        "kes-period-info and the current leadership-schedule of each pool, with "
+                        "its disposable certificate and VRF key")
     parser.add_argument("--keep", type=Path, help="copy launch files, logs and answers of each "
                         "case to DIR (never keys)")
     args = parser.parse_args(argv)
+    if args.operator and args.case and not any(CASES[name][1] for name in args.case):
+        parser.error("--operator needs an epoch case: cli-epoch or pinned-epoch")
     if args.marrow:
         args.marrow = args.marrow.resolve()
     return args

@@ -1,0 +1,217 @@
+// GetDRepState (tag 25) from the records of a pin, in pages. The DRep records and the reverse
+// delegation records are both in the order of the answer: a scan of every DRep reads each record
+// once, and needs no lookup for an empty delegator set.
+namespace govanswers
+
+// The most DReps of a filter that one call looks up.
+priv const LOOKUPS: u64 = 64
+
+/// A paged GetDRepState of one pin. Besides the DReps that the query names, it holds at most a page
+/// of DRep records and a page of delegator records, however large a delegator set is.
+pub struct DrepScan {
+    // The DReps that the query names, in the order of the answer, without repeats. Empty: every
+    // registered DRep.
+    priv wanted: Vec<address.Credential>
+    priv stage: DrepStage
+    // The epoch and the dormant epochs that the expiries count, read with the header.
+    priv epoch: u64
+    priv dormant: u64
+    // The entries of the map as its header counts them: the number, or more than 23.
+    priv size: u64
+    // The DReps and records that are read and not yet written, from `at` on.
+    priv ready: Vec<(address.Credential, Vec<u8>)>
+    priv at: u64
+    // Of every DRep: where the next page of their records starts.
+    priv from: Vec<u8>
+    // Of named DReps: how many of them are looked up.
+    priv looked: u64
+    // No DRep is left to read.
+    priv last: bool
+    priv delegators: Delegators
+}
+
+@derive(Copy)
+priv enum DrepStage {
+    // Before the header of the map.
+    Head
+    // Before the key and state of ready[at].
+    Drep
+    // In the delegator set of ready[at], of `count` members or more than 23.
+    Set { count: u64 }
+}
+
+// The reverse delegation records from the current one on, read a page at a time.
+priv struct Delegators {
+    // The prefix of the records of the current DRep's set.
+    set: Vec<u8>
+    // Where the next page starts, and the length of the prefix that its keys keep.
+    from: Vec<u8>
+    scope: u64
+    rows: Vec<store.Entry>
+    at: u64
+    // No record follows the page.
+    last: bool
+}
+
+/// Opens the GetDRepState `raw`, an era query `[25, credentials]`, which the scan does not borrow.
+pub fn DrepScan.open(raw: [u8]) -> DrepScan fails { Error } {
+    match move parse(raw)? {
+        .Dreps { credentials } => drep_scan(move credentials),
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn drep_scan(move wanted: Vec<address.Credential>) -> DrepScan {
+    DrepScan {
+        wanted: move wanted, stage: .Head, epoch: 0, dormant: 0, size: 0, ready: [], at: 0,
+        from: [DREP], looked: 0, last: false,
+        delegators: Delegators { set: [], from: [DELEGATOR], scope: 1, rows: [], at: 0, last: false },
+    }
+}
+
+/// Appends the next part of the result map, or nothing. True when the map is complete. Give the
+/// same `pin` to each call.
+pub fn DrepScan.next(mut s: DrepScan, db: store.Store, pin: store.Pin, mut out: cbor.Encoder) -> bool
+    needs { store.Native } fails { Error }
+{
+    if s.stage is .Head { return s.head(db, pin, mut out)? }
+    // A page of DReps and delegators.
+    for _ in 0..PAGE {
+        if s.stage is .Set { count } {
+            s.delegator(db, pin, count, mut out)?
+        } else if s.at < s.ready.len() {
+            s.drep(db, pin, mut out)?
+        } else if s.last {
+            close(s.size, mut out)
+            return true
+        } else {
+            s.read(db, pin)?
+            return false
+        }
+    }
+    false
+}
+
+/// Starts the answer again: GetCBOR must send its length before its bytes.
+pub fn DrepScan.rewind(mut s: DrepScan) {
+    let wanted = std.mem.take(mut s.wanted)
+    s = drep_scan(move wanted)
+}
+
+// Writes the header of the map, once the DReps of the answer are known to be at most 23 or more.
+priv fn DrepScan.head(mut s: DrepScan, db: store.Store, pin: store.Pin, mut out: cbor.Encoder) -> bool
+    needs { store.Native } fails { Error }
+{
+    s.read(db, pin)?
+    if s.ready.len() <= LONGEST_DEFINITE && !s.last { return false }
+    let (epoch, dormant) = stored_dormancy(db, pin)?
+    s.epoch = epoch
+    s.dormant = dormant
+    s.size = s.ready.len()
+    open_map(s.size, mut out)
+    s.stage = .Drep
+    s.size == 0
+}
+
+// Reads more DReps into `ready`: a page of the records of all of them, or the records of the next
+// ones that the query names.
+priv fn DrepScan.read(mut s: DrepScan, db: store.Store, pin: store.Pin) needs { store.Native } fails { Error } {
+    if s.at == s.ready.len() {
+        s.ready.clear()
+        s.at = 0
+    }
+    if !s.wanted.is_empty() {
+        let end = std.num.min(s.wanted.len(), s.looked + LOOKUPS)
+        for i in s.looked..end {
+            let credential = s.wanted[i]
+            if stored(db, pin, drep_key(credential))? is .Some(record) { s.ready.push((credential, record)) }
+        }
+        s.looked = end
+        s.last = end == s.wanted.len()
+        return
+    }
+    let page = try { pin.scan(db, s.from.view_of(), PAGE, .Prefix(1))? } catch { error => fail Error.Store { error } }
+    for entry in mut page { s.ready.push((ranked(entry.key.view_of()[1..])?, std.mem.take(mut entry.value))) }
+    s.last = page.len() < PAGE
+    if !s.last {
+        s.from = std.mem.take(mut page[PAGE - 1].key)
+        s.from.push(0)
+    }
+}
+
+// Writes the key and state of ready[at] and the header of its delegator set.
+priv fn DrepScan.drep(mut s: DrepScan, db: store.Store, pin: store.Pin, mut out: cbor.Encoder)
+    needs { store.Native } fails { Error }
+{
+    let credential = s.ready[s.at].0
+    write_drep_head(credential, s.ready[s.at].1.view_of(), s.epoch, s.dormant, mut out)?
+    let count = s.delegators.enter(db, pin, credential, !s.wanted.is_empty())?
+    out.tag(SET_TAG)
+    open_list(count, mut out)
+    s.stage = .Set { count }
+}
+
+// Writes the next delegator of ready[at], or ends its set of `count` members.
+priv fn DrepScan.delegator(mut s: DrepScan, db: store.Store, pin: store.Pin, count: u64, mut out: cbor.Encoder)
+    needs { store.Native } fails { Error }
+{
+    if s.delegators.holds(db, pin, 0)? {
+        write_credential(ranked(s.delegators.rows[s.delegators.at].key.view_of()[30..])?, mut out)
+        s.delegators.at += 1
+    } else {
+        close(count, mut out)
+        s.at += 1
+        s.stage = .Drep
+    }
+}
+
+// Moves to the set of `drep` and counts its members up to 24, which decides its header. A scan of
+// every DRep has the records of the set next, so only a set with members reads more. A `named` DRep
+// has a seek of its own.
+priv fn Delegators.enter(mut d: Delegators, db: store.Store, pin: store.Pin, drep: address.Credential, named: bool)
+    -> u64 needs { store.Native } fails { Error }
+{
+    d.set.clear()
+    d.set.push(DELEGATOR)
+    push_ranked(drep, mut d.set)
+    // A record before the set has no DRep record, and a verified store has none: seek past it.
+    let behind = !named && d.reach(db, pin, 0)? && std.bytes.cmp(d.rows[d.at].key.view_of(), d.set.view_of()) is .Less
+    if named || behind {
+        d.from = d.set.clone()
+        d.scope = if named { d.set.len() } else { 1 }
+        d.rows.clear()
+        d.at = 0
+        d.last = false
+    }
+    let count: u64 = 0
+    while count <= LONGEST_DEFINITE && d.holds(db, pin, count)? { count += 1 }
+    count
+}
+
+// Whether the record `ahead` places past the current one is a member of the set.
+priv fn Delegators.holds(mut d: Delegators, db: store.Store, pin: store.Pin, ahead: u64) -> bool
+    needs { store.Native } fails { Error }
+{
+    d.reach(db, pin, ahead)? && std.bytes.starts_with(d.rows[d.at + ahead].key.view_of(), d.set.view_of())
+}
+
+// Whether a record `ahead` places past the current one exists, for `ahead` below PAGE. When the page
+// ends before it, the next page starts at the current record.
+priv fn Delegators.reach(mut d: Delegators, db: store.Store, pin: store.Pin, ahead: u64) -> bool
+    needs { store.Native } fails { Error }
+{
+    if d.at + ahead >= d.rows.len() && !d.last {
+        if d.at < d.rows.len() {
+            d.from = std.mem.take(mut d.rows[d.at].key)
+        } else if !d.rows.is_empty() {
+            d.from = std.mem.take(mut d.rows[d.rows.len() - 1].key)
+            d.from.push(0)
+        }
+        d.rows = try { pin.scan(db, d.from.view_of(), PAGE, .Prefix(d.scope))? } catch {
+            error => fail Error.Store { error }
+        }
+        d.at = 0
+        d.last = d.rows.len() < PAGE
+    }
+    d.at + ahead < d.rows.len()
+}

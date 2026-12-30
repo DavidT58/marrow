@@ -107,62 +107,40 @@ priv fn voting_writes(
 }
 
 /// Checks every record of the store against `s`, at its tip: none is missing, changed or extra.
-pub fn verify(db: store.Store, s: ledger.State) needs { store.Native } fails { Error } {
-    if s.height == 0 || !conway(s) { return check_records(db, [], voters.State.new(), s.stake)? }
+pub fn verify(db: store.Store, s: ledger.State, progress: (u64) -> bool) needs { store.Native } fails { Error } {
+    if s.height == 0 || !conway(s) { return check_records(db, [], voters.State.new(), s.stake, progress)? }
     let head = voting_records(s.voters, s.stake, s.account.epoch())
     head.push(([CONSTITUTION], constitution_record(s)))
     head.push(([COMMITTEE], committee_record(s)?))
-    check_records(db, head, s.voters, s.stake)?
+    check_records(db, move head, s.voters, s.stake, progress)?
 }
 
 // Fails unless the governance records of the store are exactly those of `head` and then the
 // delegator records of the DReps of `voting`, which sort last.
 priv fn check_records(
     db: store.Store, move head: Vec<(Vec<u8>, Vec<u8>)>, voting: voters.State, accounts: staking.State,
+    progress: (u64) -> bool,
 ) needs { store.Native } fails { Error } {
     head.sort_by { a, b => std.bytes.cmp(a.0.view_of(), b.0.view_of()) }
-    let records = Records { from: [CONSTITUTION], page: [], at: 0, last: false }
-    for (key, value) in head { records.expect(db, key.view_of(), value.view_of())? }
-    let dreps: Vec<address.Credential> = []
-    for (credential, _) in voting.dreps() { dreps.push(credential) }
-    // One set at a time: the sets hold all delegators.
-    for credential in sorted(dreps.view_of()) {
-        let delegators = accounts.drep_delegators(credential)
-        delegators.sort_by { a, b => order(a, b) }
-        for delegator in delegators { records.expect(db, delegator_key(credential, delegator).view_of(), [])? }
-    }
-    if records.more(db)? { fail .Corrupt { reason: "a governance record differs from the ledger" } }
-}
-
-// The governance records of the store in key order, read a page at a time.
-priv struct Records {
-    from: Vec<u8>
-    page: Vec<store.Entry>
-    at: u64
-    last: bool
-}
-
-// Whether a record is left. It reads the next page when this one is done.
-priv fn Records.more(mut r: Records, db: store.Store) -> bool needs { store.Native } fails { Error } {
-    if r.at == r.page.len() && !r.last {
-        r.page = try { db.state_scan(r.from.view_of(), PAGE, .None, .Before(END))? } catch { error => fail Error.Store { error } }
-        r.at = 0
-        r.last = r.page.len() < PAGE
-        if !r.page.is_empty() {
-            r.from = r.page[r.page.len() - 1].key.clone()
-            r.from.push(0)
+    let records = store.StateCheck.new(CONSTITUTION, END)
+    try {
+        for (key, value) in move head { records.expect(db, key.view_of(), value.view_of(), progress)? }
+        let dreps: Vec<address.Credential> = []
+        for (credential, _) in voting.dreps() { dreps.push(credential) }
+        dreps.sort_by { a, b => order(a, b) }
+        // One set at a time: the sets hold all delegators.
+        for credential in dreps {
+            let delegators = accounts.drep_delegators(credential)
+            delegators.sort_by { a, b => order(a, b) }
+            for delegator in delegators {
+                records.expect(db, delegator_key(credential, delegator).view_of(), [], progress)?
+            }
         }
+        records.finish(db, progress)?
+    } catch {
+        store.Error.Corrupt { reason } => fail Error.Corrupt { reason },
+        error => fail Error.Store { error },
     }
-    r.at < r.page.len()
-}
-
-priv fn Records.expect(mut r: Records, db: store.Store, key: [u8], value: [u8])
-    needs { store.Native } fails { Error } {
-    if !r.more(db)? { fail .Corrupt { reason: "a governance record is missing" } }
-    if !std.bytes.eq(r.page[r.at].key.view_of(), key) || !std.bytes.eq(r.page[r.at].value.view_of(), value) {
-        fail .Corrupt { reason: "a governance record differs from the ledger" }
-    }
-    r.at += 1
 }
 
 /// Writes the result of the Conway query `request` at the height that `pin` holds: one item. On a
@@ -170,7 +148,8 @@ priv fn Records.expect(mut r: Records, db: store.Store, key: [u8], value: [u8])
 /// the same in each local version that Conway has.
 ///
 /// The direct answer must fit `acquire.Limits.max_result_bytes`. For queries of all
-/// accounts, [[delegation_scan]] writes the result in pages without that bound.
+/// accounts, [[delegation_scan]] writes the result in pages without that bound, and for a
+/// GetDRepState [[DrepScan]] does.
 pub fn answer(
     db: store.Store, pin: store.Pin, request: acquire.LedgerRequest, version: localquery.Version, mut out: cbor.Encoder,
 ) needs { store.Native } fails { Error } {
@@ -185,8 +164,7 @@ pub fn answer(
         }
         return out.raw(result.view_of())
     }
-    let query = parse(request.raw)?
-    match query {
+    match move parse(request.raw)? {
         .Delegatees { credentials } => {
             let found: Vec<(address.Credential, Vec<u8>)> = []
             for credential in sorted(credentials.view_of()) {
@@ -194,13 +172,21 @@ pub fn answer(
             }
             write_delegatees(found.view_of(), mut result)
         },
-        .Constitution => respond(query, required(db, pin, CONSTITUTION)?.view_of(), mut result)?,
         .Dreps { credentials } => {
-            let (epoch, dormant) = stored_dormancy(db, pin)?
-            write_dreps(stored_dreps(db, pin, credentials.view_of())?.view_of(), epoch, dormant, mut result)?
+            let scan = drep_scan(move credentials)
+            let limits = acquire.Limits {}
+            loop {
+                let done = scan.next(db, pin, mut result)?
+                if result.len() > limits.max_result_bytes { fail .TooLarge }
+                if done { break }
+            }
         },
         .DrepDelegations { dreps } => write_delegations(stored_delegations(db, pin, dreps)?, mut result),
-        .Committee { .. } => respond(query, required(db, pin, COMMITTEE)?.view_of(), mut result)?,
+        // The constitution and the committee each have one record.
+        query => {
+            let key = if query is .Constitution { CONSTITUTION } else { COMMITTEE }
+            respond(query, required(db, pin, key)?.view_of(), mut result)?
+        },
     }
     out.raw(result.view_of())
 }
@@ -360,50 +346,6 @@ priv fn stored_dormancy(db: store.Store, pin: store.Pin) -> (u64, u64) needs { s
     }
 }
 
-// The registered DReps that `wanted` names, all of them when it is empty, from their records in
-// the order of the answer. `wanted` is in that order, without repeats.
-priv fn stored_dreps(db: store.Store, pin: store.Pin, wanted: [address.Credential]) -> Vec<Listed>
-    needs { store.Native } fails { Error } {
-    let found: Vec<Listed> = []
-    if wanted.is_empty() {
-        let records = under(db, pin, [DREP])?
-        for entry in mut records {
-            let credential = ranked(entry.key.view_of()[1..])?
-            found.push(Listed { credential, record: std.mem.take(mut entry.value), delegators: [] })
-        }
-        fill_delegators(db, pin, mut found)?
-    } else {
-        for credential in wanted {
-            if stored(db, pin, drep_key(credential))? is .Some(record) {
-                found.push(Listed { credential, record, delegators: stored_delegators(db, pin, credential)? })
-            }
-        }
-    }
-    found
-}
-
-// Fills the delegator sets of `dreps`, every registered DRep in key order, in one pass over the
-// member records, which have the same order.
-priv fn fill_delegators(db: store.Store, pin: store.Pin, mut dreps: Vec<Listed>)
-    needs { store.Native } fails { Error } {
-    let from: Vec<u8> = [DELEGATOR]
-    let at: u64 = 0
-    loop {
-        let page = try { pin.scan(db, from.view_of(), PAGE, .Prefix(1))? } catch { error => fail Error.Store { error } }
-        for entry in page {
-            if entry.key.len() != 59 { fail .Corrupt { reason: "a bad DRep delegator key" } }
-            let drep = ranked(entry.key.view_of()[1..30])?
-            while at < dreps.len() && order(dreps[at].credential, drep) is .Less { at += 1 }
-            if at < dreps.len() && dreps[at].credential == drep {
-                dreps[at].delegators.push(ranked(entry.key.view_of()[30..])?)
-            }
-        }
-        if page.len() < PAGE { return }
-        from = page[page.len() - 1].key.clone()
-        from.push(0)
-    }
-}
-
 // The reverse delegation set of `drep`, from its records, in the order of the answers.
 priv fn stored_delegators(db: store.Store, pin: store.Pin, drep: address.Credential) -> Vec<address.Credential>
     needs { store.Native } fails { Error } {
@@ -427,7 +369,7 @@ priv fn stored_delegations(db: store.Store, pin: store.Pin, wanted: std.BTreeSet
     found
 }
 
-// The same DReps as [[stored_dreps]], from a ledger state itself.
+// The DReps of a [[DrepScan]] of `wanted`, from a ledger state itself.
 priv fn state_dreps(accounts: staking.State, voting: voters.State, wanted: [address.Credential]) -> Vec<Listed> {
     let found: Vec<Listed> = []
     for (credential, drep) in voting.dreps() {

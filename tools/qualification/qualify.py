@@ -57,7 +57,8 @@ RESULTS = ("reference.log", "reference.json", "passes.json", "raw.log", "clients
 # The code and pins that decide a result. A record of other bytes is stale.
 HARNESS = ("tests/relay.py", "tools/reference/reference.py", "tools/reference/labclock.c",
            "tools/reference/prefixes.json", "tools/clients/check.py", "tools/clients/matrix.py",
-           "tools/clients/modern.py", "fixtures/configanswer/prime-testnet-11.2.4.json",
+           "tools/clients/modern.py", "tools/clients/peer_oracle.py",
+           "fixtures/configanswer/prime-testnet-11.2.4.json",
            "fixtures/configanswer/prime-mainnet-11.2.4.json",
            "tools/clients/ogmios.py", "tools/clients/n2c.py", "tools/clients/chain.py",
            "tools/clients/minicbor.py", "tools/state/n2c.py", "tools/state/utxo.py",
@@ -277,6 +278,8 @@ def client_results(folder, network, tip, mode):
     probes = document["probes"]
     reasons = [f"clients: no {client} probe ran" for client in ("ogmios", "cli")
                if not any(probe["client"] == client for probe in probes)]
+    if document["errors"]:
+        reasons.append(f"clients: {len(document['errors'])} proxy errors")
     if alone := [probe for probe in probes if "target" not in probe]:
         reasons.append(f"clients: {len(alone)} probes did not run against Marrow")
     if bad := [f"{p['verdict']} {p['client']} {p['probe']}" for p in probes

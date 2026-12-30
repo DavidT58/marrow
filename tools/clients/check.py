@@ -181,9 +181,11 @@ def ogmios_probes(version, inputs, tip):
               [("findIntersection", {"points": [wrong]})], errors=(1000,)),
     ]
     if inputs.transaction:
+        # selectEra in Ogmios 6 starts at Babbage. NodeTipTooOld (3003)
+        # is a valid reply at an Alonzo tip, not a failed evaluation.
         probes.append(Probe("ogmios", "evaluateTransaction of a spent transaction", [
             ("evaluateTransaction", {"transaction": {"cbor": inputs.transaction[1].hex()}})],
-            since="alonzo", unavailable=(3000, 3003)))  # 6.15.0 says 3003
+            since="babbage", unavailable=(3003,) if tip["era"] == "Alonzo" else (3000, 3003)))
     known = {m for added in ogmios.ADDED.values() for m in added}
     have = set(ogmios.ADDED.get(version, ()))
     gone = set(ogmios.REMOVED.get(version, ()))
@@ -506,7 +508,7 @@ def check(args, root, manifest):
                 "acquired")
 
     run = Path(tempfile.mkdtemp(prefix="clients."))
-    results, targets, failures = [], [], 0
+    results, targets, errors, failures = [], [], [], 0
     try:
         stock = Target("stock", run, env["REFERENCE_SOCKET"], executable, config, args.port)
         targets.append(stock)
@@ -536,7 +538,7 @@ def check(args, root, manifest):
                 if problem := probe.verify(expected["value"]):
                     verdict, note = "FAIL", problem
             record = {"client": probe.client, "probe": probe.name, "stock": expected["status"],
-                      "message": note, "n2c": expected["trace"]}
+                      "message": note, "difference": "", "n2c": expected["trace"]}
             if other:
                 actual = broken if broken and probe.client == "ogmios" else other.run(
                     probe, cli, network)
@@ -545,10 +547,12 @@ def check(args, root, manifest):
                     verdict = "DIFF" if verdict == "PASS" else verdict
                     note = f"stock {expected['status']}, target {actual['status']}: " \
                            f"{actual['message']}"
+                    record["difference"] = note
                 elif problem := difference(expected_for_target(probe, expected["value"],
                                                                args.pool_limit if expected["status"] == "ok" else None),
                                            actual["value"]):
                     verdict, note = "DIFF" if verdict == "PASS" else verdict, problem
+                    record["difference"] = problem
                 record["target_message"] = actual["message"]
                 record["target_n2c"] = actual["trace"]
             record["verdict"] = verdict
@@ -560,7 +564,8 @@ def check(args, root, manifest):
                   flush=True)
         for target in targets:
             for error in target.proxy.errors:
-                log(f"{target.label} proxy: {error}")
+                errors.append(f"{target.label} proxy: {short(str(error))}")
+                log(errors[-1])
                 failures += 1
     finally:
         for target in targets:
@@ -586,7 +591,7 @@ def check(args, root, manifest):
     if args.report:
         args.report.write_text(json.dumps({
             "profile": network_name, "tip": tip, "ogmios": version, "cardano_cli": versions,
-            "target_pool_limit": args.pool_limit,
+            "target_pool_limit": args.pool_limit, "errors": errors,
             "absent": absent, "data": data, "not_probed": NOT_PROBED, "probes": results,
         }, indent=1) + "\n")
     return 1 if failures else 0

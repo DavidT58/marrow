@@ -23,7 +23,8 @@ cardano-ledger 8af7a3a9, which cardano-node 11.2.4 links:
   has a deposit of every pool;
 - an empty set in GetStakeDelegDeposits and GetFilteredVoteDelegatees means all accounts (the
   keys of the accounts in the stock's DebugNewEpochState). GetDRepDelegations is the inverse of
-  the delegatees.
+  the delegatees, or for registered DReps the delegators of their DRepState (peer_oracle.py);
+- GetLedgerPeerSnapshot comes from nesPd and the pool state (peer_oracle.py).
 
 DebugLedgerConfig depends on the node release and the genesis files only. On a Prime network
 its expected answer is the recorded answer of cardano-node 11.2.4 (fixtures/configanswer).
@@ -65,6 +66,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "reference")]
 import check  # noqa: E402  (before matrix: its "n2c" is the tracing proxy)
 import matrix  # noqa: E402
+import peer_oracle  # noqa: E402  (after matrix: it uses it)
 
 chain, ogmios, reference, utxo = check.chain, check.ogmios, check.reference, matrix.utxo
 n2c = matrix.n2c  # the LocalStateQuery client of tools/state/n2c.py
@@ -248,12 +250,6 @@ def stake_distribution(data, circulation):
     return array([as_map(data, entries), uint(max(1, total))])
 
 
-def ledger_map(entries):
-    """The encoded `entries` as the ledger writes a map: indefinite from 24 entries."""
-    return (b"\xbf" + b"".join(entries) + b"\xff" if len(entries) > 23
-            else n2c.head(5, len(entries)) + b"".join(entries))
-
-
 def drep_delegations(delegatees, wanted):
     """GetDRepDelegations of `wanted` DReps (empty: all) from {account: DRep} of every account."""
     found = {}
@@ -261,8 +257,7 @@ def drep_delegations(delegatees, wanted):
         key = tuple(n2c.decode(drep))
         if not wanted or key in wanted:
             found.setdefault(key, []).append(matrix.Credential(n2c.decode(account)))
-    entries = [n2c.encode(list(drep)) + n2c.encode(frozenset(found[drep])) for drep in sorted(found)]
-    return ledger_map(entries)
+    return peer_oracle.delegations(found)
 
 
 def pool_distribution(data, wanted):
@@ -285,6 +280,8 @@ class Converter:
         self.genesis_pools = {bytes.fromhex(pool) for pool
                               in genesis.get("staking", {}).get("pools", {})}
         self.pool_deposit = genesis["protocolParams"]["poolDeposit"]
+        self.magic = genesis.get("networkMagic")
+        self.empty = set()  # queries with an empty derived answer: no positive coverage
         self.previous = previous  # fields of a Praos chain state -> previous epoch nonce
         self.kept = None  # the stock's DebugNewEpochState: it never leaves its tip
 
@@ -355,13 +352,22 @@ class Converter:
         if tag in (8, 12):
             raise Uncomparable("node 11.2.4 writes the ledger state dumps with another structure")
         if tag == 34:
-            raise Uncomparable("no stock answer has the form of the ledger peer snapshot at 23")
-        if tag == 39:  # new at 23: from the delegatees of every account
+            node10 = matrix.supported(matrix.RELEASES[self.release], self.version, era, tag)
+            value, listed = peer_oracle.ledger_peers(stock, self.new_epoch_state(stock), self.magic,
+                                                     n2c.decode(parts[1]), node10)
+            if not listed:
+                self.empty.add("GetLedgerPeerSnapshot (no pool has a usable relay)")
+            return value, "derived"
+        if tag == 39:  # new at 23
             wanted = {tuple(drep) for drep in n2c.decode(parts[1])}
-            if wanted and all(drep[0] < 2 for drep in wanted):
-                raise Uncomparable("GetDRepDelegations of registered DReps is not derived")
-            everyone = n2c.encode(frozenset(self.accounts(stock)))
-            return drep_delegations(stock(array([uint(28), everyone])), wanted), "derived"
+            if wanted and all(drep[0] < 2 for drep in wanted):  # registered DReps only
+                value = peer_oracle.registered_delegations(stock, wanted)
+            else:
+                everyone = n2c.encode(frozenset(self.accounts(stock)))
+                value = drep_delegations(stock(array([uint(28), everyone])), wanted)
+            if value == b"\xa0":
+                self.empty.add("GetDRepDelegations (no delegation of the asked DReps)")
+            return value, "derived"
         if tag == 36:  # GetPoolDistr2: nesPd is field 5 of DebugNewEpochState
             wanted = n2c.decode(parts[1])
             pools = set(wanted[0]) if wanted else set()
@@ -982,6 +988,8 @@ def run(args, root, manifest):
         (era < CONWAY, f"the tip is in {tip['era']}: cardano-cli {cli_version} refuses most "
                        "ledger queries itself, and Conway queries are only checked as "
                        "unavailable"),
+        (converter.empty, "empty derived answers, no positive coverage: "
+                          f"{', '.join(sorted(converter.empty))}"),
     ) if missing]
     uncompared = {}
     for entry in results:

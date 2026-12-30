@@ -62,7 +62,7 @@ def client_document(network, mode):
                 "verdict": "PASS", "target_n2c": [["handshake accept 16"]]}
 
     return {"profile": network, "tip": TIP, "ogmios": ogmios.OF_NETWORK[network],
-            "target_pool_limit": 1_048_576 if mode == "serve" else None,
+            "target_pool_limit": 1_048_576 if mode == "serve" else None, "errors": [],
             "cardano_cli": {"cli": "10.0.0.0"}, "absent": [], "data": [], "not_probed": {},
             "probes": [probe("ogmios", "queryLedgerState/tip"),
                        probe("ogmios", "queryLedgerState/constitution", "unavailable"),
@@ -217,8 +217,11 @@ class Cases(unittest.TestCase):
         def stopped(files, record):
             files["passes.json"]["clients"]["status"] = 1
 
+        def proxy_error(files, record):
+            files["clients.json"]["errors"] = ["target proxy: disconnected"]
+
         keys = [(network, mode) for network in qualify.NETWORKS for mode in qualify.MODES]
-        gaps = dict(zip(keys, (version, query, client, clients, downstream, stopped)))
+        gaps = dict(zip(keys, (version, query, client, clients, downstream, stopped, proxy_error)))
         for key, change in gaps.items():
             case(self.out, key, self.build, change=change)
         status, cases, _ = self.report()

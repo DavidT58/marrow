@@ -9,8 +9,8 @@ import sys
 import tempfile
 
 
-def run(binary, *args):
-    return subprocess.run([binary, *args], stdout=subprocess.PIPE, text=True, check=True, timeout=300).stdout
+def run(binary, *args, timeout=300):
+    return subprocess.run([binary, *args], stdout=subprocess.PIPE, text=True, check=True, timeout=timeout).stdout
 
 
 def exercise(binary, work, epoch, timeout, persist):
@@ -25,7 +25,7 @@ def exercise(binary, work, epoch, timeout, persist):
     state = work / 'marrow.tsv'
     report = work / 'marrow-epoch.json'
     if ref['tip']['era'].lower() == 'byron':
-        result = json.loads(run(binary, *args))
+        result = json.loads(run(binary, *args, timeout=timeout))
     else:
         extra = ['--epoch-detail'] if epoch else []
         with state.open('wb') as stream:
@@ -58,20 +58,21 @@ def exercise(binary, work, epoch, timeout, persist):
             assert p.returncode == 1 and 'refused' in p.stderr, (argv, p)
         p = subprocess.run([binary, *args, '--max-blocks', '1'], capture_output=True, text=True, timeout=30)
         assert p.returncode == 1 and 'continues past' in p.stderr and not p.stdout, p
-        again = json.loads(run(binary, *args))
+        again = json.loads(run(binary, *args, timeout=timeout))
         assert again == result, (again, result)
     if result['era'] == 'Byron':
         return  # cardano-cli cannot query a Byron UTxO set
     oracle = [sys.executable, 'tools/state/utxo.py']
     expected = work / 'stock.tsv'
     controls = [] if ref['profile'].startswith('vector-') else ['--no-controls']
-    subprocess.run([*oracle, 'dump', '--out', expected, *controls], check=True)
+    subprocess.run([*oracle, 'dump', '--out', expected, '--timeout', str(timeout), *controls], check=True)
     subprocess.run([*oracle, 'compare', expected, state], check=True)
     if epoch:
         oracle = [sys.executable, 'tools/state/epoch.py']
         stock = work / 'stock-epoch.json'
-        subprocess.run([*oracle, 'dump', '--detail', '--utxo', expected, '--out', stock], check=True)
-        subprocess.run([*oracle, 'compare', stock, report, '--partial', '--show', '20'], check=True)
+        subprocess.run([*oracle, 'dump', '--detail', '--utxo', expected, '--out', stock,
+                        '--timeout', str(timeout)], check=True)
+        subprocess.run([*oracle, 'compare', stock, report, '--show', '20'], check=True)
 
 
 if __name__ == '__main__':
@@ -79,7 +80,7 @@ if __name__ == '__main__':
     parser.add_argument('binary')
     parser.add_argument('--epoch', action='store_true', help='also compare stake, rewards and parameters')
     parser.add_argument('--persist', action='store_true', help='exercise resume and storage isolation on a short prefix')
-    parser.add_argument('--timeout', type=int, default=300, help='seconds for the whole replay')
+    parser.add_argument('--timeout', type=int, default=300, help='seconds per replay and per reference query')
     parser.add_argument('--results', type=Path, help='retain both state dumps in a new private directory')
     options = parser.parse_args()
     if options.results:

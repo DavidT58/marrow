@@ -1,0 +1,390 @@
+namespace ogchain
+
+// pkg/stream/testdata holds consecutive blocks of the public Vector testnet chain, each as [header
+// hash, block]. "origin" is the first five blocks: the boundary block and the block at slot 0,
+// then slots 2, 4 and 5. "shelley" is the last three Byron and the first five Shelley blocks, at
+// slots 43197 to 43216. A replacement branch reuses real block bytes under made-up hashes.
+
+priv const EPOCH_SLOTS: u64 = 21_600
+
+priv struct Sample {
+    hash: [u8; 32]
+    bytes: Vec<u8>
+}
+
+priv fn samples(name: str) -> Vec<Sample> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("pkg/stream/testdata/vector-testnet-$name.cbor")?
+    let d = cbor.Decoder.standard(data)?
+    let .Some(count) = d.array(data)? else { fail wire.invalid(0) }
+    let out: Vec<Sample> = []
+    for _ in 0..count {
+        let _ = d.array(data)?
+        let hash = wire.digest(d.bytes_slice(data)?)?
+        out.push(Sample { hash, bytes: wire.raw(mut d, data)?.to_vec() })
+    }
+    out
+}
+
+priv fn lab() -> store.Identity {
+    let genesis: [u8; 32] = [0x5A; 32]
+    store.Identity { network: "ogchain-lab", magic: 764_824_073, genesis: [genesis], rollback_window: 2160 }
+}
+
+priv fn header_of(sample: Sample) -> blocks.Header fails { cbor.Error } {
+    blocks.inspect(sample.bytes, EPOCH_SLOTS)?.header
+}
+
+priv fn sample_point(sample: Sample) -> wire.Point fails { cbor.Error } {
+    .At { slot: header_of(sample)?.slot, hash: sample.hash }
+}
+
+priv fn append(mut db: store.Store, chain: [Sample]) needs { store.Native } fails { store.Error, cbor.Error } {
+    let batch: Vec<store.Block> = []
+    for sample in chain {
+        let header = header_of(sample)?
+        let parent: [u8; 32] = if header.previous is .Some(hash) { hash } else { [0; 32] }
+        batch.push(store.Block {
+            slot: header.slot, number: header.number, hash: sample.hash, parent,
+            bytes: sample.bytes.clone(), writes: [],
+        })
+    }
+    let tip = db.tip().point
+    let _ = db.commit(tip, tip, batch)?
+}
+
+/// Replaces every block above height `keep` with one block for each of `with`, under a made-up
+/// hash that starts with `tag`, at the slots after the kept block.
+priv fn fork(mut db: store.Store, tag: u8, keep: u64, with: [Sample]) -> wire.Tip
+    needs { store.Native } fails { store.Error, cbor.Error }
+{
+    let base = db.tip_at_height(keep)?
+    let .At { slot, hash } = base.point else { fail wire.invalid(keep) }
+    let previous = hash
+    let batch: Vec<store.Block> = []
+    for i in 0..with.len() {
+        let next: [u8; 32] = [0; 32]
+        next[0] = tag
+        next[1] = i.to_u8()
+        batch.push(store.Block {
+            slot: slot + 1 + i, number: base.number + 1 + i, hash: next, parent: previous,
+            bytes: with[i].bytes.clone(), writes: [],
+        })
+        previous = next
+    }
+    let tip = db.tip().point
+    db.commit(tip, base.point, batch)?
+}
+
+/// The next step as text: the result of a roll backward, "forward <slot>" or "await".
+priv fn step(mut c: Cursor, mut w: stream.ChainWindow, db: store.Store) -> str
+    needs { store.Native } fails { apitypes.Error }
+{
+    match c.next_block(mut w, db)? {
+        .Await => "await",
+        .Backward { result } => result.clone(),
+        .Forward { render } => match render.point {
+            .At { slot, .. } => "forward $slot",
+            .Origin => "forward origin",
+        },
+    }
+}
+
+/// Every step until the cursor waits at the tip, "await" included.
+priv fn run(mut c: Cursor, mut w: stream.ChainWindow, db: store.Store) -> Vec<str>
+    needs { store.Native } fails { apitypes.Error }
+{
+    let out: Vec<str> = []
+    while out.len() < 32 {
+        let said = step(mut c, mut w, db)?
+        let waiting = said == "await"
+        out.push(said)
+        if waiting { break }
+    }
+    out
+}
+
+priv fn find(points: [wire.Point]) -> str {
+    let listed: Vec<str> = []
+    for point in points { listed.push(point_json(point)) }
+    "{\"points\":[${std.text.join(listed, ",")}]}"
+}
+
+/// The result of findIntersection, or how it failed.
+priv fn answer(mut c: Cursor, mut w: stream.ChainWindow, db: store.Store, params: str) -> str
+    needs { store.Native } fails { apitypes.Error }
+{
+    try { c.find_intersection(mut w, db, params)? } catch {
+        apitypes.Error.Rpc { code, data, .. } => "error $code $data",
+        apitypes.Error.Invalid { .. } => "invalid",
+        apitypes.Error.TooLarge => "too large",
+        _ => ?,
+    }
+}
+
+priv fn vector_point(slot: u64, id: str) -> wire.Point fails { std.Malformed } {
+    let hash: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode(id, mut hash)?
+    .At { slot, hash }
+}
+
+test "a new connection rolls back to origin, then forwards each stored block and waits" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("ogchain")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(), true)?
+        defer db.close()
+        let chain = samples("origin")?
+        append(mut db, chain)?
+        let w = stream.ChainWindow.new()
+        let c = Cursor.new()
+        assert step(mut c, mut w, db)? == backward_result(.Origin, db.tip())
+        for sample in chain {
+            let next = c.next_block(mut w, db)?
+            assert next is .Forward(_)
+            if next is .Forward(render) {
+                assert std.bytes.eq(render.block, sample.bytes)
+                assert render.point == sample_point(sample)?
+                assert render.number == header_of(sample)?.number
+                assert render.tip == db.tip()
+            }
+        }
+        assert !c.awaiting()
+        assert step(mut c, mut w, db)? == "await"
+        assert c.awaiting()
+    }
+}
+
+test "an empty store has an origin tip and then awaits" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("ogchain")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(), true)?
+        defer db.close()
+        let w = stream.ChainWindow.new()
+        let c = Cursor.new()
+        assert step(mut c, mut w, db)? == r#"{"direction":"backward","point":"origin","tip":"origin"}"#
+        assert step(mut c, mut w, db)? == "await"
+        assert network_tip(db.tip()) == "\"origin\""
+        assert ledger_tip(db.tip()) == "\"origin\""
+        let other = Cursor.new()
+        assert answer(mut other, mut w, db, r#"{"points":["origin"]}"#)?
+            == r#"{"intersection":"origin","tip":"origin"}"#
+    }
+}
+
+test "findIntersection takes the first listed point on the chain" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("ogchain")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(), true)?
+        defer db.close()
+        let chain = samples("origin")?
+        append(mut db, chain)?
+        let w = stream.ChainWindow.new()
+        let tip = db.tip()
+        // The boundary block and the next block share slot 0; only the hash tells them apart.
+        let boundary = sample_point(chain[0])?
+        let first = sample_point(chain[1])?
+        let second = sample_point(chain[2])?
+        let unknown: wire.Point = .At { slot: 2, hash: [9; 32] }
+        let wrong_slot: wire.Point = .At { slot: 3, hash: chain[2].hash }
+        let c = Cursor.new()
+        assert answer(mut c, mut w, db, find([unknown, wrong_slot, second, first]))? == found_result(second, tip)
+        assert step(mut c, mut w, db)? == backward_result(second, tip)
+        assert step(mut c, mut w, db)? == "forward 4"
+        assert answer(mut c, mut w, db, find([boundary, second]))? == found_result(boundary, tip)
+        assert step(mut c, mut w, db)? == backward_result(boundary, tip)
+        assert step(mut c, mut w, db)? == "forward 0"
+        assert step(mut c, mut w, db)? == "forward 2"
+        // Nothing listed is on the chain: error 1000 with the tip, and the position stays.
+        let none = "error 1000 {\"tip\":${tip_json(tip)}}"
+        assert answer(mut c, mut w, db, find([unknown, wrong_slot]))? == none
+        assert answer(mut c, mut w, db, find([]))? == none
+        assert step(mut c, mut w, db)? == "forward 4"
+        assert answer(mut c, mut w, db, find([.Origin]))? == found_result(.Origin, tip)
+        assert step(mut c, mut w, db)? == backward_result(.Origin, tip)
+        assert step(mut c, mut w, db)? == "forward 0"
+    }
+}
+
+test "a boundary block at slot and height 0 is a block, not origin" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("ogchain")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(), true)?
+        defer db.close()
+        let chain = samples("origin")?
+        append(mut db, chain.view_of()[0..1])?
+        assert header_of(chain[0])?.number == 0
+        let id = std.enc.hex_str(chain[0].hash)
+        let tip = db.tip()
+        assert network_tip(tip) == "{\"slot\":0,\"id\":\"$id\"}"
+        assert ledger_tip(tip) == "{\"slot\":0,\"id\":\"$id\"}"
+        assert tip_json(tip) == "{\"slot\":0,\"id\":\"$id\",\"height\":0}"
+        let w = stream.ChainWindow.new()
+        let c = Cursor.new()
+        let boundary = sample_point(chain[0])?
+        assert answer(mut c, mut w, db, find([boundary]))? == found_result(boundary, tip)
+        assert step(mut c, mut w, db)? == backward_result(boundary, tip)
+        assert step(mut c, mut w, db)? == "await"
+        append(mut db, chain.view_of()[1..2])?
+        assert step(mut c, mut w, db)? == "forward 0"
+    }
+}
+
+test "a parked nextBlock is answered in order once the tip moves" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("ogchain")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(), true)?
+        defer db.close()
+        let chain = samples("shelley")?
+        append(mut db, chain.view_of()[0..6])?
+        let w = stream.ChainWindow.new()
+        let c = Cursor.new()
+        assert run(mut c, mut w, db)?.len() == 8
+        assert c.awaiting()
+        // A later findIntersection cannot overtake the parked request, and moves nothing.
+        assert answer(mut c, mut w, db, find([.Origin]))? == "error 1001 null"
+        assert step(mut c, mut w, db)? == "await"
+        append(mut db, chain.view_of()[6..8])?
+        assert step(mut c, mut w, db)? == "forward 43212"
+        assert !c.awaiting()
+        assert step(mut c, mut w, db)? == "forward 43216"
+        assert step(mut c, mut w, db)? == "await"
+    }
+}
+
+test "a rollback alone rolls back both a parked and a held position" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("ogchain")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(), true)?
+        defer db.close()
+        let chain = samples("shelley")?
+        append(mut db, chain)?
+        let w = stream.ChainWindow.new()
+        let parked = Cursor.new()
+        assert run(mut parked, mut w, db)?.len() == 10
+        // Held after the block at slot 43208, with no request open.
+        let held = Cursor.new()
+        for _ in 0..7u64 { let _ = step(mut held, mut w, db)? }
+        let kept = sample_point(chain[3])?
+        let top = db.tip().point
+        let tip = db.commit(top, kept, [])?
+        assert step(mut parked, mut w, db)? == backward_result(kept, tip)
+        assert !parked.awaiting()
+        assert step(mut parked, mut w, db)? == "await"
+        assert step(mut held, mut w, db)? == backward_result(kept, tip)
+        append(mut db, chain.view_of()[4..6])?
+        assert run(mut held, mut w, db)? == ["forward 43204", "forward 43208", "await"]
+        assert run(mut parked, mut w, db)? == ["forward 43204", "forward 43208", "await"]
+    }
+}
+
+test "several switches roll a position back to the block that all of them kept" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("ogchain")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(), true)?
+        defer db.close()
+        let chain = samples("shelley")?
+        let other = samples("origin")?
+        append(mut db, chain)?
+        let w = stream.ChainWindow.new()
+        let ahead = Cursor.new()
+        assert run(mut ahead, mut w, db)?.len() == 10
+        let unseen = Cursor.new()
+        assert run(mut unseen, mut w, db)?.len() == 10
+        let lagging = Cursor.new()
+        for _ in 0..3u64 { let _ = step(mut lagging, mut w, db)? }
+        // Two switches: the first keeps the first seven blocks, the second five.
+        let _ = fork(mut db, 0xB0, 7, other.view_of()[1..3])?
+        let _ = w.sync(db)?
+        let tip = fork(mut db, 0xC0, 5, other.view_of()[1..4])?
+        let kept = sample_point(chain[4])?
+        let replaced = ["forward 43205", "forward 43206", "forward 43207", "await"]
+        assert step(mut ahead, mut w, db)? == backward_result(kept, tip)
+        assert run(mut ahead, mut w, db)? == replaced
+        assert step(mut unseen, mut w, db)? == backward_result(kept, tip)
+        // A position below both forks needs no rollback.
+        assert run(mut lagging, mut w, db)?
+            == ["forward 43199", "forward 43200", "forward 43204", "forward 43205", "forward 43206", "forward 43207", "await"]
+        // Two more switches that nothing saw between them.
+        let _ = fork(mut db, 0xD0, 6, other.view_of()[1..2])?
+        let tip = fork(mut db, 0xE0, 4, other.view_of()[1..3])?
+        let kept = sample_point(chain[3])?
+        assert run(mut ahead, mut w, db)? == [backward_result(kept, tip), "forward 43201", "forward 43202", "await"]
+        // A rollback still to send moves down when its target leaves the chain.
+        let idle = Cursor.new()
+        let top = db.tip().point
+        assert answer(mut idle, mut w, db, find([top]))? == found_result(top, tip)
+        let tip = fork(mut db, 0xF0, 3, other.view_of()[1..2])?
+        assert run(mut idle, mut w, db)? == [backward_result(sample_point(chain[2])?, tip), "forward 43200", "await"]
+    }
+}
+
+test "malformed or oversized parameters are refused and move nothing" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("ogchain")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(), true)?
+        defer db.close()
+        let chain = samples("shelley")?
+        append(mut db, chain.view_of()[0..3])?
+        let w = stream.ChainWindow.new()
+        let c = Cursor.new()
+        for _ in 0..2u64 { let _ = step(mut c, mut w, db)? }
+        let id = std.enc.hex_str(chain[1].hash)
+        for params in [
+            "", "{", "[]", "{}", r#"{"points":{}}"#, r#"{"points":["genesis"]}"#, r#"{"points":[5]}"#,
+            "{\"points\":[{\"id\":\"$id\"}]}", r#"{"points":[{"slot":43198}]}"#,
+            "{\"points\":[{\"slot\":-1,\"id\":\"$id\"}]}", "{\"points\":[{\"slot\":43198,\"id\":\"${id}00\"}]}",
+            r#"{"points":[{"slot":43198,"id":"zz00000000000000000000000000000000000000000000000000000000000000"}]}"#,
+            "{\"points\":[\"origin\",{\"slot\":\"43198\",\"id\":\"$id\"}]}",
+        ] {
+            assert answer(mut c, mut w, db, params)? == "invalid"
+        }
+        let origins: Vec<str> = []
+        for _ in 0..4_097u64 { origins.push("\"origin\"") }
+        assert answer(mut c, mut w, db, "{\"points\":[${std.text.join(origins, ",")}]}")? == "too large"
+        assert step(mut c, mut w, db)? == "forward 43198"
+        // A tip serves as a point: its height is ignored.
+        let tip = db.tip()
+        assert answer(mut c, mut w, db, "{\"points\":[${tip_json(tip)}]}")? == found_result(tip.point, tip)
+    }
+}
+
+// server/test/vectors of Ogmios v7.0.0 (b3a830a1), without the JSON-RPC envelope.
+test "points, tips and results have the shape of the Ogmios v7.0.0 vectors" {
+    // QueryNetworkTip/000 and QueryLedgerStateTip/000.
+    let network = vector_point(2463, "aad78a13b50a014a24633c7d44fd8f8d18f67bbb3fa9cbcedf834ac899759dcd")?
+    assert network_tip(wire.Tip { point: network, number: 9 })
+        == r#"{"slot":2463,"id":"aad78a13b50a014a24633c7d44fd8f8d18f67bbb3fa9cbcedf834ac899759dcd"}"#
+    let ledger = vector_point(1349415, "67913ef2cdaf4a37aacbd71f1772c5386a91742a4504f332c24a5f6345fa9199")?
+    assert ledger_tip(wire.Tip { point: ledger, number: 9 })
+        == r#"{"slot":1349415,"id":"67913ef2cdaf4a37aacbd71f1772c5386a91742a4504f332c24a5f6345fa9199"}"#
+    // FindIntersectionResponse/003.
+    let point = vector_point(5022, "2263b986b6c29a3611469b0076d9a5156582f96f945dff5f51f545811d071b89")?
+    let tip = wire.Tip {
+        point: vector_point(78536, "7997f21c164d67cef8bdf3a3a903646678a2f4bb0e9209d80db1c9dfff7869a7")?,
+        number: 0,
+    }
+    assert found_result(point, tip)
+        == r#"{"intersection":{"slot":5022,"id":"2263b986b6c29a3611469b0076d9a5156582f96f945dff5f51f545811d071b89"},"tip":{"slot":78536,"id":"7997f21c164d67cef8bdf3a3a903646678a2f4bb0e9209d80db1c9dfff7869a7","height":0}}"#
+    // NextBlockResponse/021.
+    let tip = wire.Tip {
+        point: vector_point(64746, "80c35f4071f9a36c433714e830d2c82ed533ad5cb22459d1225f0f9dd901709a")?,
+        number: 5736017,
+    }
+    assert backward_result(.Origin, tip)
+        == r#"{"direction":"backward","point":"origin","tip":{"slot":64746,"id":"80c35f4071f9a36c433714e830d2c82ed533ad5cb22459d1225f0f9dd901709a","height":5736017}}"#
+    // NextBlockResponse/029: a boundary block rolls forward.
+    let tip = wire.Tip {
+        point: vector_point(58655, "d15959c51e4e83b791a56fac47ecb0b7dfc7a65e7c062d8ea3ae97f6635db1dc")?,
+        number: 1038970,
+    }
+    let block = r#"{"type":"ebb","era":"byron","height":13521870305663481883,"id":"ea271a813446a8a67fe2d2b9b1b47a157616ff4317888da16fa77283a6e1f654","ancestor":"aad78a13b50a014a24633c7d44fd8f8d18f67bbb3fa9cbcedf834ac899759dcd"}"#
+    assert forward_result(tip, block)
+        == "{\"direction\":\"forward\",\"block\":$block,\"tip\":{\"slot\":58655,\"id\":\"d15959c51e4e83b791a56fac47ecb0b7dfc7a65e7c062d8ea3ae97f6635db1dc\",\"height\":1038970}}"
+}

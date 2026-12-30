@@ -1,7 +1,9 @@
 """The optional Ogmios reader of tests/stream_while_sync.py and tests/stream_while_fork.py --api.
 
 Read a complete UTxO set with a small TCP receive window across a change to that
-set. The expected values come from the stock node's answers on its socket.
+set. The expected values come from the stock node's answers on its socket. With
+stream_while_sync.py --saturate, readers of this kind hold every scan reader of
+Marrow at once.
 """
 import fcntl
 import http.client
@@ -16,6 +18,8 @@ import time
 import builtin_api as api
 
 METHOD = 'queryLedgerState/utxo'
+# READERS of pkg/api/reader.blood: the streamed and historical answers that are open at once.
+READERS = 4
 # What Ogmios 7.0.0 says of MsgFailure AcquireFailurePointNotOnChain.
 NOT_ON_CHAIN = "Target doesn't or no longer exist."
 # At least what Marrow holds of a stream before its socket: the 1 MiB gate, one page of 512
@@ -57,25 +61,35 @@ def unacknowledged(port, peer):
 
 
 class Slow:
-    def __init__(self, stack, point):
+    """A WebSocket client that holds `point` and reads the whole set there. With `start` false it
+    only sends the query, whose answer then waits for [[take]]."""
+
+    def __init__(self, stack, point, identifier='held', start=True):
         self.session = stack.enter_context(api.Session())
         self.session.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65_536)
         self.point = point_json(point)
         held = self.session.result('acquireLedgerState', {'point': self.point})
         assert held == {'acquired': 'ledgerState', 'point': self.point}, held
-        self.session.frame(1, json.dumps(api.request(METHOD, 'held')).encode())
+        self.identifier = identifier
+        self.session.send(METHOD, identifier)
         self.fragments = 0
         self.data = bytearray()
-        self.take()
-        assert not self.complete, 'expected a fragmented UTxO response'
+        self.complete = False
+        if start:
+            self.take()
+            assert not self.complete, 'expected a fragmented UTxO response'
+
+    def read_frame(self):
+        """The first byte and the payload of the next frame of the server."""
+        first, second = self.session.read(2)
+        assert second < 128, 'a server frame must be unmasked'
+        n = second if second < 126 else int.from_bytes(self.session.read(2 if second == 126 else 8), 'big')
+        assert n < 2**20, f'oversized UTxO fragment of {n} bytes'
+        return first, self.session.read(n)
 
     def take(self):
         while True:
-            first, second = self.session.read(2)
-            assert second < 128, 'a server frame must be unmasked'
-            n = second if second < 126 else int.from_bytes(self.session.read(2 if second == 126 else 8), 'big')
-            assert n < 2**20, f'oversized UTxO fragment of {n} bytes'
-            payload = self.session.read(n)
+            first, payload = self.read_frame()
             if first == 0x89:
                 self.session.frame(10, payload)
                 continue
@@ -89,6 +103,28 @@ class Slow:
     def keep(self):
         if not self.complete and time.monotonic() - self.taken >= 8:
             self.take()
+
+    def drain(self, beside, seconds=60):
+        """Take the whole answer within `seconds`; the readers `beside` stay open meanwhile."""
+        deadline = time.monotonic() + seconds
+        while not self.complete:
+            assert time.monotonic() < deadline, f'{self.identifier}: not complete within {seconds} s'
+            self.take()
+            beside.keep()
+
+    def begin_close(self):
+        """Cancel the answer, without draining the socket."""
+        self.session.frame(8, b'\x03\xe8')
+
+    def finish_close(self):
+        """The server drops unsent fragments and echoes the close after the buffered bytes."""
+        while True:
+            first, payload = self.read_frame()
+            if first == 0x88:
+                assert payload == b'\x03\xe8', payload
+                return
+            # Only more of the unfinished answer and a ping may come before the echo.
+            assert first in (0x00, 0x89), f'a frame {first:#x} after the close'
 
     def produced(self):
         """How much of the open answer Marrow can have made by now, at most: what this client
@@ -105,7 +141,7 @@ class Slow:
         """The rows of the held answer; the connection still holds the point after it."""
         while not self.complete:
             self.take()
-        rows = api.result_of('slow WebSocket', json.loads(self.data), METHOD, 'held')
+        rows = api.result_of('slow WebSocket', json.loads(self.data), METHOD, self.identifier)
         assert self.session.result('queryLedgerState/tip') == self.point
         return rows
 
@@ -155,3 +191,11 @@ class Slow:
         assert count != fresh
         return {'taken_before_drain': taken, 'bytes': len(self.data), 'fragments': self.fragments,
                 'held_outputs': count, 'current_outputs': fresh, 'at_http_completion': pending}
+
+
+class Group(list):
+    """Slow readers that a wait keeps open together."""
+
+    def keep(self):
+        for reader in self:
+            reader.keep()

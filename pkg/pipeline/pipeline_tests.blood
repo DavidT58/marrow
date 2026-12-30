@@ -532,6 +532,31 @@ test "a fork behind the official tip is delivered whole, past the batch and buff
         assert same(adopted, other.view_of()[5..6])
     }
 }
+test "a tie that never reaches the writer does not hide the longer fork behind a full batch" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let other = branch(chain.view_of()[2..8])?
+        let config = Config { k: 4, epoch_slots: EPOCH_SLOTS, range_window: 1, range_blocks: 1,
+            batch_blocks: 2, batch_bytes: 1, buffer_bytes: 1 }
+        let p = Pipeline.new(move config, official(chain.view_of()[0..6]))
+        let s = Server.new(joined(chain.view_of()[0..2], other))
+        let _ = s.headers(mut p, 12)?
+        let fork = chain[1].at.point
+        for count in 1..=5u64 {
+            s.pull_fetch(mut p, 0)?
+            assert s.fetch(mut p, 0)? == .Some("start")
+            assert s.fetch(mut p, 0)? == .Some("block")
+            assert s.fetch(mut p, 0)? == .Some("finished")
+            assert p.ready(fork) == (if count < 4 { 0 } else { count })
+        }
+        // No commit(0) between the last two blocks. The selector passed on the tie.
+        let .Some(batch) = p.take_batch() else { fail wire.invalid(0) }
+        assert batch.base == fork && same(batch.blocks, other.view_of()[..5])
+        let _ = p.commit(move batch, 5)
+        assert same(s.run(mut p)?, other.view_of()[5..])
+    }
+}
+
 
 test "another runner's adopted blocks are not fetched again" {
     provide { std.sys.Host, headers.Native } {
@@ -804,5 +829,207 @@ test "a refused block in a full candidate is asked again" {
         // The candidate is full, but only a ChainSync reply can allow the retry.
         let adopted = s.run(mut p)?
         assert same(adopted, chain.view_of()[1..])
+    }
+}
+
+/// A runner that has all headers of `chain`, the source of the targets of another one.
+priv fn followed(chain: [Sample]) -> Pipeline needs { headers.Native } fails { Error, cbor.Error, headers.NativeFault } {
+    let p = Pipeline.new(config(2160), [chain[0].at])
+    let s = Server.new(chain)
+    let _ = s.headers(mut p, 2 * chain.len())?
+    p
+}
+
+/// The next `count` BlockFetch messages.
+priv fn Server.fetches(mut s: Server, mut p: Pipeline, count: u64) -> Vec<str>
+    needs { headers.Native } fails { Error, headers.NativeFault } {
+    let seen: Vec<str> = []
+    for _ in 0..count {
+        let .Some(label) = s.fetch(mut p, 0)? else { break }
+        seen.push(label)
+    }
+    seen
+}
+
+priv fn target(source: Pipeline, at: Marker) -> JumpTarget fails { cbor.Error } {
+    let .Some(found) = source.jump_target(at.point) else { fail wire.invalid(0) }
+    move found
+}
+
+test "a jump waits for the earlier replies, then asks for its point alone and resumes there" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let dynamo = followed(chain)?
+        let config = Config { k: 2160, epoch_slots: EPOCH_SLOTS, header_window: 3 }
+        let p = Pipeline.new(move config, [chain[0].at])
+        let s = Server.new(chain)
+        // Not before the first intersection.
+        assert !p.jump(target(dynamo, chain[5].at)?)
+        assert s.headers(mut p, 2)? == ["found 43197", "back 43197"]
+        s.pull_sync(mut p, 0)?
+        assert s.asked == 3
+        assert p.jump(target(dynamo, chain[5].at)?) && p.jumping()
+        assert !p.jump(target(dynamo, chain[6].at)?)
+        // The peer owes three headers: they arrive as usual, and nothing new is sent.
+        assert !p.holds_headers(false)
+        assert s.headers(mut p, 3)? == ["header 43198", "header 43199", "header 43200"]
+        assert s.asked == 0 && s.intersect is .None && p.deadline() is .None
+        s.pull_sync(mut p, 1_000)?
+        assert s.intersect is .Some(points) && points.len() == 1 && points[0] == chain[5].at.point
+        // No request follows it, and the node, not the peer, holds the headers back.
+        s.pull_sync(mut p, 1_000)?
+        assert s.asked == 0 && p.holds_headers(false)
+        assert p.deadline() == .Some(11_000)
+        assert p.expired(10_999) is .None && p.expired(11_000) == .Some(.ChainSync)
+        assert s.sync(mut p, 2_000)? == .Some("stale")
+        assert p.deadline() is .None && !p.jumping()
+        assert p.take_jump() == .Some(.Found { point: chain[5].at.point, tip: s.tip() })
+        assert p.take_jump() is .None
+        assert p.candidate_tip() == .Some(chain[5].at) && p.base() == .Some(chain[0].at.point)
+        // The server is at the point: it rolls back there and goes on, and the bodies come.
+        assert s.headers(mut p, 9)? == ["back 43208", "header 43212", "header 43216", "await"]
+        assert same(s.run(mut p)?, chain.view_of()[1..])
+    }
+}
+
+test "a missed jump keeps the candidate, and a jump back to the fork point resumes from it" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let other = branch(chain.view_of()[3..8])?
+        let dynamo = followed(chain)?
+        let p = Pipeline.new(config(2160), [chain[0].at])
+        let s = Server.new(joined(chain.view_of()[0..3], other.view_of()[0..3]))
+        assert s.headers(mut p, 20)?.len() == 8
+        assert p.jump(target(dynamo, chain[6].at)?)
+        // The request at the tip waits for the next block, and the jump waits for its reply.
+        s.pull_sync(mut p, 0)?
+        assert s.intersect is .None
+        s.switch(6, other.view_of()[3..4])
+        assert s.sync(mut p, 0)? == .Some("header 43212")
+        s.pull_sync(mut p, 0)?
+        assert s.sync(mut p, 0)? == .Some("stale")
+        assert p.take_jump() == .Some(.Missed { point: chain[6].at.point, tip: s.tip() })
+        assert p.candidate_tip() == .Some(other[3].at)
+        // Block 43199 is on both chains: the candidate goes back to it.
+        assert p.jump(target(dynamo, chain[2].at)?)
+        s.pull_sync(mut p, 0)?
+        assert s.sync(mut p, 0)? == .Some("stale")
+        assert p.take_jump() == .Some(.Found { point: chain[2].at.point, tip: s.tip() })
+        assert p.candidate_tip() == .Some(chain[2].at)
+        assert s.headers(mut p, 9)? == [
+            "back 43199", "header 43200", "header 43204", "header 43208", "header 43212", "await",
+        ]
+        assert same(s.run(mut p)?, joined(chain.view_of()[1..3], other.view_of()[0..4]))
+    }
+}
+
+test "a jump keeps bodies in flight and a batch that is out" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let dynamo = followed(chain)?
+        let config = Config { k: 2160, epoch_slots: EPOCH_SLOTS, range_blocks: 2, range_window: 1, header_window: 1 }
+        let p = Pipeline.new(move config, [chain[0].at])
+        let s = Server.new(chain)
+        assert s.headers(mut p, 4)? == ["found 43197", "back 43197", "header 43198", "header 43199"]
+        s.pull_fetch(mut p, 0)?
+        assert p.jump(target(dynamo, chain[5].at)?)
+        s.pull_sync(mut p, 0)?
+        assert s.sync(mut p, 0)? == .Some("stale")
+        // The range in flight is for the new candidate; the next one asks only for the blocks after it.
+        assert s.fetches(mut p, 4)? == ["start", "block", "block", "finished"]
+        s.pull_fetch(mut p, 0)?
+        assert s.fetches(mut p, 4)? == ["start", "block", "block", "finished"]
+        let .Some(batch) = p.take_batch() else { fail wire.invalid(0) }
+        assert same(batch.blocks, chain.view_of()[1..5])
+        assert p.jump(target(dynamo, chain[7].at)?)
+        s.pull_sync(mut p, 0)?
+        assert s.sync(mut p, 0)? == .Some("stale")
+        assert p.commit(move batch, 0) is .None
+        assert same(s.run(mut p)?, chain.view_of()[1..])
+    }
+}
+
+test "bodies of the branch that a jump leaves are unused and refuse nothing" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let other = branch(chain.view_of()[1..5])?
+        let dynamo = followed(joined(chain.view_of()[0..1], other))?
+        let config = Config {
+            k: 2160, epoch_slots: EPOCH_SLOTS, range_blocks: 2, range_window: 2, header_window: 1, refusals: 0,
+        }
+        let p = Pipeline.new(move config, [chain[0].at])
+        let s = Server.new(chain.view_of()[0..5])
+        assert s.headers(mut p, 4)? == ["found 43197", "back 43197", "header 43198", "header 43199"]
+        s.pull_fetch(mut p, 0)?
+        assert s.headers(mut p, 2)? == ["header 43200", "header 43204"]
+        s.refuse = true
+        s.pull_fetch(mut p, 0)?
+        s.refuse = false
+        assert s.ranges.len() == 2
+        // The peer switches to the branch before it answers.
+        s.switch(1, other)
+        assert p.jump(target(dynamo, other[3].at)?)
+        s.pull_sync(mut p, 0)?
+        assert s.sync(mut p, 0)? == .Some("stale")
+        assert p.candidate_tip() == .Some(other[3].at)
+        assert s.fetches(mut p, 5)? == ["start", "unused", "unused", "finished", "finished"]
+        assert same(s.run(mut p)?, other)
+    }
+}
+
+test "a jump follows an official change in flight, and is dropped when the change leaves it" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let dynamo = followed(chain)?
+        let p = Pipeline.new(config(2160), [chain[0].at])
+        let s = Server.new(chain)
+        assert s.headers(mut p, 1)? == ["found 43197"]
+        assert p.jump(target(dynamo, chain[5].at)?)
+        s.pull_sync(mut p, 0)?
+        // Another runner's blocks become official before the reply.
+        p.follow(Change { fork: chain[0].at, blocks: [chain[1].at, chain[2].at, chain[3].at] })
+        assert s.sync(mut p, 0)? == .Some("stale")
+        assert p.take_jump() == .Some(.Found { point: chain[5].at.point, tip: s.tip() })
+        assert p.base() == .Some(chain[3].at.point) && p.candidate_tip() == .Some(chain[5].at)
+        s.pull_fetch(mut p, 0)?
+        assert s.fetches(mut p, 4)? == ["start", "block", "block", "finished"]
+        let .Some(batch) = p.take_batch() else { fail wire.invalid(0) }
+        assert batch.base == chain[3].at.point && same(batch.blocks, chain.view_of()[4..6])
+        // Not sent yet: a branch that now starts below the rollback limit is not asked about.
+        let fork = followed(joined(chain.view_of()[0..2], branch(chain.view_of()[2..6])?))?
+        let q = Pipeline.new(config(2), [chain[0].at])
+        let t = Server.new(chain.view_of()[0..5])
+        assert t.headers(mut q, 6)?.len() == 6
+        let .Some(stale) = fork.candidate_tip() else { fail wire.invalid(0) }
+        assert q.jump(target(fork, stale)?)
+        q.follow(Change { fork: chain[0].at, blocks: [chain[1].at, chain[2].at, chain[3].at, chain[4].at] })
+        t.pull_sync(mut q, 0)?
+        assert t.intersect is .None && !q.jumping()
+        assert q.take_jump() == .Some(.Dropped { point: stale.point })
+        assert q.candidate_tip() == .Some(chain[4].at)
+    }
+}
+
+test "a new search drops a jump, and an answer with another point is refused" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let dynamo = followed(chain)?
+        assert dynamo.jump_target(.At { slot: 1, hash: [9; 32] }) is .None
+        let p = Pipeline.new(config(2160), [chain[0].at])
+        let s = Server.new(chain)
+        assert s.headers(mut p, 1)? == ["found 43197"]
+        // To an official point: nothing but the point.
+        let own = target(p, chain[0].at)?
+        assert p.jump(move own)
+        s.pull_sync(mut p, 0)?
+        p.intersect([chain[0].at])
+        assert !p.jumping() && p.take_jump() == .Some(.Dropped { point: chain[0].at.point })
+        assert s.sync(mut p, 0)? == .Some("stale")
+        s.pull_sync(mut p, 0)?
+        assert s.sync(mut p, 0)? == .Some("found 43197")
+        assert p.jump(target(dynamo, chain[3].at)?)
+        s.pull_sync(mut p, 0)?
+        let tip = s.tip()
+        assert answer(mut s, mut p, .IntersectFound { point: chain[4].at.point, tip })? == "unoffered"
     }
 }

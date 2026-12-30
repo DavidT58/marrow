@@ -1,0 +1,226 @@
+// The live stake of the delegating accounts, kept per account, per pool and in total, at the state
+// after the last block: `staking.State.live_stake` of each account, as the ledger's records of the
+// pools hold it. A block changes only the accounts that it touched. The first block of Conway ends
+// the stake of pointer addresses, so it also counts the holders of pointers again.
+//
+// 90 credential             [pool, live stake] of a delegating account
+// 91 pool                   [live stake, delegators] of a pool with delegators
+// 92                        [live stake of all delegating accounts, whether it is past Conway]
+namespace bfepochs
+
+priv const MEMBERS: u8 = 90
+priv const LIVE_POOLS: u8 = 91
+priv const LIVE: u8 = 92
+
+priv const ACCOUNT_BYTES: u64 = 36
+priv const LIVE_POOL_BYTES: u64 = 16
+priv const LIVE_BYTES: u64 = 9
+
+/// The pool and live stake of a delegating account.
+@derive(Copy, Eq)
+priv struct LiveAccount {
+    pool: [u8; 28]
+    stake: u64
+}
+
+/// The live stake and number of the delegators of one pool.
+@derive(Copy, Eq)
+priv struct LivePool {
+    stake: u64
+    delegators: u64
+}
+
+/// The live stake of all delegating accounts, and whether pointer stake has ended.
+@derive(Copy, Eq)
+priv struct LiveTotal {
+    stake: u64
+    conway: bool
+}
+
+/// The accounts whose live stake `block` can change: those that it records a change of, those
+/// whose unspent stake it moves and, at the first block, the accounts that the chain starts with.
+priv fn changed_accounts(block: bfrows.Block, state: ledger.State, change: ledger.Change, first: bool)
+    -> Vec<address.Credential> fails { apitypes.Error } {
+    let ledger.StakeChanges { accounts, holders, refresh, .. } = change.stake_changes(state)
+    let changed = move accounts
+    for credential in holders { changed.push(credential) }
+    // The change of a block that starts an epoch names no holders: its outputs do.
+    if refresh { coin_holders(block.effects.view_of(), state.stake, mut changed)? }
+    if first {
+        for delegator in state.stake.delegators() {
+            if delegator.pool is .Some(_) { changed.push(delegator.credential) }
+        }
+    }
+    changed
+}
+
+/// Adds to `out` the accounts whose unspent stake moves with the outputs that `effects` spend and
+/// make, as [[staking.Undo.holders]] names them.
+priv fn coin_holders(effects: [bfrows.Effect], stake: staking.State, mut out: Vec<address.Credential>)
+    fails { apitypes.Error } {
+    for effect in effects {
+        for coin in effect.spent { coin_holder(coin, stake, mut out)? }
+        for coin in effect.created { coin_holder(coin, stake, mut out)? }
+    }
+}
+
+priv fn coin_holder(coin: bfrows.Coin, stake: staking.State, mut out: Vec<address.Credential>)
+    fails { apitypes.Error } {
+    let bytes = outputs.stored_address(coin.raw.view_of()) catch {
+        cbor.Error { at, fault } => fail internal("history output: $fault at byte $at"),
+    }
+    // A Byron address is a CBOR array, and it has no stake.
+    if bytes.len() > 0 && bytes[0] >> 5 == 4 { return }
+    let parsed = address.parse(coin.kind, bytes) catch { e => fail internal("history address: $e") }
+    match parsed.stake() {
+        .Base(credential) => out.push(credential),
+        .Pointer(pointer) => {
+            if stake.pointer_holder(pointer) is .Some(holder) { out.push(holder) }
+        }
+        .Null => {}
+    }
+}
+
+/// Brings the account, pool and total rows up to date for the `changed` accounts, with their stake
+/// after a block of `era`.
+priv fn update_live(
+    history: store.Store, move changed: Vec<address.Credential>, stake: staking.State, era: u8,
+    mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    let before = match batch.get(history, live_key().view_of())? {
+        .Some(data) => read_live(data.view_of())?,
+        .None => LiveTotal { stake: 0, conway: false },
+    }
+    let total = before
+    // Conway ends the stake at pointers, so only the holders of pointers with stake change at it.
+    if era >= blocks.CONWAY && !total.conway {
+        total.conway = true
+        for held in stake.stake_by_pointer() {
+            if stake.pointer_holder(held.pointer) is .Some(holder) { changed.push(holder) }
+        }
+    }
+    changed.sort_by { a, b => std.Ord.cmp(a, b) }
+    changed.dedup()
+    for credential in changed {
+        let key = account_key(credential)
+        let old: Option<LiveAccount> = match batch.get(history, key.view_of())? {
+            .Some(data) => .Some(read_account(data.view_of())?),
+            .None => .None,
+        }
+        let live = stake.live_stake(credential, era) catch { e => fail internal("live stake: $e") }
+        let new: Option<LiveAccount> = if live is .Some(share) {
+            .Some(LiveAccount { pool: share.pool, stake: share.stake })
+        } else {
+            .None
+        }
+        if old == new { continue }
+        if old is .Some(account) {
+            leave(history, account, mut batch)?
+            total.stake = sub(total.stake, account.stake)?
+        }
+        if new is .Some(account) {
+            join(history, account, mut batch)?
+            total.stake = add(total.stake, account.stake)?
+            batch.put(move key, account_value(account))
+        } else {
+            batch.remove(move key)
+        }
+    }
+    if total != before { batch.put(live_key(), live_value(total)) }
+}
+
+priv fn join(history: store.Store, account: LiveAccount, mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    let key = live_pool_key(account.pool)
+    let pool = match batch.get(history, key.view_of())? {
+        .Some(data) => read_live_pool(data.view_of())?,
+        .None => LivePool { stake: 0, delegators: 0 },
+    }
+    pool.stake = add(pool.stake, account.stake)?
+    pool.delegators = add(pool.delegators, 1)?
+    batch.put(move key, live_pool_value(pool))
+}
+
+priv fn leave(history: store.Store, account: LiveAccount, mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    let key = live_pool_key(account.pool)
+    let .Some(data) = batch.get(history, key.view_of())? else { fail corrupt("live stake") }
+    let pool = read_live_pool(data.view_of())?
+    pool.stake = sub(pool.stake, account.stake)?
+    pool.delegators = sub(pool.delegators, 1)?
+    if pool.delegators == 0 {
+        batch.remove(move key)
+    } else {
+        batch.put(move key, live_pool_value(pool))
+    }
+}
+
+/// The row of an account, `.None` when it delegates to no pool.
+priv fn live_account(history: store.Store, credential: address.Credential) -> Option<LiveAccount>
+    needs { store.Native } fails { apitypes.Error } {
+    if bfrows.get(history, account_key(credential).view_of())? is .Some(data) {
+        .Some(read_account(data.view_of())?)
+    } else {
+        .None
+    }
+}
+
+priv fn live_pool(history: store.Store, id: [u8; 28]) -> LivePool needs { store.Native } fails { apitypes.Error } {
+    if bfrows.get(history, live_pool_key(id).view_of())? is .Some(data) {
+        read_live_pool(data.view_of())?
+    } else {
+        LivePool { stake: 0, delegators: 0 }
+    }
+}
+
+/// The live stake of all delegating accounts.
+priv fn live_total(history: store.Store) -> u64 needs { store.Native } fails { apitypes.Error } {
+    if bfrows.get(history, live_key().view_of())? is .Some(data) { read_live(data.view_of())?.stake } else { 0 }
+}
+
+priv fn account_key(credential: address.Credential) -> Vec<u8> { bfrows.key(MEMBERS, credential_bytes(credential)) }
+
+priv fn live_pool_key(id: [u8; 28]) -> Vec<u8> { bfrows.key(LIVE_POOLS, id) }
+
+priv fn live_key() -> Vec<u8> { bfrows.key(LIVE, []) }
+
+priv fn account_value(account: LiveAccount) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(ACCOUNT_BYTES)
+    out.push_bytes(account.pool)
+    out.push_u64_be(account.stake)
+    out.into_vec()
+}
+
+priv fn read_account(data: [u8]) -> LiveAccount fails { apitypes.Error } {
+    if data.len() != ACCOUNT_BYTES { fail corrupt("live stake") }
+    LiveAccount { pool: hash28(data[0..28])?, stake: std.bytes.load_u64_be(data, 28) }
+}
+
+priv fn live_pool_value(pool: LivePool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(LIVE_POOL_BYTES)
+    out.push_u64_be(pool.stake)
+    out.push_u64_be(pool.delegators)
+    out.into_vec()
+}
+
+priv fn read_live_pool(data: [u8]) -> LivePool fails { apitypes.Error } {
+    if data.len() != LIVE_POOL_BYTES { fail corrupt("live stake") }
+    LivePool { stake: word(data, 0), delegators: word(data, 1) }
+}
+
+priv fn live_value(total: LiveTotal) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(LIVE_BYTES)
+    out.push_u64_be(total.stake)
+    out.push_byte(if total.conway { 1 } else { 0 })
+    out.into_vec()
+}
+
+priv fn read_live(data: [u8]) -> LiveTotal fails { apitypes.Error } {
+    if data.len() != LIVE_BYTES { fail corrupt("live stake") }
+    LiveTotal { stake: word(data, 0), conway: data[8] == 1 }
+}
+
+priv fn sub(a: u64, b: u64) -> u64 fails { apitypes.Error } {
+    if b > a { fail corrupt("live stake") }
+    a - b
+}

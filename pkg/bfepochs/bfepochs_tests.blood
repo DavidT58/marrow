@@ -86,12 +86,13 @@ priv fn append(
 }
 
 // Applies the chain up to block `upto`: the ledger database with the pool records of the ledger,
-// and the history, as the server writes them.
+// and the history, as the server writes them. The live stake rows follow each block.
 priv fn follow(
     launch: genesis.Launch, chain: [Vec<u8>], upto: u64, mut state: ledger.State, mut db: store.Store,
     mut history: store.Store,
 ) needs { headers.Native, plutus.Native, store.Native }
-    fails { ledger.Error, headers.NativeFault, poolanswers.Error, store.Error, apitypes.Error } {
+    fails { ledger.Error, headers.NativeFault, poolanswers.Error, staking.Error, store.Error, apitypes.Error } {
+    let pools: Vec<[u8; 28]> = [pool_id(POOL_A)?, pool_id(POOL_B)?]
     while state.height < upto {
         let raw = chain[state.height].view_of()
         let change = state.apply(raw)?
@@ -113,13 +114,15 @@ priv fn follow(
         let height = history.height() + 1
         let block = bfproject.project(
             history, raw, height, state.time, launch.parameters.byron.per_epoch, mut batch)?
-        project(history, block, raw, state, mut batch)?
+        project(history, block, raw, state, change, mut batch)?
         append(mut history, block.slot, block.number, block.hash, [], batch.finish())?
+        assert_live(history, state.stake, state.protocol.era, pools.view_of())?
     }
 }
 
 // Adds a block of one transaction, with the certificates field `field` if it is not empty, as the
-// next block of the history, at `slot` of `epoch`. The projector reads no header.
+// next block of the history, at `slot` of `epoch`. The projector reads no header, and these blocks,
+// which no ledger applies, keep no live stake.
 priv fn certify(
     mut history: store.Store, state: ledger.State, kind: u8, epoch: u64, slot: u64, field: [u8],
 ) needs { store.Native } fails { apitypes.Error, store.Error } {
@@ -169,7 +172,7 @@ priv fn certify(
         effects: [move effect],
     }
     let batch = bfrows.Batch.new()
-    project(history, block, raw.view_of(), state, mut batch)?
+    let _ = record(history, block, raw.view_of(), state, mut batch)?
     // A store block has the number of the one before it, or the next one.
     let number = history.tip().number + 1
     append(mut history, slot, number, id, [], batch.finish())?
@@ -251,6 +254,83 @@ priv fn row_of(kind: u8, epoch: u64, height: u64) -> Vec<u8> {
     row.push_bytes(bfrows.number(epoch).view_of())
     row.push_bytes(tx_id(height))
     row
+}
+
+// The live stake rows of the delegators of `pools`, which are all the delegators, are what the
+// ledger's accounts give.
+priv fn assert_live(history: store.Store, stake: staking.State, era: u8, pools: [[u8; 28]])
+    needs { store.Native } fails { apitypes.Error, staking.Error } {
+    let total: u64 = 0
+    let delegating: u64 = 0
+    let delegators = stake.delegators()
+    for pool in pools {
+        let sum: u64 = 0
+        let count: u64 = 0
+        for delegator in delegators {
+            if delegator.pool != .Some(pool) { continue }
+            if stake.live_stake(delegator.credential, era)? is .Some(live) {
+                assert live_account(history, delegator.credential)? == .Some(LiveAccount { pool, stake: live.stake })
+                sum += live.stake
+                count += 1
+            }
+        }
+        assert live_pool(history, pool)? == LivePool { stake: sum, delegators: count }
+        total += sum
+        delegating += count
+    }
+    assert scan_all(history, [MEMBERS])?.len() == delegating
+    assert live_total(history)? == total
+}
+
+// Updates the rows in the next block of the history for the accounts that `undo` names, as the
+// change of a block names them.
+priv fn sync(mut history: store.Store, stake: staking.State, era: u8, undo: staking.Undo)
+    needs { store.Native } fails { apitypes.Error, store.Error } {
+    let changed = undo.accounts()
+    for credential in undo.holders(stake) { changed.push(credential) }
+    let batch = bfrows.Batch.new()
+    update_live(history, move changed, stake, era, mut batch)?
+    let height = history.height() + 1
+    append(mut history, height, height, tx_id(height), [], batch.finish())?
+}
+
+priv fn env_at(era: u8, protocol_major: u64) -> staking.Env {
+    staking.Env {
+        epoch: 0, slot: 10, next_epoch_slot: 100, stability_window: 30, era, protocol_major, protocol_minor: 0,
+        network: .Testnet, key_deposit: 0, pool_deposit: 0, drep_deposit: 0, min_pool_cost: 0, e_max: 18,
+        reserves: 0, treasury: 0,
+    }
+}
+
+priv fn registration_of(operator: [u8; 28], vrf: [u8; 32]) -> certificates.Certificate {
+    .PoolRegistration {
+        pool: certificates.Pool {
+            operator, vrf, pledge: 0, cost: 0, margin: certificates.Ratio { numerator: 0, denominator: 1 },
+            reward_account: address.RewardAddress { network: .Testnet, credential: .Key { hash: [9; 28] } },
+            owners: [], relays: [], metadata: .None,
+        },
+    }
+}
+
+priv fn delegation_to(credential: address.Credential, pool: [u8; 28]) -> certificates.Certificate {
+    .Delegation { credential, pool: .Some(pool), drep: .None, deposit: .None }
+}
+
+// An output of 1 ada at `address`, as the history keeps it.
+priv fn coin_at(payee: [u8]) -> bfrows.Coin {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.bytes(payee)
+    e.u64(1_000_000)
+    bfrows.Coin { id: tx_id(1), index: 0, kind: blocks.BABBAGE, raw: e.finish() }
+}
+
+// A testnet address: the header, a payment key hash and what names the stake.
+priv fn address_of(header: u8, stake: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [header]
+    for _ in 0..28u64 { out.push(0x11) }
+    out.push_bytes(stake)
+    out
 }
 
 test "the epochs and pools of a ledger-validated chain, with its rewards and across a rollback" {
@@ -380,6 +460,14 @@ test "the epochs and pools of a ledger-validated chain, with its rewards and acr
         assert ask(history, db, pin, state.time, 0, "/pools/$POOL_A/metadata")? == "{}"
         assert ask(history, db, pin, state.time, 0, "/pools/$POOL_A/updates")? == "[]"
         db.unpin(move pin)
+
+        // A rollback of the history gives back the live stake of its height.
+        let (_, earlier) = devnet()?
+        for at in 0..62u64 { let _ = earlier.apply(chain[at].view_of())? }
+        let newest_tip = history.tip().point
+        let past_tip = history.tip_at_height(62)?.point
+        let _ = history.commit(newest_tip, past_tip, [])?
+        assert_live(history, earlier.stake, earlier.protocol.era, [pool_id(POOL_A)?, pool_id(POOL_B)?])?
     }
 }
 
@@ -465,5 +553,106 @@ test "real certificates register, update and retire a pool, and the ledger bound
         assert outcome(history, db, pin, state.time, "/pools/$VECTOR_POOL/votes") is .Ok(.None)
         assert outcome(history, db, pin, state.time, "/blocks/1") is .Ok(.None)
         db.unpin(move pin)
+    }
+}
+
+// Pools and accounts that change as blocks change a ledger: certificates, stake at base and pointer
+// addresses, rewards, a withdrawal, a redelegation, a deregistration, the start of Conway and the
+// boundary of a retirement. Each step updates the rows of the accounts that the change names.
+test "live stake follows the accounts that a change names, and Conway ends pointer stake" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfepochs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("history")?, identity("history"), true)?
+        defer history.close()
+        let stake = staking.State.new([3; 16])
+        let pool_a: [u8; 28] = [0xaa; 28]
+        let pool_b: [u8; 28] = [0xbb; 28]
+        let pools: Vec<[u8; 28]> = [pool_a, pool_b]
+        let k1: address.Credential = .Key { hash: [1; 28] }
+        let k2: address.Credential = .Key { hash: [2; 28] }
+        let s3: address.Credential = .Script { hash: [3; 28] }
+        let babbage = env_at(blocks.BABBAGE, 8)
+        // The pointer of the registration of k2.
+        let pointer = address.Pointer { slot: 10, tx: 0, cert: 3 }
+
+        let undo = staking.Undo.new()
+        stake.certificate(registration_of(pool_a, [1; 32]), 0, 0, babbage, mut undo)?
+        stake.certificate(registration_of(pool_b, [2; 32]), 0, 1, babbage, mut undo)?
+        stake.certificate(.Registration { credential: k1, deposit: .None }, 0, 2, babbage, mut undo)?
+        stake.certificate(.Registration { credential: k2, deposit: .None }, 0, 3, babbage, mut undo)?
+        stake.certificate(.Registration { credential: s3, deposit: .None }, 0, 4, babbage, mut undo)?
+        stake.certificate(delegation_to(k1, pool_a), 0, 5, babbage, mut undo)?
+        stake.certificate(delegation_to(k2, pool_a), 0, 6, babbage, mut undo)?
+        stake.certificate(delegation_to(s3, pool_b), 0, 7, babbage, mut undo)?
+        stake.add_stake(.Base(k1), 100, mut undo)?
+        stake.add_stake(.Pointer(pointer), 40, mut undo)?
+        stake.add_stake(.Base(s3), 7, mut undo)?
+        sync(mut history, stake, blocks.BABBAGE, undo)?
+        assert live_pool(history, pool_a)? == LivePool { stake: 140, delegators: 2 }
+        assert live_pool(history, pool_b)? == LivePool { stake: 7, delegators: 1 }
+        assert_live(history, stake, blocks.BABBAGE, pools.view_of())?
+
+        // A reward, and a redelegation that moves all of an account's stake.
+        let undo = staking.Undo.new()
+        assert stake.credit(s3, 5, mut undo)?
+        stake.certificate(delegation_to(k1, pool_b), 1, 0, babbage, mut undo)?
+        sync(mut history, stake, blocks.BABBAGE, undo)?
+        assert live_pool(history, pool_a)? == LivePool { stake: 40, delegators: 1 }
+        assert live_pool(history, pool_b)? == LivePool { stake: 112, delegators: 2 }
+        assert_live(history, stake, blocks.BABBAGE, pools.view_of())?
+
+        // A delegator with no stake still counts, and a deregistration removes it.
+        let undo = staking.Undo.new()
+        stake.remove_stake(.Base(k1), 100, mut undo)?
+        stake.withdraw([staking.Withdrawal {
+            account: address.RewardAddress { network: .Testnet, credential: s3 }, amount: 5,
+        }], babbage, mut undo)?
+        sync(mut history, stake, blocks.BABBAGE, undo)?
+        assert live_pool(history, pool_b)? == LivePool { stake: 7, delegators: 2 }
+        let undo = staking.Undo.new()
+        stake.certificate(.Deregistration { credential: k1, deposit: .None }, 2, 0, babbage, mut undo)?
+        sync(mut history, stake, blocks.BABBAGE, undo)?
+        assert live_pool(history, pool_b)? == LivePool { stake: 7, delegators: 1 }
+        assert live_account(history, k1)? == .None
+        assert_live(history, stake, blocks.BABBAGE, pools.view_of())?
+
+        // The first block of Conway changes no account, and the pointer stake ends.
+        sync(mut history, stake, blocks.CONWAY, staking.Undo.new())?
+        assert live_pool(history, pool_a)? == LivePool { stake: 0, delegators: 1 }
+        assert_live(history, stake, blocks.CONWAY, pools.view_of())?
+        // Stake at the pointer changes nothing now, and stake at the base address counts.
+        let undo = staking.Undo.new()
+        stake.add_stake(.Pointer(pointer), 9, mut undo)?
+        stake.add_stake(.Base(k2), 3, mut undo)?
+        sync(mut history, stake, blocks.CONWAY, undo)?
+        assert live_pool(history, pool_a)? == LivePool { stake: 3, delegators: 1 }
+        assert_live(history, stake, blocks.CONWAY, pools.view_of())?
+
+        // The boundary of the retirement of pool A takes its delegators away.
+        let undo = staking.Undo.new()
+        stake.certificate(.PoolRetirement { pool: pool_a, epoch: 1 }, 0, 0, env_at(blocks.CONWAY, 10), mut undo)?
+        let _ = stake.reap_pools(1, mut undo)?
+        sync(mut history, stake, blocks.CONWAY, undo)?
+        assert bfrows.get(history, live_pool_key(pool_a).view_of())? == .None
+        assert live_account(history, k2)? == .None
+        assert live_total(history)? == 7
+        assert_live(history, stake, blocks.CONWAY, pools.view_of())?
+
+        // The outputs of a block give the same holders as the ledger's change of it: a pointer
+        // address, a base address with a script, an enterprise and a Byron address.
+        let script: Vec<u8> = []
+        for _ in 0..28u64 { script.push(3) }
+        let effect = bfrows.Effect {
+            id: tx_id(1), valid: true,
+            spent: [coin_at(address_of(0x40, [10, 0, 3]).view_of())],
+            created: [
+                coin_at(address_of(0x20, script.view_of()).view_of()), coin_at(address_of(0x60, []).view_of()),
+                coin_at([0x82, 0x00]),
+            ],
+        }
+        let holders: Vec<address.Credential> = []
+        coin_holders([move effect], stake, mut holders)?
+        assert holders.len() == 2 && holders[0] == k2 && holders[1] == s3
     }
 }

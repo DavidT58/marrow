@@ -1,0 +1,496 @@
+// What one block does to the governance history. The transactions give the certificates, the
+// proposals and the votes; the ledger after the block gives what it decides: expiries, the fate
+// of proposals at epoch boundaries, DRep activity, delegations, voting stake and the committee.
+// The blocks come in chain order from the first one.
+namespace bfgov
+
+/// Where the records of one transaction point.
+@derive(Copy)
+priv struct Place {
+    height: u64
+    tx: u64
+    number: u64
+    slot: u64
+    epoch: u64
+}
+
+/// Adds the governance history of one canonical block. `state` is the ledger after the block and
+/// `change` the record of the block, as `ledger.State.apply` returns it. Call it for every block
+/// in chain order; before Conway it only keeps the registered pools.
+pub fn project(
+    history: store.Store, block: bfrows.Block, raw: [u8], state: ledger.State, change: ledger.Change,
+    mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    // No pool registers before Shelley.
+    if block.kind < blocks.SHELLEY { return }
+    let stake = change.stake_changes(state)
+    record_pools(history, block, state, change.epoch_changed(), stake.pools.view_of(), mut batch)?
+    if block.kind < blocks.CONWAY { return }
+    let first = batch.get(history, bfrows.key(LEDGER, []).view_of())?.is_none()
+    record_transactions(history, block, raw, mut batch)?
+    record_actions(history, block, state, change, mut batch)?
+    record_dreps(history, block, state, change, mut batch)?
+    record_delegations(history, block, state, change, stake.accounts.view_of(), mut batch)?
+    if first { record_genesis(history, state, mut batch)? }
+    if first || change.committee_changed() {
+        record_committee(history, state.gov.committee(), state.gov.roots().committee, mut batch)?
+    }
+    if first || change.epoch_changed() {
+        if state.gov.pulsed() is .Some(pulsed) { record_stake(block.epoch, pulsed.electorate.dreps.view_of(), mut batch) }
+    }
+    if first || change.epoch_changed() || change.dormancy_changed() {
+        let now = Ledger { epoch: block.epoch, dormant: state.voters.dormant_epochs() }
+        batch.put(bfrows.key(LEDGER, []), encode_ledger(now))
+    }
+}
+
+// --- transactions --------------------------------------------------------------------------
+
+priv fn record_transactions(history: store.Store, block: bfrows.Block, raw: [u8], mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    let txs = bodies(raw)?
+    if txs.len() != block.effects.len() { fail internal("block effects do not match its transactions") }
+    for i in 0..txs.len() {
+        // A failed script moves no certificate, vote or proposal.
+        if !block.effects[i].valid { continue }
+        let at = Place { height: block.height, tx: i, number: block.number, slot: block.slot, epoch: block.epoch }
+        record_transaction(history, at, block.effects[i].id, txs[i], mut batch)?
+    }
+}
+
+// The bodies of a Conway block [7, [header, bodies, witnesses, auxiliary, invalid]], as written.
+priv fn bodies(raw: [u8]) -> Vec<[u8]> from { raw } fails { apitypes.Error } {
+    try { split(raw)? } catch { cbor.Error { .. } => fail internal("stored block does not decode") }
+}
+
+priv fn split(raw: [u8]) -> Vec<[u8]> from { raw } fails { cbor.Error } {
+    // The Byron epoch length matters for Byron headers only.
+    let info = blocks.inspect(raw, 1)?
+    let rest = raw[info.end..]
+    let n = rest.len()
+    let d = cbor.Decoder.new(rest, cbor.Options { max_bytes: n, max_depth: n, max_items: n, max_string_bytes: n })?
+    let length = d.array(rest)?
+    let out: Vec<[u8]> = []
+    loop {
+        if length is .Some(count) {
+            if out.len() == count { break }
+        } else if d.peek_kind(rest)? is .Break {
+            break
+        }
+        out.push(wire.raw(mut d, rest)?)
+    }
+    out
+}
+
+priv fn record_transaction(history: store.Store, at: Place, id: [u8; 32], data: [u8], mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    let body = transaction.parse_body(blocks.CONWAY, data) catch {
+        cbor.Error { .. } => fail internal("transaction body does not decode"),
+    }
+    if body.certificates is .Some(span) {
+        let entries = certificates.parse(blocks.CONWAY, span.of(data)) catch {
+            cbor.Error { .. } => fail internal("certificates do not decode"),
+        }
+        for i in 0..entries.len() {
+            let location = bfrows.Location { height: at.height, tx: at.tx, index: i }
+            record_certificate(history, at.epoch, id, location, entries[i].certificate, mut batch)?
+        }
+    }
+    // A transaction can vote on its own proposals.
+    if body.proposal_procedures is .Some(span) { record_proposals(at, id, span.of(data), mut batch)? }
+    if body.voting_procedures is .Some(span) { record_votes(history, at, id, span.of(data), mut batch)? }
+}
+
+priv fn record_certificate(
+    history: store.Store, epoch: u64, tx: [u8; 32], at: bfrows.Location, certificate: certificates.Certificate,
+    mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    match certificate {
+        .DrepRegistration { credential, deposit, anchor } => {
+            let listed = Certificate { action: REGISTERED, deposit: .Some(deposit), tx, epoch }
+            record_drep_certificate(history, credential, listed, owned(anchor), at, mut batch)?
+        },
+        .DrepDeregistration { credential, .. } => {
+            let listed = Certificate { action: DEREGISTERED, deposit: .None, tx, epoch }
+            record_drep_certificate(history, credential, listed, .None, at, mut batch)?
+        },
+        .DrepUpdate { credential, anchor } => {
+            let listed = Certificate { action: UPDATED, deposit: .None, tx, epoch }
+            record_drep_certificate(history, credential, listed, owned(anchor), at, mut batch)?
+        },
+        .Delegation { credential, drep, .. } => {
+            if drep is .Some(choice) { delegate(history, credential, choice, at, mut batch)? }
+        },
+        .CommitteeAuthorization { cold, hot } => authorize(cold, .Some(hot), mut batch),
+        .CommitteeResignation { cold, .. } => authorize(cold, .None, mut batch),
+        _ => {},
+    }
+}
+
+priv fn owned(anchor: Option<certificates.Anchor>) -> Option<Anchor> {
+    if anchor is .Some(a) { .Some(Anchor { url: a.url.to_vec(), hash: a.hash }) } else { .None }
+}
+
+priv fn record_drep_certificate(
+    history: store.Store, credential: address.Credential, certificate: Certificate, move anchor: Option<Anchor>,
+    at: bfrows.Location, mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    let id = credential_id(credential)
+    let record = known_drep(history, id.view_of(), at, mut batch)?
+    if certificate.action == REGISTERED {
+        record.retired = false
+        record.registration = .Some(certificate.epoch)
+    } else if certificate.action == DEREGISTERED {
+        record.retired = true
+    }
+    record.active = .Some(certificate.epoch)
+    if anchor.is_some() { record.anchor = move anchor }
+    put_drep(id.view_of(), record, mut batch)
+    batch.put(entry(DREP_CERTS, id.view_of(), at), encode_certificate(certificate))
+}
+
+// The record of a DRep. A first reference, at `at`, makes one and places it in the list.
+priv fn known_drep(history: store.Store, id: [u8], at: bfrows.Location, mut batch: bfrows.Batch) -> Drep
+    needs { store.Native } fails { apitypes.Error } {
+    if batch.get(history, bfrows.key(DREP, id).view_of())? is .Some(data) { return decode_drep(data.view_of())? }
+    let record = Drep {
+        first: at, registered: false, expiry: 0, retired: false, registration: .None, active: .None, anchor: .None,
+    }
+    put_drep(id, record, mut batch)
+    let order = entry(DREPS, [], at)
+    order.push_bytes(id)
+    batch.put(move order, id.to_vec())
+    record
+}
+
+priv fn put_drep(id: [u8], record: Drep, mut batch: bfrows.Batch) {
+    batch.put(bfrows.key(DREP, id), encode_drep(record))
+}
+
+// A vote delegation certificate places the account after the delegators so far.
+priv fn delegate(
+    history: store.Store, credential: address.Credential, drep: certificates.DRep, at: bfrows.Location,
+    mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    let id = drep_id(drep)
+    let _ = known_drep(history, id.view_of(), at, mut batch)?
+    let who = credential_id(credential)
+    let slot = bfrows.key(DELEGATION, who.view_of())
+    let balance: u64 = 0
+    if batch.get(history, slot.view_of())? is .Some(data) {
+        let old = decode_delegation(data.view_of())?
+        batch.remove(entry(DELEGATORS, old.drep.view_of(), old.at))
+        balance = old.balance
+    }
+    batch.put(entry(DELEGATORS, id.view_of(), at), move who)
+    batch.put(move slot, encode_delegation(Delegation { drep: move id, at, balance }))
+}
+
+priv fn authorize(cold: address.Credential, hot: Option<address.Credential>, mut batch: bfrows.Batch) {
+    let id = credential_id(cold)
+    batch.put(bfrows.key(CC_COLD, id.view_of()), encode_hot(hot))
+    if hot is .Some(credential) { batch.put(pair(CC_HOTS, id.view_of(), credential_id(credential).view_of()), []) }
+}
+
+priv fn record_proposals(at: Place, tx: [u8; 32], data: [u8], mut batch: bfrows.Batch) fails { apitypes.Error } {
+    let entries = governance.parse_proposals(data) catch {
+        cbor.Error { .. } => fail internal("proposal procedures do not decode"),
+    }
+    for index in 0..entries.len() {
+        let id = governance.ActionId { tx, index: index.to_u16() }
+        let location = bfrows.Location { height: at.height, tx: at.tx, index }
+        let action = action_bytes(id)
+        let listed = action.clone()
+        listed.push(type_code(entries[index].proposal.action))
+        batch.put(entry(PROPOSALS, [], location), move listed)
+        batch.put(bfrows.key(PROPOSAL, action.view_of()), encode_proposal(Proposal {
+            at: location, epoch: at.epoch, number: at.number, slot: at.slot, expiration: 0,
+            ratified: .None, enacted: .None, dropped: .None, expired: .None,
+            procedure: entries[index].raw.to_vec(),
+        }))
+    }
+}
+
+priv fn record_votes(history: store.Store, at: Place, tx: [u8; 32], data: [u8], mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    let voters = governance.parse_votes(data) catch {
+        cbor.Error { .. } => fail internal("voting procedures do not decode"),
+    }
+    // The place of a vote among all votes of the transaction, in ledger order.
+    let ballot: u64 = 0
+    for i in 0..voters.len() {
+        for index in 0..voters[i].ballots.len() {
+            let cast = voters[i].ballots[index]
+            let vote = Vote {
+                voter: voters[i].voter, vote: cast.vote, tx, index, action: cast.action,
+                anchor: owned(cast.anchor), number: at.number, slot: at.slot,
+            }
+            let location = bfrows.Location { height: at.height, tx: at.tx, index: ballot }
+            record_vote(history, at.epoch, location, vote, mut batch)?
+            ballot += 1
+        }
+    }
+}
+
+priv fn record_vote(history: store.Store, epoch: u64, at: bfrows.Location, vote: Vote, mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    let data = encode_vote(vote)
+    let action = action_bytes(vote.action)
+    batch.put(entry(VOTES, action.view_of(), at), data.clone())
+    batch.put(pair(LATEST, action.view_of(), voter_id(vote.voter).view_of()),
+        bfrows.location(at.height, at.tx, at.index))
+    match vote.voter {
+        .Committee { hot } => {
+            batch.put(entry(CC_VOTES, [], at), data.clone())
+            batch.put(entry(CC_HOT_VOTES, credential_id(hot).view_of(), at), move data)
+        },
+        .Drep { credential } => {
+            let id = credential_id(credential)
+            let record = known_drep(history, id.view_of(), at, mut batch)?
+            record.active = .Some(epoch)
+            put_drep(id.view_of(), record, mut batch)
+            batch.put(entry(DREP_VOTES, id.view_of(), at), move data)
+        },
+        .StakePool { pool } => batch.put(entry(POOL_VOTES, pool, at), move data),
+    }
+}
+
+// --- the ledger after the block ------------------------------------------------------------
+
+priv fn record_actions(
+    history: store.Store, block: bfrows.Block, state: ledger.State, change: ledger.Change,
+    mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    // The ledger fixes the expiry of a new proposal.
+    for id in change.proposed_actions() {
+        let .Some(pending) = state.gov.proposal(id) else { fail internal("a new proposal is not pending") }
+        set_expiration(history, id, pending.expires_after, mut batch)?
+    }
+    // Only an epoch boundary removes proposals; the others that the block touched stay pending.
+    let removed: Vec<governance.ActionId> = []
+    for id in change.governance_actions() {
+        if state.gov.proposal(id).is_none() { removed.push(id) }
+    }
+    close_actions(history, block.epoch, removed.view_of(), state.gov.roots(), mut batch)?
+    if change.epoch_changed() {
+        let decided = state.gov.ratified()
+        decide(history, block.epoch, decided.enacted.view_of(), decided.expired.view_of(), mut batch)?
+    }
+}
+
+priv fn staged_proposal(history: store.Store, id: governance.ActionId, batch: bfrows.Batch) -> Proposal
+    needs { store.Native } fails { apitypes.Error } {
+    let slot = bfrows.key(PROPOSAL, action_bytes(id).view_of())
+    let .Some(data) = batch.get(history, slot.view_of())? else {
+        fail internal("a governance action of the ledger has no history")
+    }
+    decode_proposal(data.view_of())?
+}
+
+priv fn put_proposal(id: governance.ActionId, record: Proposal, mut batch: bfrows.Batch) {
+    batch.put(bfrows.key(PROPOSAL, action_bytes(id).view_of()), encode_proposal(record))
+}
+
+// `expires_after` is the last epoch of votes; db-sync states the one after it.
+priv fn set_expiration(history: store.Store, id: governance.ActionId, expires_after: u64, mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    let record = staged_proposal(history, id, batch)?
+    record.expiration = expires_after.saturating_add(1)
+    put_proposal(id, record, mut batch)
+}
+
+// The actions that left at the boundary into `epoch`: those that an earlier ratification took
+// are enacted, the others are dropped, the expired ones among them.
+priv fn close_actions(
+    history: store.Store, epoch: u64, ids: [governance.ActionId], roots: govstate.Roots, mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    for id in ids {
+        let record = staged_proposal(history, id, batch)?
+        if record.enacted.is_none() && record.dropped.is_none() {
+            // A block that crosses empty epochs can ratify and enact in one step; the enacted
+            // action is then the root of its purpose.
+            if record.ratified.is_some() || is_root(roots, id) {
+                record.enacted = .Some(epoch)
+            } else {
+                record.dropped = .Some(epoch)
+            }
+        }
+        put_proposal(id, record, mut batch)
+    }
+}
+
+priv fn is_root(roots: govstate.Roots, id: governance.ActionId) -> bool {
+    roots.parameter_change == .Some(id) || roots.hard_fork == .Some(id) || roots.committee == .Some(id) ||
+        roots.constitution == .Some(id)
+}
+
+// What the ratification at the boundary into `epoch` decided for the next boundary.
+priv fn decide(
+    history: store.Store, epoch: u64, enacted: [governance.ActionId], expired: [governance.ActionId],
+    mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    for id in enacted {
+        let record = staged_proposal(history, id, batch)?
+        if record.ratified.is_none() { record.ratified = .Some(epoch) }
+        put_proposal(id, record, mut batch)
+    }
+    for id in expired {
+        let record = staged_proposal(history, id, batch)?
+        if record.expired.is_none() { record.expired = .Some(epoch) }
+        put_proposal(id, record, mut batch)
+    }
+}
+
+priv fn record_dreps(
+    history: store.Store, block: bfrows.Block, state: ledger.State, change: ledger.Change,
+    mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    let changed: Vec<address.Credential> = []
+    change.dreps().for_each { credential, _ =>
+        changed.push(credential)
+    }
+    for i in 0..changed.len() {
+        let expiry: Option<u64> = if state.voters.drep(changed[i]) is .Some(drep) { .Some(drep.expiry) } else { .None }
+        let at = bfrows.Location { height: block.height, tx: block.effects.len(), index: i }
+        set_drep_state(history, changed[i], expiry, at, mut batch)?
+    }
+}
+
+priv fn set_drep_state(
+    history: store.Store, credential: address.Credential, expiry: Option<u64>, at: bfrows.Location,
+    mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    let id = credential_id(credential)
+    let record = known_drep(history, id.view_of(), at, mut batch)?
+    record.registered = expiry.is_some()
+    record.expiry = expiry ?? 0
+    put_drep(id.view_of(), record, mut batch)
+}
+
+priv fn record_delegations(
+    history: store.Store, block: bfrows.Block, state: ledger.State, change: ledger.Change,
+    accounts: [address.Credential], mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    let touched = std.BTreeSet.new<address.Credential>()
+    let delegations = change.delegations()
+    delegations.accounts.for_each { credential, _ =>
+        let _ = touched.insert(credential)
+    }
+    delegations.members.for_each { member, _ =>
+        let _ = touched.insert(member.delegator)
+    }
+    // Withdrawals, refunds and reward payments change the balance of a delegator.
+    for credential in accounts {
+        if state.stake.account(credential) is .Some(account) && account.drep.is_some() {
+            let _ = touched.insert(credential)
+        }
+    }
+    let count: u64 = 0
+    for credential in touched.to_vec_cloned() {
+        // Where a delegation that no certificate of the block made goes.
+        let at = bfrows.Location { height: block.height, tx: block.effects.len(), index: count }
+        count += 1
+        if state.stake.account(credential) is .Some(account) {
+            settle(history, credential, account.drep, account.balance, at, mut batch)?
+        } else {
+            settle(history, credential, .None, 0, at, mut batch)?
+        }
+    }
+}
+
+// Makes the history of one account that of the ledger: its DRep and reward balance.
+priv fn settle(
+    history: store.Store, credential: address.Credential, drep: Option<certificates.DRep>, balance: u64,
+    at: bfrows.Location, mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    let who = credential_id(credential)
+    let slot = bfrows.key(DELEGATION, who.view_of())
+    if batch.get(history, slot.view_of())? is .Some(data) {
+        let old = decode_delegation(data.view_of())?
+        if drep is .Some(now) && std.bytes.eq(drep_id(now).view_of(), old.drep.view_of()) {
+            if old.balance != balance {
+                old.balance = balance
+                batch.put(slot.clone(), encode_delegation(old))
+            }
+            return
+        }
+        batch.remove(entry(DELEGATORS, old.drep.view_of(), old.at))
+        if drep is .None {
+            batch.remove(slot.clone())
+            return
+        }
+    }
+    let .Some(now) = drep else { return }
+    let id = drep_id(now)
+    let _ = known_drep(history, id.view_of(), at, mut batch)?
+    batch.put(entry(DELEGATORS, id.view_of(), at), move who)
+    batch.put(move slot, encode_delegation(Delegation { drep: move id, at, balance }))
+}
+
+// The DReps and vote delegations of the Conway genesis, which no certificate made.
+priv fn record_genesis(history: store.Store, state: ledger.State, mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    let count: u64 = 0
+    for (credential, drep) in state.voters.dreps() {
+        let at = bfrows.Location { height: 0, tx: 0, index: count }
+        set_drep_state(history, credential, .Some(drep.expiry), at, mut batch)?
+        count += 1
+    }
+    for credential in state.stake.credentials() {
+        let .Some(account) = state.stake.account(credential) else { continue }
+        let .Some(choice) = account.drep else { continue }
+        let slot = bfrows.key(DELEGATION, credential_id(credential).view_of())
+        if batch.get(history, slot.view_of())?.is_some() { continue }
+        let at = bfrows.Location { height: 0, tx: 0, index: count }
+        settle(history, credential, .Some(choice), account.balance, at, mut batch)?
+        count += 1
+    }
+}
+
+priv fn record_stake(epoch: u64, dreps: [(certificates.DRep, u64)], mut batch: bfrows.Batch) {
+    for (drep, amount) in dreps { batch.put(bfrows.key(DREP_STAKE, drep_id(drep).view_of()), encode_stake(epoch, amount)) }
+}
+
+priv fn record_committee(
+    history: store.Store, current: Option<govstate.Committee>, action: Option<governance.ActionId>,
+    mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    let slot = bfrows.key(COMMITTEE, [])
+    let seated = if current is .Some(committee) {
+        let members = Vec.with_capacity<(address.Credential, u64)>(committee.members.len())
+        for member in committee.members { members.push((member.cold, member.expires)) }
+        Seated {
+            dissolved: false, action, numerator: committee.threshold.num, denominator: committee.threshold.den,
+            members,
+        }
+    } else {
+        // A NoConfidence action removed the committee; the API still shows its last members.
+        let .Some(data) = batch.get(history, slot.view_of())? else { return }
+        let last = decode_seated(data.view_of())?
+        last.dissolved = true
+        last
+    }
+    batch.put(move slot, encode_seated(seated))
+}
+
+// --- pools ---------------------------------------------------------------------------------
+
+// `/pools/{pool_id}/votes` is 404 for a pool that never registered. The genesis registers its
+// pools without a certificate, so the boundaries list them all again.
+priv fn record_pools(
+    history: store.Store, block: bfrows.Block, state: ledger.State, boundary: bool, changed: [[u8; 28]],
+    mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    if block.height == 1 || boundary {
+        for id in state.stake.pool_ids() { mark_pool(history, id, mut batch)? }
+    }
+    for id in changed {
+        if state.stake.pool(id).is_some() { mark_pool(history, id, mut batch)? }
+    }
+}
+
+priv fn mark_pool(history: store.Store, id: [u8; 28], mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    let slot = bfrows.key(POOL, id)
+    if batch.get(history, slot.view_of())?.is_none() { batch.put(move slot, []) }
+}

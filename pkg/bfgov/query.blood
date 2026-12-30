@@ -1,0 +1,627 @@
+// The routes. Their statuses and orders are those of blockfrost-backend-ryo: lists are in chain
+// order unless the page is descending. Without a Conway block the lists are empty. No route
+// fetches the documents behind anchors, so metadata is null.
+namespace bfgov
+
+// The DReps, and the hot credentials of one cold credential, that one answer reads at most.
+priv const MAX_DREPS: u64 = 100_000
+priv const MAX_HOTS: u64 = 1_000
+priv const SCAN_PAGE: u64 = 100
+
+@derive(Copy)
+priv enum Word {
+    Parameters
+    Withdrawals
+    Votes
+    Metadata
+}
+
+/// A DRep in the answers of the DRep routes.
+priv struct Status {
+    record: Drep
+    expired: bool
+    amount: u64
+}
+
+priv struct Listed {
+    /// Its place in the order of first reference.
+    at: u64
+    id: Vec<u8>
+    status: Status
+}
+
+/// Answers `/governance/...` and `/pools/{pool_id}/votes`, and gives `.None` for other paths.
+/// `path` is the route path without `/api/v0` and without the query; `query` is the raw query
+/// string, which only the DRep list reads; `network` is the network id, 0 or 1; `page` is
+/// checked already.
+pub fn query(history: store.Store, time: eras.Timeline, network: u8, path: str, query: str, page: apitypes.Page)
+    -> Option<str> needs { store.Native } fails { apitypes.Error } {
+    let parts = path.split("/")
+    if parts.len() < 3 || !parts[0].is_empty() { return .None }
+    if parts[1] == "pools" {
+        if parts.len() != 4 || parts[3] != "votes" { return .None }
+        return .Some(pool_votes(history, parts[2], page)?)
+    }
+    if parts[1] != "governance" { return .None }
+    if parts[2] == "committee" { return committee_route(history, time, parts, page)? }
+    if parts[2] == "dreps" { return drep_route(history, network, parts, query, page)? }
+    if parts[2] == "proposals" { return proposal_route(history, parts, page)? }
+    .None
+}
+
+priv fn committee_route(history: store.Store, time: eras.Timeline, parts: Vec<str>, page: apitypes.Page)
+    -> Option<str> needs { store.Native } fails { apitypes.Error } {
+    if parts.len() == 3 { return .Some(committee(history)?) }
+    if parts.len() == 4 && parts[3] == "votes" {
+        let rows = bfrows.page(history, bfrows.key(CC_VOTES, []).view_of(), page)?
+        return .Some(committee_votes(history, time, rows.view_of())?)
+    }
+    if parts.len() == 5 && parts[4] == "votes" { return .Some(member_votes(history, time, parts[3], page)?) }
+    .None
+}
+
+priv fn drep_route(history: store.Store, network: u8, parts: Vec<str>, query: str, page: apitypes.Page)
+    -> Option<str> needs { store.Native } fails { apitypes.Error } {
+    if parts.len() == 3 { return .Some(drep_list(history, query, page)?) }
+    if parts.len() == 4 { return .Some(drep_detail(history, parts[3])?) }
+    if parts.len() != 5 { return .None }
+    if parts[4] == "delegators" { return .Some(delegators(history, network, parts[3], page)?) }
+    if parts[4] == "metadata" { return .Some(drep_metadata(history, parts[3])?) }
+    if parts[4] == "updates" { return .Some(drep_updates(history, parts[3], page)?) }
+    if parts[4] == "votes" { return .Some(drep_votes(history, parts[3], page)?) }
+    .None
+}
+
+priv fn word_of(text: str) -> Option<Word> {
+    if text == "parameters" { return .Some(.Parameters) }
+    if text == "withdrawals" { return .Some(.Withdrawals) }
+    if text == "votes" { return .Some(.Votes) }
+    if text == "metadata" { return .Some(.Metadata) }
+    .None
+}
+
+// A proposal is `{gov_action_id}` or `{tx_hash}/{cert_index}`, then at most one word.
+priv fn proposal_route(history: store.Store, parts: Vec<str>, page: apitypes.Page)
+    -> Option<str> needs { store.Native } fails { apitypes.Error } {
+    if parts.len() == 3 { return .Some(proposal_list(history, page)?) }
+    let by_id = parts.len() == 4 || (parts.len() == 5 && word_of(parts[4]).is_some())
+    let word: Option<Word> = if parts.len() == 5 && by_id {
+        word_of(parts[4])
+    } else if parts.len() == 6 {
+        let .Some(last) = word_of(parts[5]) else { return .None }
+        .Some(last)
+    } else {
+        .None
+    }
+    if parts.len() > 6 { return .None }
+    let id = if by_id { parse_action_id(parts[3])? } else { path_action(parts[3], parts[4])? }
+    let body = match word {
+        .None => proposal_detail(history, id)?,
+        .Some(.Parameters) => parameters(history, id)?,
+        .Some(.Withdrawals) => withdrawals(history, id, page)?,
+        .Some(.Votes) => proposal_votes(history, id, page)?,
+        .Some(.Metadata) => {
+            // The `{tx_hash}/{cert_index}` form answers only with a fetched document.
+            if !by_id { fail .Missing }
+            proposal_metadata(history, id)?
+        },
+    }
+    .Some(body)
+}
+
+// Where the page starts and ends in a list.
+priv fn bounds(page: apitypes.Page) -> (u64, u64) fails { apitypes.Error } {
+    if page.number == 0 || page.count == 0 || page.number > std.u64.MAX / page.count {
+        fail .Invalid { reason: "invalid page" }
+    }
+    let end = page.number * page.count
+    (end - page.count, end)
+}
+
+priv fn procedure(data: [u8]) -> governance.Proposal from { data } fails { apitypes.Error } {
+    governance.parse_proposal(data) catch { cbor.Error { .. } => fail internal("a stored proposal does not decode") }
+}
+
+priv fn type_name(action: governance.Action) -> str { ACTION_TYPES[type_code(action).to_u64()] }
+
+priv fn vote_word(vote: governance.Vote) -> str {
+    match vote {
+        .No => "no",
+        .Yes => "yes",
+        .Abstain => "abstain",
+    }
+}
+
+priv fn push_ids(mut out: str, id: governance.ActionId) {
+    out.push("\"id\":\"${action_text(id)}\",\"tx_hash\":\"${std.enc.hex_32(id.tx)}\",\"cert_index\":${id.index}")
+}
+
+priv fn push_anchor_fields(mut out: str, url: [u8], hash: [u8; 32]) fails { apitypes.Error } {
+    let text = json_text(url)?
+    out.push("\"url\":${text},\"hash\":\"${std.enc.hex_32(hash)}\",\"json_metadata\":null,\"bytes\":null")
+}
+
+// --- committee -----------------------------------------------------------------------------
+
+priv fn committee(history: store.Store) -> str needs { store.Native } fails { apitypes.Error } {
+    let .Some(data) = read(history, COMMITTEE, [])? else { fail .Missing }
+    let seated = decode_seated(data.view_of())?
+    let out = "{\"gov_action_id\":"
+    if seated.action is .Some(id) {
+        out.push("\"${action_text(id)}\",\"proposal_tx_hash\":\"${std.enc.hex_32(id.tx)}\",\"proposal_index\":${id.index}")
+    } else {
+        out.push("null,\"proposal_tx_hash\":null,\"proposal_index\":null")
+    }
+    out.push(",\"is_dissolved\":${seated.dissolved},\"quorum\":{\"numerator\":${seated.numerator},")
+    out.push("\"denominator\":${seated.denominator}},\"members\":[")
+    // The reference orders the members by their hashes.
+    seated.members.sort_by { a, b => std.bytes.cmp(hash_of(a.0), hash_of(b.0)) }
+    for i in 0..seated.members.len() {
+        if i > 0 { out.push(",") }
+        push_member(history, seated.members[i].0, seated.members[i].1, mut out)?
+    }
+    out.push("]}")
+    out
+}
+
+priv fn push_member(history: store.Store, cold: address.Credential, expires: u64, mut out: str)
+    needs { store.Native } fails { apitypes.Error } {
+    let hot: Option<address.Credential> = .None
+    let status = "not_authorized"
+    if read(history, CC_COLD, credential_id(cold).view_of())? is .Some(data) {
+        hot = decode_hot(data.view_of())?
+        status = if hot.is_some() { "authorized" } else { "resigned" }
+    }
+    out.push("{\"cc_cold_id\":\"${committee_id(false, cold)}\",\"cc_cold_hex\":\"${std.enc.hex_str(hash_of(cold))}\",")
+    out.push("\"cc_cold_has_script\":${is_script(cold)},")
+    if hot is .Some(key) {
+        out.push("\"cc_hot_id\":\"${committee_id(true, key)}\",\"cc_hot_hex\":\"${std.enc.hex_str(hash_of(key))}\",")
+        out.push("\"cc_hot_has_script\":${is_script(key)}")
+    } else {
+        out.push("\"cc_hot_id\":null,\"cc_hot_hex\":null,\"cc_hot_has_script\":null")
+    }
+    out.push(",\"status\":\"${status}\",\"expiration_epoch\":${expires}}")
+}
+
+priv fn committee_votes(history: store.Store, time: eras.Timeline, rows: [store.Entry]) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let out = "["
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        let vote = decode_vote(rows[i].value.view_of())?
+        let .Committee { hot } = vote.voter else { fail corrupt() }
+        let .Some(record) = proposal_at(history, vote.action)? else { fail corrupt() }
+        let proposal = procedure(record.procedure.view_of())?
+        let milliseconds = time.time_of(vote.slot) catch { e => fail internal("time of slot ${vote.slot}: $e") }
+        out.push("{\"tx_hash\":\"${std.enc.hex_32(vote.tx)}\",\"voter_hot_id\":\"${committee_id(true, hot)}\",")
+        out.push("\"proposal_id\":\"${action_text(vote.action)}\",")
+        out.push("\"proposal_tx_hash\":\"${std.enc.hex_32(vote.action.tx)}\",\"proposal_index\":${vote.action.index},")
+        out.push("\"governance_type\":\"${type_name(proposal.action)}\",\"vote\":\"${vote_word(vote.vote)}\",")
+        if vote.anchor is .Some(a) {
+            let url = json_text(a.url.view_of())?
+            out.push("\"metadata_url\":${url},\"metadata_hash\":\"${std.enc.hex_32(a.hash)}\",")
+        } else {
+            out.push("\"metadata_url\":null,\"metadata_hash\":null,")
+        }
+        out.push("\"block_height\":${vote.number},\"block_time\":${milliseconds / 1000}}")
+    }
+    out.push("]")
+    out
+}
+
+// The votes of a hot credential, or of every hot credential that a cold one authorized.
+priv fn member_votes(history: store.Store, time: eras.Timeline, text: str, page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let (hot, credential) = parse_committee_id(text)?
+    let id = credential_id(credential)
+    let rows = if hot {
+        bfrows.page(history, bfrows.key(CC_HOT_VOTES, id.view_of()).view_of(), page)?
+    } else {
+        cold_votes(history, id.view_of(), page)?
+    }
+    committee_votes(history, time, rows.view_of())?
+}
+
+priv fn place(key: Vec<u8>) -> [u8] from { key } { key.view_of()[key.len() - 16..] }
+
+priv fn cold_votes(history: store.Store, cold: [u8], page: apitypes.Page) -> Vec<store.Entry>
+    needs { store.Native } fails { apitypes.Error } {
+    let links = bfrows.key(CC_HOTS, cold)
+    let hots = scan(history, links.view_of(), links.len(), MAX_HOTS + 1)?
+    if hots.len() > MAX_HOTS { fail .TooLarge }
+    let (start, end) = bounds(page)?
+    // The page lies within the first `end` votes of each hot credential.
+    let head = apitypes.Page { number: 1, count: end, descending: page.descending }
+    let rows: Vec<store.Entry> = []
+    for link in hots {
+        let hot = link.key.view_of()[links.len()..]
+        let found = bfrows.page(history, bfrows.key(CC_HOT_VOTES, hot).view_of(), head)?
+        loop {
+            rows.push(found.pop() catch { std.NotFound { .. } => break })
+        }
+    }
+    if page.descending {
+        rows.sort_by { a, b => std.bytes.cmp(place(b.key), place(a.key)) }
+    } else {
+        rows.sort_by { a, b => std.bytes.cmp(place(a.key), place(b.key)) }
+    }
+    // Keep the rows from `start` up to `end`.
+    rows.truncate(std.num.min(end, rows.len()))
+    rows.reverse()
+    rows.truncate(rows.len() - std.num.min(start, rows.len()))
+    rows.reverse()
+    rows
+}
+
+// --- DReps ---------------------------------------------------------------------------------
+
+priv fn status(history: store.Store, now: Ledger, id: [u8]) -> Option<Status>
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(record) = drep_at(history, id)? else { return .None }
+    // The ledger counts the dormant epochs on top of each expiry.
+    let expired = record.registered && record.expiry.saturating_add(now.dormant) < now.epoch
+    let amount = stake_at(history, id, now.epoch)?
+    .Some(Status { record, expired, amount })
+}
+
+priv fn listed_status(history: store.Store, now: Ledger, id: [u8]) -> Status
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(found) = status(history, now, id)? else { fail corrupt() }
+    found
+}
+
+priv fn bad_query(name: str, problem: str) -> apitypes.Error { .Invalid { reason: "querystring/$name $problem" } }
+
+// A query name or value, decoded as bfroute checks it.
+priv fn unescape(text: str, name: str) -> str fails { apitypes.Error } {
+    let data = std.enc.percent_decode_form_bytes(text) catch {
+        std.Malformed { .. } => fail bad_query(name, "must be valid"),
+    }
+    std.bytes.to_str(data) catch { std.Malformed { .. } => fail bad_query(name, "must be valid") }
+}
+
+priv fn parameter(query: str, name: str) -> Option<str> fails { apitypes.Error } {
+    for pair in query.split("&") {
+        let cut = std.text.find(pair, "=") ?? pair.len()
+        if unescape(pair[..cut], name)? != name { continue }
+        return .Some(unescape(if cut < pair.len() { pair[cut + 1..] } else { "" }, name)?)
+    }
+    .None
+}
+
+priv fn flag(query: str, name: str) -> Option<bool> fails { apitypes.Error } {
+    let .Some(text) = parameter(query, name)? else { return .None }
+    if text == "true" { return .Some(true) }
+    if text == "false" { return .Some(false) }
+    fail bad_query(name, "must be boolean")
+}
+
+priv fn drep_list(history: store.Store, query: str, page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let by_amount = if parameter(query, "order_by")? is .Some(key) {
+        if key != "amount" { fail bad_query("order_by", "must be equal to one of the allowed values") }
+        true
+    } else {
+        false
+    }
+    let retired = flag(query, "retired")?
+    let expired = flag(query, "expired")?
+    let .Some(now) = ledger_at(history)? else { return "[]" }
+    let prefix = bfrows.key(DREPS, [])
+    let out = "["
+    if !by_amount && retired is .None && expired is .None {
+        let rows = bfrows.page(history, prefix.view_of(), page)?
+        for i in 0..rows.len() {
+            if i > 0 { out.push(",") }
+            let id = rows[i].value.view_of()
+            push_listed(mut out, id, listed_status(history, now, id)?)?
+        }
+    } else {
+        // A filter or the amount order needs every DRep before the page.
+        let all = scan(history, prefix.view_of(), prefix.len(), MAX_DREPS + 1)?
+        if all.len() > MAX_DREPS { fail .TooLarge }
+        let kept: Vec<Listed> = []
+        for i in 0..all.len() {
+            let id = all[i].value.view_of()
+            let found = listed_status(history, now, id)?
+            if retired is .Some(wanted) && found.record.retired != wanted { continue }
+            if expired is .Some(wanted) && found.expired != wanted { continue }
+            kept.push(Listed { at: i, id: id.to_vec(), status: found })
+        }
+        if by_amount {
+            // Equal amounts keep the order of first reference in both directions.
+            let descending = page.descending
+            kept.sort_by { a, b =>
+                if a.status.amount == b.status.amount {
+                    a.at.cmp(b.at)
+                } else if descending {
+                    b.status.amount.cmp(a.status.amount)
+                } else {
+                    a.status.amount.cmp(b.status.amount)
+                }
+            }
+        }
+        let (start, end) = bounds(page)?
+        for n in start..std.num.min(end, kept.len()) {
+            if n > start { out.push(",") }
+            let i = if page.descending && !by_amount { kept.len() - 1 - n } else { n }
+            push_listed(mut out, kept[i].id.view_of(), kept[i].status)?
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn push_listed(mut out: str, id: [u8], found: Status) fails { apitypes.Error } {
+    let name = listed_name(id)?
+    out.push("{\"drep_id\":\"${name.shown}\",\"hex\":\"${name.hex}\",\"amount\":\"${found.amount}\",")
+    out.push("\"has_script\":${id[0] == 1},\"retired\":${found.record.retired},\"expired\":${found.expired},")
+    out.push("\"last_active_epoch\":")
+    push_optional(mut out, found.record.active)
+    out.push(",\"metadata\":")
+    if found.record.anchor is .Some(a) {
+        out.push("{")
+        push_anchor_fields(mut out, a.url.view_of(), a.hash)?
+        out.push("}")
+    } else {
+        out.push("null")
+    }
+    out.push("}")
+}
+
+priv fn drep_detail(history: store.Store, text: str) -> str needs { store.Native } fails { apitypes.Error } {
+    let name = parse_drep(text)?
+    let .Some(now) = ledger_at(history)? else { fail .Missing }
+    let .Some(found) = status(history, now, name.id.view_of())? else { fail .Missing }
+    let retired = found.record.retired
+    let out = "{\"drep_id\":\"${name.shown}\",\"hex\":\"${name.hex}\",\"amount\":\"${found.amount}\","
+    out.push("\"active\":${!retired},\"active_epoch\":")
+    push_optional(mut out, if retired { .None } else { found.record.registration })
+    out.push(",\"has_script\":${name.id[0] == 1},\"retired\":${retired},\"expired\":${found.expired},")
+    out.push("\"last_active_epoch\":")
+    push_optional(mut out, found.record.active)
+    out.push("}")
+    out
+}
+
+priv fn delegators(history: store.Store, network: u8, text: str, page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let name = parse_drep(text)?
+    let .Some(record) = drep_at(history, name.id.view_of())? else { return "[]" }
+    // As the reference, none for a DRep whose last certificate deregistered it.
+    if record.retired { return "[]" }
+    let rows = bfrows.page(history, bfrows.key(DELEGATORS, name.id.view_of()).view_of(), page)?
+    let out = "["
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        let who = rows[i].value.view_of()
+        let account = stake_address(credential_of(who)?, network)?
+        let .Some(data) = read(history, DELEGATION, who)? else { fail corrupt() }
+        let delegation = decode_delegation(data.view_of())?
+        let credential: [u8; 29] = [0; 29]
+        let _ = std.slice.copy_bytes(mut credential, who)
+        // The unspent outputs of the stake credential and its reward balance.
+        let held = bfaddress.controlled(history, credential)?
+        out.push("{\"address\":\"${account}\",\"amount\":\"${held.saturating_add(delegation.balance)}\"}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn drep_metadata(history: store.Store, text: str) -> str needs { store.Native } fails { apitypes.Error } {
+    let name = parse_drep(text)?
+    let .Some(record) = drep_at(history, name.id.view_of())? else { fail .Missing }
+    let .Some(anchor) = record.anchor else { fail .Missing }
+    let out = "{\"drep_id\":\"${name.shown}\",\"hex\":\"${name.hex}\","
+    push_anchor_fields(mut out, anchor.url.view_of(), anchor.hash)?
+    out.push("}")
+    out
+}
+
+priv fn drep_updates(history: store.Store, text: str, page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let name = parse_drep(text)?
+    let rows = bfrows.page(history, bfrows.key(DREP_CERTS, name.id.view_of()).view_of(), page)?
+    let out = "["
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        let at = bfrows.locate(rows[i].key.view_of())?
+        let certificate = decode_certificate(rows[i].value.view_of())?
+        let action = if certificate.action == REGISTERED {
+            "registered"
+        } else if certificate.action == DEREGISTERED {
+            "deregistered"
+        } else {
+            "updated"
+        }
+        out.push("{\"tx_hash\":\"${std.enc.hex_32(certificate.tx)}\",\"cert_index\":${at.index},")
+        out.push("\"action\":\"${action}\",\"deposit\":")
+        if certificate.deposit is .Some(deposit) { out.push("\"${deposit}\"}") } else { out.push("null}") }
+    }
+    out.push("]")
+    out
+}
+
+priv fn drep_votes(history: store.Store, text: str, page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let name = parse_drep(text)?
+    let rows = bfrows.page(history, bfrows.key(DREP_VOTES, name.id.view_of()).view_of(), page)?
+    let out = "["
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        let vote = decode_vote(rows[i].value.view_of())?
+        out.push("{\"tx_hash\":\"${std.enc.hex_32(vote.tx)}\",\"cert_index\":${vote.index},")
+        out.push("\"proposal_id\":\"${action_text(vote.action)}\",")
+        out.push("\"proposal_tx_hash\":\"${std.enc.hex_32(vote.action.tx)}\",")
+        out.push("\"proposal_cert_index\":${vote.action.index},\"vote\":\"${vote_word(vote.vote)}\"}")
+    }
+    out.push("]")
+    out
+}
+
+// --- proposals -----------------------------------------------------------------------------
+
+priv fn proposal_list(history: store.Store, page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let rows = bfrows.page(history, bfrows.key(PROPOSALS, []).view_of(), page)?
+    let out = "["
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        let value = rows[i].value.view_of()
+        if value.len() != 35 || value[34] > 6 { fail corrupt() }
+        let id = action_of(value[..34])?
+        out.push("{")
+        push_ids(mut out, id)
+        out.push(",\"governance_type\":\"${ACTION_TYPES[value[34].to_u64()]}\"}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn known_proposal(history: store.Store, id: governance.ActionId) -> Proposal
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(record) = proposal_at(history, id)? else { fail .Missing }
+    record
+}
+
+priv fn proposal_detail(history: store.Store, id: governance.ActionId) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let record = known_proposal(history, id)?
+    let proposal = procedure(record.procedure.view_of())?
+    let out = "{"
+    push_ids(mut out, id)
+    out.push(",\"governance_type\":\"${type_name(proposal.action)}\",\"governance_description\":")
+    push_description(mut out, proposal.action)?
+    let account = apiaddr.encode(proposal.return_account.bytes())?
+    out.push(",\"deposit\":\"${proposal.deposit}\",\"return_address\":\"${account}\",\"ratified_epoch\":")
+    push_optional(mut out, record.ratified)
+    out.push(",\"enacted_epoch\":")
+    push_optional(mut out, record.enacted)
+    out.push(",\"dropped_epoch\":")
+    push_optional(mut out, record.dropped)
+    out.push(",\"expired_epoch\":")
+    push_optional(mut out, record.expired)
+    out.push(",\"expiration\":${record.expiration}}")
+    out
+}
+
+priv fn parameters(history: store.Store, id: governance.ActionId) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let record = known_proposal(history, id)?
+    let proposal = procedure(record.procedure.view_of())?
+    let .ParameterChange { update, .. } = proposal.action else { fail .Missing }
+    let out = "{"
+    push_ids(mut out, id)
+    out.push(",\"parameters\":")
+    push_parameters(mut out, update)
+    out.push("}")
+    out
+}
+
+priv fn withdrawals(history: store.Store, id: governance.ActionId, page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let record = known_proposal(history, id)?
+    let proposal = procedure(record.procedure.view_of())?
+    let .TreasuryWithdrawals { withdrawals, .. } = proposal.action else { return "[]" }
+    // The parser keeps them in the order of the ledger's map, as db-sync inserts them.
+    let (start, end) = bounds(page)?
+    let out = "["
+    for n in start..std.num.min(end, withdrawals.len()) {
+        if n > start { out.push(",") }
+        let i = if page.descending { withdrawals.len() - 1 - n } else { n }
+        let account = apiaddr.encode(withdrawals[i].account.bytes())?
+        out.push("{\"stake_address\":\"${account}\",\"amount\":\"${withdrawals[i].amount}\"}")
+    }
+    out.push("]")
+    out
+}
+
+// The first epoch in which the proposal left the active set.
+priv fn closed(record: Proposal) -> u64 {
+    let first = std.u64.MAX
+    for epoch in [record.ratified, record.enacted, record.dropped, record.expired] {
+        if epoch is .Some(value) { first = std.num.min(first, value) }
+    }
+    first
+}
+
+// Only the latest vote of a voter counts, and a DRep vote stops counting when the DRep
+// deregisters while the proposal is live.
+priv fn counted(history: store.Store, record: Proposal, vote: Vote, at: bfrows.Location) -> bool
+    needs { store.Native } fails { apitypes.Error } {
+    let latest = pair(LATEST, action_bytes(vote.action).view_of(), voter_id(vote.voter).view_of())
+    let .Some(data) = bfrows.get(history, latest.view_of())? else { fail corrupt() }
+    if bfrows.locate(data.view_of())? != at { return false }
+    let .Drep { credential } = vote.voter else { return true }
+    let id = credential_id(credential)
+    let prefix = bfrows.key(DREP_CERTS, id.view_of())
+    let later = bfrows.Location { height: at.height, tx: at.tx + 1, index: 0 }
+    let from = entry(DREP_CERTS, id.view_of(), later)
+    loop {
+        let rows = scan(history, from.view_of(), prefix.len(), SCAN_PAGE)?
+        for row in rows {
+            let certificate = decode_certificate(row.value.view_of())?
+            if certificate.action == DEREGISTERED { return certificate.epoch >= closed(record) }
+        }
+        if rows.len() < SCAN_PAGE { return true }
+        from = rows[rows.len() - 1].key.clone()
+        from.push(0)
+    }
+}
+
+priv fn proposal_votes(history: store.Store, id: governance.ActionId, page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(record) = proposal_at(history, id)? else { return "[]" }
+    let action = action_bytes(id)
+    let rows = bfrows.page(history, bfrows.key(VOTES, action.view_of()).view_of(), page)?
+    let out = "["
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        let vote = decode_vote(rows[i].value.view_of())?
+        let at = bfrows.locate(rows[i].key.view_of())?
+        let counts = counted(history, record, vote, at)?
+        let (role, voter): (str, str) = match vote.voter {
+            .Committee { hot } => ("constitutional_committee", committee_id(true, hot)),
+            .Drep { credential } => {
+                let name = drep_named(credential)
+                ("drep", "${name.shown}")
+            },
+            .StakePool { pool } => ("spo", apiaddr.pool(pool)),
+        }
+        out.push("{\"tx_hash\":\"${std.enc.hex_32(vote.tx)}\",\"cert_index\":${vote.index},")
+        out.push("\"voter_role\":\"${role}\",\"voter\":\"${voter}\",\"vote\":\"${vote_word(vote.vote)}\",")
+        out.push("\"counted\":${counts}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn proposal_metadata(history: store.Store, id: governance.ActionId) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let record = known_proposal(history, id)?
+    let proposal = procedure(record.procedure.view_of())?
+    let out = "{"
+    push_ids(mut out, id)
+    out.push(",")
+    push_anchor_fields(mut out, proposal.anchor.url, proposal.anchor.hash)?
+    out.push("}")
+    out
+}
+
+// --- pools ---------------------------------------------------------------------------------
+
+priv fn pool_votes(history: store.Store, text: str, page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let pool = parse_pool(text)?
+    if read(history, POOL, pool)?.is_none() { fail .Missing }
+    let rows = bfrows.page(history, bfrows.key(POOL_VOTES, pool).view_of(), page)?
+    let out = "["
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        let vote = decode_vote(rows[i].value.view_of())?
+        out.push("{\"tx_hash\":\"${std.enc.hex_32(vote.tx)}\",\"cert_index\":${vote.index},")
+        out.push("\"vote\":\"${vote_word(vote.vote)}\"}")
+    }
+    out.push("]")
+    out
+}

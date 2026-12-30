@@ -1,0 +1,584 @@
+// The records of the governance history, in tables 120 to 139 of the history store. Every value
+// is one CBOR item unless noted. A credential is 29 bytes: 0 for a key or 1 for a script, then
+// the hash. A DRep is such a credential, or one byte: 2 always abstain, 3 always no confidence.
+// A voter is its ledger tag (0 committee key, 1 committee script, 2 DRep key, 3 DRep script,
+// 4 pool) and the hash. A location is [[bfrows.location]]: store height, transaction position
+// and index in the transaction.
+//
+// 120 action            [[Proposal]]
+// 121 location          the action, then its type code: proposals in chain order
+// 122 action, location  [[Vote]] on the action
+// 123 action, voter     the location of the voter's latest vote on the action (16 bytes)
+// 124 DRep, location    a [[Vote]] of the DRep
+// 125 pool, location    a [[Vote]] of the pool
+// 126 location          a [[Vote]] of a committee member
+// 127 hot, location     a [[Vote]] of the committee hot credential
+// 128 cold              its latest word: the hot credential it authorized, or null when it resigned
+// 129 cold, hot         (empty) a hot credential that the cold one authorized
+// 130                   [[Seated]]: the last seated committee
+// 131 DRep              [[Drep]]
+// 132 location, DRep    the DRep: the order of first reference
+// 133 DRep, location    [action, deposit or null, tx, epoch]: a certificate of the DRep
+// 134 credential        [[Delegation]]: its DRep delegation
+// 135 DRep, location    the credential that delegates to the DRep
+// 136                   [epoch, dormant epochs] of the latest block
+// 137 DRep              [epoch, voting stake in it]
+// 138 pool              (empty) a pool that was registered
+namespace bfgov
+
+priv const PROPOSAL: u8 = 120
+priv const PROPOSALS: u8 = 121
+priv const VOTES: u8 = 122
+priv const LATEST: u8 = 123
+priv const DREP_VOTES: u8 = 124
+priv const POOL_VOTES: u8 = 125
+priv const CC_VOTES: u8 = 126
+priv const CC_HOT_VOTES: u8 = 127
+priv const CC_COLD: u8 = 128
+priv const CC_HOTS: u8 = 129
+priv const COMMITTEE: u8 = 130
+priv const DREP: u8 = 131
+priv const DREPS: u8 = 132
+priv const DREP_CERTS: u8 = 133
+priv const DELEGATION: u8 = 134
+priv const DELEGATORS: u8 = 135
+priv const LEDGER: u8 = 136
+priv const DREP_STAKE: u8 = 137
+priv const POOL: u8 = 138
+
+// The DRep certificates.
+priv const REGISTERED: u64 = 0
+priv const DEREGISTERED: u64 = 1
+priv const UPDATED: u64 = 2
+
+// The action types in the order of their ledger tags.
+priv const ACTION_TYPES: [str; 7] = [
+    "parameter_change", "hard_fork_initiation", "treasury_withdrawals", "no_confidence", "new_committee",
+    "new_constitution", "info_action",
+]
+
+priv fn type_code(action: governance.Action) -> u8 {
+    match action {
+        .ParameterChange { .. } => 0,
+        .HardForkInitiation { .. } => 1,
+        .TreasuryWithdrawals { .. } => 2,
+        .NoConfidence { .. } => 3,
+        .UpdateCommittee { .. } => 4,
+        .NewConstitution { .. } => 5,
+        .Info => 6,
+    }
+}
+
+priv struct Anchor {
+    url: Vec<u8>
+    hash: [u8; 32]
+}
+
+/// A proposal and the epochs that the ledger gave it, as db-sync counts them.
+priv struct Proposal {
+    at: bfrows.Location
+    epoch: u64
+    number: u64
+    slot: u64
+    /// The first epoch in which it can no longer be voted on.
+    expiration: u64
+    ratified: Option<u64>
+    enacted: Option<u64>
+    dropped: Option<u64>
+    expired: Option<u64>
+    /// The proposal procedure as the transaction encodes it.
+    procedure: Vec<u8>
+}
+
+priv struct Vote {
+    voter: governance.Voter
+    vote: governance.Vote
+    tx: [u8; 32]
+    /// The position of the vote among those of its voter in the transaction.
+    index: u64
+    action: governance.ActionId
+    anchor: Option<Anchor>
+    number: u64
+    slot: u64
+}
+
+priv struct Drep {
+    /// The first reference, which orders the DRep list.
+    first: bfrows.Location
+    /// Registered in the ledger.
+    registered: bool
+    /// The ledger's expiry, without the dormant epochs that it has yet to add.
+    expiry: u64
+    /// Its last registration certificate was a deregistration.
+    retired: bool
+    /// The epoch of its latest registration certificate.
+    registration: Option<u64>
+    /// The epoch of its latest certificate or vote.
+    active: Option<u64>
+    /// Of the latest certificate that carries one.
+    anchor: Option<Anchor>
+}
+
+@derive(Copy)
+priv struct Certificate {
+    action: u64
+    deposit: Option<u64>
+    tx: [u8; 32]
+    epoch: u64
+}
+
+priv struct Delegation {
+    drep: Vec<u8>
+    at: bfrows.Location
+    /// The reward balance of the account.
+    balance: u64
+}
+
+priv struct Seated {
+    dissolved: bool
+    /// The action that seated it; none for the committee of the Conway genesis.
+    action: Option<governance.ActionId>
+    numerator: u64
+    denominator: u64
+    members: Vec<(address.Credential, u64)>
+}
+
+@derive(Copy)
+priv struct Ledger {
+    epoch: u64
+    dormant: u64
+}
+
+priv fn corrupt() -> apitypes.Error { .Internal { reason: "invalid governance history record" } }
+
+priv fn internal(move reason: str) -> apitypes.Error { .Internal { reason } }
+
+// --- keys ----------------------------------------------------------------------------------
+
+priv fn credential_id(credential: address.Credential) -> Vec<u8> {
+    let (kind, hash): (u8, [u8; 28]) = match credential {
+        .Key { hash } => (0, hash),
+        .Script { hash } => (1, hash),
+    }
+    let out = Vec.with_capacity<u8>(29)
+    out.push(kind)
+    out.push_bytes(hash)
+    out
+}
+
+priv fn credential_of(id: [u8]) -> address.Credential fails { apitypes.Error } {
+    if id.len() != 29 || id[0] > 1 { fail corrupt() }
+    let hash: [u8; 28] = [0; 28]
+    let _ = std.slice.copy_bytes(mut hash, id[1..])
+    if id[0] == 0 { .Key { hash } } else { .Script { hash } }
+}
+
+priv fn drep_id(drep: certificates.DRep) -> Vec<u8> {
+    match drep {
+        .Key { hash } => credential_id(.Key { hash }),
+        .Script { hash } => credential_id(.Script { hash }),
+        .AlwaysAbstain => [2],
+        .AlwaysNoConfidence => [3],
+    }
+}
+
+priv fn voter_id(voter: governance.Voter) -> Vec<u8> {
+    let (tag, hash): (u8, [u8; 28]) = match voter {
+        .Committee { hot } => match hot {
+            .Key { hash } => (0, hash),
+            .Script { hash } => (1, hash),
+        },
+        .Drep { credential } => match credential {
+            .Key { hash } => (2, hash),
+            .Script { hash } => (3, hash),
+        },
+        .StakePool { pool } => (4, pool),
+    }
+    let out = Vec.with_capacity<u8>(29)
+    out.push(tag)
+    out.push_bytes(hash)
+    out
+}
+
+priv fn action_bytes(id: governance.ActionId) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(34)
+    out.push_bytes(id.tx)
+    out.push((id.index >> 8).to_u8())
+    out.push((id.index & 0xff).to_u8())
+    out
+}
+
+priv fn action_of(bytes: [u8]) -> governance.ActionId fails { apitypes.Error } {
+    if bytes.len() != 34 { fail corrupt() }
+    let tx: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut tx, bytes[..32])
+    governance.ActionId { tx, index: (bytes[32].to_u16() << 8) | bytes[33].to_u16() }
+}
+
+priv fn entry(table: u8, id: [u8], at: bfrows.Location) -> Vec<u8> {
+    bfrows.item(table, id, at.height, at.tx, at.index)
+}
+
+// A key of the pair `first`, `second`; all `first` ids of one table have the same size.
+priv fn pair(table: u8, first: [u8], second: [u8]) -> Vec<u8> {
+    let key = bfrows.key(table, first)
+    key.push_bytes(second)
+    key
+}
+
+// --- reads ---------------------------------------------------------------------------------
+
+priv fn scan(history: store.Store, from: [u8], prefix: u64, limit: u64) -> Vec<store.Entry>
+    needs { store.Native } fails { apitypes.Error } {
+    history.state_scan(from, limit, .None, .Prefix(prefix)) catch {
+        error => fail .Internal { reason: error.describe() },
+    }
+}
+
+priv fn read(history: store.Store, table: u8, id: [u8]) -> Option<Vec<u8>>
+    needs { store.Native } fails { apitypes.Error } {
+    bfrows.get(history, bfrows.key(table, id).view_of())?
+}
+
+priv fn proposal_at(history: store.Store, id: governance.ActionId) -> Option<Proposal>
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(data) = read(history, PROPOSAL, action_bytes(id).view_of())? else { return .None }
+    .Some(decode_proposal(data.view_of())?)
+}
+
+priv fn drep_at(history: store.Store, id: [u8]) -> Option<Drep> needs { store.Native } fails { apitypes.Error } {
+    let .Some(data) = read(history, DREP, id)? else { return .None }
+    .Some(decode_drep(data.view_of())?)
+}
+
+priv fn ledger_at(history: store.Store) -> Option<Ledger> needs { store.Native } fails { apitypes.Error } {
+    let .Some(data) = read(history, LEDGER, [])? else { return .None }
+    .Some(decode_ledger(data.view_of())?)
+}
+
+// --- encoding ------------------------------------------------------------------------------
+
+priv fn put_optional(mut e: cbor.Encoder, value: Option<u64>) {
+    if value is .Some(v) { e.u64(v) } else { e.null() }
+}
+
+priv fn put_anchor(mut e: cbor.Encoder, anchor: Option<Anchor>) {
+    if anchor is .Some(a) {
+        e.array(2)
+        e.bytes(a.url.view_of())
+        e.bytes(a.hash)
+    } else {
+        e.null()
+    }
+}
+
+priv fn encode_proposal(p: Proposal) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(10)
+    e.bytes(bfrows.location(p.at.height, p.at.tx, p.at.index).view_of())
+    e.u64(p.epoch)
+    e.u64(p.number)
+    e.u64(p.slot)
+    e.u64(p.expiration)
+    put_optional(mut e, p.ratified)
+    put_optional(mut e, p.enacted)
+    put_optional(mut e, p.dropped)
+    put_optional(mut e, p.expired)
+    e.bytes(p.procedure.view_of())
+    e.finish()
+}
+
+priv fn encode_vote(v: Vote) -> Vec<u8> {
+    let voter = voter_id(v.voter)
+    let e = cbor.Encoder.new()
+    e.array(9)
+    e.bytes(voter.view_of())
+    e.u64(match v.vote { .No => 0, .Yes => 1, .Abstain => 2 })
+    e.bytes(v.tx)
+    e.u64(v.index)
+    e.bytes(v.action.tx)
+    e.u64(v.action.index.to_u64())
+    put_anchor(mut e, v.anchor)
+    e.u64(v.number)
+    e.u64(v.slot)
+    e.finish()
+}
+
+priv fn encode_drep(d: Drep) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(7)
+    e.bytes(bfrows.location(d.first.height, d.first.tx, d.first.index).view_of())
+    e.bool(d.registered)
+    e.u64(d.expiry)
+    e.bool(d.retired)
+    put_optional(mut e, d.registration)
+    put_optional(mut e, d.active)
+    put_anchor(mut e, d.anchor)
+    e.finish()
+}
+
+priv fn encode_certificate(c: Certificate) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(4)
+    e.u64(c.action)
+    put_optional(mut e, c.deposit)
+    e.bytes(c.tx)
+    e.u64(c.epoch)
+    e.finish()
+}
+
+priv fn encode_delegation(d: Delegation) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(3)
+    e.bytes(d.drep.view_of())
+    e.bytes(bfrows.location(d.at.height, d.at.tx, d.at.index).view_of())
+    e.u64(d.balance)
+    e.finish()
+}
+
+priv fn encode_hot(hot: Option<address.Credential>) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    if hot is .Some(credential) { e.bytes(credential_id(credential).view_of()) } else { e.null() }
+    e.finish()
+}
+
+priv fn encode_seated(s: Seated) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(5)
+    e.bool(s.dissolved)
+    if s.action is .Some(id) { e.bytes(action_bytes(id).view_of()) } else { e.null() }
+    e.u64(s.numerator)
+    e.u64(s.denominator)
+    e.array(s.members.len())
+    for (cold, expires) in s.members {
+        e.array(2)
+        e.bytes(credential_id(cold).view_of())
+        e.u64(expires)
+    }
+    e.finish()
+}
+
+priv fn encode_ledger(l: Ledger) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(l.epoch)
+    e.u64(l.dormant)
+    e.finish()
+}
+
+priv fn encode_stake(epoch: u64, amount: u64) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(epoch)
+    e.u64(amount)
+    e.finish()
+}
+
+// --- decoding ------------------------------------------------------------------------------
+
+priv fn open(data: [u8], fields: u64) -> cbor.Decoder fails { cbor.Error } {
+    let d = cbor.Decoder.standard(data)?
+    if d.array(data)? != .Some(fields) { fail cbor.Error { at: d.at(), fault: .WrongState } }
+    d
+}
+
+priv fn read_optional(mut d: cbor.Decoder, data: [u8]) -> Option<u64> fails { cbor.Error } {
+    if d.peek_kind(data)? is .Null {
+        d.null(data)?
+        return .None
+    }
+    .Some(d.u64(data)?)
+}
+
+priv fn read_location(mut d: cbor.Decoder, data: [u8]) -> bfrows.Location fails { cbor.Error, apitypes.Error } {
+    let bytes = d.bytes_slice(data)?
+    if bytes.len() != 16 { fail corrupt() }
+    bfrows.locate(bytes)?
+}
+
+priv fn read_anchor(mut d: cbor.Decoder, data: [u8]) -> Option<Anchor> fails { cbor.Error } {
+    if d.peek_kind(data)? is .Null {
+        d.null(data)?
+        return .None
+    }
+    if d.array(data)? != .Some(2) { fail cbor.Error { at: d.at(), fault: .WrongState } }
+    let url = d.bytes_slice(data)?.to_vec()
+    .Some(Anchor { url, hash: wire.digest(d.bytes_slice(data)?)? })
+}
+
+priv fn decode_proposal(data: [u8]) -> Proposal fails { apitypes.Error } {
+    try {
+        let d = open(data, 10)?
+        let at = read_location(mut d, data)?
+        let epoch = d.u64(data)?
+        let number = d.u64(data)?
+        let slot = d.u64(data)?
+        let expiration = d.u64(data)?
+        let ratified = read_optional(mut d, data)?
+        let enacted = read_optional(mut d, data)?
+        let dropped = read_optional(mut d, data)?
+        let expired = read_optional(mut d, data)?
+        let procedure = d.bytes_slice(data)?.to_vec()
+        d.expect_end()?
+        Proposal { at, epoch, number, slot, expiration, ratified, enacted, dropped, expired, procedure }
+    } catch {
+        cbor.Error { .. } => fail corrupt(),
+        e => fail e,
+    }
+}
+
+priv fn decode_vote(data: [u8]) -> Vote fails { apitypes.Error } {
+    try {
+        let d = open(data, 9)?
+        let voter = read_voter(mut d, data)?
+        let vote: governance.Vote = match d.u64(data)? {
+            0 => .No,
+            1 => .Yes,
+            2 => .Abstain,
+            _ => fail corrupt(),
+        }
+        let tx = wire.digest(d.bytes_slice(data)?)?
+        let index = d.u64(data)?
+        let proposal = wire.digest(d.bytes_slice(data)?)?
+        let action = governance.ActionId { tx: proposal, index: d.u64(data)?.to_u16() }
+        let anchor = read_anchor(mut d, data)?
+        let number = d.u64(data)?
+        let slot = d.u64(data)?
+        d.expect_end()?
+        Vote { voter, vote, tx, index, action, anchor, number, slot }
+    } catch {
+        cbor.Error { .. } => fail corrupt(),
+        e => fail e,
+    }
+}
+
+priv fn read_voter(mut d: cbor.Decoder, data: [u8]) -> governance.Voter fails { cbor.Error, apitypes.Error } {
+    let bytes = d.bytes_slice(data)?
+    if bytes.len() != 29 || bytes[0] > 4 { fail corrupt() }
+    let hash: [u8; 28] = [0; 28]
+    let _ = std.slice.copy_bytes(mut hash, bytes[1..])
+    match bytes[0] {
+        0 => .Committee { hot: .Key { hash } },
+        1 => .Committee { hot: .Script { hash } },
+        2 => .Drep { credential: .Key { hash } },
+        3 => .Drep { credential: .Script { hash } },
+        _ => .StakePool { pool: hash },
+    }
+}
+
+priv fn decode_drep(data: [u8]) -> Drep fails { apitypes.Error } {
+    try {
+        let d = open(data, 7)?
+        let first = read_location(mut d, data)?
+        let registered = d.bool(data)?
+        let expiry = d.u64(data)?
+        let retired = d.bool(data)?
+        let registration = read_optional(mut d, data)?
+        let active = read_optional(mut d, data)?
+        let anchor = read_anchor(mut d, data)?
+        d.expect_end()?
+        Drep { first, registered, expiry, retired, registration, active, anchor }
+    } catch {
+        cbor.Error { .. } => fail corrupt(),
+        e => fail e,
+    }
+}
+
+priv fn decode_certificate(data: [u8]) -> Certificate fails { apitypes.Error } {
+    try {
+        let d = open(data, 4)?
+        let action = d.u64(data)?
+        let deposit = read_optional(mut d, data)?
+        let tx = wire.digest(d.bytes_slice(data)?)?
+        let epoch = d.u64(data)?
+        d.expect_end()?
+        Certificate { action, deposit, tx, epoch }
+    } catch {
+        cbor.Error { .. } => fail corrupt(),
+    }
+}
+
+priv fn decode_delegation(data: [u8]) -> Delegation fails { apitypes.Error } {
+    try {
+        let d = open(data, 3)?
+        let drep = d.bytes_slice(data)?.to_vec()
+        let at = read_location(mut d, data)?
+        let balance = d.u64(data)?
+        d.expect_end()?
+        Delegation { drep, at, balance }
+    } catch {
+        cbor.Error { .. } => fail corrupt(),
+        e => fail e,
+    }
+}
+
+priv fn decode_hot(data: [u8]) -> Option<address.Credential> fails { apitypes.Error } {
+    try {
+        let d = cbor.Decoder.standard(data)?
+        if d.peek_kind(data)? is .Null {
+            d.null(data)?
+            d.expect_end()?
+            return .None
+        }
+        let id = d.bytes_slice(data)?
+        d.expect_end()?
+        .Some(credential_of(id)?)
+    } catch {
+        cbor.Error { .. } => fail corrupt(),
+        e => fail e,
+    }
+}
+
+priv fn decode_seated(data: [u8]) -> Seated fails { apitypes.Error } {
+    try {
+        let d = open(data, 5)?
+        let dissolved = d.bool(data)?
+        let action: Option<governance.ActionId> = if d.peek_kind(data)? is .Null {
+            d.null(data)?
+            .None
+        } else {
+            .Some(action_of(d.bytes_slice(data)?)?)
+        }
+        let numerator = d.u64(data)?
+        let denominator = d.u64(data)?
+        let count = d.array(data)? ?? 0
+        let members: Vec<(address.Credential, u64)> = []
+        for _ in 0..count {
+            if d.array(data)? != .Some(2) { fail corrupt() }
+            let cold = credential_of(d.bytes_slice(data)?)?
+            members.push((cold, d.u64(data)?))
+        }
+        d.expect_end()?
+        Seated { dissolved, action, numerator, denominator, members }
+    } catch {
+        cbor.Error { .. } => fail corrupt(),
+        e => fail e,
+    }
+}
+
+priv fn decode_ledger(data: [u8]) -> Ledger fails { apitypes.Error } {
+    try {
+        let d = open(data, 2)?
+        let epoch = d.u64(data)?
+        let dormant = d.u64(data)?
+        d.expect_end()?
+        Ledger { epoch, dormant }
+    } catch {
+        cbor.Error { .. } => fail corrupt(),
+    }
+}
+
+/// The voting stake of the DRep in `epoch`; a record of an earlier epoch counts for nothing.
+priv fn stake_at(history: store.Store, drep: [u8], epoch: u64) -> u64 needs { store.Native } fails { apitypes.Error } {
+    let .Some(data) = read(history, DREP_STAKE, drep)? else { return 0 }
+    try {
+        let view = data.view_of()
+        let d = open(view, 2)?
+        let at = d.u64(view)?
+        let amount = d.u64(view)?
+        d.expect_end()?
+        if at == epoch { amount } else { 0 }
+    } catch {
+        cbor.Error { .. } => fail corrupt(),
+    }
+}

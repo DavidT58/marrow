@@ -10,6 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import transitions  # noqa: E402
+import byron  # noqa: E402
 import epoch  # noqa: E402
 import n2c  # noqa: E402
 import utxo  # noqa: E402
@@ -97,6 +98,14 @@ class Verdict(unittest.TestCase):
             (root / name).write_text(json.dumps({"format": epoch.FORMAT} | document))
         return transitions.compared(root) | {"utxo": {"equal": True}}
 
+    def test_byron_requires_both_the_stock_snapshot_and_the_independent_replay(self):
+        checked = {key: {"equal": True} for key in ("byron", "utxo")}
+        self.assertEqual(transitions.verdict(0, "Byron", checked, "")[0], "pass")
+        for key in checked:
+            self.assertEqual(transitions.verdict(0, "Byron", {key: checked[key]}, "")[0], "fail")
+            changed = checked | {key: {"equal": False}}
+            self.assertEqual(transitions.verdict(0, "Byron", changed, "")[0], "fail")
+
     def test_a_field_that_one_side_lacks_is_no_pass(self):
         full = {"epoch": 1, "pots": {"fees": 2}, "rows": {"accounts": []}}
         self.assertEqual(transitions.verdict(0, "Shelley", self.compared(full, full), "")[0], "pass")
@@ -114,6 +123,21 @@ class ByronLedger(unittest.TestCase):
         genesis = root / "genesis.json"
         genesis.write_text(json.dumps({"nonAvvmBalances": {ADDRESS: "100"}, "avvmDistr": {}}))
         return transitions.byron_ledger(root, 1, genesis, False)
+
+    def test_snapshot_requires_the_exact_point_and_recovers_all_four_words(self):
+        tip = {"era": "Byron", "slot": 55, "block": 3, "hash": "ab" * 32}
+        address = utxo.address_bytes(ADDRESS)
+        txid = bytes(range(32))
+        words = tuple(int.from_bytes(txid[i:i + 8], "little") for i in range(0, 32, 8))
+        state = [55, [1, bytes.fromhex(tip["hash"])], {(words, 3): [address, 99]}, [], []]
+        for fields in (3, 4):
+            history = [[[0] * fields, [[1, 3], state, []]]]
+            snapshot = n2c.encode([1, [history, []] + ([[]] if fields == 4 else [])])
+            self.assertEqual(byron.outputs(snapshot, tip),
+                             [(txid.hex(), 3, address.hex(), 99, "-", "-", "-")])
+            for bad in (dict(tip, slot=56), dict(tip, hash="cd" * 32), dict(tip, block=4)):
+                with self.assertRaisesRegex(utxo.Bad, "requested tip"):
+                    byron.outputs(snapshot, bad)
 
     def test_spends_and_creates_outputs(self):
         raw = utxo.address_bytes(ADDRESS)

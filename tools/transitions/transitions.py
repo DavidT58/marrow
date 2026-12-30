@@ -8,9 +8,9 @@ tools/reference/reference.py) and finds the first block of each era, Byron inclu
 switch is checked with the first chunks up to and including the chunk of that block: one
 check covers every switch in the chunk, and an era without a block of its own (simultaneous
 upgrades) is listed with the switch that skipped it. reference.py starts the stock node on
-these chunks and runs tests/replay.py --epoch. A Byron tip has no stock UTxO query: Marrow's
-outputs are then compared with the genesis balances and the Byron transactions of the
-chunks, applied here.
+these chunks and runs tests/replay.py --epoch. A Byron tip has no stock UTxO query.
+The check reads the stock snapshot and also constructs the expected outputs from
+the genesis balances and every transaction of the prefix.
 
 One record per check, with the compared point and fields, the result and the error, is kept
 under $MARROW_CACHE/transitions. A check with unchanged inputs (chunk files, Marrow and its
@@ -43,7 +43,7 @@ import utxo  # noqa: E402
 NAMES = {1: "Byron", **reference.ERA_NAMES}
 TOOLS = ("tools/transitions/transitions.py", "tests/replay.py", "tools/reference/reference.py",
          "tools/state/utxo.py", "tools/state/epoch.py", "tools/state/ledgerstate.py",
-         "tools/state/n2c.py")
+         "tools/state/n2c.py", "tools/state/byron.py", "fixtures/profiles/pins.py")
 # How cardano-cli refuses a query in an era: the comparison then stays partial.
 REFUSED = ("This query is not supported in the era", "Specified query era",
            "was applied to a ledger from a different era")
@@ -129,14 +129,12 @@ def byron_ledger(immutable, chunks, genesis, addresses_name_magic):
     return rows, transactions
 
 
-def byron(binary, profile, results):
-    """Inside the reference, after the tip comparison: the Byron outputs."""
+def byron(profile, results):
+    """Cross-check the Byron output comparison with an independent reading of the blocks."""
     immutable = Path(os.environ["REFERENCE_IMMUTABLE"])
     config = Path(os.environ["REFERENCE_CONFIG"])
     folder = config.parents[len(Path(profile["config"]["path"]).parts) - 1]
-    output = subprocess.run([binary, "replay", immutable, "--network", profile["name"], "--utxo"],
-                            cwd=ROOT, stdout=subprocess.PIPE, check=True, timeout=1200).stdout
-    headers, rows = utxo.from_canonical(output)
+    headers, rows = utxo.load(results / "marrow.tsv")
     marrow = json.loads(headers["replay"])
     expected, transactions = byron_ledger(immutable, len(list(immutable.glob("*.chunk"))),
                                           folder / profile["genesis"]["byron"]["path"],
@@ -161,7 +159,7 @@ def inside(binary, profile, results, timeout):
                              results, "--timeout", str(timeout)], cwd=ROOT).returncode
     if status or json.loads(ready.read_bytes())["tip"]["era"] != "Byron":
         return status
-    return byron(binary, profile, results)
+    return byron(profile, results)
 
 
 def compared(results):
@@ -195,9 +193,8 @@ def verdict(status, era, found, log):
     """pass, partial (all compared parts equal, a part cannot be compared) or fail, and what
     is missing."""
     if era == "Byron":
-        if status == 0 and found.get("byron", {}).get("equal"):
-            return "partial", ["stock UTxO and epoch state: cardano-cli has no Byron query; "
-                               "outputs compared with the genesis balances and Byron blocks"]
+        if status == 0 and found.get("byron", {}).get("equal") and found.get("utxo", {}).get("equal"):
+            return "pass", []
         return "fail", []
     equal = found.get("utxo", {}).get("equal")
     state = found.get("epoch", {})

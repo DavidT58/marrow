@@ -50,29 +50,27 @@ def exercise(binary, work, epoch, timeout, persist, pinned, governance):
     assert first['height'] == 1 and first['tip']['block'] == 0, first
     state = work / 'marrow.tsv'
     report = work / 'marrow-epoch.json'
-    if ref['tip']['era'].lower() == 'byron':
-        result = json.loads(run(binary, *args, timeout=timeout))
-    else:
-        extra = ['--epoch-detail'] if epoch else []
-        with state.open('wb') as stream:
-            subprocess.run([binary, *args, '--utxo', *extra], stdout=stream, timeout=timeout, check=True)
-        count = total = 0
-        result = None
-        digest = hashlib.blake2b(digest_size=32) if point else None
-        with state.open('rb') as stream:
-            for line in stream:
-                if line.startswith(b'# replay '):
-                    result = json.loads(line.removeprefix(b'# replay '))
-                elif line.startswith(b'# epoch '):
-                    report.write_bytes(line.removeprefix(b'# epoch '))
-                elif not line.startswith(b'#'):
-                    if digest:
-                        digest.update(line)
-                    count += 1
-                    total += int(line.split(b'\t', 4)[3])
-        assert result and count == result['utxo'] and total == result['coin'], result
-        if point:
-            check_anchor(point, result, digest.hexdigest())
+    byron_tip = ref['tip']['era'].lower() == 'byron'
+    extra = ['--epoch-detail'] if epoch and not byron_tip else []
+    with state.open('wb') as stream:
+        subprocess.run([binary, *args, '--utxo', *extra], stdout=stream, timeout=timeout, check=True)
+    count = total = 0
+    result = None
+    digest = hashlib.blake2b(digest_size=32) if point else None
+    with state.open('rb') as stream:
+        for line in stream:
+            if line.startswith(b'# replay '):
+                result = json.loads(line.removeprefix(b'# replay '))
+            elif line.startswith(b'# epoch '):
+                report.write_bytes(line.removeprefix(b'# epoch '))
+            elif not line.startswith(b'#'):
+                if digest:
+                    digest.update(line)
+                count += 1
+                total += int(line.split(b'\t', 4)[3])
+    assert result and count == result['utxo'] and total == result['coin'], result
+    if point:
+        check_anchor(point, result, digest.hexdigest())
     assert result['state'] == 'replayed' and result['network'] == ref['profile'], result
     assert result['tip'] == {key: ref['tip'][key] for key in ('slot', 'hash', 'block')}, result
     assert result['era'].lower() == ref['tip']['era'].lower(), (result, ref['tip'])
@@ -91,14 +89,17 @@ def exercise(binary, work, epoch, timeout, persist, pinned, governance):
         assert p.returncode == 1 and 'continues past' in p.stderr and not p.stdout, p
         again = json.loads(run(binary, *args, timeout=timeout))
         assert again == result, (again, result)
-    if result['era'] == 'Byron':
-        return  # cardano-cli cannot query a Byron UTxO set
     oracle = [sys.executable, 'tools/state/utxo.py']
     expected = work / 'stock.tsv'
-    controls = [] if ref['profile'].startswith('vector-') else ['--no-controls']
-    subprocess.run([*oracle, 'dump', '--out', expected, '--timeout', str(timeout), *controls], check=True)
+    if byron_tip:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools/state'))
+        import byron
+        byron.dump(expected, timeout)
+    else:
+        controls = [] if ref['profile'].startswith('vector-') else ['--no-controls']
+        subprocess.run([*oracle, 'dump', '--out', expected, '--timeout', str(timeout), *controls], check=True)
     subprocess.run([*oracle, 'compare', expected, state], check=True)
-    if epoch:
+    if epoch and not byron_tip:
         oracle = [sys.executable, 'tools/state/epoch.py']
         stock = work / 'stock-epoch.json'
         subprocess.run([*oracle, 'dump', '--detail', '--utxo', expected, '--out', stock,

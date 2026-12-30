@@ -1,0 +1,189 @@
+// cardano-node 10.1.4 with node-to-client versions 9 to 15, and 16 and 18 for comparison, on a
+// Prime testnet: fixtures/legacyversions, written by its capture.py. A Marrow handshake server set
+// up as the node must answer each proposal as the node did, and Marrow's own proposal for a
+// version must be the recorded one. A LocalStateQuery session of `acquire`, with the state that
+// the node shows at version 18, must send each reply byte for byte and end where the node closed
+// the connection. Of the monitor and submit sessions only the handshake is checked: Marrow has no
+// LocalTxMonitor or LocalTxSubmission before version 16.
+namespace offercheck
+
+priv const LEGACY_SCHEMA: str = "marrow-legacyversions/1"
+
+/// A client message and what the node did: its reply, nothing, or closing the connection.
+@derive(std.Json)
+priv struct Turn {
+    priv protocol: u16
+    priv send: str
+    priv receive: Option<str>
+    priv closed: Option<bool>
+}
+
+/// One connection.
+@derive(std.Json)
+priv struct Recorded {
+    priv name: str
+    priv version: u16
+    priv exchanges: Vec<Turn>
+}
+
+@derive(std.Json)
+priv struct Legacy {
+    priv schema: str
+    priv network_magic: u32
+    priv sessions: Vec<Recorded>
+}
+
+/// What the replay matched.
+@derive(Show)
+pub struct Replayed {
+    /// The versions with query sessions.
+    pub versions: Vec<u16>
+    pub replies: u64
+    pub closes: u64
+}
+
+/// Replays the text of a recording of fixtures/legacyversions against the Marrow codecs and
+/// sessions, and fails on the first disagreement.
+pub fn replay(text: str) -> Replayed
+    fails {
+        Mismatch, std.json.Bad, std.Malformed, cbor.Error, handshake.Error, localquery.Error, acquire.Error
+    } {
+    let legacy = std.json.decode<Legacy>(text)?
+    need(legacy.schema == LEGACY_SCHEMA, "legacyversions", "another fixture schema")?
+    let stock = node_of(legacy)?
+    let view = tip_of(legacy)?
+    let done = Replayed { versions: [], replies: 0, closes: 0 }
+    for session in legacy.sessions {
+        let at = "${session.name} ${session.version}"
+        check_hello(stock, session, at)?
+        // Node 10.1.4 has no eighth era; Marrow answers about Dijkstra from version 16 on.
+        if session.name == "lsq-start-dijkstra" && session.version >= 16 { continue }
+        if session.name.starts_with("lsq") { replay_queries(view, session, mut done, at)? }
+    }
+    done
+}
+
+/// The node's versions, from the table that it sent to a query.
+priv fn node_of(legacy: Legacy) -> Stock fails { Mismatch, cbor.Error, std.Malformed } {
+    for session in legacy.sessions {
+        if session.name != "handshake-query" { continue }
+        let .Some(text) = session.exchanges[0].receive else { break }
+        let reply = std.enc.hex_decode_vec(text)?
+        let locals = table_numbers(reply.view_of())?
+        return Stock { magic: legacy.network_magic, peers: [], locals, initiator_only: false, sharing: false }
+    }
+    fail Mismatch { at: "legacyversions", why: "no version query" }
+}
+
+/// The state at the tip, as the node answers it at version 18.
+priv fn tip_of(legacy: Legacy) -> localquery.View
+    fails { Mismatch, std.Malformed, cbor.Error, localquery.Error } {
+    let version = localquery.Version.new(18)?
+    let start: Option<localquery.SystemStart> = .None
+    let point: Option<wire.Point> = .None
+    let number: u64 = 0
+    let era: Option<localquery.Era> = .None
+    let history: Vec<localquery.EraSummary> = []
+    for session in legacy.sessions {
+        if session.name != "lsq" || session.version != 18 { continue }
+        for turn in session.exchanges {
+            if turn.protocol != 7 { continue }
+            let sent = std.enc.hex_decode_vec(turn.send)?
+            let .Query { query: item } = localquery.Request.decode(sent.view_of())? else { continue }
+            let query = localquery.Query.decode(item, version)?
+            let .Some(text) = turn.receive else { continue }
+            let got = std.enc.hex_decode_vec(text)?
+            let .Result { result } = localquery.Reply.decode(got.view_of())? else { continue }
+            match move localquery.Answer.decode(query, version, result)? {
+                .SystemStart { start: found } => start = .Some(found),
+                .ChainPoint { point: found } => point = .Some(found),
+                .ChainBlockNo { number: found } => number = found ?? 0,
+                .CurrentEra { era: found } => era = .Some(found),
+                .EraHistory { eras } => history = eras,
+                _ => {},
+            }
+        }
+    }
+    let .Some(system_start) = start else { fail Mismatch { at: "legacyversions", why: "no system start" } }
+    let .Some(at) = point else { fail Mismatch { at: "legacyversions", why: "no chain point" } }
+    let .Some(current) = era else { fail Mismatch { at: "legacyversions", why: "no current era" } }
+    localquery.View { system_start, tip: wire.Tip { point: at, number }, era: current, history }
+}
+
+/// The handshake that starts each connection.
+priv fn check_hello(stock: Stock, session: Recorded, at: str)
+    fails { Mismatch, std.Malformed, cbor.Error, handshake.Error } {
+    let hello = session.exchanges[0]
+    need(hello.protocol == 0, at, "no handshake")?
+    let proposal = std.enc.hex_decode_vec(hello.send)?
+    let .Some(text) = hello.receive else { fail Mismatch { at: at.clone(), why: "no handshake reply" } }
+    let reply = std.enc.hex_decode_vec(text)?
+    check_server(stock, true, proposal.view_of(), reply.view_of(), at)?
+    if !session.name.starts_with("handshake") {
+        // These sessions propose one version, as Marrow does.
+        let client = handshake.Offer.local([session.version], stock.magic)?
+        same(client.propose(false).view_of(), proposal.view_of(), at, "another proposal")?
+        need(client.verify(false, reply.view_of())? is .Accepted { .. }, at, "not accepted")?
+    }
+}
+
+/// The LocalStateQuery messages of one connection through an `acquire` session.
+priv fn replay_queries(view: localquery.View, session: Recorded, mut done: Replayed, at: str)
+    fails { Mismatch, std.Malformed, cbor.Error, localquery.Error, acquire.Error } {
+    let version = localquery.Version.new(session.version)?
+    let server: acquire.Server<u64> = acquire.Server.new(version, acquire.Limits {})
+    if !done.versions.contains(session.version) { done.versions.push(session.version) }
+    for i in 1..session.exchanges.len() {
+        let turn = session.exchanges[i]
+        need(turn.protocol == 7, at, "another mini-protocol")?
+        let message = std.enc.hex_decode_vec(turn.send)?
+        let out = cbor.Encoder.new()
+        if turn.closed == .Some(true) {
+            let answered = try {
+                let _ = server.receive(message.view_of(), mut out)?
+                true
+            } catch {
+                cbor.Error { at: offset, fault } => fail cbor.Error { at: offset, fault },
+                localquery.Error.Unsupported => false,
+                e => fail e,
+            }
+            need(!answered && i + 1 == session.exchanges.len(), at, "Marrow goes on where the node closed")?
+            done.closes += 1
+            break
+        }
+        take(mut server, view, message.view_of(), turn, mut out, at)?
+        if turn.receive is .Some(text) {
+            same(out.view_of(), std.enc.hex_decode_vec(text)?.view_of(), at, "another reply")?
+            done.replies += 1
+        } else {
+            need(out.is_empty(), at, "a reply where the node sends none")?
+        }
+    }
+}
+
+/// One client message. A ledger request gets the result of the node's reply: the wrapper of one
+/// result is three bytes.
+priv fn take(
+    mut server: acquire.Server<u64>, view: localquery.View, message: [u8], turn: Turn, mut out: cbor.Encoder, at: str,
+) fails { Mismatch, std.Malformed, cbor.Error, localquery.Error, acquire.Error } {
+    match move server.receive(message, mut out)? {
+        .Reply | .Done | .Release { .. } => {},
+        .Select { target, .. } => match target {
+            .SpecificPoint { point } => server.unavailable(acquire.failure(point, view.tip.point), mut out)?,
+            .VolatileTip | .ImmutableTip => {
+                let state = localquery.View {
+                    system_start: view.system_start, tip: view.tip, era: view.era, history: view.history.clone(),
+                }
+                need(server.acquired(move state, 0, mut out) is .None, at, "not acquired")?
+            },
+        },
+        .Ledger { .. } => {
+            let .Some(text) = turn.receive else { fail Mismatch { at: at.clone(), why: "no ledger reply" } }
+            let reply = std.enc.hex_decode_vec(text)?
+            need(reply.len() > 3 && reply.view_of()[..3].eq(b"\x82\x04\x81"), at, "no result of the current era")?
+            server.answer(reply.view_of()[3..], mut out)?
+        },
+        // The recordings have no LedgerConfig query of a version that has it.
+        .Config => fail Mismatch { at: at.clone(), why: "a ledger configuration query" },
+    }
+}

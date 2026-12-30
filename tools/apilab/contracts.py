@@ -81,6 +81,9 @@ CORRECTIONS = (
     "Blockfrost: backend-ryo 97ed267 returns the standard 404 for a DRep without an anchor "
     "and for a proposal without a fetched document on the legacy metadata route "
     "(src/routes/governance/{dreps/drep-id,proposals/tx-hash/cert-index}/metadata.ts)",
+    "ogmios.json ScriptExecutionFailure: the data items of a 3010 omit code 3004, which the pinned "
+    "server sends for a redeemer whose script context the ledger cannot build, such as for a spent "
+    "input (server/src/Ogmios/Data/Json/Ledger/ScriptFailure.hs, ContextError)",
 )
 OGMIOS_GROUPS = {"findIntersection": "chain-sync", "nextBlock": "chain-sync",
                  "submitTransaction": "transactions", "evaluateTransaction": "transactions",
@@ -465,6 +468,10 @@ class Ogmios:
         for role in ("issuer", "delegate"):
             certificate[role]["properties"]["verificationKey"] = {
                 "$ref": "cardano.json#/definitions/ExtendedVerificationKey"}
+        # The data items of a 3010 also carry the 3004 of EvaluateTransactionFailure.
+        evaluation = ogmios["definitions"]["EvaluateTransactionFailure"]["oneOf"]
+        ogmios["definitions"]["ScriptExecutionFailure"]["oneOf"].append(next(
+            b for b in evaluation if b.get("properties", {}).get("code", {}).get("enum") == [3004]))
         ogmios["properties"]["QueryNetworkInvalidGenesis"]["required"] = [
             "jsonrpc", "method", "error"]
         genesis = ogmios["properties"]["QueryNetworkGenesisConfigurationResponse"]["properties"]

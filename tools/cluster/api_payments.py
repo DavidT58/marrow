@@ -14,19 +14,27 @@ CLI builds and signs every transaction; each one goes to Marrow through its own 
 3. While the producer does not forge, the CLI builds two payments that mint a token with a
    Plutus V2 script, and a double spend of the first one's input. Each evaluation (Ogmios over
    HTTP and WebSocket; Blockfrost evaluate, version 5 and 6, and evaluate/utxos) gives the
-   CLI's execution units. Ogmios submits the first payment, Blockfrost the second, while an
-   acquireMempool waits for it. Ogmios's mempool snapshots (hasTransaction, nextTransaction,
-   sizeOfMempool) and /mempool hold exactly them; both APIs refuse a duplicate and the double
-   spend.
+   CLI's execution units. So do evaluateTransaction and evaluate/utxos (version 5 and 6) with
+   the outputs of the first payment's inputs, which the CLI reads from the control, as
+   additional UTxO; a given output that differs from the chain's is refused as overlapping.
+   Ogmios submits the first payment, Blockfrost the second, while an acquireMempool waits for
+   it. Ogmios's mempool snapshots (hasTransaction, nextTransaction, sizeOfMempool) and
+   /mempool hold exactly them; both APIs refuse a duplicate and the double spend.
 4. The producer forges: the payments leave the mempool, Marrow and the control hold them in a
    block, and Blockfrost, Ogmios and the CLI give the same transactions, outputs and redeemer
-   budgets. Both APIs then refuse the duplicates and the spend of the spent input.
+   budgets. Both APIs then refuse the duplicates and the spend of the spent input. Like the
+   CLI, no evaluation of the included first payment resolves its spent input; given that
+   output as additional UTxO, each evaluation and the CLI give the same units again.
+
+The pinned contracts of tools/apilab/contracts.py (`contracts.py fetch` once) judge the
+answers to the evaluations with additional UTxO.
 
 --samples DIR writes the Ogmios HTTP submitTransaction and evaluateTransaction calls and the
 Blockfrost POST /tx/submit, evaluations and pending GET /mempool/{hash}, each with its raw
-answer, as a capture folder of tools/apilab/sample.py: contracts.py check DIR/samples.jsonl.
-DIR must not exist. A request holds only the lab's signed transaction (request_text is base16
-for the bytes of /tx/submit): no header and no key.
+answer, as a capture folder of tools/apilab/sample.py:
+contracts.py check DIR/samples.jsonl --cases DIR/cases.json. DIR must not exist. A request holds
+only the lab's signed transaction (request_text is base16 for the bytes of /tx/submit) and, as
+additional UTxO, outputs of the lab: no header and no key.
 
 stdout: one JSON report. Exit status: 0 all checks pass, 1 a check fails, 2 inconclusive (the
 producer did not take a forging switch), 125 the harness fails.
@@ -218,6 +226,26 @@ def body_of(cbor):
     return peers.decode(bytes.fromhex(cbor))[0][0]
 
 
+def ogmios_output(ref, entry):
+    """The `additionalUtxo` entry of Ogmios 7 for the output `entry` of `query utxo
+    --output-json`, one without datum or script."""
+    value = dict(entry["value"])
+    return {**clients_flow.output_reference(ref), "address": entry["address"],
+            "value": {"ada": {"lovelace": value.pop("lovelace")}, **value}}
+
+
+def blockfrost_output(ref, entry):
+    """The [TxIn, TxOut] pair of Blockfrost's `additionalUtxoSet` for the output `entry` of
+    `query utxo --output-json`, one without datum or script."""
+    txid, index = ref.split("#")
+    value = dict(entry["value"])
+    coins = value.pop("lovelace")
+    assets = {f"{policy}.{name}" if name else policy: quantity
+              for policy, held in value.items() for name, quantity in held.items()}
+    return [{"txId": txid, "index": int(index)},
+            {"address": entry["address"], "value": {"coins": coins, "assets": assets}}]
+
+
 def listeners(port):
     """The local addresses, as /proc/net/tcp writes them, that listen on `port`."""
     found = []
@@ -228,6 +256,19 @@ def listeners(port):
             if fields[3] == "0A" and int(number, 16) == port:
                 found.append(address)
     return found
+
+
+class Exchanges:
+    """What ogmios_post and blockfrost record, for the contracts and, with `samples` of
+    --samples, for the capture folder too."""
+
+    def __init__(self, samples):
+        self.samples, self.records = samples, []
+
+    def record(self, sample):
+        self.records.append(sample)
+        if self.samples is not None:
+            self.samples.record(sample)
 
 
 class Session(ogmios.Session):
@@ -259,7 +300,8 @@ class Payments(clients_flow.Flow):
     """One stock producer, Marrow with its built-in APIs and a stock control node."""
 
     not_covered = ["a chain switch: clients_flow.py and tools/forkproof",
-                   "a failing script, a spend from a script, reference inputs, additional UTxO",
+                   "a failing script, a spend from a script, reference inputs",
+                   "additional UTxO with assets, datums or scripts",
                    "mempool capacity and eviction, the other reads: tests/builtin_api.py"]
     samples = None  # sample.Observations of the calls, with --samples
 
@@ -295,6 +337,8 @@ class Payments(clients_flow.Flow):
         self.stock_node("control", CONTROL_PORT, [4201])
 
     def drive(self):
+        self.pinned = contracts.load(contracts.cache_root(None), contracts.load_pins())
+        self.unfit = []  # what self.pinned finds wrong in answers with additional UTxO
         self.prepare_keys()
         self.warm_up()
         self.apis_ready()
@@ -471,6 +515,117 @@ class Payments(clients_flow.Flow):
                        status == 200 and budgets(reply, version) == wanted, [status, reply])
         self.results["transactions"][label]["evaluation"] = answers["Ogmios HTTP"][1].get("result")
 
+    # Additional UTxO
+
+    def evaluate_given(self, label, tx, given):
+        """{name: (status, reply, version)} of Ogmios's evaluateTransaction over HTTP and
+        WebSocket and of Blockfrost's evaluate/utxos, version 5 and 6, each of `tx` with the
+        outputs `given`, {"txid#index": entry of `query utxo --output-json`}, as additional UTxO.
+        The pinned contracts judge every answer."""
+        params = {"transaction": {"cbor": tx["cbor"]}}
+        if given:
+            params["additionalUtxo"] = [ogmios_output(*item) for item in given.items()]
+        body = json.dumps({"cbor": tx["cbor"], "additionalUtxoSet": [
+            blockfrost_output(*item) for item in given.items()]}).encode()
+        kept = Exchanges(self.samples)
+        answers = {"Ogmios HTTP": (*ogmios_post("evaluateTransaction", params, samples=kept), 6)}
+        with Session() as session:
+            answers["Ogmios WebSocket"] = (200, session.call("evaluateTransaction", params), 6)
+        for version in (5, 6):
+            answers[f"Blockfrost evaluate/utxos, version {version}"] = (*blockfrost(
+                f"/utils/txs/evaluate/utxos?version={version}", body, "application/json",
+                samples=kept), version)
+        self.unfit += contracts.check(*self.pinned, [
+            (f"{label}: {sample['api']} HTTP", sample, []) for sample in kept.records])["findings"]
+        for name in ("Ogmios WebSocket", "Blockfrost evaluate/utxos, version 6"):
+            # A WebSocket reply and the JSON-RPC reply in Blockfrost's version 6 answer.
+            self.unfit += [(f"{label}: {name}", problem) for problem in self.pinned[0]
+                           .response_problems(answers[name][1], "evaluateTransaction")[2]]
+        self.results.setdefault("additional_utxo", {})[label] = {
+            name: reply for name, (_, reply, _) in answers.items()}
+        return answers
+
+    def given_units(self, label, tx, given):
+        """With `given` as additional UTxO, every evaluation gives the execution units that the
+        stock CLI computed."""
+        wanted = {"mint:0": (tx["units"][0]["memory"], tx["units"][0]["steps"])}
+        for name, (status, reply, version) in self.evaluate_given(label, tx, given).items():
+            self.check(f"{label}: {name} gives the stock CLI's execution units",
+                       status == 200 and budgets(reply, version) == wanted, [status, reply])
+
+    def given_overlap(self, tx, ref, entry):
+        """A given output that differs from the chain's output of its reference is refused."""
+        label = f"{tx['name']} with a given output that differs from the chain's"
+        value = {**entry["value"], "lovelace": entry["value"]["lovelace"] - 1}
+        reference = clients_flow.output_reference(ref)
+        version5 = {"EvaluationFailure": {"AdditionalUtxoOverlap": [
+            {"txId": reference["transaction"]["id"], "index": reference["index"]}]}}
+        answers = self.evaluate_given(label, tx, {ref: {**entry, "value": value}})
+        for name, (status, reply, version) in answers.items():
+            if version == 5:
+                refused = shaped(lambda: reply["result"] == version5)
+            else:
+                refused = error_code(reply) == 3002 and shaped(lambda: reply["error"]["data"] == {
+                    "overlappingOutputReferences": [reference]})
+            self.check(f"{label}: {name} refuses it as overlapping the chain",
+                       refused and status == (400 if name == "Ogmios HTTP" else 200),
+                       [status, reply])
+
+    def script_costs(self, tx, *context):
+        """The stock CLI's calculate-plutus-script-cost of `tx`; `context` is "online" or
+        "offline" and its options."""
+        return self.cli("conway", "transaction", "calculate-plutus-script-cost", *context,
+                        "--tx-file", self.folder / f"{tx['name']}.signed")
+
+    def spent_unresolved(self, tx, ref, collateral):
+        """The spent input `ref` of the included `tx` resolves for neither the stock CLI nor a
+        built-in evaluation without additional UTxO; they name it, not the `collateral`."""
+        label = f"the included {tx['name']}"
+        txid, index = ref.split("#")
+        try:
+            refusal = self.script_costs(tx, "online", "--testnet-magic", self.args.magic,
+                                        "--socket-path", self.socket("control"))
+        except cluster.Failure as error:
+            refusal = str(error)
+        self.check(f"{label}: the stock CLI cannot evaluate it: its spent input is unknown",
+                   "TranslationLogicMissingInput" in refusal and txid in refusal
+                   and f"unTxIx = {index}}}" in refusal, refusal[-600:])
+
+        def names(reason):
+            return ref in reason and collateral not in reason
+
+        mint = {"index": 0, "purpose": "mint"}
+        for name, (status, reply, version) in self.evaluate_given(label, tx, {}).items():
+            if version == 5:  # Ogmios 5 has no per-script failure for a context it cannot build
+                unresolved = shaped(
+                    lambda: list(reply["result"]) == ["EvaluationFailure"]
+                    and list(reply["result"]["EvaluationFailure"])
+                    == ["CannotCreateEvaluationContext"]
+                    and names(reply["result"]["EvaluationFailure"]
+                              ["CannotCreateEvaluationContext"]["reason"]))
+            else:
+                unresolved = error_code(reply) == 3010 and shaped(lambda: [
+                    (failure["validator"], failure["error"]["code"],
+                     names(failure["error"]["data"]["reason"]))
+                    for failure in reply["error"]["data"]] == [(mint, 3004, True)])
+            self.check(f"{label}: {name} cannot resolve its spent input, and names it",
+                       unresolved and status == (400 if name == "Ogmios HTTP" else 200),
+                       [status, reply])
+
+    def offline_units(self, tx, outputs):
+        """The stock CLI, given the outputs in the file `outputs`, computes the same units off
+        line for the included `tx`."""
+        protocol, history = self.folder / "protocol.json", self.folder / "era-history.json"
+        for query, out in (("protocol-parameters", protocol), ("era-history", history)):
+            self.cli("conway", "query", query, "--testnet-magic", self.args.magic,
+                     "--socket-path", self.socket("control"), "--out-file", out)
+        costs = json.loads(self.script_costs(
+            tx, "offline", "--start-time-posix", self.start, "--era-history-file", history,
+            "--utxo-file", outputs, "--protocol-params-file", protocol))
+        self.check(f"the included {tx['name']}: the stock CLI, given its inputs' outputs, computes "
+                   "the same units off line",
+                   shaped(lambda: [cost["executionUnits"] for cost in costs] == tx["units"]), costs)
+
     # The mempool
 
     def snapshot(self, session):
@@ -565,6 +720,16 @@ class Payments(clients_flow.Flow):
                                       [self.wallet_key])
                 self.evaluate(first["name"], first)
                 self.evaluate(second["name"], second)
+                inputs_file = self.folder / "first-inputs.json"  # before the chain spends them
+                inputs_file.write_text(self.cli(
+                    "conway", "query", "utxo", "--tx-in", first_input, "--tx-in", collateral,
+                    "--output-json", "--testnet-magic", self.args.magic,
+                    "--socket-path", self.socket("control")))
+                inputs = json.loads(inputs_file.read_bytes())
+                self.require("the stock CLI gives the outputs of the first payment's inputs",
+                             set(inputs) == {first_input, collateral}, sorted(inputs))
+                self.given_units(f"{first['name']} with its inputs' outputs given", first, inputs)
+                self.given_overlap(first, first_input, inputs[first_input])
 
                 reply = session.call("hasTransaction", {"id": first["id"]})
                 self.check("Ogmios refuses a mempool query before acquireMempool (4000)",
@@ -631,6 +796,12 @@ class Payments(clients_flow.Flow):
                        self.current("/mempool") == (200, [])
                        and all(self.current(f"/mempool/{tx['id']}")[0] == 404
                                for tx in (first, second)))
+            self.spent_unresolved(first, first_input, collateral)
+            self.given_units(f"the included {first['name']} with its spent output given", first,
+                             {first_input: inputs[first_input]})
+            self.offline_units(first, inputs_file)
+        self.check("every answer with additional UTxO fits the pinned Ogmios v7.0.0 and openapi "
+                   "v0.1.93 contracts", not self.unfit, self.unfit[:3])
         held = [sum(b["txs"].count(tx["id"]) for b in self.chain("control"))
                 for tx in (fund, first, second, double)]
         self.check("the control's chain holds each payment once and the double spend never",

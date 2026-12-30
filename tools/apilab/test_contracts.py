@@ -256,6 +256,28 @@ class Answers(unittest.TestCase):
         self.assertEqual(kinds(report), [
             ("1", "value", f"$.result.genesisDelegations.{pool}.issuer.verificationKey")])
 
+    def test_a_3010_carries_the_3004_of_a_context_that_cannot_be_built(self):
+        # What stock Ogmios v7.0.0 answers for a mint of a private chain whose input is spent.
+        failure = {"code": 3004,
+                   "message": "Unable to create the evaluation context from the given transaction.",
+                   "data": {"reason": "Unknown transaction input (missing from UTxO set): "
+                            "be8a6d1109f2f90b6b35912a01034101457c28d77720fda8f0550d18e103ce8f#0"}}
+        method = "evaluateTransaction"
+        request = rpc(method, 1, params={"transaction": {"cbor": "84a0"}})
+
+        def sample(redeemer_error):
+            error = {"code": 3010,
+                     "message": "Some scripts of the transactions terminated with error(s).",
+                     "data": [{"validator": {"index": 0, "purpose": "mint"},
+                               "error": redeemer_error}]}
+            return {"api": "ogmios", "request": request, "status": 400,
+                    "response": reply(method, 1, error=error)}
+
+        report = run([sample(failure), sample(failure | {"code": 3005}),
+                      sample(failure | {"data": {"reason": 0}})])
+        self.assertEqual(kinds(report), [("1", "value", "$.error.data[0].error.code"),
+                                         ("2", "type", "$.error.data[0].error.data.reason")])
+
     def test_a_changed_vector_is_found(self):
         tree = contracts.source_folder(CACHE, PINS, "ogmios") / "server/test/vectors"
         tip = json.loads((tree / "QueryLedgerStateTip/000.json").read_bytes())

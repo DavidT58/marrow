@@ -1,0 +1,138 @@
+// The check of one recorded profile.
+namespace offercheck
+
+/// What one recording shows.
+@derive(Show)
+pub struct Summary {
+    /// Node-to-node versions of the stock table.
+    pub peers: Vec<u64>
+    /// Node-to-client versions of the stock table, without bit 15.
+    pub locals: Vec<u64>
+    /// Node-to-node versions that only ExperimentalProtocolsEnabled adds.
+    pub experimental: Vec<u64>
+    /// The version that the node chooses from all Marrow versions.
+    pub chosen_peer: u64
+    pub chosen_local: u64
+    /// The node closes the whole connection after the MsgDone of one mini-protocol.
+    pub done_closes: bool
+}
+
+/// Checks a whole recording (the text of `fixtures/offers/<profile>.json`) against the Marrow
+/// codecs and fails on the first disagreement.
+pub fn check(text: str) -> Summary needs { headers.Native }
+    fails {
+        Mismatch, std.json.Bad, std.Malformed, cbor.Error, handshake.Error, exchange.Error, txwire.Error,
+        localquery.Error, localtx.Error, eras.Error, headers.NativeFault
+    } {
+    let fixture = std.json.decode<Fixture>(text)?
+    need(fixture.schema == SCHEMA, fixture.profile, "another fixture schema")?
+    let stock = stock_of(fixture)?
+    let chain = Chain {
+        epoch_slots: fixture.genesis.byron_k * 10,
+        genesis: std.enc.hex_decode_vec(fixture.genesis.byron_hash)?,
+    }
+
+    // The chain as every node-to-node version served it.
+    let served: Vec<Served> = []
+    for conn in fixture.connections {
+        if conn.side == "node-to-node" && conn.name.starts_with("version-") {
+            let at = "${fixture.profile} ${conn.side} ${conn.name}"
+            served.push(check_peer(chain, conn, at)?)
+        }
+    }
+    need(!served.is_empty(), fixture.profile, "no node-to-node session")?
+    for other in served {
+        need(other.tip == served[0].tip && other.block == served[0].block, fixture.profile, "two chains")?
+    }
+    let view = view_of_genesis(fixture.genesis, served[0].tip)?
+
+    let experimental: Vec<u64> = []
+    let closes: Vec<bool> = []
+    for conn in fixture.connections {
+        let at = "${fixture.profile} ${conn.side} ${conn.name}"
+        let local = conn.side == "node-to-client"
+        need(local || conn.side == "node-to-node", at, "an unknown side")?
+        expect_protocol(conn, 0, 0, at)?
+        let proposal = sent(conn, 0, 0, at)?
+        let reply: Vec<u8> = []
+        if conn.exchanges[0].receive is .Some(_) { reply = received(conn, 0, 0, at)? }
+
+        if conn.name.starts_with("experimental-") && conn.name != "experimental-version" {
+            check_experimental(stock, conn, local, proposal.view_of(), reply.view_of(), mut experimental, at)?
+            continue
+        }
+        check_server(stock, local, proposal.view_of(), reply.view_of(), at)?
+        if !reply.is_empty() { check_client(stock, conn, local, proposal.view_of(), reply.view_of(), at)? }
+
+        if conn.name == "done" {
+            check_done(conn, local, at)?
+            closes.push(conn.end == "closed")
+        } else if conn.name == "tx-submission" {
+            check_submission(conn, at)?
+        } else if conn.name.starts_with("measures-") || conn.name.starts_with("ledger-config-") {
+            let .Some(number) = conn.version else { fail Mismatch { at, why: "no version" } }
+            check_gated(conn, number, at)?
+        } else if conn.name.starts_with("version-") {
+            let .Some(number) = conn.version else { fail Mismatch { at, why: "no version" } }
+            if local { check_local(chain, conn, number, served[0], view, at)? }
+        } else {
+            need(conn.exchanges.len() == 1, at, "exchanges that the check does not know")?
+        }
+    }
+
+    // Every version of the tables has a session of its own.
+    for number in stock.peers { expect_session(fixture, "node-to-node", number)? }
+    for number in stock.locals { expect_session(fixture, "node-to-client", number)? }
+    need(closes.len() == 2 && closes[0] == closes[1], fixture.profile, "MsgDone ends two sides differently")?
+
+    let peers = known(stock.peers.view_of(), false)
+    let locals = known(stock.locals.view_of(), true)
+    let (chosen_peer, chosen_local) = (peers[peers.len() - 1].to_u64(), locals[locals.len() - 1].to_u64())
+    let done_closes = closes[0]
+    Summary {
+        peers: stock.peers.clone(), locals: stock.locals.clone(), experimental, chosen_peer, chosen_local,
+        done_closes,
+    }
+}
+
+priv fn expect_session(fixture: Fixture, side: str, number: u64) fails { Mismatch } {
+    let name = "version-$number"
+    for conn in fixture.connections {
+        if conn.side == side && conn.name == name { return }
+    }
+    fail Mismatch { at: "${fixture.profile} $side", why: "version $number has no session" }
+}
+
+/// The tables and acceptances that ExperimentalProtocolsEnabled adds. Marrow skips the unknown
+/// versions of a table and does not accept a version that it never proposed.
+priv fn check_experimental(
+    stock: Stock, conn: Connection, local: bool, proposal: [u8], reply: [u8], mut added: Vec<u64>, at: str,
+) fails { Mismatch, cbor.Error, handshake.Error, exchange.Error, std.Malformed } {
+    if conn.name == "experimental-query" {
+        check_client(stock, conn, local, proposal, reply, at)?
+        if !local {
+            for number in table_numbers(reply)? {
+                if !stock.peers.contains(number) { added.push(number) }
+            }
+        }
+        need(conn.exchanges.len() == 1, at, "exchanges that the check does not know")?
+        return
+    }
+    // experimental-N: the node accepts version N, for which Marrow has no codec.
+    let .Some(number) = conn.version else { fail Mismatch { at: at.clone(), why: "no version" } }
+    check_server(stock, local, proposal, reply, at)?
+    let full = if local {
+        handshake.Offer.local([16, 17, 18, 19, 20, 21, 22, 23], stock.magic)?
+    } else {
+        handshake.Offer.peer([14, 15], stock.magic, true)?
+    }
+    let read: Option<handshake.Reply> = try full.verify(false, reply)
+    need(read is .None, at, "Marrow accepts a version that it did not propose")?
+    if !local {
+        let ping: exchange.KeepAlive.Request = .Ping { cookie: 0x1234 }
+        let pong = received(conn, 1, 8, at)?
+        let response = exchange.KeepAlive.Reply.decode(pong.view_of())?
+        let _ = exchange.KeepAlive.new().request(ping)?.reply(response)?
+        need(number > 15, at, "a released version")?
+    }
+}

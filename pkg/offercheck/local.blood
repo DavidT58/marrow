@@ -1,0 +1,255 @@
+// The mini-protocols of a node-to-client session at the origin. The answers that need no ledger
+// are compared with what the Marrow view builds from the genesis parameters and the tip, so the
+// check agrees with the node only if Marrow's era history and query encodings do.
+namespace offercheck
+
+priv fn bound(b: eras.Bound) -> localquery.Bound { localquery.Bound { time_ms: b.time_ms, slot: b.slot, epoch: b.epoch } }
+
+priv fn summary_of(era: eras.Era) -> localquery.EraSummary {
+    let end: Option<localquery.Bound> = if era.end is .Some(b) { .Some(bound(b)) } else { .None }
+    let params = era.params
+    localquery.EraSummary {
+        start: bound(era.start), end,
+        params: localquery.EraParams {
+            epoch_length: params.epoch_length, slot_length_ms: params.slot_length_ms,
+            safe_zone: params.safe_zone, genesis_window: params.genesis_window,
+        },
+    }
+}
+
+/// The state of a node at the origin, from the genesis parameters and the forks that the
+/// configuration forces.
+priv fn view_of_genesis(genesis: Genesis, tip: wire.Tip) -> localquery.View fails { Mismatch, eras.Error } {
+    let byron = eras.Params.byron(genesis.byron_k, genesis.byron_slot_ms)?
+    let shelley = eras.Params.shelley(genesis.shelley_epoch_slots, genesis.shelley_slot_seconds * 1000,
+        genesis.shelley_k, genesis.active_slots_coeff[0], genesis.active_slots_coeff[1])?
+    let start_ms = genesis.byron_start_time * 1000
+    let timeline = eras.Timeline.new(start_ms, [byron, shelley, shelley, shelley, shelley, shelley, shelley])?
+    let forks: view Forks = genesis.hard_fork_epochs
+    let epochs: Vec<Option<u64>> = [forks.shelley, forks.allegra, forks.mary, forks.alonzo, forks.babbage]
+    for i in 0..epochs.len() {
+        if epochs[i] is .Some(epoch) { timeline.confirm(i + 1, epoch, .None)? }
+    }
+    if tip.point is .At { slot, .. } { timeline.advance(slot)? }
+    let history: Vec<localquery.EraSummary> = []
+    for i in 0..timeline.era_count() {
+        let .Some(era) = timeline.era(i) else { fail Mismatch { at: "view", why: "an era without a start" } }
+        history.push(summary_of(era))
+    }
+    let .Some(current) = localquery.Era.from_index(timeline.current_era()) else {
+        fail Mismatch { at: "view", why: "an unknown era" }
+    }
+    localquery.View { system_start: localquery.SystemStart.from_unix_ms(start_ms), tip, era: current, history }
+}
+
+priv fn client_turn(mut state: localquery.State, request: localquery.Request, conn: Connection, i: u64, at: str)
+    fails { Mismatch, localquery.Error, std.Malformed } {
+    let out = cbor.Encoder.new()
+    request.put(mut out)
+    same(out.view_of(), sent(conn, i, 7, at)?.view_of(), at, "another LocalStateQuery message")?
+    state = state.request(request)?
+}
+
+priv fn server_turn(mut state: localquery.State, got: [u8], at: str) -> localquery.Reply from { got }
+    fails { Mismatch, cbor.Error, localquery.Error } {
+    let reply = localquery.Reply.decode(got)?
+    state = state.reply(reply)?
+    let again = cbor.Encoder.new()
+    reply.put(mut again)
+    same(again.view_of(), got, at, "Marrow writes another LocalStateQuery reply")?
+    reply
+}
+
+/// One query: the node's answer is the one that the view builds.
+priv fn ask(
+    mut state: localquery.State, view: localquery.View, query: localquery.Query, version: localquery.Version,
+    conn: Connection, i: u64, at: str,
+) fails { Mismatch, cbor.Error, localquery.Error, std.Malformed } {
+    let item = cbor.Encoder.new()
+    query.put(mut item, version)?
+    client_turn(mut state, .Query { query: item.view_of() }, conn, i, at)?
+    let got = received(conn, i, 7, at)?
+    let reply = server_turn(mut state, got.view_of(), at)?
+    let .Result { result } = reply else { fail Mismatch { at: at.clone(), why: "no result" } }
+    let .Some(answer) = view.answer(query) else { fail Mismatch { at: at.clone(), why: "the view has no answer" } }
+    let mine = cbor.Encoder.new()
+    answer.put(mut mine, version)
+    same(mine.view_of(), result, at, "Marrow's view answers another result")?
+    let _ = localquery.Answer.decode(query, version, result)?
+}
+
+priv fn monitor_turn(
+    mut state: localtx.Monitor, request: localtx.Monitor.Request, conn: Connection, i: u64, got: [u8], at: str,
+) -> localtx.Monitor.Reply from { got } fails { Mismatch, cbor.Error, localtx.Error, std.Malformed } {
+    let out = cbor.Encoder.new()
+    request.put(mut out)
+    same(out.view_of(), sent(conn, i, 9, at)?.view_of(), at, "another LocalTxMonitor message")?
+    state = state.request(request)?
+    let reply = localtx.Monitor.Reply.decode(got)?
+    state = state.reply(reply)?
+    let again = cbor.Encoder.new()
+    reply.put(mut again)
+    same(again.view_of(), got, at, "Marrow writes another LocalTxMonitor reply")?
+    reply
+}
+
+/// One LocalTxMonitor snapshot of an empty mempool. Returns the next exchange.
+priv fn check_monitor(conn: Connection, start: u64, number: u16, view: localquery.View, at: str) -> u64
+    fails { Mismatch, cbor.Error, localtx.Error, std.Malformed } {
+    let monitor = localtx.Monitor.new(number)?
+    let i = start
+    let acquired = received(conn, i, 9, at)?
+    let first = monitor_turn(mut monitor, .Acquire, conn, i, acquired.view_of(), at)?
+    let slot: u64 = if view.tip.point is .At { slot, .. } { slot + 1 } else { 0 }
+    need(first is .Acquired { .. }, at, "no snapshot")?
+    if first is .Acquired { slot: snapshot } { need(snapshot == slot, at, "another snapshot slot")? }
+    i += 1
+    let sizes = received(conn, i, 9, at)?
+    let sized = monitor_turn(mut monitor, .GetSizes, conn, i, sizes.view_of(), at)?
+    let .Sizes { capacity, size, count } = sized else { fail Mismatch { at: at.clone(), why: "no sizes" } }
+    need(size == 0 && count == 0 && capacity > 0, at, "not an empty mempool")?
+    i += 1
+    let .Some(era) = localtx.Era.from_index(view.era.index()) else { fail Mismatch { at: at.clone(), why: "an unknown era" } }
+    let presence = received(conn, i, 9, at)?
+    let present = monitor_turn(mut monitor, .HasTx { id: localtx.TxId { era, kind: 0, hash: [0; 32] } }, conn, i,
+        presence.view_of(), at)?
+    need(present is .HasTx { present: false }, at, "a transaction that no one sent")?
+    i += 1
+    let next = received(conn, i, 9, at)?
+    let taken = monitor_turn(mut monitor, .NextTx, conn, i, next.view_of(), at)?
+    need(taken is .NextTx { tx: .None }, at, "a transaction in an empty mempool")?
+    i += 1
+    if number >= localtx.MEASURES_VERSION {
+        let got = received(conn, i, 9, at)?
+        let measured = monitor_turn(mut monitor, .GetMeasures, conn, i, got.view_of(), at)?
+        let .Measures { measures } = measured else { fail Mismatch { at: at.clone(), why: "no measures" } }
+        need(measures.tx_count == 0 && measures.entries.len() == 4, at, "other measures")?
+        let names: Vec<str> = ["ex_units_memory", "ex_units_steps", "reference_scripts_bytes", "transaction_bytes"]
+        for n in 0..4u64 { need(measures.entries[n].name == names[n], at, "another measure name")? }
+        need(measures.entries[3].value.capacity == capacity.to_u64(), at, "two mempool capacities")?
+        i += 1
+    }
+    let release: localtx.Monitor.Request = .Release
+    let out = cbor.Encoder.new()
+    release.put(mut out)
+    same(out.view_of(), sent(conn, i, 9, at)?.view_of(), at, "another release")?
+    monitor = monitor.request(release)?
+    i + 1
+}
+
+/// A node-to-client session of version `number`. Marrow's codecs start at version 16; the bytes of
+/// the older versions are read with the version 16 forms.
+priv fn check_local(chain: Chain, conn: Connection, number: u16, served: Served, view: localquery.View, at: str)
+    needs { headers.Native }
+    fails { Mismatch, cbor.Error, exchange.Error, localquery.Error, localtx.Error, headers.NativeFault, std.Malformed } {
+    let full = number >= 16
+    let version = localquery.Version.new(if full { number } else { 16 })?
+    let state = localquery.State.new()
+    client_turn(mut state, .Acquire { target: .VolatileTip }, conn, 1, at)?
+    let acquired = received(conn, 1, 7, at)?
+    let first = server_turn(mut state, acquired.view_of(), at)?
+    need(first is .Acquired, at, "not acquired")?
+    ask(mut state, view, .SystemStart, version, conn, 2, at)?
+    let i: u64 = 3
+    if full {
+        ask(mut state, view, .ChainPoint, version, conn, 3, at)?
+        ask(mut state, view, .ChainBlockNo, version, conn, 4, at)?
+        ask(mut state, view, .CurrentEra, version, conn, 5, at)?
+        ask(mut state, view, .EraHistory, version, conn, 6, at)?
+        i = 7
+    }
+    client_turn(mut state, .Release, conn, i, at)?
+    i += 1
+    if full {
+        // A point that the chain does not hold.
+        client_turn(mut state, .Acquire { target: .SpecificPoint { point: nowhere() } }, conn, i, at)?
+        let refused = received(conn, i, 7, at)?
+        let failure = server_turn(mut state, refused.view_of(), at)?
+        need(failure is .Failure { reason: .PointNotOnChain }, at, "an unknown point is acquired")?
+        i = check_monitor(conn, i + 1, number, view, at)?
+    }
+
+    let synced = check_chain_sync(conn, i, 5, at)?
+    need(synced.tip == served.tip, at, "another tip than node-to-node")?
+    if synced.tip.point != .Origin {
+        // The local header field is the whole block in tag 24.
+        let d = cbor.Decoder.standard(synced.header.view_of())?
+        let block = wire.embedded(mut d, synced.header.view_of())?
+        same(block, served.block.view_of(), at, "another block than node-to-node")?
+        let found = blocks.inspect(block, chain.epoch_slots)?
+        check_first_header(chain, found.header, block[found.start..found.end], synced.tip, at)?
+    }
+    need(synced.next == conn.exchanges.len(), at, "exchanges that the check does not know")?
+}
+
+/// Versions before MEASURES_VERSION close on GetMeasures and on DebugLedgerConfig, and so does
+/// the Marrow state machine.
+priv fn check_gated(conn: Connection, number: u16, at: str)
+    fails { Mismatch, cbor.Error, localquery.Error, localtx.Error, std.Malformed } {
+    need(conn.end == "closed", at, "the node did not close")?
+    if conn.name.starts_with("measures-") {
+        let monitor = localtx.Monitor.new(number)?
+        let acquired = received(conn, 1, 9, at)?
+        let first = monitor_turn(mut monitor, .Acquire, conn, 1, acquired.view_of(), at)?
+        need(first is .Acquired { .. }, at, "no snapshot")?
+        let request: localtx.Monitor.Request = .GetMeasures
+        let out = cbor.Encoder.new()
+        request.put(mut out)
+        same(out.view_of(), sent(conn, 2, 9, at)?.view_of(), at, "another GetMeasures")?
+        let refused: Option<localtx.Monitor> = try monitor.request(request)
+        need(refused is .None, at, "Marrow sends GetMeasures before its version")?
+        return
+    }
+    let state = localquery.State.new()
+    client_turn(mut state, .Acquire { target: .VolatileTip }, conn, 1, at)?
+    let acquired = received(conn, 1, 7, at)?
+    let first = server_turn(mut state, acquired.view_of(), at)?
+    need(first is .Acquired, at, "not acquired")?
+    let version = localquery.Version.new(number)?
+    let item = cbor.Encoder.new()
+    let written: Option<()> = try localquery.Query.put(.LedgerConfig, mut item, version)
+    need(written is .None, at, "Marrow writes DebugLedgerConfig before its version")?
+    let message = sent(conn, 2, 7, at)?
+    let request = localquery.Request.decode(message.view_of())?
+    let .Query { query } = request else { fail Mismatch { at: at.clone(), why: "not a query" } }
+    let read = try {
+        let _ = localquery.Query.decode(query, version)?
+        true
+    } catch {
+        cbor.Error { at: offset, fault } => fail cbor.Error { at: offset, fault },
+        localquery.Error.Unsupported => false,
+        e => fail e,
+    }
+    need(!read, at, "Marrow reads DebugLedgerConfig before its version")?
+}
+
+/// MsgDone of one mini-protocol, then another protocol of the same connection when the node still
+/// listens.
+priv fn check_done(conn: Connection, local: bool, at: str)
+    fails { Mismatch, cbor.Error, exchange.Error, localtx.Error, std.Malformed } {
+    let out = cbor.Encoder.new()
+    if local {
+        let done: localquery.Request = .Done
+        done.put(mut out)
+        same(out.view_of(), sent(conn, 1, 7, at)?.view_of(), at, "another MsgDone")?
+    } else {
+        let done: exchange.KeepAlive.Request = .Done
+        done.put(mut out)
+        same(out.view_of(), sent(conn, 1, 8, at)?.view_of(), at, "another MsgDone")?
+    }
+    if conn.end == "closed" {
+        need(conn.exchanges.len() == 2, at, "messages after the node closed")?
+        return
+    }
+    need(conn.end == "open" && conn.exchanges.len() == 3, at, "another end")?
+    let got = received(conn, 2, if local { 9 } else { 2 }, at)?
+    if local {
+        let monitor = localtx.Monitor.new(localtx.MEASURES_VERSION)?
+        let reply = monitor_turn(mut monitor, .Acquire, conn, 2, got.view_of(), at)?
+        need(reply is .Acquired { .. }, at, "no snapshot")?
+    } else {
+        let sync = exchange.ChainSync.new()
+        let reply = sync_turn(mut sync, .FindIntersect { points: [.Origin] }, conn, 2, 2, got.view_of(), at)?
+        need(reply is .IntersectFound { .. }, at, "no intersection")?
+    }
+}

@@ -1,0 +1,301 @@
+// The GOV rule of one transaction (cardano-ledger 526942ec, `Conway/Rules/Gov.hs`), over the state
+// of the GOV transition: the certificates of the transaction are applied before it.
+namespace govstate
+
+/// What the GOV rule reads of the block and its parameters.
+@derive(Copy, Eq)
+pub struct Env {
+    pub epoch: u64
+    /// The current protocol version.
+    pub version: updates.Version
+    pub network: address.Network
+}
+
+/// Why a transaction is refused, or the state cannot go on.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A rule that needs no state ([[governance.check_proposals]], [[governance.check_class_vote]]).
+    Rule { reason: governance.Reject }
+    /// `UnelectedCommitteeVoters`, from protocol version 11.
+    UnelectedCommitteeVoter { hot: address.Credential }
+    /// `ProposalCantFollow`
+    HardForkCannotFollow { index: u16 }
+    /// `ProposalReturnAccountDoesNotExist`, from protocol version 10.
+    ReturnAccountUnknown { index: u16 }
+    /// `TreasuryWithdrawalReturnAccountsDoNotExist`, from protocol version 10.
+    WithdrawalAccountUnknown { index: u16 }
+    /// `InvalidPrevGovActionId`
+    PreviousActionInvalid { index: u16 }
+    /// `VotersDoNotExist`
+    UnknownVoter { voter: governance.Voter }
+    /// `GovActionsDoNotExist`
+    UnknownAction { action: governance.ActionId }
+    /// `VotingOnExpiredGovAction`
+    VotingOnExpired { action: governance.ActionId }
+    /// The stored bytes of a proposal do not decode: a corrupt state.
+    Unreadable { action: governance.ActionId }
+    Staking { error: staking.Error }
+}
+
+/// Applies the proposals and votes of the transaction `tx`, which has passed its phase-2 check,
+/// and removes the votes of the DReps that its certificates unregister (`unregistered`). When a
+/// rule refuses, nothing changes.
+///
+/// `stake` is the delegation state after the certificates. `drep_registered` and `hot_authorized`
+/// read the certificate state after them; `hot_of` gives the hot credential that a cold one
+/// authorizes, `.None` without one or after a resignation. The treasury value of the body is
+/// [[governance.check_treasury]].
+pub fn State.apply(
+    mut s: State,
+    tx: [u8; 32],
+    votes: [governance.VoterBallots],
+    proposals: [governance.Entry],
+    unregistered: [address.Credential],
+    env: Env,
+    stake: staking.State,
+    hot_of: address.Credential -> Option<address.Credential>,
+    hot_authorized: address.Credential -> bool,
+    drep_registered: address.Credential -> bool,
+    mut undo: Undo,
+) fails { Error } {
+    let mark = undo.changes.len()
+    let applied: Result<(), Error> = try {
+        // `UnelectedCommitteeVoters`
+        if env.version.major >= 11 { s.check_elected(votes, hot_of)? }
+        s.add_proposals(tx, proposals, env, stake, mut undo)?
+        s.check_votes(votes, env, stake, hot_authorized, drep_registered)?
+        s.record_votes(votes, mut undo)
+        for credential in unregistered { s.drop_drep_votes(credential, mut undo) }
+    }
+    if applied is .Err(error) {
+        s.revert_to(mut undo, mark)
+        fail error
+    }
+}
+
+priv fn State.check_elected(
+    s: State, votes: [governance.VoterBallots], hot_of: address.Credential -> Option<address.Credential>,
+) fails { Error } {
+    for entry in votes {
+        if entry.voter is .Committee { hot } {
+            let elected = false
+            if s.committee is .Some(committee) {
+                for member in committee.members {
+                    if hot_of(member.cold) == .Some(hot) { elected = true }
+                }
+            }
+            if !elected { fail .UnelectedCommitteeVoter(hot) }
+        }
+    }
+}
+
+priv fn State.add_proposals(
+    mut s: State, tx: [u8; 32], proposals: [governance.Entry], env: Env, stake: staking.State,
+    mut undo: Undo,
+) fails { Error } {
+    let rules = governance.Env {
+        protocol_major: env.version.major,
+        network: env.network,
+        epoch: env.epoch,
+        deposit: s.params.action_deposit,
+        policy: s.constitution.policy,
+    }
+    governance.check_proposals(proposals, rules) catch { reason => fail Error.Rule { reason } }
+    for i in 0..proposals.len() {
+        let proposal = proposals[i].proposal
+        let index = i.to_u16()
+        let previous = proposal.action.previous()
+        if proposal.action is .HardForkInitiation { version, .. } {
+            s.check_hard_fork(index, previous, version, env.version)?
+        }
+        // From version 10, the accounts that get lovelace back must be registered.
+        if env.version.major != BOOTSTRAP {
+            if stake.account(proposal.return_account.credential).is_none() {
+                fail .ReturnAccountUnknown(index)
+            }
+            if proposal.action is .TreasuryWithdrawals { withdrawals, .. } {
+                for w in withdrawals {
+                    if stake.account(w.account.credential).is_none() { fail .WithdrawalAccountUnknown(index) }
+                }
+            }
+        }
+        let kind = kind_of(proposal.action)
+        if !s.lineage_accepts(kind, previous) { fail .PreviousActionInvalid(index) }
+        s.proposals.push(Pending {
+            id: governance.ActionId { tx, index },
+            raw: proposals[i].raw.to_vec(),
+            deposit: proposal.deposit,
+            return_account: proposal.return_account,
+            previous,
+            kind,
+            proposed_in: env.epoch,
+            expires_after: env.epoch.saturating_add(s.params.action_lifetime.to_u64()),
+            committee_votes: [],
+            drep_votes: [],
+            pool_votes: [],
+        })
+        undo.changes.push(.Proposed)
+    }
+}
+
+// Protocol version 9 is the bootstrap phase.
+priv const BOOTSTRAP: u64 = 9
+
+priv fn kind_of(action: governance.Action) -> Kind {
+    match action {
+        .ParameterChange { update, .. } => .ParameterChange { groups: update.groups() },
+        .HardForkInitiation { version, .. } => .HardFork { version },
+        .TreasuryWithdrawals { withdrawals, .. } => {
+            let total: u64 = 0
+            for w in withdrawals { total = total.saturating_add(w.amount) }
+            .Withdrawals { total }
+        },
+        .NoConfidence { .. } => .NoConfidence,
+        .UpdateCommittee { added, .. } => {
+            let colds: Vec<address.Credential> = []
+            let latest: u64 = 0
+            for member in added {
+                colds.push(member.cold)
+                latest = std.num.max(latest, member.expires)
+            }
+            .UpdateCommittee { added: colds, latest }
+        },
+        .NewConstitution { .. } => .NewConstitution,
+        .Info => .Info,
+    }
+}
+
+// `preceedingHardFork`: a new fork follows the version of the pending fork that it names, and the
+// current version when it names the enacted one or skips past the next major version.
+priv fn State.check_hard_fork(
+    s: State, index: u16, previous: Option<governance.ActionId>, version: updates.Version,
+    current: updates.Version,
+) fails { Error } {
+    let base = current
+    if previous != s.roots.hard_fork && version.major <= current.major + 1 {
+        // Without a pending fork to compare with, the lineage check refuses the proposal.
+        let .Some(id) = previous else { return }
+        let .Some(at) = s.position(id) else { return }
+        match s.proposals[at].kind {
+            .HardFork { version: before } => base = before,
+            _ => return,
+        }
+    }
+    if !governance.can_follow(base, version) { fail .HardForkCannotFollow(index) }
+}
+
+// `proposalsAddAction`: the previous action is the enacted one or a pending one of the purpose.
+priv fn State.lineage_accepts(s: State, kind: Kind, previous: Option<governance.ActionId>) -> bool {
+    let .Some(purpose) = kind.purpose() else { return true }
+    if previous == s.roots.get(purpose) { return true }
+    let .Some(id) = previous else { return false }
+    let .Some(at) = s.position(id) else { return false }
+    s.proposals[at].kind.purpose() == .Some(purpose)
+}
+
+priv fn State.check_votes(
+    s: State, votes: [governance.VoterBallots], env: Env, stake: staking.State,
+    hot_authorized: address.Credential -> bool,
+    drep_registered: address.Credential -> bool,
+) fails { Error } {
+    for entry in votes {
+        let known = match entry.voter {
+            .Committee { hot } => hot_authorized(hot),
+            .Drep { credential } => drep_registered(credential),
+            .StakePool { pool } => stake.pool(pool).is_some(),
+        }
+        if !known { fail .UnknownVoter(entry.voter) }
+        for ballot in entry.ballots {
+            let .Some(at) = s.position(ballot.action) else { fail .UnknownAction(ballot.action) }
+            let class = s.proposals[at].kind.class()
+            governance.check_class_vote(entry.voter, class, env.version.major) catch {
+                reason => fail Error.Rule { reason }
+            }
+            if env.epoch > s.proposals[at].expires_after { fail .VotingOnExpired(ballot.action) }
+        }
+    }
+}
+
+priv fn State.record_votes(mut s: State, votes: [governance.VoterBallots], mut undo: Undo) {
+    for entry in votes {
+        for ballot in entry.ballots {
+            let .Some(at) = s.position(ballot.action) else { continue }
+            match entry.voter {
+                .Committee { hot } => {
+                    let old = put_vote(mut s.proposals[at].committee_votes, hot, .Some(ballot.vote))
+                    undo.changes.push(.CommitteeVote { index: at, voter: hot, old })
+                },
+                .Drep { credential } => {
+                    let old = put_vote(mut s.proposals[at].drep_votes, credential, .Some(ballot.vote))
+                    undo.changes.push(.DrepVote { index: at, voter: credential, old })
+                },
+                .StakePool { pool } => {
+                    let old = put_pool_vote(mut s.proposals[at].pool_votes, pool, .Some(ballot.vote))
+                    undo.changes.push(.PoolVote { index: at, pool, old })
+                },
+            }
+        }
+    }
+}
+
+priv fn State.drop_drep_votes(mut s: State, credential: address.Credential, mut undo: Undo) {
+    for at in 0..s.proposals.len() {
+        if find_vote(s.proposals[at].drep_votes, credential) is .Some(_) {
+            let old = put_vote(mut s.proposals[at].drep_votes, credential, .None)
+            undo.changes.push(.DrepVote { index: at, voter: credential, old })
+        }
+    }
+}
+
+priv fn vote_position(votes: [CredentialVote], voter: address.Credential) -> u64 {
+    std.slice.partition_point(votes) { v => v.voter.cmp(voter) is .Less }
+}
+
+priv fn find_vote(votes: [CredentialVote], voter: address.Credential) -> Option<governance.Vote> {
+    let at = vote_position(votes, voter)
+    if at < votes.len() && votes[at].voter == voter { .Some(votes[at].vote) } else { .None }
+}
+
+// Sets or removes the vote of `voter` and returns the old one.
+priv fn put_vote(
+    mut votes: Vec<CredentialVote>, voter: address.Credential, vote: Option<governance.Vote>,
+) -> Option<governance.Vote> {
+    let at = vote_position(votes, voter)
+    let present = at < votes.len() && votes[at].voter == voter
+    let old: Option<governance.Vote> = if present { .Some(votes[at].vote) } else { .None }
+    match vote {
+        .Some(v) => if present {
+            votes[at].vote = v
+        } else {
+            votes.insert_copy(at, CredentialVote { voter, vote: v }) catch { std.NotFound {} => assert false }
+        },
+        .None => if present { let _ = votes.try_remove(at) },
+    }
+    old
+}
+
+priv fn pool_vote_position(votes: [PoolVote], pool: [u8; 28]) -> u64 {
+    std.slice.partition_point(votes) { v => std.bytes.cmp(v.pool, pool) is .Less }
+}
+
+priv fn find_pool_vote(votes: [PoolVote], pool: [u8; 28]) -> Option<governance.Vote> {
+    let at = pool_vote_position(votes, pool)
+    if at < votes.len() && votes[at].pool == pool { .Some(votes[at].vote) } else { .None }
+}
+
+priv fn put_pool_vote(
+    mut votes: Vec<PoolVote>, pool: [u8; 28], vote: Option<governance.Vote>,
+) -> Option<governance.Vote> {
+    let at = pool_vote_position(votes, pool)
+    let present = at < votes.len() && votes[at].pool == pool
+    let old: Option<governance.Vote> = if present { .Some(votes[at].vote) } else { .None }
+    match vote {
+        .Some(v) => if present {
+            votes[at].vote = v
+        } else {
+            votes.insert_copy(at, PoolVote { pool, vote: v }) catch { std.NotFound {} => assert false }
+        },
+        .None => if present { let _ = votes.try_remove(at) },
+    }
+    old
+}

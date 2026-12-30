@@ -1,0 +1,201 @@
+// The governance work of the EPOCH rule (cardano-ledger 526942ec, `Conway/Rules/Epoch.hs`,
+// `Enact.hs` and `proposalsApplyEnactment`): apply what the last ratification decided, remove the
+// proposals that it ends and their descendants, pay the refunds and withdrawals, and start the
+// next hard fork.
+namespace govstate
+
+/// What a boundary did, and what the caller still has to move.
+@derive(Eq)
+pub struct Outcome {
+    /// In the order of enactment.
+    pub enacted: Vec<governance.ActionId> = []
+    pub expired: Vec<governance.ActionId> = []
+    /// Removed because another action of their purpose was enacted, or as descendants.
+    pub dropped: Vec<governance.ActionId> = []
+    /// Lovelace that enacted withdrawals paid to registered accounts, from the treasury.
+    pub withdrawn: u64 = 0
+    /// Deposits of removed proposals whose return account is not registered: the treasury gets
+    /// them.
+    pub unclaimed: u64 = 0
+    /// No proposal can be voted on in this epoch, which the DRep expiry clock skips.
+    pub dormant: bool = false
+}
+
+// Why a pending proposal leaves at a boundary.
+@derive(Copy, Eq)
+priv enum Fate {
+    Stays
+    Enacted
+    Expired
+    Dropped
+}
+
+/// The boundary into `epoch`, after the `updates` tick and the accounting of the same block
+/// ([[epochs.State.tick]]). It enacts what the last [[State.ratify]] decided, into
+/// `protocol.current` and this state; pays refunds and withdrawals into `stake`; and, when the
+/// protocol version changed, runs the hard-fork work of `stake`. The caller then moves
+/// [[Outcome.withdrawn]] and [[Outcome.unclaimed]] in the treasury ([[epochs.State.govern]]),
+/// updates the certificate state of DReps and committee, and calls [[State.ratify]].
+///
+/// `protocol` changes are not in `undo`: keep a copy of `protocol` for a rollback.
+pub fn State.boundary(
+    mut s: State,
+    epoch: u64,
+    mut protocol: updates.State,
+    mut stake: staking.State,
+    mut stake_undo: staking.Undo,
+    mut undo: Undo,
+) -> Outcome fails { Error } {
+    let ratified = std.mem.replace(mut s.ratified, Ratified {})
+    let out = Outcome {}
+    let count = s.proposals.len()
+    let fates: Vec<Fate> = Vec.filled(count, .Stays)
+    for id in ratified.expired {
+        if s.position(id) is .Some(at) { fates[at] = .Expired }
+    }
+    // Descendants of expired proposals leave with them.
+    s.spread(mut fates)
+    let before = protocol.current.protocol_version
+    let paid: Vec<(address.Credential, u64)> = []
+    for id in ratified.enacted {
+        let .Some(at) = s.position(id) else { continue }
+        fates[at] = .Enacted
+        out.enacted.push(id)
+        s.enact(at, mut protocol, mut paid, mut undo)?
+        // Competing proposals of the purpose, with their descendants, leave.
+        let kind = s.proposals[at].kind.clone()
+        if kind.purpose() is .Some(purpose) {
+            let root = s.proposals[at].previous
+            for i in 0..count {
+                if i != at && s.proposals[i].previous == root && s.proposals[i].kind.purpose() == .Some(purpose) &&
+                    fates[i] == .Stays
+                {
+                    fates[i] = .Dropped
+                }
+            }
+            s.spread(mut fates)
+        }
+    }
+    undo.changes.push(.Ratified { old: ratified })
+    // Withdrawals before refunds, as the reference pays them.
+    for (credential, amount) in paid {
+        if stake.credit(credential, amount, mut stake_undo) catch { error => fail Error.Staking { error } } {
+            out.withdrawn = out.withdrawn.saturating_add(amount)
+        }
+    }
+    for i in 0..count {
+        if fates[i] == .Stays { continue }
+        let p = s.proposals[i]
+        let credential = p.return_account.credential
+        let credited = stake.credit(credential, p.deposit, mut stake_undo) catch {
+            error => fail Error.Staking { error }
+        }
+        if !credited { out.unclaimed = out.unclaimed.saturating_add(p.deposit) }
+        match fates[i] {
+            .Expired => out.expired.push(p.id),
+            .Dropped => out.dropped.push(p.id),
+            _ => {},
+        }
+    }
+    // Remove from the end, so that the earlier indices stay.
+    let i = count
+    while i > 0 {
+        i -= 1
+        if fates[i] == .Stays { continue }
+        let proposal = s.proposals.remove(i) catch { std.NotFound {} => assert false }
+        undo.changes.push(.Removed { index: i, proposal })
+    }
+    if protocol.current.protocol_version != before {
+        let major = protocol.current.protocol_version.major
+        stake.hard_fork(major, mut stake_undo) catch { error => fail Error.Staking { error } }
+    }
+    let dormant = true
+    for p in s.proposals {
+        if epoch <= p.expires_after { dormant = false }
+    }
+    out.dormant = dormant
+    out
+}
+
+// Drops the descendants of every leaving proposal. A proposal follows one submitted before it, so
+// one pass in submission order is enough.
+priv fn State.spread(s: State, mut fates: Vec<Fate>) {
+    for i in 0..s.proposals.len() {
+        if fates[i] != .Stays { continue }
+        let .Some(previous) = s.proposals[i].previous else { continue }
+        for j in 0..i {
+            // An enacted parent is the new root: its children stay.
+            if s.proposals[j].id == previous && fates[j] != .Stays && fates[j] != .Enacted {
+                fates[i] = .Dropped
+                break
+            }
+        }
+    }
+}
+
+// The ENACT rule of the proposal at `at`.
+priv fn State.enact(
+    mut s: State, at: u64, mut protocol: updates.State, mut paid: Vec<(address.Credential, u64)>,
+    mut undo: Undo,
+) fails { Error } {
+    let id = s.proposals[at].id
+    let raw = s.proposals[at].raw.view_of()
+    let proposal = governance.parse_proposal(raw) catch { cbor.Error { .. } => fail Error.Unreadable { action: id } }
+    match proposal.action {
+        .ParameterChange { update, .. } => {
+            apply_core(mut protocol.current, update)
+            undo.changes.push(.Params { old: s.params.clone() })
+            s.params.apply(update)
+        },
+        .HardForkInitiation { version, .. } => protocol.current.protocol_version = version,
+        .TreasuryWithdrawals { withdrawals, .. } => {
+            for w in withdrawals { paid.push((w.account.credential, w.amount)) }
+        },
+        .NoConfidence { .. } => {
+            let old = std.mem.replace(mut s.committee, .None)
+            undo.changes.push(.Committee { old })
+        },
+        .UpdateCommittee { removed, added, threshold, .. } => {
+            let next = updated_committee(s.committee, removed, added, threshold)
+            let old = std.mem.replace(mut s.committee, .Some(next))
+            undo.changes.push(.Committee { old })
+        },
+        .NewConstitution { constitution, .. } => {
+            let next = Constitution {
+                url: constitution.anchor.url.to_vec(),
+                hash: constitution.anchor.hash,
+                policy: constitution.policy,
+            }
+            let old = std.mem.replace(mut s.constitution, next)
+            undo.changes.push(.Constitution { old })
+        },
+        .Info => {},
+    }
+    if s.proposals[at].kind.purpose() is .Some(purpose) {
+        undo.changes.push(.Roots { old: s.roots.clone() })
+        s.roots.set(purpose, id)
+    }
+}
+
+// `updatedCommittee`: the members without `removed`, then with `added`, which wins.
+priv fn updated_committee(
+    committee: Option<Committee>, removed: [address.Credential], added: [governance.Member],
+    threshold: updates.Ratio,
+) -> Committee {
+    let members: Vec<governance.Member> = []
+    if committee is .Some(c) {
+        for m in c.members {
+            let gone = false
+            for cold in removed {
+                if cold == m.cold { gone = true }
+            }
+            for new in added {
+                if new.cold == m.cold { gone = true }
+            }
+            if !gone { members.push(m) }
+        }
+    }
+    for m in added { members.push(m) }
+    members.sort_by { a, b => a.cold.cmp(b.cold) }
+    Committee { members, threshold }
+}

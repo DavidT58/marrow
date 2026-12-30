@@ -160,6 +160,30 @@ class Scores(unittest.TestCase):
         self.assertIn("no ratio for b", workload.render({**measured,
                                                          "grade": workload.grade(measured)}))
 
+    def test_cpu_pressure_in_a_rate_step_or_a_latency_run_prevents_a_pass(self):
+        measured = report()
+        measured["targets"] = {name: {"cpus": [0, 1]} for name in workload.TARGETS}
+        measured["host"] = {"cpus": [2, 3]}
+        step = measured["ladders"][0]["steps"][0]
+        step["foreign_cpu_fraction"] = 0.1
+        self.assertVerdict(measured, "pass")
+        step["foreign_cpu_fraction"] = 0.25
+        self.assertVerdict(measured, "unproven", "25.0% of the server CPUs")
+        step["foreign_cpu_fraction"] = 0
+        measured["latency_runs"][1]["foreign_cpu_fraction"] = 0.21
+        self.assertVerdict(measured, "unproven", "21.0% of the server CPUs")
+        measured["preflight"]["b"]["marrow"]["outcome"] = "wrong"
+        self.assertVerdict(measured, "fail", "marrow answers b wrongly")
+
+    def test_the_compared_servers_need_the_same_cores_apart_from_the_clients(self):
+        measured = report()
+        measured["host"] = {"cpus": [3]}
+        measured["targets"] = {"marrow": {"cpus": [0]}, "dingo": {"cpus": [1]}}
+        self.assertVerdict(measured, "unproven", "same CPU set")
+        measured["targets"]["dingo"]["cpus"] = [0]
+        measured["host"]["cpus"] = [0, 3]
+        self.assertVerdict(measured, "unproven", "load driver shares CPUs")
+
     def test_cpu_ratio_needs_both_servers(self):
         measured = report()
         for run in measured["latency_runs"]:
@@ -503,6 +527,10 @@ class CommandLine(unittest.TestCase):
         for run in measured["latency_runs"]:
             self.assertEqual(run["outcomes"], {"ok": run["count"]}, run["failures"])
             self.assertIsNotNone(run["cpu_s"])
+            self.assertIsNotNone(run["foreign_cpu_fraction"])
+        self.assertIn("load driver shares CPUs", done.stdout)
+        self.assertTrue(all(step["foreign_cpu_fraction"] is not None
+                            for entry in measured["ladders"] for step in entry["steps"]))
         # After the point check and the preflight: warm-up, then measured, in the frozen order.
         paths = {name: "/api/v0" + entry["path"] for name, entry in draft()["requests"].items()}
         mix = draft()["workloads"]["common"]["mix"]

@@ -24,6 +24,9 @@ load processes, each with one connection and one request in flight; the latency 
 the due time if no connection was free). Then a search of the highest offered rate within the
 limits (the ladder, then bisection). The servers must stay at the point; run checks their tip
 before the load and after each part.
+With server PIDs, the driver also records their CPU sets and the fraction of each
+measurement window used by other work. A speed pass needs separate client CPUs,
+the same server CPUs and at most 10% competing work, as in the sync lab.
 
 The grade follows ROADMAP "Data APIs", for common and for large reads: median p95 at most 80%
 of Dingo's, sustained correct responses per second at least 120%, no p99 regression. A wrong,
@@ -54,7 +57,8 @@ from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True  # leave the worktree of the lab modules unchanged
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "tools/clients"), str(ROOT / "tools/reference")]
+sys.path[:0] = [str(ROOT / "tools" / name) for name in ("clients", "reference", "sync")]
+import nodes  # noqa: E402
 import ogmios  # noqa: E402
 
 DRAFT_SCHEMA = "marrow-api-draft/1"
@@ -69,6 +73,7 @@ MIN_ROUNDS = 4  # and even, so that each server runs first equally often
 MIN_SAMPLES = 100  # below this a p99 is a single request
 RESOLUTION = 1.1  # default largest gap between the highest passing and the lowest failing rate
 BUSY_CLIENT = 0.8  # of one CPU for one load process, or of all of the driver's CPUs
+FOREIGN_WORK = 0.10  # fraction of a server's assigned CPUs used by other processes
 EXIT = {"pass": 0, "fail": 1, "unproven": 2}
 FAILURES = (OSError, ValueError, ogmios.ClientError)  # ValueError: a malformed answer
 NOTHING = object()  # no JSON value
@@ -533,6 +538,11 @@ def cpu_seconds(before, after):
     return sum(after[pid][0] - first[0] for pid, first in before.items()) / os.sysconf("SC_CLK_TCK")
 
 
+def cpu_set(pids):
+    """CPUs available to the processes of one server at the start of the run."""
+    return sorted(set().union(*(os.sched_getaffinity(pid) for pid in pids)))
+
+
 def percentile(latency_us, percent):
     """The nearest-rank percentile in ms; a request without a correct answer is infinitely slow."""
     ordered = sorted(math.inf if value < 0 else value for value in latency_us)
@@ -584,7 +594,7 @@ def load_worker(pipe, inherited, connect, counter, order, requests):
     session.close()
 
 
-def drive(connect, workers, order, requests, rate, timeout, judge_one, warmup=0, pids=()):
+def drive(connect, workers, order, requests, rate, timeout, judge_one, warmup=0, pids=(), cpus=()):
     """Send order[n] at the offered rate from `workers` processes, each with one connection and
     one request in flight. The first `warmup` requests are not measured.
 
@@ -618,9 +628,15 @@ def drive(connect, workers, order, requests, rate, timeout, judge_one, warmup=0,
             pipe.recv()  # connected
         if warmup:
             phase(0, warmup)
+        if cpus:
+            busy, started = nodes.busy_seconds(cpus), time.monotonic()
         before = process_times(pids)
         begin, answers = phase(warmup, len(order))
         used = cpu_seconds(before, process_times(pids))
+        competing = None
+        if cpus and used is not None:
+            other = nodes.busy_seconds(cpus) - busy - used
+            competing = max(0, other) / ((time.monotonic() - started) * len(cpus))
         for pipe in pipes:
             pipe.send(None)
     except (EOFError, BrokenPipeError) as error:  # not a verdict on a server
@@ -661,6 +677,7 @@ def drive(connect, workers, order, requests, rate, timeout, judge_one, warmup=0,
         "client_cpu": round(max(max(spent), sum(spent) / len(os.sched_getaffinity(0)))
                             / seconds, 3),
         "cpu_s": used if pids else None, "process_lost": bool(pids) and used is None,
+        "foreign_cpu_fraction": competing,
     }
 
 
@@ -750,7 +767,8 @@ def run_benchmark(manifest, manifest_sha256, urls, pids, probe=False, log=lambda
         "workloads": {name: {"resolution": RESOLUTION, "ladder": [], **spec,
                              "limits": {"error_ratio": 0.0, **spec["limits"]}}
                       for name, spec in manifest["workloads"].items()},
-        "targets": {target: {"url": urls[target], "pids": pids[target]} for target in TARGETS},
+        "targets": {target: {"url": urls[target], "pids": pids[target], "cpus": cpu_set(pids[target])}
+                    for target in TARGETS},
         "host": {"platform": platform.platform(), "cpus": sorted(os.sched_getaffinity(0))},
         "point_mismatches": [], "preflight": {}, "excluded": {}, "latency_runs": [],
         "ladders": [],
@@ -775,12 +793,13 @@ def run_benchmark(manifest, manifest_sha256, urls, pids, probe=False, log=lambda
                 {"when": when, "target": target, "moved": moved, "reason": reason})
         return found is None
 
-    def offer(target, spec, rate, warmup=0, pids=()):
+    def offer(target, spec, rate, warmup=0):
         replayed = spec["replayed"]
         order = [replayed[n % len(replayed)]
                  for n in range(warmup + max(1, round(rate * spec["duration_s"])))]
         return drive(lambda: session(target), load["concurrency"], order, wire, rate,
-                     load["timeout_ms"] / 1000, judge_for(target), warmup, pids)
+                     load["timeout_ms"] / 1000, judge_for(target), warmup, pids[target],
+                     report["targets"][target]["cpus"])
 
     def rate_step(target, spec, rate):
         run = offer(target, spec, rate)
@@ -802,7 +821,7 @@ def run_benchmark(manifest, manifest_sha256, urls, pids, probe=False, log=lambda
                 for target in order:
                     log(f"round {turn} {name}: latency of {target}")
                     report["latency_runs"].append({**part, "target": target, **offer(
-                        target, spec, spec["rate"], spec["warmup"], pids[target])})
+                        target, spec, spec["rate"], spec["warmup"])})
                     if not stationary(f"after round {turn} {name} latency", target):
                         return
                     time.sleep(load["settle_s"])
@@ -859,6 +878,13 @@ def grade_workload(report, name, spec):
     failed, unproven = [], []
     runs = [run for run in report["latency_runs"] if run["workload"] == name]
     ladders = [entry for entry in report["ladders"] if entry["workload"] == name]
+    windows = [*runs, *(step for entry in ladders for step in entry["steps"])]
+    worst = max((run["foreign_cpu_fraction"] for run in windows
+                 if run.get("foreign_cpu_fraction") is not None), default=None)
+    if worst is not None and worst > FOREIGN_WORK:
+        unproven.append(f"other work used up to {worst:.1%} of the server CPUs")
+    if any(step.get("process_lost") for entry in ladders for step in entry["steps"]):
+        unproven.append("a server exited or restarted during the throughput search")
     replayed = spec.get("replayed", [])
     planned = sorted((turn, target) for turn in range(load["rounds"]) for target in TARGETS)
 
@@ -890,6 +916,7 @@ def grade_workload(report, name, spec):
                 f"{where}: a server process exited or restarted")
         reference_failed |= not marrow and (lost or run["process_lost"])
     result = {"mix": len(spec["mix"]), "replayed": sum(item in replayed for item in spec["mix"])}
+    result["max_foreign_cpu_fraction"] = worst
     percentiles = {
         percent: {target: [percentile(run["latency_us"], percent)
                            for run in runs if run["target"] == target] for target in TARGETS}
@@ -979,6 +1006,13 @@ def grade(report):
             moved.append(f"point mismatch {where}")
         else:
             unproven.append(f"no tip {where}")
+    targets = report.get("targets", {})
+    sets = [set(targets.get(name, {}).get("cpus", ())) for name in TARGETS]
+    if any(sets) and report["latency_runs"]:
+        if sets[0] != sets[1]:
+            unproven.append("the two servers did not have the same CPU set")
+        if any(cpus.intersection(report["host"]["cpus"]) for cpus in sets):
+            unproven.append("the load driver shares CPUs with a server")
     rounds = report["load"]["rounds"]
     if rounds < MIN_ROUNDS or rounds % 2:
         unproven.append(f"{rounds} rounds: run an even number, at least {MIN_ROUNDS}")

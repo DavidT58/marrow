@@ -36,6 +36,19 @@ Verified files come from $MARROW_CACHE/profiles when present, else they are fetc
 into $MARROW_CACHE/reference (default ~/.cache/marrow/m0). Except for Cardano, the first
 cardano-node run of a prefix replays it from genesis and later runs load the node's own
 ledger snapshot. Exit status: that of COMMAND, or 125 if the reference failed.
+
+Cardano ledger states come from db-analyser only: full validation of every block from
+genesis, with a state stored at the first block of each era from Shelley on and at the tip
+(and, while a long validation runs, checkpoints). They are kept in reference/states and
+reused only when the node release, the configuration and genesis pins, every chunk file up
+to the state and the state files are unchanged.
+
+A longer prefix than the pinned default chunks is opt-in: --chunks 209 reaches the first
+Shelley block of mainnet (1.75 GB compressed, 4.8 GB unpacked); --chunks 165 reaches
+Babbage and --chunks 3187 Conway on preprod (1.95 GB, 7.9 GB). Stage it first: its files
+are checked against the pinned Mithril digest list and validated once.
+
+    reference.py --fetch --network NAME --chunks N [--source DIR]
 """
 
 import argparse
@@ -55,6 +68,7 @@ import tarfile
 import tempfile
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 MANIFEST = Path(__file__).resolve().parents[2] / "fixtures/profiles/manifest.json"
@@ -75,7 +89,8 @@ DEFAULT_CHUNKS = {"vector-mainnet": 5, "vector-testnet": 3,
 # node of ours, so db-analyser validates them from genesis before the node opens them.
 CARDANO_NETWORKS = ("cardano-mainnet", "cardano-preprod")
 PREFIXES = Path(__file__).with_name("prefixes.json")
-ARCHIVE_LIMIT = 64 << 20  # bytes of one compressed archive or one immutable file
+ARCHIVE_LIMIT = 64 << 20  # bytes of one compressed Mithril archive
+FILE_LIMIT = 256 << 20  # bytes of one immutable file; preprod chunks reach 85 MB
 DINGO_NETWORKS = ("vector-mainnet", "vector-testnet")
 CLI_RELEASE = "11.2.4"  # cardano-cli 11.7, which can query Dingo
 DINGO_URL = ("https://github.com/blinklabs-io/dingo/releases/download/"
@@ -84,8 +99,12 @@ DINGO_SHA256 = "5ed9f4b95c3dd88c5d2088d661476437da04ed79660811494e97c4bee9dba2d4
 
 # ImmutableDB chunks and Byron epochs of these networks have 10 k = 21,600 slots.
 CHUNK_SLOTS = 21600
+SUFFIXES = ("chunk", "primary", "secondary")
 # Blocks compared at each end of each chunk of a Dingo import.
 SAMPLE = 32
+ERA_NAMES = {2: "Shelley", 3: "Allegra", 4: "Mary", 5: "Alonzo", 6: "Babbage", 7: "Conway"}
+ANALYSER_RTS = ["+RTS", "-N4", "-RTS"]  # validation uses 4 cores
+CHECKPOINT_CHUNKS = 50  # an interrupted validation repeats at most this many chunks
 
 # Top-level keys of the pinned configurations that the lab replaces for cardano-node:
 # monitoring listeners and verbose tracing. Consensus, ledger and protocol settings stay.
@@ -191,6 +210,14 @@ def release(manifest, version):
                 if entry["node"] == version)["linux_x86_64"]
 
 
+def config_pins(profile):
+    """The pinned configuration, genesis and checkpoint files of a profile."""
+    pins = [profile["config"], *profile["genesis"].values()]
+    if "checkpoints" in profile:
+        pins.append(profile["checkpoints"])
+    return pins
+
+
 def profile_files(root, profile):
     """(relative path, verified file) of the configuration, genesis and checkpoint files."""
     source = profile["source"]
@@ -198,25 +225,31 @@ def profile_files(root, profile):
     base = (f"https://raw.githubusercontent.com/{repository}/{source['commit']}/"
             f"{source['directory']}/")
     cached = root / "reference/config" / f"{profile['name']}-{source['commit'][:8]}"
-    pins = [profile["config"], *profile["genesis"].values()]
-    if "checkpoints" in profile:
-        pins.append(profile["checkpoints"])
     return [(pin["path"], pinned(base + pin["path"], pin["sha256"], cached / pin["path"],
                                  root / "profiles" / profile["name"] / pin["path"]))
-            for pin in pins]
+            for pin in config_pins(profile)]
 
 
-def public_prefix(root, name):
-    """The pinned prefix of a Cardano network: raw ImmutableDB files from the public
-    Mithril CardanoDatabase archives, each verified against its digest."""
-    pin = json.loads(PREFIXES.read_bytes())[name]
-    folder = root / "reference/immutable" / name / "immutable"
-    folder.mkdir(parents=True, exist_ok=True)
-    wanted = {file: digest for file, digest in pin["sha256"].items()
-              if not ((folder / file).is_file() and sha256(folder / file) == digest)}
-    for chunk in sorted({file.split(".")[0] for file in wanted}):
-        url = pin["url"].replace("{chunk}", chunk)
-        log(f"fetch {url}")
+def digest_index(folder, pin):
+    """{file: SHA-256} of the network's pinned Mithril digest list."""
+    url, digest = pin["digests"]["url"], pin["digests"]["sha256"]
+    path = folder / url.rsplit("/", 1)[1]
+    pinned(url, digest, path, path)
+    with subprocess.Popen(["zstd", "-dc", path], stdout=subprocess.PIPE) as unzstd:
+        with tarfile.open(fileobj=unzstd.stdout, mode="r|") as tar:
+            entries = json.load(tar.extractfile(tar.next()))
+    digests = {entry["immutable_file_name"]: entry["digest"] for entry in entries}
+    if any(digests.get(file) != value for file, value in pin["sha256"].items()):
+        raise Failure(f"the digest list {url} does not match the pinned files")
+    return digests
+
+
+def fetch_chunks(template, folder, wanted):
+    """Download the Mithril archive of each chunk with wanted files, 8 at a time, and keep
+    the files that have the wanted digests."""
+    def fetch(chunk):
+        url = template.replace("{chunk}", chunk)
+        saved = []
         with tempfile.TemporaryFile(dir=folder) as archive:
             with urllib.request.urlopen(url, timeout=120) as response:
                 archive.write(response.read(ARCHIVE_LIMIT))
@@ -226,19 +259,54 @@ def public_prefix(root, name):
                 with tarfile.open(fileobj=unzstd.stdout, mode="r|") as tar:
                     for member in tar:
                         file = member.name.removeprefix("immutable/")
-                        if file not in wanted or member.size > ARCHIVE_LIMIT:
+                        if file not in wanted or member.size > FILE_LIMIT:
                             continue
                         data = tar.extractfile(member).read()
                         if hashlib.sha256(data).hexdigest() == wanted[file]:
                             (folder / f"{file}.part").write_bytes(data)
                             (folder / f"{file}.part").replace(folder / file)
-                            del wanted[file]
-    if wanted:
-        raise Failure(f"no verified download of {sorted(wanted)}")
+                            saved.append(file)
+        return saved
+
+    chunks = sorted({file.split(".")[0] for file in wanted})
+    if not chunks:
+        return
+    log(f"fetch {len(chunks)} chunks: {template}")
+    pool = ThreadPoolExecutor(8)
+    try:
+        saved = {file for files in pool.map(fetch, chunks) for file in files}
+    finally:
+        pool.shutdown(cancel_futures=True)
+    if missing := sorted(set(wanted) - saved):
+        raise Failure(f"no verified download of {len(missing)} files, first {missing[:3]}")
+
+
+def public_prefix(root, name, chunks, stage):
+    """The pinned prefix of a Cardano network: raw ImmutableDB files from the public
+    Mithril CardanoDatabase archives, each verified against its digest. The pinned default
+    files are downloaded when missing. A longer prefix is downloaded only by the stage
+    step, with the digests of the pinned Mithril list."""
+    pin = json.loads(PREFIXES.read_bytes())[name]
+    folder = root / "reference/immutable" / name / "immutable"
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder.parent / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        wanted = pin["sha256"]
+        extended = chunks * len(SUFFIXES) > len(wanted)
+        if extended:
+            digests = digest_index(folder.parent, pin)
+            wanted = {file: digests[file] for chunk in range(chunks)
+                      for file in (f"{chunk:05}.{suffix}" for suffix in SUFFIXES)}
+        missing = {file: digest for file, digest in wanted.items()
+                   if not ((folder / file).is_file() and sha256(folder / file) == digest)}
+        if missing and extended and not stage:
+            raise Failure(f"{len(missing)} files of {chunks} chunks are missing or changed: "
+                          f"run reference.py --fetch --network {name} --chunks {chunks}")
+        fetch_chunks(pin["url"], folder, missing)
     return folder.parent
 
 
-def inputs(root, manifest, node, profile, source):
+def inputs(root, manifest, node, profile, source, chunks, stage=False):
     """Fetch and verify the node, the CLIs and the network files. This needs the network.
 
     "node" is the peer, "cli" the CLI for its socket (REFERENCE_CLI), "stock_cli" the CLI
@@ -256,18 +324,20 @@ def inputs(root, manifest, node, profile, source):
             members.append("./bin/db-analyser")
         stock = unpacked(root, f"cardano-node-{version}", pin["url"], pin["sha256"], members)
         if node == "dingo":
-            pin = release(manifest, CLI_RELEASE)
-            newer = unpacked(root, f"cardano-cli-{CLI_RELEASE}", pin["url"], pin["sha256"],
-                             ["./bin/cardano-cli"])
+            newer = release(manifest, CLI_RELEASE)
+            newer = unpacked(root, f"cardano-cli-{CLI_RELEASE}", newer["url"],
+                             newer["sha256"], ["./bin/cardano-cli"])
             dingo = unpacked(root, "dingo-0.103.3", DINGO_URL, DINGO_SHA256, ["dingo"])
             tools = {"node": dingo / "dingo", "cli": newer / "cardano-cli"}
         else:
             tools = {"node": stock / "cardano-node", "cli": stock / "cardano-cli",
                      "analyser": stock / "db-analyser"}
         tools["stock_cli"] = stock / "cardano-cli"
-        if source is None and name in CARDANO_NETWORKS:
-            source = public_prefix(root, name)
-        return tools, profile_files(root, profile), source
+        tools["release"] = pin["sha256"]
+        files = profile_files(root, profile)
+    if source is None and name in CARDANO_NETWORKS:
+        source = public_prefix(root, name, chunks, stage)
+    return tools, files, source
 
 
 def index_entries(immutable, chunk):
@@ -279,15 +349,19 @@ def index_entries(immutable, chunk):
              int.from_bytes(data[i + 48:i + 56])) for i in range(0, len(data), 56)]
 
 
+def block_slot(chunk, index, value):
+    """The slot of a secondary index entry: an epoch boundary block opens its chunk and
+    records the epoch, not the slot."""
+    return value * CHUNK_SLOTS if index == 0 and value == chunk else value
+
+
 def chunk_blocks(immutable, chunk):
     """((slot, header hash), block bytes) of each block of a chunk."""
     entries = index_entries(immutable, chunk)
     data = (immutable / f"{chunk:05}.chunk").read_bytes()
     ends = [offset for offset, _, _ in entries[1:]] + [len(data)]
     for index, ((offset, header_hash, value), end) in enumerate(zip(entries, ends)):
-        # An epoch boundary block opens its chunk and records the epoch, not the slot.
-        slot = value * CHUNK_SLOTS if index == 0 and value == chunk else value
-        yield (slot, header_hash), data[offset:end]
+        yield (block_slot(chunk, index, value), header_hash), data[offset:end]
 
 
 def of_network(first_block, profile, files):
@@ -328,8 +402,7 @@ def expected_tip(immutable, chunks):
         entries = index_entries(immutable, chunk)
         if entries:
             _, header_hash, value = entries[-1]
-            boundary = len(entries) == 1 and value == chunk
-            return (value * CHUNK_SLOTS if boundary else value), header_hash
+            return block_slot(chunk, len(entries) - 1, value), header_hash
     raise Failure("the chunks hold no block")
 
 
@@ -354,6 +427,130 @@ def lab_config(text):
         if not skip:
             out.append(line)
     return "\n".join(out) + "\n" + LAB_KEYS
+
+
+def era_starts(immutable, chunks):
+    """(era, slot, header hash) of the first block of each era from Shelley on."""
+    starts, era = [], 1
+    for chunk in range(chunks):
+        entries = index_entries(immutable, chunk)
+        if not entries:
+            continue
+        with open(immutable / f"{chunk:05}.chunk", "rb") as file:
+            def era_at(offset):  # a block is the CBOR array [era, block]
+                file.seek(offset + 1)
+                return file.read(1)[0]
+
+            if era_at(entries[-1][0]) <= era:
+                continue
+            for index, (offset, header_hash, value) in enumerate(entries):
+                if era_at(offset) > era:
+                    era = era_at(offset)
+                    starts.append((era, block_slot(chunk, index, value), header_hash))
+    return starts
+
+
+def file_digests(folder):
+    return {str(path.relative_to(folder)): sha256(path)
+            for path in sorted(folder.rglob("*")) if path.is_file()}
+
+
+def binding(inputs):
+    """The identity of a ledger state: what it was computed from and at which slot."""
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
+def cached_state(states, inputs_at, tip_slot, ledger):
+    """Copy the newest unchanged cached state of this prefix into ledger; (slot, cache
+    entry, checkpoint), or Nones."""
+    for record_path in sorted(states.glob("[0-9]*/validated.json"), reverse=True):  # by slot
+        entry = record_path.parent
+        try:
+            record = json.loads(record_path.read_bytes())
+            slot = record["inputs"]["slot"]
+            if slot > tip_slot or record["inputs"] != inputs_at(slot):
+                continue
+            taken = ledger / f"{slot}_db-analyser"
+            shutil.copytree(entry / taken.name, taken)
+            if file_digests(taken) == record["state"]:
+                return slot, entry, record["checkpoint"]
+        except (FileNotFoundError, shutil.Error):  # another run pruned or replaced it
+            pass
+        shutil.rmtree(ledger, ignore_errors=True)
+    return None, None, False
+
+
+def save_state(states, inputs, taken, seconds, checkpoint):
+    """Copy a validated state into the cache; the cache entry."""
+    target = states / f"{inputs['slot']:012}-{binding(inputs)[:20]}"
+    stage = Path(tempfile.mkdtemp(prefix="stage.", dir=states))
+    shutil.copytree(taken, stage / taken.name)
+    record = {"inputs": inputs, "state": file_digests(stage / taken.name),
+              "checkpoint": checkpoint, "validation_seconds": round(seconds, 2)}
+    (stage / "validated.json").write_text(json.dumps(record, indent=1) + "\n")
+    shutil.rmtree(target, ignore_errors=True)  # a damaged entry for the same inputs
+    try:
+        stage.rename(target)
+    except OSError:  # another run saved it first
+        shutil.rmtree(stage)
+    return target
+
+
+def validated_ledger(root, profile, tools, config, database, chunks, tip_slot):
+    """Leave in database/ledger the ledger state at tip_slot that the stock db-analyser
+    computes with full validation of every block from genesis.
+
+    A cached state is used only when the node release, the configuration and genesis pins,
+    every chunk file up to its slot and its own files are unchanged. Validation resumes at
+    the newest such state. It keeps a state at the first block of each era from Shelley on
+    and at the tip; a checkpoint every CHECKPOINT_CHUNKS chunks only lasts until the next
+    state. Returns (seconds spent, binding of the tip state)."""
+    immutable = database / "immutable"
+    files = {file: sha256(immutable / file) for chunk in range(chunks)
+             for file in (f"{chunk:05}.{suffix}" for suffix in SUFFIXES)}
+    pins = {pin["path"]: pin["sha256"] for pin in config_pins(profile)}
+
+    def inputs_at(slot):
+        return {"node": tools["release"], "config": pins, "slot": slot,
+                "chunks": {file: digest for file, digest in files.items()
+                           if int(file[:5]) <= slot // CHUNK_SLOTS}}
+
+    states = root / "reference/states" / profile["name"]
+    states.mkdir(parents=True, exist_ok=True)
+    ledger = database / "ledger"
+    slot, entry, checkpoint = cached_state(states, inputs_at, tip_slot, ledger)
+    superseded = entry if checkpoint else None
+    kept = {start for _, start, _ in era_starts(immutable, chunks)} | {tip_slot}
+    checkpoints = {block_slot(chunk, len(entries) - 1, entries[-1][2])
+                   for chunk in range(CHECKPOINT_CHUNKS - 1, chunks, CHECKPOINT_CHUNKS)
+                   if (entries := index_entries(immutable, chunk))}
+    scope = ["--db-validation", "validate-all-blocks"]
+    seconds = 0
+    for target in sorted(t for t in kept | checkpoints if slot is None or t > slot):
+        started = time.monotonic()
+        resume = [] if slot is None else ["--analyse-from", str(slot)]
+        with open(database.parent / "validate.log", "ab") as out:
+            subprocess.run(
+                ["setpriv", "--pdeathsig", "KILL", "--", "nice", tools["analyser"],
+                 "--db", database, "--config", config, "--full-ledger-validation",
+                 "--store-ledger", str(target), *resume, *scope, *ANALYSER_RTS],
+                cwd=database.parent, stdin=subprocess.DEVNULL, stdout=out,
+                stderr=subprocess.STDOUT, check=True)
+        # db-analyser exits 0 at an invalid block: it stores the state before that block.
+        taken = ledger / f"{target}_db-analyser"
+        if not taken.is_dir():
+            raise Failure(f"db-analyser did not validate the blocks up to slot {target}")
+        spent = time.monotonic() - started
+        entry = save_state(states, inputs_at(target), taken, spent, target not in kept)
+        if superseded:
+            shutil.rmtree(superseded, ignore_errors=True)
+        superseded = entry if target not in kept else None
+        if slot is not None:
+            shutil.rmtree(ledger / f"{slot}_db-analyser")
+        slot, scope = target, []
+        seconds += spent
+        log(f"validated from genesis up to slot {target} ({spent:.0f} s)")
+    return round(seconds, 2), binding(inputs_at(tip_slot))
 
 
 def cbor_point(point):
@@ -508,7 +705,8 @@ class Peer:
 
 
 class CardanoNode(Peer):
-    """The stock node opens a copy of the chunks and replays them, or loads its snapshot."""
+    """The stock node opens a copy of the chunks and replays them, or loads a ledger state:
+    its own snapshot, or for Cardano the state that db-analyser validated."""
 
     logs = ("validate.log", "node.log")
     ipc = None
@@ -516,6 +714,7 @@ class CardanoNode(Peer):
 
     def __init__(self, root, *args):
         super().__init__(*args)
+        self.root = root
         self.name = f"cardano-node {NODE_RELEASES[self.profile['name']]}"
         self.immutable = self.run / "db" / "immutable"
         self.validate = self.profile["name"] in CARDANO_NETWORKS
@@ -523,19 +722,30 @@ class CardanoNode(Peer):
                          f"{self.profile['name']}-{self.profile['source']['commit'][:8]}-"
                          f"{self.binary.parent.name.rsplit('-', 1)[1]}-{self.tip[1].hex()}")
 
-    def start(self, immutable, timeout):
+    def prepare(self, immutable):
+        """The database of the run, a copy of the chunks, and its configuration."""
         database = self.run / "db"
-        cached = not self.validate and self.snapshot.is_dir()
         copy_chunks(immutable, self.immutable, self.chunks)
         (database / "protocolMagicId").write_text(str(self.magic))
-        if cached:
-            shutil.copytree(self.snapshot, database / "ledger")
         self.copy_config()
         self.config.write_text(lab_config(self.config.read_text()))
-        facts = {"ledger": "cached snapshot" if cached else "replayed from genesis"}
+        return database
+
+    def start(self, immutable, timeout):
+        database = self.prepare(immutable)
         if self.validate:
-            facts["validation"] = "db-analyser, full ledger validation from genesis"
-            facts["validation_seconds"] = self.validate_from_genesis(database, timeout)
+            seconds, state = validated_ledger(self.root, self.profile, self.tools,
+                                              self.config, database, self.chunks,
+                                              self.tip[0])
+            # The digests bind every chunk to the validated state: skip the node's pass.
+            (database / "clean").touch()
+            facts = {"ledger": "state validated from genesis by db-analyser",
+                     "validation_seconds": seconds, "validated_state": state}
+        else:
+            cached = self.snapshot.is_dir()
+            if cached:
+                shutil.copytree(self.snapshot, database / "ledger")
+            facts = {"ledger": "cached snapshot" if cached else "replayed from genesis"}
         topology = EMPTY_TOPOLOGY if self.profile["peers"] == "p2p" else {"Producers": []}
         (self.run / "topology.json").write_text(json.dumps(topology) + "\n")
         reader, self.ipc = os.pipe()  # the node shuts down cleanly when ipc closes
@@ -553,24 +763,6 @@ class CardanoNode(Peer):
             version = client.version
         self.ready = True
         return local, version, facts
-
-    def validate_from_genesis(self, database, timeout):
-        """The stock db-analyser applies each block of the copy with full ledger
-        validation; the node's own replay of its ImmutableDB skips these checks."""
-        started = time.monotonic()
-        with open(self.run / "validate.log", "wb") as out:
-            subprocess.run(
-                ["setpriv", "--pdeathsig", "KILL", "--", self.tools["analyser"],
-                 "--db", database, "--config", self.config,
-                 "--db-validation", "validate-all-blocks",
-                 "--store-ledger", str(self.tip[0]), "--full-ledger-validation"],
-                cwd=self.run, stdin=subprocess.DEVNULL, stdout=out,
-                stderr=subprocess.STDOUT, timeout=timeout, check=True)
-        # db-analyser exits 0 at an invalid block: it stores the state before that block.
-        if not (database / "ledger" / f"{self.tip[0]}_db-analyser").is_dir():
-            raise Failure(f"db-analyser did not validate the blocks up to slot {self.tip[0]}")
-        shutil.rmtree(database / "ledger")  # the node replays from genesis itself
-        return round(time.monotonic() - started, 2)
 
     def stop(self):
         if self.process is None:
@@ -721,6 +913,36 @@ def run_command(command, env, peer):
                 pass
 
 
+def log_tails(run, names):
+    for name in names:
+        if (run / name).is_file():
+            tail = (run / name).read_text(errors="replace").splitlines()[-40:]
+            log(f"end of {name}:\n" + "\n".join(tail))
+
+
+def stage(args, root, profile, tools, files, source):
+    """Validate the staged Cardano prefix now, so that later runs find its ledger state,
+    and print the first block of each era and the tip."""
+    immutable = check_source(source, args.chunks, profile, files)
+    tip = expected_tip(immutable, args.chunks)
+    run = Path(tempfile.mkdtemp(prefix="run.", dir=root / "reference"))
+    try:
+        node = CardanoNode(root, run, tools, args.port, profile, files, args.chunks, tip)
+        database = node.prepare(immutable)
+        _, state = validated_ledger(root, profile, tools, node.config, database,
+                                    args.chunks, tip[0])
+        for era, slot, header_hash in era_starts(node.immutable, args.chunks):
+            log(f"first {ERA_NAMES[era]} block: slot {slot} {header_hash.hex()}")
+        log(f"{args.chunks} chunks in {immutable}: tip slot {tip[0]} {tip[1].hex()}, "
+            f"validated state {state}")
+        return 0
+    except (Failure, OSError, subprocess.SubprocessError):
+        log_tails(run, ["validate.log"])
+        raise
+    finally:
+        shutil.rmtree(run)
+
+
 def serve(args, root, profile, tools, files):
     """Runs inside the private network namespace."""
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
@@ -770,10 +992,8 @@ def serve(args, root, profile, tools, files):
         log(f"stopped by signal {stop.signum}")
     except (Failure, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
         log(f"failed: {error}")
-        for name in peer.logs if peer else ():
-            if (run / name).is_file():
-                tail = (run / name).read_text(errors="replace").splitlines()[-40:]
-                log(f"end of {name}:\n" + "\n".join(tail))
+        if peer:
+            log_tails(run, peer.logs)
     finally:
         for signum in SIGNALS:
             signal.signal(signum, signal.SIG_IGN)
@@ -792,7 +1012,8 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--fetch", action="store_true",
-                        help="fetch and verify all pinned inputs, then exit")
+                        help="fetch and verify all pinned inputs, then exit; with "
+                             "--network cardano-* --chunks N: stage and validate N chunks")
     parser.add_argument("--node", choices=sorted(PEERS), default="cardano-node")
     parser.add_argument("--network", choices=sorted(NODE_RELEASES))
     parser.add_argument("--source", type=Path,
@@ -808,7 +1029,10 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.command[:1] == ["--"]:
         args.command = args.command[1:]
-    if not args.fetch:
+    if args.fetch and args.chunks is not None:
+        if args.network not in CARDANO_NETWORKS:
+            parser.error("--fetch --chunks stages a cardano-* prefix: give --network")
+    elif not args.fetch:
         if not (args.network and args.command):
             parser.error("--network and a command after -- are required")
         if args.source is None and args.network not in CARDANO_NETWORKS:
@@ -817,8 +1041,8 @@ def parse_args(argv):
             parser.error("--node dingo serves the Vector networks only")
         if args.chunks is None:
             args.chunks = DEFAULT_CHUNKS[args.network]
-        if args.chunks < 1:
-            parser.error("--chunks must be at least 1")
+    if args.chunks is not None and args.chunks < 1:
+        parser.error("--chunks must be at least 1")
     return args
 
 
@@ -828,15 +1052,21 @@ def main(argv):
     try:
         manifest = json.loads(MANIFEST.read_bytes())
         profiles = {entry["name"]: entry for entry in manifest["profiles"]}
+        if args.fetch and args.chunks is not None:
+            tools, files, source = inputs(root, manifest, "cardano-node",
+                                          profiles[args.network], args.source,
+                                          args.chunks, stage=True)
+            return stage(args, root, profiles[args.network], tools, files, source.resolve())
         if args.fetch:
             for network in NODE_RELEASES:
                 for node in PEERS:
                     if node != "dingo" or network in DINGO_NETWORKS:
-                        inputs(root, manifest, node, profiles[network], None)
+                        inputs(root, manifest, node, profiles[network], None,
+                               DEFAULT_CHUNKS[network])
             log(f"inputs verified in {root}")
             return 0
         tools, files, source = inputs(root, manifest, args.node, profiles[args.network],
-                                      args.source)
+                                      args.source, args.chunks)
         if os.environ.get(NETNS_MARK) != "1":
             if subprocess.run([*UNSHARE, "true"]).returncode:
                 raise Failure("cannot make a private user and network namespace")

@@ -11,6 +11,8 @@
 // so these repeat <rocksdb/c.h> instead of including it.
 typedef struct rocksdb_pinnableslice_t rocksdb_pinnableslice_t;
 typedef struct rocksdb_iterator_t rocksdb_iterator_t;
+typedef struct rocksdb_readoptions_t rocksdb_readoptions_t;
+void rocksdb_readoptions_set_iterate_upper_bound(rocksdb_readoptions_t *options, const char *key, size_t len);
 void rocksdb_free(void *ptr);
 const char *rocksdb_pinnableslice_value(const rocksdb_pinnableslice_t *slice, size_t *len);
 const char *rocksdb_iter_key(const rocksdb_iterator_t *iter, size_t *len);
@@ -23,6 +25,14 @@ uint64_t marrow_store_next_instance(void) {
     return atomic_fetch_add(&next, 1);
 }
 
+// State keys start with 's'. An iterator bounded at the next kind byte never walks the records
+// after them, such as the tombstones of pruned undo records. RocksDB keeps the pointer, so the
+// bound is static.
+void marrow_store_bound_state(rocksdb_readoptions_t *options) {
+    static const char end = 't';
+    rocksdb_readoptions_set_iterate_upper_bound(options, &end, 1);
+}
+
 // Copies at most cap bytes of an error message, frees it and returns the bytes copied.
 uint64_t marrow_store_error_take(char *message, uint8_t *out, size_t cap) {
     size_t len = strlen(message);
@@ -30,12 +40,6 @@ uint64_t marrow_store_error_take(char *message, uint8_t *out, size_t cap) {
     if (len != 0) memcpy(out, message, len);
     rocksdb_free(message);
     return len;
-}
-
-// Copies a value returned by a RocksDB get, whose reported length is len, and frees it.
-void marrow_store_value_take(char *value, uint8_t *out, size_t len) {
-    if (len != 0) memcpy(out, value, len);
-    rocksdb_free(value);
 }
 
 uint64_t marrow_store_pinned_len(const rocksdb_pinnableslice_t *slice) {

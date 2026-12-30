@@ -90,6 +90,8 @@ pub fn Error.describe(e: Error) -> str {
 pub linear struct Store {
     priv db: DbRef
     priv read: ReadRef
+    // As `read`, with iterators bounded to the state records.
+    priv states: ReadRef
     priv write: WriteRef
     priv identity: Vec<u8>
     priv window: u64
@@ -120,6 +122,10 @@ pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits 
     let read = Native.read_options_create()
     errdefer Native.read_options_destroy(read)
     Native.read_options_set_verify_checksums(read, 1)
+    let states = Native.read_options_create()
+    errdefer Native.read_options_destroy(states)
+    Native.read_options_set_verify_checksums(states, 1)
+    Native.read_options_bound_state(states)
     let write = Native.write_options_create()
     errdefer Native.write_options_destroy(write)
     Native.write_options_set_sync(write, 1)
@@ -137,6 +143,7 @@ pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits 
     Store {
         db,
         read,
+        states,
         write,
         identity: expected,
         window: identity.rollback_window,
@@ -151,13 +158,17 @@ pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits 
     }
 }
 
+/// Closes the store. Unless a write failed, the memtable goes to a table file first, so that
+/// the next opening has no log to replay.
 pub fn Store.close(move s: Store) needs { Native } {
-    let Store { db, read, write, views, .. } = move s
+    let Store { db, read, states, write, views, unusable, .. } = move s
     for view in views {
         if view is .Some(pinned) { free_native(db, pinned) }
     }
+    if !unusable { flush_memtable(db) }
     Native.close(db)
     Native.read_options_destroy(read)
+    Native.read_options_destroy(states)
     Native.write_options_destroy(write)
 }
 
@@ -192,14 +203,15 @@ pub fn Store.commit(
     let height = target + blocks.len()
     let immutable = immutable_after(s, target, blocks)?
 
-    let batch = Native.batch_create(0, 1)
+    let batch = Native.batch_create()
     defer Native.batch_destroy(batch)
-    undo_above(s, batch, target)?
+    let pending = Pending { batch, written: std.BTreeMap.new() }
+    undo_above(s, mut pending, target)?
     // Records at or below the new immutable height are no longer needed.
     for h in s.immutable + 1..=std.num.min(immutable, target) {
         Native.batch_delete(batch, height_key(KIND_UNDO, h))
     }
-    let tip = apply(s, batch, target, blocks, immutable)?
+    let tip = apply(s, mut pending, target, blocks, immutable)?
     Native.batch_put(batch, KEY_HEAD, head_value(height, immutable))
 
     let written: u64 = 0
@@ -262,6 +274,8 @@ pub fn Store.state(s: Store, key: [u8], at: Option<Snapshot> = .None) -> Option<
 pub fn Store.state_scan(s: Store, from: [u8], limit: u64, at: Option<Snapshot> = .None) -> Vec<Entry>
     needs { Native } fails { Error } {
     let (read, _) = view(s, at)?
+    // The options of a snapshot are bounded to the state records already.
+    let read = if at is .None { s.states } else { read }
     let page = raw_scan(s.db, read, prefixed_key(KIND_STATE, from), .Some(KIND_STATE), limit)?
     for entry in mut page { entry.key = entry.key.view_of()[1..].to_vec() }
     page
@@ -405,7 +419,7 @@ priv fn check_unused(path: str) needs { std.sys.Fs } fails { Error } {
 }
 
 priv fn initialize(db: DbRef, write: WriteRef, identity: [u8]) needs { Native } fails { Error } {
-    let batch = Native.batch_create(0, 1)
+    let batch = Native.batch_create()
     defer Native.batch_destroy(batch)
     Native.batch_put(batch, KEY_SCHEMA, u32_value(SCHEMA_VERSION))
     Native.batch_put(batch, KEY_IDENTITY, identity)
@@ -458,40 +472,61 @@ priv fn immutable_after(s: Store, target: u64, blocks: Vec<Block>) -> u64 needs 
     low
 }
 
+/// The records of one commit. A write batch cannot be read, so the values that it leaves at
+/// state and hash keys are kept here too: a later step reads what an earlier one wrote.
+priv struct Pending {
+    batch: BatchRef,
+    written: std.BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+}
+
+priv fn Pending.put(mut p: Pending, move key: Vec<u8>, value: [u8]) needs { Native } {
+    Native.batch_put(p.batch, key, value)
+    p.written.insert(key, .Some(value.to_vec()))
+}
+
+priv fn Pending.delete(mut p: Pending, move key: Vec<u8>) needs { Native } {
+    Native.batch_delete(p.batch, key)
+    p.written.insert(key, .None)
+}
+
+/// The value at `key` once the change is written.
+priv fn Pending.get(p: Pending, s: Store, key: Vec<u8>) -> Option<Vec<u8>> needs { Native } fails { Error } {
+    if p.written.get_cloned(key) is .Some(value) { return value }
+    db_get(s.db, s.read, key)?
+}
+
 /// Restores the state of every block above `target`, newest first, and drops their records.
-priv fn undo_above(s: Store, batch: BatchRef, target: u64) needs { Native } fails { Error } {
+priv fn undo_above(s: Store, mut pending: Pending, target: u64) needs { Native } fails { Error } {
     loop (height: u64 = s.height) {
         if height <= target { break }
         let .Some(record) = db_get(s.db, s.read, height_key(KIND_UNDO, height))? else {
             fail corrupt("undo record is missing")
         }
         let entries = decode_undo(record)?
-        for i in 0..entries.len() {
-            let last = entries.len() - 1 - i
-            if entries[last].old is .Some(value) {
-                Native.batch_put(batch, entries[last].key, value)
-            } else {
-                Native.batch_delete(batch, entries[last].key)
-            }
+        while entries.try_pop() is .Some(entry) {
+            let Undo { key, old } = move entry
+            if old is .Some(value) { pending.put(key, value) } else { pending.delete(key) }
         }
         let entry = chain_at(s.db, s.read, height)?
-        Native.batch_delete(batch, prefixed_key(KIND_HASH, entry.hash))
-        Native.batch_delete(batch, height_key(KIND_CHAIN, height))
-        Native.batch_delete(batch, height_key(KIND_BLOCK, height))
-        Native.batch_delete(batch, height_key(KIND_UNDO, height))
+        pending.delete(prefixed_key(KIND_HASH, entry.hash))
+        Native.batch_delete(pending.batch, height_key(KIND_CHAIN, height))
+        Native.batch_delete(pending.batch, height_key(KIND_BLOCK, height))
+        Native.batch_delete(pending.batch, height_key(KIND_UNDO, height))
         continue(height - 1)
     }
 }
 
-/// Adds `blocks` above `target` to the batch and returns the new tip.
+/// Adds `blocks` above `target` to the change and returns the new tip.
 priv fn apply(
     s: Store,
-    batch: BatchRef,
+    mut pending: Pending,
     target: u64,
     blocks: Vec<Block>,
     immutable: u64,
 ) -> wire.Tip needs { Native } fails { Error } {
     let tip = if target == s.height { s.tip } else { tip_at(s.db, s.read, target)? }
+    // The encoded undo records of the blocks above `immutable`, with their heights.
+    let undos: Vec<(u64, Vec<u8>)> = []
     for i in 0..blocks.len() {
         let height = target + i + 1
         if tip.point is .At { hash, .. } {
@@ -499,26 +534,33 @@ priv fn apply(
             if !follows || !std.bytes.eq(blocks[i].parent, hash) { fail .BrokenLink { height } }
         }
         let index = prefixed_key(KIND_HASH, blocks[i].hash)
-        if batch_read(batch, s.db, s.read, index)? is .Some(_) { fail .DuplicateBlock { height } }
+        if pending.get(s, index)? is .Some(_) { fail .DuplicateBlock { height } }
         // Only blocks that can still be undone need the values they replace.
         let undo: Vec<Undo> = []
         for write in blocks[i].writes {
             let key = match write {
                 .Put { key, .. } | .Delete { key } => prefixed_key(KIND_STATE, key),
             }
-            if height > immutable { undo.push(Undo { key: key.clone(), old: batch_read(batch, s.db, s.read, key)? }) }
+            if height > immutable { undo.push(Undo { key: key.clone(), old: pending.get(s, key)? }) }
             match write {
-                .Put { value, .. } => Native.batch_put(batch, key, value),
-                .Delete { .. } => Native.batch_delete(batch, key),
+                .Put { value, .. } => pending.put(key, value),
+                .Delete { .. } => pending.delete(key),
             }
         }
-        if height > immutable { Native.batch_put(batch, height_key(KIND_UNDO, height), encode_undo(undo)) }
-        let entry = ChainEntry { slot: blocks[i].slot, number: blocks[i].number, hash: blocks[i].hash }
-        Native.batch_put(batch, height_key(KIND_CHAIN, height), chain_value(entry))
-        Native.batch_put(batch, height_key(KIND_BLOCK, height), blocks[i].bytes)
-        Native.batch_put(batch, index, u64_value(height))
-        tip = wire.Tip { point: .At { slot: entry.slot, hash: entry.hash }, number: entry.number }
+        if height > immutable { undos.push((height, encode_undo(undo))) }
+        pending.put(index, u64_value(height))
+        tip = wire.Tip { point: .At { slot: blocks[i].slot, hash: blocks[i].hash }, number: blocks[i].number }
     }
+    // The keys of these records rise with the height. Put in one kind at a time, each lands next
+    // to the one before it, which spares the memtable a search.
+    for i in 0..blocks.len() {
+        let entry = ChainEntry { slot: blocks[i].slot, number: blocks[i].number, hash: blocks[i].hash }
+        Native.batch_put(pending.batch, height_key(KIND_CHAIN, target + i + 1), chain_value(entry))
+    }
+    for i in 0..blocks.len() {
+        Native.batch_put(pending.batch, height_key(KIND_BLOCK, target + i + 1), blocks[i].bytes)
+    }
+    for (height, record) in undos { Native.batch_put(pending.batch, height_key(KIND_UNDO, height), record) }
     tip
 }
 
@@ -527,9 +569,7 @@ priv fn is_empty(db: DbRef, read: ReadRef) -> bool needs { Native } fails { Erro
     defer Native.iter_destroy(iter)
     Native.iter_seek(iter, "")
     let empty = Native.iter_valid(iter) == 0
-    let error: u64 = 0
-    Native.iter_error(iter, mut error)
-    check(error, "scan")?
+    check_iter(iter)?
     empty
 }
 
@@ -546,8 +586,6 @@ priv fn raw_scan(db: DbRef, read: ReadRef, from: [u8], kind: Option<u8>, limit: 
         out.push(Entry { key, value: iter_value(iter) })
         Native.iter_next(iter)
     }
-    let error: u64 = 0
-    Native.iter_error(iter, mut error)
-    check(error, "scan")?
+    check_iter(iter)?
     out
 }

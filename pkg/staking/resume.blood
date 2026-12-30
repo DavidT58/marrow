@@ -1,0 +1,601 @@
+// The records of a local restart: the whole mutable state, and the snapshots that the epoch
+// boundaries keep. They are not a peer format. The ledger that holds them owns their version, and
+// reads only what it wrote from a state that it validated itself. A map goes in the order of its
+// keys, so its seed does not show.
+namespace staking
+
+// The fewest bytes of pool parameters in a record, without owners, relays and metadata.
+priv const PARAMS_BYTES: u64 = 111
+
+/// Writes every mutable part of the state. The seed and the pool network are static: the new state
+/// of a restart has its own.
+pub fn State.save_resume(s: State, mut w: checkpoint.Writer) {
+    write_accounts(mut w, s.accounts)
+    write_pointers(mut w, s.pointers)
+    write_amounts(mut w, s.stake)
+    write_pointer_stake(mut w, s.pointer_stake)
+    write_pools(mut w, s.pools)
+    write_future_pools(mut w, s.future_pools)
+    write_retirements(mut w, s.retiring)
+    write_vrf_uses(mut w, s.vrfs)
+    write_dreps(mut w, s.dreps)
+    write_delegations(mut w, s.genesis)
+    write_scheduled(mut w, s.future_genesis)
+    write_amounts(mut w, s.from_reserves)
+    write_amounts(mut w, s.from_treasury)
+    w.signed(s.delta_reserves)
+    w.signed(s.delta_treasury)
+}
+
+/// Replaces every mutable part of `s`, a new state of the validated genesis, with the record of
+/// [[State.save_resume]]. On a failure `s` holds only a part of the record: discard it.
+pub fn State.load_resume(mut s: State, mut r: checkpoint.Reader) fails { checkpoint.Error } {
+    s.accounts = read_accounts(mut r, s.seed)?
+    s.pointers = read_pointers(mut r, s.seed)?
+    // The ledger keeps no empty stake, but a MIR certificate can owe nothing.
+    s.stake = read_amounts(mut r, s.seed, 1)?
+    s.pointer_stake = read_pointer_stake(mut r, s.seed)?
+    s.pools = read_pools(mut r, s.seed, s.pool_network)?
+    s.future_pools = read_future_pools(mut r, s.seed)?
+    s.retiring = read_retirements(mut r, s.seed)?
+    s.vrfs = read_vrf_uses(mut r, s.seed)?
+    s.dreps = read_dreps(mut r, s.seed)?
+    s.genesis = read_delegations(mut r)?
+    s.future_genesis = read_scheduled(mut r)?
+    s.from_reserves = read_amounts(mut r, s.seed, 0)?
+    s.from_treasury = read_amounts(mut r, s.seed, 0)?
+    s.delta_reserves = r.signed()?
+    s.delta_treasury = r.signed()?
+}
+
+/// Writes a snapshot, whose lists are in their order already.
+pub fn Snapshot.save_resume(s: Snapshot, mut w: checkpoint.Writer) {
+    write_stakers(mut w, s.stakers)
+    write_stakers(mut w, s.idle)
+    w.word(s.pools.len())
+    for p in s.pools {
+        w.fixed(p.id)
+        w.word(p.delegators)
+        write_params(mut w, p.params)
+        write_hashes(mut w, p.self_owners)
+    }
+}
+
+/// Reads the record of [[Snapshot.save_resume]].
+pub fn Snapshot.read_resume(mut r: checkpoint.Reader) -> Snapshot fails { checkpoint.Error } {
+    let stakers = read_stakers(mut r, false)?
+    let idle = read_stakers(mut r, true)?
+    // The id, the delegators, the parameters and the count of the self-owners.
+    let n = r.count(28 + 8 + PARAMS_BYTES + 8)?
+    let pools = Vec.with_capacity<PoolSnapshot>(n)
+    let last: Option<[u8; 28]> = .None
+    for _ in 0..n {
+        let id = next_hash28(mut r, mut last)?
+        let delegators = r.word()?
+        let params = read_params(mut r)?
+        let self_owners = read_hashes(mut r)?
+        pools.push(PoolSnapshot { id, delegators, params, self_owners })
+    }
+    Snapshot { stakers, idle, pools }
+}
+
+priv fn write_stakers(mut w: checkpoint.Writer, list: [Staker]) {
+    w.word(list.len())
+    for staker in list {
+        w.credential(staker.credential)
+        w.word(staker.stake)
+        w.fixed(staker.pool)
+    }
+}
+
+// Stakers hold stake; idle delegates hold none.
+priv fn read_stakers(mut r: checkpoint.Reader, idle: bool) -> Vec<Staker> fails { checkpoint.Error } {
+    let n = r.count(29 + 8 + 28)?
+    let out = Vec.with_capacity<Staker>(n)
+    let last: Option<address.Credential> = .None
+    for _ in 0..n {
+        let credential = next_credential(mut r, mut last)?
+        let stake = r.word()?
+        if (stake == 0) != idle { fail checkpoint.Error.Invalid }
+        out.push(Staker { credential, stake, pool: r.hash28()? })
+    }
+    out
+}
+
+priv fn write_accounts(mut w: checkpoint.Writer, map: std.SecureMap<CredentialKey, Account>) {
+    let keys = map.keys_view()
+    let accounts = map.values_view()
+    w.word(keys.len())
+    for (_, i) in credential_order(keys) {
+        w.credential(keys[i].credential)
+        let account = accounts[i]
+        w.word(account.balance)
+        w.word(account.deposit)
+        w.flag(account.pool.is_some())
+        if account.pool is .Some(pool) { w.fixed(pool) }
+        w.flag(account.drep.is_some())
+        if account.drep is .Some(drep) { w.drep(drep) }
+        w.flag(account.pointer.is_some())
+        if account.pointer is .Some(pointer) { w.word(pointer_key(pointer)) }
+    }
+}
+
+priv fn read_accounts(
+    mut r: checkpoint.Reader, seed: [u8; 16],
+) -> std.SecureMap<CredentialKey, Account> fails { checkpoint.Error } {
+    // The credential, two words and three flags.
+    let n = r.count(29 + 16 + 3)?
+    let out: std.SecureMap<CredentialKey, Account> = sized(seed, n)
+    let last: Option<address.Credential> = .None
+    for _ in 0..n {
+        let credential = next_credential(mut r, mut last)?
+        let balance = r.word()?
+        let deposit = r.word()?
+        let pool: Option<[u8; 28]> = if r.flag()? { .Some(r.hash28()?) } else { .None }
+        let drep: Option<certificates.DRep> = if r.flag()? { .Some(r.drep()?) } else { .None }
+        let pointer: Option<address.Pointer> = if r.flag()? { .Some(pointer_of(r.word()?)) } else { .None }
+        out.insert(CredentialKey { credential }, Account { balance, deposit, pool, drep, pointer })
+    }
+    out
+}
+
+// The inverse of `pointer_key`.
+priv fn pointer_of(key: u64) -> address.Pointer {
+    address.Pointer { slot: (key >> 32).to_u32(), tx: ((key >> 16) & 0xffff).to_u16(), cert: (key & 0xffff).to_u16() }
+}
+
+priv fn write_pointers(mut w: checkpoint.Writer, map: std.SecureMap<u64, address.Credential>) {
+    let keys = map.keys_view()
+    let holders = map.values_view()
+    w.word(keys.len())
+    for i in word_order(keys) {
+        w.word(keys[i])
+        w.credential(holders[i])
+    }
+}
+
+priv fn read_pointers(
+    mut r: checkpoint.Reader, seed: [u8; 16],
+) -> std.SecureMap<u64, address.Credential> fails { checkpoint.Error } {
+    let n = r.count(8 + 29)?
+    let out: std.SecureMap<u64, address.Credential> = sized(seed, n)
+    let last: Option<u64> = .None
+    for _ in 0..n {
+        let key = next_word(mut r, mut last)?
+        out.insert(key, r.credential()?)
+    }
+    out
+}
+
+priv fn write_amounts(mut w: checkpoint.Writer, map: std.SecureMap<CredentialKey, u64>) {
+    let keys = map.keys_view()
+    let amounts = map.values_view()
+    w.word(keys.len())
+    for (_, i) in credential_order(keys) {
+        w.credential(keys[i].credential)
+        w.word(amounts[i])
+    }
+}
+
+// Amounts below `least` are not part of a ledger state.
+priv fn read_amounts(
+    mut r: checkpoint.Reader, seed: [u8; 16], least: u64,
+) -> std.SecureMap<CredentialKey, u64> fails { checkpoint.Error } {
+    let n = r.count(29 + 8)?
+    let out: std.SecureMap<CredentialKey, u64> = sized(seed, n)
+    let last: Option<address.Credential> = .None
+    for _ in 0..n {
+        let credential = next_credential(mut r, mut last)?
+        let amount = r.word()?
+        if amount < least { fail checkpoint.Error.Invalid }
+        out.insert(CredentialKey { credential }, amount)
+    }
+    out
+}
+
+priv fn write_pointer_stake(mut w: checkpoint.Writer, map: std.SecureMap<u64, u64>) {
+    let keys = map.keys_view()
+    let amounts = map.values_view()
+    w.word(keys.len())
+    for i in word_order(keys) {
+        w.word(keys[i])
+        w.word(amounts[i])
+    }
+}
+
+priv fn read_pointer_stake(
+    mut r: checkpoint.Reader, seed: [u8; 16],
+) -> std.SecureMap<u64, u64> fails { checkpoint.Error } {
+    let n = r.count(16)?
+    let out: std.SecureMap<u64, u64> = sized(seed, n)
+    let last: Option<u64> = .None
+    for _ in 0..n {
+        let key = next_word(mut r, mut last)?
+        let amount = r.word()?
+        if amount == 0 { fail checkpoint.Error.Invalid }
+        out.insert(key, amount)
+    }
+    out
+}
+
+priv fn write_pools(mut w: checkpoint.Writer, map: std.SecureMap<Hash28, PoolState>) {
+    let keys = map.keys_view()
+    let pools = map.values_view()
+    w.word(keys.len())
+    for i in hash28_order(keys) {
+        w.fixed(keys[i].bytes)
+        write_params(mut w, pools[i].params)
+        w.word(pools[i].deposit)
+        w.flag(pools[i].genesis)
+    }
+}
+
+// An active pool keeps the reward address that the pool network of the state gives it.
+priv fn read_pools(
+    mut r: checkpoint.Reader, seed: [u8; 16], network: Option<address.Network>,
+) -> std.SecureMap<Hash28, PoolState> fails { checkpoint.Error } {
+    // The id, the parameters, the deposit and the genesis flag.
+    let n = r.count(28 + PARAMS_BYTES + 9)?
+    let out: std.SecureMap<Hash28, PoolState> = sized(seed, n)
+    let last: Option<[u8; 28]> = .None
+    for _ in 0..n {
+        let bytes = next_hash28(mut r, mut last)?
+        let params = read_params(mut r)?
+        if network is .Some(id) && params.reward_account.network != id { fail checkpoint.Error.Invalid }
+        let deposit = r.word()?
+        let genesis = r.flag()?
+        out.insert(Hash28 { bytes }, PoolState { params, deposit, genesis })
+    }
+    out
+}
+
+priv fn write_future_pools(mut w: checkpoint.Writer, map: std.SecureMap<Hash28, PoolParams>) {
+    let keys = map.keys_view()
+    let pending = map.values_view()
+    w.word(keys.len())
+    for i in hash28_order(keys) {
+        w.fixed(keys[i].bytes)
+        write_params(mut w, pending[i])
+    }
+}
+
+priv fn read_future_pools(
+    mut r: checkpoint.Reader, seed: [u8; 16],
+) -> std.SecureMap<Hash28, PoolParams> fails { checkpoint.Error } {
+    let n = r.count(28 + PARAMS_BYTES)?
+    let out: std.SecureMap<Hash28, PoolParams> = sized(seed, n)
+    let last: Option<[u8; 28]> = .None
+    for _ in 0..n {
+        let bytes = next_hash28(mut r, mut last)?
+        out.insert(Hash28 { bytes }, read_params(mut r)?)
+    }
+    out
+}
+
+priv fn write_retirements(mut w: checkpoint.Writer, map: std.SecureMap<Hash28, u64>) {
+    let keys = map.keys_view()
+    let epochs = map.values_view()
+    w.word(keys.len())
+    for i in hash28_order(keys) {
+        w.fixed(keys[i].bytes)
+        w.word(epochs[i])
+    }
+}
+
+priv fn read_retirements(
+    mut r: checkpoint.Reader, seed: [u8; 16],
+) -> std.SecureMap<Hash28, u64> fails { checkpoint.Error } {
+    let n = r.count(28 + 8)?
+    let out: std.SecureMap<Hash28, u64> = sized(seed, n)
+    let last: Option<[u8; 28]> = .None
+    for _ in 0..n {
+        let bytes = next_hash28(mut r, mut last)?
+        out.insert(Hash28 { bytes }, r.word()?)
+    }
+    out
+}
+
+priv fn write_vrf_uses(mut w: checkpoint.Writer, map: std.SecureMap<Hash32, u64>) {
+    let keys = map.keys_view()
+    let uses = map.values_view()
+    w.word(keys.len())
+    for i in hash32_order(keys) {
+        w.fixed(keys[i].bytes)
+        w.word(uses[i])
+    }
+}
+
+priv fn read_vrf_uses(
+    mut r: checkpoint.Reader, seed: [u8; 16],
+) -> std.SecureMap<Hash32, u64> fails { checkpoint.Error } {
+    let n = r.count(32 + 8)?
+    let out: std.SecureMap<Hash32, u64> = sized(seed, n)
+    let last: Option<[u8; 32]> = .None
+    for _ in 0..n {
+        let bytes = next_hash32(mut r, mut last)?
+        let uses = r.word()?
+        if uses == 0 { fail checkpoint.Error.Invalid }
+        out.insert(Hash32 { bytes }, uses)
+    }
+    out
+}
+
+// The reverse delegation sets are kept as they are: they can differ from the choices that the
+// accounts have now.
+priv fn write_dreps(
+    mut w: checkpoint.Writer, map: std.SecureMap<CredentialKey, std.SecureMap<CredentialKey, bool>>,
+) {
+    let keys = map.keys_view()
+    let sets = map.values_view()
+    w.word(keys.len())
+    for (_, i) in credential_order(keys) {
+        w.credential(keys[i].credential)
+        let members = sets[i].keys_view()
+        w.word(members.len())
+        for (_, j) in credential_order(members) { w.credential(members[j].credential) }
+    }
+}
+
+priv fn read_dreps(
+    mut r: checkpoint.Reader, seed: [u8; 16],
+) -> std.SecureMap<CredentialKey, std.SecureMap<CredentialKey, bool>> fails { checkpoint.Error } {
+    let n = r.count(29 + 8)?
+    let out: std.SecureMap<CredentialKey, std.SecureMap<CredentialKey, bool>> = sized(seed, n)
+    let last: Option<address.Credential> = .None
+    for _ in 0..n {
+        let drep = next_credential(mut r, mut last)?
+        let count = r.count(29)?
+        let members: std.SecureMap<CredentialKey, bool> = sized(seed, count)
+        let member: Option<address.Credential> = .None
+        for _ in 0..count { members.insert(CredentialKey { credential: next_credential(mut r, mut member)? }, true) }
+        out.insert(CredentialKey { credential: drep }, members)
+    }
+    out
+}
+
+priv fn write_delegation(mut w: checkpoint.Writer, d: GenesisDelegation) {
+    w.fixed(d.genesis)
+    w.fixed(d.delegate)
+    w.fixed(d.vrf)
+}
+
+priv fn read_delegation(mut r: checkpoint.Reader) -> GenesisDelegation fails { checkpoint.Error } {
+    let genesis = r.hash28()?
+    let delegate = r.hash28()?
+    GenesisDelegation { genesis, delegate, vrf: r.hash32()? }
+}
+
+priv fn write_delegations(mut w: checkpoint.Writer, list: [GenesisDelegation]) {
+    w.word(list.len())
+    for d in list { write_delegation(mut w, d) }
+}
+
+priv fn read_delegations(mut r: checkpoint.Reader) -> Vec<GenesisDelegation> fails { checkpoint.Error } {
+    let n = r.count(88)?
+    let out = Vec.with_capacity<GenesisDelegation>(n)
+    for _ in 0..n {
+        let next = read_delegation(mut r)?
+        if !out.is_empty() && !(std.bytes.cmp(out[out.len() - 1].genesis, next.genesis) is .Less) {
+            fail checkpoint.Error.Invalid
+        }
+        out.push(next)
+    }
+    out
+}
+
+// The pending delegations keep the order in which their certificates scheduled them.
+priv fn write_scheduled(mut w: checkpoint.Writer, list: [FutureDelegation]) {
+    w.word(list.len())
+    for f in list {
+        w.word(f.slot)
+        write_delegation(mut w, f.delegation)
+    }
+}
+
+priv fn read_scheduled(mut r: checkpoint.Reader) -> Vec<FutureDelegation> fails { checkpoint.Error } {
+    let n = r.count(8 + 88)?
+    let out = Vec.with_capacity<FutureDelegation>(n)
+    for _ in 0..n {
+        let slot = r.word()?
+        out.push(FutureDelegation { slot, delegation: read_delegation(mut r)? })
+    }
+    out
+}
+
+priv fn write_params(mut w: checkpoint.Writer, p: PoolParams) {
+    w.fixed(p.vrf)
+    w.word(p.pledge)
+    w.word(p.cost)
+    w.word(p.margin.numerator)
+    w.word(p.margin.denominator)
+    w.reward(p.reward_account)
+    write_hashes(mut w, p.owners)
+    w.word(p.relays.len())
+    for relay in p.relays { write_relay(mut w, relay) }
+    w.flag(p.metadata.is_some())
+    if p.metadata is .Some(m) {
+        w.bytes(m.url)
+        w.bytes(m.hash)
+    }
+}
+
+// The cost is the one that the pool registered, also when the minimum is higher now.
+priv fn read_params(mut r: checkpoint.Reader) -> PoolParams fails { checkpoint.Error } {
+    let vrf = r.hash32()?
+    let pledge = r.word()?
+    let cost = r.word()?
+    let numerator = r.word()?
+    let denominator = r.word()?
+    // The reward calculation divides by the denominator.
+    if denominator == 0 || numerator > denominator { fail checkpoint.Error.Invalid }
+    let reward_account = r.reward()?
+    let owners = read_hashes(mut r)?
+    let n = r.count(4)?
+    let relays = Vec.with_capacity<Relay>(n)
+    for _ in 0..n { relays.push(read_relay(mut r)?) }
+    let metadata: Option<Metadata> = .None
+    if r.flag()? {
+        let url = r.bytes()?
+        metadata = .Some(Metadata { url, hash: r.bytes()? })
+    }
+    let margin = certificates.Ratio { numerator, denominator }
+    PoolParams { vrf, pledge, cost, margin, reward_account, owners, relays, metadata }
+}
+
+priv fn write_hashes(mut w: checkpoint.Writer, list: [[u8; 28]]) {
+    w.word(list.len())
+    for hash in list { w.fixed(hash) }
+}
+
+// The owners of a pool, which ascend without repeats.
+priv fn read_hashes(mut r: checkpoint.Reader) -> Vec<[u8; 28]> fails { checkpoint.Error } {
+    let n = r.count(28)?
+    let out = Vec.with_capacity<[u8; 28]>(n)
+    let last: Option<[u8; 28]> = .None
+    for _ in 0..n { out.push(next_hash28(mut r, mut last)?) }
+    out
+}
+
+priv fn write_relay(mut w: checkpoint.Writer, relay: Relay) {
+    match relay {
+        .SingleHostAddr { port, ipv4, ipv6 } => {
+            w.byte(0)
+            write_port(mut w, port)
+            w.flag(ipv4.is_some())
+            if ipv4 is .Some(ip) { w.fixed(ip) }
+            w.flag(ipv6.is_some())
+            if ipv6 is .Some(ip) { w.fixed(ip) }
+        }
+        .SingleHostName { port, name } => {
+            w.byte(1)
+            write_port(mut w, port)
+            w.bytes(name)
+        }
+        .MultiHostName { name } => {
+            w.byte(2)
+            w.bytes(name)
+        }
+    }
+}
+
+priv fn read_relay(mut r: checkpoint.Reader) -> Relay fails { checkpoint.Error } {
+    match r.byte()? {
+        0 => {
+            let port = read_port(mut r)?
+            let ipv4: Option<[u8; 4]> = .None
+            if r.flag()? {
+                let ip: [u8; 4] = [0; 4]
+                r.fixed(mut ip)?
+                ipv4 = .Some(ip)
+            }
+            let ipv6: Option<[u8; 16]> = .None
+            if r.flag()? {
+                let ip: [u8; 16] = [0; 16]
+                r.fixed(mut ip)?
+                ipv6 = .Some(ip)
+            }
+            .SingleHostAddr { port, ipv4, ipv6 }
+        }
+        1 => {
+            let port = read_port(mut r)?
+            .SingleHostName { port, name: r.bytes()? }
+        }
+        2 => .MultiHostName { name: r.bytes()? },
+        _ => fail checkpoint.Error.Invalid,
+    }
+}
+
+priv fn write_port(mut w: checkpoint.Writer, port: Option<u16>) {
+    w.flag(port.is_some())
+    if port is .Some(number) { w.uint(number.to_u32()) }
+}
+
+priv fn read_port(mut r: checkpoint.Reader) -> Option<u16> fails { checkpoint.Error } {
+    if !r.flag()? { return .None }
+    let number = r.uint()?
+    if number > 0xffff { fail checkpoint.Error.Invalid }
+    .Some(number.to_u16())
+}
+
+// The maps of a state are keyed by its seed.
+priv fn sized<K, V>(seed: [u8; 16], entries: u64) -> std.SecureMap<K, V> {
+    std.SecureMap.with_key_and_capacity(std.crypto.SipKey.from_bytes(seed), entries)
+}
+
+// The next key of a list that ascends without repeats.
+priv fn next_credential(
+    mut r: checkpoint.Reader, mut last: Option<address.Credential>,
+) -> address.Credential fails { checkpoint.Error } {
+    let next = r.credential()?
+    if last is .Some(before) && !(std.Ord.cmp(before, next) is .Less) { fail checkpoint.Error.Invalid }
+    last = .Some(next)
+    next
+}
+
+priv fn next_hash28(mut r: checkpoint.Reader, mut last: Option<[u8; 28]>) -> [u8; 28] fails { checkpoint.Error } {
+    let next = r.hash28()?
+    if last is .Some(before) && !(std.bytes.cmp(before, next) is .Less) { fail checkpoint.Error.Invalid }
+    last = .Some(next)
+    next
+}
+
+priv fn next_hash32(mut r: checkpoint.Reader, mut last: Option<[u8; 32]>) -> [u8; 32] fails { checkpoint.Error } {
+    let next = r.hash32()?
+    if last is .Some(before) && !(std.bytes.cmp(before, next) is .Less) { fail checkpoint.Error.Invalid }
+    last = .Some(next)
+    next
+}
+
+priv fn next_word(mut r: checkpoint.Reader, mut last: Option<u64>) -> u64 fails { checkpoint.Error } {
+    let next = r.word()?
+    if last is .Some(before) && next <= before { fail checkpoint.Error.Invalid }
+    last = .Some(next)
+    next
+}
+
+// The positions of the keys of a map in ascending order. The maps of credentials are the large
+// ones, so eight bytes of each credential settle almost every comparison without a read of it.
+priv fn credential_order(keys: [CredentialKey]) -> Vec<(u64, u64)> {
+    let order = Vec.with_capacity<(u64, u64)>(keys.len())
+    for i in 0..keys.len() { order.push((rank(keys[i].credential), i)) }
+    order.sort_by { a, b =>
+        match a.0.cmp(b.0) {
+            .Equal => std.Ord.cmp(keys[a.1].credential, keys[b.1].credential),
+            other => other,
+        }
+    }
+    order
+}
+
+// Never above the rank of a later credential: a script sorts before a key, then the hashes count.
+priv fn rank(credential: address.Credential) -> u64 {
+    let (kind, hash) = match credential {
+        .Script(hash) => (0u64, hash),
+        .Key(hash) => (1u64, hash),
+    }
+    (kind << 56) | (std.bytes.load_u64_be(hash, 0) >> 8)
+}
+
+priv fn hash28_order(keys: [Hash28]) -> Vec<u64> {
+    let order = positions(keys.len())
+    order.sort_by { a, b => std.bytes.cmp(keys[a].bytes, keys[b].bytes) }
+    order
+}
+
+priv fn hash32_order(keys: [Hash32]) -> Vec<u64> {
+    let order = positions(keys.len())
+    order.sort_by { a, b => std.bytes.cmp(keys[a].bytes, keys[b].bytes) }
+    order
+}
+
+priv fn word_order(keys: [u64]) -> Vec<u64> {
+    let order = positions(keys.len())
+    order.sort_by { a, b => std.Ord.cmp(keys[a], keys[b]) }
+    order
+}
+
+priv fn positions(n: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(n)
+    for i in 0..n { out.push(i) }
+    out
+}

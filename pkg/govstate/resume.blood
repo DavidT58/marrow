@@ -1,0 +1,567 @@
+// The record of the governance state in a snapshot of a locally validated ledger: every field of
+// [[State]] in order, but no [[Undo]] journal. A proposal is its id, its procedure bytes, its
+// epochs and its votes: its deposit, return account, previous action and kind come from the bytes
+// again. The snapshot of the last ratification names an equal pending proposal by its index and
+// does not repeat its bytes.
+namespace govstate
+
+// The bytes of a constitution URL: the bound of the genesis and of a proposal.
+priv const URL_BYTES: u64 = 128
+
+/// Writes the governance state for a local restart.
+pub fn State.save_resume(s: State, mut w: checkpoint.Writer) {
+    save_params(s.params, mut w)
+    save_params(s.previous_params, mut w)
+    save_committee(s.committee, mut w)
+    save_constitution(s.constitution, mut w)
+    save_roots(s.roots, mut w)
+    w.word(s.proposals.len())
+    for p in s.proposals {
+        save_proposal(p, mut w)
+        save_votes(p, mut w)
+    }
+    save_ids(s.ratified.enacted, mut w)
+    save_ids(s.ratified.expired, mut w)
+    w.flag(s.pulsed.is_some())
+    if s.pulsed is .Some(pulsed) { save_pulsed(pulsed, s.proposals, mut w) }
+}
+
+/// Replaces the whole governance state with the record of [[State.save_resume]], which `r` is at.
+/// A record of another form, order or range fails and leaves `s` as it was.
+pub fn State.load_resume(mut s: State, mut r: checkpoint.Reader) fails { checkpoint.Error } {
+    let params = load_params(mut r)?
+    let previous_params = load_params(mut r)?
+    let committee = load_committee(mut r)?
+    let constitution = load_constitution(mut r)?
+    let roots = load_roots(mut r)?
+    let proposals = load_proposals(mut r)?
+    let ratified = load_ratified(mut r)?
+    let pulsed: Option<Pulsed> = if r.flag()? { .Some(load_pulsed(mut r, proposals)?) } else { .None }
+    s.params = params
+    s.previous_params = previous_params
+    s.committee = committee
+    s.constitution = constitution
+    s.roots = roots
+    s.proposals = proposals
+    s.ratified = ratified
+    s.pulsed = pulsed
+}
+
+// What the bytes of a proposal do not give, but for its votes.
+priv fn save_proposal(p: Pending, mut w: checkpoint.Writer) {
+    save_id(p.id, mut w)
+    w.bytes(p.raw.view_of())
+    w.word(p.proposed_in)
+    w.word(p.expires_after)
+}
+
+// A proposal without votes, its other fields from its procedure.
+priv fn load_proposal(mut r: checkpoint.Reader) -> Pending fails { checkpoint.Error } {
+    let id = load_id(mut r)?
+    let raw = r.bytes()?
+    let proposed_in = r.word()?
+    let expires_after = r.word()?
+    if expires_after < proposed_in { fail .Invalid }
+    let (deposit, return_account, previous, kind) = procedure(raw.view_of())?
+    Pending {
+        id, raw, deposit, return_account, previous, kind, proposed_in, expires_after,
+        committee_votes: [], drep_votes: [], pool_votes: [],
+    }
+}
+
+priv fn procedure(
+    raw: [u8],
+) -> (u64, address.RewardAddress, Option<governance.ActionId>, Kind) fails { checkpoint.Error } {
+    let proposal = governance.parse_proposal(raw) catch {
+        cbor.Error { .. } => fail checkpoint.Error.Invalid,
+    }
+    (proposal.deposit, proposal.return_account, proposal.action.previous(), kind_of(proposal.action))
+}
+
+priv fn load_proposals(mut r: checkpoint.Reader) -> Vec<Pending> fails { checkpoint.Error } {
+    // An id, a length, two epochs and three vote counts.
+    let n = r.count(84)?
+    let out: Vec<Pending> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let p = load_proposal(mut r)?
+        load_votes(mut p, mut r)?
+        out.push(p)
+    }
+    check_proposal_ids(out)?
+    out
+}
+
+priv fn save_votes(p: Pending, mut w: checkpoint.Writer) {
+    save_credential_votes(p.committee_votes, mut w)
+    save_credential_votes(p.drep_votes, mut w)
+    w.word(p.pool_votes.len())
+    for v in p.pool_votes {
+        w.fixed(v.pool)
+        save_vote(v.vote, mut w)
+    }
+}
+
+priv fn load_votes(mut p: Pending, mut r: checkpoint.Reader) fails { checkpoint.Error } {
+    p.committee_votes = load_credential_votes(mut r)?
+    p.drep_votes = load_credential_votes(mut r)?
+    let n = r.count(29)?
+    let votes: Vec<PoolVote> = Vec.with_capacity(n)
+    for i in 0..n {
+        let pool = r.hash28()?
+        if i > 0 && !(std.bytes.cmp(votes[i - 1].pool, pool) is .Less) { fail .Invalid }
+        votes.push(PoolVote { pool, vote: load_vote(mut r)? })
+    }
+    p.pool_votes = votes
+}
+
+priv fn save_credential_votes(votes: [CredentialVote], mut w: checkpoint.Writer) {
+    w.word(votes.len())
+    for v in votes {
+        w.credential(v.voter)
+        save_vote(v.vote, mut w)
+    }
+}
+
+priv fn load_credential_votes(
+    mut r: checkpoint.Reader,
+) -> Vec<CredentialVote> fails { checkpoint.Error } {
+    let n = r.count(30)?
+    let votes: Vec<CredentialVote> = Vec.with_capacity(n)
+    for i in 0..n {
+        let voter = r.credential()?
+        if i > 0 && !(votes[i - 1].voter.cmp(voter) is .Less) { fail .Invalid }
+        votes.push(CredentialVote { voter, vote: load_vote(mut r)? })
+    }
+    votes
+}
+
+priv fn save_vote(vote: governance.Vote, mut w: checkpoint.Writer) {
+    w.byte(match vote {
+        .No => 0,
+        .Yes => 1,
+        .Abstain => 2,
+    })
+}
+
+priv fn load_vote(mut r: checkpoint.Reader) -> governance.Vote fails { checkpoint.Error } {
+    match r.byte()? {
+        0 => .No,
+        1 => .Yes,
+        2 => .Abstain,
+        _ => fail .Invalid,
+    }
+}
+
+// The proposals of the snapshot: a pending one by its index (0), or in full (1), each with the
+// votes that the snapshot saw.
+priv fn save_pulsed(p: Pulsed, current: [Pending], mut w: checkpoint.Writer) {
+    w.word(p.proposals.len())
+    for item in p.proposals {
+        match pending_index(current, item) {
+            .Some(at) => {
+                w.byte(0)
+                w.word(at)
+            },
+            .None => {
+                w.byte(1)
+                save_proposal(item, mut w)
+            },
+        }
+        save_votes(item, mut w)
+    }
+    save_electorate(p.electorate, mut w)
+    save_enact_state(p.enact, mut w)
+    w.flag(p.delayed)
+}
+
+priv fn load_pulsed(
+    mut r: checkpoint.Reader, current: [Pending],
+) -> Pulsed fails { checkpoint.Error } {
+    // At least a tag, an index and three vote counts.
+    let n = r.count(33)?
+    let proposals: Vec<Pending> = Vec.with_capacity(n)
+    // References name pending proposals in submission order.
+    let next: u64 = 0
+    for _ in 0..n {
+        let item: Pending = match r.byte()? {
+            0 => {
+                let at = r.word()?
+                if at < next || at >= current.len() { fail .Invalid }
+                next = at + 1
+                unvoted(current[at])
+            },
+            1 => {
+                let item = load_proposal(mut r)?
+                // The writer refers to a pending proposal when it can.
+                if pending_index(current, item) is .Some(_) { fail .Invalid }
+                item
+            },
+            _ => fail .Invalid,
+        }
+        load_votes(mut item, mut r)?
+        proposals.push(item)
+    }
+    check_proposal_ids(proposals)?
+    let electorate = load_electorate(mut r)?
+    let enact = load_enact_state(mut r)?
+    Pulsed { proposals, electorate, enact, delayed: r.flag()? }
+}
+
+// The pending proposal with the id, bytes and epochs of `p`.
+priv fn pending_index(current: [Pending], p: Pending) -> Option<u64> {
+    for i in 0..current.len() {
+        let q = current[i]
+        if q.id == p.id && q.raw == p.raw && q.proposed_in == p.proposed_in &&
+            q.expires_after == p.expires_after
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn unvoted(p: Pending) -> Pending {
+    Pending {
+        id: p.id,
+        raw: p.raw.clone(),
+        deposit: p.deposit,
+        return_account: p.return_account,
+        previous: p.previous,
+        kind: p.kind.clone(),
+        proposed_in: p.proposed_in,
+        expires_after: p.expires_after,
+        committee_votes: [],
+        drep_votes: [],
+        pool_votes: [],
+    }
+}
+
+priv fn save_electorate(e: Electorate, mut w: checkpoint.Writer) {
+    w.word(e.dreps.len())
+    for (drep, stake) in e.dreps {
+        w.drep(drep)
+        w.word(stake)
+    }
+    w.word(e.registered.len())
+    for entry in e.registered {
+        w.credential(entry.credential)
+        entry.drep.save_resume(mut w)
+        w.word(entry.delegators.len())
+        for delegator in entry.delegators { w.credential(delegator) }
+    }
+    w.word(e.pools.pools.len())
+    for pool in e.pools.pools {
+        w.fixed(pool.pool)
+        w.word(pool.stake)
+        w.byte(match pool.default {
+            .No => 0,
+            .Abstain => 1,
+            .NoConfidence => 2,
+        })
+    }
+    w.word(e.pools.total)
+}
+
+priv fn load_electorate(mut r: checkpoint.Reader) -> Electorate fails { checkpoint.Error } {
+    let n = r.count(9)?
+    let dreps: Vec<(certificates.DRep, u64)> = Vec.with_capacity(n)
+    for i in 0..n {
+        let drep = r.drep()?
+        if i > 0 && !(dreps[i - 1].0.cmp(drep) is .Less) { fail .Invalid }
+        dreps.push((drep, r.word()?))
+    }
+    // At least a credential, a registration of 17 bytes and a count of delegators.
+    let n = r.count(29 + 17 + 8)?
+    let registered: Vec<DrepState> = Vec.with_capacity(n)
+    for i in 0..n {
+        let credential = r.credential()?
+        if i > 0 && !(registered[i - 1].credential.cmp(credential) is .Less) { fail .Invalid }
+        let drep = voters.Drep.read_resume(mut r)?
+        registered.push(DrepState { credential, drep, delegators: load_credentials(mut r)? })
+    }
+    let n = r.count(37)?
+    let pools: Vec<PoolStake> = Vec.with_capacity(n)
+    for i in 0..n {
+        let pool = r.hash28()?
+        if i > 0 && !(std.bytes.cmp(pools[i - 1].pool, pool) is .Less) { fail .Invalid }
+        let stake = r.word()?
+        let fallback: DefaultVote = match r.byte()? {
+            0 => .No,
+            1 => .Abstain,
+            2 => .NoConfidence,
+            _ => fail .Invalid,
+        }
+        pools.push(PoolStake { pool, stake, default: fallback })
+    }
+    let total = r.word()?
+    if total == 0 { fail .Invalid }
+    Electorate { dreps, registered, pools: PoolDistribution { pools, total } }
+}
+
+priv fn load_credentials(
+    mut r: checkpoint.Reader,
+) -> Vec<address.Credential> fails { checkpoint.Error } {
+    let n = r.count(29)?
+    let out: Vec<address.Credential> = Vec.with_capacity(n)
+    for i in 0..n {
+        let credential = r.credential()?
+        if i > 0 && !(out[i - 1].cmp(credential) is .Less) { fail .Invalid }
+        out.push(credential)
+    }
+    out
+}
+
+priv fn save_enact_state(e: EnactState, mut w: checkpoint.Writer) {
+    save_committee(e.committee, mut w)
+    save_constitution(e.constitution, mut w)
+    e.current.save_resume(mut w)
+    save_params(e.params, mut w)
+    e.previous.save_resume(mut w)
+    save_params(e.previous_params, mut w)
+    w.word(e.withdrawals.len())
+    for (credential, amount) in e.withdrawals {
+        w.credential(credential)
+        w.word(amount)
+    }
+    save_roots(e.roots, mut w)
+}
+
+priv fn load_enact_state(mut r: checkpoint.Reader) -> EnactState fails { checkpoint.Error } {
+    let committee = load_committee(mut r)?
+    let constitution = load_constitution(mut r)?
+    let current = updates.Params.read_resume(mut r)?
+    let params = load_params(mut r)?
+    let previous = updates.Params.read_resume(mut r)?
+    let previous_params = load_params(mut r)?
+    let n = r.count(37)?
+    let withdrawals: Vec<(address.Credential, u64)> = Vec.with_capacity(n)
+    for i in 0..n {
+        let credential = r.credential()?
+        if i > 0 && !(withdrawals[i - 1].0.cmp(credential) is .Less) { fail .Invalid }
+        withdrawals.push((credential, r.word()?))
+    }
+    let roots = load_roots(mut r)?
+    EnactState { committee, constitution, current, params, previous, previous_params, withdrawals, roots }
+}
+
+priv fn save_committee(committee: Option<Committee>, mut w: checkpoint.Writer) {
+    w.flag(committee.is_some())
+    if committee is .Some(c) {
+        w.word(c.members.len())
+        for member in c.members {
+            w.credential(member.cold)
+            w.word(member.expires)
+        }
+        save_ratio(c.threshold, mut w)
+    }
+}
+
+priv fn load_committee(mut r: checkpoint.Reader) -> Option<Committee> fails { checkpoint.Error } {
+    if !r.flag()? { return .None }
+    let n = r.count(37)?
+    let members: Vec<governance.Member> = Vec.with_capacity(n)
+    for i in 0..n {
+        let cold = r.credential()?
+        if i > 0 && !(members[i - 1].cold.cmp(cold) is .Less) { fail .Invalid }
+        members.push(governance.Member { cold, expires: r.word()? })
+    }
+    .Some(Committee { members, threshold: load_threshold(mut r)? })
+}
+
+priv fn save_constitution(c: Constitution, mut w: checkpoint.Writer) {
+    w.bytes(c.url.view_of())
+    w.fixed(c.hash)
+    w.flag(c.policy.is_some())
+    if c.policy is .Some(hash) { w.fixed(hash) }
+}
+
+priv fn load_constitution(mut r: checkpoint.Reader) -> Constitution fails { checkpoint.Error } {
+    let url = r.bytes()?
+    if url.len() > URL_BYTES { fail .Invalid }
+    let hash = r.hash32()?
+    let policy: Option<[u8; 28]> = if r.flag()? { .Some(r.hash28()?) } else { .None }
+    Constitution { url, hash, policy }
+}
+
+priv fn save_roots(roots: Roots, mut w: checkpoint.Writer) {
+    for root in [roots.parameter_change, roots.hard_fork, roots.committee, roots.constitution] {
+        w.flag(root.is_some())
+        if root is .Some(action) { save_id(action, mut w) }
+    }
+}
+
+priv fn load_roots(mut r: checkpoint.Reader) -> Roots fails { checkpoint.Error } {
+    Roots {
+        parameter_change: load_root(mut r)?,
+        hard_fork: load_root(mut r)?,
+        committee: load_root(mut r)?,
+        constitution: load_root(mut r)?,
+    }
+}
+
+priv fn load_root(
+    mut r: checkpoint.Reader,
+) -> Option<governance.ActionId> fails { checkpoint.Error } {
+    if !r.flag()? { return .None }
+    .Some(load_id(mut r)?)
+}
+
+priv fn save_id(id: governance.ActionId, mut w: checkpoint.Writer) {
+    w.fixed(id.tx)
+    w.uint(id.index.to_u32())
+}
+
+priv fn load_id(mut r: checkpoint.Reader) -> governance.ActionId fails { checkpoint.Error } {
+    let tx = r.hash32()?
+    governance.ActionId { tx, index: load_u16(mut r)? }
+}
+
+priv fn save_ids(ids: [governance.ActionId], mut w: checkpoint.Writer) {
+    w.word(ids.len())
+    for id in ids { save_id(id, mut w) }
+}
+
+priv fn load_ids(
+    mut r: checkpoint.Reader,
+) -> Vec<governance.ActionId> fails { checkpoint.Error } {
+    let n = r.count(36)?
+    let ids: Vec<governance.ActionId> = Vec.with_capacity(n)
+    for _ in 0..n { ids.push(load_id(mut r)?) }
+    ids
+}
+
+// A ratification decides each pending proposal once.
+priv fn load_ratified(mut r: checkpoint.Reader) -> Ratified fails { checkpoint.Error } {
+    let enacted = load_ids(mut r)?
+    let expired = load_ids(mut r)?
+    let all = enacted.clone()
+    for id in expired { all.push(id) }
+    check_distinct_ids(mut all)?
+    Ratified { enacted, expired }
+}
+
+priv fn check_proposal_ids(proposals: [Pending]) fails { checkpoint.Error } {
+    let ids: Vec<governance.ActionId> = Vec.with_capacity(proposals.len())
+    for p in proposals { ids.push(p.id) }
+    check_distinct_ids(mut ids)?
+}
+
+priv fn check_distinct_ids(mut ids: Vec<governance.ActionId>) fails { checkpoint.Error } {
+    ids.sort()
+    for i in 1..ids.len() {
+        if ids[i - 1] == ids[i] { fail .Invalid }
+    }
+}
+
+priv fn save_params(p: Params, mut w: checkpoint.Writer) {
+    let pool = p.pool_thresholds
+    for t in [pool.motion_no_confidence, pool.committee_normal, pool.committee_no_confidence,
+        pool.hard_fork, pool.security_group]
+    {
+        save_ratio(t, mut w)
+    }
+    let drep = p.drep_thresholds
+    for t in [drep.motion_no_confidence, drep.committee_normal, drep.committee_no_confidence,
+        drep.update_constitution, drep.hard_fork, drep.network_group, drep.economic_group,
+        drep.technical_group, drep.gov_group, drep.treasury_withdrawal]
+    {
+        save_ratio(t, mut w)
+    }
+    w.uint(p.committee_min_size.to_u32())
+    w.uint(p.committee_max_term)
+    w.uint(p.action_lifetime)
+    w.word(p.action_deposit)
+    w.word(p.drep_deposit)
+    w.uint(p.drep_activity)
+    save_ratio(p.ref_script_fee, mut w)
+    w.flag(p.plutus_v3.is_some())
+    if p.plutus_v3 is .Some(values) { save_values(values, mut w) }
+    w.word(p.later_models.len())
+    for model in p.later_models {
+        w.byte(model.language)
+        save_values(model.values, mut w)
+    }
+}
+
+priv fn load_params(mut r: checkpoint.Reader) -> Params fails { checkpoint.Error } {
+    let pool_thresholds = governance.PoolThresholds {
+        motion_no_confidence: load_threshold(mut r)?,
+        committee_normal: load_threshold(mut r)?,
+        committee_no_confidence: load_threshold(mut r)?,
+        hard_fork: load_threshold(mut r)?,
+        security_group: load_threshold(mut r)?,
+    }
+    let drep_thresholds = governance.DrepThresholds {
+        motion_no_confidence: load_threshold(mut r)?,
+        committee_normal: load_threshold(mut r)?,
+        committee_no_confidence: load_threshold(mut r)?,
+        update_constitution: load_threshold(mut r)?,
+        hard_fork: load_threshold(mut r)?,
+        network_group: load_threshold(mut r)?,
+        economic_group: load_threshold(mut r)?,
+        technical_group: load_threshold(mut r)?,
+        gov_group: load_threshold(mut r)?,
+        treasury_withdrawal: load_threshold(mut r)?,
+    }
+    let committee_min_size = load_u16(mut r)?
+    let committee_max_term = r.uint()?
+    let action_lifetime = r.uint()?
+    let action_deposit = r.word()?
+    let drep_deposit = r.word()?
+    let drep_activity = r.uint()?
+    let ref_script_fee = load_ratio(mut r)?
+    let plutus_v3: Option<Vec<i64>> = if r.flag()? { .Some(load_values(mut r)?) } else { .None }
+    // At least a language and a count.
+    let n = r.count(9)?
+    let later_models: Vec<governance.CostModel> = Vec.with_capacity(n)
+    for i in 0..n {
+        // Only the languages after PlutusV3, in id order.
+        let language = r.byte()?
+        if language <= 2 || (i > 0 && language <= later_models[i - 1].language) { fail .Invalid }
+        later_models.push(governance.CostModel { language, values: load_values(mut r)? })
+    }
+    Params {
+        pool_thresholds, drep_thresholds, committee_min_size, committee_max_term, action_lifetime,
+        action_deposit, drep_deposit, drep_activity, ref_script_fee, plutus_v3, later_models,
+    }
+}
+
+priv fn save_values(values: [i64], mut w: checkpoint.Writer) {
+    w.word(values.len())
+    for value in values { w.signed(value) }
+}
+
+priv fn load_values(mut r: checkpoint.Reader) -> Vec<i64> fails { checkpoint.Error } {
+    let n = r.count(8)?
+    let values: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0..n { values.push(r.signed()?) }
+    values
+}
+
+priv fn save_ratio(ratio: updates.Ratio, mut w: checkpoint.Writer) {
+    w.word(ratio.num)
+    w.word(ratio.den)
+}
+
+// A fraction in lowest terms, as [[updates.Ratio]] keeps it.
+priv fn load_ratio(mut r: checkpoint.Reader) -> updates.Ratio fails { checkpoint.Error } {
+    let num = r.word()?
+    let den = r.word()?
+    if den == 0 { fail .Invalid }
+    let ratio = updates.Ratio { num, den }
+    if updates.Ratio.new(num, den) != ratio { fail .Invalid }
+    ratio
+}
+
+// A voting threshold is at most 1.
+priv fn load_threshold(mut r: checkpoint.Reader) -> updates.Ratio fails { checkpoint.Error } {
+    let ratio = load_ratio(mut r)?
+    if ratio.num > ratio.den { fail .Invalid }
+    ratio
+}
+
+priv fn load_u16(mut r: checkpoint.Reader) -> u16 fails { checkpoint.Error } {
+    let value = r.uint()?
+    if value > std.u16.MAX.to_u32() { fail .Invalid }
+    value.to_u16()
+}

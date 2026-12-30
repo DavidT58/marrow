@@ -10,8 +10,8 @@ node's ledger state, never from Marrow or Dingo.
 fetch puts the ledger's cost model parameter names (NAME_PINS) into the cache of contracts.py.
 record writes the stock node's ledger state at the tip of the lab into the new folder STATE:
 point.json, tip.json and protocol-parameters.json (cardano-cli), utxo.cbor (the node's whole UTxO
-set in its own encoding), epoch.json (tools/state/epoch.py dump --detail), shelley-genesis.json and
-byron-genesis.json. The tip must be Shelley or later.
+set in its own encoding), epoch.json (tools/state/epoch.py dump --detail), go-pools.json,
+shelley-genesis.json and byron-genesis.json. The tip must be Shelley or later.
 
 build reads only STATE and the ImmutableDB chunks that end at its point (default:
 $REFERENCE_IMMUTABLE, all its chunks; --chunks N takes the first N of a longer database). It reads
@@ -48,8 +48,8 @@ from the node's chain-dependent state; the lab nonce and lastEpochLastAncestor a
 against the blocks. The three other nonces fold the VRF outputs of whole epochs, which a window of
 blocks cannot rebuild.
 rewardsProvenance uses the go snapshot and the previous parameters. It uses the maximum supply
-of this chain. Ogmios v7.0.0 hard-codes Cardano's supply, which is wrong on Apex. The snapshot
-only has hashes of pool parameters. Omit this check if the current parameters do not match them.
+of this chain. Ogmios v7.0.0 hard-codes Cardano's supply, which is wrong on Apex. Older recordings
+have only pool parameter hashes. Use current terms there only if they match the snapshot.
 
 Both steps of one prefix, in one lab:
 
@@ -702,6 +702,7 @@ class State:
     byron: dict
     utxos: dict  # (txid, index): TxOut bytes of the node
     sha256: dict  # of each state file
+    go_pools: dict | None = None
 
 
 def load_state(folder):
@@ -720,6 +721,14 @@ def load_state(folder):
             or document["point"] != {"slot": point["slot"], "hash": point["hash"]}
             or (state.tip["slot"], state.tip["hash"]) != (point["slot"], point["hash"])):
         raise Bad(f"{folder}: tip.json and epoch.json are not at the point of point.json")
+    history = folder / "go-pools.json"
+    if history.is_file():
+        raw = history.read_bytes()
+        saved = epoch.read_json(raw)
+        if saved["network"] != document["network"] or saved["point"] != document["point"]:
+            raise Bad(f"{history}: pool parameters at another point")
+        state.go_pools = saved["pools"]
+        state.sha256[history.name] = hashlib.sha256(raw).hexdigest()
     if point["era"] in PARAMETER_ERAS:
         current = document["parameters"]["current"]
         for name, key in epoch.PARAMETERS.items():
@@ -1269,7 +1278,7 @@ def stake_probe(draft, facts, blocks, leave):
               {"method": "queryLedgerState/liveStakeDistribution"}, answer, ignore=open_pools)
 
 
-def reward_provenance(document, genesis):
+def reward_provenance(document, genesis, go_pools=None):
     """Ogmios Data/Ledger/Rewards.hs, with the supply of the observed network.
 
     A pool that retired or changed its parameters after the go snapshot can
@@ -1305,14 +1314,19 @@ def reward_provenance(document, genesis):
         members[pool][credential] = int(amount)
     active = max(1, go["stake"])
     pools = {}
+    parameters = document["pools"] if go_pools is None else go_pools
     for pool in blocks.keys() & go["pools"].keys():
-        params = document["pools"].get(pool)
+        params = parameters.get(pool)
         if params is None:
+            if go_pools is not None:
+                raise Bad(f"{pool}: missing parameters in the go snapshot")
             return None
         stakers = members[pool]
         owners = [key for key in params["owners"] if f"key:{key}" in stakers]
         snapshot = go["pools"][pool]
         if epoch.digest([epoch.params_line(params | {"owners": owners})]) != snapshot["params"]:
+            if go_pools is not None:
+                raise Bad(f"{pool}: the pool terms differ from the go snapshot")
             return None
         stake = sum(stakers.values())
         if stake != snapshot["stake"]:
@@ -1347,7 +1361,7 @@ def ogmios_probes(facts, leave):
     nonce_probe(draft, facts, next((block for block in facts.window if block.slot < first), None))
     stake_probe(draft, facts, [block for block in facts.window if block.slot >= first], leave)
     if facts.era in PARAMETER_ERAS:
-        reward = reward_provenance(facts.state.document, facts.state.shelley)
+        reward = reward_provenance(facts.state.document, facts.state.shelley, facts.state.go_pools)
         if reward is None:
             leave("ogmios rewards-provenance", "a pool of the go snapshot changed or retired")
         else:
@@ -1654,7 +1668,7 @@ def record(args):
     shutil.copyfile(genesis_file(Path(config), "ShelleyGenesisFile"),
                     args.out / "shelley-genesis.json")
     if epoch.main(["dump", "--out", str(args.out / "epoch.json"), "--detail",
-                   "--timeout", str(args.timeout)]):
+                   "--go-pools", str(args.out / "go-pools.json"), "--timeout", str(args.timeout)]):
         raise Bad("epoch.py dump failed")
     if utxo.lab_tip(query)["hash"] != tip["hash"]:
         raise Bad("the tip moved during the queries")

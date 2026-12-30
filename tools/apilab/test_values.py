@@ -605,8 +605,15 @@ class Files(Built):
             "relativeStake": "1/2", "blocksMade": 25, "totalRewards": ada(38), "leaderReward": ada(29),
             "delegators": [{"from": "script", "credential": script, "stake": ada(600)},
                            {"from": "verificationKey", "credential": key, "stake": ada(400)}]})
+        historical = {pool: params.copy()}
         params["margin"] = "1/1"
         self.assertIsNone(values.reward_provenance(document, genesis))
+        self.assertEqual(values.reward_provenance(document, genesis, historical), found)
+        document["pools"] = {}
+        self.assertEqual(values.reward_provenance(document, genesis, historical), found)
+        for mismatched in ({}, {pool: params}):
+            with self.assertRaisesRegex(utxo.Bad, "go snapshot"):
+                values.reward_provenance(document, genesis, mismatched)
         document["rewardUpdate"]["pot"] += 1
         with self.assertRaisesRegex(utxo.Bad, "stock reward update"):
             values.reward_provenance(document, genesis)

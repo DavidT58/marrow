@@ -2,7 +2,7 @@
 """Accounts, pools, stake snapshots and pots of the stock reference node at a fixed point, for
 M3 parity checks of the epoch transition.
 
-    epoch.py dump --out FILE [--detail] [--sample N] [--utxo STOCK.tsv]  inside the reference lab
+    epoch.py dump --out FILE [--detail] [--go-pools FILE] [--sample N] [--utxo STOCK.tsv]
     epoch.py compare REF OTHER [--partial] [--any-point] status 0: same, 1: different, 2: error
 
 The file is a JSON document "marrow-epoch/1". Amounts are integers, hashes lowercase hex,
@@ -333,6 +333,7 @@ def snapshot(stake, delegations, pools, delegators=None):
 
 
 def node_snapshot(item, network):
+    """The summary, its stake rows and the pool terms in effect at this snapshot."""
     if "snapShot" in item:
         wrapper = shape(item, "snapShot", "epochNo leiosCommitteeSize leiosCommittee")
         held = shape(wrapper["snapShot"], "activeStake stakePoolsSnapShot")
@@ -355,12 +356,13 @@ def node_snapshot(item, network):
         for pool, entry in held["stakePoolsSnapShot"].items():
             if summary["pools"][pool]["stake"] != amount(entry["stake"]):
                 raise Bad(f"{pool}: snapshot stake disagrees with its delegation records")
-        return summary, lines
+        return summary, lines, pools
     shape(item, "stake delegations poolParams", "delegators")
-    return snapshot(mapping(item["stake"], credential, amount),
-                    mapping(item["delegations"], credential, hex28),
-                    mapping(item["poolParams"], hex28, pool_params),
-                    mapping(item["delegators"], hex28, amount) if "delegators" in item else None)
+    pools = mapping(item["poolParams"], hex28, pool_params)
+    summary, lines = snapshot(mapping(item["stake"], credential, amount),
+                              mapping(item["delegations"], credential, hex28), pools,
+                              mapping(item["delegators"], hex28, amount) if "delegators" in item else None)
+    return summary, lines, pools
 
 
 def reward_update(item):
@@ -506,7 +508,9 @@ def project(answers, detail=False):
     rows = {"accounts": sorted(account_line(*item) for item in registered.items())}
     stakes = {}
     for name, key in (("mark", "pstakeMark"), ("set", "pstakeSet"), ("go", "pstakeGo")):
-        stakes[name], rows[name] = node_snapshot(snapshots[key], answers["mainnet"])
+        stakes[name], rows[name], held_pools = node_snapshot(snapshots[key], answers["mainnet"])
+        if name == "go":
+            go_pools = held_pools
     total, output_stakes = output_balances(answers["utxo"])
     stakes["now"], rows["now"] = derived_now(registered, output_stakes, pools, protocol["current"][0])
 
@@ -576,7 +580,7 @@ def project(answers, detail=False):
         document["governance"] = governed
     if detail:
         document["rows"] = rows
-    internals = {"accounts": registered, "stake": utxo_state["stake"], "rows": rows,
+    internals = {"accounts": registered, "stake": utxo_state["stake"], "rows": rows, "go_pools": go_pools,
                  "output_stakes": output_stakes,
                  "implied": governed is not None and "donation" not in utxo_state}
     return document, internals
@@ -901,6 +905,11 @@ def dump_command(args):
     report = checks(document, internals, answers, query, args.sample)
     if utxo.lab_tip(query)["hash"] != tip["hash"]:
         raise Bad("the tip moved during the queries")
+    if args.go_pools:
+        with args.go_pools.open("x") as stream:
+            json.dump({"network": network, "point": document["point"], "pools": internals["go_pools"]},
+                      stream, sort_keys=True)
+            stream.write("\n")
     args.out.write_text(json.dumps(document, indent=1, sort_keys=True) + "\n")
     print(f"point slot {tip['slot']} {tip['hash']} epoch {document['epoch']} ({tip['era']})")
     print("\n".join(overview(document)))
@@ -1013,6 +1022,7 @@ def main(argv=None):
     command.add_argument("--out", type=Path, required=True, help="the document to write")
     command.add_argument("--utxo", type=Path, help="reuse the stock utxo.py dump from the same point")
     command.add_argument("--detail", action="store_true", help="include the digest lines")
+    command.add_argument("--go-pools", type=Path, help="also record the pool terms of the reward snapshot")
     command.add_argument("--sample", type=int, default=8,
                          help="accounts to check with stake-address-info")
     utxo.add_node_arguments(command)

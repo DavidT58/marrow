@@ -4,6 +4,7 @@ to the frozen prefix that a candidate on another host is checked against."""
 import binascii
 import hashlib
 import heapq
+import socket
 import struct
 import tempfile
 from pathlib import Path
@@ -23,6 +24,10 @@ CORE = READY + ("block number", "ledger tip", "stake pools", "UTxO")
 # field more than the 10.x nodes (and era bounds and genesis values otherwise).
 STRICT = CORE + ("chain dep state", "system start", "era history", "current era", "genesis config")
 PIPELINE = 100  # ChainSync requests in flight
+# A window of MsgRequestNext frames. Keep the same SDU boundaries on every
+# node, but refill a half-empty window with one write, not one per header.
+REQUEST_NEXT = struct.pack(">IHH", 0, 2, 2) + b"\x81\x00"
+REQUESTS = memoryview(REQUEST_NEXT * PIPELINE)
 ERAS = ("Byron", "Byron", "Shelley", "Allegra", "Mary", "Alonzo", "Babbage", "Conway")
 # Bytes of canonical UTxO rows held in memory before they go, sorted, to a temporary run.
 RUN_BYTES = 32 << 20
@@ -347,6 +352,7 @@ class Downstream(reference.Client):
 
     def __init__(self, port, magic):
         super().__init__(port, magic)
+        self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.pending = bytearray()
 
     def message(self):
@@ -368,9 +374,11 @@ class Downstream(reference.Client):
         headers, sent = hashlib.sha256(), 0
         # MsgRequestNext: the first answer rolls back to origin, each later one forward.
         for received in range(count + 1):
-            while sent < count + 1 and sent - received < PIPELINE:
-                self.send(2, b"\x81\x00")
-                sent += 1
+            pending = sent - received
+            if pending <= PIPELINE // 2 and sent < count + 1:
+                refill = min(count + 1 - sent, PIPELINE - pending)
+                self.socket.sendall(REQUESTS[:refill * len(REQUEST_NEXT)])
+                sent += refill
             reply = self.message()
             expected = b"\x83\x03" if received == 0 else b"\x83\x02"
             if reply[:2] != expected:

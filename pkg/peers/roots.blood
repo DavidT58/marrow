@@ -1,0 +1,297 @@
+namespace peers
+
+// Local, public, bootstrap, ledger and big ledger root peers.
+
+/// The reference retry time of a ledger request that gave new peers.
+priv const LEDGER_TTL: u64 = 5_000
+
+priv struct Root {
+    endpoint: topology.Endpoint
+    advertise: bool
+}
+
+@derive(Copy, Eq)
+priv enum Origin {
+    Bootstrap
+    Config
+    Ledger
+}
+
+/// A request for more root peers or big ledger peers. It gathers their addresses once every name
+/// that it uses has an answer.
+priv struct Request {
+    pending: bool = false
+    origin: Origin = .Config
+    wanted: Vec<Root> = []
+    retry_at: u64 = 0
+    /// Requests in a row that gave nothing new.
+    backoff: u32 = 0
+}
+
+priv fn lookup(table: [Peer], address: std.sys.SocketAddr) -> Option<u64> {
+    let (at, found) = search(table, address)
+    if found { .Some(at) } else { .None }
+}
+
+/// Forgets up to `n` random cold peers that are no local roots.
+priv fn evict(mut p: Peers, n: u64) {
+    for _ in 0..n {
+        let cold: Vec<u64> = []
+        for i in 0..p.table.len() {
+            if p.table[i].status == .Cold && p.table[i].group == 0 { cold.push(i) }
+        }
+        if cold.is_empty() { return }
+        let victim = cold[below(mut p.rng, cold.len())]
+        let _ = p.table.try_remove(victim)
+    }
+}
+
+/// Local roots and peers in use can take the table past its limit; cold others make room again.
+priv fn trim(mut p: Peers) {
+    evict(mut p, p.table.len().saturating_sub(p.config.limits.known))
+}
+
+/// The index of `address`, added when there is room. `forced` (a local root): room comes from
+/// cold peers that are no local roots, else the table grows past the limit.
+priv fn upsert(mut p: Peers, address: std.sys.SocketAddr, forced: bool) -> Option<u64> {
+    if lookup(p.table, address) is .Some(i) { return .Some(i) }
+    if p.table.len() >= p.config.limits.known {
+        if !forced { return .None }
+        evict(mut p, p.table.len() + 1 - p.config.limits.known)
+    }
+    let (at, _) = search(p.table, address)
+    p.table.push(Peer { address })
+    let i = p.table.len() - 1
+    while i > at {
+        p.table.swap(i, i - 1)
+        i -= 1
+    }
+    .Some(at)
+}
+
+/// Applies the local roots as the reference does: an address belongs to the first group that names
+/// it, the targets of a group shrink to its size, bootstrap mode keeps only trustable groups and
+/// all groups together fit in the known target.
+priv fn rebase(mut p: Peers, mut out: Vec<Action>) {
+    let members: Vec<(std.sys.SocketAddr, u64)> = []
+    let claimed: Vec<std.sys.SocketAddr> = []
+    let limit = effective(p).known
+    let legacy = p.dialect == .Legacy
+    let only_trusted = sensitive(p)
+    let quiet = p.quiescing is .Some(_)
+    let total: u64 = 0
+    let full = false
+    for g in 0..p.groups.len() {
+        p.groups[g].eff_hot = 0
+        p.groups[g].eff_warm = 0
+        let own: Vec<std.sys.SocketAddr> = []
+        for endpoint in p.groups[g].endpoints {
+            for address in endpoint_addresses(p.names, endpoint) {
+                if !claimed.contains(address) {
+                    claimed.push(address)
+                    own.push(address)
+                }
+            }
+        }
+        let warm = std.num.min(p.groups[g].warm, own.len())
+        let hot = std.num.min(p.groups[g].hot, warm)
+        if warm == 0 || hot == 0 || quiet || full || only_trusted && !p.groups[g].trustable { continue }
+        if !legacy && total + own.len() > limit {
+            own.sort()
+            own.truncate(limit.saturating_sub(total))
+            full = true
+            warm = std.num.min(warm, own.len())
+            hot = std.num.min(hot, warm)
+        }
+        total += own.len()
+        p.groups[g].eff_warm = warm
+        p.groups[g].eff_hot = hot
+        for address in own { members.push((address, g)) }
+    }
+    // Peers that are no local roots any more.
+    for i in 0..p.table.len() {
+        if p.table[i].group == 0 { continue }
+        let address = p.table[i].address
+        if members.find_index({ m => m.0 == address }) is .Some(_) { continue }
+        p.table[i].group = 0
+        p.table[i].trustable = false
+        p.table[i].initiator_only = false
+        p.table[i].behind_firewall = false
+        if p.table[i].status == .Hot { deactivate(mut p, i, mut out) }
+    }
+    for entry in members {
+        if upsert(mut p, entry.0, true) is .Some(i) {
+            let known = p.table[i].advertise
+            p.table[i].group = entry.1 + 1
+            p.table[i].trustable = p.groups[entry.1].trustable
+            p.table[i].initiator_only = p.groups[entry.1].initiator_only
+            p.table[i].behind_firewall = p.groups[entry.1].behind_firewall
+            p.table[i].advertise = sharing.advertise(.Root { advertise: p.groups[entry.1].advertise }, .Some(known))
+            p.table[i].public = false
+            p.table[i].bootstrap = false
+            p.table[i].ledger = false
+            p.table[i].big = false
+        }
+    }
+}
+
+/// Forgets the bootstrap peers that have no connection.
+priv fn forget_bootstrap(mut p: Peers) {
+    p.table.retain { peer => !(peer.bootstrap && peer.status == .Cold && peer.group == 0) }
+}
+
+/// The ledger peer source: `.Some(true)` the snapshot, `.Some(false)` the current ledger.
+priv fn ledger_source(p: Peers) -> Option<bool> {
+    let after: u64 = match p.ledger_policy {
+        .Disabled => return .None,
+        .Always => 0,
+        .After { slot } => slot,
+    }
+    let tip = p.chain.slot ?? 0
+    if !p.snapshot.spread.is_empty() && p.snapshot_slot >= tip && p.snapshot_slot >= after { return .Some(true) }
+    let reached = p.ledger_policy == .Always || p.chain.slot is .Some(slot) && slot >= after
+    if reached && !p.ledger_pools.spread.is_empty() { .Some(false) } else { .None }
+}
+
+priv fn want_names(mut names: Vec<Name>, wanted: [Root], limit: u64, now: u64) {
+    for root in wanted {
+        if query_of(root.endpoint) is .Some(query) {
+            if intern(mut names, move query, false, limit, now) is .Some(i) && names[i].due <= now {
+                names[i].wanted = true
+            }
+        }
+    }
+}
+
+/// Asks for `want` more root peers: bootstrap peers in bootstrap mode, else ledger peers when they
+/// may be used, else the public roots of the topology.
+priv fn request_public(mut p: Peers, now: u64, want: u64) {
+    let wanted: Vec<Root> = []
+    let origin: Origin = .Config
+    if sensitive(p) {
+        origin = .Bootstrap
+        if p.bootstrap is .Some(list) {
+            for endpoint in list { wanted.push(Root { endpoint: endpoint.clone(), advertise: false }) }
+        }
+    } else if ledger_source(p) is .Some(snapshot) {
+        origin = .Ledger
+        let picks = if snapshot { draw(mut p.rng, p.snapshot, want) } else { draw(mut p.rng, p.ledger_pools, want) }
+        for endpoint in move picks { wanted.push(Root { endpoint, advertise: false }) }
+    } else {
+        wanted = p.public.clone()
+    }
+    want_names(mut p.names, wanted, p.config.limits.names, now)
+    p.roots.pending = true
+    p.roots.origin = origin
+    p.roots.wanted = wanted
+}
+
+/// Asks for `want` more big ledger peers. Without ledger peers it gives nothing.
+priv fn request_big(mut p: Peers, now: u64, want: u64) {
+    let wanted: Vec<Root> = []
+    if ledger_source(p) is .Some(snapshot) {
+        let picks = if snapshot { draw_big(mut p.rng, p.snapshot, want) } else { draw_big(mut p.rng, p.ledger_pools, want) }
+        for endpoint in move picks { wanted.push(Root { endpoint, advertise: false }) }
+    }
+    want_names(mut p.names, wanted, p.config.limits.names, now)
+    p.big_roots.pending = true
+    p.big_roots.origin = .Ledger
+    p.big_roots.wanted = wanted
+}
+
+priv fn names_ready(names: [Name], wanted: [Root]) -> bool {
+    for root in wanted {
+        if query_of(root.endpoint) is .Some(query) && find_name(names, query) is .Some(i) && names[i].wanted {
+            return false
+        }
+    }
+    true
+}
+
+/// The addresses of the wanted endpoints; a ledger relay name gives one of them.
+priv fn gather(mut rng: u64, names: [Name], wanted: [Root], one_each: bool) -> Vec<(std.sys.SocketAddr, bool)> {
+    let out: Vec<(std.sys.SocketAddr, bool)> = []
+    for root in wanted {
+        let addresses = endpoint_addresses(names, root.endpoint)
+        if one_each && addresses.len() > 1 {
+            out.push((addresses[below(mut rng, addresses.len())], root.advertise))
+        } else {
+            for address in addresses { out.push((address, root.advertise)) }
+        }
+    }
+    out
+}
+
+/// The longest remaining TTL of the names used, at least the minimum TTL.
+priv fn ttl_of(names: [Name], wanted: [Root], now: u64) -> u64 {
+    let ttl = MIN_TTL
+    for root in wanted {
+        if query_of(root.endpoint) is .Some(query) && find_name(names, query) is .Some(i) {
+            ttl = std.num.max(ttl, names[i].due.saturating_sub(now))
+        }
+    }
+    ttl
+}
+
+/// Adds the addresses that are not yet root peers and returns how many there were.
+priv fn add_roots(mut p: Peers, found: [(std.sys.SocketAddr, bool)], origin: Origin, big: bool) -> u64 {
+    let added: u64 = 0
+    for entry in found {
+        if lookup(p.table, entry.0) is .Some(i) && is_root(p.table[i]) { continue }
+        if upsert(mut p, entry.0, false) is .Some(i) {
+            let known = p.table[i].advertise
+            match origin {
+                .Bootstrap => {
+                    p.table[i].bootstrap = true
+                    p.table[i].advertise = sharing.advertise(.Bootstrap, .Some(known))
+                },
+                .Config => {
+                    p.table[i].public = true
+                    p.table[i].advertise = .Some(entry.1)
+                },
+                .Ledger => if big {
+                    p.table[i].big = true
+                    p.table[i].advertise = .Some(false)
+                } else {
+                    p.table[i].ledger = true
+                },
+            }
+            added += 1
+        }
+    }
+    added
+}
+
+/// The next request: after the TTL when this one gave new peers, else later each time.
+priv fn settle(mut request: Request, added: u64, ttl: u64, now: u64) {
+    request.pending = false
+    request.wanted = []
+    if added > 0 {
+        request.backoff = 0
+        request.retry_at = now + ttl
+    } else {
+        request.backoff = std.num.min(8, request.backoff + 1)
+        request.retry_at = now + 1_000 * (1 << request.backoff.to_u64())
+    }
+}
+
+/// Completes the requests whose names have answers.
+priv fn finish_requests(mut p: Peers, now: u64) -> bool {
+    let done = false
+    if p.roots.pending && names_ready(p.names, p.roots.wanted) {
+        let origin = p.roots.origin
+        let ledger = origin == .Ledger
+        let found = gather(mut p.rng, p.names, p.roots.wanted, ledger)
+        let ttl = if ledger { LEDGER_TTL } else { ttl_of(p.names, p.roots.wanted, now) }
+        let added = add_roots(mut p, found, origin, false)
+        settle(mut p.roots, added, ttl, now)
+        done = true
+    }
+    if p.big_roots.pending && names_ready(p.names, p.big_roots.wanted) {
+        let found = gather(mut p.rng, p.names, p.big_roots.wanted, true)
+        let added = add_roots(mut p, found, .Ledger, true)
+        settle(mut p.big_roots, added, LEDGER_TTL, now)
+        done = true
+    }
+    done
+}

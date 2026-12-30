@@ -1,0 +1,189 @@
+namespace peers
+
+// What the caller reports.
+
+/// The reference `ps_POLICY_PEER_SHARE_ACTIVATION_DELAY`, before the first request to a new
+/// connection.
+priv const FIRST_SHARE: u64 = 300_000
+/// The reference retry after a failed share request.
+priv const SHARE_RETRY: u64 = 3_600_000
+priv const SHARE_TIMEOUT: u64 = 10_000
+/// The reference clears the failure count after a peer stays hot this long.
+priv const FORGIVE_AFTER: u64 = 120_000
+/// The reference forgets a peer that is no local, public or bootstrap root after this many failed
+/// connects.
+priv const MAX_RETRIES: u32 = 5
+priv const ERROR_DELAY: u64 = 10_000
+
+priv fn share_failed(mut p: Peers, i: u64, now: u64) {
+    p.table[i].asked = .None
+    p.table[i].ask_at = now + SHARE_RETRY
+}
+
+/// The connection is gone and nothing counts as a failure.
+priv fn cool(mut p: Peers, i: u64) {
+    p.table[i].status = .Cold
+    p.table[i].asked = .None
+    p.table[i].forgive_at = .None
+}
+
+/// A connected peer died: a failure, and no new connect for `delay` plus 0.1 to 4 s.
+priv fn fail_peer(mut p: Peers, i: u64, now: u64, delay: u64) {
+    cool(mut p, i)
+    p.table[i].failures = p.table[i].failures.saturating_add(1)
+    p.table[i].retry_at = now + delay + 100 + below(mut p.rng, 3_901)
+}
+
+/// The reference delays after a failed connect: 5, 10, 20, 40, 80 and then 160 s, plus or minus
+/// 2 s.
+priv fn connect_failed(mut p: Peers, i: u64, now: u64) {
+    let before = p.table[i].failures
+    cool(mut p, i)
+    p.table[i].failures = before.saturating_add(1)
+    let kept = p.table[i].group != 0 || p.table[i].public || p.table[i].bootstrap
+    if before >= MAX_RETRIES && !kept {
+        let _ = p.table.try_remove(i)
+        return
+    }
+    let delay = 5_000 * (1 << std.num.min(before, MAX_RETRIES).to_u64())
+    p.table[i].retry_at = now + around(mut p.rng, delay, 2_000)
+}
+
+/// The connection of peer `i`, open or opening, ended without being asked.
+priv fn lose(mut p: Peers, i: u64, now: u64, error: bool) {
+    match p.table[i].status {
+        .Cold => {},
+        .Connecting => connect_failed(mut p, i, now),
+        .Closing => cool(mut p, i),
+        .Warm | .Activating | .Hot | .Deactivating => fail_peer(mut p, i, now, if error { ERROR_DELAY } else { 0 }),
+    }
+}
+
+priv fn bootstrap_changed(mut p: Peers, was: bool, now: u64) {
+    let is = sensitive(p)
+    if was == is { return }
+    if is {
+        p.quiescing = .Some(now)
+        p.big_roots = Request {}
+    } else {
+        p.quiescing = .None
+        forget_bootstrap(mut p)
+    }
+    p.roots = Request {}
+    p.roots.retry_at = now
+}
+
+priv fn chain_changed(mut p: Peers, chain: Chain, now: u64) {
+    let was = sensitive(p)
+    let young = p.chain.young
+    p.chain = chain
+    if p.config.consensus == .Genesis && chain.young != young { p.churn.targets = base_targets(p) }
+    bootstrap_changed(mut p, was, now)
+}
+
+priv fn share_reply(mut p: Peers, i: u64, replies: [std.sys.SocketAddr]) {
+    if p.table[i].asked is .None { return }
+    p.table[i].asked = .None
+    // Bootstrap mode takes no peers from others.
+    if sensitive(p) { return }
+    let salt = next(mut p.rng)
+    let picks = sharing.admit(replies, { address => lookup(p.table, address) is .Some(_) }, p.budget, salt)
+    for address in picks {
+        if upsert(mut p, address, false) is .Some(j) {
+            p.table[j].advertise = sharing.advertise(.Discovered, .None)
+            p.budget = p.budget.saturating_sub(1)
+        }
+    }
+}
+
+/// The index of the duplex inbound connection of `address`.
+priv fn inbound_at(inbound: [Inbound], address: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0..inbound.len() {
+        if inbound[i].address == address { return .Some(i) }
+    }
+    .None
+}
+
+/// Applies one report. A report that does not fit the state, for example one about a forgotten
+/// peer, changes nothing.
+pub fn Peers.handle(mut p: Peers, now: u64, event: Event) {
+    match event {
+        .Resolved { id, addresses, ttl_millis } => {
+            resolved(mut p.names, id, addresses, ttl_millis, p.config.limits.addresses, now)
+        },
+        .ResolveFailed { id, no_such_name } => resolve_failed(mut p.names, id, no_such_name, now),
+        .Connected { address, peer_sharing } => {
+            if lookup(p.table, address) is .Some(i) && p.table[i].status == .Connecting {
+                p.table[i].status = .Warm
+                p.table[i].sharing = peer_sharing
+                p.table[i].connected = true
+                p.table[i].tepid = false
+                p.table[i].ready_at = now
+                p.table[i].ask_at = now + FIRST_SHARE
+            }
+        },
+        .ConnectFailed { address } => {
+            if lookup(p.table, address) is .Some(i) && p.table[i].status == .Connecting { connect_failed(mut p, i, now) }
+        },
+        .Activated { address } => {
+            if lookup(p.table, address) is .Some(i) && p.table[i].status == .Activating {
+                p.table[i].status = .Hot
+                p.table[i].forgive_at = .Some(now + FORGIVE_AFTER)
+            }
+        },
+        .ActivateFailed { address } => {
+            if lookup(p.table, address) is .Some(i) && p.table[i].status == .Activating {
+                cool(mut p, i)
+                p.table[i].failures = p.table[i].failures.saturating_add(1)
+                p.table[i].retry_at = now + around(mut p.rng, ERROR_DELAY, 2_000)
+            }
+        },
+        .Deactivated { address } => {
+            if lookup(p.table, address) is .Some(i) && p.table[i].status == .Deactivating {
+                p.table[i].status = .Warm
+                p.table[i].tepid = true
+            }
+        },
+        .Closed { address } => {
+            if lookup(p.table, address) is .Some(i) {
+                if p.table[i].status == .Closing { cool(mut p, i) } else { lose(mut p, i, now, false) }
+            }
+        },
+        .Demoted { address, error } => {
+            if lookup(p.table, address) is .Some(i) && is_active(p.table[i].status) {
+                let deliberate = p.table[i].status == .Deactivating
+                p.table[i].status = .Warm
+                p.table[i].tepid = true
+                if !deliberate {
+                    let delay = if error { ERROR_DELAY } else { 0 }
+                    p.table[i].ready_at = now + delay + 100 + below(mut p.rng, 9_901)
+                }
+            }
+        },
+        .Lost { address, error } => {
+            if lookup(p.table, address) is .Some(i) { lose(mut p, i, now, error) }
+        },
+        .InboundOpened { address, peer_sharing } => {
+            if inbound_at(p.inbound, address) is .Some(i) {
+                p.inbound[i].sharing = peer_sharing
+            } else if p.inbound.len() < p.config.limits.inbound {
+                p.inbound.push(Inbound { address, sharing: peer_sharing, since: now })
+            }
+        },
+        .InboundClosed { address } => {
+            if inbound_at(p.inbound, address) is .Some(i) {
+                let _ = p.inbound.try_remove(i)
+            }
+        },
+        .Shared { address, peers } => {
+            if lookup(p.table, address) is .Some(i) { share_reply(mut p, i, peers) }
+        },
+        .ShareFailed { address } => {
+            if lookup(p.table, address) is .Some(i) && p.table[i].asked is .Some(_) { share_failed(mut p, i, now) }
+        },
+        .Chain { slot, young, bulk_sync } => chain_changed(mut p, Chain { slot, young, bulk: bulk_sync }, now),
+        .Score { address, score } => {
+            if lookup(p.table, address) is .Some(i) { p.table[i].score = score }
+        },
+    }
+}

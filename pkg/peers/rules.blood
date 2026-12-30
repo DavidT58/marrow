@@ -1,0 +1,336 @@
+namespace peers
+
+// The decisions of the reference governor, in its order. Each one counts what is already in
+// progress, so that repeating the round changes nothing once it settles.
+
+priv const SHARE_PARALLEL: u64 = 2
+priv const SHARE_AGAIN: u64 = 900_000
+priv const INBOUND_RETRY: u64 = 60_000
+priv const INBOUND_MATURITY: u64 = 900_000
+priv const INBOUND_PICKS: u64 = 10
+
+@derive(Copy, Eq)
+priv enum Policy {
+    Uniform
+    /// Warm to hot: peers that were not demoted come first.
+    Promote
+    /// Warm to cold: demoted peers come first.
+    Demote
+    /// Forget: peers that failed come first.
+    Forget
+    /// Hot to warm: the least useful come first.
+    Usefulness
+}
+
+/// The first `n` of `candidates` (table indices) in the random order of the reference policy.
+priv fn choose(mut p: Peers, candidates: Vec<u64>, n: u64, policy: Policy) -> Vec<u64> {
+    let ranked: Vec<(u64, u64, u64)> = []
+    for i in candidates {
+        let r = next(mut p.rng) >> 32
+        let peer = p.table[i]
+        match policy {
+            .Uniform => ranked.push((0, r, i)),
+            .Promote => ranked.push((0, if peer.tepid { r } else { r / 4 }, i)),
+            .Demote => ranked.push((0, if peer.tepid { r / 2 } else { r }, i)),
+            .Forget => ranked.push((0, r / (peer.failures.to_u64() + 1), i)),
+            .Usefulness => ranked.push((peer.score, r, i)),
+        }
+    }
+    ranked.sort_by { a, b =>
+        match std.Ord.cmp(a.0, b.0) {
+            .Equal => std.Ord.cmp(a.1, b.1),
+            .Less => .Less,
+            .Greater => .Greater,
+        }
+    }
+    let out: Vec<u64> = []
+    for entry in ranked {
+        if out.len() >= n { break }
+        out.push(entry.2)
+    }
+    out
+}
+
+priv fn indices(table: [Peer], keep: (Peer) -> bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..table.len() {
+        if keep(table[i]) { out.push(i) }
+    }
+    out
+}
+
+priv fn connect(mut p: Peers, i: u64, mut out: Vec<Action>) {
+    p.table[i].status = .Connecting
+    out.push(.Connect {
+        address: p.table[i].address,
+        initiator_only: p.dialect == .Legacy || p.table[i].initiator_only,
+        big_ledger: p.table[i].big,
+    })
+}
+
+priv fn activate(mut p: Peers, i: u64, mut out: Vec<Action>) {
+    p.table[i].status = .Activating
+    out.push(.Activate { address: p.table[i].address, big_ledger: p.table[i].big })
+}
+
+priv fn deactivate(mut p: Peers, i: u64, mut out: Vec<Action>) {
+    p.table[i].status = .Deactivating
+    out.push(.Deactivate { address: p.table[i].address })
+}
+
+priv fn disconnect(mut p: Peers, i: u64, mut out: Vec<Action>) {
+    p.table[i].status = .Closing
+    out.push(.Disconnect { address: p.table[i].address })
+}
+
+priv fn connect_some(mut p: Peers, candidates: Vec<u64>, n: u64, mut out: Vec<Action>) -> u64 {
+    let picks = choose(mut p, candidates, n, .Uniform)
+    for i in picks { connect(mut p, i, mut out) }
+    picks.len()
+}
+
+priv fn activate_some(mut p: Peers, candidates: Vec<u64>, n: u64, mut out: Vec<Action>) -> u64 {
+    let picks = choose(mut p, candidates, n, .Promote)
+    for i in picks { activate(mut p, i, mut out) }
+    picks.len()
+}
+
+priv fn deactivate_some(mut p: Peers, candidates: Vec<u64>, n: u64, mut out: Vec<Action>) -> u64 {
+    let picks = choose(mut p, candidates, n, .Usefulness)
+    for i in picks { deactivate(mut p, i, mut out) }
+    picks.len()
+}
+
+priv fn disconnect_some(mut p: Peers, candidates: Vec<u64>, n: u64, mut out: Vec<Action>) -> u64 {
+    let picks = choose(mut p, candidates, n, .Demote)
+    for i in picks { disconnect(mut p, i, mut out) }
+    picks.len()
+}
+
+priv fn forget_some(mut p: Peers, candidates: Vec<u64>, n: u64) -> bool {
+    let picks = choose(mut p, candidates, n, .Forget)
+    picks.sort()
+    picks.reverse()
+    for i in picks { let _ = p.table.try_remove(i) }
+    !picks.is_empty()
+}
+
+/// A cold peer whose backoff ended. A local root behind a firewall only over its inbound
+/// connection.
+priv fn can_connect(inbound: [Inbound], peer: Peer, now: u64) -> bool {
+    peer.status == .Cold && peer.retry_at <= now && (!peer.behind_firewall || inbound_at(inbound, peer.address) is .Some(_))
+}
+
+priv fn big_above(mut p: Peers) -> bool {
+    let targets = effective(p)
+    let t = tally(p.table)
+    if t.known_big <= targets.known_big || t.known_big <= t.established_big { return false }
+    let candidates = indices(p.table) { peer => peer.big && peer.status == .Cold }
+    forget_some(mut p, candidates, t.known_big - targets.known_big)
+}
+
+priv fn roots_below(mut p: Peers, now: u64) -> bool {
+    let targets = effective(p)
+    let t = tally(p.table)
+    let asked = false
+    if !sensitive(p) && !p.big_roots.pending && now >= p.big_roots.retry_at && targets.known_big > t.known_big {
+        request_big(mut p, now, targets.known_big - t.known_big)
+        asked = true
+    }
+    if !p.roots.pending && now >= p.roots.retry_at && targets.root > t.roots {
+        request_public(mut p, now, targets.root - t.roots)
+        asked = true
+    }
+    asked
+}
+
+/// The mature duplex inbound peers that are not known.
+priv fn unknown_inbound(p: Peers, now: u64) -> Vec<Inbound> {
+    let out: Vec<Inbound> = []
+    for peer in p.inbound {
+        if now >= peer.since + INBOUND_MATURITY && lookup(p.table, peer.address) is .None { out.push(peer) }
+    }
+    out
+}
+
+priv fn take_inbound(mut p: Peers, move fresh: Vec<Inbound>, n: u64, now: u64) {
+    for _ in 0..n {
+        if fresh.is_empty() { break }
+        let k = below(mut p.rng, fresh.len())
+        if fresh.try_remove(k) is .Some(peer) && upsert(mut p, peer.address, false) is .Some(i) {
+            p.table[i].sharing = peer.sharing
+            p.table[i].connected = true
+            p.table[i].advertise = sharing.advertise(.Discovered, .None)
+        }
+    }
+    p.inbound_retry = now + INBOUND_RETRY
+}
+
+/// Below the known target: take duplex inbound peers, else ask up to two established peers.
+priv fn known_below(mut p: Peers, now: u64, mut out: Vec<Action>) -> bool {
+    if !p.shares || sensitive(p) { return false }
+    let targets = effective(p)
+    let t = tally(p.table)
+    if targets.known <= t.known { return false }
+    let wanted = targets.known - t.known
+    let askable = indices(p.table) { peer =>
+        is_established(peer.status) && peer.status != .Closing && peer.sharing && peer.ask_at <= now && peer.asked is .None
+    }
+    if t.asking == 0 && now >= p.inbound_retry {
+        let fresh = unknown_inbound(p, now)
+        if !fresh.is_empty() && (askable.is_empty() || next(mut p.rng) & 1 == 1) {
+            take_inbound(mut p, move fresh, std.num.min(INBOUND_PICKS, wanted), now)
+            return true
+        }
+    }
+    if t.asking >= SHARE_PARALLEL || askable.is_empty() { return false }
+    let picks = choose(mut p, askable, SHARE_PARALLEL - t.asking, .Uniform)
+    let amount = sharing.request_amount(wanted, picks.len())
+    p.budget = wanted
+    for i in picks {
+        p.table[i].asked = .Some(now)
+        p.table[i].ask_at = now + SHARE_AGAIN
+        out.push(.RequestPeers { address: p.table[i].address, amount })
+    }
+    true
+}
+
+priv fn known_above(mut p: Peers) -> bool {
+    let targets = effective(p)
+    let t = tally(p.table)
+    if t.known <= targets.known || t.known <= t.established { return false }
+    let spare_roots = t.roots.saturating_sub(targets.root)
+    let candidates = indices(p.table) { peer =>
+        !peer.big && peer.group == 0 && peer.status == .Cold && (spare_roots > 0 || !is_root(peer))
+    }
+    let excess = t.known - targets.known
+    let n = if spare_roots > 0 { std.num.min(spare_roots, excess) } else { excess }
+    forget_some(mut p, candidates, n)
+}
+
+/// Big ledger peers, then local roots up to the warm target of their group, then others.
+priv fn established_below(mut p: Peers, now: u64, mut out: Vec<Action>) -> bool {
+    let targets = effective(p)
+    let t = tally(p.table)
+    let room = p.config.limits.pending.saturating_sub(t.connecting + t.connecting_big)
+    let started: u64 = 0
+    if !sensitive(p) && targets.established_big > t.established_big + t.connecting_big {
+        let want = targets.established_big - t.established_big - t.connecting_big
+        let candidates = indices(p.table) { peer => peer.big && can_connect(p.inbound, peer, now) }
+        started += connect_some(mut p, candidates, std.num.min(want, room - started), mut out)
+    }
+    for g in 0..p.groups.len() {
+        let warm = p.groups[g].eff_warm
+        if warm == 0 { continue }
+        let tag = g + 1
+        let have = indices(p.table) { peer =>
+            peer.group == tag && (is_established(peer.status) || peer.status == .Connecting)
+        }.len()
+        if have >= warm { continue }
+        let candidates = indices(p.table) { peer => peer.group == tag && can_connect(p.inbound, peer, now) }
+        started += connect_some(mut p, candidates, std.num.min(warm - have, room - started), mut out)
+    }
+    let t = tally(p.table)
+    if targets.established > t.established + t.connecting {
+        let want = targets.established - t.established - t.connecting
+        let candidates = indices(p.table) { peer =>
+            !peer.big && peer.group == 0 && can_connect(p.inbound, peer, now)
+        }
+        started += connect_some(mut p, candidates, std.num.min(want, room - started), mut out)
+    }
+    started > 0
+}
+
+priv fn established_above(mut p: Peers, mut out: Vec<Action>) -> bool {
+    let targets = effective(p)
+    let t = tally(p.table)
+    let closed: u64 = 0
+    if t.established_big > targets.established_big {
+        let spare = std.num.min(t.established_big - targets.established_big, t.established_big - t.active_big)
+        let n = spare.saturating_sub(t.closing_big + t.activating_big)
+        let candidates = indices(p.table) { peer => peer.big && peer.status == .Warm }
+        closed += disconnect_some(mut p, candidates, n, mut out)
+    }
+    if t.established > targets.established {
+        let spare = std.num.min(
+            t.established - targets.established,
+            t.established.saturating_sub(t.warm_local + t.active),
+        )
+        let n = spare.saturating_sub(t.closing + t.activating)
+        let candidates = indices(p.table) { peer => !peer.big && peer.group == 0 && peer.status == .Warm }
+        closed += disconnect_some(mut p, candidates, n, mut out)
+    }
+    closed > 0
+}
+
+priv fn active_below(mut p: Peers, now: u64, mut out: Vec<Action>) -> bool {
+    let targets = effective(p)
+    let t = tally(p.table)
+    let started: u64 = 0
+    if !sensitive(p) && targets.active_big > t.active_big + t.activating_big {
+        let candidates = indices(p.table) { peer => peer.big && peer.status == .Warm && peer.ready_at <= now }
+        started += activate_some(mut p, candidates, targets.active_big - t.active_big - t.activating_big, mut out)
+    }
+    for g in 0..p.groups.len() {
+        let hot = p.groups[g].eff_hot
+        if hot == 0 { continue }
+        let tag = g + 1
+        let have = indices(p.table) { peer =>
+            peer.group == tag && (is_active(peer.status) || peer.status == .Activating)
+        }.len()
+        if have >= hot { continue }
+        let candidates = indices(p.table) { peer => peer.group == tag && peer.status == .Warm && peer.ready_at <= now }
+        started += activate_some(mut p, candidates, hot - have, mut out)
+    }
+    let t = tally(p.table)
+    if targets.active > t.active + t.activating {
+        let candidates = indices(p.table) { peer =>
+            !peer.big && peer.group == 0 && peer.status == .Warm && peer.ready_at <= now
+        }
+        started += activate_some(mut p, candidates, targets.active - t.active - t.activating, mut out)
+    }
+    started > 0
+}
+
+priv fn active_above(mut p: Peers, mut out: Vec<Action>) -> bool {
+    let targets = effective(p)
+    let t = tally(p.table)
+    let stopped: u64 = 0
+    if t.active_big > targets.active_big {
+        let n = (t.active_big - targets.active_big).saturating_sub(t.deactivating_big)
+        let candidates = indices(p.table) { peer => peer.big && peer.status == .Hot }
+        stopped += deactivate_some(mut p, candidates, n, mut out)
+    }
+    for g in 0..p.groups.len() {
+        let hot = p.groups[g].eff_hot
+        if hot == 0 { continue }
+        let tag = g + 1
+        let have = indices(p.table) { peer => peer.group == tag && is_active(peer.status) }.len()
+        if have <= hot { continue }
+        // As the reference, demotions of any peer in progress count.
+        let busy = tally(p.table)
+        let n = (have - hot).saturating_sub(busy.deactivating + busy.deactivating_big)
+        let candidates = indices(p.table) { peer => peer.group == tag && peer.status == .Hot }
+        stopped += deactivate_some(mut p, candidates, n, mut out)
+    }
+    let t = tally(p.table)
+    if t.active > targets.active {
+        let n = (t.active - targets.active).saturating_sub(t.deactivating)
+        let candidates = indices(p.table) { peer => !peer.big && peer.group == 0 && peer.status == .Hot }
+        stopped += deactivate_some(mut p, candidates, n, mut out)
+    }
+    stopped > 0
+}
+
+/// One round of decisions. Returns whether any of them acted.
+priv fn govern(mut p: Peers, now: u64, mut out: Vec<Action>) -> bool {
+    let changed = big_above(mut p)
+    changed = roots_below(mut p, now) || changed
+    changed = known_below(mut p, now, mut out) || changed
+    changed = known_above(mut p) || changed
+    changed = established_below(mut p, now, mut out) || changed
+    changed = established_above(mut p, mut out) || changed
+    changed = active_below(mut p, now, mut out) || changed
+    changed = active_above(mut p, mut out) || changed
+    changed
+}

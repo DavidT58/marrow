@@ -1,0 +1,200 @@
+namespace peers
+
+// The reference peer churn (`cardano-diffusion` `Churn.hs`): every cycle it lowers one target at a
+// time, so that the governor drops some peers, and raises it again, so that it takes others.
+
+/// The longest time of each of the 12 phases.
+priv const PHASE_TIMEOUTS: [u64; 12] = [
+    300_000, 60_000, 121_000, 60_000, 80_000, 60_000, 300_000, 60_000, 121_000, 60_000, 80_000, 60_000,
+]
+
+priv struct Churn {
+    /// The targets of the governor outside a quiesce. The phases change them.
+    targets: Targets
+    /// 0: between cycles; 1 to 12: the phase that runs.
+    phase: u64 = 0
+    /// Between cycles, the start of the next one.
+    next_at: u64 = 0
+    /// Until this time after launch, the root target is 0.
+    head_start: Option<u64> = .None
+    deadline: u64 = 0
+    started: u64 = 0
+    /// The counter of the phase at its start.
+    before: u64 = 0
+    // What the lowering phases achieved.
+    lost_active_big: u64 = 0
+    lost_established_big: u64 = 0
+    lost_active: u64 = 0
+    lost_established: u64 = 0
+}
+
+/// The reference `ChurnRegime`.
+@derive(Copy, Eq)
+priv enum Regime {
+    Default
+    PraosSync
+    BootstrapSync
+}
+
+priv fn regime(p: Peers) -> Regime {
+    if p.config.consensus == .Genesis || !p.chain.bulk {
+        .Default
+    } else if p.bootstrap is .Some(_) {
+        .BootstrapSync
+    } else {
+        .PraosSync
+    }
+}
+
+/// The hot targets of all local roots (`ltt`).
+priv fn local_hot(p: Peers) -> u64 {
+    let total: u64 = 0
+    for group in p.groups { total += group.eff_hot }
+    total
+}
+
+/// The reference `decreaseWithMin`: lower by a fifth, at least `floor` and at least 1.
+priv fn lower(value: u64, floor: u64) -> u64 {
+    value.saturating_sub(std.num.max(floor, std.num.max(1, value / 5)))
+}
+
+/// 55 to 65 minutes when caught up or in Genesis mode, else 15 to 16 minutes.
+priv fn interval(mut p: Peers) -> u64 {
+    if p.config.consensus == .Genesis || !p.chain.bulk {
+        3_300_000 + below(mut p.rng, 600_000)
+    } else {
+        900_000 + below(mut p.rng, 60_000)
+    }
+}
+
+priv fn start_churn(mut p: Peers, now: u64) {
+    let targets = base_targets(p)
+    match regime(p) {
+        .Default | .PraosSync => { targets.root = 0 },
+        .BootstrapSync => {
+            targets.active = std.num.min(std.num.max(1, local_hot(p)) + 1, targets.active)
+            targets.active_big = std.num.min(1, targets.active_big)
+        },
+    }
+    p.churn.targets = targets
+    p.churn.head_start = .Some(now + HEAD_START)
+}
+
+/// The counter that phase `phase` waits for.
+priv fn counter(t: Tally, phase: u64) -> u64 {
+    match phase {
+        1 | 2 => t.active_big,
+        3 | 6 => t.established_big,
+        4 | 5 => t.known_big,
+        7 | 8 => t.active,
+        9 | 12 => t.established,
+        _ => t.known,
+    }
+}
+
+priv fn reached(p: Peers, t: Tally) -> bool {
+    let c = counter(t, p.churn.phase)
+    let goal = p.churn.targets
+    match p.churn.phase {
+        1 => c <= goal.active_big,
+        2 => c >= goal.active_big,
+        3 => c <= goal.established_big,
+        4 => c <= goal.known_big,
+        5 => c >= goal.known_big,
+        6 => c >= goal.established_big,
+        7 => c <= goal.active,
+        8 => c >= goal.active,
+        9 => c <= goal.established,
+        10 => c <= goal.known,
+        11 => t.roots >= goal.root && c >= goal.known,
+        _ => c >= goal.established,
+    }
+}
+
+priv fn enter(mut p: Peers, phase: u64, now: u64, t: Tally) {
+    p.churn.phase = phase
+    p.churn.before = counter(t, phase)
+    p.churn.deadline = now + PHASE_TIMEOUTS[phase - 1]
+    let base = base_targets(p)
+    let regime = regime(p)
+    let local = local_hot(p)
+    let sync = regime != .Default
+    let goal = p.churn.targets
+    match phase {
+        1 => { goal.active_big = if sync { std.num.min(1, base.active_big) } else { lower(base.active_big, 1) } },
+        2 => { goal.active_big = if sync { std.num.min(1, base.active_big) } else { base.active_big } },
+        3 => {
+            goal.established_big = lower(base.established_big - base.active_big, p.churn.lost_active_big)
+                + base.active_big
+        },
+        4 => {
+            goal.known_big = lower(base.known_big - base.established_big, p.churn.lost_established_big)
+                + base.established_big
+        },
+        5 => { goal.known_big = base.known_big },
+        6 => { goal.established_big = base.established_big },
+        7 => {
+            goal.active = if sync {
+                std.num.min(std.num.max(1, local), base.active.saturating_sub(1))
+            } else {
+                lower(base.active, 1)
+            }
+        },
+        8 => { goal.active = if sync { std.num.min(std.num.max(1, local) + 1, base.active) } else { base.active } },
+        9 => {
+            goal.established = if regime == .BootstrapSync {
+                std.num.min(goal.active, base.established.saturating_sub(1))
+            } else {
+                lower(base.established - base.active, p.churn.lost_active) + base.active
+            }
+        },
+        10 => {
+            goal.root = std.num.min(base.root, lower(base.root.saturating_sub(base.established), 1) + base.established)
+            goal.known = lower(base.known - base.established, p.churn.lost_established) + base.established
+        },
+        11 => {
+            goal.root = base.root
+            goal.known = base.known
+        },
+        _ => {
+            goal.established = if regime == .BootstrapSync {
+                std.num.min(goal.active + 1, base.established)
+            } else {
+                base.established
+            }
+        },
+    }
+    p.churn.targets = goal
+}
+
+priv fn churn_step(mut p: Peers, now: u64) {
+    if p.churn.head_start is .Some(until) {
+        if now < until { return }
+        p.churn.head_start = .None
+        if regime(p) != .BootstrapSync { p.churn.targets = base_targets(p) }
+        p.churn.next_at = until + interval(mut p) - HEAD_START
+    }
+    let t = tally(p.table)
+    if p.churn.phase == 0 {
+        if now < p.churn.next_at { return }
+        p.churn.started = now
+        enter(mut p, 1, now, t)
+    }
+    while p.churn.phase != 0 && (now >= p.churn.deadline || reached(p, t)) {
+        let now_count = counter(t, p.churn.phase)
+        let lost = if now_count > p.churn.before { now_count - p.churn.before } else { p.churn.before - now_count }
+        match p.churn.phase {
+            1 => { p.churn.lost_active_big = lost },
+            3 => { p.churn.lost_established_big = lost },
+            7 => { p.churn.lost_active = lost },
+            9 => { p.churn.lost_established = lost },
+            _ => {},
+        }
+        if p.churn.phase == 12 {
+            p.churn.phase = 0
+            p.churn.next_at = now + interval(mut p).saturating_sub(now - p.churn.started)
+        } else {
+            enter(mut p, p.churn.phase + 1, now, t)
+        }
+    }
+}

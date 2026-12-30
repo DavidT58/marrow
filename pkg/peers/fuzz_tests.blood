@@ -1,0 +1,413 @@
+namespace peers
+
+// Random events against a model of the connection states: every action is legal for the state of
+// its peer, the states agree, the bounds hold and polling again at the same time settles.
+
+priv const FUZZ_P2P: str = r#"{
+    "bootstrapPeers": [{"address": "boot.example", "port": 3001}],
+    "localRoots": [
+        {"accessPoints": [{"address": "local.example", "port": 3001}], "trustable": true, "hotValency": 1,
+         "warmValency": 2},
+        {"accessPoints": [{"address": "10.0.0.1", "port": 3001}, {"address": "10.0.0.2", "port": 3001},
+                          {"address": "10.0.0.3", "port": 3001}], "valency": 2, "advertise": true}
+    ],
+    "publicRoots": [{"accessPoints": [{"address": "public.example", "port": 3001}], "advertise": true}],
+    "useLedgerAfterSlot": 100
+}"#
+
+/// Other bootstrap peers and other roots, for reconfiguration.
+priv const FUZZ_OTHER: str = r#"{
+    "bootstrapPeers": [{"address": "10.0.0.7", "port": 3001}],
+    "localRoots": [{"accessPoints": [{"address": "10.0.0.2", "port": 3001}], "trustable": true, "valency": 1}],
+    "publicRoots": [{"accessPoints": [{"address": "10.0.0.8", "port": 3001}]}],
+    "useLedgerAfterSlot": 100
+}"#
+
+priv const FUZZ_LEDGER: str = r#"{
+    "localRoots": [{"accessPoints": [{"address": "10.0.0.4", "port": 3001}], "valency": 1,
+                    "diffusionMode": "InitiatorOnly"}],
+    "publicRoots": [{"accessPoints": [{"address": "public.example", "port": 3001}]}],
+    "useLedgerAfterSlot": 0
+}"#
+
+priv const FUZZ_FIREWALL: str = r#"{
+    "localRoots": [{"accessPoints": [{"address": "10.0.0.5", "port": 3001}, {"address": "local.example", "port": 3001}],
+                    "valency": 2, "behindFirewall": true}],
+    "publicRoots": []
+}"#
+
+priv const FUZZ_LEGACY: str = r#"{"Producers": [
+    {"addr": "local.example", "port": 3001, "valency": 2},
+    {"addr": "10.0.0.6", "port": 3001, "valency": 1}
+]}"#
+
+priv struct Model {
+    p: Peers
+    states: Vec<(std.sys.SocketAddr, Status)> = []
+    /// Unanswered actions and when they were issued.
+    pending: Vec<(u64, Action)> = []
+    now: u64 = 0
+}
+
+priv fn model_state(m: Model, address: std.sys.SocketAddr) -> Status {
+    for entry in m.states {
+        if entry.0 == address { return entry.1 }
+    }
+    .Cold
+}
+
+priv fn model_set(mut m: Model, address: std.sys.SocketAddr, status: Status) {
+    for i in 0..m.states.len() {
+        if m.states[i].0 == address {
+            m.states[i].1 = status
+            return
+        }
+    }
+    m.states.push((address, status))
+}
+
+priv fn action_peer(action: Action) -> Option<std.sys.SocketAddr> {
+    match action {
+        .Connect { address, .. } => .Some(address),
+        .Activate { address, .. } => .Some(address),
+        .Deactivate { address } => .Some(address),
+        .Disconnect { address } => .Some(address),
+        .RequestPeers { address, .. } => .Some(address),
+        .Resolve { .. } => .None,
+    }
+}
+
+/// A connection that ends takes its unanswered actions with it.
+priv fn drop_pending(mut m: Model, address: std.sys.SocketAddr) {
+    m.pending.retain({ entry => action_peer(entry.1) != .Some(address) })
+}
+
+priv fn model_cold(mut m: Model, address: std.sys.SocketAddr) {
+    model_set(mut m, address, .Cold)
+    drop_pending(mut m, address)
+}
+
+priv fn sharing_with(m: Model, address: std.sys.SocketAddr) -> bool {
+    for entry in m.pending {
+        if entry.1 is .RequestPeers { address: to, .. } && to == address && m.now < entry.0 + 10_000 { return true }
+    }
+    false
+}
+
+/// Whether the trust policy allows a connection to `address` now: none while quiescing, only
+/// bootstrap and trustable local peers in bootstrap mode.
+priv fn may_dial(m: Model, address: std.sys.SocketAddr) -> bool {
+    if m.p.quiescing is .Some(_) { return false }
+    if !sensitive(m.p) { return true }
+    let .Some(i) = lookup(m.p.table, address) else { return false }
+    trusted_peer(m.p.table[i])
+}
+
+/// Checks each action against the model and applies it.
+priv fn observe(mut m: Model, move actions: Vec<Action>) {
+    for action in move actions {
+        match action {
+            .Connect { address, initiator_only, .. } => {
+                assert model_state(m, address) == .Cold
+                assert may_dial(m, address) && (initiator_only || m.p.dialect != .Legacy)
+                model_set(mut m, address, .Connecting)
+            },
+            .Activate { address, .. } => {
+                assert model_state(m, address) == .Warm && may_dial(m, address)
+                model_set(mut m, address, .Activating)
+            },
+            .Deactivate { address } => {
+                assert model_state(m, address) == .Hot
+                model_set(mut m, address, .Deactivating)
+            },
+            .Disconnect { address } => {
+                assert model_state(m, address) == .Warm
+                model_set(mut m, address, .Closing)
+            },
+            .RequestPeers { address, amount } => {
+                let status = model_state(m, address)
+                assert status != .Cold && status != .Connecting && status != .Closing
+                assert !sharing_with(m, address) && amount >= 8 && m.p.shares && !sensitive(m.p)
+            },
+            .Resolve { .. } => {},
+        }
+        m.pending.push((m.now, action))
+    }
+}
+
+priv fn check_model(m: Model) {
+    let t = tally(m.p.table)
+    let limits = m.p.config.limits
+    for entry in m.p.list() { assert model_state(m, entry.0) == entry.1 }
+    if sensitive(m.p) && m.p.quiescing is .None {
+        for peer in m.p.table { assert trusted_peer(peer) }
+    }
+    // A quiesce that could end has ended: no timer would wake the node for it.
+    if m.p.quiescing is .Some(_) {
+        let blocked = m.p.roots.pending || m.p.big_roots.pending
+        for peer in m.p.table {
+            if !peer.bootstrap || peer.group != 0 || peer.asked is .Some(_) { blocked = true }
+            if peer.status is .Connecting | .Activating { blocked = true }
+        }
+        assert blocked
+    }
+    for entry in m.states {
+        if entry.1 != .Cold { assert m.p.status(entry.0) == .Some(entry.1) }
+    }
+    for i in 1..m.p.table.len() {
+        assert std.Ord.cmp(m.p.table[i - 1].address, m.p.table[i].address) == .Less
+    }
+    // Past the limit only when no other cold peer could make room.
+    let spare: u64 = 0
+    for peer in m.p.table {
+        if peer.status == .Cold && peer.group == 0 { spare += 1 }
+    }
+    assert spare == 0 || m.p.table.len() <= limits.known
+    assert t.connecting + t.connecting_big <= limits.pending
+    assert t.asking <= 2
+    let resolving: u64 = 0
+    for name in m.p.names {
+        if name.asked is .Some(_) { resolving += 1 }
+    }
+    assert resolving <= limits.resolving
+    assert m.p.names.len() <= limits.names
+}
+
+priv fn random_node(mut t: std.Tape) -> std.sys.SocketAddr {
+    node(t.pick(30) + 1)
+}
+
+priv fn random_nodes(mut t: std.Tape, most: u64) -> Vec<std.sys.SocketAddr> {
+    [random_node(mut t) for _ in 0..t.pick(most + 1)]
+}
+
+/// Answers the unanswered action `i` in the model and the package.
+priv fn answer_pending(mut m: Model, mut t: std.Tape, i: u64) {
+    let .Some(entry) = m.pending.try_remove(i) else { return }
+    let good = t.pick(4) != 0
+    match entry.1 {
+        .Resolve { id, .. } => if good {
+            let addresses = random_nodes(mut t, 6)
+            m.p.handle(m.now, .Resolved { id, addresses, ttl_millis: t.pick(2_000_000) })
+        } else {
+            m.p.handle(m.now, .ResolveFailed { id, no_such_name: t.bool() })
+        },
+        .Connect { address, .. } => if good {
+            model_set(mut m, address, .Warm)
+            m.p.handle(m.now, .Connected { address, peer_sharing: t.bool() })
+        } else {
+            model_cold(mut m, address)
+            m.p.handle(m.now, .ConnectFailed { address })
+        },
+        .Activate { address, .. } => if good {
+            model_set(mut m, address, .Hot)
+            m.p.handle(m.now, .Activated { address })
+        } else {
+            model_cold(mut m, address)
+            m.p.handle(m.now, .ActivateFailed { address })
+        },
+        .Deactivate { address } => {
+            model_set(mut m, address, .Warm)
+            m.p.handle(m.now, .Deactivated { address })
+        },
+        .Disconnect { address } => {
+            model_cold(mut m, address)
+            m.p.handle(m.now, .Closed { address })
+        },
+        .RequestPeers { address, .. } => if good {
+            let peers = random_nodes(mut t, 12)
+            m.p.handle(m.now, .Shared { address, peers })
+        } else {
+            m.p.handle(m.now, .ShareFailed { address })
+        },
+    }
+}
+
+/// An unasked report about a random address.
+priv fn random_report(mut m: Model, mut t: std.Tape) {
+    let address = random_node(mut t)
+    let status = model_state(m, address)
+    match t.pick(7) {
+        0 => {
+            if status != .Cold { model_cold(mut m, address) }
+            m.p.handle(m.now, .Lost { address, error: t.bool() })
+        },
+        5 => {
+            if status != .Cold { model_cold(mut m, address) }
+            m.p.handle(m.now, .Closed { address })
+        },
+        1 => {
+            if status == .Hot || status == .Deactivating {
+                model_set(mut m, address, .Warm)
+                m.pending.retain({ entry => !(entry.1 is .Deactivate { address: to } && to == address) })
+            }
+            m.p.handle(m.now, .Demoted { address, error: t.bool() })
+        },
+        2 => m.p.handle(m.now, .InboundOpened { address, peer_sharing: t.bool() }),
+        3 => m.p.handle(m.now, .InboundClosed { address }),
+        4 => m.p.handle(m.now, .Score { address, score: t.pick(100) }),
+        _ => {
+            // A stray answer that no action asked for changes nothing.
+            if status == .Cold { m.p.handle(m.now, .Activated { address }) }
+            if status == .Warm { m.p.handle(m.now, .ConnectFailed { address }) }
+        },
+    }
+}
+
+priv fn random_targets(mut t: std.Tape) -> Targets {
+    let active = t.pick(5)
+    let established = active + t.pick(5)
+    let known = established + t.pick(12)
+    let active_big = t.pick(3)
+    let established_big = active_big + t.pick(3)
+    let known_big = established_big + t.pick(6)
+    Targets { root: t.pick(known + 1), known, established, active, known_big, established_big, active_big }
+}
+
+priv fn random_file(mut t: std.Tape, dialect: topology.Dialect) -> topology.Topology fails { topology.Error } {
+    match dialect {
+        .Legacy => topology.parse(FUZZ_LEGACY, .Legacy)?,
+        .P2p => match t.pick(3) {
+            0 => topology.parse(FUZZ_P2P, .P2p)?,
+            1 => topology.parse(FUZZ_LEDGER, .P2p)?,
+            _ => topology.parse(FUZZ_OTHER, .P2p)?,
+        },
+        .P2pNode11 => topology.parse(FUZZ_FIREWALL, .P2pNode11)?,
+    }
+}
+
+test "random reports keep the states, the bounds and a settling poll" (seed: u64, mut t: std.Tape) {
+    let dialect: topology.Dialect = match t.pick(6) {
+        0 => .Legacy,
+        1 => .P2pNode11,
+        _ => .P2p,
+    }
+    let consensus: Consensus = if dialect != .Legacy && t.pick(3) == 0 { .Genesis } else { .Praos }
+    let limits = Limits {
+        known: 10 + t.pick(25), pending: 1 + t.pick(5), resolving: 1 + t.pick(3), names: 8,
+        addresses: 1 + t.pick(8), inbound: 1 + t.pick(8),
+    }
+    let config = Config {
+        consensus, targets: random_targets(mut t), sync_targets: random_targets(mut t), limits, seed,
+    }
+    let m = Model { p: Peers.new(config, random_file(mut t, dialect)?)? }
+    for _ in 0..300 {
+        match t.pick(12) {
+            0 | 1 | 2 => {
+                for settle in 0..40 {
+                    let actions = m.p.poll(m.now)
+                    if actions.is_empty() { break }
+                    observe(mut m, move actions)
+                    check_model(m)
+                    assert settle < 39
+                }
+                if m.p.wakeup() is .Some(at) { assert at > m.now }
+            },
+            3 | 4 | 5 => if !m.pending.is_empty() {
+                let i = t.pick(m.pending.len())
+                answer_pending(mut m, mut t, i)
+            },
+            6 => random_report(mut m, mut t),
+            7 => {
+                let step = match t.pick(4) {
+                    0 => t.pick(1_000),
+                    1 => t.pick(60_000),
+                    2 => t.pick(1_200_000),
+                    _ => (m.p.wakeup() ?? m.now).saturating_sub(m.now),
+                }
+                m.now += step
+            },
+            8 => {
+                let slot: Option<u64> = if t.bool() { .Some(t.pick(300)) } else { .None }
+                m.p.handle(m.now, .Chain { slot, young: t.bool(), bulk_sync: t.bool() })
+            },
+            9 => if t.pick(4) == 0 {
+                m.p.reconfigure(m.now, random_file(mut t, dialect)?)?
+            },
+            10 => {
+                let from = t.pick(20) + 1
+                if t.bool() {
+                    m.p.set_ledger_pools(pools_of_nodes(from, from + t.pick(20)))
+                } else {
+                    m.p.set_snapshot(t.pick(300), pools_of_nodes(from, from + t.pick(20)))
+                }
+            },
+            _ => {
+                if !m.pending.is_empty() { answer_pending(mut m, mut t, 0) }
+            },
+        }
+    }
+    calm(mut m)
+}
+
+/// Every name resolves to the same nodes and every action succeeds for an hour. The node then
+/// settles: each local group has its targets and no target is left exceeded.
+priv fn calm(mut m: Model) {
+    // Whatever waits for an answer gets one.
+    for _ in 0..m.pending.len() { answer_well(mut m) }
+    let until = m.now + 3_600_000
+    let actions: u64 = 0
+    loop (rounds: u64 = 0) {
+        assert rounds < 20_000
+        let next = m.p.poll(m.now)
+        if next.is_empty() {
+            if m.p.wakeup() is .Some(at) && at <= until {
+                m.now = at
+                continue(rounds + 1)
+            }
+            break
+        }
+        actions += next.len()
+        observe(mut m, move next)
+        check_model(m)
+        for _ in 0..m.pending.len() { answer_well(mut m) }
+        continue(rounds + 1)
+    }
+    assert actions < 4_000
+    let t = tally(m.p.table)
+    let goal = effective(m.p)
+    for g in 0..m.p.groups.len() {
+        let hot: u64 = 0
+        let linked: u64 = 0
+        for peer in m.p.table {
+            if peer.group != g + 1 { continue }
+            if peer.status == .Hot { hot += 1 }
+            if is_established(peer.status) { linked += 1 }
+        }
+        // A group behind a firewall needs inbound connections.
+        if m.p.groups[g].behind_firewall { continue }
+        assert hot == m.p.groups[g].eff_hot
+        assert linked >= m.p.groups[g].eff_warm
+    }
+    assert t.active_big <= goal.active_big
+    assert t.active <= std.num.max(goal.active, local_hot(m.p))
+    let warm_others: u64 = 0
+    for peer in m.p.table {
+        if !peer.big && peer.group == 0 && peer.status == .Warm { warm_others += 1 }
+    }
+    assert t.established <= goal.established || warm_others == 0
+}
+
+priv fn answer_well(mut m: Model) {
+    let .Some(entry) = m.pending.try_remove(0) else { return }
+    match entry.1 {
+        .Resolve { id, .. } => m.p.handle(m.now, .Resolved { id, addresses: nodes(1, 5), ttl_millis: 900_000 }),
+        .Connect { address, .. } => {
+            model_set(mut m, address, .Warm)
+            m.p.handle(m.now, .Connected { address, peer_sharing: true })
+        },
+        .Activate { address, .. } => {
+            model_set(mut m, address, .Hot)
+            m.p.handle(m.now, .Activated { address })
+        },
+        .Deactivate { address } => {
+            model_set(mut m, address, .Warm)
+            m.p.handle(m.now, .Deactivated { address })
+        },
+        .Disconnect { address } => {
+            model_cold(mut m, address)
+            m.p.handle(m.now, .Closed { address })
+        },
+        .RequestPeers { address, .. } => m.p.handle(m.now, .Shared { address, peers: nodes(10, 20) }),
+    }
+}

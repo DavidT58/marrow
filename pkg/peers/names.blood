@@ -1,0 +1,139 @@
+namespace peers
+
+// The names that topology and ledger relays use, their last answers and the resolutions that the
+// caller still owes.
+
+/// The reference clips DNS TTLs to this range.
+priv const MIN_TTL: u64 = 60_000
+priv const MAX_TTL: u64 = 900_000
+/// A `Resolve` without an answer counts as failed.
+priv const RESOLVE_TIMEOUT: u64 = 30_000
+
+priv struct Name {
+    query: Query
+    /// The last good answer.
+    addresses: Vec<std.sys.SocketAddr> = []
+    /// Resolve again at or after this time.
+    due: u64 = 0
+    /// The last error delay.
+    delay: u64 = 0
+    /// The id and time of the outstanding `Resolve`.
+    asked: Option<(u64, u64)> = .None
+    /// A local root names it, so it is resolved again whenever it is due.
+    local: bool = false
+    /// A root request waits for its answer.
+    wanted: bool = false
+}
+
+priv fn query_of(endpoint: topology.Endpoint) -> Option<Query> {
+    match endpoint {
+        .Address { .. } => .None,
+        .Name { name, port } => .Some(.Host { name: name.clone(), port }),
+        .Srv { name } => .Some(.Srv { name: name.clone() }),
+    }
+}
+
+priv fn find_name(names: [Name], query: Query) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i].query == query { return .Some(i) }
+    }
+    .None
+}
+
+/// The entry of `query`, added when there is room. A name that no local root and no request uses
+/// and whose answer expired makes room.
+priv fn intern(mut names: Vec<Name>, move query: Query, local: bool, limit: u64, now: u64) -> Option<u64> {
+    if find_name(names, query) is .Some(i) {
+        if local { names[i].local = true }
+        return .Some(i)
+    }
+    if names.len() >= limit {
+        let stale = names.find_index { n => !n.local && !n.wanted && n.asked is .None && n.due <= now }
+        if stale is .Some(i) {
+            let _ = names.try_remove(i)
+        } else {
+            return .None
+        }
+    }
+    names.push(Name { query, local })
+    .Some(names.len() - 1)
+}
+
+/// The addresses of an endpoint as far as they are known.
+priv fn endpoint_addresses(names: [Name], endpoint: topology.Endpoint) -> Vec<std.sys.SocketAddr> {
+    if endpoint is .Address { ip, port } {
+        let address = std.sys.SocketAddr.from_ip(ip, port)
+        let out: Vec<std.sys.SocketAddr> = []
+        if sharing.dialable(address) { out.push(address) }
+        return out
+    }
+    let out: Vec<std.sys.SocketAddr> = []
+    if query_of(endpoint) is .Some(query) && find_name(names, query) is .Some(i) {
+        for address in names[i].addresses { out.push(address) }
+    }
+    out
+}
+
+/// Applies an answer to the outstanding `Resolve` `id`; other ids are stale.
+priv fn resolved(mut names: Vec<Name>, id: u64, answer: [std.sys.SocketAddr], ttl: u64, limit: u64, now: u64) {
+    for i in 0..names.len() {
+        if !(names[i].asked is .Some(pending) && pending.0 == id) { continue }
+        let port: Option<u16> = if names[i].query is .Host { port, .. } { .Some(port) } else { .None }
+        let addresses: Vec<std.sys.SocketAddr> = []
+        for raw in answer {
+            if addresses.len() >= limit { break }
+            let address = if port is .Some(p) { raw.with_port(p) } else { raw }
+            if sharing.dialable(address) && !addresses.contains(address) { addresses.push(address) }
+        }
+        addresses.sort()
+        names[i].addresses = addresses
+        names[i].asked = .None
+        names[i].wanted = false
+        names[i].delay = 0
+        names[i].due = now + std.num.min(MAX_TTL, std.num.max(MIN_TTL, ttl))
+        return
+    }
+}
+
+/// A failed resolution keeps the last addresses and waits longer each time.
+priv fn give_up(mut names: Vec<Name>, i: u64, no_such_name: bool, now: u64) {
+    let delay = if no_such_name {
+        MAX_TTL
+    } else {
+        std.num.min(MAX_TTL, std.num.max(MIN_TTL, names[i].delay * 2 + 5_000))
+    }
+    names[i].asked = .None
+    names[i].wanted = false
+    names[i].delay = delay
+    names[i].due = now + delay
+}
+
+priv fn resolve_failed(mut names: Vec<Name>, id: u64, no_such_name: bool, now: u64) {
+    for i in 0..names.len() {
+        if names[i].asked is .Some(pending) && pending.0 == id {
+            give_up(mut names, i, no_such_name, now)
+            return
+        }
+    }
+}
+
+/// Times out unanswered resolutions, then sends what is due: local roots first.
+priv fn schedule(mut names: Vec<Name>, mut next_id: u64, cap: u64, now: u64, mut out: Vec<Action>) {
+    let busy: u64 = 0
+    for i in 0..names.len() {
+        if names[i].asked is .Some(pending) {
+            if now >= pending.1 + RESOLVE_TIMEOUT { give_up(mut names, i, false, now) } else { busy += 1 }
+        }
+    }
+    for local in [true, false] {
+        for i in 0..names.len() {
+            if busy >= cap { return }
+            let eligible = if local { names[i].local } else { !names[i].local && names[i].wanted }
+            if !eligible || names[i].asked is .Some(_) || names[i].due > now { continue }
+            next_id += 1
+            names[i].asked = .Some((next_id, now))
+            out.push(.Resolve { id: next_id, query: names[i].query.clone() })
+            busy += 1
+        }
+    }
+}

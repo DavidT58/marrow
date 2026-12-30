@@ -1,0 +1,364 @@
+/// Peer state and scheduling for one node: the reference `ouroboros-network` peer selection
+/// governor (node 11.2.4 pin f4bf3dd0) with its churn, root requests and backoffs, and the static
+/// subscriptions of a `Legacy` topology. It does no input or output: the caller reports events with
+/// a monotonic millisecond clock, calls `poll`, executes the actions and calls `poll` again at
+/// `wakeup` or after the next event.
+namespace peers
+
+/// How long after the first `poll` churn leaves the root target at 0, so local roots connect first.
+priv const HEAD_START: u64 = 3_000
+/// The reference gives up on a quiesce after this time.
+priv const QUIESCE_LIMIT: u64 = 900_000
+
+priv struct Group {
+    hot: u64
+    warm: u64
+    trustable: bool
+    advertise: bool
+    initiator_only: bool
+    behind_firewall: bool
+    endpoints: Vec<topology.Endpoint>
+    /// The targets after resolution; 0 and 0: the group is not used.
+    eff_hot: u64 = 0
+    eff_warm: u64 = 0
+}
+
+@derive(Copy)
+priv struct Chain {
+    slot: Option<u64> = .None
+    young: bool = false
+    bulk: bool = false
+}
+
+@derive(Copy)
+priv struct Inbound {
+    address: std.sys.SocketAddr
+    sharing: bool
+    since: u64
+}
+
+pub struct Peers {
+    priv config: Config
+    priv dialect: topology.Dialect
+    priv rng: u64
+    /// Whether this node does peer sharing.
+    priv shares: bool
+    priv groups: Vec<Group> = []
+    priv public: Vec<Root> = []
+    priv bootstrap: Option<Vec<topology.Endpoint>> = .None
+    priv ledger_policy: topology.LedgerPeers = .Disabled
+    priv chain: Chain = Chain {}
+    priv ledger_pools: Pools = Pools {}
+    priv snapshot: Pools = Pools {}
+    priv snapshot_slot: u64 = 0
+    priv table: Vec<Peer> = []
+    priv inbound: Vec<Inbound> = []
+    priv names: Vec<Name> = []
+    priv next_id: u64 = 0
+    priv roots: Request = Request {}
+    priv big_roots: Request = Request {}
+    /// How many peers of replies the node still takes.
+    priv budget: u64 = 0
+    priv inbound_retry: u64 = 0
+    /// Since when the node drops untrusted peers before it applies bootstrap mode.
+    priv quiescing: Option<u64> = .None
+    priv churn: Churn
+    priv salt: sharing.Sticky
+    priv now: u64 = 0
+    priv started: bool = false
+}
+
+pub fn Peers.new(move config: Config, file: topology.Topology) -> Peers fails { Error } {
+    if !config.targets.sane() || !config.sync_targets.sane() { fail Error.Targets }
+    if file.dialect == .Legacy && config.consensus == .Genesis { fail Error.LegacyGenesis }
+    let rng = config.seed
+    let salt = sharing.Sticky.new(next(mut rng))
+    let shares = file.dialect != .Legacy && sharing.enabled(config.peer_sharing, config.block_producer)
+    let churn = Churn { targets: config.targets }
+    let p = Peers { config, dialect: file.dialect, rng, shares, churn, salt }
+    p.apply(file)?
+    p
+}
+
+/// Takes a new topology of the same dialect. Known peers stay; the next `poll` applies the new
+/// local roots. Fails without any change.
+pub fn Peers.reconfigure(mut p: Peers, now: u64, file: topology.Topology) fails { Error } {
+    if file.dialect != p.dialect { fail Error.Dialect }
+    let was = sensitive(p)
+    let bootstrap = p.bootstrap.clone()
+    p.apply(file)?
+    // A pending request names endpoints of the old topology.
+    p.roots.pending = false
+    p.roots.wanted = []
+    if p.bootstrap != bootstrap {
+        forget_bootstrap(mut p)
+        unflag_bootstrap(mut p)
+        p.roots = Request {}
+        // As the reference, a new bootstrap list quiesces a node that stays in bootstrap mode.
+        if was && sensitive(p) { p.quiescing = .Some(now) }
+    }
+    bootstrap_changed(mut p, was, now)
+}
+
+priv fn Peers.apply(mut p: Peers, file: topology.Topology) fails { Error } {
+    let queries: Vec<(Query, bool)> = []
+    for root in file.local_roots {
+        for endpoint in root.peers { add_query(mut queries, endpoint, true) }
+    }
+    for root in file.public_roots {
+        for endpoint in root.peers { add_query(mut queries, endpoint, false) }
+    }
+    if file.bootstrap_peers is .Some(list) {
+        for endpoint in list { add_query(mut queries, endpoint, false) }
+    }
+    if queries.len() > p.config.limits.names { fail Error.TooManyNames { names: queries.len() } }
+
+    p.groups = []
+    for root in file.local_roots {
+        p.groups.push(Group {
+            hot: root.hot.to_u64(),
+            warm: root.warm.to_u64(),
+            trustable: root.trustable,
+            advertise: root.advertise,
+            initiator_only: p.dialect == .Legacy || root.diffusion == .InitiatorOnly,
+            behind_firewall: root.behind_firewall,
+            endpoints: root.peers.clone(),
+        })
+    }
+    p.public = []
+    for root in file.public_roots {
+        for endpoint in root.peers { p.public.push(Root { endpoint: endpoint.clone(), advertise: root.advertise }) }
+    }
+    p.bootstrap = file.bootstrap_peers.clone()
+    p.ledger_policy = file.ledger_peers
+    for i in 0..p.names.len() { p.names[i].local = false }
+    for entry in queries {
+        let _ = intern(mut p.names, entry.0.clone(), entry.1, p.config.limits.names, p.now)
+    }
+}
+
+priv fn add_query(mut queries: Vec<(Query, bool)>, endpoint: topology.Endpoint, local: bool) {
+    if query_of(endpoint) is .Some(query) {
+        for i in 0..queries.len() {
+            if queries[i].0 == query {
+                if local { queries[i].1 = true }
+                return
+            }
+        }
+        queries.push((query, local))
+    }
+}
+
+/// The current ledger stake pools, for ledger and big ledger peers.
+pub fn Peers.set_ledger_pools(mut p: Peers, pools: [topology.Pool]) {
+    p.ledger_pools = pools_of(pools)
+}
+
+/// The big ledger peer snapshot, after `topology.Snapshot.check`. It is used while the ledger is
+/// behind its slot.
+pub fn Peers.set_snapshot(mut p: Peers, slot: u64, pools: [topology.Pool]) {
+    p.snapshot = pools_of(pools)
+    p.snapshot_slot = slot
+}
+
+/// Keeps the bootstrap role only for peers that the new list still names, as far as known.
+priv fn unflag_bootstrap(mut p: Peers) {
+    let kept: Vec<std.sys.SocketAddr> = []
+    if p.bootstrap is .Some(list) {
+        for endpoint in list {
+            for address in endpoint_addresses(p.names, endpoint) { kept.push(address) }
+        }
+    }
+    for i in 0..p.table.len() {
+        if p.table[i].bootstrap && !kept.contains(p.table[i].address) { p.table[i].bootstrap = false }
+    }
+}
+
+/// Bootstrap mode: trusted peers only, because the ledger is too old (Praos).
+priv fn sensitive(p: Peers) -> bool {
+    p.dialect != .Legacy && p.config.consensus == .Praos && p.bootstrap is .Some(_) && !p.chain.young
+}
+
+priv fn base_targets(p: Peers) -> Targets {
+    if p.config.consensus == .Genesis && !p.chain.young { p.config.sync_targets } else { p.config.targets }
+}
+
+/// The targets that the decisions use now.
+priv fn effective(p: Peers) -> Targets {
+    if p.dialect == .Legacy || p.quiescing is .Some(_) { NO_TARGETS } else { p.churn.targets }
+}
+
+/// Applies the timers, makes the decisions and returns the actions of the caller.
+pub fn Peers.poll(mut p: Peers, now: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    p.now = now
+    if !p.started {
+        p.started = true
+        if p.dialect != .Legacy { start_churn(mut p, now) }
+    }
+    expire(mut p, now)
+    if p.dialect != .Legacy { churn_step(mut p, now) }
+    rebase(mut p, mut out)
+    if distrust(mut p, now) { rebase(mut p, mut out) }
+    trim(mut p)
+    // Each decision marks what it starts as in progress, so this settles.
+    for _ in 0..16 {
+        let quiesced = finish_quiesce(mut p)
+        if quiesced { rebase(mut p, mut out) }
+        let completed = finish_requests(mut p, now)
+        let decided = govern(mut p, now, mut out)
+        if !quiesced && !completed && !decided { break }
+    }
+    schedule(mut p.names, mut p.next_id, p.config.limits.resolving, now, mut out)
+    out
+}
+
+/// The share requests that had no reply and the failure counts whose time passed.
+priv fn expire(mut p: Peers, now: u64) {
+    for i in 0..p.table.len() {
+        if p.table[i].asked is .Some(at) && now >= at + SHARE_TIMEOUT { share_failed(mut p, i, now) }
+        if p.table[i].forgive_at is .Some(at) && now >= at {
+            p.table[i].forgive_at = .None
+            p.table[i].failures = 0
+        }
+    }
+}
+
+/// Whether the node trusts `peer` in bootstrap mode.
+priv fn trusted_peer(peer: Peer) -> bool {
+    peer.bootstrap || peer.group != 0 && peer.trustable
+}
+
+/// Bootstrap mode that learns of an untrusted peer, for example a trustable local root whose name
+/// now gives another address, quiesces again (the reference `localRoots` monitor).
+priv fn distrust(mut p: Peers, now: u64) -> bool {
+    if !sensitive(p) || p.quiescing is .Some(_) { return false }
+    for peer in p.table {
+        if !trusted_peer(peer) {
+            p.quiescing = .Some(now)
+            return true
+        }
+    }
+    false
+}
+
+/// Ends the quiesce when only bootstrap peers are known and nothing is in flight.
+priv fn finish_quiesce(mut p: Peers) -> bool {
+    if p.quiescing is .None || p.roots.pending || p.big_roots.pending { return false }
+    for peer in p.table {
+        if !peer.bootstrap || peer.group != 0 || peer.asked is .Some(_) { return false }
+        if peer.status is .Connecting | .Activating { return false }
+    }
+    p.quiescing = .None
+    true
+}
+
+priv fn sooner(mut best: Option<u64>, at: u64, now: u64) {
+    if at > now && (best is .None || best is .Some(b) && at < b) { best = .Some(at) }
+}
+
+/// When `poll` must run again if no event comes first; `.None`: only an event matters.
+pub fn Peers.wakeup(p: Peers) -> Option<u64> {
+    let best: Option<u64> = .None
+    let now = p.now
+    if p.dialect != .Legacy {
+        if p.churn.head_start is .Some(at) {
+            sooner(mut best, at, now)
+        } else if p.churn.phase == 0 {
+            sooner(mut best, p.churn.next_at, now)
+        } else {
+            sooner(mut best, p.churn.deadline, now)
+        }
+        if !p.roots.pending { sooner(mut best, p.roots.retry_at, now) }
+        if !p.big_roots.pending { sooner(mut best, p.big_roots.retry_at, now) }
+    }
+    if p.shares { sooner(mut best, p.inbound_retry, now) }
+    for peer in p.table {
+        match peer.status {
+            .Cold => sooner(mut best, peer.retry_at, now),
+            .Warm => sooner(mut best, peer.ready_at, now),
+            .Connecting | .Activating | .Hot | .Deactivating | .Closing => {},
+        }
+        if is_established(peer.status) && peer.sharing { sooner(mut best, peer.ask_at, now) }
+        if peer.asked is .Some(at) { sooner(mut best, at + SHARE_TIMEOUT, now) }
+        if peer.forgive_at is .Some(at) { sooner(mut best, at, now) }
+    }
+    for name in p.names {
+        if name.asked is .Some(pending) {
+            sooner(mut best, pending.1 + RESOLVE_TIMEOUT, now)
+        } else if name.local || name.wanted {
+            sooner(mut best, name.due, now)
+        }
+    }
+    if p.shares {
+        for peer in p.inbound { sooner(mut best, peer.since + INBOUND_MATURITY, now) }
+    }
+    if p.quiescing is .Some(since) { sooner(mut best, since + QUIESCE_LIMIT, now) }
+    best
+}
+
+pub fn Peers.status(p: Peers, address: std.sys.SocketAddr) -> Option<Status> {
+    let (at, found) = search(p.table, address)
+    if found { .Some(p.table[at].status) } else { .None }
+}
+
+/// All known peers, by address.
+pub fn Peers.list(p: Peers) -> Vec<(std.sys.SocketAddr, Status)> {
+    [(peer.address, peer.status) for peer in p.table]
+}
+
+pub fn Peers.counts(p: Peers) -> Counts {
+    let t = tally(p.table)
+    Counts {
+        roots: t.roots,
+        known: t.known,
+        established: t.established,
+        active: t.active,
+        known_big: t.known_big,
+        established_big: t.established_big,
+        active_big: t.active_big,
+    }
+}
+
+/// Bootstrap mode found no way to drop its untrusted peers within 15 minutes. The reference
+/// restarts the node.
+pub fn Peers.stuck(p: Peers, now: u64) -> bool {
+    p.quiescing is .Some(since) && now >= since + QUIESCE_LIMIT
+}
+
+/// The reference `outboundConnectionsState`: whether the connections are to trusted peers
+/// (`TrustedState`). The reference gates block forging in Genesis and bootstrap mode on it.
+pub fn Peers.trusted(p: Peers) -> bool {
+    let local_only = p.ledger_policy == .Disabled && !p.shares
+        && (p.config.consensus == .Genesis || p.bootstrap is .None || p.bootstrap is .Some(list) && list.is_empty())
+    if !local_only && p.config.consensus == .Genesis { return tally(p.table).active_big >= 5 }
+    if !local_only && p.bootstrap is .None { return false }
+    let active_bootstrap = false
+    for peer in p.table {
+        if !is_established(peer.status) { continue }
+        if !(peer.group != 0 && peer.trustable || !local_only && peer.bootstrap) { return false }
+        if peer.bootstrap && is_active(peer.status) { active_bootstrap = true }
+    }
+    local_only || active_bootstrap
+}
+
+/// What `sharing` needs to answer a request.
+pub fn Peers.candidates(p: Peers) -> Vec<sharing.Candidate> {
+    [sharing.Candidate {
+        address: peer.address,
+        advertise: peer.advertise,
+        connected: peer.connected,
+        failures: peer.failures,
+    } for peer in p.table]
+}
+
+/// Whether the node does peer sharing: offer it in the handshake and answer requests with
+/// `answer`.
+pub fn Peers.shares(p: Peers) -> bool { p.shares }
+
+/// The reply to a PeerSharing request for `asked` peers.
+pub fn Peers.answer(mut p: Peers, asked: u8, now: u64) -> Vec<std.sys.SocketAddr> {
+    if !p.shares { return [] }
+    let salt = p.salt.at(now)
+    sharing.select(p.candidates(), asked, salt)
+}

@@ -1,0 +1,261 @@
+namespace peers
+
+priv const LEGACY: str = r#"{"Producers": [
+    {"addr": "relay-a.example", "port": 3001, "valency": 1},
+    {"addr": "relay-b.example", "port": 3001, "valency": 1}
+]}"#
+
+priv const LOCAL_THREE: str = r#"{
+    "localRoots": [{"accessPoints": [
+        {"address": "10.0.0.1", "port": 3001},
+        {"address": "10.0.0.2", "port": 3001},
+        {"address": "10.0.0.3", "port": 3001}
+    ], "hotValency": 1, "warmValency": 2}],
+    "publicRoots": []
+}"#
+
+priv const BOOTSTRAP: str = r#"{
+    "bootstrapPeers": [{"address": "boot.example", "port": 3001}],
+    "localRoots": [{"accessPoints": [{"address": "10.0.0.9", "port": 3001}], "valency": 1}],
+    "publicRoots": [{"accessPoints": [{"address": "public.example", "port": 3001}], "advertise": true}],
+    "useLedgerAfterSlot": 0
+}"#
+
+priv const PUBLIC_ONE: str = r#"{
+    "localRoots": [],
+    "publicRoots": [{"accessPoints": [{"address": "10.0.0.1", "port": 3001}], "advertise": true}]
+}"#
+
+test "legacy producers keep their valency and never churn or share" {
+    let world = World {
+        names: [("relay-a.example", nodes(1, 3)), ("relay-b.example", nodes(3, 4))],
+    }
+    let r = run_of(LEGACY, .Legacy, Config { seed: 7 }, move world)?
+    drive(mut r, 10_000)
+    let hot = in_state(r, .Hot)
+    assert hot.len() == 2 && hot.contains(node(3))
+    assert hot.contains(node(1)) != hot.contains(node(2))
+    for entry in r.log {
+        if entry.1 is .Connect { initiator_only, .. } { assert initiator_only }
+    }
+    // The only address of a group comes back after the error delay of 10 to 14 s.
+    r.p.handle(r.now, .Lost { address: node(3), error: true })
+    drive(mut r, r.now + 9_000)
+    assert r.p.status(node(3)) == .Some(.Cold)
+    drive(mut r, r.now + 6_000)
+    assert r.p.status(node(3)) == .Some(.Hot)
+    let calm = r.now
+    drive(mut r, 3 * 3_600_000)
+    assert demotions_since(r, calm) == (0, 0)
+    assert count_requests(r) == 0
+}
+
+test "a local group keeps warm and hot valency and replaces a lost peer" {
+    let r = run_of(LOCAL_THREE, .P2p, Config { seed: 1 }, World {})?
+    drive(mut r, 10_000)
+    assert in_state(r, .Hot).len() == 1 && in_state(r, .Warm).len() == 1
+    let lost = in_state(r, .Hot)[0]
+    r.p.handle(r.now, .Lost { address: lost, error: true })
+    drive(mut r, r.now + 5_000)
+    assert in_state(r, .Hot).len() == 1 && in_state(r, .Warm).len() == 1
+    assert r.p.status(lost) == .Some(.Cold)
+}
+
+test "bootstrap mode uses bootstrap peers only, then ledger peers, then drops them again" {
+    let world = World { names: [("boot.example", nodes(1, 3)), ("public.example", nodes(3, 4))] }
+    let r = run_of(BOOTSTRAP, .P2p, Config { seed: 3 }, move world)?
+    drive(mut r, 10_000)
+    assert in_state(r, .Hot) == nodes(1, 3)
+    assert r.p.status(node(9)) == .None && resolves_of(r, "public.example").is_empty()
+    assert r.p.trusted()
+
+    r.p.set_ledger_pools(pools_of_nodes(20, 40))
+    r.p.handle(r.now, .Chain { slot: .Some(100), young: true, bulk_sync: false })
+    drive(mut r, r.now + 60_000)
+    assert r.p.status(node(9)) == .Some(.Hot)
+    assert in_state(r, .Hot).len() >= 15
+    assert !r.p.trusted()
+
+    r.p.handle(r.now, .Chain { slot: .Some(100), young: false, bulk_sync: true })
+    drive(mut r, r.now + 60_000)
+    for entry in r.p.list() {
+        if entry.1 != .Cold { assert nodes(1, 3).contains(entry.0) }
+    }
+    assert in_state(r, .Hot) == nodes(1, 3)
+    assert r.p.trusted() && !r.p.stuck(r.now)
+}
+
+test "failed connects back off 5 to 160 s; a public root is kept" {
+    let world = World { down: nodes(1, 2) }
+    let r = run_of(PUBLIC_ONE, .P2p, Config { seed: 4 }, move world)?
+    drive(mut r, 1_000_000)
+    let times = connects_to(r, node(1))
+    assert times.len() >= 9
+    let expected: [u64; 8] = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 160_000, 160_000]
+    for i in 0..8 {
+        let gap = times[i + 1] - times[i]
+        assert gap + 2_000 >= expected[i] && gap <= expected[i] + 2_000
+    }
+    assert r.p.status(node(1)) == .Some(.Cold)
+}
+
+test "a shared peer that fails six times is forgotten" {
+    let world = World { gossip: nodes(5, 6), down: nodes(5, 6) }
+    let targets = Targets { root: 1, known: 2, established: 2, active: 1, known_big: 0, established_big: 0, active_big: 0 }
+    let r = run_of(PUBLIC_ONE, .P2p, Config { targets, seed: 5 }, move world)?
+    // The first share request comes 300 s after the connect.
+    drive(mut r, 299_000)
+    assert count_requests(r) == 0
+    drive(mut r, 600_000)
+    assert connects_to(r, node(5)).len() == 6
+    assert r.p.status(node(5)) == .None
+}
+
+test "share requests ask an even share and stop at the known target" {
+    let world = World { gossip: nodes(100, 130) }
+    let targets = Targets { root: 1, known: 10, established: 1, active: 1, known_big: 0, established_big: 0, active_big: 0 }
+    let r = run_of(PUBLIC_ONE, .P2p, Config { targets, seed: 6 }, move world)?
+    drive(mut r, 310_000)
+    let asked: Vec<u8> = []
+    for entry in r.log {
+        if entry.1 is .RequestPeers { address, amount } {
+            assert address == node(1)
+            asked.push(amount)
+        }
+    }
+    assert asked == [9]
+    assert r.p.counts().known == 10
+    assert r.p.candidates().len() == 10
+    // Only a connected peer is shared, and a public root with `advertise`.
+    assert r.p.answer(20, r.now) == [node(1)]
+    drive(mut r, 900_000)
+    assert count_requests(r) == 1
+}
+
+test "a failed share request waits an hour" {
+    let world = World { share_fails: true }
+    let r = run_of(PUBLIC_ONE, .P2p, Config { targets: small_targets(), seed: 8 }, move world)?
+    drive(mut r, 3_800_000)
+    assert count_requests(r) == 1
+    drive(mut r, 4_100_000)
+    assert count_requests(r) == 2
+}
+
+test "churn swaps peers after its interval and restores the targets" {
+    let text = r#"{"localRoots": [], "publicRoots": [{"accessPoints": [{"address": "many.example", "port": 3001}]}]}"#
+    let world = World { names: [("many.example", nodes(1, 13))] }
+    let targets = Targets { root: 12, known: 12, established: 6, active: 4, known_big: 0, established_big: 0, active_big: 0 }
+    let r = run_of(text, .P2p, Config { targets, seed: 9 }, move world)?
+    drive(mut r, 60_000)
+    assert in_state(r, .Hot).len() == 4 && r.p.counts().established == 6
+    drive(mut r, 3_200_000)
+    assert demotions_since(r, 0) == (0, 0)
+    drive(mut r, 4_200_000)
+    let dropped = demotions_since(r, 3_200_000)
+    assert dropped.0 >= 1 && dropped.1 >= 1
+    assert in_state(r, .Hot).len() == 4 && r.p.counts().established == 6
+}
+
+test "genesis takes big ledger peers from the snapshot and then lowers its targets" {
+    let text = r#"{"localRoots": [], "publicRoots": [], "useLedgerAfterSlot": 0}"#
+    let r = run_of(text, .P2pNode11, Config { consensus: .Genesis, seed: 10 }, World {})?
+    r.p.set_snapshot(1_000, pools_of_nodes(1, 31))
+    drive(mut r, 60_000)
+    let counts = r.p.counts()
+    assert counts.active_big >= 20 && counts.established_big == counts.active_big
+    assert r.p.trusted()
+    r.p.handle(r.now, .Chain { slot: .Some(2_000), young: true, bulk_sync: false })
+    drive(mut r, r.now + 60_000)
+    let caught_up = r.p.counts()
+    assert caught_up.active_big == 5 && caught_up.established_big == 10
+}
+
+test "a local root behind a firewall waits for its inbound connection" {
+    let text = r#"{"localRoots": [{"accessPoints": [{"address": "10.0.0.1", "port": 3001}],
+        "valency": 1, "behindFirewall": true}], "publicRoots": []}"#
+    let r = run_of(text, .P2pNode11, Config { seed: 11 }, World {})?
+    drive(mut r, 600_000)
+    assert connects_to(r, node(1)).is_empty()
+    r.p.handle(r.now, .InboundOpened { address: node(1), peer_sharing: false })
+    drive(mut r, r.now + 1_000)
+    assert r.p.status(node(1)) == .Some(.Hot)
+}
+
+test "names refresh at the TTL and keep the last answer when they fail" {
+    let text = r#"{"Producers": [{"addr": "relay-a.example", "port": 3001, "valency": 1}]}"#
+    let world = World { names: [("relay-a.example", nodes(1, 2))] }
+    let r = run_of(text, .Legacy, Config { seed: 12 }, move world)?
+    drive(mut r, 1_000)
+    r.world.names.clear()
+    drive(mut r, 1_300_000)
+    // TTL 300 s, then the name does not exist: 900 s.
+    assert resolves_of(r, "relay-a.example") == [0, 300_000, 1_200_000]
+    assert r.p.status(node(1)) == .Some(.Hot)
+}
+
+test "a new topology drops a removed local root from hot" {
+    // Targets of 0 show that only the group holds the connection.
+    let targets = Targets { root: 0, known: 10, established: 0, active: 0, known_big: 0, established_big: 0, active_big: 0 }
+    let r = run_of(LOCAL_THREE, .P2p, Config { targets, seed: 13 }, World {})?
+    drive(mut r, 10_000)
+    let hot = in_state(r, .Hot)[0]
+    let text = r#"{"localRoots": [], "publicRoots": []}"#
+    r.p.reconfigure(r.now, topology.parse(text, .P2p)?)?
+    drive(mut r, r.now + 1_000)
+    assert r.p.status(hot) != .Some(.Hot)
+}
+
+test "the same seed gives the same actions" {
+    let logs: Vec<Vec<(u64, Action)>> = []
+    for _ in 0..2 {
+        let world = World { names: [("boot.example", nodes(1, 9)), ("public.example", nodes(20, 30))] }
+        let r = run_of(BOOTSTRAP, .P2p, Config { seed: 14 }, move world)?
+        r.p.handle(0, .Chain { slot: .Some(100), young: true, bulk_sync: false })
+        r.p.set_ledger_pools(pools_of_nodes(30, 60))
+        drive(mut r, 5_000_000)
+        logs.push(r.log.clone())
+    }
+    assert logs[0] == logs[1]
+}
+
+test "limits bound the known peers, the connects and the resolutions in flight" {
+    let names: str = r#"{"localRoots": [], "publicRoots": [{"accessPoints": [
+        {"address": "a.example", "port": 1}, {"address": "b.example", "port": 1},
+        {"address": "c.example", "port": 1}, {"address": "d.example", "port": 1}]}]}"#
+    let limits = Limits { known: 20, pending: 3, resolving: 2 }
+    let r = run_of(names, .P2p, Config { limits, seed: 15 }, World {})?
+    assert r.p.poll(0).is_empty()
+    // The root target stays 0 for the first 3 s. Only the names get answers here.
+    let resolves: u64 = 0
+    let connects: u64 = 0
+    for step in 0..4 {
+        let actions = r.p.poll(3_000 + step)
+        for action in move actions {
+            if action is .Resolve { id, .. } {
+                resolves += 1
+                r.p.handle(3_000 + step, .Resolved { id, addresses: nodes(1, 200), ttl_millis: 60_000 })
+            } else if action is .Connect { .. } {
+                connects += 1
+            }
+        }
+    }
+    assert resolves == 4 && connects == 3
+    r.world.names = [("c.example", nodes(200, 300)), ("d.example", nodes(300, 400))]
+    drive(mut r, 100_000)
+    assert r.p.counts().known <= 20
+}
+
+test "new refuses targets that the reference refuses and Genesis on a legacy topology" {
+    let text = r#"{"Producers": []}"#
+    let file = topology.parse(text, .Legacy)?
+    let bad = Targets { root: 0, known: 1, established: 2, active: 0, known_big: 0, established_big: 0, active_big: 0 }
+    assert refusal(Config { targets: bad, seed: 1 }, file) == .Some(.Targets)
+    assert refusal(Config { consensus: .Genesis, seed: 1 }, file) == .Some(.LegacyGenesis)
+}
+
+priv fn refusal(move config: Config, file: topology.Topology) -> Option<Error> {
+    let _ = Peers.new(config, file) catch {
+        e => return .Some(e),
+    }
+    .None
+}

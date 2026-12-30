@@ -1,0 +1,278 @@
+// The `/accounts` routes of Blockfrost v0.1.93 over the history. Their values, statuses and orders
+// follow blockfrost-backend-ryo: an account is 404 until a certificate, withdrawal, pool, proposal,
+// the genesis or an output names it.
+namespace bfaccounts
+
+@derive(Copy)
+priv enum Route {
+    Summary
+    Rewards
+    History
+    Delegations
+    Registrations
+    Withdrawals
+    Mirs
+    Addresses
+    Assets
+    AddressTotals
+    Utxos
+    Transactions
+}
+
+/// Answers `/accounts/{stake_address}` and the routes below it, and gives `.None` for other paths.
+/// `path` is the route after `/api/v0` without the query; `query` is the raw query string, which
+/// only the transactions route reads; `network` is the network id, 0 or 1; `page` is checked
+/// already.
+pub fn query(
+    history: store.Store, time: eras.Timeline, network: u8, path: str, query: str, page: apitypes.Page,
+) -> Option<str> needs { store.Native, headers.Native } fails { apitypes.Error } {
+    if !path.starts_with("/accounts/") { return .None }
+    let rest: view str = path[10..]
+    let slash = std.text.find(rest, "/") ?? rest.len()
+    let below: view str = if slash < rest.len() { rest[slash + 1..] } else { rest[rest.len()..] }
+    let .Some(route) = route_of(below) else { return .None }
+    if slash == 0 { return .None }
+    let credential = credential_of(rest[..slash], network, route is .Transactions)?
+    let key = credential_key(credential)
+    if bfrows.get(history, bfrows.key(TOTALS, key).view_of())?.is_none() && !bfaddress.seen(history, key)? {
+        fail .Missing
+    }
+    let body = match route {
+        .Summary => summary(history, stake_text(credential, network)?, key)?,
+        .Rewards => reward_list(history, key, page)?,
+        .History => stake_list(history, key, page)?,
+        .Delegations => delegations(history, time, key, page)?,
+        .Registrations => registrations(history, time, key, page)?,
+        .Withdrawals => amounts(history, time, WITHDRAWAL, key, page)?,
+        .Mirs => amounts(history, time, MIR, key, page)?,
+        .Addresses => bfaddress.account_addresses(history, key, page)?,
+        .Assets => bfaddress.account_assets(history, key, page)?,
+        .AddressTotals => address_totals(history, stake_text(credential, network)?, key)?,
+        .Utxos => bfaddress.account_utxos(history, key, page)?,
+        .Transactions => bfaddress.account_transactions(history, time, key, query, page)?,
+    }
+    .Some(body)
+}
+
+priv fn route_of(below: str) -> Option<Route> {
+    if below.is_empty() {
+        .Some(.Summary)
+    } else if below == "rewards" {
+        .Some(.Rewards)
+    } else if below == "history" {
+        .Some(.History)
+    } else if below == "delegations" {
+        .Some(.Delegations)
+    } else if below == "registrations" {
+        .Some(.Registrations)
+    } else if below == "withdrawals" {
+        .Some(.Withdrawals)
+    } else if below == "mirs" {
+        .Some(.Mirs)
+    } else if below == "addresses" {
+        .Some(.Addresses)
+    } else if below == "addresses/assets" {
+        .Some(.Assets)
+    } else if below == "addresses/total" {
+        .Some(.AddressTotals)
+    } else if below == "utxos" {
+        .Some(.Utxos)
+    } else if below == "transactions" {
+        .Some(.Transactions)
+    } else {
+        .None
+    }
+}
+
+priv fn bad_stake() -> apitypes.Error { .Invalid { reason: "Invalid or malformed stake address format." } }
+
+// The credential that a path names: a stake address of this network, and on the transactions route
+// also the forms that backend-ryo takes there: a stake key, its hash or a script hash.
+priv fn credential_of(text: str, network: u8, forms: bool) -> address.Credential
+    needs { headers.Native } fails { apitypes.Error } {
+    if forms && text.starts_with("stake_vkh1") { return .Key(bech32_hash("stake_vkh", text)?) }
+    if forms && text.starts_with("script1") { return .Script(bech32_hash("script", text)?) }
+    if forms && text.starts_with("stake_vk1") {
+        let public = apiaddr.unbech32("stake_vk", text) catch { _ => fail bad_stake() }
+        if public.len() != 32 { fail bad_stake() }
+        let hash: [u8; 28] = [0; 28]
+        headers.blake2b(public.view_of(), mut hash) catch { _ => fail .Internal { reason: "BLAKE2b failed" } }
+        return .Key(hash)
+    }
+    let bytes = apiaddr.decode(text) catch { _ => fail bad_stake() }
+    let reward = address.parse_reward(bytes.view_of()) catch { _ => fail bad_stake() }
+    if reward.network.id() != network { fail bad_stake() }
+    reward.credential
+}
+
+priv fn bech32_hash(hrp: str, text: str) -> [u8; 28] fails { apitypes.Error } {
+    let data = apiaddr.unbech32(hrp, text) catch { _ => fail bad_stake() }
+    if data.len() != 28 { fail bad_stake() }
+    let hash: [u8; 28] = [0; 28]
+    let _ = std.slice.copy_bytes(mut hash, data.view_of())
+    hash
+}
+
+priv fn stake_text(credential: address.Credential, network: u8) -> str fails { apitypes.Error } {
+    let .Some(on) = address.Network.from_id(network) else { fail .Internal { reason: "unknown network id" } }
+    apiaddr.encode(address.RewardAddress { network: on, credential }.bytes())?
+}
+
+priv fn summary(history: store.Store, stake: str, key: [u8; 29]) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let found = registered(history, key)?
+    let listed = found.is_some()
+    let account = found ?? Account { balance: 0, pool: .None, drep: .None }
+    let totals = committed_totals(history, key)?
+    let unspent = bfaddress.controlled(history, key)?
+    let controlled = unspent.checked_add(account.balance) catch { std.Overflow {} => fail corrupt() }
+    // What the ledger paid the account is what it has withdrawn and what it still holds.
+    let rewards = totals.withdrawn.checked_add(account.balance) catch { std.Overflow {} => fail corrupt() }
+    let out = "{\"stake_address\":\"$stake\",\"active\":${account.pool.is_some()},\"registered\":$listed,\"active_epoch\":"
+    if totals.action is .Some(epoch) { out.push("$epoch") } else { out.push("null") }
+    out.push(",\"controlled_amount\":\"$controlled\",\"rewards_sum\":\"$rewards\",\"withdrawals_sum\":\"${totals.withdrawn}\"")
+    out.push(",\"reserves_sum\":\"${totals.reserves}\",\"treasury_sum\":\"${totals.treasury}\"")
+    out.push(",\"withdrawable_amount\":\"${account.balance}\",\"pool_id\":")
+    if account.pool is .Some(pool) { out.push("\"${apiaddr.pool(pool)}\"") } else { out.push("null") }
+    out.push(",\"drep_id\":")
+    if account.drep is .Some(drep) { out.push("\"${drep_id(drep)}\"") } else { out.push("null") }
+    out.push("}")
+    out
+}
+
+priv fn committed_totals(history: store.Store, key: [u8; 29]) -> Totals
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(data) = bfrows.get(history, bfrows.key(TOTALS, key).view_of())? else { return Totals {} }
+    read_totals(data.view_of())?
+}
+
+// The CIP-129 id of a DRep: a header byte and the credential hash. The predefined ones keep their
+// names.
+priv fn drep_id(drep: certificates.DRep) -> str {
+    match drep {
+        .Key { hash } => credential_drep(0x22, hash),
+        .Script { hash } => credential_drep(0x23, hash),
+        .AlwaysAbstain => "drep_always_abstain",
+        .AlwaysNoConfidence => "drep_always_no_confidence",
+    }
+}
+
+priv fn credential_drep(header: u8, hash: [u8; 28]) -> str {
+    let bytes: [u8; 29] = [0; 29]
+    bytes[0] = header
+    for i in 0..28u64 { bytes[i + 1] = hash[i] }
+    apiaddr.bech32("drep", bytes)
+}
+
+// The reference lists the epochs in the order of the page, and in each the leader rewards, then
+// the member rewards and then the refunds. The keys rise in the ascending form of that order.
+priv fn reward_rows(history: store.Store, key: [u8; 29], page: apitypes.Page) -> Vec<store.Entry>
+    needs { store.Native } fails { apitypes.Error } {
+    let prefix = bfrows.key(REWARD, key)
+    if !page.descending { return bfrows.page(history, prefix.view_of(), page)? }
+    // An account has a few rows per epoch, so all of them are read. A stable sort by the epoch,
+    // the first eight bytes of the location, keeps the order within each epoch.
+    let all = rows(history, prefix.view_of())?
+    let at = prefix.len()
+    all.sort_by { a, b => std.bytes.cmp(b.key.view_of()[at..at + 8], a.key.view_of()[at..at + 8]) }
+    let skip = page.number.saturating_sub(1).saturating_mul(page.count)
+    let out: Vec<store.Entry> = []
+    let seen: u64 = 0
+    for entry in move all {
+        if seen >= skip && out.len() < page.count { out.push(move entry) }
+        seen += 1
+    }
+    out
+}
+
+priv fn reward_list(history: store.Store, key: [u8; 29], page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let found = reward_rows(history, key, page)?
+    let out = "["
+    for i in 0..found.len() {
+        let at = bfrows.locate(found[i].key.view_of())?
+        let (amount, pool) = read_pool_row(found[i].value.view_of())?
+        let kind = if at.tx == LEADER { "leader" } else if at.tx == MEMBER { "member" } else { "pool_deposit_refund" }
+        if i > 0 { out.push(",") }
+        out.push("{\"epoch\":${at.height},\"amount\":\"$amount\",\"pool_id\":\"${apiaddr.pool(pool)}\",\"type\":\"$kind\"}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn stake_list(history: store.Store, key: [u8; 29], page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let found = bfrows.page(history, bfrows.key(STAKE, key).view_of(), page)?
+    let out = "["
+    for i in 0..found.len() {
+        let at = bfrows.locate(found[i].key.view_of())?
+        let (amount, pool) = read_pool_row(found[i].value.view_of())?
+        if i > 0 { out.push(",") }
+        out.push("{\"active_epoch\":${at.height},\"amount\":\"$amount\",\"pool_id\":\"${apiaddr.pool(pool)}\"}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn delegations(history: store.Store, time: eras.Timeline, key: [u8; 29], page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let found = bfrows.page(history, bfrows.key(DELEGATION, key).view_of(), page)?
+    let out = "["
+    for i in 0..found.len() {
+        let (pool, amount, epoch, cause) = read_delegation(found[i].value.view_of())?
+        if i > 0 { out.push(",") }
+        // A delegation counts from the second epoch after its own.
+        out.push("{\"active_epoch\":${epoch + 2},\"tx_hash\":\"${std.enc.hex_32(cause.tx)}\",\"amount\":\"$amount\",\"pool_id\":\"${apiaddr.pool(pool)}\"")
+        push_place(time, cause, mut out)?
+    }
+    out.push("]")
+    out
+}
+
+priv fn registrations(history: store.Store, time: eras.Timeline, key: [u8; 29], page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let found = bfrows.page(history, bfrows.key(REGISTRATION, key).view_of(), page)?
+    let out = "["
+    for i in 0..found.len() {
+        let (deposit, cause) = read_registration(found[i].value.view_of())?
+        if i > 0 { out.push(",") }
+        out.push("{\"tx_hash\":\"${std.enc.hex_32(cause.tx)}\",\"action\":")
+        if deposit is .Some(paid) {
+            out.push("\"registered\",\"deposit\":\"$paid\"")
+        } else {
+            out.push("\"deregistered\",\"deposit\":null")
+        }
+        push_place(time, cause, mut out)?
+    }
+    out.push("]")
+    out
+}
+
+// Withdrawals and instantaneous rewards have one shape.
+priv fn amounts(history: store.Store, time: eras.Timeline, table: u8, key: [u8; 29], page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let found = bfrows.page(history, bfrows.key(table, key).view_of(), page)?
+    let out = "["
+    for i in 0..found.len() {
+        let (amount, cause) = read_amount(found[i].value.view_of())?
+        if i > 0 { out.push(",") }
+        out.push("{\"tx_hash\":\"${std.enc.hex_32(cause.tx)}\",\"amount\":\"$amount\"")
+        push_place(time, cause, mut out)?
+    }
+    out.push("]")
+    out
+}
+
+// Ends an activity object with where its transaction is.
+priv fn push_place(time: eras.Timeline, cause: Cause, mut out: str) fails { apitypes.Error } {
+    let milliseconds = time.time_of(cause.slot) catch {
+        e => fail .Internal { reason: "time of slot ${cause.slot}: $e" }
+    }
+    out.push(",\"tx_slot\":${cause.slot},\"block_time\":${milliseconds / 1000},\"block_height\":${cause.block}}")
+}
+
+priv fn address_totals(history: store.Store, stake: str, key: [u8; 29]) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let totals = bfaddress.account_totals(history, key)?
+    "{\"stake_address\":\"$stake\",\"received_sum\":${totals.received_sum},\"sent_sum\":${totals.sent_sum},\"tx_count\":${totals.tx_count}}"
+}

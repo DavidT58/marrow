@@ -779,6 +779,7 @@ def build_catalog(pins, ogmios, blockfrost):
 # The JSON types of the sample fields that the checks read.
 SAMPLE_FIELDS = {"method": str, "path": str, "query": str, "status": int, "content_type": str,
                  "case": str, "step": int, "expect": dict, "request_text": str,
+                 "request_content_type": str,
                  "response_text": str, "body_text": str}
 
 
@@ -977,6 +978,9 @@ def same_request(api, step, sample):
     if api == "ogmios":
         return same(embedded(sample, "request", [])[1], embedded(step, "request", [])[1])
     path, _, query = sample.get("path", "").partition("?")
+    if "body_hex" in step and (sample.get("request_text") != step["body_hex"]
+                               or sample.get("request_content_type") != step["content_type"]):
+        return False
     return (sample.get("method", "GET").upper() == step["method"]
             and (path.removeprefix("/api/v0") or "/") == step["path"]
             and sorted(urllib.parse.parse_qsl(sample.get("query", query), True))
@@ -1013,7 +1017,9 @@ def check(ogmios, blockfrost, samples, cases=None, require=()):
                 else:
                     step_key = case_id, number
                     step = case["steps"][number]
-                    expect = expect or step["expect"]
+                    if expect and expect != step["expect"]:
+                        found.append(Problem("expect", "case", "cannot override the case outcome"))
+                    expect = step["expect"]
                     if not same_request(api, step, sample):
                         found.append(Problem("expect", "request",
                                              "is not the request of the case"))
@@ -1134,6 +1140,16 @@ def ogmios_cases(values, add):
     one("missing-params", acquire, rpc(acquire), refused, basis=basis, transport="websocket")
 
 
+def submission_cases(transaction):
+    """Only a private lab may send these requests. The read-only driver skips them."""
+    for suffix, body, status in (("", transaction, 200), ("-empty", "", 400),
+                                 ("-garbage", "00", 400)):
+        yield {"id": "bf-tx-submit" + suffix, "api": "blockfrost", "entry": "POST /tx/submit",
+               "transport": "http", "basis": "upstream service" if suffix else "spec, an isolated lab only",
+               "steps": [{"method": "POST", "path": "/tx/submit", "query": "", "body_hex": body,
+                          "content_type": "application/cbor", "expect": {"status": status}}]}
+
+
 def blockfrost_cases(blockfrost, values, add):
     get = values.get
     zero = "0" * 64
@@ -1157,14 +1173,10 @@ def blockfrost_cases(blockfrost, values, add):
             continue
         verb, template = key.split(" ")
         slug = "bf" + template.replace("{", "").replace("}", "").replace("/", "-")
-        if verb == "POST":  # /tx/submit
-            for case_id, body, status, needs in (
-                    (slug, get("lab_tx_cbor"), 200, ("lab_tx_cbor",)),
-                    (f"{slug}-empty", "", 400, ()), (f"{slug}-garbage", "00", 400, ())):
-                add(case_id, "blockfrost", key, "http",
-                    "spec, an isolated lab only" if needs else "upstream service",
-                    [{"method": "POST", "path": template, "query": "", "body_hex": body,
-                      "content_type": "application/cbor", "expect": {"status": status}}], needs)
+        if key == "POST /tx/submit":
+            for case in submission_cases(get("lab_tx_cbor")):
+                needs = ("lab_tx_cbor",) if case["id"] == slug else ()
+                add(case["id"], case["api"], key, case["transport"], case["basis"], case["steps"], needs)
             continue
         params = re.findall(r"\{(\w+)\}", template)
         keys = {p: names[p] for p in params}

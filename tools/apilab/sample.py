@@ -24,7 +24,7 @@ requests). Exit status: 0 every request got an answer, 1 some failed, 2 usage or
 Judge with: contracts.py check DIR/samples.jsonl --cases DIR/cases.json
 
 A lab scenario that talks to the server itself records its exchanges with `Observations`, which
-sends nothing. The saved folder has no cases; coverage.py grades it like a run of this driver.
+sends nothing. A scenario can include the exact cases it ran. coverage.py checks them too.
 """
 import argparse
 import base64
@@ -349,6 +349,7 @@ class Observations:
 
     def __init__(self):
         self.lines = {}  # the JSON of each record when it was recorded, in first-seen order
+        self.cases = []
 
     def record(self, record):
         if "headers" in record:
@@ -367,7 +368,7 @@ class Observations:
         run = Run(folder)
         for line in self.lines:
             run.sample(json.loads(line))
-        contracts.emit({"schema": contracts.CASES_SCHEMA, "sources": sources, "cases": [],
+        contracts.emit({"schema": contracts.CASES_SCHEMA, "sources": sources, "cases": self.cases,
                         "unfilled": {}}, folder / "cases.json")
         run.close()
 

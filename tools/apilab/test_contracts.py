@@ -402,6 +402,14 @@ class Cases(unittest.TestCase):
         self.assertEqual((step(missing)["expect"], step(outside)["expect"]),
                          ({"status": 404}, {"status": 400}))
 
+    def test_submission_cases_require_the_actual_request_and_the_fixed_outcome(self):
+        empty = answer("POST /tx/submit", 400, case="bf-tx-submit-empty", request_text="",
+                       request_content_type="application/cbor")
+        self.assertEqual(run([empty], cases=self.cases)["cases"]["satisfied"], 1)
+        for changed in ({"request_text": "00"}, {"request_content_type": "application/json"},
+                        {"case": "bf-tx-submit-garbage"}, {"expect": {"status": 200}}):
+            self.assertEqual(run([empty | changed], cases=self.cases)["verdict"], "fail")
+
     def test_answers_of_cases_are_judged(self):
         point = {"slot": VALUES["slot"], "id": HASH}
         results = [{"acquired": "ledgerState", "point": point}, point,

@@ -52,6 +52,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "apilab")]
 import clients_flow  # noqa: E402  the network and the CLI helpers; it puts the tools on the path
 import cluster  # noqa: E402
 import forkproof  # noqa: E402
+import contracts  # noqa: E402
 import ogmios  # noqa: E402
 import peers  # noqa: E402
 
@@ -106,7 +107,7 @@ def ogmios_post(method, params=None, samples=None):
     return status, decoded(kind, data)
 
 
-def blockfrost(path, body=None, content_type="application/cbor", samples=None):
+def blockfrost(path, body=None, content_type="application/cbor", samples=None, *, case=None):
     """(status, JSON) of one request to the built-in Blockfrost: a POST of `body`, or a GET;
     `samples`, a sample.Observations, records it."""
     method = "GET" if body is None else "POST"
@@ -116,7 +117,11 @@ def blockfrost(path, body=None, content_type="application/cbor", samples=None):
         route, _, query = path.partition("?")
         sample = {"api": "blockfrost", "method": method, "path": route, "query": query,
                   "status": status}
+        if case is not None:
+            samples.cases.append(case)
+            sample["case"] = case["id"]
         if body is not None:  # /tx/submit takes bytes, the evaluations take text
+            sample["request_content_type"] = content_type
             sample["request_text"] = body.hex() if route == "/tx/submit" else body.decode()
         observe(samples, sample, kind, "body_text", data)
     return status, decoded(kind, data)
@@ -412,9 +417,18 @@ class Payments(clients_flow.Flow):
                      [status, reply])
 
     def submit_blockfrost(self, label, tx):
-        status, body = blockfrost("/tx/submit", bytes.fromhex(tx["cbor"]), samples=self.samples)
-        self.require(f"{label}: Blockfrost submits it and gives its id",
-                     status == 200 and body == tx["id"], [status, body])
+        for case in contracts.submission_cases(tx["cbor"]):
+            step, = case["steps"]
+            status, body = blockfrost(step["path"], bytes.fromhex(step["body_hex"]),
+                                      step["content_type"], self.samples, case=case)
+            if step["expect"]["status"] == 200:
+                self.require(f"{label}: Blockfrost submits it and gives its id",
+                             status == 200 and body == tx["id"], [status, body])
+            else:
+                self.check(f"{case['id']}: Blockfrost refuses the request",
+                           status == 400 and shaped(lambda: body["status_code"] == 400
+                                                   and body["error"] == "Bad Request"
+                                                   and body["message"]), [status, body])
 
     def refuse(self, label, tx):
         """Both APIs refuse `tx`, whose input is spent on chain or by a pending transaction."""

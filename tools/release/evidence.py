@@ -2,7 +2,8 @@
 """Check whether one code artifact is eligible for a release. It never awards a release.
 
     evidence.py record --out DIR                # on each build host, after `make fetch`
-    evidence.py check --build DIR --build DIR [--report FILE]... [--out FILE]
+    evidence.py check --build DIR --build DIR [--report FILE]... [--qualification DIR]...
+                      [--migration FILE]... [--out FILE]
 
 record runs `make image`, which builds offline (tools/isolate/isolate.py), and keeps the bundle
 archive, the image outputs and build.json: the machine, the digests of the pinned inputs and
@@ -15,6 +16,16 @@ lib/ of the build and the pinned builds of the controls, and pass the lab gate o
 tools/sync/report.py, which check computes again from the runs. No run can have environment
 overrides; the candidate only names the folder of its network files (MARROW_CACHE). A folder
 without build.json, such as a copy of .build/, shows neither its machine nor an offline build.
+
+check also needs, for each profile in run and serve mode, a passing case of
+tools/qualification/qualify.py and a report of tools/migration/rehearse.py, both of the same
+artifact. --qualification names an --out folder of `qualify.py run`; repeat it for the folders
+of other machines. check merges them as `qualify.py report` does: the harness and the profile
+pins must be those of this checkout, and the candidate must be the bin/marrow, lib/ and
+share/marrow/ of the bundle archive, byte for byte. --migration names one `rehearse.py --report`
+file. It must have run the packaged bundle: its bin/marrow and its SHA256SUMS must be those of
+the archive. The --dingo-single-peer lab setting counts only on Prime and Cardano, and the
+output states it as a limit.
 
 Each check is pass, fail (the evidence contradicts a requirement) or unproven (evidence is
 missing). Exit status: 0 pass, 1 fail, 2 unproven or a usage error. The same inputs give the same
@@ -36,15 +47,19 @@ import tempfile
 import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "tools" / name) for name in ("image", "sync", "reference", "state", "clients")]
+sys.path[:0] = [str(ROOT / "tools" / name)
+                for name in ("image", "sync", "reference", "state", "clients", "qualification")]
 import image  # noqa: E402  reads and checks a bundle archive
 import nodes  # noqa: E402
 import probe  # noqa: E402
+state_n2c = sys.modules.pop("n2c")  # the tools/state/n2c.py of probe
+import qualify  # noqa: E402  the relay cases; its client modules import tools/clients/n2c.py
+sys.modules["n2c"] = state_n2c
 import reference  # noqa: E402
 import report  # noqa: E402  the lab gate
 
 POINTS = ROOT / "tools/state/points.json"
-SCHEMA = "marrow-release-evidence/1"
+SCHEMA = "marrow-release-evidence/2"
 BUILD_SCHEMA = "marrow-build-record/2"
 SYNC_SCHEMA = "marrow-sync-bench/1"
 BUILD = ["make", "image"]
@@ -56,9 +71,21 @@ INPUTS = ("Makefile", "scripts/build.sh", "tools/isolate/isolate.py",  # the off
 # What decides a verdict; the output gives the digest of each.
 RULES = ("tools/release/evidence.py", "tools/sync/bench.py", "tools/sync/nodes.py",
          "tools/sync/report.py", "tools/sync/probe.py", "tools/state/points.json",
-         "fixtures/profiles/manifest.json", "tools/image/pins.sha256")
-NOT_AWARDED = ("not awarded: this checks only the code artifact and its sync evidence; ROADMAP M6 "
-               "also requires M1 to M5, an upgrade and rollback rehearsal and a release decision")
+         "fixtures/profiles/manifest.json", "tools/image/pins.sha256",
+         "tools/qualification/qualify.py", "tools/migration/rehearse.py",
+         *(f"fixtures/operator/relay-{network}.yaml" for network in qualify.NETWORKS))
+NOT_AWARDED = ("not awarded: this checks only the code artifact and its recorded sync, qualification "
+               "and migration evidence; ROADMAP M6 also requires M1 to M5, its publications and a "
+               "release decision, and deployment is a separate decision")
+# What a pass does not show.
+LIMITS = (f"qualification: {qualify.OUTSIDE}",
+          "qualification and migration run short fixed histories in a closed lab, not a live network",
+          "qualification and migration record no environment: BLOOD_THREADS of their caller reaches Marrow",
+          "migration reports record no revision of rehearse.py or of its lab")
+# Where rehearse.py --dingo-single-peer counts, and the settings that it appends to the relay YAML.
+SINGLE_PEER = ("prime-mainnet", "prime-testnet", *reference.CARDANO_NETWORKS)
+SINGLE_PEER_YAML = (b"\nvalidateHistorical: true\nstrictUtxoValidation: true\nintersectTip: false\n"
+                    b"mithril:\n  enabled: false\ngenesisBootstrap:\n  enabled: false\n")
 EXIT = {"pass": 0, "fail": 1, "unproven": 2}
 DIGEST = re.compile(r"[0-9a-f]{64}")  # a host identity as nodes.machine() writes it, never raw
 # What a damaged or foreign input raises while it is read.
@@ -379,7 +406,179 @@ def check_report(findings, document, profile, manifest, builds):
     return check_gate(findings, document)
 
 
-def check(builds, reports):
+# Relay cases and migration rehearsals.
+
+def candidate_digest(facts):
+    """The digest that qualify.py gives the bin/marrow, lib/ and share/marrow/ of a build."""
+    return qualify.digest({path: digest for path, (_, digest) in facts["payload"].items()
+                           if path == "bin/marrow" or path.startswith(("lib/", "share/marrow/"))})
+
+
+def check_qualification(checks, folders, manifest, builds):
+    """One check for each case of qualify.py, from the records of `folders` merged as
+    `qualify.py report` merges them, and one for each folder without a record. Returns the
+    harness digest that the records must have."""
+    names = {(profile["name"], mode): f"qualification {profile['name']} {mode}"
+             for profile in manifest["profiles"] for mode in qualify.MODES}
+    found, facts = {name: Findings() for name in names.values()}, {}
+    digests = {candidate_digest(build) for build in builds}
+    try:
+        merged = qualify.merge(folders, next(iter(digests)) if len(digests) == 1 else None)
+    except UNREADABLE as error:
+        for name, findings in found.items():
+            findings.unreadable(error)
+            checks[name] = findings.result()
+        return None
+    for case in merged["cases"]:
+        name = names[case["network"], case["mode"]]
+        findings = found[name]
+        if case["status"] == "missing":
+            findings.missing.append("no qualification record")
+            continue
+        if case["status"] == "fail":
+            findings.failures += case["reasons"]
+        elif case["status"] == "unavailable":
+            findings.missing += [f"unavailable: {reason}" for reason in case["reasons"]]
+        if not builds:
+            findings.missing.append("no build to compare the candidate with")
+        findings.require(digests <= {merged["candidate"]["digest"]},
+                         "the qualification ran other bytes than the build")
+        facts[name] = {"records": {path: image.bundle.digest(Path(path)) for path in case["records"]}}
+    for entry in merged["rejected"]:
+        record, reason = entry["record"], entry["reason"]
+        if reason == "no case record":  # a folder in which nothing was recorded
+            found.setdefault(f"qualification {record}", Findings()).missing.append(reason)
+            continue
+        path = Path(record)
+        if path.name == "record.json":
+            keys = [(path.parent.parent.name, path.parent.name)]
+        else:  # a network whose runs do not agree
+            keys = [(record, mode) for mode in qualify.MODES]
+        for name in [names[key] for key in keys if key in names] or [f"qualification {record}"]:
+            found.setdefault(name, Findings()).failures.append(f"{record}: {reason}")
+    for name, findings in found.items():
+        checks[name] = findings.result(**facts.get(name, {}))
+    return merged["harness"]["digest"]
+
+
+def check_migration(findings, document, profile, builds):
+    """One report of rehearse.py for `profile`: a pass of the packaged bytes against the pinned
+    stock program of its mode, as far as the report shows it. Returns whether Dingo ran with
+    one peer."""
+    name, mode, node = profile["name"], document["mode"], profile["reference"]["node"]
+    stock, launch = ((f"cardano-node {node} ", "cardano-node run ") if mode == "run"
+                     else ("v0.103.3 ", "dingo serve "))
+    findings.require(document["result"] == "passed", f"the rehearsal result is {document['result']!r}")
+    findings.require(document["upstream"] == f"cardano-node {node}", f"the upstream is not cardano-node {node}")
+    findings.require(document["stock"].startswith(stock), f"the old service was {document['stock']!r}")
+    findings.require(document["launch"].startswith(launch), f"not a {mode} launch")
+
+    bundle = document["bundle"]
+    sums = bundle.get("sha256sums_sha256")
+    if sums is None or not bundle["listed"]:
+        findings.missing.append("the report does not bind the packaged bytes (bundle sha256sums_sha256)")
+    if not builds:
+        findings.missing.append("no build to compare the rehearsed bundle with")
+    for facts in builds:
+        findings.require(bundle["marrow_sha256"] == facts["marrow"],
+                         "the rehearsal ran another bin/marrow than the build")
+        findings.require(document["marrow"] == f"marrow {facts['version']}",
+                         f"the rehearsal ran {document['marrow']!r}")
+        findings.require(sums in (None, facts["payload"]["SHA256SUMS"][1]),
+                         "the SHA256SUMS of the rehearsed bundle is not that of the build")
+
+    refused = {entry["case"]: entry["exit"] for entry in document["refusals"]}
+    findings.require(len(document["refusals"]) == 2 and refused == {"old volume": 1, "changed genesis": 2},
+                     "Marrow did not refuse both the old volume and a changed genesis file as expected")
+    volume = document["old_volume"]
+    findings.require(volume["entries"] > 0 and volume["bytes"] > 0 and DIGEST.fullmatch(volume["sha256"]),
+                     "no digest of the stopped volume")
+    blocks = document["blocks"]
+    findings.require(0 < blocks["replayed"] <= blocks["old"] < blocks["upstream"]
+                     and blocks["fetched by Marrow"] == blocks["upstream"] - blocks["replayed"]
+                     and blocks["fetched by the old program on rollback"] == blocks["upstream"] - blocks["old"]
+                     and document["served_blocks"] == dict.fromkeys(("marrow", "rollback"), blocks["upstream"]),
+                     "Marrow and the restored program did not serve every upstream block")
+    clients = document["clients"]
+    clis = {f"cardano-cli of cardano-node {node}"}
+    if mode == "serve":
+        clis.add(f"cardano-cli of cardano-node {reference.CLI_RELEASE}")
+    findings.require(set(clients["marrow"]["tip read by"]) == clis and clients["old"]["tip read by"]
+                     and clients["rollback"] == clients["old"]
+                     and (mode != "run" or clients["marrow"] == clients["old"]),
+                     "the old clients did not return or a required CLI could not read Marrow")
+
+    if mode == "run":
+        findings.require("dingo_single_peer" not in document, "a run mode report has Dingo settings")
+        return False
+    if not {"dingo_single_peer", "dingo_yaml_sha256"} <= document.keys():
+        findings.missing.append("the report does not record the Dingo settings")
+        return False
+    single = bool(document["dingo_single_peer"])
+    findings.require(not single or name in SINGLE_PEER, f"--dingo-single-peer does not count for {name}")
+    settings = (ROOT / f"fixtures/operator/relay-{name}.yaml").read_bytes()
+    settings += SINGLE_PEER_YAML if single else b""
+    findings.require(document["dingo_yaml_sha256"] == hashlib.sha256(settings).hexdigest(),
+                     "the Dingo settings are not those of this checkout")
+    return single
+
+
+def check_migrations(checks, paths, manifest, builds):
+    """One check for each profile and mode, from the report of its rehearsal."""
+    documents = read_reports(checks, paths, "migration",
+                             lambda document: (document["profile"], document["mode"]))
+    for profile in manifest["profiles"]:
+        for mode in qualify.MODES:
+            findings, facts = Findings(), {}
+            if found := only_report(findings, documents.pop((profile["name"], mode), []), "migration"):
+                path, document = found
+                facts = {"report": str(path), "sha256": image.bundle.digest(path)}
+                try:
+                    if check_migration(findings, document, profile, builds):
+                        facts["dingo_single_peer"] = True
+                except UNREADABLE as error:
+                    findings.unreadable(error)
+            checks[f"migration {profile['name']} {mode}"] = findings.result(**facts)
+    for network, mode in documents:
+        findings = Findings()
+        findings.failures.append("a report for a profile and mode without a rehearsal")
+        checks[f"migration {network} {mode}"] = findings.result()
+
+
+# The document.
+
+def read_reports(checks, paths, kind, key):
+    """key(document) -> [(path, document)]; a file that cannot be read gets its own check."""
+    documents = {}
+    for path in paths:
+        try:
+            document = json.loads(path.read_bytes())
+            documents.setdefault(key(document), []).append((path, document))
+        except UNREADABLE as error:
+            findings = Findings()
+            findings.unreadable(error)
+            checks[f"{kind} {path}"] = findings.result()
+    return documents
+
+
+def only_report(findings, found, kind):
+    """The one report of a check, or None: a second one would hide which attempt counts."""
+    if not found:
+        findings.missing.append(f"no {kind} report")
+    elif len(found) > 1:
+        findings.failures.append(f"{len(found)} reports: name only the release report")
+    else:
+        return found[0]
+    return None
+
+
+def sync_network(document):
+    if document["schema"] != SYNC_SCHEMA:
+        raise ValueError(f"not a {SYNC_SCHEMA} report")
+    return document["network"]
+
+
+def check(builds, reports, qualifications=(), migrations=()):
     """The eligibility document. The same inputs give the same document."""
     manifest = json.loads(reference.MANIFEST.read_bytes())
     checks, artifacts = {}, []
@@ -390,26 +589,11 @@ def check(builds, reports):
             artifacts.append(facts)
     checks["reproducibility"] = check_pair(artifacts).result()
 
-    documents = {}
-    for path in reports:
-        try:
-            document = json.loads(path.read_bytes())
-            if document["schema"] != SYNC_SCHEMA:
-                raise ValueError(f"not a {SYNC_SCHEMA} report")
-            documents.setdefault(document["network"], []).append((path, document))
-        except UNREADABLE as error:
-            findings = Findings()
-            findings.unreadable(error)
-            checks[f"report {path}"] = findings.result()
+    documents = read_reports(checks, reports, "report", sync_network)
     for profile in manifest["profiles"]:
         findings, facts = Findings(), {}
-        found = documents.pop(profile["name"], [])
-        if not found:
-            findings.missing.append("no sync report")
-        elif len(found) > 1:
-            findings.failures.append(f"{len(found)} reports: name only the release report")
-        else:
-            [(path, document)] = found
+        if found := only_report(findings, documents.pop(profile["name"], []), "sync"):
+            path, document = found
             facts = {"report": str(path), "sha256": image.bundle.digest(path)}
             try:
                 facts["lab_gate"] = check_report(findings, document, profile, manifest, artifacts)
@@ -420,17 +604,23 @@ def check(builds, reports):
         findings = Findings()
         findings.failures.append("a report for a network without a profile")
         checks[f"sync {network}"] = findings.result()
+    harness = check_qualification(checks, qualifications, manifest, artifacts)
+    check_migrations(checks, migrations, manifest, artifacts)
 
     verdicts = {entry["verdict"] for entry in checks.values()}
     artifact = None
     if checks["reproducibility"]["verdict"] == "pass":
         first = artifacts[0]
         artifact = {"version": first["version"], "bundle_sha256": first["archive"],
-                    "marrow_sha256": first["marrow"],
-                    "images": first["manifests"]}
+                    "marrow_sha256": first["marrow"], "sha256sums_sha256": first["payload"]["SHA256SUMS"][1],
+                    "candidate_digest": candidate_digest(first), "images": first["manifests"]}
+    limits = list(LIMITS)
+    if single := [name for name, entry in checks.items() if entry.get("dingo_single_peer")]:
+        limits.append(f"{', '.join(single)}: Dingo ran with --dingo-single-peer, one trusted root instead of "
+                      "Genesis bootstrap; no evidence for a public bootstrap or the unmodified Dingo settings")
     return {"schema": SCHEMA,
             "verdict": "fail" if "fail" in verdicts else "unproven" if "unproven" in verdicts else "pass",
-            "release": NOT_AWARDED, "artifact": artifact,
+            "release": NOT_AWARDED, "artifact": artifact, "limits": limits, "qualification_harness": harness,
             "rules": {name: image.bundle.digest(ROOT / name) for name in RULES}, "checks": checks}
 
 
@@ -439,9 +629,11 @@ def main(argv):
     commands = parser.add_subparsers(dest="command", required=True)
     recording = commands.add_parser("record", help="build offline and keep the outputs with a record")
     recording.add_argument("--out", type=Path, required=True, metavar="DIR")
-    checking = commands.add_parser("check", help="judge two builds and the sync reports")
+    checking = commands.add_parser("check", help="judge two builds and their release evidence")
     checking.add_argument("--build", type=Path, action="append", default=[], metavar="DIR")
     checking.add_argument("--report", type=Path, action="append", default=[], metavar="FILE")
+    checking.add_argument("--qualification", type=Path, action="append", default=[], metavar="DIR")
+    checking.add_argument("--migration", type=Path, action="append", default=[], metavar="FILE")
     checking.add_argument("--out", type=Path, metavar="FILE")
     args = parser.parse_args(argv)
     if args.command == "record":
@@ -454,7 +646,7 @@ def main(argv):
         return 0
     if len(args.build) > 2:
         parser.error("name two builds")
-    document = check(args.build, args.report)
+    document = check(args.build, args.report, args.qualification, args.migration)
     text = json.dumps(document, indent=1) + "\n"
     if args.out:
         args.out.write_text(text)

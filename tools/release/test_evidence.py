@@ -2,7 +2,8 @@
 python3 -m unittest discover -s tools/release
 
 bundle.py and image.py write the build outputs; only the Ubuntu base layer and the network files
-of the image are stand-ins."""
+of the image are stand-ins. The qualification records are those of the fixtures of
+tools/qualification/test_qualify.py; the migration reports have the fields of rehearse.py."""
 import contextlib
 import hashlib
 import io
@@ -15,7 +16,8 @@ import unittest
 from unittest import mock
 
 import evidence
-from evidence import image, nodes, probe, reference, report
+from evidence import image, nodes, probe, qualify, reference, report
+import test_qualify  # evidence puts tools/qualification on the import path
 
 MANIFEST = json.loads(reference.MANIFEST.read_bytes())
 POINTS = evidence.release_points()
@@ -27,6 +29,10 @@ BUNDLE_LAYER = image.bundle_layer
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
+
+# What rehearse.py --dingo-single-peer appends to the Dingo settings.
+ONE_PEER = (b"\nvalidateHistorical: true\nstrictUtxoValidation: true\nintersectTip: false\n"
+            b"mithril:\n  enabled: false\ngenesisBootstrap:\n  enabled: false\n")
 
 HOSTS = {name: {"id": sha256(f"machine of {name}".encode()), "boot_id": sha256(f"boot of {name}".encode())}
          for name in ("build-0", "build-1", "bench", "source")}
@@ -103,6 +109,7 @@ def sync_report(network):
                 "times": {"tip_s": SECONDS[kind], "ready_s": SECONDS[kind], "recovered_s": 1.0},
                 "resources": {"cpu_s": 1.0, "rss_peak_bytes": 1, "written_bytes": 1, "data_bytes": 1,
                               "memory_limit": True, "oom_kills": 0, "remote_sessions": 1,
+                              "memory_max_bytes": 16 << 30, "swap_max_bytes": 0,
                               "source_cpu_fraction": 0.1, "foreign_cpu_fraction": 0.0},
                 "checks": {"state": dict.fromkeys(probe.STRICT, "exact"),
                            "serving": {"chainsync_headers": point["height"], "blockfetch_blocks": 1}},
@@ -113,8 +120,38 @@ def sync_report(network):
                        "host": dict(HOSTS["source"])},
             "work": {point["era"]: {"blocks": point["height"]}}, "host": dict(HOSTS["bench"]),
             "limits": {"candidate_cpus": [0], "source_cpus": [1], "harness_cpus": [1], "link": "wireguard",
-                       "filesystem": "ext4"},
+                       "memory_bytes": 16 << 30, "filesystem": "ext4"},
             "tracing": "quiet", "state_check": "full", "nodes": specs, "order": order, "runs": runs}
+
+
+def migration_report(network, mode, sums):
+    """The report of a passed rehearsal of the build above, whose SHA256SUMS has digest `sums`."""
+    node = next(entry for entry in MANIFEST["profiles"] if entry["name"] == network)["reference"]["node"]
+    clients = {"versions": [16], "tip read by": [f"cardano-cli of cardano-node {node}"]}
+    old = f"cardano-node {node} - linux-x86_64 - ghc-9.6" if mode == "run" else "v0.103.3 (commit 1e97487)"
+    launch = "cardano-node run --config" if mode == "run" else "dingo serve --config"
+    document = {
+        "profile": network, "mode": mode, "upstream": f"cardano-node {node}", "stock": old,
+        "marrow": "marrow 0.1.0-dev", "launch": f"{launch} $LAB/config",
+        "bundle": {"path": "/lab/marrow", "listed": True, "marrow_sha256": sha256(MARROW),
+                   "sha256sums_sha256": sums},
+        "old_volume": {"entries": 9, "bytes": 4300, "sha256": sha256(b"old volume")},
+        "refusals": [{"case": case, "exit": code, "message": "refused"}
+                     for case, code in (("old volume", 1), ("changed genesis", 2))],
+        "blocks": {"upstream": 30, "old": 20, "replayed": 10, "fetched by Marrow": 20,
+                   "fetched by the old program on rollback": 10},
+        "served_blocks": {"marrow": 30, "rollback": 30},
+        "clients": {side: dict(clients) for side in ("old", "marrow", "rollback")},
+        "result": "passed"}
+    if mode == "serve":
+        if node != reference.CLI_RELEASE:
+            document["clients"]["marrow"]["tip read by"] = [
+                *clients["tip read by"], f"cardano-cli of cardano-node {reference.CLI_RELEASE}"]
+        single = not network.startswith("vector-")
+        settings = (evidence.ROOT / f"fixtures/operator/relay-{network}.yaml").read_bytes()
+        document |= {"dingo_single_peer": single,
+                     "dingo_yaml_sha256": sha256(settings + ONE_PEER if single else settings)}
+    return document
 
 
 class Eligibility(unittest.TestCase):
@@ -127,18 +164,30 @@ class Eligibility(unittest.TestCase):
                       "second": build(root / "second", HOSTS["build-1"]),
                       "other": build(root / "other", HOSTS["build-1"], b"another marrow"),
                       "thin": build(root / "thin", HOSTS["build-1"], layer=without_libraries)}
+        bundle = f"marrow-0.1.0-dev-{image.bundle.PLATFORM}"  # the directory that build() packed
+        cls.candidate = qualify.candidate(root / "first" / bundle)
+        cls.other_candidate = qualify.candidate(root / "other" / bundle)
+        cls.sums = image.bundle.digest(root / "first" / bundle / "SHA256SUMS")
+        cls.records = root / "qualification"
+        for entry in MANIFEST["profiles"]:
+            for mode in qualify.MODES:
+                test_qualify.case(cls.records, (entry["name"], mode), cls.candidate)
 
     def setUp(self):
         self.fresh()
 
     def fresh(self):
-        """A private copy of the build folders, and new reports."""
+        """A private copy of the build folders and qualification records, and new reports."""
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.work = Path(temporary.name)
         for name, outputs in self.builds.items():
             shutil.copytree(outputs, self.work / name)
+        shutil.copytree(self.records, self.work / "qualification")
         self.reports = {network: sync_report(network) for network in POINTS}
+        self.migrations = {(network, mode): migration_report(network, mode, self.sums)
+                           for network in POINTS for mode in qualify.MODES}
+        self.qualifications = [self.work / "qualification"]
 
     def report_files(self):
         paths = []
@@ -147,8 +196,16 @@ class Eligibility(unittest.TestCase):
             paths[-1].write_text(json.dumps(document))
         return paths
 
+    def migration_files(self):
+        paths = []
+        for name, document in self.migrations.items():
+            paths.append(self.work / f"migration {' '.join(name)}.json")
+            paths[-1].write_text(json.dumps(document))
+        return paths
+
     def judge(self, builds=("first", "second")):
-        return evidence.check([self.work / name for name in builds], self.report_files())
+        return evidence.check([self.work / name for name in builds], self.report_files(),
+                              self.qualifications, self.migration_files())
 
     def assert_verdict(self, result, check, verdict, reason):
         entry = result["checks"][check]
@@ -160,7 +217,109 @@ class Eligibility(unittest.TestCase):
         self.assertEqual(result["verdict"], "pass", json.dumps(result["checks"], indent=1))
         self.assertTrue(result["release"].startswith("not awarded"))
         self.assertEqual(result["artifact"]["marrow_sha256"], sha256(MARROW))
+        self.assertEqual((result["artifact"]["candidate_digest"], result["artifact"]["sha256sums_sha256"]),
+                         (self.candidate["digest"], self.sums))
+        relay = [name for name in result["checks"] if name.startswith(("qualification ", "migration "))]
+        self.assertEqual(len(relay), 24)
+        [single] = [limit for limit in result["limits"] if "--dingo-single-peer" in limit]
+        for network in POINTS:
+            self.assertEqual(f"migration {network} serve" in single, not network.startswith("vector-"))
         self.assertEqual(self.judge(), result)
+
+    def test_the_qualification_is_of_the_packaged_bytes(self):
+        key = ("vector-mainnet", "serve")
+
+        def folder():
+            return self.work / "qualification" / "/".join(key)
+
+        def record(candidate=None, change=None):
+            shutil.rmtree(folder())
+            test_qualify.case(self.work / "qualification", key, candidate or self.candidate, change=change)
+
+        def lab_build():
+            files = dict(self.candidate["files"])
+            del files["share/marrow/bundle.json"]  # the same programs, not the packaged files
+            record({"digest": qualify.digest(files), "files": files})
+
+        def no_reference(files, entry):
+            entry["reference_status"] = 125
+            files["reference.log"] = "reference: failed: the port is busy\n"
+
+        def old_harness(files, entry):
+            entry["harness"] = {"digest": "0" * 64, "files": {}}
+
+        def edited_log():
+            with (folder() / "raw.log").open("a") as stream:
+                stream.write("\n")
+
+        cases = [
+            (lambda: shutil.rmtree(folder()), "unproven", "no qualification record"),
+            (lambda: record(self.other_candidate), "fail", "made with another build"),
+            (lab_build, "fail", "made with another build"),
+            (lambda: record(change=test_qualify.differ), "fail", "raw: 1 differ"),
+            (lambda: record(change=no_reference), "unproven", "the port is busy"),
+            (lambda: record(change=old_harness), "fail", "stale: made with another harness"),
+            (edited_log, "fail", "stale raw.log"),
+        ]
+        for change, verdict, reason in cases:
+            with self.subTest(reason=reason):
+                self.fresh()
+                change()
+                self.assert_verdict(self.judge(), f"qualification {' '.join(key)}", verdict, reason)
+        self.fresh()
+        (self.work / "empty").mkdir()
+        self.qualifications.append(self.work / "empty")
+        self.assert_verdict(self.judge(), f"qualification {self.work / 'empty'}", "unproven", "no case record")
+
+    def test_the_migration_ran_the_packaged_bytes_and_passed(self):
+        def bundle(**values):
+            return lambda d: d["bundle"].update(values)
+
+        run, serve = ("vector-mainnet", "run"), ("vector-mainnet", "serve")
+        prime = ("prime-mainnet", "serve")
+        yaml = (evidence.ROOT / "fixtures/operator/relay-vector-mainnet.yaml").read_bytes()
+        cases = [
+            (run, bundle(marrow_sha256=sha256(b"x")), "fail", "another bin/marrow"),
+            (run, bundle(sha256sums_sha256=sha256(b"other lib/")), "fail", "not that of the build"),
+            (run, lambda d: d["bundle"].pop("sha256sums_sha256"), "unproven", "does not bind"),
+            (run, bundle(listed=False), "unproven", "does not bind"),
+            (run, lambda d: d.update(marrow="marrow 0.2.0"), "fail", "marrow 0.2.0"),
+            (run, lambda d: d.update(result="failed"), "fail", "result is 'failed'"),
+            (run, lambda d: d.update(upstream="cardano-node 10.1.4"), "fail", "upstream is not"),
+            (run, lambda d: d.update(stock="cardano-node 10.1.4 - linux"), "fail", "old service"),
+            (run, lambda d: d.update(launch="dingo serve"), "fail", "not a run launch"),
+            (serve, lambda d: d.update(stock="v0.103.2 (commit x)"), "fail", "old service"),
+            (run, lambda d: d["refusals"].pop(), "fail", "did not refuse"),
+            (run, lambda d: d["refusals"][0].update(exit=0), "fail", "did not refuse"),
+            (run, lambda d: d["refusals"][0].update(exit=-9), "fail", "did not refuse"),
+            (run, lambda d: d["old_volume"].update(bytes=0), "fail", "digest of the stopped volume"),
+            (serve, lambda d: d["blocks"].update({"fetched by Marrow": 0}), "fail", "every upstream block"),
+            (prime, lambda d: d["clients"]["marrow"]["tip read by"].pop(), "fail", "did not return"),
+            (run, lambda d: d["served_blocks"].update(rollback=29), "fail", "every upstream block"),
+            (serve, lambda d: d["clients"]["rollback"].update(versions=[]), "fail", "did not return"),
+            (run, lambda d: d["clients"]["marrow"].update(versions=[]), "fail", "did not return"),
+            (run, lambda d: d.update(dingo_single_peer=False), "fail", "run mode report"),
+            (serve, lambda d: d.pop("dingo_single_peer"), "unproven", "Dingo settings"),
+            (serve, lambda d: d.update(dingo_single_peer=True, dingo_yaml_sha256=sha256(yaml + ONE_PEER)),
+             "fail", "does not count for vector-mainnet"),
+            (prime, lambda d: d.update(dingo_yaml_sha256=sha256(yaml)), "fail", "not those of this checkout"),
+            (run, lambda d: d.pop("blocks"), "fail", "unreadable"),
+        ]
+        for key, change, verdict, reason in cases:
+            with self.subTest(key=key, reason=reason):
+                self.fresh()
+                change(self.migrations[key])
+                self.assert_verdict(self.judge(), f"migration {' '.join(key)}", verdict, reason)
+
+    def test_each_rehearsal_needs_one_report(self):
+        del self.migrations["cardano-preprod", "run"]
+        self.assert_verdict(self.judge(), "migration cardano-preprod run", "unproven", "no migration report")
+        self.fresh()
+        self.migrations["another", "attempt"] = migration_report("vector-mainnet", "run", self.sums)
+        self.assert_verdict(self.judge(), "migration vector-mainnet run", "fail", "only the release report")
+        self.fresh()
+        self.migrations["vector-mainnet", "run"]["profile"] = "vector-mainet"
+        self.assert_verdict(self.judge(), "migration vector-mainet run", "fail", "without a rehearsal")
 
     def test_the_two_builds(self):
         def record_as(host):
@@ -268,15 +427,19 @@ class Eligibility(unittest.TestCase):
         self.assert_verdict(self.judge(), "sync vector-mainnet", "fail", "only the release report")
 
     def test_exit_status(self):
-        def status(reports):
+        def status(reports, relay=True):
             builds = ["--build", str(self.work / "first"), "--build", str(self.work / "second")]
             options = [option for path in reports for option in ("--report", str(path))]
+            if relay:
+                options += ["--qualification", str(self.work / "qualification")]
+                options += [option for path in self.migration_files() for option in ("--migration", str(path))]
             with contextlib.redirect_stdout(io.StringIO()) as output:
                 code = evidence.main(["check", *builds, *options])
             return code, json.loads(output.getvalue())["verdict"]
 
         complete = self.report_files()
         self.assertEqual(status(complete), (0, "pass"))
+        self.assertEqual(status(complete, relay=False), (2, "unproven"))
         self.assertEqual(status(complete[1:]), (2, "unproven"))
         complete[0].write_text("{")
         self.assertEqual(status(complete), (1, "fail"))

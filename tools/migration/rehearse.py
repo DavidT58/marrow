@@ -182,13 +182,16 @@ class Rehearsal:
             with tarfile.open(source) as archive:
                 archive.extractall(self.lab.dir / 'opt', filter='data')
             [source] = (self.lab.dir / 'opt').iterdir()
-        if (source / 'SHA256SUMS').is_file():
+        sums = source / 'SHA256SUMS'
+        if sums.is_file():
             smoke.check_sums(source)
         for part in ('bin/marrow', 'share/marrow/manifest.json'):
             if not (source / part).is_file():
                 raise RuntimeError(f'{source} is not a bundle: no {part}')
-        self.report['bundle'] = {'path': str(self.args.bundle), 'listed': (source / 'SHA256SUMS').is_file(),
+        self.report['bundle'] = {'path': str(self.args.bundle), 'listed': sums.is_file(),
                                  'marrow_sha256': reference.sha256(source / 'bin/marrow')}
+        if sums.is_file():
+            self.report['bundle']['sha256sums_sha256'] = reference.sha256(sums)
         return source
 
     def launch(self, install, config=None, database=None):

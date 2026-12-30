@@ -38,8 +38,11 @@ Then SIGKILL, and a restart without an upstream: the node must come back to the 
 ledger answers with the source's, follows its whole chain over ChainSync from origin and
 fetches the blocks at both ends of each chunk; then SIGINT.
 
-Every node runs in a user systemd scope (MemoryMax, no swap) on the same physical cores; the
-source and the harness use the others. --runs orders the nodes in a Williams design. A node
+Every node runs in a cgroup of its own (MemoryMax, no swap) on the same physical cores; the
+source and the harness use the others. The cgroup is a user systemd scope or, without a user
+bus, one that the harness makes under its own service: start that system service with
+-p Delegate=yes -p DelegateSubgroup=harness and no MemoryMax at or below --memory. Without
+either, the benchmark refuses to run. --runs orders the nodes in a Williams design. A node
 that exits before the end of its run fails it; nothing restarts it.
 
 The Cardano profiles run Genesis selection, in which a node drops a peer that idles at a tip
@@ -60,7 +63,8 @@ The lab gate compares Marrow's median ready time with the faster eligible contro
 two thirds on Vector mainnet (aim: half), no slower elsewhere. It is unproven when anything
 is missing. The release gate is never awarded here. --report (default report.json in the
 work folder) is rewritten after every run. Exit status: 0 only if every run completed every
-measurement and check, 1 otherwise, 125 if the reference lab failed.
+measurement and check, 1 otherwise, 125 if the reference lab failed or no candidate can have
+a memory limit of its own.
 """
 
 import argparse
@@ -221,6 +225,8 @@ def candidate(kind, path, root, manifest, profile, args, chunks):
 
 def prepare(args):
     """Fetch and check every input, then run the benchmark inside the reference lab."""
+    if args.node:  # refuse before any work or ticket: an unlimited run proves nothing
+        nodes.isolation(args.memory << 30)
     root = Path(os.environ.get("MARROW_CACHE") or Path.home() / ".cache/marrow/m0").resolve()
     manifest = json.loads(reference.MANIFEST.read_bytes())
     profile = next(p for p in manifest["profiles"] if p["name"] == args.network)
@@ -413,18 +419,18 @@ class Lab:
         self.answers.update(target["unavailable"])
         if self.answers.keys() != self.requests.keys():
             raise reference.Failure("the reference and the candidates have different query sets")
-        self.scopes = nodes.scopes_available()
-        if not self.scopes:
-            say("no user systemd scope: candidates run without a memory limit")
+        self.unit = nodes.isolation(plan["memory"])
+        if self.unit:
+            say(f"each candidate runs in a cgroup of its own under {self.unit}")
 
     def reached(self, point, block):
         """Whether a node's tip is at the end block, or past it behind a longer source."""
         return point == self.tip or (self.headroom and block >= self.end["block"])
 
     def start(self, argv, env, run, sequence, phase):
-        unit = f"marrow-sync-{os.getpid()}-{sequence}-{phase}" if self.scopes else None
+        name = f"marrow-sync-{os.getpid()}-{sequence}-{phase}"
         return nodes.Process(argv, env, run / "node.log", self.plan["cpus"],
-                             self.plan["memory"], unit)
+                             self.plan["memory"], name, self.unit)
 
 
 def until(lab, process, check, what):

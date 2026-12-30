@@ -93,7 +93,11 @@ def lab_gate(report):
     elif set(limits["candidate_cpus"]) & set(limits["source_cpus"]):
         reasons.append("the candidates share CPUs with the source peer")
     if not all(run["resources"].get("memory_limit") for run in done):
-        reasons.append("no memory limit: no user systemd scope")
+        reasons.append("a candidate ran without a memory limit of its own")
+    elif not limits.get("memory_bytes") or any(
+            run["resources"].get("memory_max_bytes") != limits["memory_bytes"]
+            or run["resources"].get("swap_max_bytes") != 0 for run in done):
+        reasons.append("the memory and no-swap limits were not confirmed for every candidate")
     if report["tracing"] != "quiet":
         reasons.append("--tracing pinned: the shipped tracing slows the stock node (twice the "
                        "time on Vector mainnet); compare with --tracing quiet")

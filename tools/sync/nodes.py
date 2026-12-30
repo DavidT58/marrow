@@ -1,6 +1,7 @@
-"""Each candidate's configuration and command line, its process in its own cgroup scope and
+"""Each candidate's configuration and command line, its process in a cgroup of its own and on its
 CPU set, and the resources it used."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ from pathlib import Path
 import reference
 
 KINDS = ("cardano-node", "dingo", "marrow")
+CGROUPS = Path("/sys/fs/cgroup")
 # Dingo v0.103.3 replays from origin with full validation: the defaults, stated, and no
 # Mithril. https://github.com/blinklabs-io/dingo/blob/v0.103.3/internal/config/config.go
 # Praos selection on every network: Dingo starts in Genesis mode unless the node
@@ -32,18 +34,22 @@ genesisBootstrap:
 """
 DINGO_QUIET = "logging:\n  level: warn\n"
 DINGO_NETWORKS = {"cardano-mainnet": "mainnet", "cardano-preprod": "preprod"}
-# Runs in the scope before the node, then becomes it: die with the harness, pin the CPUs,
+# Runs in the candidate's cgroup, then becomes the node: die with the harness, pin the CPUs,
 # tell the harness when the node starts.
 LAUNCHER = """\
 import ctypes, json, os, sys, time
 pipe, parent, cpus, env = int(sys.argv[1]), int(sys.argv[2]), *map(json.loads, sys.argv[3:5])
+group, argv = sys.argv[5], sys.argv[6:]
 ctypes.CDLL(None).prctl(1, 9)  # PR_SET_PDEATHSIG, SIGKILL
 if os.getppid() != parent:
     sys.exit("the harness is gone")
+if group:  # a user scope holds this process already
+    with open(group + "/cgroup.procs", "w") as procs:
+        procs.write("0")
 os.sched_setaffinity(0, cpus)
 os.write(pipe, str(time.monotonic_ns()).encode())
 os.close(pipe)
-os.execve(sys.argv[5], sys.argv[5:], env)
+os.execve(argv[0], argv, env)
 """
 
 
@@ -132,6 +138,50 @@ def scopes_available():
         return False
 
 
+def cgroup_of(pid):
+    """The folder of a process's cgroup (v2)."""
+    path = Path(f"/proc/{pid}/cgroup").read_text().split("::", 1)[1]
+    return CGROUPS / path.strip().lstrip("/")
+
+
+def delegated_unit(own, memory):
+    """The unit cgroup in which each candidate gets `memory` bytes of its own, beside the
+    harness's cgroup `own`, a subgroup of a delegated service. Failure if there is none."""
+    unit = own.parent
+    if own.name.endswith((".service", ".scope", ".slice")) or not unit.name.endswith(
+            (".service", ".scope")):
+        raise reference.Failure(f"{own} is not a subgroup of a delegated service "
+                                "(-p Delegate=yes -p DelegateSubgroup=harness)")
+    check_parent_limits(unit, memory)
+    try:
+        (unit / "cgroup.subtree_control").write_text("+memory")
+    except OSError as error:  # not delegated, or processes in the unit's own cgroup
+        raise reference.Failure(f"cannot hand out memory under {unit}: {error}")
+    if not (own / "memory.swap.max").is_file():
+        raise reference.Failure(f"no swap limit under {unit}")
+    return unit
+
+
+def check_parent_limits(unit, memory):
+    for group in (unit, *unit.parents):  # a cap on these is shared by all that is below
+        for cap in (group / "memory.max", group / "memory.high"):
+            if cap.is_file() and (value := cap.read_text().strip()) != "max" and int(value) <= memory:
+                raise reference.Failure(f"{cap} is {value} bytes, a shared cap that is not above "
+                                        f"the {memory} of one candidate")
+
+
+def isolation(memory):
+    """Where each candidate gets `memory` bytes and no swap of its own: None for a user systemd
+    scope, else the delegated unit cgroup to make its cgroup in. Failure if neither."""
+    if scopes_available():
+        return None
+    try:
+        return delegated_unit(cgroup_of("self"), memory)
+    except reference.Failure as error:
+        raise reference.Failure("no candidate can have a memory limit of its own: there is no "
+                                f"user systemd scope, and {error}")
+
+
 def fields(path):
     """{first word: second word} of a "key value" file; {} if it is gone."""
     try:
@@ -170,35 +220,67 @@ def tree_bytes(folder):
     return total
 
 
-class Process:
-    """A node process, pinned to `cpus`, under `memory` bytes in the scope `unit`."""
+def remove_cgroup(group):
+    """Kill what is left in a cgroup that this harness made, and remove it."""
+    try:
+        (group / "cgroup.kill").write_text("1")
+    except FileNotFoundError:
+        return  # removed already
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            return group.rmdir()
+        except OSError:  # the killed processes still exit
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.05)
 
-    def __init__(self, argv, env, log, cpus, memory, unit):
-        self.log, self.unit = log, unit
+
+class Process:
+    """A node process, pinned to `cpus`, with `memory` bytes and no swap of its own in the cgroup
+    `name`: a user systemd scope, or a child of the delegated unit cgroup `unit`."""
+
+    def __init__(self, argv, env, log, cpus, memory, name, unit=None):
+        self.log = log
+        self.made = None if unit is None else unit / name  # a cgroup that kill() removes
+        with contextlib.ExitStack() as cleanup:
+            if self.made:
+                self.made.mkdir()
+                cleanup.callback(remove_cgroup, self.made)
+                (self.made / "memory.max").write_text(str(memory))
+                (self.made / "memory.swap.max").write_text("0")
+            self.start(argv, env, log, cpus, memory, name, cleanup)
+            self.group = cgroup_of(self.child.pid)
+            if self.made and self.group != self.made or not self.made and self.group.name != f"{name}.scope":
+                raise reference.Failure("the node is not in its own cgroup")
+            if not self.made:
+                check_parent_limits(self.group.parent, memory)
+            if ((self.group / "memory.max").read_text().strip() != str(memory)
+                    or (self.group / "memory.swap.max").read_text().strip() != "0"):
+                raise reference.Failure("the node's memory or swap limit differs from the request")
+            self.memory_events = {}
+            cleanup.pop_all()  # kill() now owns the process and its group
+
+    def start(self, argv, env, log, cpus, memory, name, cleanup):
         read, write = os.pipe()
         command = [sys.executable, "-I", "-c", LAUNCHER, str(write), str(os.getpid()),
-                   json.dumps(cpus), json.dumps(env), *argv]
-        if unit:
-            command = ["systemd-run", "--user", "--scope", "-q", "--collect", f"--unit={unit}",
+                   json.dumps(cpus), json.dumps(env), str(self.made or ""), *argv]
+        if not self.made:
+            command = ["systemd-run", "--user", "--scope", "-q", "--collect", f"--unit={name}",
                        "-p", f"MemoryMax={memory}", "-p", "MemorySwapMax=0",
                        "-p", "MemoryAccounting=yes", "-p", "CPUAccounting=yes",
                        "--", *command]
-        with open(log, "ab") as out:
-            self.child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out,
-                                          stderr=subprocess.STDOUT, pass_fds=(write,),
-                                          start_new_session=True)
-        os.close(write)
-        started = os.read(read, 64)
-        os.close(read)
+        with os.fdopen(read, "rb") as ready:
+            with os.fdopen(write, "wb"), open(log, "ab") as out:
+                self.child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out,
+                                              stderr=subprocess.STDOUT, pass_fds=(write,),
+                                              start_new_session=True)
+                cleanup.callback(self.kill_child)
+            started = ready.read(64)
         if not started:
             self.child.wait()
             raise reference.Failure(f"the node did not start: {self.tail()}")
         self.t0 = int(started) / 1e9
-        self.group = None
-        if unit:
-            path = Path(f"/proc/{self.child.pid}/cgroup").read_text().split("::", 1)[1]
-            self.group = Path("/sys/fs/cgroup") / path.strip().lstrip("/")
-        self.memory_events = {}
 
     def elapsed(self):
         return round(time.monotonic() - self.t0, 3)
@@ -209,9 +291,8 @@ class Process:
             return "\n".join(file.read().decode(errors="replace").splitlines()[-lines:])
 
     def check(self):
-        """Fail when the node exited; remember the scope's OOM count while it runs."""
-        if self.group:
-            self.memory_events = fields(self.group / "memory.events") or self.memory_events
+        """Fail when the node exited; remember its cgroup's OOM count while it runs."""
+        self.memory_events = fields(self.group / "memory.events") or self.memory_events
         status = self.child.poll()
         if status is not None:
             raise reference.Failure(
@@ -222,26 +303,33 @@ class Process:
         """CPU, memory and I/O of the node so far."""
         status = fields(f"/proc/{self.child.pid}/status")
         io = fields(f"/proc/{self.child.pid}/io")
-        out = {"cpu_s": cpu_seconds(self.child.pid),
-               "rss_peak_bytes": int(status.get("VmHWM", 0)) * 1024,
-               "read_bytes": int(io.get("read_bytes", 0)),
-               "written_bytes": int(io.get("write_bytes", 0))
-               - int(io.get("cancelled_write_bytes", 0)),
-               "cpus_allowed": status.get("Cpus_allowed_list"),
-               "threads": int(status.get("Threads", 0)),
-               "memory_limit": bool(self.group)}
-        if self.group:  # the scope counts the page cache of the node's files too
-            cpu = fields(self.group / "cpu.stat")
-            out["cpu_s"] = int(cpu.get("usage_usec", 0)) / 1e6
-            out["memory_max_bytes"] = int((self.group / "memory.max").read_text())
-            out["memory_peak_bytes"] = int((self.group / "memory.peak").read_text())
-            out["oom_kills"] = int(fields(self.group / "memory.events").get("oom_kill", 0))
-        return out
+        cpu = fields(self.group / "cpu.stat")  # the cgroup also counts the page cache of its files
+        return {"cpu_s": int(cpu.get("usage_usec", 0)) / 1e6,
+                "rss_peak_bytes": int(status.get("VmHWM", 0)) * 1024,
+                "read_bytes": int(io.get("read_bytes", 0)),
+                "written_bytes": int(io.get("write_bytes", 0))
+                - int(io.get("cancelled_write_bytes", 0)),
+                "cpus_allowed": status.get("Cpus_allowed_list"),
+                "threads": int(status.get("Threads", 0)),
+                "memory_limit": True,
+                "memory_max_bytes": int((self.group / "memory.max").read_text()),
+                "swap_max_bytes": int((self.group / "memory.swap.max").read_text()),
+                "memory_peak_bytes": int((self.group / "memory.peak").read_text()),
+                "oom_kills": int(fields(self.group / "memory.events").get("oom_kill", 0))}
 
-    def kill(self):
+    def kill_child(self):
         if self.child.poll() is None:
             self.child.kill()
         self.child.wait()
+
+    def kill(self):
+        self.kill_child()
+        if self.made:
+            remove_cgroup(self.made)
+        elif fields(self.group / "cgroup.events").get("populated") == "1":
+            # A subprocess can outlive the main PID. Stop only this run's scope.
+            subprocess.run(["systemctl", "--user", "stop", self.group.name], timeout=30,
+                           check=True, capture_output=True)
 
     def stop(self):
         """A clean stop: (exit status, seconds); SIGKILL after 60 s."""

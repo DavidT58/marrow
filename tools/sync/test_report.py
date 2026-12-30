@@ -16,6 +16,7 @@ def run(node, ready, ok=True):
             "times": {"ready_s": ready, "tip_s": ready},
             "resources": {"cpu_s": 1.0, "rss_peak_bytes": 1, "written_bytes": 1,
                           "data_bytes": 1, "memory_limit": True, "source_cpu_fraction": 0.1,
+                          "memory_max_bytes": 16 << 30, "swap_max_bytes": 0,
                           "foreign_cpu_fraction": 0.02}}
 
 
@@ -23,7 +24,8 @@ def document(seconds, network="vector-mainnet", rounds=3, names=NODES):
     order = report.orders(list(names), rounds)
     return {"network": network, "order": order, "state_check": "full", "tracing": "quiet",
             "nodes": dict.fromkeys(names, {}), "source": {"tip": {"era": "Conway"}},
-            "limits": {"candidate_cpus": [0], "source_cpus": [1], "filesystem": "ext4"},
+            "limits": {"candidate_cpus": [0], "source_cpus": [1], "filesystem": "ext4",
+                       "memory_bytes": 16 << 30},
             "runs": [run(node, seconds[node]) for row in order for node in row]}
 
 
@@ -114,6 +116,15 @@ class Gate(unittest.TestCase):
             value = document(self.seconds)
             change(value)
             self.assertEqual(gate(value)["verdict"], "unproven", change.__name__)
+
+    def test_equal_memory_and_no_swap_are_observed_not_just_requested(self):
+        for key, wrong in (("memory_max_bytes", 32 << 30), ("swap_max_bytes", 1 << 30)):
+            value = document(self.seconds)
+            resources = value["runs"][1]["resources"]
+            resources[key] = wrong
+            self.assertEqual(gate(value)["verdict"], "unproven")
+            del resources[key]
+            self.assertEqual(gate(value)["verdict"], "unproven")
 
 
 class Order(unittest.TestCase):

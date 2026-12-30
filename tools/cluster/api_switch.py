@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """A forced branch switch under Marrow's own APIs, and a rebuild of its Blockfrost index.
 
-    api_switch.py --marrow PATH [--mode run|serve] [--keep DIR]
-    api_switch.py --relay stock [--keep DIR]
+    api_switch.py --marrow PATH [--mode run|serve] [--load [RATE]] [--keep DIR]
+    api_switch.py --relay stock [--load [RATE]] [--keep DIR]
 
 The private network of tools/forkproof: loopback only, disposable keys on a tmpfs, the pinned
 cardano-node 10.5.3, Conway from genesis and three stock block producers. Marrow serves
@@ -24,6 +24,16 @@ makes transactions, and it submits them to stock nodes only.
 4. Marrow restarts, then restarts without its Blockfrost index, <database>/blockfrost. Both
    times every answer is a refused connection, 503 or exactly the replacement's, and then
    every answer of Blockfrost and of Ogmios is as before.
+
+The blocks after the fork point, /blocks/{hash}/next?count=100, are compared row by row: hash,
+height, slot, transaction count, parent, successor and confirmations, all of one chain at one
+tip.
+
+--load [RATE] also reads both APIs with fixed-rate clients (switch_readers.py, RATE requests a
+second each, default 10) from before each transition until after it: the heal, the restart and
+the rebuild. Ogmios: two WebSocket clients and one HTTP; Blockfrost: two persistent clients
+and one that reconnects. At the heal one more client reads the state that it acquired at the
+first tip. Each surface's reads are counted per transition under "readers".
 
 With --relay stock a stock node with the external Ogmios 6.8.0 takes Marrow's place, without
 Blockfrost: the control run of this harness.
@@ -59,6 +69,7 @@ import n2c
 import ogmios
 import peers
 import probes
+import switch_readers
 
 from clients_flow import point
 
@@ -66,15 +77,17 @@ OGMIOS_VERSION = "6.8.0"  # of the stock control run
 OGMIOS_PORT, BLOCKFROST_PORT = 1337, 3040  # the control node listens on 3030
 AMOUNT = 10**11  # what each side's transaction pays to that side's wallet
 ABSENT = "404"  # what a chain answers to a route that Blockfrost answers with 404
+SUSTAIN = 3  # seconds that the --load readers read before and after a transition
 NOT_COVERED = ["submitting a transaction through either API",
                "a switch deeper than k, or one forced across an epoch boundary",
                "SIGKILL of the node under test"]
 
 
 class Question(NamedTuple):
-    """A Blockfrost GET and what a chain, the observer's block facts from origin, answers."""
+    """A read of a built-in API, a Blockfrost GET or an Ogmios (method, params), and what a
+    chain, the observer's block facts from origin, answers."""
 
-    path: str
+    path: str | tuple
     truth: Callable  # chain: what `read` gives of the right body, or ABSENT
     read: Callable  # the body of a 200 answer: what is compared
 
@@ -115,6 +128,19 @@ def lovelace(amounts):
 def holder(chain, txid):
     """The block of `chain` that holds the transaction, or None."""
     return next((b for b in chain if txid in b["txs"]), None)
+
+
+def ada_outputs(rows):
+    """{"txid#index": (address, lovelace)} of an Ogmios UTxO answer."""
+    return {ref: (address, value["ada"]["lovelace"])
+            for ref, (address, value) in clients_flow.outputs(rows).items()}
+
+
+def delegate(rewards, key):
+    """The pool that rewardAccountSummaries gives the stake key `key`, or None."""
+    entry = clients_flow.summary(rewards, key) or {}
+    # Ogmios 7 names the pool "stakePool", 6.8.0 "delegate".
+    return (entry.get("stakePool") or entry.get("delegate") or {}).get("id")
 
 
 def ogmios_identity(block):
@@ -187,7 +213,7 @@ class Switch(clients_flow.Flow):
         super().__init__(args, run, stock, release, apex, executable)
         self.builtin = args.relay == "marrow"
         self.routes, self.txids, self.sessions, self.pollers = {}, {}, [], []
-        self.answers_before = {}
+        self.answers_before, self.loads = {}, []
 
     def run_argv(self, binary, name, port, config, topology):
         argv = super().run_argv(binary, name, port, config, topology)
@@ -384,17 +410,12 @@ class Switch(clients_flow.Flow):
     def ledger_facts(self, answers):
         """What the answers to the held questions say about the branches."""
         rewards = answers["rewardAccountSummaries"]
-        delegations = {}
-        for side in ("near", "far"):
-            entry = clients_flow.summary(rewards, self.stake_keys[side]) or {}
-            # Ogmios 7 names the pool "stakePool", 6.8.0 "delegate".
-            delegations[side] = (entry.get("stakePool") or entry.get("delegate") or {}).get("id")
         proposals = [row["proposal"] for row in answers["queryLedgerState/governanceProposals"]]
         return {
             "tip": answers["queryLedgerState/tip"],
-            "utxo": {f"{row['transaction']['id']}#{row['index']}":
-                     (row["address"], row["value"]["ada"]["lovelace"]) for row in answers["utxo"]},
-            "delegations": delegations,
+            "utxo": ada_outputs(answers["utxo"]),
+            "delegations": {side: delegate(rewards, self.stake_keys[side])
+                            for side in ("near", "far")},
             "proposals": [f"{p['transaction']['id']}#{p['index']}" for p in proposals],
         }
 
@@ -458,6 +479,7 @@ class Switch(clients_flow.Flow):
         poller = self.poll() if self.builtin else None
         if poller:
             self.wait(lambda: poller.rounds >= 1, 60)
+        loads = self.start_loads((point(near[-1]), held))
         self.require("awaiting client: it still waits at the heal", pending.is_alive(),
                      pending.reply)
         healed = time.monotonic()
@@ -505,9 +527,10 @@ class Switch(clients_flow.Flow):
         self.results["switch"] = {"rolled_back_after_s": round(pending.at - healed, 3)}
         if poller:
             self.converge("switch", far, self.routes)
-            chains = [near, *(far[:n] for n in range(len(near), len(far) + 1))]
-            self.judge("switch", self.finish(poller), chains, switched=pending.at)
+            _, current = self.chains(near, far, switch=True)
+            self.judge("switch", self.finish(poller), current, switched=pending.at)
             self.answers_before = self.snapshot(far)
+        self.judge_loads("switch", loads, near, far, switched=pending.at)
         return fresh
 
     # Restarts
@@ -515,7 +538,9 @@ class Switch(clients_flow.Flow):
     def restart(self, label, fork, near, far, fresh, reindex=False):
         """Stop the node under test with SIGINT and start it again, with `reindex` without its
         Blockfrost index; it must answer as before."""
+        loads = self.start_loads()
         node = self.nodes.pop("relay")
+        stopped = time.monotonic()
         node.stop()
         status = node.process.returncode
         self.require(f"{label}: the node under test stops on SIGINT", status != -signal.SIGKILL,
@@ -533,8 +558,8 @@ class Switch(clients_flow.Flow):
                      self.ogmios_tip())
         if poller:
             self.converge(label, far, self.routes)
-        self.results.setdefault(label, {})["served_again_after_s"] = round(
-            time.monotonic() - began, 2)
+        served = time.monotonic()
+        self.results.setdefault(label, {})["served_again_after_s"] = round(served - began, 2)
         if poller:
             self.judge(label, self.finish(poller), [far], down=True)
         self.same(f"{label}: a new Ogmios session answers as before", self.ogmios_now(), fresh)
@@ -548,6 +573,7 @@ class Switch(clients_flow.Flow):
         if reindex:
             self.check("reindex: the node under test keeps an index at <database>/blockfrost again",
                        (self.run / "relay/db/blockfrost").is_dir())
+        self.judge_loads(label, loads, near, far, down=(stopped, served))
 
     def follow_again(self, label, fork, near, far):
         """A client with the abandoned checkpoint comes back and follows the replacement."""
@@ -596,16 +622,22 @@ class Switch(clients_flow.Flow):
         known = set(self.txids.values())
         near_tx, far_tx = self.txids["near"], self.txids["far"]
 
+        def facts(chain, i):  # what an answer says of the block chain[i], i > 0
+            b = chain[i]
+            after = chain[i + 1]["hash"] if i + 1 < len(chain) else None
+            return (b["hash"], b["block"], b["slot"], len(b["txs"]), chain[i - 1]["hash"], after,
+                    chain[-1]["block"] - b["block"])
+
         def block(h):
             def truth(chain):
                 i = next((i for i, b in enumerate(chain) if b["hash"] == h), None)
-                if i is None:
-                    return ABSENT
-                b = chain[i]
-                after = chain[i + 1]["hash"] if i + 1 < len(chain) else None
-                return (h, b["block"], b["slot"], len(b["txs"]), chain[i - 1]["hash"], after,
-                        chain[-1]["block"] - b["block"])
+                return ABSENT if i is None else facts(chain, i)
             return truth
+
+        def after_fork(chain):  # every row of one chain at its tip
+            if len(chain) < common:
+                return ABSENT
+            return [facts(chain, i) for i in range(common, len(chain))]
 
         def read_block(r):
             return (r["hash"], r["height"], r["slot"], r["tx_count"], r["previous_block"],
@@ -662,8 +694,8 @@ class Switch(clients_flow.Flow):
             "replacement tip": Question(f"/blocks/{far[-1]['hash']}", block(far[-1]["hash"]),
                                         read_block),
             "blocks after the fork": Question(
-                f"/blocks/{fork['hash']}/next?count=100",
-                lambda c: [b["hash"] for b in c[common:]], lambda r: [b["hash"] for b in r]),
+                f"/blocks/{fork['hash']}/next?count=100", after_fork,
+                lambda r: [read_block(e) for e in r]),
             "near block transactions": Question(
                 f"/blocks/{holder(near, near_tx)['hash']}/txs",
                 block_txs(holder(near, near_tx)["hash"]), list),
@@ -774,6 +806,105 @@ class Switch(clients_flow.Flow):
         self.check(f"{label}: every Blockfrost answer is 503 or of a current chain, never of an "
                    "earlier one", not bad, bad[:3])
 
+    # The fixed-rate readers of --load
+
+    def chains(self, near, far, switch):
+        """(older, current), each from the oldest: the real chains that no read may answer any
+        more, and those that it may: over the switch the first branch and each prefix of the
+        replacement at least as long, after it the replacement."""
+        shortest = len(near) if switch else len(far)
+        older = [near[:n] for n in range(1, len(near) + (not switch))]
+        older += [far[:n] for n in range(self.common, shortest)]
+        first = [near] if switch else []
+        return older, first + [far[:n] for n in range(shortest, len(far) + 1)]
+
+    def current_questions(self):
+        """What the fixed-rate Ogmios readers ask: the tip, and what the sides' transactions
+        made, which tells the branches apart."""
+        sides = ("near", "far")
+
+        def tip(chain):
+            return point(chain[-1])
+
+        def paid(chain):
+            return {f"{self.txids[side]}#0": (self.addresses[side], AMOUNT)
+                    for side in sides if holder(chain, self.txids[side])}
+
+        def delegated(chain):
+            return [self.bech32[self.wallets[side]["pool"]] if holder(chain, self.txids[side])
+                    else None for side in sides]
+
+        return {
+            "tip": Question(("queryNetwork/tip", None), tip, lambda r: r),
+            "ledger tip": Question(("queryLedgerState/tip", None), tip, lambda r: r),
+            "block height": Question(("queryNetwork/blockHeight", None),
+                                     lambda chain: chain[-1]["block"], lambda r: r),
+            "utxo": Question(
+                ("queryLedgerState/utxo", {"addresses": [self.addresses[s] for s in sides]}),
+                paid, ada_outputs),
+            "delegations": Question(
+                ("queryLedgerState/rewardAccountSummaries",
+                 {"keys": [self.stake_keys[s] for s in sides]}),
+                delegated, lambda r: [delegate(r, self.stake_keys[s]) for s in sides]),
+        }
+
+    def start_loads(self, acquired=None):
+        """With --load, {surface: fixed-rate readers}, which have read for SUSTAIN seconds.
+        `acquired`: (point, held client) to add a reader of the state at that point."""
+        if self.args.load is None:
+            return {}
+        rate = self.args.load
+        loads = {"ogmios": switch_readers.ogmios_readers(self.current_questions(), rate)}
+        if self.builtin:
+            loads["blockfrost"] = switch_readers.blockfrost_readers(
+                self.routes, rate, seen, "blocks after the fork")
+        if acquired:
+            at, first = acquired
+            try:
+                held = clients_flow.Held(self.ogmios, at, first.asked)
+            except cluster.Failure as error:
+                self.require("held reader: it acquires the first tip", False, str(error))
+            self.views.append(held)
+            self.same("held reader: it acquires the state of the held client", held.before,
+                      first.before)
+            questions = {label: Question((method, params),
+                                         lambda _, value=first.before[label]: value, lambda r: r)
+                         for label, method, params in first.asked}
+            loads["held"] = switch_readers.held_reader(held.session, questions, rate)
+        self.loads += loads.values()
+        self.pause(SUSTAIN)
+        return loads
+
+    def judge_loads(self, label, loads, near, far, switched=None, down=None):
+        """Stop the --load readers SUSTAIN seconds from now and check their reads. The held
+        reader has one chain, the first branch. `down`: (from, until) the node was stopped."""
+        if not loads:
+            return
+        self.pause(SUSTAIN)
+        older, current = self.chains(near, far, switch=switched is not None)
+        found = self.results.setdefault("readers", {}).setdefault(label, {})
+        for surface, readers in loads.items():
+            records = readers.finish()["records"]
+            old, real = (0, [near]) if surface == "held" else (len(older), older + current)
+            truths = {name: [q.truth(chain) for chain in real]
+                      for name, q in readers.questions.items()}
+            counts, bad = switch_readers.verdicts(
+                records, truths, old, None if surface == "held" else switched, down)
+            found[surface] = counts
+            if surface == "held":
+                self.check(f"{label}: every read of the held state answers as acquired",
+                           counts["accepted"] and not bad and not counts["unavailable"],
+                           {"counts": counts, "bad": bad})
+                continue
+            self.check(f"{label}: every sustained {surface} read is of one current chain or a "
+                       "transient refusal", not bad, bad)
+            if switched is None:
+                self.check(f"{label}: the sustained {surface} readers read the replacement",
+                           counts["accepted"], counts)
+            else:
+                self.check(f"{label}: the sustained {surface} readers read both branches",
+                           counts["first branch"] and counts["replacement"], counts)
+
     def detail_paths(self, chain):
         """The routes, and the details of every block, transaction, address, account and pool."""
         epoch = self.results["fork"]["fork_point"]["slot"] // self.args.epoch
@@ -817,6 +948,8 @@ class Switch(clients_flow.Flow):
     def close(self):
         for poller in self.pollers:
             poller.stopping.set()
+        for readers in self.loads:
+            readers.stop.set()
         for session in self.sessions:
             try:
                 session.socket.shutdown(socket.SHUT_RDWR)
@@ -844,14 +977,15 @@ def inside(args, run):
         name="api-switch", producers=3, relay=args.relay, marrow=args.marrow, mode=args.mode,
         scenario="api-switch", k=args.k, f=args.f, epoch=args.epoch, conway_epoch=0,
         magic=args.magic, delay=args.delay, order="minority", depth="k", keep=args.keep,
-        tx=False, ogmios=OGMIOS_VERSION, reference_spend=False)
+        load=args.load, tx=False, ogmios=OGMIOS_VERSION, reference_spend=False)
     executable = (ogmios.binary(clients_flow.cache(), OGMIOS_VERSION, False)
                   if args.relay == "stock" else None)
     lab = Switch(network, run, *cluster.pinned_inputs(), executable)
     header = {"relay": args.relay, "mode": args.mode,
               "ogmios": OGMIOS_VERSION if args.relay == "stock" else "built in",
               "node": f"cardano-node {cluster.NODE_RELEASE}", "k": args.k, "f": args.f,
-              "epoch_slots": args.epoch, "magic": args.magic, "isolation": forkproof.isolation()}
+              "epoch_slots": args.epoch, "magic": args.magic, "load_rate": args.load,
+              "isolation": forkproof.isolation()}
     report, status = {}, 125
     try:
         lab.execute()
@@ -901,6 +1035,9 @@ def parse_args(argv):
     parser.add_argument("--delay", type=float, default=0.02, help="one-way delay of each link")
     parser.add_argument("--keep", type=Path, help="copy configurations, logs and the report "
                         "to DIR (never keys or transaction files)")
+    parser.add_argument("--load", type=float, nargs="?", const=10.0, metavar="RATE",
+                        help="read both APIs with fixed-rate clients over each transition, "
+                        "RATE requests a second each (default 10, as api_load.py)")
     args = parser.parse_args(argv)
     if args.relay == "marrow" and not args.marrow:
         parser.error("--relay marrow needs --marrow")
@@ -908,6 +1045,8 @@ def parse_args(argv):
         parser.error("--relay stock needs --mode run")
     if args.magic in cluster.PUBLIC_MAGICS:
         parser.error("use a private network magic")
+    if args.load is not None and not 0.1 <= args.load <= 50:
+        parser.error("--load must be 0.1 to 50")
     args.marrow = args.marrow and args.marrow.resolve()
     return args
 

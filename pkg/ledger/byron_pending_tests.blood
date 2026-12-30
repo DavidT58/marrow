@@ -1,0 +1,178 @@
+namespace ledger
+
+// The payments of Cardano mainnet slots 3313, 3336, 3351 and 3369 (chunk 00000): a redemption of
+// an AVVM voucher of the genesis, then three spends of its outputs, the last one of two.
+priv const CHAIN: [str; 4] = ["6497b33b", "dbd87b38", "2802037e", "a152cd99"]
+
+priv fn payment(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("fixtures/admission/cardano-mainnet-$name.txaux")?
+}
+
+priv fn origin_of(name: str) -> State needs { std.sys.Fs, std.sys.Env, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, Error, headers.NativeFault } {
+    let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let .Some(i) = manifest.profiles.find_index({ p => p.name == name }) else {
+        fail Error.Configuration { reason: "no profile $name" }
+    }
+    let launch = genesis.load(manifest, "$cache/profiles/$name/${manifest.profiles[i].config.path}", .Some(name.clone()))?
+    start(launch, manifest.profiles[i], [23; 16])?
+}
+
+priv fn parsed(data: [u8]) -> byrontx.Tx needs { headers.Native } fails { cbor.Error, headers.NativeFault } {
+    byrontx.parse(data)?
+}
+
+priv fn refusal(mut s: State, data: [u8]) -> Option<ByronPredicate>
+    needs { headers.Native } fails { Error, cbor.Error, headers.NativeFault } {
+    try {
+        let _ = s.stage_byron(data)?
+        .None
+    } catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        cbor.Error { at, fault } => fail cbor.Error { at, fault },
+        Error.Configuration { reason } => fail Error.Configuration { reason },
+        Error.Refused { rule, detail } => fail Error.Refused { rule, detail },
+        Error.Unsupported { feature } => fail Error.Unsupported { feature },
+        Error.Internal { reason } => fail Error.Internal { reason },
+        predicate => .Some(predicate),
+    }
+}
+
+// The `TxAux` `aux` with the inputs and witnesses at the positions `inputs` and `witnesses` of its
+// lists.
+priv fn reshaped(aux: [u8], inputs: [u64], witnesses: [u64]) -> Vec<u8> fails { cbor.Error } {
+    let d = cbor.Decoder.standard(aux)?
+    let _ = d.array(aux)?
+    let _ = d.array(aux)?
+    let _ = d.array(aux)?
+    let listed: Vec<[u8]> = []
+    while !(d.peek_kind(aux)? is .Break) { listed.push(wire.raw(mut d, aux)?) }
+    d.break_code(aux)?
+    let start = d.at()
+    d.skip(aux)?
+    d.skip(aux)?
+    let outputs_and_attributes = aux[start..d.at()]
+    let signed: Vec<[u8]> = []
+    let count = d.array(aux)? ?? 0
+    for _ in 0..count { signed.push(wire.raw(mut d, aux)?) }
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.array(3)
+    e.begin_array()
+    for at in inputs { e.raw(listed[at]) }
+    e.end_indef()
+    e.raw(outputs_and_attributes)
+    e.array(witnesses.len())
+    for at in witnesses { e.raw(signed[at]) }
+    e.finish()
+}
+
+test "historic Byron payments stage on each other and unwind to the committed outputs" {
+    provide { std.sys.Host, headers.Native } {
+        let s = origin_of("cardano-mainnet")?
+        let total = s.coins.total()
+        let outputs = s.coins.len()
+        let chain = Vec.new<Vec<u8>>()
+        for name in CHAIN { chain.push(payment(name)?) }
+        let first = parsed(chain[0].view_of())?
+        let last = parsed(chain[3].view_of())?
+        assert s.begin_pending(0)? == blocks.BYRON_MAIN && !s.has_pending()
+        // A child waits for its parent.
+        let parent = transaction.Input { id: first.id, index: 0 }
+        assert refusal(mut s, chain[1].view_of())? == .Some(.MissingInput(parent))
+        let fees: u64 = 0
+        for i in 0..chain.len() {
+            let taken = s.stage_byron(chain[i].view_of())?
+            assert std.bytes.eq(taken.bytes, chain[i])
+            fees += taken.fee
+        }
+        assert s.pending_count() == 4 && s.has_pending() && s.point().point == .Origin
+        assert s.coins.total() == total - fees
+        assert refusal(mut s, chain[0].view_of())? == .Some(.MissingInput(first.inputs[0]))
+        // The pool did not keep the last one: its inputs come back, the others stay spent.
+        s.unstage()?
+        assert s.pending_count() == 3 && s.coins.contains(last.inputs[0]) && s.coins.contains(last.inputs[1])
+        assert !s.coins.contains(transaction.Input { id: last.id, index: 0 })
+        assert !s.coins.contains(first.inputs[0])
+        let _ = s.stage_byron(chain[3].view_of())?
+        assert (try s.begin_pending(1)) is .Err(.Internal { .. })
+        s.clear_pending()?
+        assert s.coins.total() == total && s.coins.len() == outputs && s.coins.contains(first.inputs[0])
+        assert s.pending_count() == 0 && !s.has_pending() && s.time.tip() == .None
+        // Nothing of the pool is left for a later tick either.
+        assert s.begin_pending(1)? == blocks.BYRON_MAIN
+        assert refusal(mut s, chain[1].view_of())? == .Some(.MissingInput(parent))
+        s.clear_pending()?
+    }
+}
+
+test "a Byron payment needs exactly one witness for each input and lists each input once" {
+    provide { std.sys.Host, headers.Native } {
+        let s = origin_of("cardano-mainnet")?
+        let _ = s.begin_pending(0)?
+        for name in CHAIN[0..3] { let _ = s.stage_byron(payment(name)?.view_of())? }
+        let spend = payment(CHAIN[3])?
+        let tx = parsed(spend.view_of())?
+        let total = s.coins.total()
+        let repeated: byrontx.Refusal = .RepeatedInput(tx.inputs[0])
+        let cases: [(Vec<u8>, byrontx.Refusal); 4] = [
+            (reshaped(spend.view_of(), [0, 1], [0])?, .WitnessCount { inputs: 2, witnesses: 1 }),
+            (reshaped(spend.view_of(), [0, 1], [])?, .WitnessCount { inputs: 2, witnesses: 0 }),
+            (reshaped(spend.view_of(), [0, 1], [0, 1, 1])?, .WitnessCount { inputs: 2, witnesses: 3 }),
+            (reshaped(spend.view_of(), [0, 0], [0, 0])?, repeated),
+        ]
+        for (aux, reason) in cases {
+            assert refusal(mut s, aux.view_of())? == .Some(.Unstated(reason))
+            assert s.pending_count() == 3 && s.coins.total() == total && s.coins.contains(tx.inputs[1])
+        }
+        let _ = s.stage_byron(spend.view_of())?
+        s.clear_pending()?
+    }
+}
+
+test "a Byron pool leaves the ledger before blocks and rollbacks and follows the new tip" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        // Vector mainnet has the Cardano protocol magic, so the voucher of the first mainnet
+        // payment can stand on its chain, whose Byron blocks are at hand.
+        let mainnet = origin_of("cardano-mainnet")?
+        let spend = payment(CHAIN[0])?
+        let first = parsed(spend.view_of())?
+        let voucher = mainnet.coins.lookup(first.inputs[0])?.output()?
+        let s = origin_of("vector-mainnet")?
+        // Its genesis holds the whole supply, so the voucher takes the place of one output.
+        let funding: Vec<transaction.Input> = []
+        s.coins.ordered().for_each { input, cell =>
+            if funding.is_empty() && cell.coin >= voucher.value.coin { funding.push(input) }
+        }
+        let cell = utxo.Cell.coin_only(voucher.address, voucher.value.coin)
+        let _ = s.coins.replace(funding.view_of(), [utxo.Entry { input: first.inputs[0], cell }])?
+        let total = s.coins.total()
+        let ebb = std.sys.Fs.read("fixtures/blocks/vector-mainnet-ebb.block")?
+        let block = std.sys.Fs.read("fixtures/blocks/vector-mainnet-byron.block")?
+        let _ = s.apply(ebb.view_of())?
+        let change = s.apply(block.view_of())?
+        let tip = s.point()
+        let slot = change.block.header.slot + 1
+        assert s.begin_pending(slot)? == blocks.BYRON_MAIN
+        let _ = s.stage_byron(spend.view_of())?
+        let reverted = try { s.revert(change.clone())?; true } catch { Error.Internal { .. } => false, _ => ? }
+        assert !reverted
+        s.clear_pending()?
+        assert s.coins.total() == total && s.point().point == tip.point
+        // The chain switches back over the last block; the pool follows the new tip.
+        s.revert(change)?
+        assert s.begin_pending(slot)? == blocks.BYRON_MAIN
+        let _ = s.stage_byron(spend.view_of())?
+        let applied = try { let _ = s.apply(block.view_of())?; true } catch {
+            Error.Internal { .. } => false,
+            _ => ?,
+        }
+        assert !applied
+        s.clear_pending()?
+        let again = s.apply(block.view_of())?
+        assert s.point().point == tip.point && again.outputs().is_empty()
+        assert s.coins.total() == total && s.coins.contains(first.inputs[0])
+        assert !s.coins.contains(transaction.Input { id: first.id, index: 0 })
+    }
+}

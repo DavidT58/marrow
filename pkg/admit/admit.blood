@@ -48,13 +48,15 @@ priv fn rejected(s: ledger.State, tx: txseq.Tx, slot: u64, dialect: rejection.Di
     .Reject { era: dialect.era, error }
 }
 
-// The verdict on `job`: `.Translated` for an accepted transaction of an older era.
+// The verdict on `job`: `.Translated` when the pool takes other bytes than the offered ones, an
+// older era's transaction in the ledger's form or a Byron payment written canonically.
 priv fn judge(mut s: ledger.State, base: mempool.Base, job: poolwire.Job, node: rejection.Release) -> poolwire.Verdict
     needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
     let started = std.perf.now_ns()
     let kind = s.begin_pending(base.slot) catch { e => fail Error { reason: "pool forecast: $e" } }
     let .Some(era) = localtx.Era.from_index(kind.to_u64() - 1) else { fail Error { reason: "unknown ledger era" } }
     let .Some(offered) = localtx.Era.from_index(job.tx.era.index()) else { return .Discard }
+    if offered == .Byron && era == .Byron { return judge_byron(mut s, job, started)? }
     let flags: txenvelope.Flag = if node == .Node11_2 { .Optional } else { .Required }
     if offered == era { return validate(mut s, base, job, job.tx, era, flags, node, started)? }
     // As the reference, translate a transaction of an older era into the ledger's.
@@ -70,6 +72,56 @@ priv fn judge(mut s: ledger.State, base: mempool.Base, job: poolwire.Job, node: 
         // The pool keeps and relays the translated transaction.
         .Accept { effects, cost } => .Translated { item, effects, cost },
         other => other,
+    }
+}
+
+// Judges a Byron payment. This node checks no delegation certificate, update proposal or vote,
+// so it gives them no verdict rather than a false one.
+priv fn judge_byron(mut s: ledger.State, job: poolwire.Job, started: u64) -> poolwire.Verdict
+    needs { headers.Native } fails { Error, headers.NativeFault } {
+    let .Ok(found) = try job.tx.tx_aux() else { return .Discard }
+    let .Some(aux) = found else { return .Discard }
+    let .Some(id) = job.id else { return .Discard }
+    let receipt = s.stage_byron(aux) catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        ledger.Error.Configuration { reason } | ledger.Error.Internal { reason } => fail Error { reason },
+        ledger.Error.Refused { .. } | ledger.Error.Unsupported { .. } => return .Discard,
+        cbor.Error { .. } => return .Discard,
+        predicate => {
+            if job.source != .Local { return .Discard }
+            let .Some(error) = byron_rejection(predicate) else { return .Discard }
+            return .Reject { era: .Byron, error }
+        },
+    }
+    if id.hash != receipt.id { fail Error { reason: "inconsistent transaction id" } }
+    // The size that the reference's Byron mempool measures, with no block overhead.
+    let cost = mempool.Cost {
+        bytes: receipt.bytes.len(), ex_memory: 0, ex_steps: 0, ref_script_bytes: 0,
+        validation_micros: (std.perf.now_ns() - started) / 1000,
+    }
+    // As the reference, the pool takes a new payment in its canonical form. A pending or returned
+    // one keeps its bytes: only a translation into a newer era replaces them.
+    if job.source is .Local | .Peer && !std.bytes.eq(receipt.bytes, aux) {
+        let e = cbor.Encoder.new()
+        e.array(2)
+        e.u64(txwire.Era.Byron.index())
+        e.array(2)
+        e.u64(0)
+        e.raw(receipt.bytes.view_of())
+        let item = e.finish()
+        let tx = txwire.Tx.parse(item.view_of()) catch {
+            cbor.Error { .. } => fail Error { reason: "a canonical transaction does not read" },
+        }
+        let effects = effects_of(tx, true)?
+        return .Translated { item, effects, cost }
+    }
+    let effects = effects_of(job.tx, true)?
+    .Accept { effects, cost }
+}
+
+priv fn effects_of(tx: txwire.Tx, phase2_valid: bool) -> mempool.Effects fails { Error } {
+    mempool.Effects.from_tx(tx, phase2_valid) catch {
+        _ => fail Error { reason: "cannot index the effects of an accepted transaction" },
     }
 }
 
@@ -108,9 +160,7 @@ priv fn validate(
         ref_script_bytes: used.ref_script_bytes,
         validation_micros: (std.perf.now_ns() - started) / 1000,
     }
-    let effects = mempool.Effects.from_tx(offered, receipt.phase2_valid) catch {
-        _ => fail Error { reason: "cannot index the effects of an accepted transaction" },
-    }
+    let effects = effects_of(offered, receipt.phase2_valid)?
     .Accept { effects, cost }
 }
 

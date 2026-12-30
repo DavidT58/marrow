@@ -1,0 +1,122 @@
+// A Byron payment in the pool: the size check of the consensus mempool (`txMeasure`), then
+// `applyMempoolPayload` of cardano-ledger on the tip with the pending payments, with the rules that
+// a block of the pool's slot uses. Delegation certificates, update proposals and votes are not
+// admitted.
+namespace ledger
+
+// `maxLovelaceVal`.
+priv const MAX_LOVELACE: u64 = 45_000_000_000_000_000
+
+pub struct ByronReceipt {
+    /// The `TxAux` in the canonical form that the reference judges, keeps and relays.
+    pub bytes: Vec<u8>
+    pub id: [u8; 32]
+    pub fee: u64
+}
+
+/// Why the pool refuses a Byron payment, with what the reference's reply states. Its ledger stops
+/// at the first rule that fails. A `witness` is that of the input at the same index; it and `body`
+/// are written as the canonical `TxAux` has them.
+@derive(Eq, Show)
+pub enum ByronPredicate {
+    /// Over `maxTxSize`, which the mempool checks before the ledger.
+    TooLarge { size: u64, max: u64 }
+    /// The first input, in body order, that is not an unspent output.
+    MissingInput(transaction.Input)
+    WrongSignature { witness: Vec<u8>, magic: u32, id: [u8; 32] }
+    /// The key of the witness does not own `address`, that of the output it spends.
+    WrongKey { witness: Vec<u8>, address: Vec<u8> }
+    /// The outputs are worth more than the Lovelace maximum.
+    OutputsTooLarge { total: u64 }
+    Unbalanced { spent: u64, produced: u64 }
+    FeeTooSmall { body: Vec<u8>, min: u64, fee: u64 }
+    UnknownAttributes
+    UnknownAddressAttributes
+    NetworkMagic { expected: Option<u32>, actual: Option<u32> }
+    /// An output of the payment is already unspent.
+    OverlappingUnion
+    /// A rule that only this node has, as block validation does, so no reply of the reference fits.
+    Unstated(byrontx.Refusal)
+}
+
+/// Judges the submitted `TxAux` `data` on the pool's Byron slot. A success is immediately visible
+/// to the next payment, until `unstage` or `clear_pending`; a refusal changes nothing.
+pub fn State.stage_byron(mut s: State, data: [u8]) -> ByronReceipt
+    needs { headers.Native } fails { Error, ByronPredicate, cbor.Error, headers.NativeFault } {
+    let slot = if s.pending is .Some(p) && p.position.is_none() { p.slot } else {
+        fail Error.Internal { reason: "no prospective Byron ledger" }
+    }
+    let bytes = byrontx.canonical(data)?
+    let txs: Vec<byrontx.Tx> = [byrontx.parse(bytes.view_of())?]
+    let tx = txs[0]
+    let p = s.byron.updates.parameters_at(slot)
+    if tx.size > p.max_tx_size { fail ByronPredicate.TooLarge { size: tx.size, max: p.max_tx_size } }
+    // The reference looks up every input before it checks a witness.
+    for input in tx.inputs {
+        if !s.coins.contains(input) { fail ByronPredicate.MissingInput(input) }
+    }
+    let rules = s.byron.payment_rules(p) catch { e => fail Error.Unsupported { feature: "$e" } }
+    let external = Vec.new<byrontx.Entry>()
+    known_outputs(s.coins, tx.inputs, mut external) catch {
+        cbor.Error { at, fault } => fail cbor.Error { at, fault },
+        e => fail Error.Internal { reason: "pool UTxO: $e" },
+    }
+    let effects = byrontx.resolve(txs.view_of(), external.view_of(), rules) catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        byrontx.Rejected { reason, .. } => fail byron_refusal(s.coins, bytes.view_of(), tx, rules, reason)?,
+    }
+    let fee = effects[0].fee
+    let undo = spend_payment(mut s.coins, effects[0]) catch {
+        utxo.Error.Duplicate(_) => fail ByronPredicate.OverlappingUnion,
+        e => fail Error.Internal { reason: "pool UTxO: $e" },
+    }
+    s.staged.push(Effects { coins: [move undo] })
+    ByronReceipt { bytes, id: tx.id, fee }
+}
+
+// The reply data of the rule that refused `tx`, read from its canonical `TxAux` `data`.
+priv fn byron_refusal(coins: utxo.Utxo, data: [u8], tx: byrontx.Tx, rules: byrontx.Rules, reason: byrontx.Refusal)
+    -> ByronPredicate fails { Error, cbor.Error } {
+    match reason {
+        .MissingInput(input) => .MissingInput(input),
+        .WrongSignature { witness } => {
+            let (_, item) = payment_parts(data, witness)?
+            .WrongSignature { witness: item.to_vec(), magic: rules.protocol_magic, id: tx.id }
+        },
+        .WrongKey { witness } => {
+            let (_, item) = payment_parts(data, witness)?
+            let spent = coins.lookup(tx.inputs[witness]) catch { e => fail Error.Internal { reason: "refused witness: $e" } }
+            .WrongKey { witness: item.to_vec(), address: spent.output()?.address.to_vec() }
+        },
+        .TooLarge { size, max } => .TooLarge { size, max },
+        .ValueOverflow => {
+            // The resolver adds the outputs before the inputs, whose sum is a part of the supply.
+            let total: u64 = 0
+            for output in tx.outputs { total = total.saturating_add(output.lovelace) }
+            if total > MAX_LOVELACE && total < std.u64.MAX { .OutputsTooLarge { total } } else { .Unstated(reason) }
+        },
+        .Unbalanced { spent, produced } => .Unbalanced { spent, produced },
+        .FeeTooSmall { min, fee } => {
+            let (body, _) = payment_parts(data, 0)?
+            .FeeTooSmall { body: body.to_vec(), min, fee }
+        },
+        .UnknownAttributes => .UnknownAttributes,
+        .UnknownAddressAttributes { .. } => .UnknownAddressAttributes,
+        .NetworkMagic { output } => .NetworkMagic {
+            expected: if rules.requires_magic { .Some(rules.protocol_magic) } else { .None },
+            actual: tx.network_magic(output),
+        },
+        .OutputExists(_) => .OverlappingUnion,
+        .WitnessCount { .. } | .RepeatedInput(_) | .BadSpentAddress(_) => .Unstated(reason),
+    }
+}
+
+// The body and witness `index` of a `TxAux` `[body, witnesses]`, as it holds them.
+priv fn payment_parts(data: [u8], index: u64) -> ([u8], [u8]) from { data } fails { cbor.Error } {
+    let d = cbor.Decoder.standard(data)?
+    let _ = d.array(data)?
+    let body = wire.raw(mut d, data)?
+    let _ = d.array(data)?
+    for _ in 0..index { d.skip(data)? }
+    (body, wire.raw(mut d, data)?)
+}

@@ -1,0 +1,170 @@
+namespace admit
+
+// fixtures/admission/byron-replies.json: payments of two vouchers that byron_replies.py adds to
+// the genesis of a private chain, with the replies of stock cardano-node 10.1.4, 10.5.3 and
+// 11.2.4, which are equal.
+@derive(std.Json)
+priv struct Voucher {
+    txid: str
+    address: str
+    lovelace: u64
+}
+
+@derive(std.Json)
+priv struct Recorded {
+    name: str
+    aux: str
+    reply: str
+}
+
+@derive(std.Json)
+priv struct Replies {
+    source: str
+    magic: u32
+    genesis_outputs: Vec<Voucher>
+    vectors: Vec<Recorded>
+}
+
+priv fn mainnet() -> (genesis.Launch, ledger.State) needs { std.sys.Fs, std.sys.Env, headers.Native }
+    fails {
+        std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error,
+        headers.NativeFault,
+    } {
+    let m = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let .Some(i) = m.profiles.find_index({ p => p.name == "cardano-mainnet" }) else {
+        fail ledger.Error.Configuration { reason: "no mainnet profile" }
+    }
+    let launch = genesis.load(m, "$cache/profiles/cardano-mainnet/${m.profiles[i].config.path}", .Some("cardano-mainnet"))?
+    let state = ledger.start(launch, m.profiles[i], [61; 16])?
+    (move launch, move state)
+}
+
+// The `[kind, value]` item of a payment.
+priv fn payment_item(aux: [u8]) -> Vec<u8> {
+    let item: Vec<u8> = [0x82, 0x00]
+    item.push_bytes(aux)
+    item
+}
+
+// Submits the Byron `payload` to connection `conn`, judges it, and returns the reply in hex,
+// "pending" while none is due and "session failed" when the session gives none.
+priv fn submit_byron(
+    mut state: ledger.State, mut server: respond.Responder, mut db: store.Store, mut pool: mempool.Pool,
+    conn: u64, payload: [u8],
+) -> str needs { headers.Native, plutus.Native, store.Native }
+    fails { Error, respond.Error, store.Error, headers.NativeFault } {
+    let msg = cbor.Encoder.new()
+    localtx.Submission.Request.Submit { tx: localtx.Tx { era: .Byron, payload } }.put(mut msg)
+    server.receive(conn, respond.LOCAL_SUBMISSION, msg.view_of(), 0)?
+    let _ = process(mut state, mut pool, mut server, .Node11_2)?
+    let out = cbor.Encoder.new()
+    try {
+        if !server.drain(conn, respond.LOCAL_SUBMISSION, mut db, mut pool, mut out, 0)? { return "pending" }
+        std.enc.hex_str(out.view_of())
+    } catch {
+        respond.Error { .. } => "session failed",
+        _ => ?,
+    }
+}
+
+test "Byron payments get the replies of the stock node, build on each other and stay canonical" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let text = std.sys.Fs.read_text("fixtures/admission/byron-replies.json")?
+        let replies = std.json.decode<Replies>(text)?
+        let (launch, state) = mainnet()?
+        for voucher in replies.genesis_outputs {
+            let id: [u8; 32] = [0; 32]
+            let _ = std.enc.hex_decode(voucher.txid, mut id)?
+            let address = std.enc.hex_decode_vec(voucher.address)?
+            let cell = utxo.Cell.coin_only(address.view_of(), voucher.lovelace)
+            let input = transaction.Input { id, index: 0 }
+            let _ = state.coins.replace([], [utxo.Entry { input, cell }])?
+        }
+        let base = mempool.Base.from_tip(state.point().point)
+        let pool = mempool.Pool.new(base, capacity(state, .None), [71; 16])
+        let server = respond.Responder.new(respond.Config { epoch_slots: 21600, sharing_seed: 7 })
+        let dir = std.test.TempDir.with_prefix("byron-admit")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, store.Identity {
+            network: "byron-test", magic: replies.magic, genesis: [launch.parameters.hashes.byron],
+            rollback_window: 2160,
+        }, true)?
+        defer db.close()
+        assert server.open(1, .Local, 18, handshake.Data { magic: replies.magic })?
+        let accepted: Vec<Vec<u8>> = []
+        for vector in replies.vectors {
+            let aux = std.enc.hex_decode_vec(vector.aux)?
+            let item = payment_item(aux.view_of())
+            let reply = submit_byron(mut state, mut server, mut db, mut pool, 1, item.view_of())?
+            std.test.assert_eq(vector.name.clone(), reply, vector.reply.clone())
+            if vector.reply == "8101" { accepted.push(move aux) }
+        }
+        assert accepted.len() == 4 && pool.len() == 4 && state.pending_count() == 4
+        // The pool keeps each payment as the reference writes it: the last one came wide.
+        let kept = pool.since(0, 4)
+        let .Some(last) = pool.get(kept[3].id) else { assert false; return }
+        let canonical = byrontx.canonical(accepted[3].view_of())?
+        assert canonical.len() + 4 == accepted[3].len()
+        assert std.bytes.eq(last.payload[2..last.payload.len()], canonical)
+        // A new ledger judges the pending payments again, in their order, on the same outputs.
+        let total = state.coins.total()
+        state.clear_pending()?
+        assert pool.restart().queued == 4
+        let _ = process(mut state, mut pool, mut server, .Node11_2)?
+        assert pool.len() == 4 && state.pending_count() == 4 && state.coins.total() == total
+        // Delegation certificates and payments without one witness for each input get no
+        // verdict: the session ends and nothing changes. The second is mainnet slot 3313's
+        // redemption with its witness list emptied.
+        let payment = std.sys.Fs.read("fixtures/admission/cardano-mainnet-6497b33b.txaux")?
+        let d = cbor.Decoder.standard(payment.view_of())?
+        let _ = d.array(payment.view_of())?
+        let unsigned = cbor.Encoder.new()
+        unsigned.array(2)
+        unsigned.raw(wire.raw(mut d, payment.view_of())?)
+        unsigned.array(0)
+        let certificate: Vec<u8> = [0x82, 0x01, 0x80]
+        for (conn, payload) in [(2u64, certificate), (3u64, payment_item(unsigned.view_of()))] {
+            assert server.open(conn, .Local, 18, handshake.Data { magic: replies.magic })?
+            let reply = submit_byron(mut state, mut server, mut db, mut pool, conn, payload.view_of())?
+            std.test.assert_eq("connection $conn", reply, "session failed")
+        }
+        assert pool.len() == 4 && state.coins.total() == total
+        state.clear_pending()?
+    }
+}
+
+test "a Byron payment waits for room without effect on the pending ledger" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let (launch, state) = mainnet()?
+        // Mainnet slots 3313 and 3336: the second spends the first one's output.
+        let parent = std.sys.Fs.read("fixtures/admission/cardano-mainnet-6497b33b.txaux")?
+        let child = std.sys.Fs.read("fixtures/admission/cardano-mainnet-dbd87b38.txaux")?
+        let base = mempool.Base.from_tip(state.point().point)
+        let wide = capacity(state, .None)
+        let pool = mempool.Pool.new(base, mempool.Cost { bytes: 400, ..wide }, [73; 16])
+        let server = respond.Responder.new(respond.Config { epoch_slots: 21600, sharing_seed: 7 })
+        let dir = std.test.TempDir.with_prefix("byron-room")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, store.Identity {
+            network: "byron-test", magic: 764824073, genesis: [launch.parameters.hashes.byron],
+            rollback_window: 2160,
+        }, true)?
+        defer db.close()
+        assert server.open(1, .Local, 18, handshake.Data { magic: 764824073 })?
+        let total = state.coins.total()
+        let parent = payment_item(parent.view_of())
+        let child = payment_item(child.view_of())
+        assert submit_byron(mut state, mut server, mut db, mut pool, 1, parent.view_of())? == "8101"
+        let after_parent = state.coins.total()
+        assert submit_byron(mut state, mut server, mut db, mut pool, 1, child.view_of())? == "pending"
+        assert state.pending_count() == 1 && state.coins.total() == after_parent && pool.len() == 1
+        let _ = pool.rebase(base, wide, [], [])
+        let _ = process(mut state, mut pool, mut server, .Node11_2)?
+        let out = cbor.Encoder.new()
+        assert server.drain(1, respond.LOCAL_SUBMISSION, mut db, mut pool, mut out, 0)?
+        assert std.enc.hex_str(out.view_of()) == "8101" && pool.len() == 2 && state.pending_count() == 2
+        state.clear_pending()?
+        assert state.coins.total() == total
+    }
+}

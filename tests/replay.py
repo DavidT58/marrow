@@ -13,11 +13,13 @@ def run(binary, *args):
     return subprocess.run([binary, *args], stdout=subprocess.PIPE, text=True, check=True, timeout=300).stdout
 
 
-def exercise(binary, work, epoch, timeout):
+def exercise(binary, work, epoch, timeout, persist):
     ref = json.loads(Path(os.environ['REFERENCE_READY']).read_text())
     assert ref['host'] == '127.0.0.1'
     data = Path(os.environ['REFERENCE_IMMUTABLE'])
     args = ['replay', data, '--network', ref['profile']]
+    if persist:
+        args.extend(['--database-path', work / 'ledger'])
     first = json.loads(run(binary, *args, '--max-blocks', '1'))
     assert first['height'] == 1 and first['tip']['block'] == 0, first
     state = work / 'marrow.tsv'
@@ -25,10 +27,9 @@ def exercise(binary, work, epoch, timeout):
     if ref['tip']['era'].lower() == 'byron':
         result = json.loads(run(binary, *args))
     else:
-        if epoch:
-            args.append('--epoch-detail')
+        extra = ['--epoch-detail'] if epoch else []
         with state.open('wb') as stream:
-            subprocess.run([binary, *args, '--utxo'], stdout=stream, timeout=timeout, check=True)
+            subprocess.run([binary, *args, '--utxo', *extra], stdout=stream, timeout=timeout, check=True)
         count = total = 0
         result = None
         with state.open() as stream:
@@ -46,6 +47,19 @@ def exercise(binary, work, epoch, timeout):
     assert result['era'].lower() == ref['tip']['era'].lower(), (result, ref['tip'])
     assert result['height'] == sum(f.stat().st_size // 56 for f in data.glob('*.secondary')), result
     print(json.dumps(result), flush=True)
+    if persist:
+        # Neither storage role may ever read the other as its own. A shorter
+        # replay must not silently truncate a previously committed branch.
+        load = [binary, 'load', data, '--network', ref['profile'], '--max-blocks', '1', '--database-path']
+        staged = work / 'download'
+        subprocess.run([*load, staged], check=True, stdout=subprocess.DEVNULL)
+        for argv in ([*load, work / 'ledger'], [binary, *args[:-1], staged]):
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+            assert p.returncode == 1 and 'refused' in p.stderr, (argv, p)
+        p = subprocess.run([binary, *args, '--max-blocks', '1'], capture_output=True, text=True, timeout=30)
+        assert p.returncode == 1 and 'continues past' in p.stderr and not p.stdout, p
+        again = json.loads(run(binary, *args))
+        assert again == result, (again, result)
     if result['era'] == 'Byron':
         return  # cardano-cli cannot query a Byron UTxO set
     oracle = [sys.executable, 'tools/state/utxo.py']
@@ -64,7 +78,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary')
     parser.add_argument('--epoch', action='store_true', help='also compare stake, rewards and parameters')
+    parser.add_argument('--persist', action='store_true', help='exercise resume and storage isolation on a short prefix')
     parser.add_argument('--timeout', type=int, default=300, help='seconds for the whole replay')
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='marrow-replay-') as root:
-        exercise(options.binary, Path(root), options.epoch, options.timeout)
+        exercise(options.binary, Path(root), options.epoch, options.timeout, options.persist)

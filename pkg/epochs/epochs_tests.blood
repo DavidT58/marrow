@@ -91,6 +91,7 @@ priv fn env(slot: u64, protocol_major: u64, pots: Pots) -> staking.Env {
         slot,
         next_epoch_slot: (slot / 100 + 1) * 100,
         stability_window: 33,
+        era: if protocol_major >= 9 { CONWAY } else { SHELLEY },
         protocol_major,
         protocol_minor: 0,
         network: .Testnet,
@@ -354,6 +355,12 @@ priv struct Observed {
     base: rewards.NonMyopic
     next: Option<rewards.NonMyopic>
     age: Option<u64>
+    // What the pulser of the pending update reads, and where it is at slot 40 of an epoch.
+    pulser_go: staking.Snapshot
+    pulser_blocks: Vec<rewards.Blocks>
+    pulser_version: updates.Version
+    circulation: u64
+    pulse: Option<Pulse>
     accounts: Vec<Option<staking.Account>>
     pool: Option<staking.PoolState>
     retirement: Option<u64>
@@ -367,6 +374,8 @@ priv fn observe(acct: State, stake: staking.State) -> Observed fails { staking.E
     for b in acct.previous_blocks() { previous.push(b) }
     let current: Vec<rewards.Blocks> = []
     for b in acct.current_blocks() { current.push(b) }
+    let pulser_blocks: Vec<rewards.Blocks> = []
+    for b in acct.reward_blocks() { pulser_blocks.push(b) }
     let snapshots = acct.snapshots()
     let reward: Option<rewards.Update> = if acct.reward_update() is .Some(u) { .Some(u.clone()) } else { .None }
     Observed {
@@ -384,10 +393,15 @@ priv fn observe(acct: State, stake: staking.State) -> Observed fails { staking.E
         base: acct.reward_base_nonmyopic().to_owned(),
         next: acct.pending_nonmyopic(),
         age: acct.reward_age(),
+        pulser_go: acct.reward_go().to_owned(),
+        pulser_blocks,
+        pulser_version: acct.reward_version(),
+        circulation: acct.reward_circulation(),
+        pulse: acct.reward_pulse_at(40, false),
         accounts,
         pool: stake.pool(hash(POOL)),
         retirement: stake.retirement(hash(POOL)),
-        distribution: stake.snapshot(2)?,
+        distribution: stake.snapshot(SHELLEY)?,
     }
 }
 
@@ -478,6 +492,118 @@ test "a boundary block past the window keeps the history it calculated from, and
     assert observe(acct, stake)? == before
 }
 
+// Blocks 1 to 8, whose last one, in epoch 3, calculates a paying update. Credential 5 delegates in
+// epoch 0, so that the go snapshot of epoch 3 holds it, and never holds stake.
+priv fn to_epoch_3(mut acct: State, mut stake: staking.State, mut params: updates.State, mut stake_undo: staking.Undo, mut undo: Undo)
+    fails { updates.Error, Error, staking.Error }
+{
+    for n in 1..=2u64 { block(n, mut acct, mut stake, mut params, mut stake_undo, mut undo)? }
+    let join: [certificates.Certificate] = [
+        .Registration { credential: credential(5), deposit: .None },
+        .Delegation { credential: credential(5), pool: .Some(hash(POOL)), drep: .None, deposit: .None },
+    ]
+    certify(mut stake, join, env(90, 2, acct.pots()), mut stake_undo)?
+    for n in 3..=8u64 { block(n, mut acct, mut stake, mut params, mut stake_undo, mut undo)? }
+}
+
+test "the pulser of a boundary block within twice the window reads the state before the boundary" {
+    let stake = staking.State.new([0; 16])
+    let acct = genesis(mut stake)?
+    let params = parameters()
+    let stake_undo = staking.Undo.new()
+    let undo = Undo.new()
+    to_epoch_3(mut acct, mut stake, mut params, mut stake_undo, mut undo)?
+    let old_go = acct.snapshots().go.clone()
+    let old_reserves = acct.pots().reserves
+    // The next boundary moves the protocol version of the reward parameters.
+    params.current.protocol_version = updates.Version { major: 2, minor: 1 }
+    let before = observe(acct, stake)?
+    let boundary_stake = staking.Undo.new()
+    let boundary = Undo.new()
+    tick(mut acct, mut stake, mut params, 440, mut boundary_stake, mut boundary)?
+    // The boundary paid the update of epoch 3 and moved all that the pulser reads.
+    std.test.assert_eq("reserves", acct.pots().reserves, old_reserves - EXPANSION)
+    assert acct.previous_blocks().len() == 0 && acct.snapshots().go.stakers.len() == 3
+    assert params.previous.protocol_version == updates.Version { major: 2, minor: 1 }
+    assert acct.reward_go().to_owned() == old_go && old_go.stakers.len() == 2 && old_go.idle.len() == 1
+    assert acct.reward_blocks() == [rewards.Blocks { pool: hash(POOL), count: 1 }]
+    assert acct.reward_version() == updates.Version { major: 2, minor: 0 }
+    assert acct.reward_circulation() == SUPPLY - old_reserves
+    check_paying_update(update(acct))
+    // One staker for each block: the pulser is over the two stakers of the old go snapshot, and
+    // node 10.1.4 also counts credential 5, which has no stake.
+    assert acct.reward_pulse_at(40, false) == .Some(Pulse { size: 1, before: 0, done: 0 })
+    let later_stake = staking.Undo.new()
+    let later = Undo.new()
+    tick(mut acct, mut stake, mut params, 441, mut later_stake, mut later)?
+    tick(mut acct, mut stake, mut params, 442, mut later_stake, mut later)?
+    assert acct.reward_pulse_at(42, false) == .Some(Pulse { size: 1, before: 1, done: 2 })
+    tick(mut acct, mut stake, mut params, 443, mut later_stake, mut later)?
+    assert acct.reward_pulse_at(43, false) is .None
+    assert acct.reward_pulse_at(43, true) == .Some(Pulse { size: 1, before: 2, done: 3 })
+    // The next boundary block is before its window: nothing is pending and nothing is kept.
+    let next_stake = staking.Undo.new()
+    let next = Undo.new()
+    tick(mut acct, mut stake, mut params, 510, mut next_stake, mut next)?
+    assert acct.reward_update() is .None && acct.reward_go().to_owned() == acct.snapshots().go
+    assert acct.reward_blocks() == acct.previous_blocks()
+    stake.revert(move next_stake)
+    acct.revert(move next)
+    assert acct.reward_go().to_owned() == old_go
+    stake.revert(move later_stake)
+    acct.revert(move later)
+    stake.revert(move boundary_stake)
+    acct.revert(move boundary)
+    assert observe(acct, stake)? == before
+}
+
+test "a boundary block past twice the window completes its update and keeps nothing for a pulser" {
+    let stake = staking.State.new([0; 16])
+    let acct = genesis(mut stake)?
+    let params = parameters()
+    let stake_undo = staking.Undo.new()
+    let undo = Undo.new()
+    to_epoch_3(mut acct, mut stake, mut params, mut stake_undo, mut undo)?
+    let before = observe(acct, stake)?
+    let boundary_stake = staking.Undo.new()
+    let boundary = Undo.new()
+    tick(mut acct, mut stake, mut params, 467, mut boundary_stake, mut boundary)?
+    check_paying_update(update(acct))
+    assert acct.reward_pulse_at(67, false) is .None
+    assert acct.reward_go().to_owned() == acct.snapshots().go
+    stake.revert(move boundary_stake)
+    acct.revert(move boundary)
+    assert observe(acct, stake)? == before
+}
+
+test "a completed update stays complete across a skipped epoch, which moves no boundary" {
+    let stake = staking.State.new([0; 16])
+    let acct = genesis(mut stake)?
+    let params = parameters()
+    let stake_undo = staking.Undo.new()
+    let undo = Undo.new()
+    for n in 1..=7u64 { block(n, mut acct, mut stake, mut params, mut stake_undo, mut undo)? }
+    tick(mut acct, mut stake, mut params, 340, mut stake_undo, mut undo)?
+    assert acct.reward_pulse_at(40, false) == .Some(Pulse { size: 1, before: 0, done: 0 })
+    let forced_stake = staking.Undo.new()
+    let forced = Undo.new()
+    // Past twice the window the reference completes the pulser.
+    tick(mut acct, mut stake, mut params, 367, mut forced_stake, mut forced)?
+    assert acct.reward_pulse_at(40, false) is .None
+    // Epoch 4 has no block, so no boundary applies the update of epoch 3 and it stays complete.
+    let skipped_stake = staking.Undo.new()
+    let skipped = Undo.new()
+    tick(mut acct, mut stake, mut params, 540, mut skipped_stake, mut skipped)?
+    assert acct.epoch() == 3 && acct.reward_age() == .Some(2)
+    assert acct.reward_pulse_at(40, false) is .None
+    stake.revert(move skipped_stake)
+    acct.revert(move skipped)
+    stake.revert(move forced_stake)
+    acct.revert(move forced)
+    assert acct.reward_age() == .Some(0)
+    assert acct.reward_pulse_at(40, false) == .Some(Pulse { size: 1, before: 0, done: 0 })
+}
+
 test "the genesis stake elects the leaders until the second boundary" {
     let stake = staking.State.new([0; 16])
     stake.genesis_pool(alice_pool(), 0)
@@ -485,7 +611,7 @@ test "the genesis stake elects the leaders until the second boundary" {
     let undo = staking.Undo.new()
     stake.add_stake(base(ALICE), 1000, mut undo)?
     let params = parameters()
-    let acct = State.new(constants(), params, SUPPLY - 1000, 0, stake.snapshot(2)?)
+    let acct = State.new(constants(), params, SUPPLY - 1000, 0, stake.snapshot(SHELLEY)?)
     let journal = Undo.new()
     let leaders: Vec<Vec<(u8, u64)>> = []
     for slot in [10u64, 40, 110, 210, 310] {

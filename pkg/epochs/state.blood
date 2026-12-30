@@ -43,12 +43,21 @@ pub enum Error {
     Staking { error: staking.Error }
 }
 
-// The pool performance history that the pending reward update makes (its `nonMyopic`), and the
-// history that it started from when that is not the current one (`rewNonMyopic` of a calculation
-// before the boundary).
+// The pool performance history that the pending reward update makes (its `nonMyopic`), and what
+// the pulser of a boundary block reads from before the boundary: at most one.
 priv struct History {
     folded: rewards.NonMyopic
-    base: Option<rewards.NonMyopic>
+    before: Vec<BeforeBoundary>
+}
+
+// The inputs of a boundary block's calculation that the boundary moves (`RupdEnv bprev es` of
+// `Rules/Tick.hs`). Only the encoding of its pulser reads them.
+priv struct BeforeBoundary {
+    nonmyopic: rewards.NonMyopic
+    go: staking.Snapshot
+    blocks: Vec<rewards.Blocks>
+    version: updates.Version
+    circulation: u64
 }
 
 /// The accounting state of a ledger. Every change is recorded in an [[Undo]].
@@ -66,10 +75,13 @@ pub struct State {
     priv pending: Option<History>
     // Blocks since the one that calculated the update.
     priv age: u64
+    // Whether a block past twice the window has made the reference complete the update.
+    priv completed: bool
     // `esNonMyopic`, which only the wallet queries read.
     priv nonmyopic: rewards.NonMyopic
-    // The reward parameters (`prevPParams`) at the last tick.
+    // The reward parameters (`prevPParams`) at the last tick, and their protocol version.
     priv prior: rewards.Params
+    priv prior_version: updates.Version
     // Whether a boundary has happened, after which `set` elects the leaders.
     priv rotated: bool
 }
@@ -95,8 +107,10 @@ pub fn State.new(
         reward: .None,
         pending: .None,
         age: 0,
+        completed: false,
         nonmyopic: rewards.NonMyopic.new(),
         prior: rewards.Params.from_updates(params.previous),
+        prior_version: params.previous.protocol_version,
         rotated: false,
     }
 }
@@ -117,6 +131,8 @@ pub fn State.tick(
 ) fails { Error } {
     if at.epoch < s.epoch { fail Error.EarlierEpoch }
     let due = at.slot_in_epoch > s.constants.randomness_window
+    // Past twice the window the reference completes the reward update at once (`RewardsTooLate`).
+    let late = at.slot_in_epoch > s.constants.randomness_window.saturating_mul(2)
     let next = rewards.Params.from_updates(params.previous)
     if at.epoch == s.epoch + 1 {
         // A block that already is past the window calculates from the state before the boundary
@@ -129,9 +145,10 @@ pub fn State.tick(
             let update = s.calculate(stake, before)?
             // The next boundary pays with the `prevPParams` of this epoch.
             update.protocol_major = next.protocol_major
+            // A pulser goes on reading the state that the boundary moves.
             history = .Some(History {
                 folded: s.nonmyopic.updated(update),
-                base: .Some(s.nonmyopic.clone()),
+                before: if late { [] } else { [s.before_boundary()] },
             })
             stale = .Some(update)
         }
@@ -141,15 +158,18 @@ pub fn State.tick(
         s.set_reward(mut undo, .None, .None)
     } else if s.reward is .None {
         let update = s.calculate(stake, next)?
-        let history = History { folded: s.nonmyopic.updated(update), base: .None }
+        let history = History { folded: s.nonmyopic.updated(update), before: [] }
         s.set_reward(mut undo, .Some(update), .Some(history))
     } else {
         undo.changes.push(.Aged)
         s.age += 1
     }
-    if next != s.prior {
-        undo.changes.push(.Prior { old: s.prior })
+    if late { s.complete_reward(mut undo) }
+    let version = params.previous.protocol_version
+    if next != s.prior || version != s.prior_version {
+        undo.changes.push(.Prior { old: s.prior, version: s.prior_version })
         s.prior = next
+        s.prior_version = version
     }
 }
 
@@ -218,12 +238,6 @@ pub fn State.pending_nonmyopic(s: State) -> Option<rewards.NonMyopic> {
     if s.pending is .Some(history) { .Some(history.folded.clone()) } else { .None }
 }
 
-/// The history that the pending reward update started from (`rewNonMyopic`): the current one,
-/// unless the first block of the epoch calculated the update before the boundary.
-pub fn State.reward_base_nonmyopic(s: State) -> view rewards.NonMyopic from { s } {
-    if s.pending is .Some(history) && history.base is .Some(base) { base } else { s.nonmyopic }
-}
-
 /// The number of blocks after the one that calculated the pending reward update, `.None` without
 /// a pending update.
 pub fn State.reward_age(s: State) -> Option<u64> {
@@ -248,6 +262,18 @@ priv fn State.calculate(s: State, stake: staking.State, params: rewards.Params) 
     update
 }
 
+// What the pulser of a boundary block reads of the state before the boundary.
+priv fn State.before_boundary(s: State) -> BeforeBoundary {
+    BeforeBoundary {
+        nonmyopic: s.nonmyopic.clone(),
+        go: s.snapshots.go.clone(),
+        blocks: s.previous.clone(),
+        version: s.prior_version,
+        // `calculate` refused reserves above the supply.
+        circulation: s.constants.max_supply - s.pots.reserves,
+    }
+}
+
 // NEWEPOCH and EPOCH without the parameter update, which `updates` does.
 priv fn State.boundary(
     mut s: State,
@@ -262,11 +288,11 @@ priv fn State.boundary(
     let pots = s.pots
     // MIR, which Conway does not have.
     let held = staking.Pots { reserves: pots.reserves, treasury: pots.treasury }
-    let paid = stake.apply_mir(held, major, mut stake_undo) catch { e => fail Error.Staking(e) }
+    let paid = stake.apply_mir(held, params.era, mut stake_undo) catch { e => fail Error.Staking(e) }
     pots.reserves = paid.reserves
     pots.treasury = paid.treasury
     // SNAP, then POOLREAP.
-    let mark = stake.snapshot(major) catch { e => fail Error.Staking(e) }
+    let mark = stake.snapshot(params.era) catch { e => fail Error.Staking(e) }
     s.rotate(move mark, epoch, mut undo)
     let unclaimed = stake.reap_pools(epoch, mut stake_undo) catch { e => fail Error.Staking(e) }
     pots.treasury = add(add(pots.treasury, unclaimed)?, pots.donations)?
@@ -326,8 +352,15 @@ priv fn State.set_reward(
     if s.reward is .None && value is .None { return }
     let old = std.mem.replace(mut s.reward, value)
     let pending = std.mem.replace(mut s.pending, history)
-    undo.changes.push(.Reward { old, pending, age: s.age })
+    undo.changes.push(.Reward { old, pending, age: s.age, completed: s.completed })
     s.age = 0
+    s.completed = false
+}
+
+priv fn State.complete_reward(mut s: State, mut undo: Undo) {
+    if s.reward is .None || s.completed { return }
+    undo.changes.push(.Completed)
+    s.completed = true
 }
 
 priv fn State.set_nonmyopic(mut s: State, mut undo: Undo, move value: rewards.NonMyopic) {

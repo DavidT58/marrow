@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 def run(binary, *args, status=0):
@@ -17,6 +18,18 @@ def run(binary, *args, status=0):
 def main(binary):
     manifest = json.loads(Path('fixtures/profiles/manifest.json').read_bytes())
     base = Path(os.environ['MARROW_CACHE'], 'profiles')
+    binary = str(Path(binary).resolve())
+    with tempfile.TemporaryDirectory() as root:
+        # A stale or untrusted file in the working directory must not select a chain.
+        trap = Path(root, 'fixtures/profiles/manifest.json')
+        trap.parent.mkdir(parents=True)
+        trap.write_text('{}')
+        help_text = subprocess.check_output([binary, '--help'], cwd=root, text=True)
+        assert 'replay' in help_text and 'check-config' in help_text
+        assert subprocess.check_output([binary, '--version'], cwd=root, text=True).startswith('marrow ')
+        result = subprocess.check_output([binary, 'check-config', '--network', 'vector-testnet'], cwd=root)
+        assert json.loads(result)['profile'] == 'vector-testnet'
+        assert 'manifest' in run(binary, 'check-config', '--manifest', trap, '--network', 'vector-testnet', status=2)
     for entry in manifest['profiles']:
         name = entry['name']
         root = base / name

@@ -409,15 +409,28 @@ def dingo_contract(process, launch, ports, socket_mode=0o600):
         assert request(METRICS_PORT, '/metrics')[1]
 
 
+def check_capacity(launch, name, expected):
+    assert samples(METRICS_PORT)['dingo_mempool_capacity_bytes'] == expected
+    with n2c.Client(launch.socket, PROFILES[name]['network_magic'], version=n2c_version(name)) as client:
+        client.received[9] = bytearray()
+        client.send(9, [1])
+        assert n2c.decode(client.receive(9))[0] == 2
+        client.send(9, [9])
+        assert n2c.decode(client.receive(9)) == [10, [expected, 0, 0]]
+        client.send(9, [3])
+
+
 def cold_dingo(lab, name):
     launch = lab.dingo(name, port=None)
     ports = {RELAY_PORT: 'public', HEALTH_PORT: 'public', METRICS_PORT: 'loopback'}
     process = lab.start(launch)
     dingo_contract(process, launch, ports)
+    check_capacity(launch, name, 1_048_576)
     check_exit(process, launch)
     assert not bindings(), f'listeners left after the stop: {bindings()}'
     again = lab.start(launch, 'restart.log')
     dingo_contract(again, launch, ports)
+    check_capacity(launch, name, 1_048_576)
     check_exit(again, launch, signal.SIGINT)
 
 
@@ -432,6 +445,7 @@ def cold_fixture(lab):
     launch = lab.dingo('vector-mainnet', port=None, yaml=yaml)
     process = lab.start(launch)
     dingo_contract(process, launch, {3011: 'public', 12809: 'public', METRICS_PORT: 'loopback'}, 0o660)
+    check_capacity(launch, 'vector-mainnet', 2_097_152)
     check_exit(process, launch)
 
 

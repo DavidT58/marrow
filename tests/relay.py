@@ -257,7 +257,7 @@ def exercise(args, work):
             assert 0 < sync['disk_available_bytes'] <= sync['disk_capacity_bytes'], sync
             assert sync['connections_total'] >= 3 and min(sync['received_bytes_total'], sync['sent_bytes_total']) > 0, sync
             assert sync['state_queries_total'] > 0 and sync['state_query_seconds_total'] > 0, sync
-            assert sync['mempool_capacity_bytes'] > 0 and sync['mempool_revalidation_queue'] == 0, sync
+            assert sync['mempool_capacity_bytes'] == 1_048_576 and sync['mempool_revalidation_queue'] == 0, sync
             with n2c.Client(sock, magic, version=version) as held:
                 assert point(held) == wanted
                 during = sync_metrics()
@@ -303,6 +303,8 @@ def exercise(args, work):
                                        check=True, timeout=600)
         if args.clients:
             subprocess.run([sys.executable, ROOT / 'tools/clients/check.py', '--socket', sock,
+                            *(['--pool-limit', '1048576'] if args.mode == 'serve' else []),
+                            *(['--report', args.client_report] if args.client_report else []),
                             *(['--only', args.only] if args.only else [])], check=True, timeout=300)
         if args.matrix and not args.downstream:
             subprocess.run([sys.executable, ROOT / 'tools/clients/matrix.py', '--socket', sock,
@@ -331,11 +333,14 @@ if __name__ == '__main__':
     parser.add_argument('--timeout', type=int, default=120)
     parser.add_argument('--downstream', action='store_true')
     parser.add_argument('--clients', action='store_true')
+    parser.add_argument('--client-report', help='write the client check results as JSON')
     parser.add_argument('--recovery-health', action='store_true',
                         help='check startup HTTP probes in serve mode on a long prefix')
     parser.add_argument('--matrix', help='compare raw queries by negotiated version and write a JSON report')
     parser.add_argument('--only', help='client probe name regex for a focused run')
     args = parser.parse_args()
+    if args.client_report and not args.clients:
+        parser.error('--client-report requires --clients')
     if args.recovery_health and args.mode != 'serve':
         parser.error('--recovery-health requires --mode serve')
     with tempfile.TemporaryDirectory(prefix='marrow-relay-') as directory:

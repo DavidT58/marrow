@@ -330,6 +330,17 @@ def show(value):
     return f"{type(value).__name__}[{len(text)}] sha256:{digest}"
 
 
+def expected_for_target(probe, value, pool_limit):
+    """Only the capacity comes from the launch. Compare all other fields with stock."""
+    if pool_limit is not None:
+        if probe.name == "query tx-mempool info":
+            return {**value, "capacityInBytes": pool_limit}
+        if probe.name == "mempool":
+            acquired, sizes, *rest = value
+            return [acquired, {**sizes, "maxCapacity": {**sizes["maxCapacity"], "bytes": pool_limit}}, *rest]
+    return value
+
+
 def difference(stock, target, path="$"):
     """The first place where the two answers differ, without the values."""
     if type(stock) is not type(target):
@@ -534,7 +545,9 @@ def check(args, root, manifest):
                     verdict = "DIFF" if verdict == "PASS" else verdict
                     note = f"stock {expected['status']}, target {actual['status']}: " \
                            f"{actual['message']}"
-                elif problem := difference(expected["value"], actual["value"]):
+                elif problem := difference(expected_for_target(probe, expected["value"],
+                                                               args.pool_limit if expected["status"] == "ok" else None),
+                                           actual["value"]):
                     verdict, note = "DIFF" if verdict == "PASS" else verdict, problem
                 record["target_message"] = actual["message"]
                 record["target_n2c"] = actual["trace"]
@@ -573,6 +586,7 @@ def check(args, root, manifest):
     if args.report:
         args.report.write_text(json.dumps({
             "profile": network_name, "tip": tip, "ogmios": version, "cardano_cli": versions,
+            "target_pool_limit": args.pool_limit,
             "absent": absent, "data": data, "not_probed": NOT_PROBED, "probes": results,
         }, indent=1) + "\n")
     return 1 if failures else 0
@@ -583,6 +597,7 @@ def main(argv):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--fetch", action="store_true", help="fetch the pinned clients, exit")
     parser.add_argument("--socket", help="the node-to-client socket of the target under test")
+    parser.add_argument("--pool-limit", type=int, help="require this target mempool byte capacity instead of the stock default")
     parser.add_argument("--ogmios", choices=sorted(ogmios.RELEASES),
                         help="default: the launch fixture's release")
     parser.add_argument("--only", help="run the probes whose 'client name' matches")

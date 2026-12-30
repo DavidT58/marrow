@@ -1,6 +1,6 @@
 # Marrow implementation roadmap
 
-**Current work: M6, relay qualification.** Both launch modes run on Linux x86-64. The results below apply to the stated histories, builds and clients only. The full sync comparison is still open.
+**Current work: M6 relay qualification and A1–A2 API tests.** Both launch modes run on Linux x86-64. The results below apply to the stated histories, builds and clients only. The full sync and API speed comparisons are still open.
 
 The first release is a six-network relay. **No release gate has authorized a deployment.** Do not put the experimental node in a relay pool.
 
@@ -60,7 +60,7 @@ Marrow replayed each prefix from genesis. At the same slot and block hash, the [
 | Vector testnet | 2,132 | 46,051,199 | Conway | 10,858,699 | 8,020 |
 | Prime mainnet | 3,794 | 81,950,340 | Babbage | 3,040,313 | 5,201 |
 | Prime testnet | 3,821 | 82,533,577 | Babbage | 3,060,563 | 54,243 |
-| Cardano preprod | 5,400 | 116,639,977 | Conway | 4,466,119 | 3,944,977 |
+| Cardano preprod | 6,605 | 142,667,964 | Conway | 5,578,362 | 4,652,940 |
 | Cardano mainnet | 1,849 | 39,938,290 | Alonzo | 6,237,279 | 3,226,589 |
 
 These are fixed points, not today's heads. Vector mainnet used node 10.5.3. On Vector testnet, the published 10.4.1 release and 10.5.3 both matched Marrow at epoch 534, including all 8,020 outputs. Of these, 18 held V2 scripts and 1,287 held V3 scripts. The Prime control was 10.1.4. Cardano used 11.2.4 and [pinned block archives](tools/reference/prefixes.json). Its control used `db-analyser` to validate the original blocks, not a downloaded ledger snapshot.
@@ -70,6 +70,8 @@ The Cardano mainnet comparison also matched at the Shelley, Allegra and Mary poi
 At the end of the first Conway chunk on preprod, Marrow and node 11.2.4 agreed on 1,491,634 outputs and all 16 groups of epoch data. Marrow counted 2,251,270 Plutus purposes and 1,903 transactions that took the collateral path. The Vector mainnet run included 128,749 purposes. `script_runs` counts the planned purposes in each transaction. It is not a count of evaluator calls. A transaction that takes the collateral path can stop at its first failing script.
 
 At preprod epoch 273, the reward update was still in progress. The two nodes matched on the epoch report, including the treasury and 478 registered pools. The output set included 726,734 inline datums. The earlier 4,200-chunk prefix also passed a separate count of the workload. Its 3,667,740 redeemer entries gave 3,660,596 distinct purposes. The ledger counts a repeated purpose and index only once in each transaction.
+
+At preprod epoch 334, both ledgers used protocol 11.0. The complete epoch reports matched. Both output files had 30,022,845,809,798,526 lovelace, 912,944 inline datums and 34,692 V3 reference scripts. The independent block count matched 8,259,637 transactions, 10,413,959 distinct script purposes and 2,565 transactions that took the collateral path.
 
 An early persistent preprod import exceeded 32 GiB during a large vote. With the `ledger/7` index, the import passed the vote and the next epoch boundary. After a restart at chunk 3,685, the [socket comparison](tests/governance_stream.py) matched a 214,128,110-byte governance reply and a 107,047,029-byte proposal reply. The import then continued through chunk 4,200. The epoch report and all 1,964,965 outputs matched the reference. The release must repeat this with its own index format.
 
@@ -113,6 +115,10 @@ The [two-mode check](tools/qualification/qualify.py) ran `run` and `serve` for a
 The [connection tests](tests/duplex.py) ran both protocol directions on one TCP connection. On Prime testnet the relay served 1,069 headers and 20 blocks while it synchronized. It respected initiator-only roots and the peer-sharing setting. In a separate preprod test a root behind a firewall opened the only upstream connection. Both launch modes resumed from the same point after a disconnect. Neither used an unrelated peer on the same host.
 
 In the [firewalled root test](tests/inbound.py), the relay demoted a peer with ChainSync and BlockFetch replies outstanding. It finished those exchanges, kept the TCP connection, served blocks in the reverse direction and restarted the initiator protocols on that connection. Both launch modes passed.
+
+The [peer-sharing test](tools/cluster/share_follow.py) gives the learner one seed. After 300 s it learns a new upstream. The test cuts the seed connection. Marrow passed as the seed and as the learner in both launch modes with `cardano-node` 11.2.4. The stock-only control also passed. Only the advertised address appeared in the reply. All five cases received the next five blocks from the sole producer without a byte difference.
+
+The older 10.5.3 learner sometimes discarded the single correct reply. Its network library [passes the random salt as the peer count](https://github.com/IntersectMBO/ouroboros-network/blob/e2e346a42beb08dcac515d4ff2a9c1d2d55eb816/ouroboros-network/src/Ouroboros/Network/PeerSelection/Governor/KnownPeers.hs#L180-L278). The [newer library](https://github.com/IntersectMBO/ouroboros-network/blob/f4bf3dd066553e48695800a4df0c5b0870060400/ouroboros-network/lib/Ouroboros/Network/PeerSelection/Governor/KnownPeers.hs#L180-L286) separates the two types. Select `--node 10.5.3` to use the old control. A decoded address alone does not pass the test.
 
 The [Genesis check](tests/bootstrap.py) used preprod and node 11.2.4 without trusted local roots. With a minimum of 3, 5 or 6 ledger peers, both nodes stopped at block 2,159 when one peer was missing. In the ten-pool test, both programs reached all ten endpoints. With a minimum of six, each lost its busiest header source after the missing peers returned. Both reached block 8,685. All 16 local answers and 558 sampled blocks matched. The endpoints used one stock source. This tests the peer threshold, not independent sources of stake.
 
@@ -288,6 +294,26 @@ Use the same Vector mainnet data, point, hardware, payloads, connection reuse an
 Compare latency at the same offered load and throughput at the same latency and error limits. No p99 regression in either workload. No regression in relay propagation under load. Report CPU per correct response, index delay and individual slow endpoints. Wrong, stale or failed answers never count as fast successes. If Dingo lacks a route or returns incorrect data, publish that separately. Do not claim a speed ratio for it.
 
 ## Optional APIs and block production
+
+The [pinned contract checker](tools/apilab/contracts.py) covers 34 Ogmios methods and 116 Blockfrost routes. It excludes the Ogmios file dump, the HTML dashboard and services that need more than chain data. Its 747 upstream Ogmios examples check the checker, not Marrow. [Paired measurements](tools/apilab/workload.py) compare correct answers at a fixed point. They do not replace the moving-tip tests.
+
+### API results
+
+One Linux executable (`5fe083fc8997`) passed all 238 named cases in the [coverage matrix](tools/apilab/coverage.py). Four recordings supplied 857 distinct exchanges within their respective runs. The Prime testnet sample ends at block 58,537. The other three samples use private Conway chains. Each sample records the executable digest. The checks cover the response format, method, status and case expectations, not every value in every result.
+
+| Interface | Successful reply | Only expected errors | No request |
+| --- | ---: | ---: | ---: |
+| Ogmios JSON-RPC | 34 | 0 | 0 |
+| Ogmios HTTP health and metrics | 2 | 0 | 0 |
+| Blockfrost | 115 | 1 | 0 |
+
+The [older proposal metadata route](https://github.com/blockfrost/blockfrost-backend-ryo/blob/97ed2674573e9bb2066b7eb64af915643b56af73/src/routes/governance/proposals/tx-hash/cert-index/metadata.ts) needs a document from outside the chain. Marrow does not fetch it. The route gave `404`. The action-ID route returned the on-chain anchor. The check that requires a successful answer on every route remains **unproven**.
+
+The [stock client check](tools/apilab/client/proof.mjs) passed 24 reads with `@cardano-ogmios/client` 7.0.0 and `@blockfrost/blockfrost-js` 6.2.0 on Prime testnet. The [private payment test](tools/cluster/api_payments.py) passed 97 checks. It included duplicate and conflicting payments, two invalid request bodies, script budgets and inclusion by a stock producer. The [asset test](tools/cluster/api_assets.py) checked 491 replies before and after spending the outputs. The [governance test](tools/cluster/api_epoch.py) checked 69 Ogmios and 407 Blockfrost results across five epochs. It followed proposals through ratification, enactment, expiry and removal.
+
+The [address test](tests/api_pages.py) checked both page orders, inclusive ranges and a page boundary between transactions of the same block. The two addresses had 1,389 and 709 transactions on Prime testnet at block 152,203. In the [index recovery test](tests/api_recovery.py) a simulated power cut removed 54 unsynced history blocks. Without a peer the relay rebuilt them from its ledger database. All 157 replies matched. A separate test removed the complete history and compared the rebuilt answers.
+
+The [direct Ogmios check](tools/apilab/ogmios7.py) compares the v7 server on the stock node with the built-in service. It counts a closed reference connection as missing evidence. The [Dingo comparison](tools/apilab/paired.py) can start with two empty stores or two closed copies. The time to open an existing store does not count as sync time. The [moving-tip test](tools/cluster/api_load.py) measures block delivery with and without API requests. The [fork test](tools/cluster/api_switch.py) checks that the service never mixes the two branches.
 
 ### A1 — Ogmios
 

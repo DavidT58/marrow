@@ -56,6 +56,7 @@ Use the `marrow_` metrics on the configured Prometheus listener to check sync:
 
 - During recovery, compare `marrow_recovery_height` with `marrow_recovery_target`. The stored count is not a ready tip.
 - After recovery, compare `marrow_validated_slot` with `marrow_indexed_slot`. The local query index and the ledger advance together. Neither slot exists at origin.
+- With Blockfrost on, check `marrow_blockfrost_current` as well. It is `1` only when the history and the relay agree on the block. A zero `marrow_blockfrost_gap_slots` alone does not show this. Two branches can have different blocks at the same slot.
 - If `marrow_tip_gap_slots` increases, check `marrow_sync_peers`, `marrow_sync_idle_milliseconds` and the rate of `marrow_sync_departures_total`. An idle relay at the tip is normal. If `marrow_tip_ahead_slots` is positive, check the local clock.
 - `marrow_max_validation_seconds`, `marrow_max_commit_seconds` and `marrow_deepest_rollback_blocks` are the highest values since startup. Times are per batch, not per block.
 
@@ -75,6 +76,43 @@ To monitor the result, run the command once a minute with `--textfile DIR/marrow
 With `serve`, `--shutdown-timeout`, `CARDANO_SHUTDOWN_TIMEOUT` or `shutdownTimeout` sets the total wait for pending network output. Each listener can wait up to one second. The database closes after the listeners. Allow time for that close when you set the supervisor's stop deadline.
 
 For a supervised `run`, pass the read end of an inherited pipe as `--shutdown-ipc FD`. Close the write end to request a clean stop. To stop after sync, use either `--shutdown-on-slot-synced SLOT` or `--shutdown-on-block-synced BLOCK`. The first validated, committed tip at or above the limit triggers the stop. A batch can pass the limit. Origin does not count as block zero.
+
+## Optional data APIs
+
+Use the listeners only in an isolated lab. They have no authentication or TLS. Both can submit transactions. Keep them on loopback. The producer role must not serve them.
+
+| Listener | Additional `run` flags | Additional `serve` flags |
+| --- | --- | --- |
+| Ogmios | `--ogmios-port 1337` | `--ogmios-port 1337` |
+| Blockfrost | `--blockfrost-port 3030` | `--storage-mode api --blockfrost-port 3030` |
+
+Use both sets of flags to start both listeners. Each host defaults to `127.0.0.1`. Set `--ogmios-host` or `--blockfrost-host` to change it. In `serve` mode, `--storage-mode api` alone enables Blockfrost on port 3000. An explicit empty Blockfrost host in the Dingo configuration uses the relay bind address instead of loopback.
+
+```sh
+curl -sS http://127.0.0.1:1337/health
+curl -sS http://127.0.0.1:1337/ --json '{"jsonrpc":"2.0","method":"queryNetwork/tip","id":1}'
+curl -sS http://127.0.0.1:3030/api/v0/blocks/latest
+```
+
+Use `ws://127.0.0.1:1337/` for Ogmios chain sync, acquired ledger states and mempool snapshots. An HTTP request has no previous session. Use HTTP/1.1 or WebSocket for a large UTxO result. A closed stream without a complete JSON reply is not a result.
+
+Blockfrost builds its history under `blockfrost/` in the Marrow database. It follows the blocks that the relay commits. A new index format starts a separate history and keeps the old one. Allow space for both. The first build can take longer than sync. A history request returns HTTP 503 while the index is behind or on a different branch. The relay can still serve peers. Check the log if the index stops.
+
+These experimental interfaces target [Ogmios v7 and Blockfrost v0](ROADMAP.md#optional-apis-and-block-production). They do not provide the Ogmios dashboard, server-side file dumps, wallet key derivation or hosted services. Use the [contract checker](tools/apilab/contracts.py) to distinguish tested answers from untested routes.
+
+### Check the APIs
+
+Use `python3 tools/apilab/contracts.py fetch` for the pinned schemas and `python3 tools/apilab/ogmios7.py --fetch` for the comparison server. For the named cost model checks, run `python3 tools/apilab/values.py fetch`. Fetch before you enter the isolated network.
+
+The [reference test](tests/builtin_api.py) uses a stopped copy of the stock database and the [expected values](tools/apilab/values.py) at the same point. The [payment](tools/cluster/api_payments.py), [asset](tools/cluster/api_assets.py) and [governance](tools/cluster/api_epoch.py) tests start private networks. Use `--samples DIR` with a new directory for each test. Keep these directories private. They can contain test transactions.
+
+```sh
+python3 tools/apilab/coverage.py --server-binary .build/bin/marrow --require cases \
+  prime="$PRIME" payments="$PAYMENTS" assets="$ASSETS" governance="$GOVERNANCE" \
+  --out matrix.json
+```
+
+`--require cases` checks the named cases, including expected errors. Add `--require answers` to require a successful answer on every route. A valid `404` does not meet that requirement. Exit code `2` means incomplete evidence or an input error. Neither check proves ledger agreement or performance.
 
 ## Follow and replay
 
@@ -117,6 +155,7 @@ python3 tools/cluster/script_after_fork.py --marrow .build/bin/marrow
 python3 tools/cluster/clients_flow.py --marrow .build/bin/marrow
 python3 tools/cluster/clients_flow.py --marrow .build/bin/marrow --mode serve --ogmios 6.15.0
 python3 tools/cluster/clients_flow.py --marrow .build/bin/marrow --reference-spend
+python3 tools/cluster/share_follow.py --marrow .build/bin/marrow --role seed --mode serve
 python3 tools/cluster/dormancy.py --marrow .build/bin/marrow
 python3 tools/cluster/cluster.py --relay marrow --marrow .build/bin/marrow --scenario bad-body
 ```

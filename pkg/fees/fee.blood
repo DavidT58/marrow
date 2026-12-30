@@ -2,7 +2,9 @@
 // `shelleyMinFeeTx` (Shelley), `sizeAlonzoTxF`, `alonzoMinFeeTx` and `txscriptfee` (Alonzo),
 // `getConwayMinFeeTx`, `tierRefScriptFee` and `txNonDistinctRefScriptsSize` (Conway) and
 // `validateInsufficientCollateral`. The reference computes with unbounded integers and rationals;
-// here every result is exact, and one that does not fit in 64 bits is [[Error.Overflow]].
+// here every result is exact. Sums of execution units, the minimum fee and the collateral that a
+// fee needs can pass 64 bits and are wider numbers; another result that does not fit in 64 bits is
+// [[Error.Overflow]].
 namespace fees
 
 /// Why a cost has no value.
@@ -10,7 +12,7 @@ namespace fees
 pub enum Error {
     /// The era is not one of `blocks.SHELLEY` to `blocks.CONWAY`.
     UnknownEra
-    /// The exact result does not fit in 64 bits, so no amount of coin can meet it.
+    /// The exact result does not fit its number.
     Overflow
     /// A price with the denominator zero.
     ZeroDenominator
@@ -44,6 +46,36 @@ pub struct ExUnits {
     pub steps: u64
 }
 
+/// The exact sum of [[ExUnits]]. The reference sums with unbounded integers, and the redeemers of a
+/// transaction that it refuses can add up past 64 bits.
+@derive(Copy, Eq, Show)
+pub struct TotalUnits {
+    pub memory: uint.U128
+    pub steps: uint.U128
+}
+
+pub const TotalUnits.ZERO: TotalUnits = TotalUnits { memory: uint.U128.ZERO, steps: uint.U128.ZERO }
+
+/// Adds the units of one redeemer or one transaction. A sum of fewer than 2^64 of them fits.
+pub fn TotalUnits.add(mut total: TotalUnits, units: ExUnits) {
+    total.memory = total.memory.wrapping_add(uint.U128.from_u64(units.memory))
+    total.steps = total.steps.wrapping_add(uint.U128.from_u64(units.steps))
+}
+
+/// Whether the sum passes `max` in memory or in steps.
+pub fn TotalUnits.exceeds(total: TotalUnits, max: ExUnits) -> bool {
+    total.memory.gt(uint.U128.from_u64(max.memory)) || total.steps.gt(uint.U128.from_u64(max.steps))
+}
+
+/// The sum as [[ExUnits]], or [[Error.Overflow]] when it passes 64 bits.
+pub fn TotalUnits.narrow(total: TotalUnits) -> ExUnits fails { Error } {
+    try {
+        ExUnits { memory: total.memory.to_u64_checked()?, steps: total.steps.to_u64_checked()? }
+    } catch {
+        std.Overflow {} => fail .Overflow,
+    }
+}
+
 /// The protocol parameters of the minimum fee.
 @derive(Copy, Eq, Show)
 pub struct FeeParams {
@@ -63,7 +95,7 @@ pub struct TxCost {
     /// [[tx_size]].
     pub size: u64
     /// [[total_ex_units]] of its redeemers, zero before Alonzo.
-    pub ex_units: ExUnits
+    pub ex_units: TotalUnits
     /// [[ref_script_bytes]] of its inputs. Only Conway charges it.
     pub ref_script_bytes: u64
 }
@@ -79,15 +111,21 @@ pub const MAX_REF_SCRIPT_BYTES: u64 = 4_194_304
 
 /// The minimum fee of a transaction of the era `kind` (`blocks.SHELLEY` to `blocks.CONWAY`):
 /// `per_byte * size + fixed`, from Alonzo on plus [[script_fee]], in Conway plus
-/// [[ref_script_fee]].
-pub fn min_fee(kind: u8, params: FeeParams, tx: TxCost) -> u64 fails { Error } {
+/// [[ref_script_fee]]. It can pass 64 bits, and then no fee reaches it.
+pub fn min_fee(kind: u8, params: FeeParams, tx: TxCost) -> uint.U256 fails { Error } {
     check_era(kind)?
-    let fee = add(mul(params.per_byte, tx.size)?, params.fixed)?
+    // A product and a sum of 64-bit numbers: below 2^129.
+    let fee = uint.U256.from_wide(std.u64.mul_wide(params.per_byte, tx.size))
+        .wrapping_add(uint.U256.from_u64(params.fixed))
     if kind < blocks.ALONZO { return fee }
-    let fee = add(fee, script_fee(params.prices, tx.ex_units)?)?
+    let fee = plus(fee, script_fee(params.prices, tx.ex_units)?)?
     if kind < blocks.CONWAY { return fee }
-    add(fee, ref_script_fee(params.ref_script_per_byte, tx.ref_script_bytes)?)?
+    let reference = exact_ref_script_fee(params.ref_script_per_byte, tx.ref_script_bytes)?
+    plus(fee, uint.U256.from_u128(reference))?
 }
+
+/// Whether `fee` reaches `least`, a [[min_fee]].
+pub fn fee_sufficient(fee: u64, least: uint.U256) -> bool { !uint.U256.from_u64(fee).lt(least) }
 
 /// The size of a transaction for its fee and its size limit: the length of
 /// `[body, witness_set, auxiliary_data / null]`, with each part at the length of its original
@@ -99,30 +137,28 @@ pub fn tx_size(body: u64, witnesses: u64, auxiliary: Option<u64>) -> u64 fails {
 }
 
 /// The sum of the execution units of the redeemers of a transaction.
-pub fn total_ex_units(redeemers: [ExUnits]) -> ExUnits fails { Error } {
-    let total = ExUnits { memory: 0, steps: 0 }
-    for units in redeemers {
-        total.memory = add(total.memory, units.memory)?
-        total.steps = add(total.steps, units.steps)?
-    }
+pub fn total_ex_units(redeemers: [ExUnits]) -> TotalUnits {
+    let total = TotalUnits.ZERO
+    for units in redeemers { total.add(units) }
     total
 }
 
 /// `ceiling(memory * priceMemory + steps * priceSteps)`: the reference rounds the sum up once, not
 /// each term.
-pub fn script_fee(prices: Prices, units: ExUnits) -> u64 fails { Error } {
+pub fn script_fee(prices: Prices, units: TotalUnits) -> uint.U256 fails { Error } {
     let memory = prices.memory
     let steps = prices.steps
     if memory.denominator == 0 || steps.denominator == 0 { fail .ZeroDenominator }
-    // m·a/b + s·c/d = (m·a·d + s·c·b) / (b·d). Each product is below 2^192, so the numerator is
-    // below 2^193.
-    let memory_part = uint.U128.from_wide(std.u64.mul_wide(units.memory, memory.numerator))
-    let steps_part = uint.U128.from_wide(std.u64.mul_wide(units.steps, steps.numerator))
-    let numerator = memory_part.mul_wide(uint.U128.from_u64(steps.denominator))
-        .wrapping_add(steps_part.mul_wide(uint.U128.from_u64(memory.denominator)))
+    // m·a/b + s·c/d = (m·(a·d) + s·(c·b)) / (b·d). A product of two prices is below 2^128, so each
+    // term is below 2^256. Their sum passes it only for sums of units near 2^128, which no
+    // transaction reaches.
+    let memory_part = units.memory.mul_wide(
+        uint.U128.from_wide(std.u64.mul_wide(memory.numerator, steps.denominator)))
+    let steps_part = units.steps.mul_wide(
+        uint.U128.from_wide(std.u64.mul_wide(steps.numerator, memory.denominator)))
     let denominator = uint.U256.from_wide(std.u64.mul_wide(memory.denominator, steps.denominator))
     try {
-        numerator.div_ceil(denominator)?.to_u64_checked()?
+        memory_part.checked_add(steps_part)?.div_ceil(denominator)?
     } catch {
         std.Overflow {} => fail .Overflow,
         std.DivByZero {} => fail .ZeroDenominator,
@@ -144,6 +180,12 @@ pub fn ref_script_bytes(sizes: [u64]) -> u64 fails { Error } {
 /// The floor of the tiered fee of `bytes` of reference scripts: each byte of the first
 /// [[TIER_BYTES]] costs `per_byte`, and each further tier 6/5 of the price of the one before.
 pub fn ref_script_fee(per_byte: Price, bytes: u64) -> u64 fails { Error } {
+    let fee = exact_ref_script_fee(per_byte, bytes)?
+    fee.to_u64_checked() catch { std.Overflow {} => fail .Overflow }
+}
+
+// Below 2^125 up to [[MAX_REF_SCRIPT_BYTES]], whatever the price.
+priv fn exact_ref_script_fee(per_byte: Price, bytes: u64) -> uint.U128 fails { Error } {
     if per_byte.denominator == 0 { fail .ZeroDenominator }
     if bytes > MAX_REF_SCRIPT_BYTES { fail .ScriptsTooLarge }
     tiered_fee(per_byte, TIER_GROWTH, TIER_BYTES, bytes)?
@@ -153,7 +195,7 @@ pub fn ref_script_fee(per_byte: Price, bytes: u64) -> u64 fails { Error } {
 // each byte of the next one `price / scale`. With the growth of the ledger and at most
 // [[MAX_REF_SCRIPT_BYTES]] there are at most 163 full tiers, so `fee` stays below
 // 2^64 · 25,600 · 164 · 6^163 < 2^512.
-priv fn tiered_fee(per_byte: Price, growth: Price, tier: u64, bytes: u64) -> u64 fails { Error } {
+priv fn tiered_fee(per_byte: Price, growth: Price, tier: u64, bytes: u64) -> uint.U128 fails { Error } {
     let fee = uint.U512.ZERO
     let price = uint.U512.from_u64(per_byte.numerator)
     let scale = uint.U512.from_u64(per_byte.denominator)
@@ -166,7 +208,7 @@ priv fn tiered_fee(per_byte: Price, growth: Price, tier: u64, bytes: u64) -> u64
             scale = times(scale, growth.denominator)?
             left -= tier
         }
-        fee.checked_add(times(price, left)?)?.div(scale)?.to_u64_checked()?
+        fee.checked_add(times(price, left)?)?.div(scale)?.to_u128_checked()?
     } catch {
         std.Overflow {} => fail .Overflow,
         std.DivByZero {} => fail .ZeroDenominator,
@@ -174,14 +216,11 @@ priv fn tiered_fee(per_byte: Price, growth: Price, tier: u64, bytes: u64) -> u64
 }
 
 /// `ceiling(fee * percent / 100)`: the collateral balance that `fee` needs at
-/// `collateralPercentage = percent`.
-pub fn required_collateral(fee: u64, percent: u64) -> u64 fails { Error } {
+/// `collateralPercentage = percent`. It can pass 64 bits.
+pub fn required_collateral(fee: u64, percent: u64) -> uint.U128 fails { Error } {
     try {
-        uint.U128.from_wide(std.u64.mul_wide(fee, percent))
-            .div_ceil(uint.U128.from_u64(100))?
-            .to_u64_checked()?
+        uint.U128.from_wide(std.u64.mul_wide(fee, percent)).div_ceil(uint.U128.from_u64(100))?
     } catch {
-        std.Overflow {} => fail .Overflow,
         std.DivByZero {} => fail .ZeroDenominator,
     }
 }
@@ -199,6 +238,10 @@ priv fn times(x: uint.U512, factor: u64) -> uint.U512 fails { std.Overflow } {
     let (product, carry) = x.carrying_mul_u64(factor, 0)
     if carry != 0 { fail std.Overflow {} }
     product
+}
+
+priv fn plus(a: uint.U256, b: uint.U256) -> uint.U256 fails { Error } {
+    a.checked_add(b) catch { std.Overflow {} => fail .Overflow }
 }
 
 priv fn check_era(kind: u8) fails { Error } {

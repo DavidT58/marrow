@@ -1,0 +1,165 @@
+namespace rejecttx
+
+// The two examples of the PRAGMA ledger-rule corpus (fixtures/conformance/ledger-rules.json,
+// Apache-2.0) whose costs pass 64 bits, unmodified: the redeemers of 00285 sum past it, and 00381
+// states the largest fee, whose collateral passes it. Each is judged on the devnet ledger with the
+// parameters and outputs of its example. The expected bytes follow the encoders of cardano-ledger
+// for the `ApplyTxError` of these amounts.
+
+@derive(Copy, std.Json)
+priv struct PublishedRatio { numerator: u64, denominator: u64 }
+
+@derive(Copy, std.Json)
+priv struct PublishedUnits { mem: u64, steps: u64 }
+
+@derive(Copy, std.Json)
+priv struct PublishedPrices { mem_price: PublishedRatio, step_price: PublishedRatio }
+
+@derive(std.Json)
+priv struct PublishedModels { plutus_v1: Option<Vec<i64>>, plutus_v2: Option<Vec<i64>>, plutus_v3: Option<Vec<i64>> }
+
+@derive(std.Json)
+priv struct PublishedParams {
+    min_fee_coefficient: u64
+    min_fee_constant: u64
+    min_utxo_deposit_coefficient: u64
+    max_transaction_size: u32
+    max_value_size: u32
+    collateral_percentage: u16
+    max_collateral_inputs: u16
+    script_execution_prices: PublishedPrices
+    max_execution_units_per_transaction: PublishedUnits
+    max_execution_units_per_block: PublishedUnits
+    plutus_cost_models: PublishedModels
+}
+
+@derive(std.Json)
+priv struct PublishedCase { id: str, params: u64, slot: u64, utxo: Vec<Vec<str>>, tx: str }
+
+@derive(std.Json)
+priv struct Published { parameters: Vec<PublishedParams>, cases: Vec<PublishedCase> }
+
+// The input `[id, index]` as the corpus writes it, with a one-byte index.
+priv fn published_input(hex: str) -> transaction.Input fails { std.Malformed } {
+    let bytes = std.enc.hex_decode_vec(hex)?
+    assert bytes.len() == 36 && bytes[35] < 24
+    let id: [u8; 32] = [0; 32]
+    for i in 0..32u64 { id[i] = bytes[3 + i] }
+    transaction.Input { id, index: bytes[35].to_u16() }
+}
+
+// The devnet ledger, at protocol version 10 like the example, with the cost parameters and the
+// outputs of example `c`.
+priv fn published(c: PublishedCase, p: PublishedParams) -> ledger.State
+    needs { std.sys.Fs, headers.Native }
+    fails { Error, std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error,
+        headers.NativeFault, cbor.Error, utxo.Error }
+{
+    let s = devnet("devnet-10.5.3-pv10")?
+    s.protocol.current.min_fee_a = p.min_fee_coefficient
+    s.protocol.current.min_fee_b = p.min_fee_constant
+    s.protocol.current.max_tx_size = p.max_transaction_size
+    s.protocol.current.coins_per_utxo_byte = .Some(p.min_utxo_deposit_coefficient)
+    let .Some(current) = s.protocol.current.scripts else { fail .Fault { reason: "no script parameters" } }
+    let scripts = current.clone()
+    let models = p.plutus_cost_models
+    scripts.cost_models = updates.CostModels { v1: models.plutus_v1.clone(), v2: models.plutus_v2.clone() }
+    let prices = p.script_execution_prices
+    scripts.prices = updates.Prices {
+        memory: updates.Ratio.new(prices.mem_price.numerator, prices.mem_price.denominator),
+        steps: updates.Ratio.new(prices.step_price.numerator, prices.step_price.denominator),
+    }
+    let most = p.max_execution_units_per_transaction
+    scripts.max_tx_units = updates.ExUnits { memory: most.mem, steps: most.steps }
+    let block = p.max_execution_units_per_block
+    scripts.max_block_units = updates.ExUnits { memory: block.mem, steps: block.steps }
+    scripts.max_value_size = p.max_value_size
+    scripts.collateral_percentage = p.collateral_percentage
+    scripts.max_collateral_inputs = p.max_collateral_inputs
+    s.protocol.current.scripts = .Some(move scripts)
+    s.gov.replace_plutus_v3(models.plutus_v3.clone())
+
+    // These outputs are an address and a coin alone.
+    let made: Vec<utxo.Entry> = []
+    for row in c.utxo {
+        assert row.len() == 2
+        let raw = std.enc.hex_decode_vec(row[1])?
+        let output = outputs.parse(blocks.CONWAY, raw.view_of())?
+        assert output.value.assets.is_empty() && output.datum is .None && output.script is .None
+        let cell = utxo.Cell.coin_only(output.address, output.value.coin)
+        made.push(utxo.Entry { input: published_input(row[0])?, cell })
+    }
+    made.sort_by { a, b => a.input.cmp(b.input) }
+    let _ = s.coins.replace([], move made)?
+    s
+}
+
+priv fn example(id: str) -> (PublishedCase, PublishedParams)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let text = std.sys.Fs.read_text("fixtures/conformance/ledger-rules.json")?
+    let corpus = std.json.decode<Published>(text)?
+    let at: u64 = 0
+    while corpus.cases[at].id != id { at += 1 }
+    let c = corpus.cases[at].clone()
+    let p = corpus.parameters[c.params].clone()
+    (move c, move p)
+}
+
+priv fn conway_dialect(release: rejection.Release) -> rejection.Dialect {
+    rejection.Dialect { release, era: .Conway, protocol: 10 }
+}
+
+test "example 00285: units past 64 bits fail the fee in a block and their bound in the mempool" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let (c, p) = example("00285")?
+        let s = published(c, p)?
+        let _ = s.begin_pending(c.slot)?
+        let raw = std.enc.hex_decode_vec(c.tx)?
+        let tx = txenvelope.parse(blocks.CONWAY, .Required, raw.view_of())?
+        let .Some(refused) = local(mut s, tx)? else { fail Error.Fault { reason: "accepted" } }
+        let .Limits(.FeeTooSmall { fee, least }) = refused else { fail Error.Fault { reason: "another first rule" } }
+        std.test.assert_eq("minimum fee", "$fee $least", "347117 1065707143301102704")
+
+        // The other rules: the fee is the only one that fails, and the value is conserved.
+        let body = transaction.parse_body(blocks.CONWAY, tx.body)?
+        let wits = witnesses.parse(blocks.CONWAY, tx.witnesses)?
+        let faults = diagnose(.Node11_2, s, tx, body, wits, c.slot)?
+        assert faults.len() == 1 && faults[0] is .FeeTooSmall { .. }
+
+        // A node's mempool bounds the units before any rule of the ledger, and states that alone:
+        // the units are `[18446744073711551614, 18446744074509551614]` of the most allowed
+        // `[14000000, 10000000000]`.
+        let reply = std.enc.hex_decode_vec("8182018200830e821a00d59f801b00000002540be40082c2490100000000001e847ec24901000000002faf07fe")?
+        for release in [rejection.Release.Node10_1, .Node10_4, .Node10_5, .Node11_2] {
+            let got = encode(conway_dialect(release), s, tx, c.slot, refused)?
+            std.test.assert_eq("release $release", std.enc.hex_str(got.view_of()), std.enc.hex_str(reply.view_of()))
+        }
+    }
+}
+
+test "example 00381: the largest fee needs collateral past 64 bits and unbalances the value" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let (c, p) = example("00381")?
+        let s = published(c, p)?
+        let _ = s.begin_pending(c.slot)?
+        let raw = std.enc.hex_decode_vec(c.tx)?
+        let tx = txenvelope.parse(blocks.CONWAY, .Required, raw.view_of())?
+        let .Some(refused) = local(mut s, tx)? else { fail Error.Fault { reason: "accepted" } }
+        let .Limits(.InsufficientCollateral { inputs, returned, required }) = refused else {
+            fail Error.Fault { reason: "another first rule" }
+        }
+        // ceiling(150 * (2^64 - 1) / 100).
+        std.test.assert_eq("collateral", "$inputs $returned $required", "1000000 0 27670116110564327423")
+
+        // The collateral balance 1000000 and that requirement, then the value: 10000000 consumed
+        // and 9000000 + 18446744073709551615 produced. Node 10.1 lists them the other way round.
+        let collateral = "82018200830c1a000f4240c249017fffffffffffffff"
+        let value = "8201820083061a00989680c24901000000000089543f"
+        for release in [rejection.Release.Node10_1, .Node10_4, .Node10_5, .Node11_2] {
+            let listed = if release == .Node10_1 { "82$value$collateral" } else { "82$collateral$value" }
+            let got = encode(conway_dialect(release), s, tx, c.slot, refused)?
+            std.test.assert_eq("release $release", std.enc.hex_str(got.view_of()), listed)
+        }
+    }
+}

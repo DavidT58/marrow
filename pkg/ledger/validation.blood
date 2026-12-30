@@ -20,27 +20,62 @@ pub fn cost_models(kind: u8, p: updates.Params, conway: govstate.Params) -> inte
     models
 }
 
-priv fn stored_program(language: u8, version: u64, bytes: [u8], source: str) needs { plutus.Native } fails { Error } {
+/// Whether the ledger admits a Plutus program that a transaction stores. A program that this
+/// library cannot classify is a local fault, never proof that it is malformed.
+priv fn admitted(language: u8, version: u64, bytes: [u8], source: str) -> bool needs { plutus.Native } fails { Error } {
     let .Some(lang) = plutus.Language.from_tag(language.to_u32()) else {
         fail .Refused { rule: "script", detail: "unknown language $language" }
     }
     match plutus.well_formed(lang, version, bytes) {
-        .WellFormed => {},
-        .Malformed => fail .Refused { rule: "script", detail: "malformed $source program (V$language)" },
+        .WellFormed => true,
+        .Malformed => false,
         .Undecided => fail .Unsupported { feature: "cannot classify $source program (V$language, protocol $version)" },
     }
 }
 
-priv fn check_metadata(tx: txseq.Tx, body: transaction.Body, version: updates.Version)
+priv fn stored_program(language: u8, version: u64, bytes: [u8], source: str) needs { plutus.Native } fails { Error } {
+    if !admitted(language, version, bytes, source)? {
+        fail .Refused { rule: "script", detail: "malformed $source program (V$language)" }
+    }
+}
+
+/// The UTXOW rules on what a transaction stores: its auxiliary data, and the Plutus programs of
+/// that data and of the new outputs, the collateral return included. They read no ledger state
+/// and run before every rule that does, so that a local reply can state them beside any failure.
+priv fn check_stored(tx: txseq.Tx, body: transaction.Body, version: updates.Version, created: [outputs.Output])
     needs { headers.Native, plutus.Native } fails { Error, Predicate, headers.NativeFault, cbor.Error } {
-    let extra = auxiliary.validate(body.kind, version, tx.auxiliary, body.auxiliary_data_hash) catch {
+    let scripts: Vec<[u8; 28]> = []
+    for out in created {
+        if out.script is .Some(program) && program.language != 0
+            && !admitted(program.language, version.major, program.bytes, "reference")? {
+            scripts.push(integrity.script_hash(program.language, program.bytes)?)
+        }
+    }
+    let refusal: Option<auxiliary.Rejection> = .None
+    let data = try {
+        auxiliary.validate(body.kind, version, tx.auxiliary, body.auxiliary_data_hash)?
+    } catch {
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
         cbor.Error { at, fault } => fail cbor.Error { at, fault },
-        e => fail Predicate.Auxiliary(e),
+        e => {
+            refusal = .Some(e)
+            // The rule also reads the programs of data whose hash differs from the body's.
+            if e is .HashMismatch { .. } && tx.auxiliary is .Some(bytes) {
+                .Some(auxiliary.parse(body.kind, bytes)?)
+            } else { .None }
+        },
     }
-    if extra is .Some(data) {
-        for program in data.plutus_scripts { stored_program(program.language, version.major, program.bytes, "auxiliary")? }
+    let metadata = false
+    if data is .Some(found) {
+        for program in found.plutus_scripts {
+            if !admitted(program.language, version.major, program.bytes, "auxiliary")? {
+                metadata = true
+                break
+            }
+        }
     }
+    if !scripts.is_empty() || metadata { fail Predicate.MalformedPrograms { scripts, metadata } }
+    if refusal is .Some(e) { fail Predicate.Auxiliary(e) }
 }
 
 priv fn check_integrity(kind: u8, w: witnesses.Witnesses, plan: purposes.Plan, models: integrity.CostModels,
@@ -66,6 +101,13 @@ priv fn validate(s: State, tx: txseq.Tx, body: transaction.Body, slot: u64,
     needs { headers.Native, plutus.Native } fails { Error, Predicate, headers.NativeFault, cbor.Error } {
     let p = s.protocol.current
     let w = witnesses.parse(body.kind, tx.witnesses)?
+    // The new outputs from Alonzo on, the collateral return last.
+    let created = Vec.with_capacity<outputs.Output>(if body.kind >= blocks.ALONZO { body.outputs.len() + 1 } else { 0 })
+    if body.kind >= blocks.ALONZO {
+        for span in body.outputs { created.push(outputs.parse(body.kind, span.of(tx.body))?) }
+        if body.collateral_return is .Some(span) { created.push(outputs.parse(body.kind, span.of(tx.body))?) }
+    }
+    check_stored(tx, body, p.protocol_version, created)?
     let context = utxo.Context {
         slot, network: s.network, protocol_major: p.protocol_version.major,
         has_redeemers: !w.redeemers.is_empty(), phase2_valid: tx.phase2_valid,
@@ -77,7 +119,6 @@ priv fn validate(s: State, tx: txseq.Tx, body: transaction.Body, slot: u64,
     let used = limits.charge(mut meter, p, per_byte, signatures.id, tx, body, w, s.coins) catch {
         e => fail Predicate.Limits(e),
     }
-    check_metadata(tx, body, p.protocol_version)?
     let spent = Vec.with_capacity<outputs.Output>(body.inputs.len())
     let owners = Vec.with_capacity<authorise.Resolved>(body.inputs.len())
     for key in body.inputs {
@@ -109,17 +150,9 @@ priv fn validate(s: State, tx: txseq.Tx, body: transaction.Body, slot: u64,
         e => fail Predicate.Script(e),
     }
     if body.kind >= blocks.ALONZO {
-        let created = Vec.with_capacity<outputs.Output>(body.outputs.len() + 1)
-        for span in body.outputs { created.push(outputs.parse(body.kind, span.of(tx.body))?) }
-        if body.collateral_return is .Some(span) { created.push(outputs.parse(body.kind, span.of(tx.body))?) }
         let version = p.protocol_version.major
         if body.kind >= blocks.BABBAGE {
             for program in w.plutus_scripts { stored_program(program.language, version, program.bytes, "witness")? }
-            for out in created {
-                if out.script is .Some(program) && program.language != 0 {
-                    stored_program(program.language, version, program.bytes, "reference")?
-                }
-            }
         }
         let models = cost_models(body.kind, p, s.gov.params())
         check_integrity(body.kind, w, plan, models, body.script_data_hash, spent, refs, created)?

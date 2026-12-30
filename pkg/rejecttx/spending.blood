@@ -21,12 +21,6 @@ priv struct Made {
     priv returned: bool
 }
 
-// Amounts added up exactly: a sum past 64 bits is refused rather than rounded.
-priv struct Sum {
-    priv coin: u64
-    priv assets: Vec<outputs.Asset>
-}
-
 priv fn resolve(s: ledger.State, inputs: [transaction.Input]) -> Vec<Found> from { s } fails { Error } {
     let found: Vec<Found> = []
     for i in 0..inputs.len() {
@@ -146,12 +140,10 @@ priv fn check_outputs(s: ledger.State, kind: u8, made: [Made], mut faults: Vec<r
     if !attributes.is_empty() { faults.push(.BootstrapAttributesTooBig { outputs: attributes }) }
 }
 
-priv fn execution_units(wits: witnesses.Witnesses) -> fees.ExUnits fails { Error } {
-    let units = fees.ExUnits { memory: 0, steps: 0 }
-    for redeemer in wits.redeemers {
-        units.memory = add(units.memory, redeemer.memory)?
-        units.steps = add(units.steps, redeemer.steps)?
-    }
+// The exact sum, which can pass 64 bits.
+priv fn execution_units(wits: witnesses.Witnesses) -> fees.TotalUnits {
+    let units = fees.TotalUnits.ZERO
+    for redeemer in wits.redeemers { units.add(fees.ExUnits { memory: redeemer.memory, steps: redeemer.steps }) }
     units
 }
 
@@ -202,10 +194,10 @@ priv fn check_fee(
         ref_script_per_byte: price(s.gov.params().ref_script_fee),
     }
     let cost = fees.TxCost {
-        size: transaction_size(tx)?, ex_units: execution_units(wits)?, ref_script_bytes: script_bytes,
+        size: transaction_size(tx)?, ex_units: execution_units(wits), ref_script_bytes: script_bytes,
     }
     let least = fees.min_fee(kind, params, cost) catch { e => fail Error.Unsupported { reason: "fee: $e" } }
-    if body.fee < least { faults.push(.FeeTooSmall { least, fee: body.fee }) }
+    if !fees.fee_sufficient(body.fee, least) { faults.push(.FeeTooSmall { least, fee: body.fee }) }
 }
 
 // `feesOK` of a transaction with redeemers: the collateral that it puts up.
@@ -215,38 +207,49 @@ priv fn check_collateral(
 ) fails { Error } {
     let .Some(scripts) = s.protocol.current.scripts else { fail .Fault { reason: "no script parameters" } }
     let locked: Vec<rejection.Spent> = []
-    let paid = Sum.new()
+    let paid = rejection.Tally.new()
+    // The coins of distinct outputs of the state add up to at most its supply.
+    let paid_coin: u64 = 0
     for i in 0..collateral.len() {
         if stored_payment(collateral[i])? is .Script { .. } {
             locked.push(rejection.Spent { input: collateral[i].input, output: collateral[i].bytes.to_vec() })
         }
-        paid.add_value(collateral[i].output.value)?
+        paid.add_value(collateral[i].output.value)
+        paid_coin = add(paid_coin, collateral[i].output.value.coin)?
     }
     if !locked.is_empty() { faults.push(.ScriptCollateral { entries: locked }) }
-    let back = Sum.new()
+    let back = rejection.Tally.new()
+    let back_coin: u64 = 0
     let has_return = false
     for i in 0..made.len() {
         if made[i].returned {
-            back.add_value(made[i].output.value)?
+            back.add_value(made[i].output.value)
+            back_coin = made[i].output.value.coin
             has_return = true
         }
     }
-    let inputs = paid.value()?
-    let returned = back.value()?
-    let balance = signed(inputs.coin)? - signed(returned.coin)?
+    // The balance is a `DeltaCoin`: the return can pass the inputs.
+    let balance = if paid_coin >= back_coin {
+        signed(paid_coin - back_coin)?
+    } else {
+        0 - signed(back_coin - paid_coin)?
+    }
     let percent = scripts.collateral_percentage.to_u64()
-    if !fees.collateral_sufficient(inputs.coin, returned.coin, body.fee, percent) {
+    if !fees.collateral_sufficient(paid_coin, back_coin, body.fee, percent) {
         let required = fees.required_collateral(body.fee, percent) catch {
             e => fail Error.Unsupported { reason: "required collateral: $e" },
         }
         faults.push(.InsufficientCollateral { balance, required })
     }
-    if body.total_collateral is .Some(stated) && signed(stated)? != balance {
+    // A stated total is unsigned, so no negative balance equals it.
+    if body.total_collateral is .Some(stated) && (balance < 0 || balance.to_u64() != stated) {
         faults.push(.TotalCollateral { balance, stated })
     }
     if collateral.is_empty() { faults.push(.NoCollateralInputs) }
     // The return must take back every asset. The reference states the return when only it holds
     // assets, and the inputs otherwise.
+    let inputs = paid.total()
+    let returned = back.total()
     if inputs.assets != returned.assets {
         let balance = if has_return && inputs.assets.is_empty() { move returned } else { move inputs }
         faults.push(.CollateralAssets { balance })
@@ -260,29 +263,27 @@ priv fn check_value(
     made: [Made], certs: [certificates.Entry], withdrawals: [staking.Withdrawal], proposals: u64, slot: u64,
     mut faults: Vec<rejection.Fault>,
 ) fails { Error } {
-    let amounts = s.stake.amounts(certs, withdrawals, stake_env(s, slot)) catch {
+    // The withdrawals are summed below: their stated amounts can add up past 64 bits.
+    let amounts = s.stake.amounts(certs, [], stake_env(s, slot)) catch {
         e => fail Error.Unsupported { reason: "certificate amounts: $e" },
     }
-    let deposits = s.gov.params().action_deposit.checked_mul(proposals) catch {
-        std.Overflow => fail Error.Unsupported { reason: "proposal deposits pass 64 bits" },
-    }
-    let consumed = Sum.new()
-    let produced = Sum.new()
-    for i in 0..spend.len() { consumed.add_value(spend[i].output.value)? }
+    let consumed = rejection.Tally.new()
+    let produced = rejection.Tally.new()
+    for i in 0..spend.len() { consumed.add_value(spend[i].output.value) }
     // `amounts` counts the DRep refunds that the certificates state, as node 11 does.
     let refunds = if release == .Node11_2 { amounts.refunds } else {
         let (stated, counted) = drep_refunds(s, certs)?
         add(amounts.refunds - stated, counted)?
     }
-    consumed.add_coin(refunds)?
-    consumed.add_coin(amounts.withdrawn)?
+    consumed.add_coin(refunds)
+    for i in 0..withdrawals.len() { consumed.add_coin(withdrawals[i].amount) }
     for i in 0..made.len() {
-        if !made[i].returned { produced.add_value(made[i].output.value)? }
+        if !made[i].returned { produced.add_value(made[i].output.value) }
     }
-    produced.add_coin(body.fee)?
-    produced.add_coin(amounts.deposits)?
-    produced.add_coin(deposits)?
-    produced.add_coin(body.donation ?? 0)?
+    produced.add_coin(body.fee)
+    produced.add_coin(amounts.deposits)
+    for _ in 0..proposals { produced.add_coin(s.gov.params().action_deposit) }
+    produced.add_coin(body.donation ?? 0)
     if body.mint is .Some(span) {
         let mint = outputs.parse_mint(body.kind, span.of(raw)) catch {
             e => fail Error.Malformed { reason: "mint: $e" },
@@ -295,8 +296,8 @@ priv fn check_value(
             }
         }
     }
-    let consumed = consumed.value()?
-    let produced = produced.value()?
+    let consumed = consumed.total()
+    let produced = produced.total()
     if consumed != produced { faults.push(.ValueNotConserved { consumed, produced }) }
 }
 
@@ -311,36 +312,6 @@ priv fn stake_env(s: ledger.State, slot: u64) -> staking.Env {
         drep_deposit: s.gov.params().drep_deposit, min_pool_cost: pp.min_pool_cost, e_max: pp.e_max.to_u64(),
         reserves: pots.reserves, treasury: pots.treasury,
     }
-}
-
-priv fn Sum.new() -> Sum { Sum { coin: 0, assets: [] } }
-
-priv fn Sum.add_coin(mut sum: Sum, amount: u64) fails { Error } { sum.coin = add(sum.coin, amount)? }
-
-priv fn Sum.add_asset(mut sum: Sum, id: outputs.AssetId, quantity: u64) {
-    sum.assets.push(outputs.Asset { id, quantity })
-}
-
-priv fn Sum.add_value(mut sum: Sum, value: outputs.Value) fails { Error } {
-    sum.add_coin(value.coin)?
-    for i in 0..value.assets.len() { sum.add_asset(value.assets[i].id, value.assets[i].quantity) }
-}
-
-// The total in the order of `outputs.Value`: each asset once, in `AssetId` order.
-priv fn Sum.value(mut sum: Sum) -> outputs.Value fails { Error } {
-    sum.assets.sort_by { a, b => a.id.cmp(b.id) }
-    let assets: Vec<outputs.Asset> = []
-    for i in 0..sum.assets.len() {
-        let id = sum.assets[i].id
-        let quantity = sum.assets[i].quantity
-        if assets.len() > 0 && assets[assets.len() - 1].id == id {
-            let last = assets.len() - 1
-            assets[last].quantity = add(assets[last].quantity, quantity)?
-        } else {
-            assets.push(outputs.Asset { id, quantity })
-        }
-    }
-    outputs.Value { coin: sum.coin, assets }
 }
 
 priv fn add(a: u64, b: u64) -> u64 fails { Error } {

@@ -403,6 +403,7 @@ class Withdrawals(api_pools.Pools):
             return {"tx_slot": tx["slot"], "block_time": self.block_time(tx["slot"]),
                     "block_height": tx["height"]}
 
+        route("/network", self.network(view))
         paid = self.paid_known(epoch)
         if not paid:
             self.missing(f"epoch {epoch}", "rewards are not compared: an earlier epoch has no "

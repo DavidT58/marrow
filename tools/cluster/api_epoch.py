@@ -684,6 +684,16 @@ class ApiEpoch(vote_cycle.Lifecycle):
     def block_time(self, slot):
         return (self.start * 1000 + slot * round(self.slot * 1000)) // 1000
 
+    @staticmethod
+    def network(view):
+        pots = view["gov"]["accountState"]
+        return {
+            "supply": {"max": str(view["supply"]), "total": str(view["supply"] - pots["reserves"]),
+                       "circulating": str(view["circulating"]), "locked": "0",
+                       "treasury": str(pots["treasury"]), "reserves": str(pots["reserves"])},
+            "stake": {"live": str(sum(view["live"][key] for key in view["delegations"])),
+                      "active": str(view["leader_stake"])}}
+
     def expected_routes(self, view):
         """A GET of each route with what the stock ledger and chain answer at the point."""
         gov, epoch, live = view["gov"], view["epoch"], view["live"]
@@ -835,13 +845,7 @@ class ApiEpoch(vote_cycle.Lifecycle):
             route(f"/governance/committee/{hot}/votes?count=100",
                   [row for row in seats if row["voter_hot_id"] == hot])
 
-        pots = gov["accountState"]
-        route("/network", {
-            "supply": {"max": str(view["supply"]), "total": str(view["supply"] - pots["reserves"]),
-                       "circulating": str(view["circulating"]), "locked": "0",
-                       "treasury": str(pots["treasury"]), "reserves": str(pots["reserves"])},
-            "stake": {"live": str(sum(live[key] for key in view["delegations"])),
-                      "active": str(view["leader_stake"])}})
+        route("/network", self.network(view))
         for index in range(1, genesis11.POOLS + 1):
             pool = self.hash(f"pool{index}")
             name = identifier("spo", pool)

@@ -701,6 +701,16 @@ class Payments(clients_flow.Flow):
         self.holdings("after the funding", ["wallet"], {f"{tx['id']}#{i}" for i in range(3)})
         return tx
 
+    def circulating(self, label):
+        # No reward payments yet. Fees leave the circulating supply at
+        # inclusion, not when the mempool reserves the two inputs.
+        coins = sum(units["lovelace"] for _, units in self.stock_utxo("--whole-utxo").values())
+        status, body = blockfrost("/network")
+        self.check(f"{label}: /network gives the committed circulating supply on its first read",
+                   status == 200 and shaped(lambda: body["supply"]["circulating"] == str(coins)),
+                   [status, body, coins])
+        return coins
+
     def payments(self, fund):
         wallet, receiver, other = (self.addresses[n] for n in ("wallet", "receiver", "other"))
         first_input, second_input, collateral = (f"{fund['id']}#{i}" for i in range(3))
@@ -757,6 +767,7 @@ class Payments(clients_flow.Flow):
                              and (reply.get("result") or {}).get("acquired") == "mempool", reply)
                 self.verify(session, "after the Blockfrost submission", [first, second])
                 self.blockfrost_mempool("after the Blockfrost submission", [first, second])
+                before = self.circulating("two payments pending")
                 self.refuse("duplicate of the pending blockfrost-payment", second)
                 self.snapshot(session)
                 self.verify(session, "after the refusals of the Blockfrost payment", [first, second])
@@ -796,6 +807,10 @@ class Payments(clients_flow.Flow):
                        self.current("/mempool") == (200, [])
                        and all(self.current(f"/mempool/{tx['id']}")[0] == 404
                                for tx in (first, second)))
+            after = self.circulating("both payments included")
+            self.check("only the payment fees left circulation",
+                       before - after == sum(body_of(tx["cbor"])[2] for tx in (first, second)),
+                       [before, after])
             self.spent_unresolved(first, first_input, collateral)
             self.given_units(f"the included {first['name']} with its spent output given", first,
                              {first_input: inputs[first_input]})

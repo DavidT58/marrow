@@ -231,7 +231,7 @@ priv fn record_tx(db: store.Store, chain: ChainRow, tx: TxRow, height: u64, epoc
     let body = body_of(certificate_bytes.view_of(), withdrawal_bytes.view_of())
     let block = block_of(height, tx.slot, epoch, tx.era, hash32_of(tx.txid)?)
     let key_deposit = env_of(chain, epoch, tx.slot, tx.era).key_deposit
-    record(db, block, 0, body.view_of(), key_deposit, mut batch)?
+    let _ = record(db, block, 0, body.view_of(), key_deposit, mut batch)?
 }
 
 // What `project` writes for the accounts and pools that a change of the ledger touched.
@@ -487,7 +487,7 @@ test "a boundary pays the accounts registered before it, refunds a retired pool 
         field.bytes(reward_account.bytes())
         field.u64(116)
         let withdrawal = bfrows.Batch.new()
-        record(db, block_of(5, 600, 6, 6, [8; 32]), 0, body_of([], field.view_of()).view_of(), 0, mut withdrawal)?
+        assert record(db, block_of(5, 600, 6, 6, [8; 32]), 0, body_of([], field.view_of()).view_of(), 0, mut withdrawal)? == 116
         touched(s, undo_withdrawal, mut withdrawal)
         commit(mut db, move withdrawal)?
         let after = ask(db, time, account)?
@@ -500,6 +500,131 @@ test "a boundary pays the accounts registered before it, refunds a retired pool 
         assert before.contains("\"rewards_sum\":\"116\",\"withdrawals_sum\":\"0\"")
         assert before.contains("\"withdrawable_amount\":\"116\"")
         assert ask(db, time, "$account/withdrawals")? == "[]"
+    }
+}
+
+// The update of one epoch: the leader and member rewards of `account`, between one member reward
+// of the credential before it and one leader reward of the one after it.
+priv fn owed(before: address.Credential, account: address.Credential, after: address.Credential, leaders: u64,
+    members: u64) -> Vec<rewards.Reward> {
+    let list: Vec<rewards.Reward> = [reward(before, .Member, [1; 28], 1)]
+    for n in 0..leaders { list.push(reward(account, .Leader, [1; 28], 100 + n)) }
+    for n in 0..members { list.push(reward(account, .Member, [1; 28], 200 + n)) }
+    list.push(reward(after, .Leader, [1; 28], 2))
+    list
+}
+
+// Keeps the update in one block and pays it in the next, at the boundary two epochs after `epoch`.
+priv fn paid(mut db: store.Store, epoch: u64, move list: Vec<rewards.Reward>)
+    needs { store.Native } fails { store.Error, apitypes.Error } {
+    let kept = bfrows.Batch.new()
+    keep_pending(db, pending(move list), mut kept)?
+    commit(mut db, move kept)?
+    let boundary = bfrows.Batch.new()
+    pay(db, epoch + 2, mut boundary)?
+    commit(mut db, move boundary)?
+}
+
+// Retires `pools` pools and refunds their deposits to `account` at the boundary into `epoch`.
+priv fn refunded(mut db: store.Store, epoch: u64, account: address.Credential, pools: u64)
+    needs { store.Native } fails { store.Error, apitypes.Error } {
+    let due = bfrows.Batch.new()
+    for n in 0..pools {
+        let id: [u8; 28] = [0; 28]
+        id[26] = (n >> 8).to_u8()
+        id[27] = (n & 0xff).to_u8()
+        due.put(bfrows.key(RETIRING, id), retiring_row(epoch, 10_000 + n, account))
+    }
+    commit(mut db, move due)?
+    let boundary = bfrows.Batch.new()
+    pay(db, epoch, mut boundary)?
+    commit(mut db, move boundary)?
+}
+
+// The rows of one epoch of the account as (epoch, kind, number, amount).
+priv fn epoch_rows(epoch: u64, leaders: u64, members: u64, refunds: u64) -> Vec<(u64, u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64, u64)> = []
+    for n in 0..leaders { out.push((epoch, LEADER, n, 100 + n)) }
+    for n in 0..members { out.push((epoch, MEMBER, n, 200 + n)) }
+    for n in 0..refunds { out.push((epoch, REFUND, n, 10_000 + n)) }
+    out
+}
+
+// Checks every page of some sizes, past the end too, against the rows of each epoch, given the
+// oldest first.
+priv fn check_pages(db: store.Store, account: address.Credential, epochs: Vec<Vec<(u64, u64, u64, u64)>>)
+    needs { store.Native } fails { apitypes.Error } {
+    for descending in [false, true] {
+        let all: Vec<(u64, u64, u64, u64)> = []
+        for i in 0..epochs.len() {
+            let at = if descending { epochs.len() - 1 - i } else { i }
+            for row in 0..epochs[at].len() { all.push(epochs[at][row]) }
+        }
+        for count in [1u64, 7, 100] {
+            for number in 1..=all.len() / count + 2 {
+                let page = apitypes.Page { number, count, descending }
+                let found: Vec<(u64, u64, u64, u64)> = []
+                for entry in reward_rows(db, credential_key(account), page)? {
+                    let at = bfrows.locate(entry.key.view_of())?
+                    let (amount, _) = read_pool_row(entry.value.view_of())?
+                    found.push((at.height, at.tx, at.index, amount))
+                }
+                let start = std.num.min((number - 1) * count, all.len())
+                assert found == all[start..std.num.min(start + count, all.len())].to_vec()
+            }
+        }
+    }
+}
+
+test "reward pages keep the order of each epoch at any offset, over thousands of refunds and a rollback" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfaccounts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        // The rows of the two neighbors sort right before and right after those of the account.
+        let hash: [u8; 28] = [0x22; 28]
+        let account: address.Credential = .Key(hash)
+        hash[27] = 0x21
+        let before: address.Credential = .Key(hash)
+        hash[27] = 0x23
+        let after: address.Credential = .Key(hash)
+        let start = bfrows.Batch.new()
+        for credential in [before, account, after] {
+            start.put(bfrows.key(ACCOUNT, credential_key(credential)), account_row(Account { balance: 0, pool: .None, drep: .None }))
+        }
+        commit(mut db, move start)?
+
+        // Sparse epochs with each kind alone and together, and epoch 30 with 2,000 refunds too.
+        paid(mut db, 2, owed(before, account, after, 2, 1))?
+        paid(mut db, 3, owed(before, account, after, 0, 1))?
+        paid(mut db, 7, owed(before, account, after, 1, 0))?
+        refunded(mut db, 30, account, 2000)?
+        let refunds = db.height()
+        paid(mut db, 30, owed(before, account, after, 3, 2))?
+        paid(mut db, 31, owed(before, account, after, 0, 1))?
+        refunded(mut db, 40, account, 2)?
+        check_pages(db, account, [
+            epoch_rows(2, 2, 1, 0), epoch_rows(3, 0, 1, 0), epoch_rows(7, 1, 0, 0), epoch_rows(30, 3, 2, 2000),
+            epoch_rows(31, 0, 1, 0), epoch_rows(40, 0, 0, 2),
+        ])?
+        check_pages(db, before, [
+            [(2, MEMBER, 0, 1)], [(3, MEMBER, 0, 1)], [(7, MEMBER, 0, 1)], [(30, MEMBER, 0, 1)], [(31, MEMBER, 0, 1)],
+        ])?
+        check_pages(db, after, [
+            [(2, LEADER, 0, 2)], [(3, LEADER, 0, 2)], [(7, LEADER, 0, 2)], [(30, LEADER, 0, 2)], [(31, LEADER, 0, 2)],
+        ])?
+        check_pages(db, .Key([0x44; 28]), [])?
+
+        // Back to the refunds, where epoch 30 has only them again, then other rewards for it.
+        let _ = db.commit(db.tip().point, db.point_at(refunds)? ?? .Origin, [])?
+        check_pages(db, account, [
+            epoch_rows(2, 2, 1, 0), epoch_rows(3, 0, 1, 0), epoch_rows(7, 1, 0, 0), epoch_rows(30, 0, 0, 2000),
+        ])?
+        paid(mut db, 30, owed(before, account, after, 1, 3))?
+        check_pages(db, account, [
+            epoch_rows(2, 2, 1, 0), epoch_rows(3, 0, 1, 0), epoch_rows(7, 1, 0, 0), epoch_rows(30, 1, 3, 2000),
+        ])?
     }
 }
 
@@ -556,7 +681,11 @@ test "only valid transactions change accounts, with instantaneous rewards and a 
         raw.u64(0)
         raw.array(2)
         raw.raw(body_of(certs.view_of(), []).view_of())
-        raw.raw(body_of(failed.view_of(), []).view_of())
+        let ignored = cbor.Encoder.new()
+        ignored.map(1)
+        ignored.bytes(address.RewardAddress { network: .Testnet, credential: .Key(held) }.bytes())
+        ignored.u64(116)
+        raw.raw(body_of(failed.view_of(), ignored.view_of()).view_of())
         raw.array(0)
         raw.map(0)
         raw.array(1)
@@ -580,7 +709,7 @@ test "only valid transactions change accounts, with instantaneous rewards and a 
         let undo = staking.Undo.new()
         let _ = s.apply(entries.view_of(), [], 0, env, mut undo)?
         let batch = bfrows.Batch.new()
-        transactions(db, block, raw.view_of(), env.key_deposit, mut batch)?
+        assert transactions(db, block, raw.view_of(), env.key_deposit, mut batch)? == 0
         touched(s, undo, mut batch)
         commit(mut db, move batch)?
 
@@ -633,7 +762,7 @@ test "only valid transactions change accounts, with instantaneous rewards and a 
         }
         conway.certificate(registration, 0, 0, later, mut voted)?
         let vote_batch = bfrows.Batch.new()
-        record(db, block_of(3, 1000, 3, 7, [3; 32]), 0, body_of(vote.view_of(), []).view_of(), 2_000_000, mut vote_batch)?
+        let _ = record(db, block_of(3, 1000, 3, 7, [3; 32]), 0, body_of(vote.view_of(), []).view_of(), 2_000_000, mut vote_batch)?
         touched(conway, voted, mut vote_batch)
         commit(mut db, move vote_batch)?
         let voting = ask(db, time, stake_path(.Key(voter))?)?
@@ -683,7 +812,7 @@ test "the first real Prime testnet blocks give the genesis accounts their stake"
                 epoch_slot: at.slot_in_epoch, kind: header.kind, pool: .None, effects: [],
             }
             let batch = bfrows.Batch.new()
-            project(db, block, raw.view_of(), state, change, mut batch)?
+            assert project(db, block, raw.view_of(), state, change, mut batch)? == 0
             let tip = db.tip().point
             let stored = store.Block {
                 slot: header.slot, number: header.number, hash: change.hash, parent: header.previous ?? [0; 32],

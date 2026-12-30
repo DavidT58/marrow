@@ -14,8 +14,8 @@ priv struct Context {
     genesis_json: str
     // Start the private ledger only for a gap, not on an ordinary live commit.
     source: Option<bfreplay.Source> = .None
-    supply: Option<(wire.Tip, str)> = .None
-    need_supply: bool = false
+    selected: Option<(wire.Tip, bfnetwork.Supply)> = .None
+    supply: Option<str> = .None
 }
 
 pub fn open(enabled: bool, database: str, identity: store.Identity, launch: genesis.Launch, version: str)
@@ -61,6 +61,7 @@ pub fn Service.advance(mut s: Service, db: store.Store, history: chainstore.Hist
     match result {
         .Rebuild => {
             s.data.source = .None
+            s.data.selected = .None
             s.data.supply = .None
             let fresh = index.rebuild()?
             close_index(std.mem.replace(mut s.index, .Some(fresh)))
@@ -83,41 +84,63 @@ priv fn step(mut index: bfhistory.Index, mut data: Context, db: store.Store, his
         .Diverged => return .Rebuild,
         .Waiting => return .Continue { busy: false },
         .Current => {
-            if !data.need_supply || !live.has_pending() { return .Continue { busy: false } }
-            // A transaction can leave a speculative epoch tick in `live`.
-            // Reconstruct the selected ledger before serving the supply.
-            let tip = db.tip()
-            if db.height() == 0 { return .Continue { busy: false } }
-            let source = if data.source.take() is .Some(held) { move held } else { bfreplay.Source.new(launch, profile, seed)? }
-            let ready = source.prepare(db, db.height(), tip.point)?
-            if ready { data.need_supply = false }
-            data.source = .Some(move source)
-            return .Continue { busy: !ready }
+            // Includes a warm open and a pure rewind. Capture before admission.
+            remember(mut data, db, live, .None)?
+            return .Continue { busy: false }
         },
         .Block(next) => next,
     }
     let point = wire.Point.At { slot: job.slot, hash: job.hash }
     let batch = bfrows.Batch.new()
-    if job.height == live.height && live.point().point == point && !live.has_pending() &&
+    let withdrawn = if job.height == live.height && live.point().point == point && !live.has_pending() &&
         history.change(job.height) is .Some(change) {
         let raw = job.block(db)?
         build(index.store(), job, raw.view_of(), live, change, launch, mut batch)?
     } else {
         let source = if data.source.take() is .Some(held) { move held } else { bfreplay.Source.new(launch, profile, seed)? }
         let ready = source.prepare(db, job.height, point)?
-        if ready {
-            let .Some(change) = source.change() else { fail .Internal { reason: "missing projection journal" } }
-            build(index.store(), job, source.block(), source.state(), change, launch, mut batch)?
+        if !ready {
+            data.source = .Some(move source)
+            return .Continue { busy: true }
         }
+        let .Some(change) = source.change() else { fail .Internal { reason: "missing projection journal" } }
+        let amount = build(index.store(), job, source.block(), source.state(), change, launch, mut batch)?
         data.source = .Some(move source)
-        if !ready { return .Continue { busy: true } }
+        amount
     }
+    let parent = index.store().tip()
     let applied = index.apply(db, job, batch.finish())?
-    .Continue { busy: !applied || !index.current(db) }
+    if !applied || !index.current(db) { return .Continue { busy: true } }
+    let update: Option<(bfnetwork.Supply, u64)> =
+        if withdrawn is .Some(amount) && data.selected is .Some((at, prior)) && at == parent {
+            .Some((prior, amount))
+        } else { .None }
+    remember(mut data, db, live, update)?
+    .Continue { busy: false }
+}
+
+// A fully indexed tip is seen before mempool admission or with a private
+// replay at that point. A read of /network must not start another replay.
+priv fn remember(mut data: Context, db: store.Store, live: ledger.State, update: Option<(bfnetwork.Supply, u64)>)
+    fails { apitypes.Error } {
+    let tip = db.tip()
+    if data.selected is .Some((at, _)) && at == tip { return }
+    let selected = if !live.has_pending() && live.point() == tip {
+        totals(live, update)?
+    } else if data.source is .Some(source) && source.current(db) {
+        totals(source.state(), update)?
+    } else { return }
+    data.selected = .Some((tip, selected))
+    data.supply = .None
+}
+
+priv fn totals(state: ledger.State, update: Option<(bfnetwork.Supply, u64)>) -> bfnetwork.Supply fails { apitypes.Error } {
+    bfnetwork.supply(state.max_supply, state.coins.total(), state.stake, state.account, update)?
 }
 
 priv fn build(history: store.Store, job: bfhistory.Job, raw: [u8], state: ledger.State, change: ledger.Change,
-    launch: genesis.Launch, mut batch: bfrows.Batch) needs { store.Native, headers.Native } fails { apitypes.Error } {
+    launch: genesis.Launch, mut batch: bfrows.Batch) -> Option<u64>
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
     let expected = wire.Point.At { slot: job.slot, hash: job.hash }
     if state.height != job.height || change.hash != job.hash || state.point().point != expected {
         fail .Internal { reason: "history journal does not match its block" }
@@ -153,6 +176,7 @@ priv fn build(history: store.Store, job: bfhistory.Job, raw: [u8], state: ledger
     bfassets.project(history, block, raw, mut batch)?
     bfmetadata.project(history, block, raw, mut batch)?
     bfepochs.project(history, block, raw, state, change, mut batch)?
-    bfaccounts.project(history, block, raw, state, change, mut batch)?
+    let withdrawn = bfaccounts.project(history, block, raw, state, change, mut batch)?
     bfgov.project(history, block, raw, state, change, mut batch)?
+    if job.height == 1 || change.epoch_changed() { .None } else { .Some(withdrawn) }
 }

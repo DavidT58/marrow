@@ -2,6 +2,10 @@
 to the frozen prefix that a candidate on another host is checked against."""
 
 import hashlib
+import heapq
+import struct
+import tempfile
+from pathlib import Path
 
 import minicbor
 import n2c
@@ -19,6 +23,8 @@ CORE = ("chain point", "block number", "ledger tip", "epoch", "protocol paramete
 STRICT = CORE + ("chain dep state",)
 PIPELINE = 100  # ChainSync requests in flight
 ERAS = ("Byron", "Byron", "Shelley", "Allegra", "Mary", "Alonzo", "Babbage", "Conway")
+# Bytes of canonical UTxO rows held in memory before they go, sorted, to a temporary run.
+RUN_BYTES = 32 << 20
 
 
 def transactions(block):
@@ -140,28 +146,121 @@ def connect(path, magic, version, at):
     return client
 
 
-def output_commitment(answer):
-    """GetUTxOWhole can exceed the private link's entire manifest limit. Retain
-    both the exact encoding and the canonical result as digests, not the map.
-    The canonical digest is the same one reported by tools/state/utxo.py."""
-    if answer[:1] != b"\x81":
+class Reply(utxo.Cbor):
+    """A LocalStateQuery message while it arrives: utxo.Cbor that reads the next mux segment
+    when it needs more bytes. It reads into the client's buffer of the mini-protocol, so the
+    bytes after the message stay there for the next one."""
+
+    def __init__(self, client):
+        self.client, self.at = client, 0
+        self.data = client.received[n2c.STATE_QUERY]
+
+    def need(self, size):
+        while len(self.data) - self.at < size:
+            _, number, length = struct.unpack(">IHH", self.client.exactly(8))
+            if number != 0x8000 | n2c.STATE_QUERY:
+                raise n2c.Bad(f"mux segment of protocol {number:#x} in a LocalStateQuery reply")
+            self.data += self.client.exactly(length)
+
+    def take(self, size):
+        self.need(size)
+        return super().take(size)
+
+    def brk(self):
+        self.need(1)
+        return super().brk()
+
+    def consume(self):
+        """The bytes read since the last call; they leave the buffer."""
+        read = self.data[:self.at]
+        del self.data[:self.at]
+        self.at = 0
+        return read
+
+
+def row_order(line):
+    """The order of utxo.ordered for a canonical row: the txid, then the index as a number."""
+    return line[:64], int(line[65:line.index(b"\t", 65)])
+
+
+class Rows:
+    """The canonical rows of a UTxO set, added in any order: their count and the digest that
+    utxo.summary gives for them. Memory holds about RUN_BYTES of rows; a larger set goes
+    through sorted runs in unnamed temporary files in `scratch`."""
+
+    def __init__(self, scratch):
+        self.scratch, self.runs, self.batch, self.size, self.count = scratch, [], [], 0, 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        for run in self.runs:
+            run.close()
+
+    def add(self, line):
+        self.batch.append(line)
+        self.size += len(line)
+        self.count += 1
+        if self.size >= RUN_BYTES:
+            self.batch.sort(key=row_order)
+            run = tempfile.TemporaryFile(dir=self.scratch)
+            self.runs.append(run)
+            run.writelines(self.batch)
+            run.seek(0)
+            self.batch, self.size = [], 0
+
+    def digest(self):
+        """BLAKE2b-256 of the rows in order; an output that appears twice is an error."""
+        self.batch.sort(key=row_order)
+        digest, previous = hashlib.blake2b(digest_size=32), None
+        for line in heapq.merge(*self.runs, self.batch, key=row_order):
+            if (key := row_order(line)) == previous:
+                raise n2c.Bad(f"{key[0].decode()}#{key[1]} appears twice")
+            previous = key
+            digest.update(line)
+        return digest.hexdigest()
+
+
+def output_commitment(client, request, scratch):
+    """GetUTxOWhole can exceed the private link's entire manifest limit, and on a large chain
+    the memory of this process. Read its result [map] while it arrives, one output at a time,
+    and retain both the exact encoding and the canonical result as digests, not the map. The
+    node may send the map in any order. The canonical digest is the one that
+    tools/state/utxo.py summary reports."""
+    client.send(n2c.STATE_QUERY, [3, request])
+    reply = Reply(client)
+    if reply.take(2) != b"\x82\x04":  # MsgResult [4, result]
+        raise n2c.Bad(f"LocalStateQuery answered {reply.data[:64].hex()}")
+    reply.consume()  # the MsgResult head is no part of the result
+    if reply.take(1) != b"\x81":
         raise n2c.Bad("the UTxO query did not return a result in the measured era")
-    rows = utxo.from_cbor(memoryview(answer)[1:])
-    digest = hashlib.blake2b(digest_size=32)
-    for row in rows:
-        digest.update(f"{utxo.row_line(row)}\n".encode())
-    return {"outputs": len(rows), "rows_blake2b256": digest.hexdigest(),
-            "wire_sha256": hashlib.sha256(answer).hexdigest()}
+    major, count = reply.head()
+    if major != 5:
+        raise n2c.Bad(f"CBOR major type {major}, expected 5")
+    wire = hashlib.sha256()
+    with Rows(scratch) as rows:
+        while rows.count < count if count is not None else not reply.brk():
+            key, output = reply.raw(), reply.raw()
+            txid, index = utxo.array(key, 2)
+            row = (utxo.bytestring(txid, 32).hex(), utxo.uint(index, 0xFFFF),
+                   *utxo.tx_out(output))
+            rows.add(f"{utxo.row_line(row)}\n".encode())
+            wire.update(reply.consume())
+        wire.update(reply.consume())
+        return {"outputs": rows.count, "rows_blake2b256": rows.digest(),
+                "wire_sha256": wire.hexdigest()}
 
 
 def ask(path, magic, version, requests, at=None):
-    """{name: answer bytes, UTxO commitment, or the reason why there is no result}."""
+    """{name: answer bytes, UTxO commitment, or the reason why there is no result}. A large
+    UTxO set is sorted next to the node's socket, in the run folder."""
     answers, client = {}, None
     for name, request in requests.items():
         try:
             client = client or connect(path, magic, version, at)
             if name == "UTxO":
-                answers[name] = output_commitment(client.query(request))
+                answers[name] = output_commitment(client, request, Path(path).parent)
             else:
                 answers[name] = client.query(request)
         except (OSError, n2c.Bad) as error:

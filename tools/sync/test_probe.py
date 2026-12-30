@@ -3,7 +3,9 @@ python3 -m unittest discover -s tools/sync"""
 
 import contextlib
 import hashlib
+import itertools
 import json
+import random
 import socket
 import socketserver
 import struct
@@ -12,6 +14,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(TOOLS / name) for name in ("sync", "reference", "state", "clients")]
@@ -20,6 +23,7 @@ import minicbor  # noqa: E402
 import n2c  # noqa: E402
 import probe  # noqa: E402
 import reference  # noqa: E402
+import utxo  # noqa: E402
 
 MAGIC = 42
 # Chunks sampled at both ends around a gap, whole at the limit, and a short final one.
@@ -130,12 +134,117 @@ class Candidate(socketserver.ThreadingTCPServer):
                 b"\x81\x05"]
 
 
+class LocalSession(socketserver.StreamRequestHandler):
+    """One node-to-client connection to a LocalNode."""
+
+    timeout = 10  # a harness that waits for bytes that never come must fail, not hang
+
+    def handle(self):
+        with contextlib.suppress(OSError):  # the harness hangs up on a fault
+            self.serve()
+
+    def serve(self):
+        while header := self.rfile.read(8):
+            _, protocol, length = struct.unpack(">IHH", header)
+            message = n2c.decode(self.rfile.read(length))
+            if protocol == n2c.HANDSHAKE:
+                [version] = message[1]
+                self.reply(protocol, n2c.encode([1, version, [MAGIC, False]]))
+            elif message == [8]:  # MsgAcquire of the tip
+                self.reply(protocol, n2c.encode([1]))
+            else:  # MsgQuery
+                self.reply(protocol, self.server.replies[n2c.encode(message[1])])
+                if self.server.hang_up:
+                    return self.request.shutdown(socket.SHUT_WR)  # then the end of input
+
+    def reply(self, protocol, data):
+        size, piece = self.server.segment, self.server.piece
+        frames = b"".join(struct.pack(">IHH", 0, 0x8000 | protocol, len(part)) + part
+                          for part in (data[at:at + size] for at in range(0, len(data), size)))
+        for at in range(0, len(frames), piece):
+            self.wfile.write(frames[at:at + piece])
+
+
+class LocalNode(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """A node-to-client server that answers each query with its message in `replies`, keyed
+    by the encoded request, in mux segments of `segment` bytes written in pieces of `piece`
+    bytes. hang_up closes the connection after a reply."""
+
+    daemon_threads = True
+
+    def __init__(self, path, replies, segment=65535, piece=65536, hang_up=False):
+        super().__init__(str(path), LocalSession)
+        self.replies, self.segment, self.piece, self.hang_up = replies, segment, piece, hang_up
+        threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
+
+    def __exit__(self, *_):
+        self.shutdown()
+        self.server_close()
+
+
+def ask(replies, **node):
+    """probe.ask of the queries named in `replies` against a LocalNode that sends them."""
+    queries = probe.queries("Conway", True)
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "node.socket"
+        served = {n2c.encode(queries[name]): reply for name, reply in replies.items()}
+        with LocalNode(path, served, **node):
+            return probe.ask(path, MAGIC, 20, {name: queries[name] for name in replies})
+
+
+ONE, TWO = bytes(range(32)), bytes([0xF0]) * 32
+EPOCH = n2c.encode([[7]])
+
+
+def output_key(txid, index):
+    """[txid, index]; `index` is CBOR, so that a test can write it in a longer form."""
+    return b"\x82" + n2c.encode(txid) + index
+
+
+def embedded(data):
+    return b"\xd8\x18" + n2c.encode(data)  # tag 24, CBOR inside a byte string
+
+
+def ledger_outputs():
+    """(key, output) of a UTxO map in the ledger's order, in the encodings that nodes write:
+    array and map outputs, datum hashes, inline datums, reference scripts, indefinite
+    lengths, chunked byte strings, and indexes that sort by number, not by their digits."""
+    address, policy = b"\x61" + bytes(28), bytes([7]) * 28
+    outputs = [
+        n2c.encode([address, 4]),
+        n2c.encode([address, [5, {policy: {b"": 1, b"n": 2}}], bytes(32)]),
+        b"\xa4\x00" + n2c.encode(address) + b"\x01" + n2c.encode([6, {policy: {b"a": 1}}])
+        + b"\x02\x82\x01" + embedded(b"\x19\x01\x00")
+        + b"\x03" + embedded(n2c.encode([3, b"\x01\x02"])),
+        b"\x9f\x5f\x41\x61\x58\x1c" + bytes(28) + b"\xff\x82\x07\xbf" + n2c.encode(policy)
+        + b"\xbf\x41z\x09\xff\xff\xff",
+    ]
+    keys = [(ONE, b"\x00"), (ONE, b"\x02"), (ONE, b"\x0a"), (ONE, b"\x19\x01\x00"),
+            (ONE, b"\x19\xff\xff"), (TWO, b"\x19\x00\x01"), (TWO, b"\x03")]
+    keys += [(hashlib.sha256(n.to_bytes(2)).digest(), n2c.encode(n % 5)) for n in range(40)]
+    keys.sort(key=lambda key: (key[0], utxo.uint(key[1])))
+    return [(output_key(*key), outputs[n % len(outputs)]) for n, key in enumerate(keys)]
+
+
+def utxo_result(pairs, definite=True):
+    """The result of GetUTxOWhole: [map]."""
+    body = b"".join(key + output for key, output in pairs)
+    return b"\x81" + (n2c.head(5, len(pairs)) + body if definite else b"\xbf" + body + b"\xff")
+
+
+def in_memory(result):
+    """The commitment of a whole result in memory, by tools/state/utxo.py."""
+    rows = utxo.from_cbor(memoryview(result)[1:])
+    return {"outputs": len(rows), "rows_blake2b256": utxo.summary(rows)[-1].split()[1],
+            "wire_sha256": hashlib.sha256(result).hexdigest()}
+
+
 class Outputs(unittest.TestCase):
     a = (bytes(32), 1)
     b = (bytes([1]) * 32, 0)
 
     def result(self, entries):
-        return probe.output_commitment(n2c.encode([dict(entries)]))
+        return ask({"UTxO": b"\x82\x04" + n2c.encode([dict(entries)])})["UTxO"]
 
     def test_match_requires_all_amounts_and_keys_not_serialization_order(self):
         entries = [(self.a, [b"one", 4]), (self.b, [b"two", 7])]
@@ -151,11 +260,43 @@ class Outputs(unittest.TestCase):
             self.assertEqual(probe.compare(stock, {"UTxO": self.result(changed)})["UTxO"],
                              "different")
 
-    def test_wrong_era_missing_and_repeated_outputs_are_not_an_empty_set(self):
-        entry = n2c.encode(self.a) + n2c.encode([b"one", 4])
-        for answer in (b"\x82\x00\x01", b"\x81\xa1", b"\x81\xa2" + entry + entry):
-            with self.assertRaises(n2c.Bad):
-                probe.output_commitment(answer)
+    def test_any_order_length_form_and_segmentation_give_the_commitment_of_utxo_py(self):
+        pairs = ledger_outputs()
+        orders = {"ledger": pairs, "reversed": pairs[::-1],
+                  "shuffled": random.Random(1).sample(pairs, len(pairs))}
+        # Segments of 1 and 7 bytes split every header; pieces split the mux headers too.
+        # Small RUN_BYTES sends the rows through many sorted runs on disk.
+        for (order, chosen), definite, (segment, piece), run_bytes in itertools.product(
+                orders.items(), (True, False), ((1, 5), (7, 3), (65535, 65536)), (1 << 20, 200)):
+            result = utxo_result(chosen, definite)
+            # The reply to the next query is behind it, in the same segments.
+            replies = {"UTxO": b"\x82\x04" + result + b"\x82\x04" + EPOCH, "epoch": b""}
+            with self.subTest(order=order, definite=definite, segment=segment,
+                              run_bytes=run_bytes), mock.patch.object(probe, "RUN_BYTES",
+                                                                     run_bytes):
+                self.assertEqual(ask(replies, segment=segment, piece=piece),
+                                 {"UTxO": in_memory(result), "epoch": EPOCH})
+
+    def test_an_output_repeated_anywhere_fails(self):
+        pairs = ledger_outputs()
+        again = (output_key(TWO, b"\x01"), pairs[0][1])  # one of them in its short form
+        for at, run_bytes in itertools.product((0, len(pairs) // 2, len(pairs)), (1 << 20, 200)):
+            result = utxo_result([*pairs[:at], again, *pairs[at:]], definite=False)
+            with self.subTest(at=at, run_bytes=run_bytes), \
+                    mock.patch.object(probe, "RUN_BYTES", run_bytes):
+                self.assertIn("appears twice", ask({"UTxO": b"\x82\x04" + result})["UTxO"])
+
+    def test_a_failed_result_is_a_reason_and_the_next_query_still_runs(self):
+        key, output = ledger_outputs()[0]
+        cases = ((b"\x82\x00\x01", False, "measured era"), (b"\x81\x80", False, "major type"),
+                 (b"\x81\xa2" + key + output, True, "closed"),
+                 (b"\x81\xbf" + key + output[:-1], True, "closed"))
+        for result, hang_up, reason in cases:
+            replies = {"UTxO": b"\x82\x04" + result, "epoch": b"\x82\x04" + EPOCH}
+            with self.subTest(result=result[:4].hex()):
+                answers = ask(replies, hang_up=hang_up)
+                self.assertIn(reason, answers["UTxO"])
+                self.assertEqual(answers["epoch"], EPOCH)
 
 
 class Commitment(unittest.TestCase):

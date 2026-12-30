@@ -441,47 +441,54 @@ def combine(a, b):
     return b if a is None else a if b is None else blake(a + b)
 
 
-def header_input(block):
-    """(block tag, slot, previous hash, VRF output) of a Shelley-based block."""
-    reader = utxo.Cbor(block)
-    reader.head()  # [era tag, block]
-    tag = reader.head()[1]
-    reader.head()  # block: [header, ...]
-    reader.head()  # header: [body, signature]
-    body = n2c.decode(reader.raw())  # TPraos: the nonce VRF output is first, as in Praos
-    return tag, body[1], body[2], body[5][0]
+class EpochNonces:
+    """Derive the tip nonces during chain.read. Every header counts, even without transactions."""
 
+    def __init__(self, summaries, initial, k, f):
+        self.summaries = summaries  # GetInterpreter
+        self.initial = initial  # Shelley genesis hash; neutral extra entropy
+        self.byron_slots = 10 * k
+        self.byron_epoch = 0
+        self.windows = (math.ceil(3 * k / f), math.ceil(4 * k / f))
+        self.next_slot = 0
+        self.state = None
 
-def evolve(state, tag, slot, prev_hash, output, epoch, next_epoch_slot, k, f):
-    """One header of TPraos or Praos: the tick of a new epoch, then reupdateChainDepState."""
-    if epoch > state.epoch:
-        state = state._replace(epoch=epoch, previous=state.epoch_nonce, last_epoch_block=state.lab,
-                               epoch_nonce=combine(state.candidate, state.last_epoch_block))
-    eta = blake(output) if tag < TAG_BABBAGE else blake(blake(b"N" + output))
-    evolving = combine(state.evolving, eta)
-    # The candidate stops 3k/f slots before the next epoch, from Conway on 4k/f.
-    window = math.ceil((4 if tag >= TAG_CONWAY else 3) * k / f)
-    candidate = evolving if slot + window < next_epoch_slot else state.candidate
-    return state._replace(evolving=evolving, candidate=candidate, lab=prev_hash)
+    def observe(self, slot, block):
+        tag = block[1]
+        if tag < 2:
+            self.byron_epoch = slot // self.byron_slots
+            return
+        # The index binds the header span and hash. Only read up to the first certified
+        # output: TPraos puts the nonce first, Praos has a single output.
+        reader = utxo.Cbor(block)
+        reader.at = 3  # [era, [header, ...]]
+        reader.head()  # header
+        reader.head()  # header body
+        reader.head()  # block number
+        if reader.head() != (0, slot):
+            raise utxo.Bad(f"the header does not match the indexed slot {slot}")
+        prev_hash = n2c.read(reader)
+        reader.raw()  # issuer
+        reader.raw()  # VRF key
+        reader.head()  # certified output
+        output = n2c.read(reader)
 
-
-def epoch_nonces(immutable, chunks, summaries, initial, k, f):
-    """The nonces of the tip from every header. summaries: the decoded GetInterpreter history;
-    initial: the Shelley genesis hash. Extra entropy is neutral."""
-    state, byron_epoch = None, 0
-    for number in range(chunks):
-        for (slot, _), block in reference.chunk_blocks(immutable, number):
-            if block[1] < 2:  # a Byron block
-                byron_epoch = slot // (10 * k)
-                continue
-            tag, slot, prev_hash, output = header_input(block)
-            state = state or Nonces(byron_epoch, initial, initial, initial, initial, None, None)
-            start, _, params = next(era for era in reversed(summaries) if era[0][1] <= slot)
-            size = params[0]
-            epoch = start[2] + (slot - start[1]) // size
-            next_slot = start[1] + (epoch + 1 - start[2]) * size
-            state = evolve(state, tag, slot, prev_hash, output, epoch, next_slot, k, f)
-    return state
+        state = self.state
+        if state is None:
+            seed = self.initial
+            state = Nonces(self.byron_epoch, seed, seed, seed, seed, None, None)
+        if slot >= self.next_slot:
+            start, _, params = next(era for era in reversed(self.summaries) if era[0][1] <= slot)
+            epoch = start[2] + (slot - start[1]) // params[0]
+            self.next_slot = start[1] + (epoch + 1 - start[2]) * params[0]
+            if epoch > state.epoch:
+                state = state._replace(epoch=epoch, previous=state.epoch_nonce, last_epoch_block=state.lab,
+                                       epoch_nonce=combine(state.candidate, state.last_epoch_block))
+        eta = blake(output) if tag < TAG_BABBAGE else blake(blake(b"N" + output))
+        evolving = combine(state.evolving, eta)
+        window = self.windows[tag >= TAG_CONWAY]
+        candidate = evolving if slot + window < self.next_slot else state.candidate
+        self.state = state._replace(evolving=evolving, candidate=candidate, lab=prev_hash)
 
 
 def recorded_config(network):
@@ -892,14 +899,14 @@ def run(args, root, manifest):
         return matrix.connect(stock_path, magic, version, args.timeout, point)
 
     chain_values = matrix.chain_values(open_session, era)
-    inputs = chain.read(immutable, ready["chunks"], profile, config.parent, tip["era"])
-    previous = None
+    tracker = None
     if era >= BABBAGE:
         summaries = n2c.decode(stock_ask(n2c.encode([0, [2, [0]]])))
-        derived = epoch_nonces(immutable, ready["chunks"], summaries, blake(shelley),
-                               genesis["securityParam"],
-                               Fraction(str(genesis["activeSlotsCoeff"])))
-        previous = previous_nonce(derived)
+        tracker = EpochNonces(summaries, blake(shelley), genesis["securityParam"],
+                              Fraction(str(genesis["activeSlotsCoeff"])))
+    inputs = chain.read(immutable, ready["chunks"], profile, config.parent, tip["era"],
+                        tracker.observe if tracker else None)
+    previous = previous_nonce(tracker.state) if tracker else None
     converter = Converter(release, era, genesis, previous, recorded_config(network_name))
 
     cli = str(cli_binary(root, manifest, False))

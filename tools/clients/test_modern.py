@@ -282,17 +282,22 @@ class PreviousNonce(unittest.TestCase):
         known = json.loads((ROOT / "fixtures/headers/tpraos/vector-testnet-alonzo-302400.json")
                            .read_bytes())
         hashes = [None if value == [0] else value[1] for value in checkpoint[3:]]
-        state = modern.Nonces(checkpoint[1], *hashes)
-        first = state
+        first = modern.Nonces(checkpoint[1], *hashes)
+        tracker = modern.EpochNonces([[[0, 43200, 2], [], [86400]]], hashes[0], 2160, Fraction(1, 4))
+        tracker.state = first
         for kind, header in [*freeze, *boundary]:
-            tag, slot, prev_hash, output = modern.header_input(
-                b"\x82" + bytes([kind]) + b"\x81" + header)
-            index = (slot - 43200) // 86400
-            state = modern.evolve(state, tag, slot, prev_hash, output, 2 + index,
-                                  43200 + (index + 1) * 86400, 2160, Fraction(1, 4))
+            slot = n2c.decode(header)[0][1]
+            tracker.observe(slot, b"\x82" + bytes([kind]) + b"\x81" + header)
+        state = tracker.state
         self.assertEqual((state.epoch, state.epoch_nonce.hex()),
                          (known["epoch"], known["epoch_nonce"]))
         self.assertEqual(state.previous, first.epoch_nonce)
+
+    def test_indexed_slot_must_match_the_header(self):
+        tracker = modern.EpochNonces([[[0, 0, 0], [], [100]]], bytes(32), 2, Fraction(1, 4))
+        block = cbor([7, [[[0, 12, bytes(32), b"", b"", [b"n", b""]], b""], [], [], {}, []]])
+        with self.assertRaisesRegex(modern.utxo.Bad, "indexed slot 13"):
+            tracker.observe(13, block)
 
 
 if __name__ == "__main__":

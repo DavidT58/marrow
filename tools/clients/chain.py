@@ -219,12 +219,15 @@ def indexed_blocks(immutable, chunk):
         yield (reference.block_slot(chunk, i, marker), digest), block, after
 
 
-def read(immutable, chunks, profile, config_dir, tip_era):
+def read(immutable, chunks, profile, config_dir, tip_era, observe=None):
+    """Collect probe inputs. Optionally visit each header on the same ordered pass."""
     inputs = Inputs(profile, tip_era)
     recent = deque(maxlen=6)
     inputs.genesis(config_dir, profile["genesis"])
     for chunk in range(chunks):
         for point, data, after in indexed_blocks(immutable, chunk):
+            if observe is not None:
+                observe(point[0], data)
             if len(inputs.points) < 2:
                 inputs.points.append(point)
             else:

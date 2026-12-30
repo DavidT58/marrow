@@ -1,6 +1,7 @@
 """The node-to-client protocols that submit and watch pending transactions, on one socket:
 LocalTxSubmission and LocalTxMonitor as cardano-cli and Ogmios speak them. Replies that the
-caller compares stay bytes. Node-to-client versions 16 to 20 write these messages alike."""
+caller compares stay bytes. Node-to-client versions 16 to 20 write these messages alike;
+version 18 of node 10.1.x has no MsgGetMeasures."""
 
 import socket
 import struct
@@ -10,7 +11,7 @@ import peers
 
 HANDSHAKE, SUBMISSION, MONITOR = 0, 6, 9
 VERSIONS = range(16, 21)
-CONWAY = 6  # the era index of the hard-fork combinator
+BABBAGE, CONWAY = 5, 6  # era indices of the hard-fork combinator
 SEGMENT = 12288
 
 
@@ -26,7 +27,8 @@ def txid(tx):
 
 
 class Session:
-    def __init__(self, path, magic, timeout=30):
+    def __init__(self, path, magic, era=CONWAY, timeout=30):
+        self.era = era  # of the transactions it submits and asks about
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             self.sock.settimeout(timeout)
@@ -91,9 +93,9 @@ class Session:
 
 
 class Submission(Session):
-    def submit(self, tx, era=CONWAY):
+    def submit(self, tx):
         """MsgSubmitTx; the node answers once it judged and, if valid, took the transaction."""
-        self.send(SUBMISSION, b"\x82\x00" + tx_item(era, tx))
+        self.send(SUBMISSION, b"\x82\x00" + tx_item(self.era, tx))
 
     def answer(self, timeout):
         """None, or (True, b"") for MsgAcceptTx, or (False, reason bytes) for MsgRejectTx."""
@@ -138,8 +140,8 @@ class Monitor(Session):
             raise ValueError(f"LocalTxMonitor answered {reply} to {request[0]}")
         return reply
 
-    def has(self, tx_id, era=CONWAY):
-        return self.ask([7, [era, bytes.fromhex(tx_id)]], 8)[1]
+    def has(self, tx_id):
+        return self.ask([7, [self.era, bytes.fromhex(tx_id)]], 8)[1]
 
     def sizes(self):
         """(capacity in bytes, bytes, number of transactions) of the snapshot."""

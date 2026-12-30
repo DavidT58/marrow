@@ -144,6 +144,16 @@ class Sessions(unittest.TestCase):
         node.join(5)
 
 
+class Shapes(unittest.TestCase):
+    def test_compares_errors_apart_from_their_texts_and_byte_strings(self):
+        stock = [[1, [True, [[1, "The budget was overspent: ...", b"\x01" * 40]]]]]
+        relay = [[1, [True, [[1, "mint:0 BudgetExhausted", b""]]]]]
+        other_rule = [[2, [True, [[1, "mint:0 BudgetExhausted", b""]]]]]
+        self.assertEqual(run.shape(stock), run.shape(relay))
+        self.assertNotEqual(run.shape(stock), run.shape(other_rule))
+        self.assertEqual(run.texts(stock), ["The budget was overspent: ..."])
+
+
 class Parents(unittest.TestCase):
     def test_reads_the_inputs_of_a_tagged_set(self):
         inputs = b"\xd9\x01\x02" + peers.encode([[bytes([7]) * 32, 1], [bytes([9]) * 32, 0]])

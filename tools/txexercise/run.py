@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """M5 transaction round trips through the relay in the closed lab of tools/cluster.
 
-    run.py --marrow PREFIX [--keep DIR]
-    run.py --relay stock [--keep DIR]        a stock relay: it checks the exercise itself
+    run.py --marrow PREFIX [--node 10.5.3|10.1.4] [--mode run|serve] [--keep DIR]
+    run.py --relay stock [--node 10.5.3|10.1.4] [--keep DIR]   a stock relay: it checks the run
 
 One run makes the private network of tools/cluster (two stock producers, the relay under
-test, a stock reader behind it and a stock reference node), starts in Conway and submits
-disposable transactions that it builds with the stock cardano-cli from the genesis funds.
-Keys exist only in the run's private tmpfs.
+test, a stock reader behind it and a stock reference node) with the stock release of --node:
+10.5.3 starts in Conway with the parameters of Vector testnet, 10.1.4 stays in Babbage
+(protocol version 7) with those of Prime testnet. --mode serve starts Marrow with its Dingo
+launch (`marrow serve`) and the same node configuration. The run submits disposable
+transactions that it builds with the stock cardano-cli from the genesis funds, among them
+Plutus mints over and under their execution budget. Keys exist only in the run's private
+tmpfs.
 
 The reference node is the control: it never sends a transaction to another node (its
 producers' TxSubmission2 requests are held), so what it answers is what the stock mempool
 answers for the same submissions. The producers' requests to the relay are held too, until
 the checks of the full pool are done: until then nothing that the relay holds reaches a block.
-The relay and the control both get a one-block pool (MempoolCapacityBytesOverride 1). Taps
-record the TxSubmission2 messages between the relay, the producers and the reader.
+The relay and the control both get a one-block pool. Taps record the TxSubmission2 messages
+between the relay, the producers and the reader.
 
 stdout: one JSON report, with the evidence of each check under "m5". Exit status: 0 all
 checks pass, 1 a check fails, 125 the harness fails.
@@ -24,12 +28,14 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "cluster")]
@@ -47,6 +53,34 @@ EXPIRES_IN = 6  # slots
 LARGE = 14_500  # bytes of metadata
 CHAIN = 25  # more than the 10 unacknowledged ids of TxSubmission2
 STALL = 10  # seconds without inclusion before the producers get a transaction again
+ALWAYS_SUCCEEDS = "4e4d01000033222220051200120011"  # a PlutusV1 script, in its text envelope
+SCRIPT_FEE = 5 * ADA  # above the fee for the most units that a transaction may declare
+# `marrow serve`: no API that Dingo opens by default, and a pool of one stock block. The Dingo
+# launch takes the capacity as exact bytes; cardano-node rounds its override up to blocks.
+DINGO_SETTINGS = """\
+storageMode: "core"
+plugins:
+  api:
+    utxorpc:
+      config:
+        port: 0
+  mempool:
+    config:
+      capacity: {capacity}
+"""
+
+
+class Target(NamedTuple):
+    era: str        # the cardano-cli era command
+    index: int      # its era index in the node protocols
+    apex: str       # the pinned profile whose parameters and cost models the chain takes
+    generator: str  # the release whose CLI writes the test data: 10.1 writes no Byron genesis
+    protocol: int   # the major protocol version of the chain
+
+
+TARGETS = {"10.5.3": Target("conway", wire.CONWAY, "vector-testnet", "10.5.3", 10),
+           # Prime testnet: version 7, in its pinned genesis and in its state at epoch 80.
+           "10.1.4": Target("babbage", wire.BABBAGE, "prime-testnet", "10.5.3", 7)}
 
 
 def parents(tx):
@@ -78,6 +112,35 @@ def described(answer):
         return {"accepted": True}
     return {"accepted": False, "bytes": len(reason), "sha256": hashlib.sha256(reason).hexdigest(),
             "reason": json.dumps(readable(peers.decode(reason)[0]))[:300]}
+
+
+def tagged(value):
+    return isinstance(value, tuple) and value[:1] == ("tag",)
+
+
+def shape(value):
+    """The structure of a decoded CBOR value: texts and byte strings by their type only."""
+    if isinstance(value, bytes):
+        return "bytes"
+    if isinstance(value, str):
+        return "text"
+    if tagged(value):
+        return ("tag", value[1], shape(value[2]))
+    if isinstance(value, list):
+        return [shape(item) for item in value]
+    if isinstance(value, dict):
+        return {key: shape(item) for key, item in value.items()}
+    return value
+
+
+def texts(value):
+    """The text strings of a decoded CBOR value, in order."""
+    if isinstance(value, str):
+        return [value]
+    if tagged(value):
+        return texts(value[2])
+    items = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return [text for item in items for text in texts(item)]
 
 
 class LocalView(peers.Observer):
@@ -116,12 +179,37 @@ class LocalView(peers.Observer):
 class Exercise(cluster.Cluster):
     def __init__(self, *args):
         super().__init__(*args)
+        self.target = TARGETS[self.release["node"]]
         self.verdicts, self.evidence = {}, {}
         self.taps, self.probes = {}, {}
         self.accepted, self.refused, self.dropped = {}, {}, {}  # id: Tx
         self.local = self.wallet = self.fan = self.snapshot = self.order = None
         self.snapshot_ids, self.resubmitted = [], []
         self.zero = 0.0
+
+    def cli(self, *argv):
+        # cardano-cli 10.1 has no `hash genesis-file`: a genesis hash is that of its bytes.
+        if self.target.era == "babbage" and argv[:2] == ("hash", "genesis-file"):
+            return peers.blake2b(Path(argv[3]).read_bytes()).hex()
+        if argv[1:3] not in (("genesis", "create-testnet-data"), ("stake-pool", "id")):
+            return super().cli(*argv)
+        # Neither is in the 10.1 CLI as the harness calls it: the generator's CLI runs both.
+        own, self.cli_bin = self.cli_bin, self.args.generator
+        try:
+            return super().cli(*argv)
+        finally:
+            self.cli_bin = own
+
+    def make_genesis(self):
+        super().make_genesis()
+        path = self.genesis["shelley"][0]
+        genesis = json.loads(path.read_bytes())
+        version = genesis["protocolParams"]["protocolVersion"]
+        if version["major"] != self.target.protocol:  # the cluster starts Babbage with 8
+            version["major"] = self.target.protocol
+            path.write_text(json.dumps(genesis))
+            self.genesis["shelley"] = (path, self.cli("hash", "genesis-file",
+                                                      "--genesis", path).strip())
 
     # --- the network ------------------------------------------------------------------------
 
@@ -134,6 +222,33 @@ class Exercise(cluster.Cluster):
             settings["MempoolCapacityBytesOverride"] = 1  # rounded up to one block
             config.write_text(json.dumps(settings, indent=1) + "\n")
         return config, topology
+
+    def hard_forks(self):
+        forks = super().hard_forks()
+        if self.target.era == "babbage":
+            del forks["Conway"]  # as Prime testnet: no Conway by configuration
+        return forks
+
+    def run_argv(self, binary, name, port, config, topology):
+        """A node's launch; in serve mode, Marrow's Dingo launch."""
+        if binary != self.marrow_bin or self.args.mode != "serve":
+            return super().run_argv(binary, name, port, config, topology)
+        settings = self.config / "dingo.yaml"
+        settings.write_text(DINGO_SETTINGS.format(capacity=self.block_bytes()))
+        return [binary, "serve", "--config", settings, "--cardano-config", config,
+                "--topology", topology, "--data-dir", self.run / name / "db",
+                "--socket-path", self.socket(name), "--bind-addr", "127.0.0.1",
+                "--port", str(port), "--peer-sharing=false"]
+
+    def keep(self, target, report):
+        super().keep(target, report)
+        if (settings := self.config / "dingo.yaml").is_file():
+            shutil.copyfile(settings, target / settings.name)
+
+    def block_bytes(self):
+        """The mempool bytes of one block: maxBlockBodySize less the block overhead."""
+        genesis = json.loads(self.genesis["shelley"][0].read_bytes())
+        return genesis["protocolParams"]["maxBlockBodySize"] - 1024
 
     def tapped(self, name, index, port):
         target = "relay" if port == cluster.RELAY_PORT else self.producers[index - 1]
@@ -169,7 +284,10 @@ class Exercise(cluster.Cluster):
         self.note(f"{'pass' if passed else 'FAIL'}: {name}")
 
     def monitor(self, name):
-        return wire.Monitor(self.socket(name), self.args.magic)
+        return wire.Monitor(self.socket(name), self.args.magic, self.target.index)
+
+    def submission(self, name):
+        return wire.Submission(self.socket(name), self.args.magic, self.target.index)
 
     def probe(self, name):
         if name not in self.probes:
@@ -192,8 +310,10 @@ class Exercise(cluster.Cluster):
         return slot, sizes, ids
 
     def measures(self, name):
-        """MsgGetMeasures of one snapshot."""
+        """MsgGetMeasures of one snapshot; None before node-to-client version 20."""
         probe = self.probe(name)
+        if probe.version < 20:
+            return None
         probe.acquire()
         found = probe.measures()
         probe.release()
@@ -208,7 +328,7 @@ class Exercise(cluster.Cluster):
         return slot, found
 
     def send_tx(self, name, tx, limit=30):
-        with wire.Submission(self.socket(name), self.args.magic) as session:
+        with self.submission(name) as session:
             session.submit(tx.cbor)
             answer = session.answer(limit)
         if answer is None:
@@ -225,18 +345,18 @@ class Exercise(cluster.Cluster):
     def cli_submit(self, name, tx):
         """cardano-cli's own submission: (exit status, its output)."""
         result = subprocess.run(
-            [self.cli_bin, "conway", "transaction", "submit", "--tx-file", tx.path,
+            [self.cli_bin, self.target.era, "transaction", "submit", "--tx-file", tx.path,
              "--socket-path", self.socket(name), "--testnet-magic", str(self.args.magic)],
             capture_output=True, text=True, timeout=60)
         return result.returncode, " ".join((result.stdout + result.stderr).split())
 
     def cli_pool(self, name, *query):
         """cardano-cli's LocalTxMonitor query."""
-        return json.loads(self.cli("conway", "query", "tx-mempool", "--testnet-magic",
+        return json.loads(self.cli(self.target.era, "query", "tx-mempool", "--testnet-magic",
                                    self.args.magic, "--socket-path", self.socket(name), *query))
 
-    def refusal(self, tx):
-        """Both refuse `tx` at the same mempool slot; whether with the same bytes."""
+    def answers(self, tx):
+        """(slot, the relay's answer, the control's answer) to `tx` at the same mempool slot."""
         for _ in range(20):
             before = self.slot("relay"), self.slot(CONTROL)
             if before[0] != before[1]:
@@ -244,9 +364,29 @@ class Exercise(cluster.Cluster):
                 continue
             relay, stock = self.send_tx("relay", tx), self.send_tx(CONTROL, tx)
             if (self.slot("relay"), self.slot(CONTROL)) == before:
-                return {"txid": tx.id, "slot": before[0], "relay": described(relay),
-                        "stock": described(stock), "identical": not relay[0] and relay == stock}
+                return before[0], relay, stock
         raise cluster.Failure(f"no slot held still to compare {tx.label}")
+
+    def refusal(self, tx):
+        """Both refuse `tx` at the same mempool slot; whether with the same bytes."""
+        slot, relay, stock = self.answers(tx)
+        return {"txid": tx.id, "slot": slot, "relay": described(relay),
+                "stock": described(stock), "identical": not relay[0] and relay == stock}
+
+    def script_failure(self, tx):
+        """Both refuse `tx` in phase 2: the errors apart from their texts and byte strings."""
+        slot, relay, stock = self.answers(tx)
+        outputs = [self.cli_submit(name, tx)[1] for name in ("relay", CONTROL)]
+        found = {"slot": slot, "identical_bytes": relay == stock, "relay": described(relay),
+                 "stock": described(stock), "cardano_cli": [out[-600:] for out in outputs],
+                 "phase2": all("ValidationTagMismatch" in out for out in outputs),
+                 "same_structure": False}
+        if not relay[0] and not stock[0]:
+            decoded = [peers.decode(reason)[0] for _, reason in (relay, stock)]
+            found["same_structure"] = shape(decoded[0]) == shape(decoded[1])
+            found["relay_texts"], found["stock_texts"] = (
+                [text[:900] for text in texts(value)] for value in decoded)
+        return found
 
     def positions(self):
         """id: each (height, index, block hash) on the relay's chain."""
@@ -300,7 +440,8 @@ class Exercise(cluster.Cluster):
         self.zero = time.monotonic() - (time.time() - self.start)
         self.local = LocalView("relay-local", str(self.socket("relay")), self.args.magic)
         phases = [self.outspent, self.dependents, self.rejections, self.expiry, self.held_monitor,
-                  self.from_reader, self.full_pool, self.inclusion, self.chains, self.rollback]
+                  self.from_reader, self.full_pool, self.inclusion, self.budget, self.chains,
+                  self.rollback]
         if self.args.relay == "stock":  # a stock relay asks a new peer only after a minute
             phases.remove(self.from_reader)
             phases.insert(phases.index(self.chains), self.from_reader)
@@ -335,15 +476,16 @@ class Exercise(cluster.Cluster):
         self.local.start()
         keys = self.run / "testnet/utxo-keys/utxo1"
         net = ["--testnet-magic", self.args.magic]
-        genesis = self.cli("conway", "address", "build", "--payment-verification-key-file",
+        genesis = self.cli(self.target.era, "address", "build", "--payment-verification-key-file",
                            keys / "utxo.vkey", *net).strip()
-        funds = json.loads(self.cli("conway", "query", "utxo", "--address", genesis,
+        funds = json.loads(self.cli(self.target.era, "query", "utxo", "--address", genesis,
                                     "--output-json", "--socket-path", self.socket(CONTROL), *net))
         ref = max(funds, key=lambda point: funds[point]["value"]["lovelace"])
         self.params = json.loads(
             (self.config / "shelley-genesis.json").read_bytes())["protocolParams"]
         fee = self.params["minFeeB"] + self.params["minFeeA"] * self.params["maxTxSize"]
-        self.wallet = wallet.Wallet(self.cli, self.run / "wallet", self.args.magic, fee)
+        self.wallet = wallet.Wallet(self.cli, self.run / "wallet", self.args.magic, fee,
+                                    self.target.era)
         self.funding = wallet.Output(ref, funds[ref]["value"]["lovelace"], keys / "utxo.skey")
 
     def outspent(self):
@@ -587,7 +729,7 @@ class Exercise(cluster.Cluster):
 
     def full_pool(self):
         build, out = self.wallet.build, self.fan.outputs
-        capacity = self.params["maxBlockBodySize"] - 1024
+        capacity = self.block_bytes()
         large = [build(f"large {i}", [out[10 + i]], [50 * ADA], metadata=LARGE) for i in range(18)]
         size = self.pool("relay")[1][1]
         self.accept(large[0])
@@ -606,11 +748,10 @@ class Exercise(cluster.Cluster):
         relay, stock = self.pool("relay"), self.pool(CONTROL)
         measures = {name: self.measures(name) for name in ("relay", CONTROL)}
         cli_info = {name: self.cli_pool(name, "info") for name in ("relay", CONTROL)}
-        sessions = {name: {"large": wire.Submission(self.socket(name), self.args.magic),
-                           "small": wire.Submission(self.socket(name), self.args.magic)}
+        sessions = {name: {"large": self.submission(name), "small": self.submission(name)}
                     for name in ("relay", CONTROL)}
         answers = {}
-        gone = {name: wire.Submission(self.socket(name), self.args.magic) for name in sessions}
+        gone = {name: self.submission(name) for name in sessions}
 
         def poll():
             for name, pair in sessions.items():
@@ -663,10 +804,13 @@ class Exercise(cluster.Cluster):
             "and takes them once blocks make room, as the stock node",
             relay[1][0] == stock[1][0] == capacity and relay[1:] == stock[1:]
             and measures["relay"] == measures[CONTROL]
+            and self.probe("relay").version == self.probe(CONTROL).version
             and len(waiting) == 4 and all(absent.values()) and accepted
             and quiet,
             capacity=capacity, relay_sizes=relay[1], stock_sizes=stock[1], large_bytes=each,
-            measures=measures, cardano_cli_info=cli_info, waiting_after_blocks=waiting,
+            large_accepted_before_full=1 + fit,
+            measures=measures, node_to_client_version=self.probe("relay").version,
+            cardano_cli_info=cli_info, waiting_after_blocks=waiting,
             neither_in_pool=absent, released_to_producers_at_s=checked_at,
             announced_to_producers_before=not quiet,
             producers_asked_at_s={p: at and self.since_start(at) for p, at in asked.items()},
@@ -737,7 +881,7 @@ class Exercise(cluster.Cluster):
             refused_announced=[self.refused[t].label for t in offered & self.refused.keys()],
             announced_after_the_block=late,
             announced_size_minus_item_length=sorted(
-                {sizes[t] - len(wire.tx_item(wire.CONWAY, accepted[t].cbor))
+                {sizes[t] - len(wire.tx_item(self.target.index, accepted[t].cbor))
                  for t in accepted.keys() & sizes.keys()}))
 
         def empty():
@@ -778,6 +922,47 @@ class Exercise(cluster.Cluster):
             bytes=sum(map(len, walked)), after_reacquiring_gone=gone, reacquired_slot=slot)
         monitor.release()
 
+    def budget(self):
+        """Plutus mints: more units than a transaction may declare, then one unit short of what
+        the script needs in each dimension, then exactly what it needs."""
+        source, collateral = self.fan.outputs[28], self.fan.outputs[29]
+        script = self.run / "wallet/always-succeeds.plutus"
+        script.write_text(json.dumps({"type": "PlutusScriptV1", "description": "",
+                                      "cborHex": ALWAYS_SUCCEEDS}))
+        policy = self.cli("hash", "script", "--script-file", script).strip()
+        pparams, socket = self.run / "wallet/pparams.json", self.socket(CONTROL)
+        self.cli(self.target.era, "query", "protocol-parameters", "--testnet-magic",
+                 self.args.magic, "--socket-path", socket, "--out-file", pparams)
+        most = json.loads(pparams.read_bytes())["maxTxExecutionUnits"]
+        needs = self.wallet.cost(source, collateral, policy, script, socket)  # (steps, memory)
+
+        def mint(label, units):
+            return self.wallet.mint(label, source, collateral, policy, script, units=units,
+                                    fee=SCRIPT_FEE, pparams=pparams)
+        over = mint("mint over the maximum", (most["steps"], most["memory"] + 1))
+        short = [mint("mint one step short", (needs[0] - 1, needs[1])),
+                 mint("mint one memory unit short", (needs[0], needs[1] - 1))]
+        refused = [over, *short]
+        result = {**self.refusal(over), "cardano_cli": self.cli_submit("relay", over)[1][-600:]}
+        self.check("M5.21 a transaction that declares more execution units than a transaction "
+                   "may is refused with the stock rejection bytes", result["identical"],
+                   maximum=most, refusal=result)
+        failures = {tx.label: self.script_failure(tx) for tx in short}
+        left = self.has("relay", [tx.id for tx in refused])[1]
+        self.check(
+            "M5.22 a script that needs one unit more than declared, in steps or in memory, fails "
+            "phase 2 on both nodes, with errors of the same structure",
+            all(f["same_structure"] and f["phase2"] for f in failures.values()) and not any(left),
+            needs={"steps": needs[0], "memory": needs[1]}, failures=failures)
+        exact = mint("mint with exactly its units", needs)
+        self.accept(exact)
+        self.included([exact.id], 90)
+        sent = {tx for p in self.producers for _, tx in self.taps[f"relay>{p}"].delivered()}
+        self.check(
+            "M5.23 the same mint with exactly the units it needs is accepted by both nodes, sent "
+            "to a producer and included", exact.id in sent and self.pool("relay")[1][2] == 0,
+            block=self.positions()[exact.id][0][:2], sent_to_a_producer=exact.id in sent)
+
     def dependent_chain(self, label, source, length):
         made = []
         for index in range(length):
@@ -791,7 +976,7 @@ class Exercise(cluster.Cluster):
         local = self.dependent_chain("local chain", out[30], CHAIN)
         remote = self.dependent_chain("peer chain", out[31], CHAIN)
         for name, chain in (("relay", local), ("reader", remote)):
-            with wire.Submission(self.socket(name), self.args.magic) as session:
+            with self.submission(name) as session:
                 for tx in chain:
                     session.submit(tx.cbor)
                     answer = session.answer(60)
@@ -815,6 +1000,23 @@ class Exercise(cluster.Cluster):
             length=CHAIN, in_order=ordered, once=once, not_sent_to_a_producer=len(set(both) - sent),
             blocks_of_local=len({found[tx.id][0][0] for tx in local}),
             blocks_of_peer=len({found[tx.id][0][0] for tx in remote}))
+        # The stock reader announced its transactions to the relay, the relay to the producers.
+        stock = self.taps["reader>relay"].announced_sizes()
+        relay = {tx: size for p in self.producers
+                 for tx, size in self.taps[f"relay>{p}"].announced_sizes().items()}
+        compared = stock.keys() & relay.keys()
+
+        def over_the_item(sizes):
+            return sorted({sizes[tx] - len(wire.tx_item(self.target.index, self.wallet.made[tx].cbor))
+                           for tx in sizes.keys() & self.wallet.made.keys()})
+        self.check(
+            "M5.24 the relay announces each transaction with the size that a stock node announces "
+            "for it", {tx.id for tx in remote} <= compared
+            and all(relay[tx] == stock[tx] for tx in compared),
+            compared=len(compared), relay_minus_stock=sorted({relay[tx] - stock[tx]
+                                                              for tx in compared}),
+            announced_size_minus_item_length={"relay": over_the_item(relay),
+                                              "stock": over_the_item(stock)})
 
     def rollback(self):
         lost, kept = self.producers
@@ -892,7 +1094,12 @@ class Exercise(cluster.Cluster):
         unread = [failure for link in self.taps.values() for failure in link.failures]
         if unread:
             checks["the taps read every TxSubmission2 message"] = False
+        if self.target.era == "babbage":
+            checks.pop("the chain reached Conway", None)
+            checks["the chain stayed in Babbage"] = list(report["blocks"]["by_era"]) == ["Babbage"]
         report["m5"] = {"checks": self.evidence, "unread_tap_messages": unread,
+                        "node": self.release["node"], "era": self.target.era, "mode": self.args.mode,
+                        "protocol_version": self.target.protocol,
                         "resubmitted_after_a_fork": self.resubmitted}
         checks.update(self.verdicts)
         return report, checks
@@ -903,21 +1110,35 @@ def main(argv):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--relay", choices=("marrow", "stock"), default="marrow")
     parser.add_argument("--marrow", type=Path, help="marrow binary or release prefix")
+    parser.add_argument("--node", choices=sorted(TARGETS), default="10.5.3",
+                        help="the stock release of the network (10.1.4: Babbage)")
+    parser.add_argument("--mode", choices=("run", "serve"), default="run",
+                        help="how to start Marrow")
     parser.add_argument("--keep", type=Path, help="copy configurations, logs and the report "
                         "to DIR (never keys or transaction files)")
     args = parser.parse_args(argv)
     if args.relay == "marrow" and not args.marrow:
         parser.error("--relay marrow needs --marrow")
-    options = ["--relay", args.relay, "--no-tx", "--conway-epoch", "0"]
+    if args.relay == "stock" and args.mode == "serve":
+        parser.error("--mode serve starts Marrow")
+    target = TARGETS[args.node]
+    # Both releases are fetched while there is still a network.
+    cluster.APEX_PROFILE, cluster.NODE_RELEASE = target.apex, target.generator
+    generator = cluster.pinned_inputs()[0] / "cardano-cli"
+    cluster.NODE_RELEASE = args.node
+    cluster.pinned_inputs()
+    # Conway from genesis, or Babbage's protocol version for the whole run.
+    options = ["--relay", args.relay, "--no-tx",
+               "--conway-epoch", "0" if target.era == "conway" else "1"]
     if args.marrow:
         options += ["--marrow", str(args.marrow)]
     if args.keep:
         options += ["--keep", str(args.keep)]
     settings = cluster.parse_args(options)
+    settings.mode, settings.generator = args.mode, generator
     cluster.Cluster = Exercise  # inside() keeps the namespaces, the tmpfs and the cleanup
     if cluster.MOUNT_MARK in os.environ:
         return cluster.inside(settings, Path(os.environ.pop(cluster.MOUNT_MARK)))
-    cluster.pinned_inputs()  # fetched while there is still a network
     mount = tempfile.mkdtemp(prefix="marrow-txexercise.")
     try:
         if subprocess.run([*cluster.UNSHARE, "true"]).returncode:

@@ -209,6 +209,7 @@ class Cluster:
         self.nodes, self.observers, self.links = {}, {}, {}
         self.tx, self.fork = None, None
         self.marrow_bin = None
+        self.marrow_manifest = run / "marrow/share/marrow/manifest.json"
         self.gates = {}  # bad-body: what each producer's links let through
         self.extra, self.verdicts = {}, {}  # the report and checks of a STEPPED scenario
 
@@ -391,7 +392,6 @@ class Cluster:
             libraries.insert(0, str(workspace_plutus))
         self.marrow_env = {"PATH": os.defpath, "HOME": str(self.run),
                            "LD_LIBRARY_PATH": ":".join(filter(None, libraries))}
-        self.marrow_manifest = prefix / "share/marrow/manifest.json"
 
     def marrow(self, *argv, config="relay"):
         argv = [self.marrow_bin, *argv, "--config", self.config / f"{config}.json",
@@ -1076,6 +1076,7 @@ def inside(args, run):
         status = 128 + stop.signum
         log(f"stopped by signal {stop.signum}")
     except (Failure, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+        report["error"] = f"{type(error).__name__}: {error}"
         log(f"failed: {type(error).__name__}: {error}")
         cluster.log_tails()
     finally:

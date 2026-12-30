@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A private soak of `marrow run` as the relay of a stock network (M4, M5).
 
-    soak.py --marrow PATH [--relay marrow|stock] [--cycles N] [--steady S] [--k K]
+    soak.py --marrow PATH [--api] [--relay marrow|stock] [--cycles N] [--steady S] [--k K]
             [--offline-blocks B] [--max-rss-mb MB] [--seed N] [--keep DIR]
 
 The network is cluster.py's outage network: private namespaces, loopback only, keys on a tmpfs,
@@ -39,6 +39,11 @@ DebugNewEpochState, DebugChainDepState, stake snapshots and account state; the w
 outputs must also be those that the forged transactions give. Values must be equal; other CBOR
 encodings of equal values are counted.
 
+With --api (Marrow only) the relay also serves Ogmios and Blockfrost on loopback, and
+soak_api.py compares their answers with the stock data while the relay runs: in the steady
+phases, after the start, after each restart (first without peers, then caught up) and at the
+end. Its report counts each answer by outcome.
+
 Runtime: about 2 min of warm-up, then about S + 2 min a cycle (--cycles 12 --steady 600: about
 2.5 h). stdout: one JSON report. --keep also gets the report, progress.json after each phase,
 the relay's resource samples and the raw answers of a state difference. Exit status: 0 all
@@ -67,6 +72,7 @@ import cluster  # noqa: E402  namespaces, genesis, pinned nodes, proxies and obs
 import n2c  # noqa: E402  node-to-client queries
 import peers  # noqa: E402
 import utxo  # noqa: E402
+import soak_api  # noqa: E402  the data API checks of --api
 
 N2C_VERSION = 19  # the stock node and Marrow answer it in the forms of node 10.5.3
 QUERIES = {"epoch": [1], "utxo": [7], "new_epoch_state": [12], "chain_dep_state": [13],
@@ -249,6 +255,7 @@ class Soak(cluster.Cluster):
         self.due = collections.defaultdict(float)  # periodic job: when it runs next
         self.samples, self.follower = [], None
         self.stopped = threading.Event()  # ends the resource sampler
+        self.api = soak_api.Apis(self) if args.api else None
 
     # Checks and diagnostics
 
@@ -292,6 +299,10 @@ class Soak(cluster.Cluster):
         super().prepare_marrow()
         if threads := os.environ.get("BLOOD_THREADS"):  # the shared build hosts limit each run
             self.marrow_env["BLOOD_THREADS"] = threads
+
+    def run_argv(self, binary, name, port, config, topology):
+        argv = super().run_argv(binary, name, port, config, topology)
+        return argv + self.api.flags if self.api and binary == self.marrow_bin else argv
 
     def check_alive(self):
         for name, node in self.nodes.items():
@@ -393,6 +404,8 @@ class Soak(cluster.Cluster):
             self.compare(self.phase)
         if not self.relay_down:
             self.compare_boundaries()
+            if self.api:
+                self.api.tick()
         if self.every("progress", 30):
             blocks = {name: (tip(self.observers[name]) or {}).get("block")
                       for name in ("relay", "reference")}
@@ -402,7 +415,7 @@ class Soak(cluster.Cluster):
                 f"{self.phase}: relay block {blocks['relay']}, reference {blocks['reference']}, "
                 f"pending {len(self.pending)}, comparisons {sum(self.comparisons.values())}, "
                 f"failures {len(self.failures)}, relay {sample.get('rss')} MB "
-                f"{sample.get('fds')} fds")
+                f"{sample.get('fds')} fds" + (f", {self.api.brief()}" if self.api else ""))
 
     def until(self, ready, limit, what=None, load=None, observe=False):
         """Run until `ready` holds: its result, or a false one after `limit` seconds."""
@@ -533,16 +546,20 @@ class Soak(cluster.Cluster):
             return None
         unspent = {}
         for facts in chain[:end + 1]:
-            if (transactions := self.parsed.get(facts["hash"])) is None:
-                transactions = list(utxo.block_transactions(observer.wire[facts["hash"]]))
-                self.parsed[facts["hash"]] = transactions
-            for txid, inputs, outputs in transactions:
+            for txid, inputs, outputs in self.transactions(facts["hash"]):
                 for spent in inputs:
                     unspent.pop(spent, None)
                 for index, output in enumerate(outputs):
                     if output[0] in self.wallets:
                         unspent[txid, index] = output
         return {(*key, *output) for key, output in unspent.items()}
+
+    def transactions(self, header_hash):
+        """(txid, inputs, outputs) of a block that the reference node had, parsed once."""
+        if (found := self.parsed.get(header_hash)) is None:
+            wire = self.observers["reference"].wire[header_hash]
+            found = self.parsed[header_hash] = list(utxo.block_transactions(wire))
+        return found
 
     # Transactions
 
@@ -729,9 +746,17 @@ class Soak(cluster.Cluster):
         began = max(cluster.TX_AFTER, conway + 2)
 
         def ready():
-            return (time.time() - self.start >= began
-                    and len(self.observers["reference"].snapshot()) >= self.args.k + 3
-                    and self.in_step("relay") and self.in_step("reader"))
+            # The first Conway slot need not have a block. Wait until the
+            # relay cannot roll back into Babbage during the funding build.
+            if time.time() - self.start < began:
+                return False
+            chain = self.observers["relay"].snapshot()
+            if len(chain) <= self.args.k or chain[-self.args.k - 1]["slot"] < conway:
+                return False
+            if not self.in_step("relay") or not self.in_step("reader"):
+                return False
+            with client(self.socket("relay"), self.args.magic) as node:
+                return current_era(node) == "Conway"
         self.must(COMPLETE, self.until(ready, began + 120, "warm-up"), "warm-up")
 
     def cycle(self, number):
@@ -774,6 +799,8 @@ class Soak(cluster.Cluster):
         self.boundaries.clear()  # only a boundary of this phase counts
         compared, txs = self.comparisons.copy(), self.txs.copy()
         began = time.monotonic()
+        if self.api:
+            self.api.begin_steady()
 
         def done():
             return (time.monotonic() - began >= window
@@ -781,6 +808,7 @@ class Soak(cluster.Cluster):
                     and self.relay_confirmed >= began)
         self.until(done, window + self.args.epoch + TX_DEADLINE, "a steady phase", load="relay",
                    observe=True)
+        api = self.api and self.api.end_steady()
         self.verdict(BOUNDARY, self.comparisons["boundary"] > compared["boundary"],
                      "no state at an epoch boundary compared")
         self.verdict(RELAYED, self.relay_confirmed >= began,
@@ -791,6 +819,8 @@ class Soak(cluster.Cluster):
             "comparisons": self.comparisons["steady"] - compared["steady"],
             "transactions": self.txs["submitted"] - txs["submitted"],
             "confirmed_through_relay": self.txs["forged_to_relay"] - txs["forged_to_relay"]}
+        if api:
+            report["api"] = api
         report["slow_block_reader"] = self.stop_reader(reader)
         relayed, served, missing = self.delays_of(began, ended - 5)
         report.update(blocks=len(relayed), missed=missing,
@@ -861,6 +891,9 @@ class Soak(cluster.Cluster):
             compared = self.judge(mine, "alone") or self.judge_ancestor(mine)
             self.verdict(ALONE, compared and compared["equal"],
                          {"after": label, "compared": compared})
+            if self.api:
+                self.api.ready(f"alone after the {label} kill",
+                               {"slot": mine.slot, "hash": mine.hash, "block": mine.block})
         finally:
             downstream.send_signal(signal.SIGCONT)
         for link in self.relay_links():
@@ -875,6 +908,8 @@ class Soak(cluster.Cluster):
             f"the relay catches up after the {label} kill", observe=True), label)
         record["caught_up_s"] = round(time.monotonic() - up, 2)
         record["caught_up"] = self.compare_now("caught_up")
+        if self.api:
+            self.api.ready(f"caught up after the {label} kill")
 
     def judge_survivors(self, label, record, before, reported, chain):
         """`before`: what the relay had announced; `reported`: a tip that it had answered;
@@ -924,6 +959,8 @@ class Soak(cluster.Cluster):
         self.verdict(TIPS, self.until(
             lambda: len({(tip(o) or {}).get("hash") for o in ends.values()}) == 1, 60,
             "all tips agree"), {name: tip(o) for name, o in ends.items()})
+        if self.api:
+            self.api.ready("end", self.relay_tip())
         self.served()
         for name in ("relay", "reader"):
             deepest = max(self.observers[name].rollbacks, default=0)
@@ -1000,7 +1037,7 @@ class Soak(cluster.Cluster):
         ordered = sorted(self.latencies)
         report = {
             "soak": {name: getattr(self.args, name) for name in (
-                "relay", "cycles", "steady", "k", "offline_blocks", "seed", "max_rss_mb")},
+                "relay", "api", "cycles", "steady", "k", "offline_blocks", "seed", "max_rss_mb")},
             "elapsed_s": round(time.monotonic() - self.began, 1),
             "cycles": self.cycles, "failures": self.failures,
             "transactions": {
@@ -1023,6 +1060,8 @@ class Soak(cluster.Cluster):
             report["slow_follower"] = {"headers": self.follower.headers,
                                        "rollbacks": len(self.follower.rollbacks),
                                        "session_errors": len(self.follower.failures)}
+        if self.api:
+            report["api"] = self.api.report()
         return report
 
     def execute(self):
@@ -1051,6 +1090,8 @@ class Soak(cluster.Cluster):
             self.prepare_load()
             self.follower = SlowFollower(self.args.magic)
             self.follower.start()
+            if self.api:
+                self.api.start()
             for number in range(1, self.args.cycles + 1):
                 self.cycle(number)
             self.finish()
@@ -1092,6 +1133,8 @@ def parse_args(argv):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--relay", choices=("marrow", "stock"), default="marrow")
     parser.add_argument("--marrow", type=Path, help="marrow binary or release prefix")
+    parser.add_argument("--api", action="store_true",
+                        help="also serve and check Ogmios and Blockfrost (--relay marrow)")
     parser.add_argument("--cycles", type=int, default=2)
     parser.add_argument("--steady", type=float, default=60,
                         help="seconds of load per cycle (at least 40)")
@@ -1106,6 +1149,8 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.relay == "marrow" and not args.marrow:
         parser.error("--relay marrow needs --marrow")
+    if args.api and args.relay != "marrow":
+        parser.error("--api needs --relay marrow")
     args.offline_blocks = args.offline_blocks or 4 * args.k
     if args.cycles < 1 or args.steady < 40 or args.offline_blocks < 2 * args.k + 1:
         parser.error("needs --cycles >= 1, --steady >= 40 and --offline-blocks >= 2 k + 1")

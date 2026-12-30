@@ -42,7 +42,9 @@ pub fn render(s: ledger.State, network: str, detail: bool) -> str
     doc.add("parameters", params.close())
     doc.add("nonces", chain_nonces(s))
 
-    let held = accounts(s.stake)
+    // Conway keeps no pointers; a ledger state may still hold those of earlier registrations,
+    // which no rule reads from then on.
+    let held = accounts(s.stake, s.protocol.era < CONWAY)
     // Accounts and pools, DReps and proposals each hold their own deposits.
     let keys = s.stake.total_deposits() catch { e => fail .State { reason: "deposits: $e" } }
     let representatives = s.voters.total_deposits() catch { e => fail .State { reason: "DRep deposits: $e" } }
@@ -94,12 +96,11 @@ pub fn render(s: ledger.State, network: str, detail: bool) -> str
     stakes.add("go", snapshot(snapshots.go, mut go_lines)?)
     stakes.add("now", snapshot(now, mut now_lines)?)
     doc.add("snapshots", stakes.close())
-    let initial = if s.time.era(1) is .Some(shelley) { s.account.epoch() == shelley.start.epoch } else { false }
-    doc.add("distribution", distribution(s.account.leader_snapshot(), initial))
+    doc.add("distribution", distribution(s.account.leader_snapshot()))
 
     let reward_lines: Vec<str> = []
     doc.add("rewardUpdate", reward_update(s, mut reward_lines)?)
-    if s.protocol.era == CONWAY { doc.add("governance", governance(s)?) }
+    if s.protocol.era >= CONWAY { doc.add("governance", governance(s)?) }
 
     if detail {
         let rows = Object.new()
@@ -255,7 +256,7 @@ priv struct Accounts {
     lines: Vec<str>
 }
 
-priv fn accounts(stake: staking.State) -> Accounts {
+priv fn accounts(stake: staking.State, pointers: bool) -> Accounts {
     let out = Accounts { registered: 0, delegated: 0, rewards: 0, deposits: 0, lines: [] }
     for c in stake.credentials() {
         let .Some(account) = stake.account(c) else { continue }
@@ -272,8 +273,8 @@ priv fn accounts(stake: staking.State) -> Accounts {
             .None => "-",
         }
         let pointer = match account.pointer {
-            .Some(at) => "${at.slot}:${at.tx}:${at.cert}",
-            .None => "-",
+            .Some(at) if pointers => "${at.slot}:${at.tx}:${at.cert}",
+            _ => "-",
         }
         out.lines.push("${credential(c)} ${account.balance} ${account.deposit} $pool $vote $pointer")
     }
@@ -311,12 +312,13 @@ priv fn pool_members(params: staking.PoolParams) -> Object {
     o
 }
 
-// The line of the parameter digest of a snapshot pool.
-priv fn pool_line(params: staking.PoolParams) -> str {
+// The line of the parameter digest of a snapshot pool. `delegating` are its owners with stake
+// delegated to it, those that count for the pledge: node 11 keeps no other owner in a snapshot.
+priv fn pool_line(params: staking.PoolParams, delegating: Vec<[u8; 28]>) -> str {
     let owners = ""
-    for i in 0..params.owners.len() {
+    for i in 0..delegating.len() {
         if i > 0 { owners.push(",") }
-        owners.push(std.enc.hex_str(params.owners[i]))
+        owners.push(std.enc.hex_str(delegating[i]))
     }
     if owners.is_empty() { owners.push("-") }
     let share = lowest(params.margin.numerator, params.margin.denominator)
@@ -344,13 +346,20 @@ priv fn pools(stake: staking.State) -> str {
     o.close()
 }
 
-// The stake of each pool of `snap`, in the order of `snap.pools`, which is ascending.
-priv fn pool_stake(snap: staking.Snapshot) -> Vec<u64> {
+// The stake of each pool of `snap` and its owners among the stakers, in the order of
+// `snap.pools`, which is ascending; `owners` in the order of the stakers' credentials.
+priv fn pool_stake(snap: staking.Snapshot, mut owners: Vec<Vec<[u8; 28]>>) -> Vec<u64> {
     let staked = Vec.filled<u64>(snap.pools.len(), 0)
+    for i in 0..snap.pools.len() { owners.push([]) }
     for i in 0..snap.stakers.len() {
         let pool = snap.stakers[i].pool
         let found = try std.slice.binary_search_by(snap.pools.view_of()) { p => std.bytes.cmp(p.id, pool) }
-        if found is .Ok(at) { staked[at] += snap.stakers[i].stake }
+        if found is .Ok(at) {
+            staked[at] += snap.stakers[i].stake
+            if snap.stakers[i].credential is .Key { hash } {
+                if snap.pools[at].params.owners.contains(hash) { owners[at].push(hash) }
+            }
+        }
     }
     staked
 }
@@ -364,7 +373,8 @@ priv fn snapshot(snap: staking.Snapshot, mut lines: Vec<str>) -> str
         total += staker.stake
         lines.push("${credential(staker.credential)} ${staker.stake} ${std.enc.hex_str(staker.pool)}")
     }
-    let staked = pool_stake(snap)
+    let delegating: Vec<Vec<[u8; 28]>> = []
+    let staked = pool_stake(snap, mut delegating)
     let delegators: u64 = 0
     let per_pool = Object.new()
     for i in 0..snap.pools.len() {
@@ -372,7 +382,7 @@ priv fn snapshot(snap: staking.Snapshot, mut lines: Vec<str>) -> str
         let pool = Object.new()
         pool.add("stake", "${staked[i]}")
         pool.add("delegators", "${snap.pools[i].delegators}")
-        let params: Vec<str> = [pool_line(snap.pools[i].params)]
+        let params: Vec<str> = [pool_line(snap.pools[i].params, delegating[i].clone())]
         pool.add("params", digest(mut params)?)
         per_pool.add(std.enc.hex_str(snap.pools[i].id), pool.close())
     }
@@ -387,16 +397,19 @@ priv fn snapshot(snap: staking.Snapshot, mut lines: Vec<str>) -> str
 }
 
 // The leader election stake (`nesPd`): the pools of the snapshot with delegators, as the reference
-// lists them, with the shares that [[initialstake.distribution]] gives the header checks.
-// `initial`: no epoch boundary has happened.
-priv fn distribution(snap: staking.Snapshot, initial: bool) -> str {
+// lists them, with the shares that [[initialstake.distribution]] gives the header checks. The
+// total is the divisor: at least 1 when a pool is listed. An empty distribution has a total of 0:
+// releases give a placeholder of 0 or 1 there, which epoch.py gives as 0 too.
+priv fn distribution(snap: staking.Snapshot) -> str {
     let total: u64 = 0
     for i in 0..snap.stakers.len() { total += snap.stakers[i].stake }
     let shares = initialstake.distribution(snap)
     let next: u64 = 0
+    let listed: u64 = 0
     let per_pool = Object.new()
     for i in 0..snap.pools.len() {
         if snap.pools[i].delegators == 0 { continue }
+        listed += 1
         let share = "\"0/1\""
         let lovelace: u64 = 0
         if next < shares.len() && shares[next].pool == snap.pools[i].id {
@@ -410,10 +423,9 @@ priv fn distribution(snap: staking.Snapshot, initial: bool) -> str {
         pool.add("vrf", quoted(std.enc.hex_32(snap.pools[i].params.vrf)))
         per_pool.add(std.enc.hex_str(snap.pools[i].id), pool.close())
     }
+    let divisor = if listed == 0 { 0u64 } else if total == 0 { 1u64 } else { total }
     let o = Object.new()
-    // The reference floors the total at 1 to divide by it, but not before the first boundary, when
-    // it holds the distribution of the genesis staking, empty on a chain that started in Byron.
-    o.add("total", "${if total == 0 && !initial { 1u64 } else { total }}")
+    o.add("total", "$divisor")
     o.add("pools", per_pool.close())
     o.close()
 }

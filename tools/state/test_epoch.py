@@ -227,7 +227,7 @@ class Checks(unittest.TestCase):
         major = document["protocol"]["current"][0]
         found |= {
             "snapshot": None, "pools": None,
-            "parameters": {"protocolVersion": {"major": major, "minor": 0}},
+            "parameters": params(major),
             "distribution": {epoch.bech32_encode("pool", bytes.fromhex(p)): {
                 "numerator": now[p]["stake"], "denominator": circulation} for p in now}}
         return epoch.checks(document, internals, found, query, 8)

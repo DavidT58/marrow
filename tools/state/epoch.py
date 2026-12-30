@@ -36,25 +36,32 @@ field:
     accounts      credential reward deposit pool drep pointers (slot:tx:certificate, comma)
     snapshots     credential stake pool     (stakers: delegated, with stake)
     rewardUpdate  credential Leader|Member pool amount
-    params        vrf pledge cost margin rewardAccount owners (comma)     (one line)
+    params        vrf pledge cost margin rewardAccount owners (comma)     (one line); in a
+                  snapshot the owners are those that delegate stake to the pool
 
 The rewardAccount is "testnet:" or "mainnet:" and a credential. Relays and metadata are not
-compared.
+compared. An empty distribution has a total of 0: node releases give a placeholder of 0 or 1.
 
 dump reads the node's ledger state, chain state and UTxO set. It fails unless other queries
 agree with it: lovelace adds up to the maximum supply, the deposits add up, the node's stake of
 outputs equals that of its UTxO set, the current snapshot agrees with stake-distribution, the
-leader distribution with the set snapshot, and protocol-parameters with the protocol version.
-From Babbage on, stake-snapshot, pool-state and stake-address-info (for a few accounts) agree
-too; cardano-cli 10.11 cannot ask them before. The CLI JSON of a Conway state leaves donations
-out: donation is then what the supply lacks in the other pots.
+leader distribution with the set snapshot, and protocol-parameters with the protocol version and
+parameters. From Babbage on, stake-snapshot, pool-state and stake-address-info (for a few
+accounts) agree too; cardano-cli 10.11 cannot ask them before. The CLI JSON of a Conway state
+leaves donations out: donation is then what the supply lacks in the other pots.
+
+cardano-cli 11.7 (node 11.2.4, the Cardano networks) refuses these queries before Conway, and
+node 11.2.4 accepts only NodeToClientV_23, which older releases do not offer. dump then asks
+the node itself over node-to-client (n2c.py) and converts its answers into the CLI's JSON
+(ledgerstate.py, the encodings of cardano-ledger 8af7a3a9).
 
 compare --partial checks only the fields that OTHER has, so an implementation can emit a subset
 (format and point are required); "pulsing" in REF then matches anything.
 
 Public reference points, with tools/reference/reference.py (--chunks N): Prime testnet 2 (the
 genesis staking), 80 and 81 (before and after the boundary into epoch 4, with rewards); Vector
-mainnet 830 (Conway; about 15 minutes to replay once).
+mainnet 830 (Conway; about 15 minutes to replay once); Cardano preprod 5 (first Shelley) and
+165 (first Babbage).
 """
 
 import argparse
@@ -68,6 +75,8 @@ from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 
+import ledgerstate
+import n2c
 import utxo
 from utxo import Bad
 
@@ -258,13 +267,17 @@ def account_line(name, account):
             f"{dash(account['drep'])} {pointers}")
 
 
-def snapshot(stake, delegations, pools):
+def snapshot(stake, delegations, pools, delegators=None):
     """The stakers of a snapshot and its totals per pool, from {credential: coin},
-    {credential: pool} and {pool: parameters}."""
+    {credential: pool} and {pool: parameters}. `delegators` gives the count per pool where the
+    delegations of credentials without stake are not listed (node 11).
+
+    The parameter digest of a pool takes the owners whose stake counts for its pledge, those
+    that delegate stake to it: node 11 keeps no other owner in a snapshot."""
     if stray := stake.keys() - delegations.keys():
         raise Bad(f"stake of credentials without delegation: {sorted(stray)[:3]}")
-    per_pool = {pool: {"stake": 0, "delegators": 0, "params": digest([params_line(params)])}
-                for pool, params in pools.items()}
+    per_pool = {pool: {"stake": 0, "delegators": 0} for pool in pools}
+    staked = {pool: set() for pool in pools}
     lines = []
     total = 0
     for name, pool in delegations.items():
@@ -275,16 +288,25 @@ def snapshot(stake, delegations, pools):
         if coin:
             lines.append(f"{name} {coin} {pool}")
             total += coin
-    summary = {"stakers": len(lines), "stake": total, "delegators": len(delegations),
-               "digest": digest(lines), "pools": per_pool}
+            if pool in staked:
+                staked[pool].add(name)
+    for pool, params in pools.items():
+        owners = [owner for owner in params["owners"] if f"key:{owner}" in staked[pool]]
+        per_pool[pool]["params"] = digest([params_line(params | {"owners": owners})])
+        if delegators is not None:
+            per_pool[pool]["delegators"] = delegators[pool]
+    summary = {"stakers": len(lines), "stake": total,
+               "delegators": len(delegations) if delegators is None
+               else sum(delegators.values()), "digest": digest(lines), "pools": per_pool}
     return summary, sorted(lines)
 
 
 def node_snapshot(item):
-    shape(item, "stake delegations poolParams")
+    shape(item, "stake delegations poolParams", "delegators")
     return snapshot(mapping(item["stake"], credential, amount),
                     mapping(item["delegations"], credential, hex28),
-                    mapping(item["poolParams"], hex28, pool_params))
+                    mapping(item["poolParams"], hex28, pool_params),
+                    mapping(item["delegators"], hex28, amount) if "delegators" in item else None)
 
 
 def reward_update(item):
@@ -478,7 +500,9 @@ def project(answers, detail=False):
                                   "retiring": retiring.get(pool), "future": future.get(pool)}
                   for pool, params in pools.items()},
         "snapshots": stakes,
-        "distribution": {"total": amount(distribution["pdTotalActiveStake"]), "pools": shares},
+        # An empty distribution has no stake: releases give a placeholder divisor of 0 or 1.
+        "distribution": {"total": amount(distribution["pdTotalActiveStake"]) if shares else 0,
+                         "pools": shares},
         "rewardUpdate": rupd,
     }
     if governed is not None:
@@ -571,9 +595,9 @@ def checks(document, internals, answers, query, size):
             require(all(other.get(pool, 0) == coin for pool, coin in held.items())
                     and all(held.get(pool, 0) == coin for pool, coin in other.items()),
                     f"{name} stake per pool, ledger state against stake-snapshot", held, other)
-            require(answers["snapshot"]["total"][key] == document["snapshots"][name]["stake"],
-                    f"total {name} stake", document["snapshots"][name]["stake"],
-                    answers["snapshot"]["total"][key])
+            # Node 11 gives 1 for a total of no stake.
+            total, stake = answers["snapshot"]["total"][key], document["snapshots"][name]["stake"]
+            require(total == stake or (total, stake) == (1, 0), f"total {name} stake", stake, total)
         report.append(f"check stake-snapshot: mark, set and go of "
                       f"{len(answers['snapshot']['pools'])} pools")
 
@@ -624,6 +648,11 @@ def checks(document, internals, answers, query, size):
     found = shape(answers["parameters"]["protocolVersion"], "major minor")
     require((found["major"], found["minor"]) == (major, minor), "protocol version",
             (major, minor), found)
+    found = {name: (ratio if name in RATIOS else amount)(answers["parameters"].get(key))
+             for name, key in PARAMETERS.items()}
+    held = {name: document["parameters"]["current"][name] for name in PARAMETERS}
+    require(found == held, "parameters, ledger state against protocol-parameters", held, found)
+    report.append(f"check protocol-parameters: version and {len(found)} parameters")
 
     registered = internals["accounts"]
     chosen = sample(registered, size)
@@ -676,6 +705,61 @@ def optional(query, *what):
         return None
 
 
+REFUSED = "This query is not supported in the era"  # cardano-cli 11.7 before Conway
+
+
+def direct(query, socket, magic, network):
+    """`query`, answering from the node itself (n2c) what cardano-cli 11.7 refuses before
+    Conway, in the JSON that cardano-cli writes."""
+    era = None
+
+    def answer(*what):
+        nonlocal era
+        try:
+            return query(*what)
+        except Bad as error:
+            if REFUSED not in str(error):
+                raise
+        era = era or read_json(query("tip"))["era"]
+        with n2c.Client(socket, magic) as node:
+            data = json.dumps(node_answer(node, era, network, what)).encode()
+        if "--out-file" not in what:
+            return data
+        Path(what[what.index("--out-file") + 1]).write_bytes(data)
+        return b""
+
+    return answer
+
+
+def node_answer(node, era, network, what):
+    """What `cardano-cli query what...` writes, from the node's own queries."""
+    name = what[0]
+    if name == "ledger-state":
+        return ledgerstate.new_epoch_state(node.current(era, n2c.NEW_EPOCH_STATE), network)
+    if name == "protocol-state":
+        return ledgerstate.chain_state(node.current(era, n2c.CHAIN_DEP_STATE))
+    if name == "pool-state":
+        return ledgerstate.pool_state(node.current(era, n2c.POOL_STATE), network)
+    if name == "stake-snapshot":
+        return ledgerstate.stake_snapshot(node.current(era, n2c.STAKE_SNAPSHOTS))
+    if name == "stake-distribution":
+        found = ledgerstate.pool_distribution(node.current(era, n2c.STAKE_DISTRIBUTION))
+        return {bech32_encode("pool", bytes.fromhex(pool)): item["individualPoolStake"]
+                for pool, item in found["unPoolDistr"].items()}
+    if name == "stake-address-info":
+        _, raw = utxo.bech32(what[what.index("--address") + 1])
+        holder = (raw[0] >> 4 & 1, raw[1:])
+        listed, deposits = n2c.account_queries([holder])
+        delegations, rewards = node.current(era, listed)
+        if holder not in rewards:
+            return []
+        pool = delegations.get(holder)
+        return [{"rewardAccountBalance": rewards[holder],
+                 "delegationDeposit": node.current(era, deposits).get(holder),
+                 "stakeDelegation": pool and bech32_encode("pool", pool)}]
+    raise Bad(f"no query of the node for {name}")
+
+
 def ask(query):
     """The answers of the node's queries that the document and the checks use. They come from
     stdout, which holds JSON in all releases; --out-file of ledger-state and protocol-state is
@@ -700,7 +784,9 @@ def dump_command(args):
     if not (network and config):
         raise Bad("dump needs the environment of the lab (REFERENCE_PROFILE, REFERENCE_CONFIG)")
     genesis = lab_genesis(Path(config))
-    query = utxo.node_query(args)
+    query = direct(utxo.node_query(args), args.socket or os.environ.get("REFERENCE_SOCKET"),
+                   int(args.magic or os.environ.get("REFERENCE_MAGIC", 0)),
+                   NETWORK_IDS[genesis["networkId"]])
     tip = utxo.lab_tip(query)
     answers = ask(query)
     window = 4 * amount(genesis["securityParam"]) / Fraction(genesis["activeSlotsCoeff"])

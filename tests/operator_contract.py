@@ -1036,7 +1036,7 @@ def broken_reload(lab):
     check_exit(process, launch)
 
 
-# Restarts over stored blocks: the ledger is replayed from genesis at each start.
+# Restarts from a real store, including the local checkpoint when one is immutable.
 
 def store_of(lab):
     """A copy of one replayed Vector testnet store, and the report of the replay."""
@@ -1068,9 +1068,18 @@ def recovering(lab, mode):
         launch = lab.node('vector-testnet') if mode == 'run' else lab.dingo('vector-testnet')
         shutil.copytree(store, launch.database)
     process = lab.start(launch)
-    time.sleep(2)
-    assert process.alive(), process.context()
-    assert not launch.socket.exists(), 'recovery ended within 2 s; raise --blocks'
+    # A checkpoint can finish in less time than a fixed startup delay.
+    # Observe actual progress, not just a bound port or the absence of a socket.
+    def replaying():
+        assert not launch.socket.exists(), 'recovery ended before observation; raise --blocks'
+        if ARGS.reference:
+            return ekg_status() == 200 and status(12789, '/metrics') == 200
+        state = samples(12789 if mode == 'run' else METRICS_PORT)
+        assert state.get('marrow_recovery_target') == report['height'], state
+        assert 'marrow_validated_slot' not in state, state
+        return 0 < state['marrow_recovery_height'] < report['height']
+
+    process.wait_for(replaying, 'validation of stored blocks')
     return launch, process, report
 
 

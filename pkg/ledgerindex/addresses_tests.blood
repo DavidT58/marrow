@@ -1,0 +1,211 @@
+namespace ledgerindex
+
+priv fn enterprise(fill: u8) -> Vec<u8> {
+    let bytes: Vec<u8> = [0x60]
+    for _ in 0..28u64 { bytes.push(fill) }
+    bytes
+}
+
+priv fn base_address(fill: u8) -> Vec<u8> {
+    let bytes: Vec<u8> = [0x00]
+    for _ in 0..56u64 { bytes.push(fill) }
+    bytes
+}
+
+// A testnet pointer address with these pointer bytes.
+priv fn pointer_address(numbers: [u8]) -> Vec<u8> {
+    let bytes: Vec<u8> = [0x40]
+    for _ in 0..28u64 { bytes.push(0xdd) }
+    bytes.push_bytes(numbers)
+    bytes
+}
+
+// `[#6.24(bytes .cbor [root, {}, 0]), crc32]`
+priv fn byron_address(fill: u8) -> Vec<u8> {
+    let body: Vec<u8> = [0x83, 0x58, 0x1c]
+    for _ in 0..28u64 { body.push(fill) }
+    body.push_bytes(b"\xa0\x00")
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.tag(cbor.TAG_ENCODED_CBOR)
+    e.bytes(body.view_of())
+    e.u64(std.hash.crc32(body.view_of()).to_u64())
+    e.finish()
+}
+
+// An enterprise address that no output is at.
+priv fn absent_address(n: u64) -> Vec<u8> {
+    let bytes = enterprise(0xee)
+    bytes[27] = (n >> 8).to_u8()
+    bytes[28] = (n & 0xff).to_u8()
+    bytes
+}
+
+priv fn funded(n: u8, lovelace: u64, move address: Vec<u8>) -> origin.Output {
+    origin.Output { input: transaction.Input { id: [n; 32], index: 0 }, lovelace, address, source: .InitialFunds }
+}
+
+// Outputs of the later blocks, in input order: four to a transaction, their indexes past one byte.
+priv fn nth(i: u64) -> transaction.Input {
+    let id: [u8; 32] = [0; 32]
+    id[0] = 0x20
+    id[1] = (i / 4).to_u8()
+    transaction.Input { id, index: ((i % 4) * 100).to_u16() }
+}
+
+priv fn made(i: u64, address: [u8], lovelace: u64) -> utxo.Entry {
+    utxo.Entry { input: nth(i), cell: utxo.Cell.coin_only(address, lovelace) }
+}
+
+priv fn queries() -> Vec<Vec<Vec<u8>>> {
+    let a = enterprise(0xaa)
+    let b = base_address(0xbb)
+    let short = pointer_address(b"\x01\x02\x03")
+    let long = pointer_address(b"\x80\x01\x80\x02\x03")
+    // More ranges than one page opens, and more addresses than the index takes: the second reads
+    // the whole set instead.
+    let several: Vec<Vec<u8>> = [a.clone(), b.clone()]
+    for n in 0..300u64 { several.push(absent_address(n)) }
+    let many: Vec<Vec<u8>> = [a.clone(), b.clone()]
+    for n in 0..1100u64 { many.push(absent_address(n)) }
+    let all: Vec<Vec<u8>> = [a.clone(), b.clone(), enterprise(0xcc), long.clone(), byron_address(0x11)]
+    [
+        [a.clone()],
+        [b.clone()],
+        [b.clone(), a.clone(), b.clone()],
+        [short],
+        [long],
+        [byron_address(0x11)],
+        move all,
+        [absent_address(0)],
+        [],
+        move several,
+        move many,
+    ]
+}
+
+// What the ledger itself writes for the outputs at `addresses`: it reads the whole set.
+priv fn ledger_view(coins: utxo.Utxo, addresses: [Vec<u8>]) -> Vec<u8>
+    fails { cbor.Error, address.Error, localanswers.Error } {
+    let list: Vec<[u8]> = []
+    for data in addresses { list.push(data.view_of()) }
+    let out = cbor.Encoder.new()
+    localanswers.utxo_by_addresses(coins, .Babbage, list.view_of(), localanswers.Limits {}, mut out)?
+    out.finish()
+}
+
+priv fn pages(db: store.Store, pin: store.Pin, mut scan: MapScan) -> (Vec<u8>, u64) needs { store.Native } fails { Error } {
+    let out = cbor.Encoder.new()
+    let steps: u64 = 1
+    while !scan.next(db, pin, mut out)? { steps += 1 }
+    (out.finish(), steps)
+}
+
+// The answer of the index at `pin` as one item. The paged answer, also after a rewind, is the same.
+priv fn index_view(db: store.Store, pin: store.Pin, addresses: [Vec<u8>]) -> (Vec<u8>, u64)
+    needs { store.Native } fails { localquery.Error, Error } {
+    let list: Vec<[u8]> = []
+    for data in addresses { list.push(data.view_of()) }
+    let raw: Vec<u8> = [0x81, 0x06]
+    let request = acquire.LedgerRequest { era: .Babbage, query: .UtxoByAddress { addresses: list }, raw: raw.view_of() }
+    let version = localquery.Version.new(20)?
+    let out = cbor.Encoder.new()
+    answer(db, pin, request, version, mut out)?
+    let .Some(scan) = map_scan(db, pin, request, version)? else { fail Error.Unsupported }
+    let (first, steps) = pages(db, pin, mut scan)?
+    scan.rewind()?
+    let (again, _) = pages(db, pin, mut scan)?
+    let whole = out.finish()
+    assert first == whole && again == whole
+    (whole, steps)
+}
+
+test "the address index answers as the ledger does, at each height and after a rollback" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("ledgerindex")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity_of_writes(), true)?
+        defer db.close()
+        let a = enterprise(0xaa)
+        let b = base_address(0xbb)
+        // Bytes after an address are dropped before Babbage: the ledger keeps `a`.
+        let trailing = enterprise(0xaa)
+        trailing.push_bytes(b"\x01\x02")
+        let genesis = origin.Utxo {
+            outputs: [
+                funded(1, 5, a.clone()), funded(2, 6, b.clone()), funded(3, 7, trailing.clone()),
+                funded(4, 8, pointer_address(b"\x80\x01\x80\x02\x03")), funded(5, 9, byron_address(0x11)),
+                funded(6, 0, a.clone()),
+            ],
+            total: 35, max_supply: 1_000_000, unapplied_funds: 0,
+        }
+        let coins = utxo.Utxo.start(move genesis)
+        let era: localquery.Era = .Babbage
+        let asked = queries()
+        let expected: Vec<Vec<Vec<u8>>> = []
+
+        let meta: Vec<u8> = [FORMAT, era.index().to_u8()]
+        let first: Vec<store.Write> = [.Put { key: [META], value: meta }]
+        put_outputs(coins, [], true, mut first)?
+        commit(mut db, first)?
+        let at_one: Vec<Vec<u8>> = []
+        for addresses in asked { at_one.push(ledger_view(coins, addresses.view_of())?) }
+        expected.push(move at_one)
+
+        // Many outputs, interleaved between the addresses; one made and spent in the block.
+        let entries: Vec<utxo.Entry> = []
+        for i in 0..320u64 {
+            let at: [u8] = if i % 3 == 0 { a.view_of() } else if i % 3 == 1 { b.view_of() } else { trailing.view_of() }
+            entries.push(made(i, at, 1 + i))
+        }
+        let c = enterprise(0xcc)
+        let start = coins.replace([transaction.Input { id: [1; 32], index: 0 }], move entries)?
+        let again = coins.replace([nth(7)], [made(400, c.view_of(), 3)])?
+        let second: Vec<store.Write> = []
+        put_outputs(coins, [start, again], false, mut second)?
+        commit(mut db, second)?
+        let at_two: Vec<Vec<u8>> = []
+        for addresses in asked { at_two.push(ledger_view(coins, addresses.view_of())?) }
+        expected.push(move at_two)
+
+        // A translation removes the empty output, then a transaction spends some of the rest.
+        let translated = coins.translate(2)?
+        let gone: Vec<transaction.Input> = [transaction.Input { id: [3; 32], index: 0 }]
+        for i in 0..320u64 {
+            if i % 5 == 0 { gone.push(nth(i)) }
+        }
+        let later = coins.replace(gone.view_of(), [made(401, trailing.view_of(), 11)])?
+        let third: Vec<store.Write> = []
+        put_outputs(coins, [translated, later], false, mut third)?
+        commit(mut db, third)?
+        let at_three: Vec<Vec<u8>> = []
+        for addresses in asked { at_three.push(ledger_view(coins, addresses.view_of())?) }
+        expected.push(move at_three)
+
+        // At the origin block: the outputs under their ledger forms, the empty one too.
+        assert expected[0][0][0] == 0xa3 && expected[0][3][0] == 0xa1 && expected[0][5][0] == 0xa1
+        for height in 1..=3u64 {
+            let pin = db.pin(height)?
+            for q in 0..asked.len() {
+                let (answered, steps) = index_view(db, pin, asked[q].view_of())?
+                assert answered == expected[height - 1][q]
+                // Both answers of `a` and `b` take pages: the index reads them in input order.
+                if height == 2 && q == 2 { assert steps > 2 }
+            }
+            db.unpin(move pin)
+        }
+
+        let held = db.pin(3)?
+        let .Some(one) = db.point_at(1)? else { return }
+        let _ = db.commit(db.tip().point, one, [])?
+        for q in 0..asked.len() {
+            assert index_view(db, held, asked[q].view_of())?.0 == expected[2][q]
+        }
+        db.unpin(move held)
+        let pin = db.pin(1)?
+        for q in 0..asked.len() {
+            assert index_view(db, pin, asked[q].view_of())?.0 == expected[0][q]
+        }
+        db.unpin(move pin)
+    }
+}

@@ -1,0 +1,120 @@
+// The address index: for each unspent output a record without a value, under its address as the
+// ledger keeps it. A query for a few addresses reads their ranges of the index and merges them in
+// input order. The length of the address precedes it in the key, so a range holds no output of
+// another address.
+namespace ledgerindex
+
+/// A query for more distinct addresses filters one scan of the whole set instead: each address
+/// costs a range of the index and its own scan, and a large query costs more than that scan.
+priv const MAX_RANGES: u64 = 1024
+// The entries that the first scan of a range and each later one read at most. A query for many
+// addresses reads little ahead, and a long range soon reads by pages.
+priv const FIRST_SCAN: u64 = 4
+priv const RANGE_SCAN: u64 = 128
+
+priv fn address_prefix(address: [u8]) -> Vec<u8> fails { Error } {
+    if address.len() > std.u16.MAX.to_u64() { fail .Ledger { reason: "an address that the index cannot hold" } }
+    let length = address.len().to_u16()
+    let key: Vec<u8> = [ADDRESS, (length >> 8).to_u8(), (length & 0xff).to_u8()]
+    key.push_bytes(address)
+    key
+}
+
+// The index key of the output `cell` of `input`.
+priv fn address_key(input: transaction.Input, cell: utxo.Cell) -> Vec<u8> fails { Error } {
+    let at = try { localanswers.ledger_address(cell.kind, cell.bytes())? } catch {
+        _ => fail .Ledger { reason: "an output address that does not decode" },
+    }
+    let key = address_prefix(at.view_of())?
+    push_input(mut key, input)
+    key
+}
+
+// The range of one address of a query, and the inputs that its last scan read ahead.
+priv struct Range {
+    prefix: Vec<u8>
+    // Where the next scan of the range starts.
+    from: Vec<u8>
+    waiting: std.VecDeque<transaction.Input>
+    // The entries that the next scan reads at most.
+    size: u64
+    done: bool
+}
+
+// The first input of a range that is not written yet.
+@derive(Copy, Eq, Ord)
+priv struct Head {
+    input: transaction.Input
+    range: u64
+}
+
+// The outputs at the addresses of a query, merged from their ranges in input order.
+priv struct Merge {
+    ranges: Vec<Range>
+    heads: std.BinaryHeap<std.Reverse<Head>>
+    // The ranges that have been read, and give the heads.
+    opened: u64
+}
+
+// The merge of the ranges of `wanted`, or .None when the query is to read the whole set instead.
+priv fn merge_of(wanted: Option<localanswers.Addresses>) -> Option<Merge> fails { Error } {
+    let .Some(addresses) = wanted else { return .None }
+    let forms = addresses.ledger_forms()
+    if forms.len() > MAX_RANGES { return .None }
+    let ranges = Vec.with_capacity<Range>(forms.len())
+    for address in forms {
+        let prefix = address_prefix(address.view_of())?
+        ranges.push(Range {
+            from: prefix.clone(), prefix, waiting: std.VecDeque.new(), size: FIRST_SCAN, done: false,
+        })
+    }
+    .Some(Merge { ranges, heads: std.BinaryHeap.new(), opened: 0 })
+}
+
+priv fn read_range(db: store.Store, pin: store.Pin, mut range: Range) needs { store.Native } fails { Error } {
+    let page = pin.scan(db, range.from.view_of(), range.size) catch { e => fail .Store { error: e } }
+    for entry in page {
+        let key = entry.key.view_of()
+        if !std.bytes.starts_with(key, range.prefix.view_of()) { break }
+        if key.len() != range.prefix.len() + INPUT_BYTES { fail .Corrupt { reason: "a bad address index key" } }
+        range.waiting.push_back(read_input(key[range.prefix.len()..]))
+    }
+    // Nothing waited before: fewer entries than asked for end the range.
+    if range.waiting.len() < range.size {
+        range.done = true
+    } else {
+        range.from = page[page.len() - 1].key.clone()
+        range.from.push(0)
+        range.size = std.num.min(range.size * 2, RANGE_SCAN)
+    }
+}
+
+// Takes the next input of range `at` into the heads, reading on when none waits.
+priv fn advance(db: store.Store, pin: store.Pin, mut merge: Merge, at: u64) needs { store.Native } fails { Error } {
+    if merge.ranges[at].waiting.is_empty() && !merge.ranges[at].done { read_range(db, pin, mut merge.ranges[at])? }
+    if merge.ranges[at].waiting.pop_front() is .Some(input) {
+        merge.heads.push(std.Reverse.new(Head { input, range: at }))
+    }
+}
+
+// Adds at most `limit` of the next outputs to `found`, in input order. True when none is left. The
+// first calls only read the ranges, at most `limit` of them each, so a page does bounded work.
+priv fn merge_page(db: store.Store, pin: store.Pin, mut merge: Merge, mut found: localanswers.Utxos, limit: u64)
+    -> bool needs { store.Native } fails { Error } {
+    if merge.opened < merge.ranges.len() {
+        let end = std.num.min(merge.opened + limit, merge.ranges.len())
+        for at in merge.opened..end { advance(db, pin, mut merge, at)? }
+        merge.opened = end
+        if end < merge.ranges.len() { return false }
+    }
+    for _ in 0..limit {
+        let .Some(least) = merge.heads.pop() else { return true }
+        let head = least.into_inner()
+        let .Some(value) = get(db, pin, output_key(head.input))? else {
+            fail .Corrupt { reason: "the address index names a missing output" }
+        }
+        add_output(mut found, head.input, value)?
+        advance(db, pin, mut merge, head.range)?
+    }
+    merge.heads.is_empty()
+}

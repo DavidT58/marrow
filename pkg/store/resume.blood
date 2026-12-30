@@ -1,0 +1,334 @@
+namespace store
+
+// Restart checkpoints: opaque bytes that the ledger saves, so that a restart need not replay the
+// chain from origin. Two slots take turns. A write stores one chunk per call and publishes the
+// header in a synced batch with the last one; a slot without a header holds no checkpoint. The
+// newest immutable checkpoint stays until a newer one is immutable, and a volatile one is left to
+// mature, so that frequent writes cannot keep both slots volatile. The caller vouches for the
+// bytes; the store only binds them to the database and the block they follow. Records:
+//   k<u8 slot>             header: tag, u64 sequence, u64 height, tip (u64 slot, [32] hash,
+//                          u64 number; zeros at origin), u64 total size, the identity
+//   k<u8 slot><u32 index>  chunk of CHUNK_BYTES bytes; the last one holds the rest
+
+/// The largest checkpoint that a store keeps.
+pub const MAX_CHECKPOINT_BYTES: u64 = 4_294_967_296
+
+priv const CHUNK_BYTES: u64 = 2_097_152
+priv const SLOTS: u64 = 2
+priv const HEADER_TAG: str = "marrow.checkpoint.1"
+
+/// The published header of a slot.
+@derive(Eq)
+priv struct Kept {
+    // Each write takes a greater one than the headers that it finds.
+    sequence: u64
+    height: u64
+    tip: wire.Tip
+    total: u64
+}
+
+/// A checkpoint on its way into a slot; each [[CheckpointWrite.advance]] stores one more chunk.
+pub struct CheckpointWrite {
+    priv instance: u64
+    priv height: u64
+    priv tip: wire.Tip
+    priv bytes: Vec<u8>
+    // The store's number of this write once it has a slot, 0 before.
+    priv writer: u64
+    priv slot: u64
+    priv sequence: u64
+    priv chunks: u64
+    priv done: bool
+}
+
+/// A published checkpoint being read back; see [[Store.latest_checkpoint]].
+pub struct CheckpointRead {
+    /// The number of blocks that the checkpoint follows.
+    pub height: u64
+    /// The tip after those blocks.
+    pub tip: wire.Tip
+    priv instance: u64
+    priv slot: u64
+    priv kept: Kept
+    priv bytes: std.bytes.Bytes
+    priv chunks: u64
+}
+
+/// Whether a checkpoint of the current tip would add one: false at origin, when this tip has one
+/// already, and while both slots keep theirs. Ask while no write is under way, before building the
+/// bytes of the next one.
+pub fn Store.checkpoint_due(s: Store) -> bool needs { Native } fails { Error } {
+    if s.unusable || s.height == 0 { return false }
+    for slot in 0..SLOTS {
+        if read_header(s.db, s.read, slot, s.identity)? is .Some(kept) && kept.height == s.height && kept.tip == s.tip {
+            return false
+        }
+    }
+    choose_slot(s, s.height, s.tip)?.is_some()
+}
+
+/// Starts to save `bytes`, the state after the first `height` blocks, whose tip is `tip`. Call it
+/// once those blocks are committed; nothing is written until [[CheckpointWrite.advance]]. One write
+/// at a time: a later one takes over from an unfinished one. Fails `StaleTip` when the chain has
+/// another block at `height`, and `Io` for more than `MAX_CHECKPOINT_BYTES`.
+pub fn Store.begin_checkpoint(s: Store, height: u64, tip: wire.Tip, move bytes: Vec<u8>) -> CheckpointWrite
+    needs { Native } fails { Error } {
+    if s.unusable { fail .Unusable }
+    if bytes.len() > MAX_CHECKPOINT_BYTES {
+        fail .Io { op: "checkpoint", message: "${bytes.len()} bytes exceed the limit of $MAX_CHECKPOINT_BYTES" }
+    }
+    if !on_chain(s, height, tip)? { fail .StaleTip }
+    CheckpointWrite { instance: s.instance, height, tip, bytes, writer: 0, slot: 0, sequence: 0, chunks: 0, done: false }
+}
+
+/// Stores the next chunk. True when nothing is left to do: the checkpoint is published, its block
+/// was replaced, a later write took over, or both slots keep theirs (see [[Store.checkpoint_due]]).
+/// Blocks may be committed between calls. Checkpoint writes change no chain record and do not count
+/// against snapshot bounds; a failed one leaves the store unusable, as a failed commit does.
+pub fn CheckpointWrite.advance(mut w: CheckpointWrite, mut s: Store) -> bool needs { Native } fails { Error } {
+    if w.done { return true }
+    if w.instance != s.instance { fail .SnapshotGone }
+    if s.unusable { fail .Unusable }
+    let current = on_chain(s, w.height, w.tip)?
+    let batch = Native.batch_create()
+    defer Native.batch_destroy(batch)
+    if w.writer == 0 {
+        let target: Option<(u64, u64)> = if current { choose_slot(s, w.height, w.tip)? } else { .None }
+        let .Some((slot, sequence)) = target else { return w.stop() }
+        // Drops the slot's old checkpoint, or the chunks of an unfinished write.
+        clear_slot(batch, slot)
+        s.writer += 1
+        w.writer = s.writer
+        w.slot = slot
+        w.sequence = sequence
+    } else if w.writer != s.writer {
+        return w.stop()
+    } else if !current {
+        clear_slot(batch, w.slot)
+        write_checkpoint(mut s, batch)?
+        return w.stop()
+    }
+    let total = w.bytes.len()
+    if w.chunks < chunk_count(total) {
+        let start = w.chunks * CHUNK_BYTES
+        let end = start + chunk_len(total, w.chunks)
+        Native.batch_put(batch, chunk_key(w.slot, w.chunks), w.bytes.view_of()[start..end])
+        w.chunks += 1
+    }
+    // The header goes with the last chunk, so it never names a missing one.
+    let last = w.chunks == chunk_count(total)
+    if last {
+        let kept = Kept { sequence: w.sequence, height: w.height, tip: w.tip, total }
+        Native.batch_put(batch, header_key(w.slot), encode_header(kept, s.identity))
+    }
+    write_checkpoint(mut s, batch)?
+    if last { return w.stop() }
+    false
+}
+
+/// Ends the write and frees its bytes; true, as [[CheckpointWrite.advance]] then reports.
+priv fn CheckpointWrite.stop(mut w: CheckpointWrite) -> bool {
+    w.done = true
+    w.bytes = []
+    true
+}
+
+/// The newest checkpoint of the chain at or below the immutable height, if there is one.
+pub fn Store.latest_checkpoint(s: Store) -> Option<CheckpointRead> needs { Native } fails { Error } {
+    let best: Option<(u64, Kept)> = .None
+    for slot in 0..SLOTS {
+        let .Some(kept) = read_header(s.db, s.read, slot, s.identity)? else { continue }
+        if kept.height > s.immutable || !on_chain(s, kept.height, kept.tip)? { continue }
+        let newer = if best is .Some((_, other)) { later(kept, other) } else { true }
+        if newer { best = .Some((slot, kept)) }
+    }
+    let .Some((slot, kept)) = best else { return .None }
+    .Some(CheckpointRead {
+        height: kept.height,
+        tip: kept.tip,
+        instance: s.instance,
+        slot,
+        kept,
+        bytes: std.bytes.Bytes.new(),
+        chunks: 0,
+    })
+}
+
+/// Reads the next chunk; true once all are in. Fails `SnapshotGone` when the slot was written
+/// again meanwhile, and `Corrupt` when a chunk is missing or has the wrong size.
+pub fn CheckpointRead.advance(mut r: CheckpointRead, s: Store) -> bool needs { Native } fails { Error } {
+    if r.instance != s.instance { fail .SnapshotGone }
+    let total = r.kept.total
+    let count = chunk_count(total)
+    if r.chunks == count { return true }
+    let kept = read_header(s.db, s.read, r.slot, s.identity)?
+    if !(kept is .Some(now) && now == r.kept) { fail .SnapshotGone }
+    if r.chunks == 0 {
+        // The header alone must not size the buffer: its last chunk has to be there too.
+        let size = db_len(s.db, s.read, chunk_key(r.slot, count - 1))?
+        if size != .Some(chunk_len(total, count - 1)) { fail corrupt("checkpoint chunk is missing or has the wrong size") }
+        r.bytes = std.bytes.Bytes.zeroed(total)
+    }
+    let start = r.chunks * CHUNK_BYTES
+    let end = start + chunk_len(total, r.chunks)
+    if !db_read(s.db, s.read, chunk_key(r.slot, r.chunks), mut r.bytes.slice_mut(start, end))? {
+        fail corrupt("checkpoint chunk is missing")
+    }
+    r.chunks += 1
+    r.chunks == count
+}
+
+/// The bytes of the checkpoint. Fails `Interrupted` before [[CheckpointRead.advance]] returned true.
+pub fn CheckpointRead.finish(move r: CheckpointRead) -> Vec<u8> fails { Error } {
+    if r.chunks != chunk_count(r.kept.total) { fail .Interrupted }
+    let CheckpointRead { bytes, .. } = move r
+    bytes.into_vec()
+}
+
+/// Where a new checkpoint of `tip` at `height`, a block of the chain, goes and its sequence
+/// number; `.None` while both slots keep theirs. A slot without a header goes first (so the next
+/// write clears what an unfinished one left), then a replaced block's checkpoint, then a volatile
+/// one of this same point, then the older of two immutable ones.
+priv fn choose_slot(s: Store, height: u64, tip: wire.Tip) -> Option<(u64, u64)> needs { Native } fails { Error } {
+    let slots: Vec<Option<Kept>> = []
+    for slot in 0..SLOTS { slots.push(read_header(s.db, s.read, slot, s.identity)?) }
+    let sequence: u64 = 1
+    for slot in 0..SLOTS {
+        if slots[slot] is .Some(kept) { sequence = std.num.max(sequence, kept.sequence + 1) }
+    }
+    for slot in 0..SLOTS {
+        if slots[slot].is_none() { return .Some((slot, sequence)) }
+    }
+    for slot in 0..SLOTS {
+        if slots[slot] is .Some(kept) && !on_chain(s, kept.height, kept.tip)? { return .Some((slot, sequence)) }
+    }
+    for slot in 0..SLOTS {
+        if slots[slot] is .Some(kept) && kept.height > s.immutable && kept.height == height && kept.tip == tip {
+            return .Some((slot, sequence))
+        }
+    }
+    if slots[0] is .Some(a) && slots[1] is .Some(b) && a.height <= s.immutable && b.height <= s.immutable {
+        let older: u64 = if later(a, b) { 1 } else { 0 }
+        return .Some((older, sequence))
+    }
+    .None
+}
+
+/// Whether `a` is a later checkpoint than `b`.
+priv fn later(a: Kept, b: Kept) -> bool {
+    a.height > b.height || (a.height == b.height && a.sequence > b.sequence)
+}
+
+/// Whether the block at `height` is still the one that `tip` names.
+priv fn on_chain(s: Store, height: u64, tip: wire.Tip) -> bool needs { Native } fails { Error } {
+    height <= s.height && tip_at(s.db, s.read, height)? == tip
+}
+
+/// Checks the chunks of `slot` from index 0 on and returns their number: with a header, exactly
+/// those that it names; without one, the full ones that an unfinished write left.
+priv fn check_slot(s: Store, slot: u64) -> u64 needs { Native } fails { Error } {
+    let header = read_header(s.db, s.read, slot, s.identity)?
+    let chunks: u64 = 0
+    while chunks < chunk_count(MAX_CHECKPOINT_BYTES) {
+        let .Some(size) = db_len(s.db, s.read, chunk_key(slot, chunks))? else { break }
+        let fits = if header is .Some(kept) {
+            chunks < chunk_count(kept.total) && size == chunk_len(kept.total, chunks)
+        } else {
+            size == CHUNK_BYTES
+        }
+        if !fits { fail corrupt("checkpoint chunk has the wrong size") }
+        chunks += 1
+    }
+    if header is .Some(kept) && chunks != chunk_count(kept.total) { fail corrupt("checkpoint chunk is missing") }
+    chunks
+}
+
+/// Writes and syncs checkpoint records.
+priv fn write_checkpoint(mut s: Store, batch: BatchRef) needs { Native } fails { Error } {
+    let error: u64 = 0
+    Native.batch_write(s.db, s.write, batch, mut error)
+    if error != 0 {
+        s.unusable = true
+        check(error, "checkpoint")?
+    }
+}
+
+/// Deletes the header and chunks of `slot`.
+priv fn clear_slot(batch: BatchRef, slot: u64) needs { Native } {
+    let end: Vec<u8> = [KIND_CHECKPOINT, slot.to_u8() + 1]
+    Native.batch_delete_range(batch, header_key(slot), end)
+}
+
+priv fn header_key(slot: u64) -> Vec<u8> { [KIND_CHECKPOINT, slot.to_u8()] }
+
+priv fn chunk_key(slot: u64, index: u64) -> Vec<u8> {
+    let key = std.bytes.Bytes.with_capacity(6)
+    key.push_byte(KIND_CHECKPOINT)
+    key.push_byte(slot.to_u8())
+    key.push_u32_be(index.to_u32())
+    key.into_vec()
+}
+
+priv fn chunk_count(total: u64) -> u64 { (total + CHUNK_BYTES - 1) / CHUNK_BYTES }
+
+priv fn chunk_len(total: u64, index: u64) -> u64 { std.num.min(CHUNK_BYTES, total - index * CHUNK_BYTES) }
+
+/// The size of a header of the database of `identity`.
+priv fn header_len(identity: [u8]) -> u64 { HEADER_TAG.len() + 72 + identity.len() }
+
+priv fn encode_header(kept: Kept, identity: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(header_len(identity))
+    out.push_str(HEADER_TAG)
+    out.push_u64_be(kept.sequence)
+    out.push_u64_be(kept.height)
+    match kept.tip.point {
+        .Origin => {
+            let none: [u8; 32] = [0; 32]
+            out.push_u64_be(0)
+            out.push_bytes(none)
+        },
+        .At { slot, hash } => {
+            out.push_u64_be(slot)
+            out.push_bytes(hash)
+        },
+    }
+    out.push_u64_be(kept.tip.number)
+    out.push_u64_be(kept.total)
+    out.push_bytes(identity)
+    out.into_vec()
+}
+
+/// The header of `slot`, if it has one. It must bind this database.
+priv fn read_header(db: DbRef, read: ReadRef, slot: u64, identity: [u8]) -> Option<Kept>
+    needs { Native } fails { Error } {
+    let size = header_len(identity)
+    let value = std.bytes.Bytes.zeroed(size)
+    if !db_read(db, read, header_key(slot), mut value.slice_mut(0, size))? { return .None }
+    .Some(decode_header(value.view_of(), identity)?)
+}
+
+/// `bytes` is as long as [[header_len]].
+priv fn decode_header(bytes: [u8], identity: [u8]) -> Kept fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(tag) = r.take(HEADER_TAG.len()) else { fail corrupt("checkpoint header is truncated") }
+    if !std.bytes.eq(tag, HEADER_TAG) { fail corrupt("unknown checkpoint format") }
+    let .Some(sequence) = r.u64_be() else { fail corrupt("checkpoint header is truncated") }
+    let .Some(height) = r.u64_be() else { fail corrupt("checkpoint header is truncated") }
+    let .Some(slot) = r.u64_be() else { fail corrupt("checkpoint header is truncated") }
+    let .Some(raw) = r.take(32) else { fail corrupt("checkpoint header is truncated") }
+    let .Some(number) = r.u64_be() else { fail corrupt("checkpoint header is truncated") }
+    let .Some(total) = r.u64_be() else { fail corrupt("checkpoint header is truncated") }
+    let .Some(bound) = r.take(identity.len()) else { fail corrupt("checkpoint header is truncated") }
+    if !std.bytes.eq(bound, identity) { fail corrupt("checkpoint of another database") }
+    if total > MAX_CHECKPOINT_BYTES { fail corrupt("checkpoint exceeds the size limit") }
+    let hash: [u8; 32] = [0; 32]
+    for i in 0..32u64 { hash[i] = raw[i] }
+    let point: wire.Point = if height > 0 {
+        .At { slot, hash }
+    } else {
+        let none: [u8; 32] = [0; 32]
+        if slot != 0 || number != 0 || !std.bytes.eq(hash, none) { fail corrupt("checkpoint header has a tip at origin") }
+        .Origin
+    }
+    Kept { sequence, height, tip: wire.Tip { point, number }, total }
+}

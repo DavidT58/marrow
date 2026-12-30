@@ -1,0 +1,368 @@
+namespace store
+
+/// `size` bytes that differ between positions, chunks and salts.
+priv fn payload(size: u64, salt: u64) -> Vec<u8> {
+    let bytes = Vec.filled(size, 0u8)
+    for i in 0..size { bytes[i] = ((i % 251) + i / 65_536 + salt).to_u8() }
+    bytes
+}
+
+/// Stores a write to its end and returns the number of calls.
+priv fn finish_write(mut db: Store, mut w: CheckpointWrite) -> u64 needs { Native } fails { Error } {
+    let calls: u64 = 1
+    while !w.advance(mut db)? { calls += 1 }
+    calls
+}
+
+priv fn save(mut db: Store, height: u64, move bytes: Vec<u8>) -> u64 needs { Native } fails { Error } {
+    let w = db.begin_checkpoint(height, db.tip_at_height(height)?, bytes)?
+    finish_write(mut db, mut w)?
+}
+
+/// The latest checkpoint: its height and bytes.
+priv fn load(db: Store) -> Option<(u64, Vec<u8>)> needs { Native } fails { Error } {
+    let .Some(r) = db.latest_checkpoint()? else { return .None }
+    while !r.advance(db)? {}
+    let height = r.height
+    .Some((height, r.finish()?))
+}
+
+priv fn latest_height(db: Store) -> Option<u64> needs { Native } fails { Error } {
+    let .Some(r) = db.latest_checkpoint()? else { return .None }
+    .Some(r.height)
+}
+
+/// The checkpoint records: each key in hex, with the size of its value.
+priv fn kept_records(db: Store) -> str needs { Native } fails { Error } {
+    let out = ""
+    for entry in raw_scan(db.db, db.read, [KIND_CHECKPOINT], .Some(KIND_CHECKPOINT), 1000)? {
+        out.push("${std.enc.hex_str(entry.key)}:${entry.value.len()} ")
+    }
+    out
+}
+
+/// Every record that is not a checkpoint.
+priv fn chain_records(db: Store) -> str needs { Native } fails { Error } {
+    let out = ""
+    for entry in raw_scan(db.db, db.read, "", .None, 1000, .Some(KIND_CHECKPOINT))? {
+        if entry.key[0] == KIND_CHECKPOINT { continue }
+        out.push("${std.enc.hex_str(entry.key)}=${std.enc.hex_str(entry.value)}\n")
+    }
+    out
+}
+
+priv fn write_error(mut db: Store, mut w: CheckpointWrite) -> str needs { Native } {
+    try { if w.advance(mut db)? { "done" } else { "more" } } catch { e => e.describe() }
+}
+
+priv fn read_error(db: Store, mut r: CheckpointRead) -> str needs { Native } {
+    try { if r.advance(db)? { "done" } else { "more" } } catch { e => e.describe() }
+}
+
+priv fn begin_error(db: Store, height: u64, tip: wire.Tip) -> str needs { Native } {
+    try {
+        let _ = db.begin_checkpoint(height, tip, [1])?
+        "begun"
+    } catch {
+        e => e.describe()
+    }
+}
+
+priv fn verify_error(db: Store) -> str needs { Native } {
+    try {
+        let _ = db.verify()?
+        "verified"
+    } catch {
+        e => e.describe()
+    }
+}
+
+/// The result of a whole read of the latest checkpoint, or its failure.
+priv fn load_error(db: Store) -> str needs { Native } {
+    try { if load(db)?.is_some() { "loaded" } else { "none" } } catch { e => e.describe() }
+}
+
+priv fn raw_put(mut db: Store, key: [u8], value: [u8]) needs { Native } fails { Error } {
+    let batch = Native.batch_create()
+    defer Native.batch_destroy(batch)
+    Native.batch_put(batch, key, value)
+    write_checkpoint(mut db, batch)?
+}
+
+priv fn raw_delete(mut db: Store, key: [u8]) needs { Native } fails { Error } {
+    let batch = Native.batch_create()
+    defer Native.batch_destroy(batch)
+    Native.batch_delete(batch, key)
+    write_checkpoint(mut db, batch)?
+}
+
+/// Blocks A1 to A5 and one chunk of a checkpoint after block 3, then the process stops without a
+/// clean close.
+priv fn stopped_write(path: str, move bytes: Vec<u8>) needs { Native, std.sys.Fs } fails { Error } {
+    let db = open(path, lab(2), true)?
+    defer db.close()
+    extend(mut db, "A", "", 1, 5)?
+    let w = db.begin_checkpoint(3, db.tip_at_height(3)?, bytes)?
+    assert !w.advance(mut db)?
+    // A close without a flush, so that the next opening replays the write-ahead log.
+    db.unusable = true
+}
+
+/// Saves `bytes` after block 3 while blocks arrive between its chunks.
+priv fn interleaved_write(path: str, move bytes: Vec<u8>) needs { Native, std.sys.Fs } fails { Error } {
+    let db = open(path, lab(2), false)?
+    defer db.close()
+    let w = db.begin_checkpoint(3, db.tip_at_height(3)?, bytes)?
+    assert !w.advance(mut db)?
+    assert load(db)? == .None
+    extend(mut db, "A", "A5", 6, 6)?
+    let chain = chain_records(db)?
+    assert !w.advance(mut db)?
+    assert load(db)? == .None
+    assert db.verify()?.height == 6
+    assert w.advance(mut db)?
+    assert w.advance(mut db)?
+    assert chain_records(db)? == chain
+}
+
+test "a checkpoint appears only once it is complete, and survives stops and reopening" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("resume")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        let bytes = payload(2 * CHUNK_BYTES + 5, 1)
+        stopped_write(path, bytes.clone())?
+        {
+            let db = open(path, lab(2), false)?
+            defer db.close()
+            assert kept_records(db)? == "6b0000000000:2097152 "
+            assert load(db)? == .None
+            assert db.verify()?.height == 5
+        }
+        interleaved_write(path, bytes.clone())?
+        let db = open(path, lab(2), false)?
+        defer db.close()
+        let .Some(r) = db.latest_checkpoint()? else { fail store.Error.Missing }
+        assert r.height == 3
+        assert r.tip == wire.Tip { point: at("A3", 3), number: 3 }
+        assert !r.advance(db)?
+        assert !r.advance(db)?
+        assert r.advance(db)?
+        assert r.advance(db)?
+        assert std.bytes.eq(r.finish()?, bytes)
+        assert db.verify()?.height == 6
+        assert db.tip_at_height(0)? == wire.Tip { point: .Origin, number: 0 }
+        assert db.tip_at_height(6)? == db.tip()
+        assert (try db.tip_at_height(7)) is .Err(.UnknownPoint)
+    }
+}
+
+test "checkpoint sizes round trip at chunk boundaries" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("resume")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // Window 0: every block is immutable at once.
+        let db = open(dir.join("db")?, lab(0), true)?
+        defer db.close()
+        assert !db.checkpoint_due()?
+        let sizes: [u64; 5] = [0, 1, CHUNK_BYTES, CHUNK_BYTES + 1, 2 * CHUNK_BYTES]
+        let calls: [u64; 5] = [1, 1, 1, 2, 2]
+        for i in 0..5u64 {
+            let parent = if i == 0 { "" } else { "A$i" }
+            extend(mut db, "A", parent, i + 1, i + 1)?
+            let bytes = payload(sizes[i], i)
+            assert save(mut db, i + 1, bytes.clone())? == calls[i]
+            assert load(db)? == .Some((i + 1, bytes))
+            assert db.verify()?.height == i + 1
+        }
+    }
+}
+
+test "the newest immutable checkpoint stays until a newer one is immutable" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("resume")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open(dir.join("db")?, lab(2), true)?
+        defer db.close()
+        extend(mut db, "A", "", 1, 3)?
+        assert db.checkpoint_due()?
+        save(mut db, 3, payload(10, 3))?
+        assert !db.checkpoint_due()?
+        extend(mut db, "A", "A3", 4, 4)?
+        assert db.checkpoint_due()?
+        save(mut db, 4, payload(10, 4))?
+        assert latest_height(db)? == .None
+        // Block 3 is immutable now, and the checkpoint after block 4 still volatile.
+        extend(mut db, "A", "A4", 5, 5)?
+        assert !db.checkpoint_due()?
+        let kept = kept_records(db)?
+        assert save(mut db, 5, payload(10, 5))? == 1
+        assert kept_records(db)? == kept
+        assert latest_height(db)? == .Some(3)
+        // The volatile one may be saved again, after the same block with new bytes.
+        save(mut db, 4, payload(10, 9))?
+        assert latest_height(db)? == .Some(3)
+        extend(mut db, "A", "A5", 6, 6)?
+        assert load(db)? == .Some((4, payload(10, 9)))
+        assert db.checkpoint_due()?
+        // Its write drops the older checkpoint first and keeps the newer one throughout.
+        let w = db.begin_checkpoint(6, db.tip_at_height(6)?, payload(CHUNK_BYTES + 1, 6))?
+        assert !w.advance(mut db)?
+        assert db.verify()?.height == 6
+        assert latest_height(db)? == .Some(4)
+        assert w.advance(mut db)?
+        assert latest_height(db)? == .Some(4)
+        extend(mut db, "A", "A6", 7, 8)?
+        assert load(db)? == .Some((6, payload(CHUNK_BYTES + 1, 6)))
+        assert db.verify()?.height == 8
+    }
+}
+
+test "a replaced block ends its write and retires its checkpoint" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("resume")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open(dir.join("db")?, lab(2), true)?
+        defer db.close()
+        extend(mut db, "A", "", 1, 3)?
+        let old = db.tip_at_height(3)?
+        let w = db.begin_checkpoint(3, old, payload(2 * CHUNK_BYTES, 1))?
+        assert !w.advance(mut db)?
+        // Another block at the same height.
+        db.commit(at("A3", 3), at("A2", 2), [made("C3", "A2", 3, [])])?
+        assert w.advance(mut db)?
+        assert kept_records(db)? == ""
+        assert begin_error(db, 3, old) == "stale tip: the store moved since the change was computed"
+        assert begin_error(db, 4, db.tip()) == "stale tip: the store moved since the change was computed"
+        // Replaced before its first chunk, a write stores nothing.
+        let late = db.begin_checkpoint(3, db.tip(), [1])?
+        db.commit(at("C3", 3), at("A2", 2), [])?
+        assert late.advance(mut db)?
+        assert kept_records(db)? == ""
+        db.commit(at("A2", 2), at("A2", 2), [made("C3", "A2", 3, [])])?
+        save(mut db, 3, payload(10, 3))?
+        db.commit(at("C3", 3), at("A2", 2), [made("D3", "A2", 3, [])])?
+        save(mut db, 3, payload(10, 4))?
+        // Back on C3, its checkpoint counts again.
+        db.commit(at("D3", 3), at("A2", 2), [made("C3", "A2", 3, [])])?
+        assert !db.checkpoint_due()?
+        // With both replaced, a new one takes a slot of theirs.
+        db.commit(at("C3", 3), at("A2", 2), [made("E3", "A2", 3, [])])?
+        assert db.checkpoint_due()?
+        save(mut db, 3, payload(10, 5))?
+        extend(mut db, "E", "E3", 4, 6)?
+        assert load(db)? == .Some((3, payload(10, 5)))
+        assert db.verify()?.height == 6
+    }
+}
+
+test "a later write takes over, and an unfinished one leaves nothing behind" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("resume")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open(dir.join("db")?, lab(8), true)?
+        defer db.close()
+        extend(mut db, "A", "", 1, 2)?
+        let first = db.begin_checkpoint(2, db.tip(), payload(2 * CHUNK_BYTES, 1))?
+        assert !first.advance(mut db)?
+        let second = db.begin_checkpoint(2, db.tip(), payload(10, 2))?
+        assert second.advance(mut db)?
+        let published = kept_records(db)?
+        assert first.advance(mut db)?
+        assert kept_records(db)? == published
+        assert db.verify()?.height == 2
+        // The next write takes the slot that an unfinished one left, and clears its chunks.
+        extend(mut db, "A", "A2", 3, 3)?
+        let dropped = db.begin_checkpoint(3, db.tip(), payload(2 * CHUNK_BYTES, 3))?
+        assert !dropped.advance(mut db)?
+        assert kept_records(db)? == "${published}6b0100000000:2097152 "
+        save(mut db, 3, payload(10, 4))?
+        assert kept_records(db)? == "${published}6b01:165 6b0100000000:10 "
+        assert db.verify()?.height == 3
+    }
+}
+
+test "writes and reads belong to one opening, and a read stops when its slot is rewritten" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("resume")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open(dir.join("db")?, lab(2), true)?
+        defer db.close()
+        let other = open(dir.join("other")?, lab(2), true)?
+        defer other.close()
+        extend(mut db, "A", "", 1, 3)?
+        extend(mut other, "A", "", 1, 3)?
+        save(mut db, 3, payload(CHUNK_BYTES + 1, 1))?
+        extend(mut db, "A", "A3", 4, 5)?
+        let foreign = db.begin_checkpoint(5, db.tip(), [1])?
+        assert write_error(mut other, mut foreign) == "the snapshot is released or expired"
+        let .Some(early) = db.latest_checkpoint()? else { fail store.Error.Missing }
+        assert (try early.finish()) is .Err(.Interrupted)
+        let .Some(r) = db.latest_checkpoint()? else { fail store.Error.Missing }
+        assert read_error(other, mut r) == "the snapshot is released or expired"
+        assert read_error(db, mut r) == "more"
+        // A newer checkpoint matures, and the next write takes the slot under the read.
+        save(mut db, 5, payload(10, 2))?
+        extend(mut db, "A", "A5", 6, 7)?
+        save(mut db, 7, payload(10, 3))?
+        assert read_error(db, mut r) == "the snapshot is released or expired"
+        assert load(db)? == .Some((5, payload(10, 2)))
+    }
+}
+
+/// Damages the checkpoint of a one-block database in turn, leaving the last damage in place.
+priv fn damage(path: str) needs { Native, std.sys.Fs } fails { Error } {
+    let db = open(path, lab(0), true)?
+    defer db.close()
+    extend(mut db, "A", "", 1, 1)?
+    let bytes = payload(2 * CHUNK_BYTES, 1)
+    save(mut db, 1, bytes.clone())?
+    let first = bytes.view_of()[0..CHUNK_BYTES]
+    let last = bytes.view_of()[CHUNK_BYTES..2 * CHUNK_BYTES]
+    let .Some(header) = db_get(db.db, db.read, header_key(0))? else { fail store.Error.Missing }
+    let kept = decode_header(header.view_of(), db.identity)?
+
+    raw_delete(mut db, chunk_key(0, 1))?
+    assert verify_error(db) == "database is corrupt: checkpoint chunk is missing"
+    assert load_error(db) == "database is corrupt: checkpoint chunk is missing or has the wrong size"
+    raw_put(mut db, chunk_key(0, 1), [1, 2, 3])?
+    assert verify_error(db) == "database is corrupt: checkpoint chunk has the wrong size"
+    raw_put(mut db, chunk_key(0, 1), last)?
+    raw_put(mut db, chunk_key(0, 0), [1, 2, 3])?
+    assert load_error(db) == "database is corrupt: record has the wrong size"
+    raw_put(mut db, chunk_key(0, 0), first)?
+    assert load(db)? == .Some((1, bytes.clone()))
+
+    raw_put(mut db, chunk_key(0, 2), [1])?
+    assert verify_error(db) == "database is corrupt: checkpoint chunk has the wrong size"
+    raw_delete(mut db, chunk_key(0, 2))?
+    raw_put(mut db, chunk_key(1, 1), [1])?
+    assert verify_error(db) == "database is corrupt: checkpoint chunks are not in order"
+    raw_delete(mut db, chunk_key(1, 1))?
+    raw_put(mut db, [KIND_CHECKPOINT, 2], [1])?
+    assert verify_error(db) == "database is corrupt: unknown checkpoint record"
+    raw_delete(mut db, [KIND_CHECKPOINT, 2])?
+    assert db.verify()?.height == 1
+
+    // A header that names more than its chunks hold.
+    raw_put(mut db, header_key(0), encode_header(Kept { total: 3 * CHUNK_BYTES, ..kept }, db.identity))?
+    assert load_error(db) == "database is corrupt: checkpoint chunk is missing or has the wrong size"
+    assert verify_error(db) == "database is corrupt: checkpoint chunk is missing"
+    // Another database's header, then one over the size limit.
+    let genesis: [u8; 32] = [0xB2; 32]
+    let foreign = encode_identity(Identity { network: "lab-b", magic: 42, genesis: [genesis], rollback_window: 0 })
+    raw_put(mut db, header_key(0), encode_header(kept, foreign))?
+    assert verify_error(db) == "database is corrupt: checkpoint of another database"
+    raw_put(mut db, header_key(0), encode_header(Kept { total: MAX_CHECKPOINT_BYTES + 1, ..kept }, db.identity))?
+    assert load_error(db) == "database is corrupt: checkpoint exceeds the size limit"
+}
+
+test "corrupt checkpoint records are refused" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("resume")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        damage(path)?
+        assert open_error(path, lab(0), false) == "database is corrupt: checkpoint exceeds the size limit"
+    }
+}

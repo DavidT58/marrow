@@ -211,6 +211,36 @@ test "facts that are not set are not exported" {
     }
 }
 
+/// The value of the first sample of `name`.
+priv fn sample(text: str, name: str) -> str {
+    for line in text.split("\n") {
+        if line.starts_with("$name ") || line.starts_with("$name{") {
+            let words = line.trim().split(" ")
+            return words[words.len() - 1].clone()
+        }
+    }
+    ""
+}
+
+test "a loop at origin exports the stock zeros of the chain and no tip" {
+    let origin = State { tick_mono_ms: .Some(0), wall_slot: .Some(7) }
+    for variant in VARIANTS {
+        let text = scrape(variant, origin)?
+        for name in ["blockNum_int", "slotNum_int", "epoch_int", "slotInEpoch_int"] {
+            std.test.assert_eq("$variant $name", sample(text, "cardano_node_metrics_$name"), "0")
+        }
+        std.test.assert_eq("$variant density", sample(text, "cardano_node_metrics_density_real"), "0.0")
+        assert !text.contains("tipBlock") && !text.contains("validated_slot")
+        // Replayed stored blocks are not a chain yet.
+        let replaying = State { recovery_height: .Some(3), recovery_target: .Some(9) }
+        let text = scrape(variant, replaying)?
+        assert !text.contains("blockNum") && !text.contains("slotNum") && !text.contains("density")
+    }
+    let dingo = site("dingo")
+    assert scrape("dingo", origin)?.contains("dingo_tip_gap_slots{chain=\"cardano\",network=\"vector-testnet\"} 7\n")
+    assert body(ask(dingo, .Health, get("/readyz"), origin, at(0))?).contains("node_starting")
+}
+
 /// The EKG type of the leaf at `path`, or `.None` when the tree has no such name.
 priv fn type_at(cursor: std.json.Cursor, path: [str]) -> Option<str> fails { std.json.Bad } {
     if path.is_empty() { return .Some(cursor.field("type")?.as_str()?) }
@@ -550,31 +580,91 @@ priv fn listen_on(host: str, port: u16) -> operator.Listen {
     operator.Listen { hosts: [host.clone()], port }
 }
 
-/// Whether the listeners of `plan` open. Closes them again.
-priv fn opens(plan: Plan) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+/// The warnings of the listeners of `plan`, or `.None` when it is refused. Closes them again.
+priv fn opens(plan: Plan) -> Option<Vec<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     try {
         let server = start(plan, info(false), limits())?
+        let warnings: Vec<str> = [w.clone() for w in server.warnings()]
         let _ = server.shutdown(0)
-        true
+        .Some(warnings)
     } catch {
-        std.sys.IoError { .. } => false,
-        Error { .. } => false,
+        std.sys.IoError { .. } => .None,
+        Error { .. } => .None,
     }
 }
 
-test "a listener that cannot bind refuses the launch and leaks nothing" {
+test "a listener that cannot bind refuses the launch or stays off with a warning" {
     provide { std.sys.Host } {
         let taken = start(Plan { style: .Dingo, listeners: [(.Health, listen_on("127.0.0.1", 0))] }, info(false), limits())?
         errdefer { let _ = taken.shutdown(0) }
         let port = taken.listeners[0].1
         let before = open_fds()?
-        assert !opens(Plan { style: .Dingo,
-            listeners: [(.Health, listen_on("127.0.0.1", 0)), (.Metrics, listen_on("127.0.0.1", port))] })
-        assert !opens(Plan { style: .Dingo, listeners: [(.Metrics, listen_on("localhost", 0))] })
-        assert opens(Plan { style: .Dingo, listeners: [(.Metrics, listen_on("::1", 0))] })
+        // Prometheus must open.
+        assert opens(Plan { style: .Dingo,
+            listeners: [(.Health, listen_on("127.0.0.1", 0)), (.Prometheus, listen_on("127.0.0.1", port))] }) is .None
+        // Dingo goes on without its metrics listener.
+        let metrics = opens(Plan { style: .Dingo,
+            listeners: [(.Metrics, listen_on("127.0.0.1", port)), (.Health, listen_on("127.0.0.1", 0))] }) ?? []
+        assert metrics.len() == 1 && metrics[0].contains("metrics listener: cannot listen on 127.0.0.1:$port")
+        // cardano-node goes on without EKG, and then without the Prometheus that it serves from it.
+        let ekg = opens(Plan { style: .Legacy { snap: true },
+            listeners: [(.Ekg, listen_on("127.0.0.1", port)), (.Prometheus, listen_on("127.0.0.1", 0))] }) ?? []
+        assert ekg.len() == 2 && ekg[0].contains("EKG listener") && ekg[1].contains("Prometheus listener: off")
+        // A bad address is an error for every listener, also behind one that cannot bind.
+        assert opens(Plan { style: .Dingo, listeners: [(.Metrics, listen_on("localhost", 0))] }) is .None
+        assert opens(Plan { style: .Dingo,
+            listeners: [(.Metrics, operator.Listen { hosts: ["127.0.0.1", "localhost"], port })] }) is .None
+        assert (opens(Plan { style: .Dingo, listeners: [(.Metrics, listen_on("::1", 0))] }) ?? ["refused"]).is_empty()
         assert open_fds()? == before
         let drain = taken.shutdown(1_000_000_000)
         assert drain.cleanup_failures == 0
+    }
+}
+
+@timeout(ms: 30000)
+test "a full table closes its longest waiting client for a new one" {
+    provide { std.sys.Host } {
+        let two = limits()
+        two.max_conns = 2
+        let plan = Plan { style: .Dingo, listeners: [(.Health, listen_on("127.0.0.1", 0))] }
+        let server = start(plan, info(false), two)?
+        errdefer { let _ = server.shutdown(0) }
+        let port = server.listeners[0].1
+        let state = full()
+
+        // Clients without a whole request take every slot, but only for the grace.
+        let mute = dial(port)?
+        defer std.sys.Net.close_quiet(move mute)
+        let half = dial(port)?
+        defer std.sys.Net.close_quiet(move half)
+        std.sys.Net.send(half, std.bytes.of_str("GET / HT").view_of())?
+        for _ in 0..10 { server.turn(state, at(0))? }
+        let probe = dial(port)?
+        defer std.sys.Net.close_quiet(move probe)
+        std.sys.Net.send(probe, std.bytes.of_str(get("/health")).view_of())?
+        let got = std.bytes.Bytes.new()
+        for _ in 0..10 {
+            server.turn(state, at(1_000))?
+            assert pull(probe, mut got)
+        }
+        assert got.is_empty() && server.conns.len() == 2
+        let deadline = std.perf.now_ns() + PATIENCE_NS
+        while !complete(got.view_of()) {
+            assert std.perf.now_ns() < deadline
+            server.turn(state, at(1_001))?
+            assert pull(probe, mut got)
+        }
+        assert status(got.to_str()?)? == 200
+        until_closed(mut server, mute, state, at(1_001))?
+
+        // An idle kept-alive client gives its slot away; the newest keeps one.
+        let next = dial(port)?
+        defer std.sys.Net.close_quiet(move next)
+        assert status(exchange(mut server, next, get("/health"), state, at(1_002))?)? == 200
+        until_closed(mut server, probe, state, at(1_002))?
+        assert status(exchange(mut server, next, get("/health"), state, at(1_003))?)? == 200
+        let drain = server.shutdown(1_000_000_000)
+        assert drain.forced == 0 && drain.cleanup_failures == 0
     }
 }
 

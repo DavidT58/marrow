@@ -52,6 +52,8 @@ Use the same node release and network profile on restart. The development databa
 
 Health checks can run before the ledger is ready. Peer and node socket listeners open only after the ledger and its query records agree. `SIGHUP` reloads the topology. `SIGINT` and `SIGTERM` stop the relay.
 
+With `serve`, `--shutdown-timeout`, `CARDANO_SHUTDOWN_TIMEOUT` or `shutdownTimeout` sets the total wait for pending network output. Each listener can wait up to one second. The database closes after the listeners. Allow time for that close when you set the supervisor's stop deadline.
+
 For a supervised `run`, pass the read end of an inherited pipe as `--shutdown-ipc FD`. Close the write end to request a clean stop. To stop after sync, use either `--shutdown-on-slot-synced SLOT` or `--shutdown-on-block-synced BLOCK`. The first validated, committed tip at or above the limit triggers the stop. A batch can pass the limit. Origin does not count as block zero.
 
 ## Follow and replay

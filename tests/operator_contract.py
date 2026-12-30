@@ -565,6 +565,13 @@ def bad_query_view(lab):
     refused(lab, launch, 2, '--local-state-query-view-max-lifetime')
 
 
+@check('refusal:serve:invalid-timeouts')
+def invalid_timeouts(lab):
+    launch = lab.dingo('vector-testnet', '--shutdown-timeout=0s', '--ledger-catchup-timeout=-1s',
+                       '--chainsync-stall-timeout=forever')
+    refused(lab, launch, 2, '--shutdown-timeout', '--ledger-catchup-timeout', '--chainsync-stall-timeout')
+
+
 @check('refusal:serve:world-writable-socket-mode')
 def open_socket(lab):
     refused(lab, lab.dingo('vector-testnet', '--socket-mode', '0666'), 2, '--socket-mode')
@@ -1112,6 +1119,45 @@ def stop_while_recovering(lab, sig):
 
 check('startup:run:sigterm-during-recovery', signal.SIGTERM, stock=True, needs='immutable')(stop_while_recovering)
 check('startup:run:sigint-during-recovery', signal.SIGINT, needs='immutable')(stop_while_recovering)
+
+
+@check('startup:serve:shutdown-timeout', needs='immutable')
+def shutdown_budget(lab):
+    """A short network drain still closes the store and releases the socket."""
+    from relay_restart import StalledReader
+
+    store, report = store_of(lab)
+    launch = lab.dingo('vector-testnet', '--shutdown-timeout=200ms')
+    shutil.copytree(store, launch.database)
+    process = lab.start(launch)
+    socket_ready(process, launch, 600)
+    tip = report['tip']
+    last = [tip['slot'], bytes.fromhex(tip['hash'])]
+    _, block_hash, slot = reference.index_entries(Path(ARGS.immutable), 0)[0]
+    first = [reference.block_slot(0, 0, slot), block_hash]
+    reader = StalledReader(RELAY_PORT, PROFILES['vector-testnet']['network_magic'], first, last)
+    with reader.sock:
+        # Confirm that sending the large reply has stopped. The peer
+        # leaves the receive window closed while the relay shuts down.
+        previous = 0
+
+        def blocked():
+            nonlocal previous
+            sent = samples(METRICS_PORT)['marrow_sent_bytes_total']
+            quiet = sent == previous and sent > 65536
+            previous = sent
+            return quiet
+
+        process.wait_for(blocked, 'a stalled BlockFetch reader')
+        started = time.monotonic()
+        check_exit(process, launch)
+        elapsed = time.monotonic() - started
+        assert 0.18 <= elapsed < 0.9, f'200 ms drain took {elapsed:.3f} s'
+        assert reader.closed_by_relay()
+    again = lab.start(launch, 'restart.log')
+    socket_ready(again, launch, 600)
+    assert query(launch.socket, PROFILES['vector-testnet']['network_magic'], [[3]]) == [last]
+    check_exit(again, launch)
 
 
 @check('startup:run:recovery-reaches-the-stored-tip', needs='immutable')

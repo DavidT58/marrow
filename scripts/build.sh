@@ -11,9 +11,24 @@ bin=$PWD/.build/bin
 mkdir -p "$bin"
 
 case ${1-} in
-    build)
+    build | m1 | check)
         bash scripts/headers.sh build
+        bash scripts/plutus.sh build
         blood --frozen build marrow.main -o "$bin/marrow"
+        if [[ $1 != build ]]; then
+            if [[ $1 == m1 ]]; then
+                packages=(pkg/{profiles,parameters,genesis,topology,wire,blocks,eras,handshake,offercheck,exchange,txwire,localtx,localquery,txseq,transaction,outputs,peer,download})
+            else
+                packages=(pkg/*)
+            fi
+            blood --frozen check "${packages[@]}"
+            blood --frozen lint "${packages[@]}"
+            # Pure test processes run without LD_LIBRARY_PATH. Keep the test
+            # library search path in their executables, not in the node.
+            LD_RUN_PATH="$PWD/pkg/plutus/lib:$MARROW_TOOLCHAIN/usr/lib/x86_64-linux-gnu" \
+                blood --frozen test --engine native --release "${packages[@]}"
+            python3 tests/launch.py "$bin/marrow"
+        fi
         ;;
     m0)
         # Do not let a cached pass count as a new execution of a native proof.
@@ -23,7 +38,7 @@ case ${1-} in
         bash scripts/headers.sh build
         bash scripts/headers.sh check
         bash scripts/plutus.sh test
-        packages=(pkg/{profiles,profilecheck,genesis,genesischeck,wire,headers,headercheck,plutus,plutuscheck,bearer,transport,transportcheck,store,storecheck})
+        packages=(pkg/{profiles,profilecheck,parameters,genesis,genesischeck,wire,headers,headercheck,plutus,plutuscheck,bearer,transport,transportcheck,store,storecheck})
         blood --frozen check "${packages[@]}"
         blood --frozen lint "${packages[@]}"
         blood --frozen test --engine native --release "${packages[@]}"
@@ -47,5 +62,5 @@ case ${1-} in
         "$iso" run -- "$bin/storecheck"
         echo 'M0: offline build and acceptance checks passed'
         ;;
-    *) echo 'usage: make build | make m0' >&2; exit 2 ;;
+    *) echo 'usage: make build | make m0 | make m1 | make check' >&2; exit 2 ;;
 esac

@@ -1,0 +1,479 @@
+namespace selector
+
+// Timelines of the policy: arrival order, a silent competitor, a preferred chain with an invalid
+// block, rollbacks, lost peers, availability, future and undatable headers, cold gaps.
+
+const START_MS: u64 = 1_000_000_000_000
+
+priv fn hash_of(branch: u8, number: u64) -> [u8; 32] {
+    let hash: [u8; 32] = [0; 32]
+    hash[0] = branch
+    for i in 0..8u64 { hash[31 - i] = ((number >> (8 * i)) & 255).to_u8() }
+    hash
+}
+
+/// Block `number` of `branch`; its VRF output is the branch in every byte, so the lower branch
+/// wins a tie.
+priv fn block(branch: u8, number: u64, slot: u64, previous: Option<[u8; 32]>) -> density.Header {
+    density.Header {
+        link: consensus.Link { kind: .Conway, slot, number, hash: hash_of(branch, number), previous },
+        view: .Praos(consensus.PraosTip {
+            number,
+            slot,
+            issuer: [branch; 32],
+            issue_number: 0,
+            vrf: [branch; 64],
+            conway: true,
+        }),
+        time_ms: START_MS + slot * 1000,
+    }
+}
+
+/// `base[..keep]` and blocks of `branch` at `slots`.
+priv fn fork(base: [density.Header], keep: u64, branch: u8, slots: [u64]) -> Vec<density.Header> {
+    let out: Vec<density.Header> = []
+    for i in 0..keep { out.push(base[i].clone()) }
+    for slot in slots {
+        let n = out.len()
+        let previous: Option<[u8; 32]> = if n == 0 { .None } else { .Some(out[n - 1].link.hash) }
+        out.push(block(branch, n, slot, previous))
+    }
+    out
+}
+
+priv fn chain(slots: [u64]) -> Vec<density.Header> {
+    let none: Vec<density.Header> = []
+    fork(none, 0, 0, slots)
+}
+
+priv fn slots(from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in from..to { out.push(s) }
+    out
+}
+
+priv fn timeline() -> eras.Timeline fails { eras.Error } {
+    let shape: Vec<eras.Params> = [
+        eras.Params { epoch_length: 100_000, slot_length_ms: 1000, safe_zone: .None, genesis_window: 6 },
+    ]
+    eras.Timeline.new(START_MS, shape)?
+}
+
+priv fn at(ms: u64) -> density.Now { density.Now { mono_ms: ms, unix_ms: START_MS + ms } }
+
+/// No patience, age limit or historicity check unless a test sets one.
+priv fn config(consensus: Consensus, k: u64) -> Config {
+    let c = Config.reference(consensus, k, 100)
+    c.chain.patience = .None
+    c.chain.max_caught_up_age_ms = .None
+    c.chain.historicity_cutoff_ms = .None
+    c
+}
+
+/// A selector whose chain is `base` (at most k blocks on the origin).
+priv fn start(move c: Config, base: [density.Header]) -> Selector fails { Error } {
+    let selection = density.Fragment.new(.None)
+    for h in base {
+        assert (try selection.append(h.clone(), 100)) is .Ok(_)
+    }
+    Selector.new(c, at(0), selection, false)?
+}
+
+/// Connects `peer`, intersects at block `from - 1` of `blocks` (0: the origin) and sends the rest.
+priv fn join(mut s: Selector, now: density.Now, peer: u64, blocks: [density.Header], from: u64) fails { Error, eras.Error } {
+    let t = timeline()?
+    s.connect(now, peer)?
+    let point: wire.Point = if from == 0 { .Origin } else { blocks[from - 1].point() }
+    assert s.intersect(now, peer, point)? == .None
+    for i in from..blocks.len() { assert s.roll_forward(now, t, peer, blocks[i].clone())? == .None }
+}
+
+/// Adopts an eligible chain as if the ledger accepted all of it.
+priv fn follow(mut s: Selector, now: density.Now, verdict: Verdict) -> u64 fails { Error } {
+    let .Some(e) = verdict.eligible else { return 0 }
+    let blocks = s.prefix(e)?
+    s.adopt(now, e.fork, blocks)?
+    e.count
+}
+
+priv fn tip(s: Selector) -> wire.Point { s.selection().tip().point }
+
+priv fn big_ledger(peer: u64, warmth: Warmth) -> Status {
+    Status { peer, warmth, big_ledger: true, trustable_local_root: false, bootstrap: false }
+}
+
+/// Five hot big ledger peers, the default minimum.
+priv fn available(mut s: Selector) {
+    for peer in 100..105u64 { s.status(big_ledger(peer, .Hot)) }
+}
+
+test "arrival order decides between equal chains, as comparePraos does" {
+    let base = chain([0, 1, 2])
+    let t = timeline()?
+    let now = at(100_000)
+    // Branch 2 has the lower VRF output. Within 5 slots it wins over branch 5 in either order;
+    // 9 slots apart, Conway compares no VRF output and the first one stays.
+    for (first, second, expected) in [(5u8, 2u8, 2u8), (2, 5, 2)] {
+        let s = start(config(.Praos, 10), base)?
+        join(mut s, now, 1, fork(base, 3, first, [3]), 3)?
+        assert follow(mut s, now, s.evaluate(now, t)?)? == 1
+        join(mut s, now, 2, fork(base, 3, second, [4]), 3)?
+        let _ = follow(mut s, now, s.evaluate(now, t)?)?
+        assert tip(s) == .At { slot: if expected == first { 3 } else { 4 }, hash: hash_of(expected, 3) }
+    }
+    for (first, second) in [(5u8, 2u8), (2, 5)] {
+        let s = start(config(.Praos, 10), base)?
+        join(mut s, now, 1, fork(base, 3, first, [3]), 3)?
+        let _ = follow(mut s, now, s.evaluate(now, t)?)?
+        join(mut s, now, 2, fork(base, 3, second, [12]), 3)?
+        assert s.evaluate(now, t)?.eligible == .None
+    }
+    // Both before the adoption: the lower output wins, whatever arrived first.
+    let s = start(config(.Praos, 10), base)?
+    join(mut s, now, 1, fork(base, 3, 5, [3]), 3)?
+    join(mut s, now, 2, fork(base, 3, 2, [4]), 3)?
+    let verdict = s.evaluate(now, t)?
+    assert verdict.eligible is .Some(e) && e.peer == 2 && e.count == 1 && e.fork == base[2].point()
+}
+
+test "a silent competitor does not hold a Praos node, a Genesis node until patience ends" {
+    let honest = chain(slots(0, 8))
+    let t = timeline()?
+    let s = start(config(.Praos, 3), [])?
+    join(mut s, at(10_000), 1, honest, 0)?
+    s.connect(at(10_000), 2)?
+    assert s.intersect(at(10_000), 2, .Origin)? == .None
+    let praos = s.evaluate(at(10_000), t)?
+    assert praos.eligible is .Some(e) && e.peer == 1 && e.count == 8
+    assert praos.fetch == .Deadline && praos.eagerness == .Off && praos.density == .Off
+    // The next deadline is the slot at which an empty chain is 1000 slots old.
+    assert praos.deadline_ms == .Some(999_000)
+
+    let patient = config(.Genesis, 3)
+    patient.chain.patience = .Some(density.Patience { capacity: 10, rate: 1 })
+    let g = start(patient, [])?
+    available(mut g)
+    let synced = g.evaluate(at(100_000), t)?
+    assert synced.haa && synced.entered == [.Syncing]
+    join(mut g, at(100_000), 1, honest, 0)?
+    assert g.await_reply(at(100_000), t, 1)? == .None
+    g.connect(at(100_000), 2)?
+    assert g.intersect(at(100_000), 2, .Origin)? == .None
+    let held = g.evaluate(at(100_000), t)?
+    assert held.fetch == .Genesis && held.eagerness == .Limit { point: .Origin, length: 0 }
+    assert follow(mut g, at(100_000), held)? == 3
+    let waiting = g.evaluate(at(100_000), t)?
+    assert waiting.eligible == .None && waiting.deadline_ms == .Some(110_000)
+    let free = g.evaluate(at(110_000), t)?
+    assert free.disconnects == [density.Disconnect { peer: 2, reason: .EmptyBucket }]
+    assert follow(mut g, at(110_000), free)? == 5
+    assert tip(g) == honest[7].point()
+}
+
+test "a preferred chain with an invalid block loses it, and another chain wins without new input" {
+    let base = chain([0, 1, 2])
+    let ours = fork(base, 3, 1, [3, 4, 5])
+    let theirs = fork(base, 3, 2, [3, 4, 5, 6, 7])
+    let t = timeline()?
+    let now = at(100_000)
+    // The third new block is invalid: the valid two lose against the other chain of three.
+    // The last one is invalid: the valid four win.
+    for bad in [5u64, 7] {
+        let s = start(config(.Praos, 10), base)?
+        join(mut s, now, 1, ours, 3)?
+        join(mut s, now, 2, theirs, 3)?
+        let best = s.evaluate(now, t)?
+        assert best.eligible is .Some(e) && e.peer == 2 && e.count == 5 && e.connected
+        assert s.reject(now, theirs[bad].point())? == [density.Disconnect { peer: 2, reason: .InvalidBlock }]
+        let next = s.evaluate(now, t)?
+        assert next.disconnects.is_empty()
+        if bad == 5 {
+            assert next.eligible is .Some(a) && a.peer == 1 && a.count == 3 && a.connected
+            continue
+        }
+        assert next.eligible is .Some(b) && b.peer == 2 && b.count == 4 && !b.connected
+        let .Some(b) = next.eligible else { return }
+        let kept = s.prefix(b)?
+        assert kept.len() == 4 && kept[3].point() == theirs[6].point()
+        // Only two of them adopted so far: the rest stays eligible.
+        let part: Vec<density.Header> = [kept[0].clone(), kept[1].clone()]
+        s.adopt(now, b.fork, part)?
+        let rest = s.evaluate(now, t)?
+        assert rest.eligible is .Some(r) && !r.connected && r.count == 2
+        let .Some(r) = rest.eligible else { return }
+        // A rejected block stays rejected, also from another peer.
+        join(mut s, now, 3, theirs[..7], 3)?
+        assert s.roll_forward(now, t, 3, theirs[7].clone())? == .Some(.InvalidBlock)
+        assert s.discard(r)
+        assert s.evaluate(now, t)?.eligible is .Some(a) && a.peer == 1
+        assert (try s.reject(now, theirs[3].point())) is .Err(.Selected)
+    }
+}
+
+test "a retained chain that leaves the shared chain stays trimmed there in Genesis mode" {
+    let base = chain([0, 1])
+    let ours = fork(base, 2, 0, [2, 3])
+    let theirs = fork(base, 2, 1, [2, 3, 4, 5, 6])
+    let t = timeline()?
+    let now = at(100_000)
+    let s = start(config(.Genesis, 3), [])?
+    available(mut s)
+    let _ = s.evaluate(now, t)?
+    join(mut s, now, 1, ours, 0)?
+    join(mut s, now, 2, theirs, 0)?
+    let both = s.evaluate(now, t)?
+    assert both.eagerness == .Limit { point: base[1].point(), length: 2 }
+    assert both.eligible is .Some(e) && e.peer == 2 && e.count == 5
+    let _ = s.reject(now, theirs[6].point())?
+    // Six valid blocks of the gone peer, but only the shared two of them may pass the other chain.
+    let kept = s.evaluate(now, t)?
+    assert kept.eligible is .Some(e) && e.peer == 1 && e.count == 4 && e.connected
+    // Without peers nothing is shared: at most k blocks past the immutable tip.
+    assert s.drop(1)
+    assert s.evaluate(now, t)?.eligible is .Some(e) && e.peer == 2 && e.count == 3 && !e.connected
+}
+
+test "a rollback to another branch moves the eligible chain; one past the immutable tip disconnects" {
+    let base = chain([0, 1, 2])
+    let t = timeline()?
+    let now = at(100_000)
+    let s = start(config(.Praos, 3), base)?
+    let first = fork(base, 3, 1, [3, 4])
+    let second = fork(base, 3, 2, [3, 4, 5])
+    join(mut s, now, 1, first, 3)?
+    assert follow(mut s, now, s.evaluate(now, t)?)? == 2
+    // The immutable tip is now block 1.
+    assert s.selection().point(0) == base[1].point()
+    assert s.roll_backward(now, t, 1, base[2].point())? == .None
+    assert s.evaluate(now, t)?.eligible == .None
+    for i in 3..6 { assert s.roll_forward(now, t, 1, second[i].clone())? == .None }
+    let switched = s.evaluate(now, t)?
+    assert switched.eligible is .Some(e) && e.fork == base[2].point() && e.count == 3
+    let _ = follow(mut s, now, switched)?
+    assert tip(s) == second[5].point()
+    assert s.roll_backward(now, t, 1, base[1].point())? == .Some(.RolledBackPastIntersection)
+    assert (try s.roll_backward(now, t, 1, base[2].point())) is .Err(.UnknownPeer)
+}
+
+/// A Byron block: an epoch boundary block repeats the number before it.
+priv fn byron(number: u64, slot: u64, tag: u8, previous: Option<[u8; 32]>, boundary: bool) -> density.Header {
+    let kind: consensus.Kind = if boundary { .Boundary } else { .Byron }
+    density.Header {
+        link: consensus.Link { kind, slot, number, hash: hash_of(tag, number), previous },
+        view: .Byron { number, boundary },
+        time_ms: 0,
+    }
+}
+
+test "boundary blocks count toward k although they repeat block numbers" {
+    // The boundary block of epoch 0, blocks 1 and 2, the boundary block of epoch 1, block 3.
+    let first = byron(0, 0, 10, .None, true)
+    let one = byron(1, 1, 11, .Some(first.link.hash), false)
+    let two = byron(2, 2, 12, .Some(one.link.hash), false)
+    let edge = byron(2, 100, 13, .Some(two.link.hash), true)
+    let three = byron(3, 100, 14, .Some(edge.link.hash), false)
+    let blocks: Vec<density.Header> = [first.clone(), one.clone(), two.clone(), edge.clone(), three.clone()]
+    let t = timeline()?
+    let now = at(1_000_000)
+    let s = start(config(.Praos, 3), [])?
+    join(mut s, now, 1, blocks[..3], 0)?
+    join(mut s, now, 2, blocks[..4], 0)?
+    // Equal numbers: the chain that ends in the boundary block is preferred.
+    let tied = s.evaluate(now, t)?
+    assert tied.eligible is .Some(e) && e.peer == 2 && e.count == 4 && e.number == 2
+    assert s.roll_forward(now, t, 2, three.clone())? == .None
+    assert follow(mut s, now, s.evaluate(now, t)?)? == 5
+    // k = 3 headers, not 3 block numbers: the immutable tip is block 1.
+    assert s.selection().len() == 3 && s.selection().point(0) == one.point()
+    assert s.roll_backward(now, t, 2, one.point())? == .None
+    assert s.roll_backward(now, t, 2, first.point())? == .Some(.RolledBackPastIntersection)
+    // A store that bounds rollback by block numbers keeps one more header here: it moves on.
+    let held = density.Fragment.new(.Some(first.clone()))
+    for i in 1..5 { held.append(blocks[i].clone(), 100)? }
+    let again = Selector.new(config(.Praos, 3), now, held, false)?
+    assert again.selection().len() == 3 && again.selection().point(0) == one.point()
+}
+
+test "a lost peer yields to the next best chain, and never to a worse one" {
+    let base = chain([0, 1, 2])
+    let t = timeline()?
+    let now = at(100_000)
+    let s = start(config(.Praos, 10), base)?
+    join(mut s, now, 1, fork(base, 3, 1, [3, 4, 5]), 3)?
+    join(mut s, now, 2, fork(base, 3, 2, [3, 4]), 3)?
+    assert s.evaluate(now, t)?.eligible is .Some(e) && e.peer == 1
+    assert s.drop(1)
+    let next = s.evaluate(now, t)?
+    assert next.eligible is .Some(f) && f.peer == 2
+    let _ = follow(mut s, now, next)?
+    // With only a shorter chain left the node keeps its own.
+    join(mut s, now, 3, fork(base, 3, 0, [9]), 3)?
+    assert s.drop(2)
+    assert s.evaluate(now, t)?.eligible == .None
+    assert !s.drop(2)
+}
+
+test "Genesis mode syncs only with five active big ledger peers, and leaves when they go" {
+    let t = timeline()?
+    let now = at(100_000)
+    let s = start(config(.Genesis, 3), [])?
+    for peer in 100..104u64 { s.status(big_ledger(peer, .Hot)) }
+    s.status(big_ledger(104, .Warm))
+    let before = s.evaluate(now, t)?
+    assert !before.haa && before.mode == .PreSyncing && before.fetch == .Genesis
+    s.status(big_ledger(104, .Hot))
+    assert s.evaluate(now, t)?.entered == [.Syncing]
+    s.status(big_ledger(104, .Cold))
+    let after = s.evaluate(now, t)?
+    assert !after.haa && after.mode == .PreSyncing
+    // A density disconnection of a big ledger peer ends it in the same evaluation.
+    let honest = chain(slots(0, 10))
+    let sparse = fork(honest, 2, 1, [20])
+    s.status(big_ledger(104, .Hot))
+    s.status(big_ledger(7, .Hot))
+    let _ = s.evaluate(now, t)?
+    join(mut s, now, 6, honest, 0)?
+    s.status(big_ledger(104, .Cold))
+    join(mut s, now, 7, sparse, 0)?
+    let lost = s.evaluate(now, t)?
+    assert lost.disconnects == [density.Disconnect { peer: 7, reason: .DensityTooLow { beaten_by: 6 } }]
+    assert lost.entered == [.PreSyncing] && !lost.haa
+
+    // Near the tip with every peer idle: caught up, without eagerness, fetching for latency.
+    let c = start(config(.Genesis, 3), [])?
+    available(mut c)
+    let _ = c.evaluate(now, t)?
+    join(mut c, now, 1, honest[..3], 0)?
+    assert c.await_reply(now, t, 1)? == .None
+    let _ = follow(mut c, now, c.evaluate(now, t)?)?
+    let caught = c.evaluate(now, t)?
+    assert caught.mode == .CaughtUp && caught.fetch == .Deadline && caught.eagerness == .Off
+}
+
+test "the availability rule and the peer snapshot checks of the release" {
+    let trusted = Status { peer: 1, warmth: .Hot, big_ledger: false, trustable_local_root: true, bootstrap: false }
+    let stranger = Status { peer: 2, warmth: .Warm, big_ledger: false, trustable_local_root: false, bootstrap: false }
+    let boot = Status { peer: 3, warmth: .Warm, big_ledger: false, trustable_local_root: false, bootstrap: true }
+    let local = Topology { local_roots_only: true, ..Topology.reference() }
+    assert honest_availability(.Praos, local, [])
+    assert honest_availability(.Genesis, local, [trusted, Status { warmth: .Cold, ..stranger }])
+    assert !honest_availability(.Genesis, local, [trusted, stranger])
+    let bootstrap = Topology { bootstrap: true, ..Topology.reference() }
+    assert !honest_availability(.Praos, bootstrap, [trusted, boot])
+    assert honest_availability(.Praos, bootstrap, [trusted, Status { warmth: .Hot, ..boot }])
+    assert !honest_availability(.Praos, bootstrap, [Status { warmth: .Hot, ..boot }, stranger])
+    let five: Vec<Status> = []
+    for peer in 0..5u64 { five.push(big_ledger(peer, .Hot)) }
+    assert honest_availability(.Genesis, Topology.reference(), five.view_of())
+    assert !honest_availability(.Praos, Topology.reference(), five.view_of())
+    assert !honest_availability(.Genesis, Topology.reference(), five.view_of()[..4])
+    let three = Topology { min_big_ledger_peers: 3, ..Topology.reference() }
+    assert honest_availability(.Genesis, three, five.view_of()[..3])
+
+    let point = wire.Point.At { slot: 500, hash: hash_of(0, 9) }
+    assert check_snapshot(.Off, 1, 2, .Origin)? == .None
+    assert check_snapshot(.Always, 764824073, 764824073, point)? == .Some(500)
+    assert check_snapshot(.After { slot: 500 }, 1, 1, point)? == .Some(500)
+    assert (try check_snapshot(.After { slot: 501 }, 1, 1, point)) is .Err(.TooOld { required: 501, found: 500 })
+    assert (try check_snapshot(.Always, 1, 2, point)) is .Err(.WrongMagic { expected: 1, found: 2 })
+    assert (try check_snapshot(.Always, 1, 1, .Origin)) is .Err(.OriginPoint)
+    let genesis_bootstrap = config(.Genesis, 3)
+    genesis_bootstrap.topology.bootstrap = true
+    assert (try Selector.new(genesis_bootstrap, at(0), density.Fragment.new(.None), false)) is .Err(.BadConfig)
+    let unbounded = config(.Praos, 3)
+    unbounded.max_pending = 0
+    assert (try Selector.new(unbounded, at(0), density.Fragment.new(.None), false)) is .Err(.BadConfig)
+}
+
+test "a header waits for its slot, and the messages behind it wait with it" {
+    let honest = chain([5, 6])
+    let t = timeline()?
+    let c = config(.Praos, 3)
+    c.max_pending = 2
+    let s = start(c, [])?
+    s.connect(at(3_000), 1)?
+    assert s.intersect(at(3_000), 1, .Origin)? == .None
+    // 2 s ahead is within the skew; the next header is judged when its turn comes.
+    assert s.roll_forward(at(3_000), t, 1, honest[0].clone())? == .None
+    assert s.roll_forward(at(3_000), t, 1, honest[1].clone())? == .None
+    assert (try s.await_reply(at(3_000), t, 1)) is .Err(.Backlog)
+    // A later header beyond the forecast is not judged before the waiting ones.
+    assert s.beyond_forecast(at(3_000), 1, 100)? == .None
+    let waiting = s.evaluate(at(4_999), t)?
+    assert waiting.eligible == .None
+    assert waiting.holds == [Hold { peer: 1, slot: 5, until_ms: .Some(5_000) }]
+    assert waiting.deadline_ms == .Some(5_000)
+    let one = s.evaluate(at(5_000), t)?
+    assert one.eligible is .Some(e) && e.count == 1 && e.to == honest[0].point()
+    assert one.holds == [Hold { peer: 1, slot: 6, until_ms: .Some(6_000) }]
+    assert s.evaluate(at(6_000), t)?.eligible is .Some(f) && f.count == 2
+    s.connect(at(6_000), 2)?
+    assert s.intersect(at(6_000), 2, .Origin)? == .None
+    assert s.roll_forward(at(6_000), t, 2, chain([9])[0].clone())? == .Some(.FarFutureHeader)
+}
+
+test "a header the era history cannot date waits, unless its chain cannot win" {
+    // The history ends at slot 5 until the validated tip moves, then at slot 10.
+    let shape: Vec<eras.Params> = [
+        eras.Params { epoch_length: 5, slot_length_ms: 1000, safe_zone: .Some(5), genesis_window: 5 },
+    ]
+    let t = eras.Timeline.new(START_MS, shape)?
+    let honest = chain([0, 1, 2, 3, 9])
+    let now = at(100_000)
+    let s = start(config(.Praos, 10), [])?
+    s.connect(now, 1)?
+    assert s.intersect(now, 1, .Origin)? == .None
+    for i in 0..5 { assert s.roll_forward(now, t, 1, honest[i].clone())? == .None }
+    let waiting = s.evaluate(now, t)?
+    assert waiting.holds == [Hold { peer: 1, slot: 9, until_ms: .None }]
+    assert waiting.fetch == .BulkSync
+    assert follow(mut s, now, waiting)? == 4
+    // A shorter chain that waits past the horizon can never be adopted.
+    let short = fork(honest, 2, 1, [9])
+    s.connect(now, 2)?
+    assert s.intersect(now, 2, honest[1].point())? == .None
+    assert s.roll_forward(now, t, 2, short[2].clone())? == .Some(.CandidateTooSparse)
+    t.advance(3)?
+    let dated = s.evaluate(now, t)?
+    assert dated.holds.is_empty()
+    assert dated.eligible is .Some(e) && e.count == 1 && e.to == honest[4].point()
+
+    // A header the caller cannot forecast is reported, and then sent once it can be checked.
+    let f = start(config(.Praos, 10), [])?
+    f.connect(now, 3)?
+    assert f.intersect(now, 3, .Origin)? == .None
+    assert f.roll_forward(now, t, 3, honest[0].clone())? == .None
+    assert f.beyond_forecast(now, 3, 1)? == .None
+    assert f.roll_forward(now, t, 3, honest[1].clone())? == .None
+    assert f.evaluate(now, t)?.eligible is .Some(g) && g.count == 2
+}
+
+test "a peer that the immutable tip passed is a cold gap until it intersects again" {
+    let honest = chain(slots(0, 8))
+    let t = timeline()?
+    let now = at(100_000)
+    let s = start(config(.Praos, 3), [])?
+    join(mut s, now, 2, honest[..2], 0)?
+    join(mut s, now, 1, honest, 0)?
+    assert follow(mut s, now, s.evaluate(now, t)?)? == 8
+    let after = s.evaluate(now, t)?
+    assert after.cold_gaps == [2] && after.eligible == .None
+    // Its messages until then are void.
+    assert s.roll_forward(now, t, 2, honest[2].clone())? == .None
+    assert s.intersect(now, 2, honest[5].point())? == .None
+    for i in 6..8 { assert s.roll_forward(now, t, 2, honest[i].clone())? == .None }
+    assert s.evaluate(now, t)?.cold_gaps.is_empty()
+    // An intersection below the volatile chain is a fork older than k: disconnected.
+    s.connect(now, 3)?
+    assert s.intersect(now, 3, honest[2].point())? == .Some(.NoIntersection)
+}
+
+test "Praos mode asks for throughput once the chain is 1000 slots old" {
+    let t = timeline()?
+    let s = start(config(.Praos, 3), chain([0]))?
+    let near = s.evaluate(at(999_999), t)?
+    assert near.fetch == .Deadline && near.deadline_ms == .Some(1_000_000)
+    let far = s.evaluate(at(1_000_000), t)?
+    assert far.fetch == .BulkSync && far.deadline_ms == .None
+    assert !far.haa && far.mode == .PreSyncing && far.density == .Off
+}

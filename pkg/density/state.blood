@@ -19,6 +19,8 @@ pub struct Now {
 /// The settings of a [[State]]; [[Params.reference]] gives the defaults of the pinned release.
 @derive(Eq, Show)
 pub struct Params {
+    /// Genesis consensus mode: the Limit on Eagerness and the density rule. Praos mode has neither.
+    pub genesis: bool
     /// The security parameter k, above 0.
     pub k: u64
     /// 10k of the Byron genesis, above 0, for the envelope of boundary blocks.
@@ -38,6 +40,7 @@ pub struct Params {
 
 pub fn Params.reference(k: u64, byron_epoch_slots: u64) -> Params {
     Params {
+        genesis: true,
         k,
         byron_epoch_slots,
         patience: .Some(Patience.reference()),
@@ -79,6 +82,9 @@ pub enum Reason {
     HeaderError
     /// Its candidate holds a block that the ledger rejected.
     InvalidBlock
+    /// A header from further in the future than the tolerated clock skew
+    /// (`InFutureHeaderExceedsClockSkew`); the caller judges it on arrival.
+    FarFutureHeader
 }
 
 @derive(Copy, Eq, Show)
@@ -105,6 +111,8 @@ pub enum Error {
     NotIntersected
     /// The era history cannot answer.
     Timeline { error: eras.Error }
+    /// The candidate changed since the choice.
+    Stale
 }
 
 /// The density rule in a [[State.step]].
@@ -134,9 +142,12 @@ pub enum Eagerness {
 @derive(Eq, Show)
 pub struct Choice {
     pub peer: u64
+    /// False for the blocks that remain of a chain with a rejected block, after its peer left.
+    pub connected: bool
     /// The newest block that it shares with the selection: [[State.adopt]] goes back to it.
     pub fork: wire.Point
-    /// The blocks to fetch, validate and adopt are `candidate(peer)[from..to]`.
+    /// The blocks to fetch, validate and adopt are [[State.blocks]] from `fork` to `tip`; for a
+    /// connected peer they are `candidate(peer)[from..to]`.
     pub from: u64
     pub to: u64
     pub tip: wire.Tip
@@ -172,6 +183,13 @@ priv struct Peer {
     bucket: Bucket
 }
 
+/// The blocks before a rejected one, which passed validation, of a peer that left. They stay a
+/// candidate, as the blocks stay in the reference's volatile database.
+priv struct Retained {
+    peer: u64
+    fragment: Fragment
+}
+
 /// A block that the ledger rejected.
 @derive(Copy)
 priv struct Rejected {
@@ -187,6 +205,7 @@ pub struct State {
     priv haa: bool
     priv selection: Fragment
     priv peers: Vec<Peer>
+    priv retained: Vec<Retained>
     priv rejected: Vec<Rejected>
     /// CaughtUp: the monotonic time before which the node stays in it.
     priv hold_until: u64
@@ -194,28 +213,33 @@ pub struct State {
     priv armed: bool
 }
 
-/// A node without peers whose local chain is `selection`: the immutable tip and at most k blocks
-/// after it. `caught_up` says that the node was caught up when it stopped (the reference's marker
+/// A node without peers whose local chain is `selection`: the immutable tip and the blocks after
+/// it. More than k blocks move the immutable tip, as when the chain database copies them: a store
+/// that bounds its rollback by block numbers keeps one more around a Byron boundary block, which
+/// repeats a number. `caught_up` says that the node was caught up when it stopped (the reference's marker
 /// file); it starts caught up only when that selection is not too old.
 pub fn State.new(move params: Params, now: Now, move selection: Fragment, caught_up: bool) -> State fails { Error } {
-    if params.k == 0 || params.byron_epoch_slots == 0 || selection.len() > params.k { fail .BadParams }
+    if params.k == 0 || params.byron_epoch_slots == 0 { fail .BadParams }
     if params.patience is .Some(p) && p.capacity == 0 { fail .BadParams }
     let young = match params.max_caught_up_age_ms {
         .None => true,
         .Some(age) => selection.head_time() is .Some(t) && now.unix_ms < t.saturating_add(age),
     }
     let mode: Mode = if caught_up && young { .CaughtUp } else { .PreSyncing }
-    State {
+    let s = State {
         params,
         now,
         mode,
         haa: false,
         selection,
         peers: [],
+        retained: [],
         rejected: [],
         hold_until: now.mono_ms,
         armed: false,
     }
+    s.follow_immutable()
+    s
 }
 
 pub fn State.mode(s: State) -> Mode { s.mode }
@@ -341,6 +365,16 @@ pub fn State.beyond_forecast(mut s: State, now: Now, peer: u64, slot: u64) -> Op
     .None
 }
 
+/// A header of `slot`, which has not started yet: the ChainSync client sleeps until it does, so the
+/// peer waits and its bucket holds.
+pub fn State.await_slot(mut s: State, now: Now, peer: u64, slot: u64) -> Option<Reason> fails { Error } {
+    let .Some(i) = s.peer_at(now, peer)? else { return .Some(.EmptyBucket) }
+    if !s.peers[i].intersects { fail .NotIntersected }
+    s.heard(i, .Some(slot))
+    s.peers[i].bucket.paused = true
+    .None
+}
+
 /// Forgets a peer whose connection closed or timed out; its candidate no longer limits eagerness.
 pub fn State.remove(mut s: State, peer: u64) -> bool {
     let .Some(i) = s.find(peer) else { return false }
@@ -348,21 +382,64 @@ pub fn State.remove(mut s: State, peer: u64) -> bool {
     true
 }
 
+/// The connected peers whose candidate the immutable tip passed: they need a new intersection.
+pub fn State.stale(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in s.peers { if p.reported && !p.intersects { out.push(p.id) } }
+    out
+}
+
+/// The blocks after `fork` up to `to` on the chain of a [[Choice]].
+pub fn State.blocks(
+    s: State,
+    peer: u64,
+    connected: bool,
+    fork: wire.Point,
+    to: wire.Point,
+) -> Vec<Header> fails { Error } {
+    if connected {
+        let .Some(i) = s.find(peer) else { fail .Stale }
+        return between(s.peers[i].candidate, fork, to)?
+    }
+    for r in s.retained {
+        if r.peer == peer && r.fragment.position(to) is .Some(_) { return between(r.fragment, fork, to)? }
+    }
+    fail .Stale
+}
+
+/// Forgets the retained blocks of `peer` that hold `to`, when they cannot be had after all.
+pub fn State.discard(mut s: State, peer: u64, to: wire.Point) -> bool {
+    for i in 0..s.retained.len() {
+        if s.retained[i].peer == peer && s.retained[i].fragment.position(to) is .Some(_) {
+            let _ = s.retained.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
 /// The ledger rejected the block at `point`: disconnects every peer whose candidate holds it, and
-/// any peer that sends it later.
+/// any peer that sends it later. The blocks before it remain a candidate.
 pub fn State.invalid_block(mut s: State, now: Now, point: wire.Point) -> Vec<Disconnect> fails { Error } {
     s.tick(now)?
     let out: Vec<Disconnect> = []
     let .At { slot, hash } = point else { return out }
     s.rejected.push(Rejected { slot, hash })
+    for i in 0..s.retained.len() {
+        if s.retained[i].fragment.position(point) is .Some(n) && n > 0 { s.retained[i].fragment.truncate(n - 1) }
+    }
     let i: u64 = 0
     while i < s.peers.len() {
         if s.peers[i].candidate.position(point) is .Some(n) && n > 0 {
-            out.push(Disconnect { peer: s.remove_at(i), reason: .InvalidBlock })
+            let valid = s.peers[i].candidate.prefix(n - 1)
+            let peer = s.remove_at(i)
+            s.retained.push(Retained { peer, fragment: valid })
+            out.push(Disconnect { peer, reason: .InvalidBlock })
         } else {
             i += 1
         }
     }
+    s.prune_retained()
     out
 }
 
@@ -384,6 +461,7 @@ pub fn State.adopt(mut s: State, now: Now, from: wire.Point, move headers: Vec<H
     for h in move headers { s.selection.headers.push(h) }
     if s.selection.point(s.selection.len()) != old { s.armed = false }
     s.follow_immutable()
+    s.prune_retained()
 }
 
 /// Makes every decision that the inputs and the clock allow, and says when to run again.
@@ -411,7 +489,7 @@ pub fn State.step(mut s: State, now: Now, timeline: eras.Timeline) -> Decision f
             entered.push(s.mode)
             continue
         }
-        if s.mode != .Syncing {
+        if s.mode != .Syncing || !s.params.genesis {
             density = .Off
             break
         }
@@ -419,14 +497,14 @@ pub fn State.step(mut s: State, now: Now, timeline: eras.Timeline) -> Decision f
         density = s.judge(timeline, mut disconnects)?
         if disconnects.len() == before { break }
     }
-    let shared: u64 = if s.mode == .Syncing { s.common_len() } else { 0 }
-    let eagerness: Eagerness = if s.mode == .CaughtUp {
-        .Off
-    } else {
+    let limited = s.params.genesis && s.mode != .CaughtUp
+    let shared: u64 = if limited && s.mode == .Syncing { s.common_len() } else { 0 }
+    let eagerness: Eagerness = if limited {
         .Limit { point: s.eager_point(shared), length: shared }
+    } else {
+        .Off
     }
-    let limit: u64 = if s.mode == .CaughtUp { std.u64.MAX } else { shared.saturating_add(s.params.k) }
-    let choice = s.choose(limit)
+    let choice = s.choose(shared, limited)
     let deadline_ms = s.deadline(timeline)?
     Decision { mode: s.mode, entered, disconnects, density, eagerness, choice, deadline_ms }
 }
@@ -475,6 +553,16 @@ priv fn State.heard(mut s: State, i: u64, latest: Option<u64>) {
     s.peers[i].bucket.paused = false
     s.peers[i].reported = true
     s.peers[i].latest = latest
+}
+
+/// The headers of `f` after `fork` up to `to`.
+priv fn between(f: Fragment, fork: wire.Point, to: wire.Point) -> Vec<Header> fails { Error } {
+    let .Some(a) = f.position(fork) else { fail .Stale }
+    let .Some(b) = f.position(to) else { fail .Stale }
+    if a > b { fail .Stale }
+    let out: Vec<Header> = Vec.with_capacity(b - a)
+    for i in a..b { out.push(f.headers()[i].clone()) }
+    out
 }
 
 priv fn State.historical(s: State, time_ms: u64) -> bool {
@@ -596,32 +684,69 @@ priv fn State.judge(
     .Judged { window, bounds }
 }
 
-/// The best candidate, trimmed to `limit` headers, that is preferable to the selection.
-priv fn State.choose(s: State, limit: u64) -> Option<Choice> {
+/// The chain of contender `i`: a peer's candidate, then the retained ones.
+priv fn State.contender(s: State, i: u64) -> view Fragment from { s } {
+    if i < s.peers.len() {
+        s.peers[i].candidate
+    } else {
+        s.retained[i - s.peers.len()].fragment
+    }
+}
+
+/// The headers of contender `i` that eagerness allows (`trimToLoE`): every candidate holds the
+/// shared chain, so k past it; a retained chain that leaves the shared chain stops there.
+priv fn State.allowed(s: State, i: u64, shared: u64, limited: bool) -> u64 {
+    let len = s.contender(i).len()
+    if !limited { return len }
+    if i >= s.peers.len() && shared > 0 {
+        let common = s.peers[0].candidate.common(s.retained[i - s.peers.len()].fragment, shared)
+        if common < shared { return common }
+    }
+    std.num.min(len, shared.saturating_add(s.params.k))
+}
+
+/// The best contender, trimmed to the Limit on Eagerness, that is preferable to the selection.
+priv fn State.choose(s: State, shared: u64, limited: bool) -> Option<Choice> {
     let best: Option<u64> = .None
     let best_to: u64 = 0
-    for i in 0..s.peers.len() {
-        if !s.peers[i].intersects { continue }
-        let to = std.num.min(s.peers[i].candidate.len(), limit)
-        if !prefers(s.selection, s.peers[i].candidate, to) { continue }
+    for i in 0..s.peers.len() + s.retained.len() {
+        if i < s.peers.len() && !s.peers[i].intersects { continue }
+        let to = s.allowed(i, shared, limited)
+        if !prefers(s.selection, s.contender(i), to) { continue }
         if best is .Some(j) {
-            let held = s.peers[j].candidate.headers()
-            let offered = s.peers[i].candidate.headers()
+            let held = s.contender(j).headers()
+            let offered = s.contender(i).headers()
             if consensus.order(offered[to - 1].view, held[best_to - 1].view) != .Greater { continue }
         }
         best = .Some(i)
         best_to = to
     }
     let .Some(j) = best else { return .None }
-    let from = s.selection.common(s.peers[j].candidate, best_to)
-    let number = s.peers[j].candidate.headers()[best_to - 1].link.number
+    let connected = j < s.peers.len()
+    let peer = if connected { s.peers[j].id } else { s.retained[j - s.peers.len()].peer }
+    let from = s.selection.common(s.contender(j), best_to)
+    let number = s.contender(j).headers()[best_to - 1].link.number
     .Some(Choice {
-        peer: s.peers[j].id,
-        fork: s.peers[j].candidate.point(from),
+        peer,
+        connected,
+        fork: s.contender(j).point(from),
         from,
         to: best_to,
-        tip: wire.Tip { point: s.peers[j].candidate.point(best_to), number },
+        tip: wire.Tip { point: s.contender(j).point(best_to), number },
     })
+}
+
+/// Drops the retained chains that hold nothing past the selection.
+priv fn State.prune_retained(mut s: State) {
+    let i: u64 = 0
+    while i < s.retained.len() {
+        let len = s.retained[i].fragment.len()
+        if s.selection.common(s.retained[i].fragment, len) == len {
+            let _ = s.retained.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
 }
 
 priv fn State.deadline(s: State, timeline: eras.Timeline) -> Option<u64> fails { Error } {
@@ -659,6 +784,15 @@ priv fn State.follow_immutable(mut s: State) {
             let anchor = s.selection.headers()[n - 1].clone()
             s.peers[i].candidate = Fragment.new(.Some(anchor))
             s.peers[i].intersects = false
+        }
+    }
+    let i: u64 = 0
+    while i < s.retained.len() {
+        if s.retained[i].fragment.len() >= n && s.retained[i].fragment.headers()[n - 1].link.hash == last {
+            s.retained[i].fragment.advance(n)
+            i += 1
+        } else {
+            let _ = s.retained.try_remove(i)
         }
     }
     s.selection.advance(n)

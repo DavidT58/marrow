@@ -1,0 +1,524 @@
+namespace selector
+
+// One chain policy for both consensus modes of cardano-node 11.2.4, over `density.State`. Ordered
+// ChainSync messages pass the in-future check of the ChainSync client (`InFutureCheck`, 2 s of clock
+// skew): a header waits until its slot starts, or until the era history can date it, and the
+// messages behind it wait with it. [[Selector.evaluate]] admits what became due, runs the Genesis
+// State Machine with the availability rule, and names the chain that may be adopted. The local chain
+// changes only by [[Selector.adopt]].
+
+/// The settings of a [[Selector]].
+@derive(Eq, Show)
+pub struct Config {
+    pub consensus: Consensus
+    /// `genesis` follows `consensus`; in Praos mode there is no patience and no historicity check.
+    pub chain: density.Params
+    pub topology: Topology
+    /// How far ahead of the clock the slot of a header may start when it arrives.
+    pub max_clock_skew_ms: u64
+    /// The messages held for one peer while its first one waits: the ChainSync pipeline depth.
+    pub max_pending: u64
+}
+
+/// The defaults of the release (see `density.Params.reference`).
+pub fn Config.reference(consensus: Consensus, k: u64, byron_epoch_slots: u64) -> Config {
+    Config {
+        consensus,
+        chain: density.Params.reference(k, byron_epoch_slots),
+        topology: Topology.reference(),
+        max_clock_skew_ms: 2_000,
+        max_pending: 300,
+    }
+}
+
+/// A caller error; the input that failed is not applied.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Genesis mode with bootstrap peers, or a zero `max_pending`.
+    BadConfig
+    UnknownPeer
+    /// The peer has `max_pending` waiting messages: ask it for no more until it moves.
+    Backlog
+    /// A block of the verified selection cannot be rejected.
+    Selected
+    Chain { error: density.Error }
+    Timeline { error: eras.Error }
+}
+
+/// What the BlockFetch logic optimises for (`mkReadFetchMode`).
+@derive(Copy, Eq, Show)
+pub enum Fetch {
+    /// Genesis mode while syncing.
+    Genesis
+    /// Praos mode, far behind: throughput.
+    BulkSync
+    /// Near the tip: latency.
+    Deadline
+}
+
+/// The chain to adopt next. [[Selector.prefix]] gives its blocks.
+@derive(Eq, Show)
+pub struct Eligible {
+    pub peer: u64
+    /// False for the validated blocks that remain of a chain with a rejected block.
+    pub connected: bool
+    /// The newest block that it shares with the selection.
+    pub fork: wire.Point
+    /// The last block to adopt, trimmed to the Limit on Eagerness.
+    pub to: wire.Point
+    /// The block number of `to`.
+    pub number: u64
+    /// The blocks after `fork` up to `to`.
+    pub count: u64
+}
+
+/// A header that waits, with the messages behind it.
+@derive(Copy, Eq, Show)
+pub struct Hold {
+    pub peer: u64
+    pub slot: u64
+    /// The monotonic time at which its slot starts; `.None`: the era history cannot date it yet.
+    pub until_ms: Option<u64>
+}
+
+/// What [[Selector.evaluate]] decided.
+@derive(Eq, Show)
+pub struct Verdict {
+    /// The state of the Genesis State Machine; near the tip in `.CaughtUp`.
+    pub mode: density.Mode
+    /// The states entered, oldest first.
+    pub entered: Vec<density.Mode>
+    /// The availability assumption used.
+    pub haa: bool
+    pub fetch: Fetch
+    /// `.None`: keep the selection.
+    pub eligible: Option<Eligible>
+    /// The peers that this evaluation removed, to disconnect; inputs report their own.
+    pub disconnects: Vec<density.Disconnect>
+    pub holds: Vec<Hold>
+    /// Peers whose chain no longer reaches the volatile selection: find their intersection again.
+    pub cold_gaps: Vec<u64>
+    pub eagerness: density.Eagerness
+    pub density: density.Density
+    /// The monotonic time at which to evaluate again without input.
+    pub deadline_ms: Option<u64>
+}
+
+priv enum Message {
+    Forward { header: density.Header }
+    Backward { point: wire.Point }
+    Await
+}
+
+priv struct Session {
+    peer: u64
+    /// Oldest first; the head is a header that waits.
+    queue: Vec<Message>
+    /// When the head was first considered: the arrival that the in-future check judges.
+    arrived_ms: Option<u64>
+}
+
+/// How one queued message went.
+@derive(Copy)
+priv enum Admission {
+    Next
+    Wait
+    /// The candidate lost its intersection: its messages are void.
+    Void
+    Gone(density.Reason)
+}
+
+/// The candidate chains of the peers and the verified local chain.
+pub struct Selector {
+    priv consensus: Consensus
+    priv topology: Topology
+    priv skew_ms: u64
+    priv max_pending: u64
+    priv chain: density.State
+    priv sessions: Vec<Session>
+    priv statuses: Vec<Status>
+}
+
+/// A selector without peers. `selection` is the verified volatile chain on the immutable tip, its
+/// headers with their slot times; `caught_up` says that the node was caught up when it stopped (the
+/// reference's marker file).
+pub fn Selector.new(
+    move config: Config,
+    now: density.Now,
+    move selection: density.Fragment,
+    caught_up: bool,
+) -> Selector fails { Error } {
+    let genesis = config.consensus == .Genesis
+    if (genesis && config.topology.bootstrap) || config.max_pending == 0 { fail .BadConfig }
+    let params = config.chain.clone()
+    params.genesis = genesis
+    if !genesis {
+        params.patience = .None
+        params.historicity_cutoff_ms = .None
+    }
+    let chain = density.State.new(params, now, selection, caught_up) catch {
+        error => fail .Chain { error },
+    }
+    Selector {
+        consensus: config.consensus,
+        topology: config.topology,
+        skew_ms: config.max_clock_skew_ms,
+        max_pending: config.max_pending,
+        chain,
+        sessions: [],
+        statuses: [],
+    }
+}
+
+/// The verified local chain: the immutable tip and the blocks after it.
+pub fn Selector.selection(s: Selector) -> view density.Fragment from { s } { s.chain.selection() }
+
+/// Records the state of a connection for the availability rule; `.Cold` forgets it, as does the
+/// end of its ChainSync session.
+pub fn Selector.status(mut s: Selector, status: Status) {
+    let at = s.statuses.find_index { other => other.peer == status.peer }
+    match at {
+        .Some(i) => {
+            if status.warmth == .Cold {
+                let _ = s.statuses.try_remove(i)
+            } else {
+                s.statuses[i] = status
+            }
+        },
+        .None => if status.warmth != .Cold { s.statuses.push(status) },
+    }
+}
+
+/// A ChainSync session with `peer`, which needs [[Selector.intersect]] next.
+pub fn Selector.connect(mut s: Selector, now: density.Now, peer: u64) fails { Error } {
+    s.chain.connect(now, peer) catch {
+        error => fail .Chain { error },
+    }
+    s.sessions.push(Session { peer, queue: [], arrived_ms: .None })
+}
+
+/// `MsgIntersectFound` at `point`. A point that is not on the volatile selection disconnects the
+/// peer; waiting messages are void.
+pub fn Selector.intersect(mut s: Selector, now: density.Now, peer: u64, point: wire.Point) -> Option<density.Reason> fails { Error } {
+    let i = s.session(peer)?
+    let reason = s.chain.intersect(now, peer, point) catch {
+        error => fail .Chain { error },
+    }
+    s.clear(i)
+    if reason is .Some(_) { s.close(peer) }
+    reason
+}
+
+/// `MsgRollForward` with a header that passed header validation; `header.time_ms` is replaced by the
+/// slot time of `timeline`. The result disconnects the peer.
+pub fn Selector.roll_forward(
+    mut s: Selector,
+    now: density.Now,
+    timeline: eras.Timeline,
+    peer: u64,
+    move header: density.Header,
+) -> Option<density.Reason> fails { Error } {
+    s.receive(now, timeline, peer, .Forward { header })?
+}
+
+/// `MsgRollBackward` to `point`.
+pub fn Selector.roll_backward(
+    mut s: Selector,
+    now: density.Now,
+    timeline: eras.Timeline,
+    peer: u64,
+    point: wire.Point,
+) -> Option<density.Reason> fails { Error } {
+    s.receive(now, timeline, peer, .Backward { point })?
+}
+
+/// `MsgAwaitReply`: the peer has no more headers.
+pub fn Selector.await_reply(
+    mut s: Selector,
+    now: density.Now,
+    timeline: eras.Timeline,
+    peer: u64,
+) -> Option<density.Reason> fails { Error } {
+    s.receive(now, timeline, peer, .Await)?
+}
+
+/// A header of `slot` that neither the ledger view forecast nor the ledger, with a body already
+/// here, can check yet: the peer waits. Report it again after the selection moves while this holds;
+/// send it with [[Selector.roll_forward]] once it checks. Without an intersection it is void, as
+/// every message is. While earlier messages of the peer wait, it is not judged: they come first.
+pub fn Selector.beyond_forecast(mut s: Selector, now: density.Now, peer: u64, slot: u64) -> Option<density.Reason> fails { Error } {
+    let i = s.session(peer)?
+    if !s.sessions[i].queue.is_empty() { return .None }
+    match try s.chain.beyond_forecast(now, peer, slot) {
+        .Ok(reason) => {
+            if reason is .Some(_) { s.close(peer) }
+            reason
+        },
+        .Err(.NotIntersected) => .None,
+        .Err(error) => fail .Chain { error },
+    }
+}
+
+/// The connection closed or timed out, or its blocks cannot be fetched: forgets the peer and its
+/// chain. The next evaluation offers the next best chain.
+pub fn Selector.drop(mut s: Selector, peer: u64) -> bool {
+    let known = s.chain.remove(peer)
+    s.close(peer)
+    known
+}
+
+/// Forgets an eligible chain whose blocks cannot be had: the peer, or the retained blocks.
+pub fn Selector.discard(mut s: Selector, eligible: Eligible) -> bool {
+    if eligible.connected { return s.drop(eligible.peer) }
+    s.chain.discard(eligible.peer, eligible.to)
+}
+
+/// The blocks to fetch, validate and adopt, from `eligible.fork` to `eligible.to`.
+pub fn Selector.prefix(s: Selector, eligible: Eligible) -> Vec<density.Header> fails { Error } {
+    s.chain.blocks(eligible.peer, eligible.connected, eligible.fork, eligible.to) catch {
+        error => fail .Chain { error },
+    }
+}
+
+/// The ledger adopted `headers` after `fork`: a prefix of [[Selector.prefix]], or blocks that the
+/// node made, with their slot times. The immutable tip then follows k blocks behind.
+pub fn Selector.adopt(mut s: Selector, now: density.Now, fork: wire.Point, move headers: Vec<density.Header>) fails { Error } {
+    s.chain.adopt(now, fork, headers) catch {
+        error => fail .Chain { error },
+    }
+}
+
+/// The ledger rejected the block at `point`: every chain with it loses it and what follows, and its
+/// peers are disconnected. The blocks before it stay a candidate, so another chain can win without
+/// new input.
+pub fn Selector.reject(mut s: Selector, now: density.Now, point: wire.Point) -> Vec<density.Disconnect> fails { Error } {
+    if s.chain.selection().position(point) is .Some(_) { fail .Selected }
+    let out = s.chain.invalid_block(now, point) catch {
+        error => fail .Chain { error },
+    }
+    // Headers that still wait are in no candidate yet.
+    if point is .At { hash, .. } {
+        for session in s.sessions {
+            if holds_block(session.queue, hash) && s.chain.remove(session.peer) {
+                out.push(density.Disconnect { peer: session.peer, reason: .InvalidBlock })
+            }
+        }
+    }
+    for d in out { s.close(d.peer) }
+    out
+}
+
+/// Admits the messages that became due, then decides. Call it after inputs and at
+/// `deadline_ms`; after adopting, call it again.
+pub fn Selector.evaluate(mut s: Selector, now: density.Now, timeline: eras.Timeline) -> Verdict fails { Error } {
+    let disconnects: Vec<density.Disconnect> = []
+    let i: u64 = 0
+    while i < s.sessions.len() {
+        let peer = s.sessions[i].peer
+        if s.drain(i, now, timeline)? is .Some(reason) {
+            disconnects.push(density.Disconnect { peer, reason })
+        } else {
+            i += 1
+        }
+    }
+    // A disconnection can end the availability assumption: decide again until it holds still.
+    let entered: Vec<density.Mode> = []
+    let haa = s.available()
+    let decision = loop {
+        s.chain.set_haa(now, haa) catch {
+            error => fail .Chain { error },
+        }
+        let decision = s.chain.step(now, timeline) catch {
+            error => fail .Chain { error },
+        }
+        for d in decision.disconnects {
+            s.close(d.peer)
+            disconnects.push(d)
+        }
+        for mode in decision.entered { entered.push(mode) }
+        let after = s.available()
+        if after == haa { break decision }
+        haa = after
+    }
+    let eligible: Option<Eligible> = match decision.choice {
+        .Some(c) => .Some(Eligible {
+            peer: c.peer,
+            connected: c.connected,
+            fork: c.fork,
+            to: c.tip.point,
+            number: c.tip.number,
+            count: c.to - c.from,
+        }),
+        .None => .None,
+    }
+    let holds: Vec<Hold> = []
+    let deadline: Option<u64> = decision.deadline_ms
+    for session in s.sessions {
+        if session.queue.is_empty() { continue }
+        if session.queue[0] is .Forward { header, .. } {
+            let slot = header.link.slot
+            let until: Option<u64> = match try timeline.time_of(slot) {
+                .Ok(onset) => .Some(now.mono_ms.saturating_add(onset.saturating_sub(now.unix_ms))),
+                .Err(_) => .None,
+            }
+            if until is .Some(t) { deadline = .Some(std.num.min(deadline ?? t, t)) }
+            holds.push(Hold { peer: session.peer, slot, until_ms: until })
+        }
+    }
+    let fetch = s.fetch(now, timeline, decision.mode)
+    if fetch == .Deadline && s.consensus == .Praos && s.behind_at(now, timeline) is .Some(t) {
+        deadline = .Some(std.num.min(deadline ?? t, t))
+    }
+    Verdict {
+        mode: decision.mode,
+        entered,
+        haa,
+        fetch,
+        eligible,
+        disconnects,
+        holds,
+        cold_gaps: s.chain.stale(),
+        eagerness: decision.eagerness,
+        density: decision.density.clone(),
+        deadline_ms: deadline,
+    }
+}
+
+priv fn Selector.session(s: Selector, peer: u64) -> u64 fails { Error } {
+    let .Some(i) = s.sessions.find_index { session => session.peer == peer } else { fail .UnknownPeer }
+    i
+}
+
+priv fn Selector.clear(mut s: Selector, i: u64) {
+    s.sessions[i].queue.clear()
+    s.sessions[i].arrived_ms = .None
+}
+
+priv fn Selector.close(mut s: Selector, peer: u64) {
+    if s.sessions.find_index({ session => session.peer == peer }) is .Some(i) {
+        let _ = s.sessions.try_remove(i)
+    }
+    if s.statuses.find_index({ status => status.peer == peer }) is .Some(i) {
+        let _ = s.statuses.try_remove(i)
+    }
+}
+
+priv fn Selector.available(s: Selector) -> bool {
+    honest_availability(s.consensus, s.topology, s.statuses.view_of())
+}
+
+/// Queues a message behind the waiting ones and applies what can be applied.
+priv fn Selector.receive(
+    mut s: Selector,
+    now: density.Now,
+    timeline: eras.Timeline,
+    peer: u64,
+    move message: Message,
+) -> Option<density.Reason> fails { Error } {
+    let i = s.session(peer)?
+    if s.sessions[i].queue.len() >= s.max_pending { fail .Backlog }
+    s.sessions[i].queue.push(message)
+    s.drain(i, now, timeline)?
+}
+
+/// Applies the messages of session `i` in order until one waits; a disconnected session is gone.
+priv fn Selector.drain(mut s: Selector, i: u64, now: density.Now, timeline: eras.Timeline) -> Option<density.Reason> fails { Error } {
+    let peer = s.sessions[i].peer
+    while !s.sessions[i].queue.is_empty() {
+        match s.admit(i, now, timeline)? {
+            .Next => s.sessions[i].arrived_ms = .None,
+            .Wait => return .None,
+            .Void => s.clear(i),
+            .Gone(reason) => {
+                let _ = s.chain.remove(peer)
+                s.close(peer)
+                return .Some(reason)
+            },
+        }
+    }
+    .None
+}
+
+/// Applies the first message of session `i`, unless it is a header that must wait.
+priv fn Selector.admit(mut s: Selector, i: u64, now: density.Now, timeline: eras.Timeline) -> Admission fails { Error } {
+    let peer = s.sessions[i].peer
+    let onset: u64 = 0
+    if s.sessions[i].queue[0] is .Forward { header } {
+        let slot = header.link.slot
+        let arrived = s.sessions[i].arrived_ms ?? now.unix_ms
+        s.sessions[i].arrived_ms = .Some(arrived)
+        match try timeline.time_of(slot) {
+            .Ok(time) => onset = time,
+            .Err(error) => {
+                if error != .PastHorizon { fail .Timeline { error } }
+                // The reference waits for its chain to reach the slot's era, unless this candidate
+                // could never win.
+                return waiting(try s.chain.beyond_forecast(now, peer, slot))?
+            },
+        }
+        if onset > arrived.saturating_add(s.skew_ms) { return .Gone(.FarFutureHeader) }
+        if onset > now.unix_ms { return waiting(try s.chain.await_slot(now, peer, slot))? }
+    }
+    let message = match s.sessions[i].queue.try_remove(0) {
+        .Some(m) => m,
+        .None => return .Next,
+    }
+    let result = match move message {
+        .Forward { header } => {
+            header.time_ms = onset
+            try s.chain.roll_forward(now, peer, header)
+        },
+        .Backward { point } => try s.chain.roll_backward(now, peer, point),
+        .Await => try s.chain.await_reply(now, peer, timeline),
+    }
+    match result {
+        .Ok(.None) => .Next,
+        .Ok(.Some(reason)) => .Gone(reason),
+        .Err(.NotIntersected) => .Void,
+        .Err(error) => fail .Chain { error },
+    }
+}
+
+/// The outcome of telling the chain that a header waits.
+priv fn waiting(result: Result<Option<density.Reason>, density.Error>) -> Admission fails { Error } {
+    match result {
+        .Ok(.None) => .Wait,
+        .Ok(.Some(reason)) => .Gone(reason),
+        .Err(.NotIntersected) => .Void,
+        .Err(error) => fail .Chain { error },
+    }
+}
+
+priv fn holds_block(queue: Vec<Message>, hash: [u8; 32]) -> bool {
+    for message in queue { if message is .Forward { header, .. } && header.link.hash == hash { return true } }
+    false
+}
+
+priv fn Selector.fetch(s: Selector, now: density.Now, timeline: eras.Timeline, mode: density.Mode) -> Fetch {
+    if s.consensus == .Genesis { return if mode == .CaughtUp { .Deadline } else { .Genesis } }
+    if s.topology.bootstrap && mode != .CaughtUp { return .BulkSync }
+    // `slot_at` cannot say past the horizon: the reference then takes throughput.
+    match try timeline.slot_at(now.unix_ms) {
+        .Ok(current) => {
+            let tip = s.chain.selection().tip()
+            let behind: u64 = match tip.point {
+                .Origin => current.slot.saturating_add(1),
+                .At { slot, .. } => current.slot.saturating_sub(slot),
+            }
+            if behind < 1000 { .Deadline } else { .BulkSync }
+        },
+        .Err(_) => .BulkSync,
+    }
+}
+
+/// The monotonic time at which the selection will be 1000 slots old, so Praos mode takes bulk sync.
+priv fn Selector.behind_at(s: Selector, now: density.Now, timeline: eras.Timeline) -> Option<u64> {
+    let slot: u64 = match s.chain.selection().tip().point {
+        .Origin => 999,
+        .At { slot, .. } => slot.saturating_add(1000),
+    }
+    match try timeline.time_of(slot) {
+        .Ok(onset) => .Some(now.mono_ms.saturating_add(onset.saturating_sub(now.unix_ms))),
+        .Err(_) => .None,
+    }
+}

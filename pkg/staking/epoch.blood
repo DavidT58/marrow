@@ -1,0 +1,375 @@
+// What happens between blocks and at epoch boundaries, and the stake of the outputs.
+namespace staking
+
+/// An account that delegates to a pool or a DRep, for the stake that votes count.
+@derive(Eq)
+pub struct Delegator {
+    pub credential: address.Credential
+    /// The unspent stake of its base addresses; pointer stake is left out.
+    pub stake: u64
+    pub balance: u64
+    pub pool: Option<[u8; 28]>
+    pub drep: Option<certificates.DRep>
+}
+
+/// The reserves and treasury after a boundary step.
+@derive(Copy, Eq, Show)
+pub struct Pots {
+    pub reserves: u64
+    pub treasury: u64
+}
+
+/// A delegated credential of the stake distribution.
+@derive(Eq)
+pub struct Staker {
+    pub credential: address.Credential
+    /// Its unspent stake plus its reward balance, and before Conway the stake of its pointer.
+    pub stake: u64
+    pub pool: [u8; 28]
+}
+
+/// A registered pool at the time of a snapshot.
+@derive(Eq)
+pub struct PoolSnapshot {
+    pub id: [u8; 28]
+    /// The credentials that delegate to it, with or without stake.
+    pub delegators: u64
+    pub params: PoolParams
+}
+
+/// The stake distribution and the pool parameters that the reward calculation reads.
+@derive(Eq)
+pub struct Snapshot {
+    /// In ascending order of credential. Credentials with no stake are left out.
+    pub stakers: Vec<Staker>
+    /// In ascending order of pool.
+    pub pools: Vec<PoolSnapshot>
+}
+
+/// Adds the stake of an output that the ledger now holds.
+pub fn State.add_stake(mut s: State, at: address.StakeRef, coin: u64, mut undo: Undo) fails { Error } {
+    match at {
+        .Base(credential) => {
+            let key = CredentialKey { credential }
+            let total = add(s.stake.get_cloned(key).unwrap_or(0), coin)?
+            if total > 0 { s.set_stake(mut undo, key, .Some(total)) }
+        }
+        .Pointer(pointer) => {
+            let key = pointer_key(pointer)
+            let total = add(s.pointer_stake.get_cloned(key).unwrap_or(0), coin)?
+            if total > 0 { s.set_pointer_stake(mut undo, key, .Some(total)) }
+        }
+        .Null => {}
+    }
+}
+
+/// Removes the stake of an output that a transaction spent.
+pub fn State.remove_stake(mut s: State, at: address.StakeRef, coin: u64, mut undo: Undo) fails { Error } {
+    match at {
+        .Base(credential) => {
+            let key = CredentialKey { credential }
+            let held = s.stake.get_cloned(key).unwrap_or(0)
+            if coin > held { fail .StakeUnderflow }
+            s.set_stake(mut undo, key, if held == coin { .None } else { .Some(held - coin) })
+        }
+        .Pointer(pointer) => {
+            let key = pointer_key(pointer)
+            let held = s.pointer_stake.get_cloned(key).unwrap_or(0)
+            if coin > held { fail .StakeUnderflow }
+            s.set_pointer_stake(mut undo, key, if held == coin { .None } else { .Some(held - coin) })
+        }
+        .Null => {}
+    }
+}
+
+/// The slot of the next pending genesis delegation: before it, [[State.tick]] changes nothing.
+pub fn State.next_genesis_slot(s: State) -> Option<u64> {
+    let next: Option<u64> = .None
+    for f in s.future_genesis {
+        if next is .Some(slot) && slot <= f.slot { continue }
+        next = .Some(f.slot)
+    }
+    next
+}
+
+/// Makes effective the genesis delegations whose slot has come: call it for each block.
+pub fn State.tick(mut s: State, slot: u64, mut undo: Undo) {
+    let due = false
+    for f in s.future_genesis {
+        if f.slot <= slot { due = true }
+    }
+    if !due { return }
+    let later: Vec<FutureDelegation> = []
+    let adopted: Vec<FutureDelegation> = []
+    for f in s.future_genesis {
+        if f.slot > slot {
+            later.push(f.clone())
+            continue
+        }
+        // Of one genesis key, the latest slot wins.
+        let replaced = false
+        for i in 0..adopted.len() {
+            if adopted[i].delegation.genesis == f.delegation.genesis {
+                if adopted[i].slot < f.slot { adopted[i] = f.clone() }
+                replaced = true
+            }
+        }
+        if !replaced { adopted.push(f.clone()) }
+    }
+    let current: Vec<GenesisDelegation> = []
+    for d in s.genesis {
+        let next = d.clone()
+        for f in adopted {
+            if f.delegation.genesis == d.genesis { next = f.delegation.clone() }
+        }
+        current.push(next)
+    }
+    s.set_genesis(mut undo, current)
+    s.set_future_genesis(mut undo, later)
+}
+
+/// Adds a reward to an account. False means that the credential is not registered: the amount
+/// then goes to the treasury.
+pub fn State.credit(mut s: State, credential: address.Credential, amount: u64, mut undo: Undo) -> bool fails { Error } {
+    let .Some(account) = s.account(credential) else { return false }
+    account.balance = add(account.balance, amount)?
+    s.set_account(mut undo, CredentialKey { credential }, .Some(account))
+    true
+}
+
+/// What the MIR certificates owe from each pot, and the transfers between the pots, until the next
+/// boundary.
+@derive(Copy, Eq)
+pub struct Instantaneous {
+    pub reserves: u64
+    pub treasury: u64
+    pub delta_reserves: i64
+    pub delta_treasury: i64
+}
+
+pub fn State.instantaneous(s: State) -> Instantaneous {
+    let reserves: u64 = 0
+    for amount in s.from_reserves.values_view() { reserves = reserves.saturating_add(amount) }
+    let treasury: u64 = 0
+    for amount in s.from_treasury.values_view() { treasury = treasury.saturating_add(amount) }
+    Instantaneous { reserves, treasury, delta_reserves: s.delta_reserves, delta_treasury: s.delta_treasury }
+}
+
+/// Pays the instantaneous rewards of the MIR certificates, the first step of a boundary before
+/// Conway: registered credentials only, and nothing when a pot cannot pay them all. It returns the
+/// pots and forgets the rewards. From Conway on it does nothing.
+pub fn State.apply_mir(mut s: State, pots: Pots, protocol_major: u64, mut undo: Undo) -> Pots fails { Error } {
+    if protocol_major >= CONWAY_MAJOR { return pots }
+    let mark = undo.changes.len()
+    let paid: Result<Pots, Error> = try s.pay_rewards(pots, mut undo)
+    if paid is .Err(error) {
+        s.revert_to(mut undo, mark)
+        fail error
+    }
+    let .Ok(result) = paid else { fail .Overflow }
+    result
+}
+
+priv fn State.pay_rewards(mut s: State, pots: Pots, mut undo: Undo) -> Pots fails { Error } {
+    let from_reserves = owed_to_registered(s, false)
+    let from_treasury = owed_to_registered(s, true)
+    let available_reserves = signed_add(signed(pots.reserves)?, s.delta_reserves)?
+    let available_treasury = signed_add(signed(pots.treasury)?, s.delta_treasury)?
+    let total_reserves = sum(from_reserves)?
+    let total_treasury = sum(from_treasury)?
+    let result = pots
+    if signed(total_reserves)? <= available_reserves && signed(total_treasury)? <= available_treasury {
+        for (key, amount) in from_reserves { let _ = s.credit(key.credential, amount, mut undo)? }
+        for (key, amount) in from_treasury { let _ = s.credit(key.credential, amount, mut undo)? }
+        result = Pots {
+            reserves: (available_reserves - signed(total_reserves)?).to_u64(),
+            treasury: (available_treasury - signed(total_treasury)?).to_u64(),
+        }
+    }
+    let keys: Vec<CredentialKey> = []
+    for key in s.from_reserves.keys_view() { keys.push(key) }
+    for key in keys { s.set_reward(mut undo, false, key, .None) }
+    let keys: Vec<CredentialKey> = []
+    for key in s.from_treasury.keys_view() { keys.push(key) }
+    for key in keys { s.set_reward(mut undo, true, key, .None) }
+    s.set_pot_deltas(mut undo, 0, 0)
+    result
+}
+
+priv fn owed_to_registered(s: State, treasury: bool) -> Vec<(CredentialKey, u64)> {
+    let out: Vec<(CredentialKey, u64)> = []
+    let source = if treasury { s.from_treasury.keys_view() } else { s.from_reserves.keys_view() }
+    let amounts = if treasury { s.from_treasury.values_view() } else { s.from_reserves.values_view() }
+    for i in 0..source.len() {
+        if s.accounts.contains(source[i]) { out.push((source[i], amounts[i])) }
+    }
+    out
+}
+
+priv fn sum(owed: [(CredentialKey, u64)]) -> u64 fails { Error } {
+    let total: u64 = 0
+    for (_, amount) in owed { total = add(total, amount)? }
+    total
+}
+
+/// The stake of each delegated credential and the parameters of each pool, which the reward
+/// calculation reads. The reference takes it after the MIR step and before the pool reaping.
+pub fn State.snapshot(s: State, protocol_major: u64) -> Snapshot fails { Error } {
+    let delegators: std.SecureMap<Hash28, u64> = keyed(s.seed)
+    let stakers: Vec<Staker> = []
+    let keys = s.accounts.keys_view()
+    let accounts = s.accounts.values_view()
+    for i in 0..keys.len() {
+        let .Some(pool) = accounts[i].pool else { continue }
+        let count = delegators.get_cloned(Hash28 { bytes: pool }).unwrap_or(0)
+        delegators.insert(Hash28 { bytes: pool }, count + 1)
+        let stake = add(s.stake.get_cloned(keys[i]).unwrap_or(0), accounts[i].balance)?
+        if protocol_major < CONWAY_MAJOR && accounts[i].pointer is .Some(p) {
+            stake = add(stake, s.pointer_stake.get_cloned(pointer_key(p)).unwrap_or(0))?
+        }
+        if stake > 0 { stakers.push(Staker { credential: keys[i].credential, stake, pool }) }
+    }
+    stakers.sort_by { a, b => std.Ord.cmp(a.credential, b.credential) }
+    let pools: Vec<PoolSnapshot> = []
+    for id in s.pool_ids() {
+        let .Some(state) = s.pool(id) else { continue }
+        let count = delegators.get_cloned(Hash28 { bytes: id }).unwrap_or(0)
+        pools.push(PoolSnapshot { id, delegators: count, params: state.params })
+    }
+    Snapshot { stakers, pools }
+}
+
+/// Every account that delegates to a pool or a DRep, in ascending order of credential.
+pub fn State.delegators(s: State) -> Vec<Delegator> {
+    let out: Vec<Delegator> = []
+    let keys = s.accounts.keys_view()
+    let accounts = s.accounts.values_view()
+    for i in 0..keys.len() {
+        let account = accounts[i]
+        if account.pool.is_none() && account.drep.is_none() { continue }
+        out.push(Delegator {
+            credential: keys[i].credential,
+            stake: s.stake.get_cloned(keys[i]).unwrap_or(0),
+            balance: account.balance,
+            pool: account.pool,
+            drep: account.drep,
+        })
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.credential, b.credential) }
+    out
+}
+
+/// Retires the pools whose epoch is `epoch` and makes effective the re-registrations, the last
+/// step of the boundary into `epoch`. Deposits of retired pools go back to their reward accounts.
+/// It returns what has no registered account and goes to the treasury.
+pub fn State.reap_pools(mut s: State, epoch: u64, mut undo: Undo) -> u64 fails { Error } {
+    let mark = undo.changes.len()
+    let reaped: Result<u64, Error> = try s.reap(epoch, mut undo)
+    if reaped is .Err(error) {
+        s.revert_to(mut undo, mark)
+        fail error
+    }
+    let .Ok(unclaimed) = reaped else { fail .Overflow }
+    unclaimed
+}
+
+priv fn State.reap(mut s: State, epoch: u64, mut undo: Undo) -> u64 fails { Error } {
+    let changed: Vec<Hash28> = []
+    for key in s.future_pools.keys_view() { changed.push(key) }
+    // A re-registration that changes the VRF key frees the old one.
+    let dangling: Vec<Hash32> = []
+    for key in changed {
+        let .Some(params) = s.future_pools.get_cloned(key) else { continue }
+        let .Some(current) = s.pools.get_cloned(key) else { continue }
+        if current.params.vrf != params.vrf { dangling.push(Hash32 { bytes: current.params.vrf }) }
+        current.params = params
+        s.set_pool(mut undo, key, .Some(current))
+        s.set_future_pool(mut undo, key, .None)
+    }
+    let retired: Vec<Hash28> = []
+    let retiring = s.retiring.keys_view()
+    let epochs = s.retiring.values_view()
+    for i in 0..retiring.len() {
+        if epochs[i] == epoch { retired.push(retiring[i]) }
+    }
+    if retired.is_empty() {
+        for key in dangling { s.set_vrf(mut undo, key, .None) }
+        return 0
+    }
+    let unclaimed: u64 = 0
+    for key in retired {
+        let .Some(state) = s.pools.get_cloned(key) else { continue }
+        let account = state.params.reward_account.credential
+        if !s.credit(account, state.deposit, mut undo)? { unclaimed = add(unclaimed, state.deposit)? }
+    }
+    let gone: std.SecureMap<Hash28, bool> = keyed(s.seed)
+    for key in retired { gone.insert(key, true) }
+    let leaving: Vec<CredentialKey> = []
+    let keys = s.accounts.keys_view()
+    let accounts = s.accounts.values_view()
+    for i in 0..keys.len() {
+        if accounts[i].pool is .Some(pool) && gone.contains(Hash28 { bytes: pool }) { leaving.push(keys[i]) }
+    }
+    for key in leaving {
+        let .Some(account) = s.accounts.get_cloned(key) else { continue }
+        account.pool = .None
+        s.set_account(mut undo, key, .Some(account))
+    }
+    for key in dangling { s.set_vrf(mut undo, key, .None) }
+    for key in retired {
+        let .Some(state) = s.pools.get_cloned(key) else { continue }
+        let vrf = Hash32 { bytes: state.params.vrf }
+        if s.vrfs.get_cloned(vrf) is .Some(uses) {
+            s.set_vrf(mut undo, vrf, if uses > 1 { .Some(uses - 1) } else { .None })
+        }
+        s.set_pool(mut undo, key, .None)
+        s.set_retirement(mut undo, key, .None)
+    }
+    unclaimed
+}
+
+/// The changes of the hard forks into protocol 10 and 11, after the boundary that enacts them.
+/// Protocol 10 drops delegations to DReps that are not registered and rebuilds the delegators of
+/// each DRep; protocol 11 counts the uses of every pool VRF key.
+pub fn State.hard_fork(mut s: State, protocol_major: u64, mut undo: Undo) fails { Error } {
+    if protocol_major == CONWAY_MAJOR + 1 {
+        let dreps: Vec<CredentialKey> = []
+        for key in s.dreps.keys_view() { dreps.push(key) }
+        for key in dreps { s.set_drep(mut undo, key, .Some(keyed(s.seed))) }
+        let holders: Vec<CredentialKey> = []
+        let keys = s.accounts.keys_view()
+        let accounts = s.accounts.values_view()
+        for i in 0..keys.len() {
+            if accounts[i].drep.is_some() { holders.push(keys[i]) }
+        }
+        for key in holders {
+            let .Some(account) = s.accounts.get_cloned(key) else { continue }
+            let .Some(drep) = account.drep else { continue }
+            let .Some(credential) = drep_credential(drep) else { continue }
+            let drep_key = CredentialKey { credential }
+            if s.dreps.contains(drep_key) {
+                s.set_delegator(mut undo, drep_key, key, true)
+            } else {
+                account.drep = .None
+                s.set_account(mut undo, key, .Some(account))
+            }
+        }
+    }
+    if protocol_major == CONWAY_MAJOR + 2 {
+        let uses: std.SecureMap<Hash32, u64> = keyed(s.seed)
+        for pool in s.pools.values_view() { bump(mut uses, pool.params.vrf)? }
+        for params in s.future_pools.values_view() { bump(mut uses, params.vrf)? }
+        let old: Vec<Hash32> = []
+        for key in s.vrfs.keys_view() { old.push(key) }
+        for key in old { s.set_vrf(mut undo, key, .None) }
+        let hashes = uses.keys_view()
+        let counts = uses.values_view()
+        for i in 0..hashes.len() { s.set_vrf(mut undo, hashes[i], .Some(counts[i])) }
+    }
+}
+
+priv fn bump(mut uses: std.SecureMap<Hash32, u64>, hash: [u8; 32]) fails { Error } {
+    let key = Hash32 { bytes: hash }
+    let count = uses.get_cloned(key).unwrap_or(0)
+    uses.insert(key, add(count, 1)?)
+}

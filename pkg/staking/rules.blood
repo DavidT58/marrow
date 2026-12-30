@@ -1,0 +1,429 @@
+// Withdrawals and certificates, in the order of the reference LEDGER rule.
+namespace staking
+
+/// What a transaction moves through the accounts and deposits, for the balance of its value.
+@derive(Copy, Eq, Show)
+pub struct Amounts {
+    /// Deposits that it pays: registrations of credentials, pools and DReps.
+    pub deposits: u64
+    /// Deposits that it takes back.
+    pub refunds: u64
+    /// Rewards that it withdraws.
+    pub withdrawn: u64
+}
+
+/// The amounts of a transaction, from the state before it. `entries` are its certificates and
+/// `withdrawals` its withdrawals.
+pub fn State.amounts(
+    s: State, entries: [certificates.Entry], withdrawals: [Withdrawal], env: Env,
+) -> Amounts fails { Error } {
+    let deposits: u64 = 0
+    let refunds: u64 = 0
+    // Credentials that the transaction registers and has not removed again.
+    let registered: Vec<address.Credential> = []
+    // Pools that it registers and the state does not have.
+    let new_pools: Vec<[u8; 28]> = []
+    for entry in entries {
+        match entry.certificate {
+            .Registration { credential, .. } => {
+                registered.push(credential)
+                deposits = add(deposits, env.key_deposit)?
+            }
+            .Delegation { credential, deposit, .. } => {
+                if deposit.is_some() {
+                    registered.push(credential)
+                    deposits = add(deposits, env.key_deposit)?
+                }
+            }
+            .Deregistration { credential, .. } => {
+                if take(mut registered, credential) {
+                    refunds = add(refunds, env.key_deposit)?
+                } else if s.account(credential) is .Some(account) {
+                    refunds = add(refunds, account.deposit)?
+                }
+            }
+            .PoolRegistration { pool } => {
+                if !s.pools.contains(Hash28 { bytes: pool.operator }) && !new_pools.contains(pool.operator) {
+                    new_pools.push(pool.operator)
+                    deposits = add(deposits, env.pool_deposit)?
+                }
+            }
+            .DrepRegistration { .. } => deposits = add(deposits, env.drep_deposit)?,
+            .DrepDeregistration { refund, .. } => refunds = add(refunds, refund)?,
+            _ => {}
+        }
+    }
+    let withdrawn: u64 = 0
+    for w in withdrawals { withdrawn = add(withdrawn, w.amount)? }
+    Amounts { deposits, refunds, withdrawn }
+}
+
+priv fn take(mut list: Vec<address.Credential>, credential: address.Credential) -> bool {
+    let before = list.len()
+    list.retain { c => c != credential }
+    list.len() < before
+}
+
+/// Applies the withdrawals, then the certificates in order, of one transaction that passed its
+/// phase-2 check, and returns the amounts for the balance of its value. It checks no witness. When
+/// a rule refuses, it changes nothing.
+pub fn State.apply(
+    mut s: State,
+    entries: [certificates.Entry],
+    withdrawals: [Withdrawal],
+    tx_index: u16,
+    env: Env,
+    mut undo: Undo,
+) -> Amounts fails { Error } {
+    let amounts = s.amounts(entries, withdrawals, env)?
+    let mark = undo.changes.len()
+    let applied: Result<(), Error> = try s.apply_changes(entries, withdrawals, tx_index, env, mut undo)
+    if applied is .Err(error) {
+        s.revert_to(mut undo, mark)
+        fail error
+    }
+    amounts
+}
+
+/// [[State.apply]] for a body that [[transaction.parse]] read from `raw`.
+pub fn State.apply_body(
+    mut s: State,
+    body: transaction.Body,
+    raw: [u8],
+    tx_index: u16,
+    env: Env,
+    mut undo: Undo,
+) -> Amounts fails { Error, cbor.Error } {
+    let entries: Vec<certificates.Entry> = []
+    if body.certificates is .Some(span) { entries = certificates.parse(body.kind, span.of(raw))? }
+    let withdrawals: Vec<Withdrawal> = []
+    if body.withdrawals is .Some(span) { withdrawals = parse_withdrawals(body.kind, span.of(raw))? }
+    s.apply(entries, withdrawals, tx_index, env, mut undo)?
+}
+
+priv fn State.apply_changes(
+    mut s: State,
+    entries: [certificates.Entry],
+    withdrawals: [Withdrawal],
+    tx_index: u16,
+    env: Env,
+    mut undo: Undo,
+) fails { Error } {
+    s.withdraw(withdrawals, env, mut undo)?
+    for i in 0..entries.len() { s.certify(entries[i].certificate, tx_index, i.to_u16(), env, mut undo)? }
+}
+
+/// Applies one certificate, the `cert_index`-th of transaction `tx_index`, for a caller that
+/// applies governance certificates in between. It changes nothing when a rule refuses.
+pub fn State.certificate(
+    mut s: State,
+    certificate: certificates.Certificate,
+    tx_index: u16,
+    cert_index: u16,
+    env: Env,
+    mut undo: Undo,
+) fails { Error } {
+    let mark = undo.changes.len()
+    let applied: Result<(), Error> = try s.certify(certificate, tx_index, cert_index, env, mut undo)
+    if applied is .Err(error) {
+        s.revert_to(mut undo, mark)
+        fail error
+    }
+}
+
+/// Empties the accounts that a transaction withdraws from. Every withdrawal names a registered
+/// account of the network of `env` and takes its whole balance. It changes nothing when a rule
+/// refuses.
+pub fn State.withdraw(mut s: State, withdrawals: [Withdrawal], env: Env, mut undo: Undo) fails { Error } {
+    if env.protocol_major > CONWAY_MAJOR {
+        for w in withdrawals {
+            let credential = w.account.credential
+            if credential is .Key(_) {
+                let account = s.account(credential)
+                if account.is_none() || account is .Some(a) && a.drep.is_none() { fail .WithdrawalNotDelegated(credential) }
+            }
+        }
+    }
+    for w in withdrawals {
+        let .Some(account) = s.account(w.account.credential) else { fail .WithdrawalMissing(w.account) }
+        if w.account.network != env.network { fail .WithdrawalMissing(w.account) }
+        if w.amount != account.balance { fail .WithdrawalIncomplete { account: w.account, balance: account.balance } }
+    }
+    for w in withdrawals {
+        if w.amount == 0 { continue }
+        let .Some(account) = s.account(w.account.credential) else { fail .WithdrawalMissing(w.account) }
+        account.balance = 0
+        s.set_account(mut undo, CredentialKey { credential: w.account.credential }, .Some(account))
+    }
+}
+
+priv fn State.certify(
+    mut s: State,
+    certificate: certificates.Certificate,
+    tx_index: u16,
+    cert_index: u16,
+    env: Env,
+    mut undo: Undo,
+) fails { Error } {
+    let conway = env.protocol_major >= CONWAY_MAJOR
+    match certificate {
+        .Registration { credential, deposit } => {
+            if deposit is .Some(stated) {
+                if !conway { fail .WrongEra }
+                if stated != env.key_deposit { fail .IncorrectDeposit { stated, due: env.key_deposit } }
+            }
+            s.register(CredentialKey { credential }, tx_index, cert_index, env, mut undo)?
+        }
+        .Deregistration { credential, deposit } => s.deregister(credential, deposit, env, mut undo)?,
+        .Delegation { credential, pool, drep, deposit } => {
+            if !conway && (drep.is_some() || deposit.is_some()) { fail .WrongEra }
+            s.delegate(credential, pool, drep, deposit, tx_index, cert_index, env, mut undo)?
+        }
+        .PoolRegistration { pool } => s.register_pool(pool, env, mut undo)?,
+        .PoolRetirement { pool, epoch } => s.retire_pool(pool, epoch, env, mut undo)?,
+        .GenesisDelegation { genesis, delegate, vrf } => {
+            if conway { fail .WrongEra }
+            s.delegate_genesis(GenesisDelegation { genesis, delegate, vrf }, env, mut undo)?
+        }
+        .Mir { pot, target } => {
+            if conway { fail .WrongEra }
+            s.move_rewards(pot, target, env, mut undo)?
+        }
+        .CommitteeAuthorization { .. } => fail .Governance,
+        .CommitteeResignation { .. } => fail .Governance,
+        .DrepRegistration { .. } => fail .Governance,
+        .DrepDeregistration { .. } => fail .Governance,
+        .DrepUpdate { .. } => fail .Governance,
+    }
+}
+
+priv fn State.register(
+    mut s: State, key: CredentialKey, tx_index: u16, cert_index: u16, env: Env, mut undo: Undo,
+) fails { Error } {
+    if s.accounts.contains(key) { fail .AlreadyRegistered(key.credential) }
+    let pointer: Option<address.Pointer> = .None
+    if env.protocol_major < CONWAY_MAJOR {
+        let p = address.Pointer { slot: env.slot.to_u32(), tx: tx_index, cert: cert_index }
+        s.set_pointer(mut undo, pointer_key(p), .Some(key.credential))
+        pointer = .Some(p)
+    }
+    let account = Account { balance: 0, deposit: env.key_deposit, pool: .None, drep: .None, pointer }
+    s.set_account(mut undo, key, .Some(account))
+}
+
+priv fn State.deregister(
+    mut s: State, credential: address.Credential, stated: Option<u64>, env: Env, mut undo: Undo,
+) fails { Error } {
+    let key = CredentialKey { credential }
+    let .Some(account) = s.account(credential) else { fail .NotRegistered(credential) }
+    if stated is .Some(refund) {
+        if env.protocol_major < CONWAY_MAJOR { fail .WrongEra }
+        if refund != account.deposit { fail .IncorrectDeposit { stated: refund, due: account.deposit } }
+    }
+    if account.balance != 0 { fail .NonZeroBalance { credential, balance: account.balance } }
+    if account.pointer is .Some(p) { s.set_pointer(mut undo, pointer_key(p), .None) }
+    if account.drep is .Some(drep) && drep_credential(drep) is .Some(current) {
+        s.set_delegator(mut undo, CredentialKey { credential: current }, key, false)
+    }
+    s.set_account(mut undo, key, .None)
+}
+
+priv fn drep_credential(drep: certificates.DRep) -> Option<address.Credential> {
+    match drep {
+        .Key(hash) => .Some(.Key(hash)),
+        .Script(hash) => .Some(.Script(hash)),
+        _ => .None,
+    }
+}
+
+priv fn State.delegate(
+    mut s: State,
+    credential: address.Credential,
+    pool: Option<[u8; 28]>,
+    drep: Option<certificates.DRep>,
+    deposit: Option<u64>,
+    tx_index: u16,
+    cert_index: u16,
+    env: Env,
+    mut undo: Undo,
+) fails { Error } {
+    let key = CredentialKey { credential }
+    let registering = deposit.is_some()
+    if deposit is .Some(stated) {
+        if stated != env.key_deposit { fail .IncorrectDeposit { stated, due: env.key_deposit } }
+        if s.accounts.contains(key) { fail .AlreadyRegistered(credential) }
+    }
+    if pool is .Some(id) && !s.pools.contains(Hash28 { bytes: id }) { fail .PoolNotRegistered(id) }
+    if drep is .Some(r) && env.protocol_major > CONWAY_MAJOR && drep_credential(r) is .Some(to) {
+        if !s.drep_registered(to) { fail .DrepNotRegistered(to) }
+    }
+    if registering { s.register(key, tx_index, cert_index, env, mut undo)? }
+    let .Some(account) = s.account(credential) else { fail .NotRegistered(credential) }
+    if pool is .Some(id) { account.pool = .Some(id) }
+    if drep is .Some(r) {
+        let to = drep_credential(r)
+        // Protocol 9 adds the delegator to the new DRep and leaves it in the old one, as the
+        // reference does.
+        if to is .Some(c) && (registering || env.protocol_major <= CONWAY_MAJOR) {
+            s.set_delegator(mut undo, CredentialKey { credential: c }, key, true)
+        } else if !registering {
+            let from: Option<address.Credential> = if account.drep is .Some(old) { drep_credential(old) } else { .None }
+            // An unchanged DRep keeps its delegator set as it is.
+            if from.is_none() || account.drep != drep {
+                if from is .Some(c) { s.set_delegator(mut undo, CredentialKey { credential: c }, key, false) }
+                if to is .Some(c) { s.set_delegator(mut undo, CredentialKey { credential: c }, key, true) }
+            }
+        }
+        account.drep = .Some(r)
+    }
+    s.set_account(mut undo, key, .Some(account))
+}
+
+priv fn State.register_pool(mut s: State, pool: certificates.Pool, env: Env, mut undo: Undo) fails { Error } {
+    let key = Hash28 { bytes: pool.operator }
+    if env.protocol_major > 4 && pool.reward_account.network != env.network { fail .PoolWrongNetwork(pool.operator) }
+    if (env.protocol_major > 4 || env.protocol_major == 4 && env.protocol_minor > 0)
+        && pool.metadata is .Some(m) && m.hash.len() > 32
+    {
+        fail .PoolMetadataHashTooBig(pool.operator)
+    }
+    if pool.cost < env.min_pool_cost { fail .PoolCostTooLow { pool: pool.operator, cost: pool.cost } }
+    let unique_vrf = env.protocol_major > 10
+    let vrf = Hash32 { bytes: pool.vrf }
+    let .Some(current) = s.pools.get_cloned(key) else {
+        if unique_vrf && s.vrfs.contains(vrf) { fail .VrfKeyInUse(pool.operator) }
+        s.set_pool(mut undo, key, .Some(PoolState { params: owned_params(pool), deposit: env.pool_deposit }))
+        if unique_vrf { s.set_vrf(mut undo, vrf, .Some(1)) }
+        return
+    }
+    if unique_vrf {
+        if pool.vrf != current.params.vrf && s.vrfs.contains(vrf) { fail .VrfKeyInUse(pool.operator) }
+        if s.future_pools.get_cloned(key) is .Some(future) {
+            if future.vrf != pool.vrf {
+                s.set_vrf(mut undo, Hash32 { bytes: future.vrf }, .None)
+                s.set_vrf(mut undo, vrf, .Some(1))
+            }
+        } else {
+            s.set_vrf(mut undo, vrf, .Some(1))
+        }
+    }
+    s.set_future_pool(mut undo, key, .Some(owned_params(pool)))
+    s.set_retirement(mut undo, key, .None)
+}
+
+priv fn State.retire_pool(mut s: State, pool: [u8; 28], epoch: u64, env: Env, mut undo: Undo) fails { Error } {
+    let key = Hash28 { bytes: pool }
+    if !s.pools.contains(key) { fail .PoolNotRegistered(pool) }
+    let limit = add(env.epoch, env.e_max)?
+    if epoch <= env.epoch || epoch > limit { fail .RetirementEpoch { pool, epoch } }
+    s.set_retirement(mut undo, key, .Some(epoch))
+}
+
+priv fn State.delegate_genesis(mut s: State, delegation: GenesisDelegation, env: Env, mut undo: Undo) fails { Error } {
+    let known = false
+    for d in s.genesis {
+        if d.genesis == delegation.genesis {
+            known = true
+            continue
+        }
+        if d.delegate == delegation.delegate { fail .DuplicateGenesisDelegate(delegation.delegate) }
+        if d.vrf == delegation.vrf { fail .DuplicateGenesisVrf(delegation.genesis) }
+    }
+    if !known { fail .UnknownGenesisKey(delegation.genesis) }
+    for f in s.future_genesis {
+        if f.delegation.genesis == delegation.genesis { continue }
+        if f.delegation.delegate == delegation.delegate { fail .DuplicateGenesisDelegate(delegation.delegate) }
+        if f.delegation.vrf == delegation.vrf { fail .DuplicateGenesisVrf(delegation.genesis) }
+    }
+    let slot = add(env.slot, env.stability_window)?
+    let next: Vec<FutureDelegation> = []
+    for f in s.future_genesis {
+        if f.slot != slot || f.delegation.genesis != delegation.genesis { next.push(f.clone()) }
+    }
+    next.push(FutureDelegation { slot, delegation: delegation.clone() })
+    s.set_future_genesis(mut undo, next)
+}
+
+priv fn State.move_rewards(
+    mut s: State, pot: certificates.Pot, target: certificates.Target, env: Env, mut undo: Undo,
+) fails { Error } {
+    let too_late = env.next_epoch_slot.saturating_sub(env.stability_window)
+    if env.slot >= too_late { fail .MirTooLate }
+    let treasury = pot == .Treasury
+    let source = if treasury { env.treasury } else { env.reserves }
+    // Signed arithmetic: the transfers between the pots can be negative.
+    let delta = if treasury { s.delta_treasury } else { s.delta_reserves }
+    let owed: u64 = 0
+    let owing = if treasury { s.from_treasury.values_view() } else { s.from_reserves.values_view() }
+    for amount in owing { owed = add(owed, amount)? }
+    let transfers = env.protocol_major > 4
+    match target {
+        .OtherPot(amount) => {
+            if !transfers { fail .MirNotAllowed }
+            let available = signed_add(signed(source)?, delta)? - signed(owed)?
+            if signed(amount)? > available { fail .MirInsufficient }
+            let moved = signed(amount)?
+            let reserves = if treasury { signed_add(s.delta_reserves, moved)? } else { s.delta_reserves - moved }
+            let treasury_delta = if treasury { s.delta_treasury - moved } else { signed_add(s.delta_treasury, moved)? }
+            s.set_pot_deltas(mut undo, reserves, treasury_delta)
+        }
+        .Accounts(rewards) => {
+            // From protocol 5, the amounts add to what the certificates before owe; before it, they
+            // replace it.
+            let updates: Vec<(CredentialKey, u64)> = []
+            let required = owed
+            for reward in rewards {
+                let key = CredentialKey { credential: reward.credential }
+                let previous = if treasury { s.from_treasury.get_cloned(key) } else { s.from_reserves.get_cloned(key) }
+                let old = previous.unwrap_or(0)
+                let new = if transfers {
+                    let combined = signed_add(signed(old)?, reward.delta)?
+                    if combined < 0 { fail .MirNegative }
+                    combined.to_u64()
+                } else {
+                    if reward.delta < 0 { fail .MirNotAllowed }
+                    reward.delta.to_u64()
+                }
+                required = add(required - old, new)?
+                updates.push((key, new))
+            }
+            let available = if transfers { signed_add(signed(source)?, delta)? } else { signed(source)? }
+            if signed(required)? > available { fail .MirInsufficient }
+            for (key, new) in updates { s.set_reward(mut undo, treasury, key, .Some(new)) }
+        }
+    }
+}
+
+priv fn signed(value: u64) -> i64 fails { Error } {
+    if value > std.i64.MAX.to_u64() { fail .Overflow }
+    value.to_i64()
+}
+
+priv fn signed_add(a: i64, b: i64) -> i64 fails { Error } {
+    if b > 0 && a > std.i64.MAX - b || b < 0 && a < std.i64.MIN - b { fail .Overflow }
+    a + b
+}
+
+/// Registers a DRep, which a governance certificate does.
+pub fn State.register_drep(mut s: State, credential: address.Credential, mut undo: Undo) fails { Error } {
+    if s.drep_registered(credential) { fail .DrepAlreadyRegistered(credential) }
+    s.set_drep(mut undo, CredentialKey { credential }, .Some(keyed(s.seed)))
+}
+
+/// Removes a DRep, which a governance certificate does: its delegators lose their DRep
+/// delegation.
+pub fn State.deregister_drep(mut s: State, credential: address.Credential, mut undo: Undo) fails { Error } {
+    let key = CredentialKey { credential }
+    let delegators: Vec<CredentialKey> = []
+    if s.dreps.get_view(key) is .Some(set) {
+        for delegator in set.keys_view() { delegators.push(delegator) }
+    } else {
+        fail .DrepNotRegistered(credential)
+    }
+    for delegator in delegators {
+        let .Some(account) = s.account(delegator.credential) else { continue }
+        account.drep = .None
+        s.set_account(mut undo, delegator, .Some(account))
+    }
+    s.set_drep(mut undo, key, .None)
+}

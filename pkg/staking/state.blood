@@ -1,0 +1,354 @@
+// The rules follow cardano-ledger 8af7a3a915a28ddfb091948dadc90b5609376a07: `Shelley/Rules/Deleg.hs`,
+// `Pool.hs`, `PoolReap.hs`, `Mir.hs`, `Delegs.hs`, `Ledger.hs`, `Tick.hs`, `Conway/Rules/Deleg.hs`,
+// `Ledger.hs`, `GovCert.hs`, `HardFork.hs`, the deposit and refund sums of `TxCert.hs`, the stake
+// of `State/Stake.hs`, and the genesis injection of `Shelley/Transition.hs`.
+namespace staking
+
+// From this major protocol version on, the Conway rules apply.
+priv const CONWAY_MAJOR: u64 = 9
+
+/// What applying certificates and withdrawals needs from the ledger around them.
+@derive(Eq, Show)
+pub struct Env {
+    /// The epoch of `slot`.
+    pub epoch: u64
+    pub slot: u64
+    /// The first slot of the next epoch.
+    pub next_epoch_slot: u64
+    /// `ceil(3k/f)` slots: the delay of a genesis delegation and the cut-off of a MIR certificate.
+    pub stability_window: u64
+    pub protocol_major: u64
+    pub protocol_minor: u64
+    pub network: address.Network
+    pub key_deposit: u64
+    pub pool_deposit: u64
+    pub drep_deposit: u64
+    pub min_pool_cost: u64
+    /// `eMax`: how many epochs ahead a pool can retire.
+    pub e_max: u64
+    /// The pots before the transaction, which MIR certificates draw from.
+    pub reserves: u64
+    pub treasury: u64
+}
+
+/// A registered stake credential.
+@derive(Eq)
+pub struct Account {
+    pub balance: u64
+    /// The deposit that the registration paid, refunded when the credential is removed.
+    pub deposit: u64
+    pub pool: Option<[u8; 28]>
+    pub drep: Option<certificates.DRep>
+    /// The certificate that registered it, for pointer addresses; none from Conway on.
+    pub pointer: Option<address.Pointer>
+}
+
+/// A registered stake pool.
+@derive(Eq)
+pub struct PoolState {
+    pub params: PoolParams
+    pub deposit: u64
+}
+
+/// The parameters of a pool, as its registration certificate gives them.
+@derive(Eq)
+pub struct PoolParams {
+    pub vrf: [u8; 32]
+    pub pledge: u64
+    pub cost: u64
+    pub margin: certificates.Ratio
+    pub reward_account: address.RewardAddress
+    /// In ascending order, without repeats.
+    pub owners: Vec<[u8; 28]>
+    pub relays: Vec<Relay>
+    pub metadata: Option<Metadata>
+}
+
+/// An owned copy of [[certificates.Relay]].
+@derive(Eq)
+pub enum Relay {
+    SingleHostAddr { port: Option<u16>, ipv4: Option<[u8; 4]>, ipv6: Option<[u8; 16]> }
+    SingleHostName { port: Option<u16>, name: Vec<u8> }
+    MultiHostName { name: Vec<u8> }
+}
+
+/// An owned copy of [[certificates.Metadata]].
+@derive(Eq, Show)
+pub struct Metadata {
+    pub url: Vec<u8>
+    pub hash: Vec<u8>
+}
+
+/// The delegation of one genesis key.
+@derive(Eq)
+pub struct GenesisDelegation {
+    pub genesis: [u8; 28]
+    pub delegate: [u8; 28]
+    pub vrf: [u8; 32]
+}
+
+// A genesis delegation that takes effect at `slot`.
+@derive(Eq)
+priv struct FutureDelegation {
+    slot: u64
+    delegation: GenesisDelegation
+}
+
+/// A delegation of the Shelley genesis `staking`: a stake key hash and the pool it delegates to.
+@derive(Copy, Eq)
+pub struct GenesisStake {
+    pub key: [u8; 28]
+    pub pool: [u8; 28]
+}
+
+/// Why the rules refuse a change. The state is then as it was before the call.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    AlreadyRegistered { credential: address.Credential }
+    NotRegistered { credential: address.Credential }
+    NonZeroBalance { credential: address.Credential, balance: u64 }
+    /// A stated deposit or refund is not the one that is due.
+    IncorrectDeposit { stated: u64, due: u64 }
+    PoolNotRegistered { pool: [u8; 28] }
+    DrepNotRegistered { credential: address.Credential }
+    DrepAlreadyRegistered { credential: address.Credential }
+    PoolWrongNetwork { pool: [u8; 28] }
+    PoolMetadataHashTooBig { pool: [u8; 28] }
+    PoolCostTooLow { pool: [u8; 28], cost: u64 }
+    VrfKeyInUse { pool: [u8; 28] }
+    RetirementEpoch { pool: [u8; 28], epoch: u64 }
+    UnknownGenesisKey { genesis: [u8; 28] }
+    DuplicateGenesisDelegate { delegate: [u8; 28] }
+    DuplicateGenesisVrf { genesis: [u8; 28] }
+    /// A move of instantaneous rewards too late in its epoch.
+    MirTooLate
+    /// A transfer between the pots or a negative amount before protocol 5.
+    MirNotAllowed
+    /// A credential would be owed less than nothing.
+    MirNegative
+    /// The pot cannot pay.
+    MirInsufficient
+    /// A withdrawal from an account that is not registered, or for another network.
+    WithdrawalMissing { account: address.RewardAddress }
+    WithdrawalIncomplete { account: address.RewardAddress, balance: u64 }
+    /// From protocol 10, a key credential withdraws only while it delegates to a DRep.
+    WithdrawalNotDelegated { credential: address.Credential }
+    /// A certificate of governance (tags 14 to 18): this package does not apply it.
+    Governance
+    /// A certificate or a form of it that the protocol version does not have.
+    WrongEra
+    /// A removal of more stake than the credential or the pointer holds.
+    StakeUnderflow
+    /// A sum above 64 bits.
+    Overflow
+}
+
+// The keys of the maps. Their hashes are keyed with the seed of the state, so that credentials
+// that a transaction names cannot make the maps degrade.
+@derive(Copy, Eq)
+priv struct CredentialKey {
+    credential: address.Credential
+}
+
+@derive(Copy, Eq)
+priv struct Hash28 {
+    bytes: [u8; 28]
+}
+
+@derive(Copy, Eq)
+priv struct Hash32 {
+    bytes: [u8; 32]
+}
+
+impl std.SipHash for CredentialKey {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        let bytes: [u8; 29] = [0; 29]
+        let (tag, hash) = match x.credential {
+            .Script(hash) => (1u8, hash),
+            .Key(hash) => (0u8, hash),
+        }
+        bytes[0] = tag
+        for i in 0..28u64 { bytes[i + 1] = hash[i] }
+        key.hash13(bytes)
+    }
+}
+
+impl std.SipHash for Hash28 {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { key.hash13(x.bytes) }
+}
+
+impl std.SipHash for Hash32 {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { key.hash13(x.bytes) }
+}
+
+/// The delegation state of a ledger. Every method that changes it appends what it changed to an
+/// [[Undo]], and [[State.revert]] takes the changes back.
+pub struct State {
+    priv seed: [u8; 16]
+    priv accounts: std.SecureMap<CredentialKey, Account>
+    // The registration certificates of the accounts, for pointer addresses.
+    priv pointers: std.SecureMap<u64, address.Credential>
+    // The unspent stake of each credential and of each pointer.
+    priv stake: std.SecureMap<CredentialKey, u64>
+    priv pointer_stake: std.SecureMap<u64, u64>
+    priv pools: std.SecureMap<Hash28, PoolState>
+    // Re-registrations that the next epoch boundary applies.
+    priv future_pools: std.SecureMap<Hash28, PoolParams>
+    priv retiring: std.SecureMap<Hash28, u64>
+    // The uses of each pool VRF key hash, kept from protocol 11 on.
+    priv vrfs: std.SecureMap<Hash32, u64>
+    // The registered DReps and the credentials that the reference counts as their delegators.
+    priv dreps: std.SecureMap<CredentialKey, std.SecureMap<CredentialKey, bool>>
+    priv genesis: Vec<GenesisDelegation>
+    priv future_genesis: Vec<FutureDelegation>
+    // Instantaneous rewards: what each pot owes, and the transfers between the pots.
+    priv from_reserves: std.SecureMap<CredentialKey, u64>
+    priv from_treasury: std.SecureMap<CredentialKey, u64>
+    priv delta_reserves: i64
+    priv delta_treasury: i64
+}
+
+/// An empty state. `seed` keys the hashes of its maps: take it from the system random source.
+pub fn State.new(seed: [u8; 16]) -> State {
+    State {
+        seed,
+        accounts: keyed(seed),
+        pointers: keyed(seed),
+        stake: keyed(seed),
+        pointer_stake: keyed(seed),
+        pools: keyed(seed),
+        future_pools: keyed(seed),
+        retiring: keyed(seed),
+        vrfs: keyed(seed),
+        dreps: keyed(seed),
+        genesis: [],
+        future_genesis: [],
+        from_reserves: keyed(seed),
+        from_treasury: keyed(seed),
+        delta_reserves: 0,
+        delta_treasury: 0,
+    }
+}
+
+priv fn keyed<K, V>(seed: [u8; 16]) -> std.SecureMap<K, V> {
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed))
+}
+
+/// Sets the genesis delegations of the Shelley genesis `genDelegs`, or of the Byron translation.
+pub fn State.genesis_delegates(mut s: State, delegations: [GenesisDelegation]) {
+    s.genesis = []
+    for d in delegations { s.genesis.push(d.clone()) }
+    s.genesis.sort_by { a, b => std.bytes.cmp(a.genesis, b.genesis) }
+}
+
+/// Registers a pool of the Shelley genesis `staking` with `deposit`. No [[Undo]]: this is part of
+/// the initial state, as [[State.genesis_stakes]] is.
+///
+/// It takes one pool at a time: a function over a list of certificates.Pool would make the caller's
+/// buffers outlive the state.
+pub fn State.genesis_pool(mut s: State, pool: certificates.Pool, deposit: u64) {
+    s.pools.insert(Hash28 { bytes: pool.operator }, PoolState { params: owned_params(pool), deposit })
+}
+
+/// Registers the delegations of the Shelley genesis `staking`, after its pools: each key is
+/// registered and delegated to its pool. It fails when a delegation names no registered pool, or
+/// repeats a key.
+///
+/// The ledger at revision 8af7a3a9 registers each key with the deposits of the protocol parameters
+/// and, with `pointers`, the certificate pointer (0, 0, index) in the order of `stakes`; node
+/// 10.1.4 records a key deposit of zero and no pointers.
+pub fn State.genesis_stakes(
+    mut s: State, stakes: [GenesisStake], key_deposit: u64, pointers: bool,
+) fails { Error } {
+    for i in 0..stakes.len() {
+        let stake = stakes[i]
+        let credential = address.Credential.Key { hash: stake.key }
+        if !s.pools.contains(Hash28 { bytes: stake.pool }) { fail .PoolNotRegistered(stake.pool) }
+        let key = CredentialKey { credential }
+        if s.accounts.contains(key) { fail .AlreadyRegistered(credential) }
+        let pointer: Option<address.Pointer> = .None
+        if pointers {
+            let p = address.Pointer { slot: 0, tx: (i >> 16).to_u16(), cert: (i & 0xffff).to_u16() }
+            s.pointers.insert(pointer_key(p), credential)
+            pointer = .Some(p)
+        }
+        s.accounts.insert(key, Account { balance: 0, deposit: key_deposit, pool: .Some(stake.pool), drep: .None, pointer })
+    }
+}
+
+priv fn pointer_key(pointer: address.Pointer) -> u64 {
+    (pointer.slot.to_u64() << 32) | (pointer.tx.to_u64() << 16) | pointer.cert.to_u64()
+}
+
+priv fn owned_params(pool: certificates.Pool) -> PoolParams {
+    let relays: Vec<Relay> = []
+    for relay in pool.relays {
+        match relay {
+            .SingleHostAddr { port, ipv4, ipv6 } => relays.push(.SingleHostAddr { port, ipv4, ipv6 }),
+            .SingleHostName { port, name } => relays.push(.SingleHostName { port, name: name.to_vec() }),
+            .MultiHostName { name } => relays.push(.MultiHostName { name: name.to_vec() }),
+        }
+    }
+    let metadata: Option<Metadata> = .None
+    if pool.metadata is .Some(m) { metadata = .Some(Metadata { url: m.url.to_vec(), hash: m.hash.to_vec() }) }
+    PoolParams {
+        vrf: pool.vrf,
+        pledge: pool.pledge,
+        cost: pool.cost,
+        margin: pool.margin,
+        reward_account: pool.reward_account,
+        owners: pool.owners.clone(),
+        relays,
+        metadata,
+    }
+}
+
+/// Every registered credential, in ascending order.
+pub fn State.credentials(s: State) -> Vec<address.Credential> {
+    let out: Vec<address.Credential> = []
+    for key in s.accounts.keys_view() { out.push(key.credential) }
+    out.sort_by { a, b => std.Ord.cmp(a, b) }
+    out
+}
+
+pub fn State.account(s: State, credential: address.Credential) -> Option<Account> {
+    s.accounts.get_cloned(CredentialKey { credential })
+}
+
+pub fn State.pool(s: State, pool: [u8; 28]) -> Option<PoolState> { s.pools.get_cloned(Hash28 { bytes: pool }) }
+
+/// The parameters that a re-registration of `pool` gives from the next epoch on.
+pub fn State.future_pool(s: State, pool: [u8; 28]) -> Option<PoolParams> {
+    s.future_pools.get_cloned(Hash28 { bytes: pool })
+}
+
+/// The epoch at whose start `pool` retires.
+pub fn State.retirement(s: State, pool: [u8; 28]) -> Option<u64> { s.retiring.get_cloned(Hash28 { bytes: pool }) }
+
+/// The registered pools, in ascending order.
+pub fn State.pool_ids(s: State) -> Vec<[u8; 28]> {
+    let ids: Vec<[u8; 28]> = []
+    for key in s.pools.keys_view() { ids.push(key.bytes) }
+    ids.sort_by { a, b => std.bytes.cmp(a, b) }
+    ids
+}
+
+/// In ascending order of genesis key.
+pub fn State.genesis_delegations(s: State) -> Vec<GenesisDelegation> { s.genesis.clone() }
+
+pub fn State.drep_registered(s: State, credential: address.Credential) -> bool {
+    s.dreps.contains(CredentialKey { credential })
+}
+
+/// The deposits of the registered credentials and pools, which the ledger owes back.
+pub fn State.total_deposits(s: State) -> u64 fails { Error } {
+    let total: u64 = 0
+    for account in s.accounts.values_view() { total = add(total, account.deposit)? }
+    for pool in s.pools.values_view() { total = add(total, pool.deposit)? }
+    total
+}
+
+priv fn add(a: u64, b: u64) -> u64 fails { Error } {
+    if a > std.u64.MAX - b { fail .Overflow }
+    a + b
+}

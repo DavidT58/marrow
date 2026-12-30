@@ -1,0 +1,279 @@
+// The script, redeemer and data rows of each block. They follow what cardano-db-sync records, the
+// source of the reference server: of an accepted transaction the witness, auxiliary and reference
+// scripts, the witness data, the inline datums and the redeemers; of a failed one only what its
+// collateral return holds. A declared collateral return of an accepted transaction is recorded
+// too, but it is no output.
+namespace bfscripts
+
+/// Stages the rows of the stored block `raw`, whose transactions `block.effects` describes in
+/// order. Byron blocks publish no scripts. Call it once per block, in chain order: a spend of a
+/// reference script output needs the rows of the block that made it in `history` or `batch`.
+/// After a failure drop the batch, which can hold a part of the block.
+pub fn project(history: store.Store, block: bfrows.Block, raw: [u8], mut batch: bfrows.Batch)
+    needs { store.Native, headers.Native } fails { apitypes.Error }
+{
+    if block.kind < blocks.SHELLEY { return }
+    let txs = transactions(block.kind, raw)?
+    if txs.len() != block.effects.len() { fail internal("block effects do not match its transactions") }
+    for i in 0..txs.len() { record(history, block, i, txs[i], mut batch)? }
+}
+
+priv fn transactions(kind: u8, raw: [u8]) -> Vec<txseq.Tx> from { raw }
+    needs { headers.Native } fails { apitypes.Error }
+{
+    // The Byron epoch length places only the slot of a Byron header, which `project` passed over.
+    let info = blocks.inspect(raw, 1) catch {
+        cbor.Error { at, fault } => fail internal("stored block: $fault at byte $at"),
+    }
+    if info.header.kind != kind { fail internal("block kind does not match its bytes") }
+    let (size, hash) = commitments(kind, raw[info.start..info.end]) catch {
+        headers.Malformed { at, what } => fail internal("block header: $what at byte $at"),
+    }
+    try { txseq.parse(raw, kind, info.end, size, hash)? } catch {
+        headers.NativeFault { call, code } => fail native(call, code),
+        txseq.Malformed { at, what } => fail internal("block body: $what at byte $at"),
+        e => fail internal("block body: $e"),
+    }
+}
+
+/// The two commitments to the body of a Shelley-based header. Shelley to Alonzo use the TPraos form.
+priv fn commitments(kind: u8, header: [u8]) -> (u64, [u8; 32]) fails { headers.Malformed } {
+    if kind >= blocks.BABBAGE {
+        let praos = headers.parse(header)?
+        return (praos.body_size, praos.body_hash)
+    }
+    let tpraos = headers.parse_tpraos(header)?
+    (tpraos.header.body_size, tpraos.header.body_hash)
+}
+
+/// The rows of the transaction at `position` of `block`.
+priv fn record(history: store.Store, block: bfrows.Block, position: u64, tx: txseq.Tx, mut batch: bfrows.Batch)
+    needs { store.Native, headers.Native } fails { apitypes.Error }
+{
+    // Spends come first: a transaction spends only outputs of earlier transactions.
+    for i in 0..block.effects[position].spent.len() {
+        release(history, block.effects[position].spent[i], mut batch)?
+    }
+
+    // The scripts that this transaction shows first, counted in the order of their rows.
+    let first: u64 = 0
+    for i in 0..block.effects[position].created.len() {
+        let .Some(output) = map_output(block.effects[position].created[i])? else { continue }
+        if output.datum is .Inline { data } { let _ = keep_datum(history, data, mut batch)? }
+        if output.script is .Some(script) {
+            let hash = script_hash(script.language, script.bytes)?
+            keep_script(history, block, position, hash, script.language, script.bytes, mut first, mut batch)?
+            hold(block, position, block.effects[position].created[i], hash, mut batch)
+        }
+    }
+    // Of a failed transaction the ledger keeps only the collateral return, recorded above.
+    if !block.effects[position].valid { return }
+
+    let witnessed = witnesses.parse(block.kind, tx.witnesses) catch {
+        cbor.Error { at, fault } => fail internal("witness set: $fault at byte $at"),
+    }
+    // The collateral return comes with Babbage.
+    if block.kind >= blocks.BABBAGE || !witnessed.redeemers.is_empty() {
+        let body = transaction.parse_body(block.kind, tx.body) catch {
+            cbor.Error { at, fault } => fail internal("transaction body: $fault at byte $at"),
+        }
+        if body.collateral_return is .Some(span) {
+            declared(history, block, position, span.of(tx.body), mut first, mut batch)?
+        }
+        redeem(history, block, position, body, tx.body, witnessed, mut batch)?
+    }
+    keep_witness_scripts(history, block, position, witnessed, mut first, mut batch)?
+    if tx.auxiliary is .Some(data) {
+        keep_auxiliary_scripts(history, block, position, data, mut first, mut batch)?
+    }
+    for item in witnessed.data { let _ = keep_datum(history, item, mut batch)? }
+}
+
+/// An output of a Babbage or Conway map form, which alone can hold a reference script or an inline
+/// datum. `.None` for the array form.
+priv fn map_output(coin: bfrows.Coin) -> Option<outputs.Output> from { coin } fails { apitypes.Error } {
+    let raw = coin.raw.view_of()
+    if coin.kind < blocks.BABBAGE || raw.len() == 0 || raw[0] >> 5 != 5 { return .None }
+    .Some(outputs.parse(coin.kind, raw) catch {
+        cbor.Error { at, fault } => fail internal("history output: $fault at byte $at"),
+    })
+}
+
+/// The datum and reference script of the collateral return that an accepted transaction declares.
+priv fn declared(
+    history: store.Store, block: bfrows.Block, position: u64, raw: [u8], mut first: u64, mut batch: bfrows.Batch,
+) needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let output = outputs.parse(block.kind, raw) catch {
+        cbor.Error { at, fault } => fail internal("collateral return: $fault at byte $at"),
+    }
+    if output.datum is .Inline { data } { let _ = keep_datum(history, data, mut batch)? }
+    if output.script is .Some(script) {
+        let hash = script_hash(script.language, script.bytes)?
+        keep_script(history, block, position, hash, script.language, script.bytes, mut first, mut batch)?
+    }
+}
+
+/// The redeemers of an accepted transaction, each under the script that its pointer names.
+priv fn redeem(
+    history: store.Store, block: bfrows.Block, position: u64, body: transaction.Body, data: [u8],
+    witnessed: witnesses.Witnesses, mut batch: bfrows.Batch,
+) needs { store.Native, headers.Native } fails { apitypes.Error } {
+    if witnessed.redeemers.is_empty() { return }
+    let spent: Vec<Option<authorise.Resolved>> = Vec.with_capacity(body.inputs.len())
+    for input in body.inputs {
+        let found = spent_at(block.effects[position].spent, input)?
+        let address = outputs.stored_address(block.effects[position].spent[found].raw.view_of()) catch {
+            cbor.Error { at, fault } => fail internal("history output: $fault at byte $at"),
+        }
+        let kind = block.effects[position].spent[found].kind
+        spent.push(.Some(authorise.Resolved { kind, address, datum: .None }))
+    }
+    // The ledger's own list of the items of the body that need a script, by redeemer pointer.
+    let needed = try { authorise.script_needs(body, data, spent.view_of())? } catch {
+        cbor.Error { at, fault } => fail internal("script requirements: $fault at byte $at"),
+        e => fail internal("script requirements: $e"),
+    }
+    for i in 0..witnessed.redeemers.len() {
+        let redeemer = witnessed.redeemers[i]
+        let hash = named(needed.view_of(), redeemer.purpose, redeemer.index)?
+        let data_hash = keep_datum(history, redeemer.data, mut batch)?
+        let fee: Option<u64> = if block.prices is .Some(prices) {
+            .Some(redeemer_fee(prices, redeemer.memory, redeemer.steps)?)
+        } else {
+            .None
+        }
+        let row = Redemption {
+            tx: block.effects[position].id, purpose: redeemer.purpose, index: redeemer.index,
+            data: data_hash, memory: redeemer.memory, steps: redeemer.steps, fee,
+        }
+        batch.put(bfrows.item(REDEEMER, hash, block.height, position, i), redemption_row(row))
+    }
+}
+
+/// The position in `spent` of the output of `input`.
+priv fn spent_at(spent: Vec<bfrows.Coin>, input: transaction.Input) -> u64 fails { apitypes.Error } {
+    let index = input.index.to_u64()
+    for i in 0..spent.len() {
+        if spent[i].id == input.id && spent[i].index == index { return i }
+    }
+    fail internal("an input is missing from the block effects")
+}
+
+priv fn named(needed: [purposes.Requirement], purpose: u8, index: u32) -> [u8; 28] fails { apitypes.Error } {
+    for i in 0..needed.len() {
+        if needed[i].purpose == purpose && needed[i].index == index { return needed[i].hash }
+    }
+    // The ledger accepted the block, so each redeemer has a script.
+    fail internal("a redeemer names no script")
+}
+
+/// `ceiling(memory * priceMemory + steps * priceSteps)`, the fee of one redeemer as db-sync
+/// records it.
+priv fn redeemer_fee(prices: updates.Prices, memory: u64, steps: u64) -> u64 fails { apitypes.Error } {
+    let exact = fees.Prices {
+        memory: fees.Price { numerator: prices.memory.num, denominator: prices.memory.den },
+        steps: fees.Price { numerator: prices.steps.num, denominator: prices.steps.den },
+    }
+    let units = fees.total_ex_units([fees.ExUnits { memory, steps }])
+    let fee = fees.script_fee(exact, units) catch { e => fail internal("redeemer fee: $e") }
+    fee.to_u64_checked() catch { std.Overflow {} => fail internal("redeemer fee passes 64 bits") }
+}
+
+// A script of the witness set, as views into it.
+@derive(Copy)
+priv struct Witnessed {
+    priv hash: [u8; 28]
+    priv language: u8
+    priv bytes: [u8]
+}
+
+// db-sync adds the witness scripts of a transaction in the order of their hashes.
+priv fn keep_witness_scripts(
+    history: store.Store, block: bfrows.Block, position: u64, witnessed: witnesses.Witnesses,
+    mut first: u64, mut batch: bfrows.Batch,
+) needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let scripts: Vec<Witnessed> = []
+    for bytes in witnessed.native_scripts {
+        scripts.push(Witnessed { hash: script_hash(0, bytes)?, language: 0, bytes })
+    }
+    for script in witnessed.plutus_scripts {
+        let hash = script_hash(script.language, script.bytes)?
+        scripts.push(Witnessed { hash, language: script.language, bytes: script.bytes })
+    }
+    scripts.sort_by { a, b => std.bytes.cmp(a.hash, b.hash) }
+    for i in 0..scripts.len() {
+        let script = scripts[i]
+        keep_script(history, block, position, script.hash, script.language, script.bytes, mut first, mut batch)?
+    }
+}
+
+priv fn keep_auxiliary_scripts(
+    history: store.Store, block: bfrows.Block, position: u64, data: [u8], mut first: u64, mut batch: bfrows.Batch,
+) needs { store.Native, headers.Native } fails { apitypes.Error } {
+    // A plain metadata map holds no scripts.
+    if data.len() == 0 || data[0] >> 5 == 5 { return }
+    let found = auxiliary.parse(block.kind, data) catch {
+        cbor.Error { at, fault } => fail internal("auxiliary data: $fault at byte $at"),
+    }
+    for bytes in found.native_scripts {
+        let hash = script_hash(0, bytes)?
+        keep_script(history, block, position, hash, 0, bytes, mut first, mut batch)?
+    }
+    for script in found.plutus_scripts {
+        let hash = script_hash(script.language, script.bytes)?
+        keep_script(history, block, position, hash, script.language, script.bytes, mut first, mut batch)?
+    }
+}
+
+priv fn script_hash(language: u8, bytes: [u8]) -> [u8; 28] needs { headers.Native } fails { apitypes.Error } {
+    integrity.script_hash(language, bytes) catch { headers.NativeFault { call, code } => fail native(call, code) }
+}
+
+/// Records a script the first time that the chain shows it.
+priv fn keep_script(
+    history: store.Store, block: bfrows.Block, position: u64, hash: [u8; 28], language: u8, bytes: [u8],
+    mut first: u64, mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    let key = bfrows.key(SCRIPT, hash)
+    if batch.get(history, key.view_of())?.is_some() { return }
+    let row = std.bytes.Bytes.with_capacity(bytes.len() + 1)
+    row.push_byte(language)
+    row.push_bytes(bytes)
+    batch.put(move key, row.into_vec())
+    batch.put(bfrows.item(SCRIPT_ORDER, [], block.height, position, first), hash.to_vec())
+    first += 1
+}
+
+/// Records data by its hash, which it returns.
+priv fn keep_datum(history: store.Store, data: [u8], mut batch: bfrows.Batch) -> [u8; 32]
+    needs { store.Native, headers.Native } fails { apitypes.Error }
+{
+    let hash = integrity.data_hash(data) catch { headers.NativeFault { call, code } => fail native(call, code) }
+    let key = bfrows.key(DATUM, hash)
+    if batch.get(history, key.view_of())?.is_none() { batch.put(move key, data.to_vec()) }
+    hash
+}
+
+/// An unspent output with a reference script.
+priv fn hold(block: bfrows.Block, position: u64, coin: bfrows.Coin, hash: [u8; 28], mut batch: bfrows.Batch) {
+    let held = bfrows.item(HELD, hash, block.height, position, coin.index)
+    let value = bfrows.outref(coin.id, coin.index)
+    value.push_bytes(block.hash)
+    batch.put(bfrows.key(HOLDER, bfrows.outref(coin.id, coin.index).view_of()), held.clone())
+    batch.put(move held, move value)
+}
+
+priv fn release(history: store.Store, coin: bfrows.Coin, mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error }
+{
+    let .Some(output) = map_output(coin)? else { return }
+    if output.script.is_none() { return }
+    let holder = bfrows.key(HOLDER, bfrows.outref(coin.id, coin.index).view_of())
+    let .Some(held) = batch.get(history, holder.view_of())? else {
+        fail internal("a spent reference script output is not in the history")
+    }
+    batch.remove(move held)
+    batch.remove(move holder)
+}
+
+priv fn native(call: str, code: i32) -> apitypes.Error { internal("$call failed with code $code") }

@@ -1,0 +1,606 @@
+namespace bfscripts
+
+// Samples: transactions and blocks that the Vector networks and the preview network accepted,
+// from fixtures/purposes, fixtures/nativescript, fixtures/witnesses and fixtures/txseq. The
+// expected values were read from the samples without these packages.
+
+@derive(std.Json)
+priv struct Facts {
+    kind: u8
+    tx_id: str
+    runs: Vec<Expected>
+}
+
+@derive(std.Json)
+priv struct Expected {
+    purpose: u8
+    index: u32
+    language: u8
+    hash: str
+    datum: Option<str>
+    redeemer: str
+    memory: u64
+    steps: u64
+}
+
+// A sample of fixtures/purposes: [body, witness set, spent outputs, reference outputs].
+priv struct Sample {
+    facts: Facts
+    data: Vec<u8>
+}
+
+priv fn load(name: str) -> Sample needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let data = std.sys.Fs.read("fixtures/purposes/$name.cbor")?
+    let facts = std.json.decode<Facts>(std.sys.Fs.read_text("fixtures/purposes/$name.json")?)?
+    Sample { facts, data }
+}
+
+// The items of the definite array `data`.
+priv fn list(data: [u8]) -> Vec<[u8]> from { data } fails { cbor.Error } {
+    let d = cbor.Decoder.standard(data)?
+    let count = d.array(data)? ?? 0
+    let found: Vec<[u8]> = []
+    for _ in 0..count { found.push(wire.raw(mut d, data)?) }
+    found
+}
+
+// The reference inputs in the order that the body lists them, the order of their outputs in a
+// sample.
+priv fn listed_references(body: [u8]) -> Vec<transaction.Input> fails { cbor.Error } {
+    let d = cbor.Decoder.standard(body)?
+    let found: Vec<transaction.Input> = []
+    for _ in 0..d.map(body)? ?? 0 {
+        if d.u64(body)? != 18 {
+            d.skip(body)?
+            continue
+        }
+        if d.peek_kind(body)? is .Tag { let _ = d.tag(body)? }
+        for _ in 0..d.array(body)? ?? 0 {
+            let _ = d.array(body)?
+            let id = wire.digest(d.bytes_slice(body)?)?
+            found.push(transaction.Input { id, index: d.u64(body)?.to_u16() })
+        }
+    }
+    found
+}
+
+priv fn vector_prices() -> updates.Prices {
+    updates.Prices { memory: updates.Ratio.new(577, 10_000), steps: updates.Ratio.new(721, 10_000_000) }
+}
+
+// The fee at those prices, computed apart from `fees`.
+priv fn expected_fee(memory: u64, steps: u64) -> u64 { (memory * 577_000 + steps * 721 + 9_999_999) / 10_000_000 }
+
+priv fn identity() -> store.Identity {
+    let digest: [u8; 32] = [0x37; 32]
+    store.Identity { network: "bfscripts", magic: 1, genesis: [digest], rollback_window: 8 }
+}
+
+priv fn stored_coin(id: [u8; 32], index: u64, kind: u8, raw: [u8]) -> bfrows.Coin {
+    bfrows.Coin { id, index, kind, raw: raw.to_vec() }
+}
+
+priv fn effect(id: [u8; 32], valid: bool, move spent: Vec<bfrows.Coin>, move created: Vec<bfrows.Coin>)
+    -> bfrows.Effect
+{
+    bfrows.Effect { id, valid, spent, created }
+}
+
+priv fn plain_tx(body: [u8], witnesses: [u8]) -> txseq.Tx from { body, witnesses } {
+    txseq.Tx { body, witnesses, auxiliary: .None, phase2_valid: true }
+}
+
+priv fn id_of(body: [u8]) -> [u8; 32] needs { headers.Native } fails { headers.NativeFault } {
+    let id: [u8; 32] = [0; 32]
+    headers.blake2b(body, mut id)?
+    id
+}
+
+// The output row that the base projection stages for each output that a block makes.
+priv fn stage(mut batch: bfrows.Batch, coin: bfrows.Coin) {
+    batch.put(bfrows.key(bfrows.OUTPUT, bfrows.outref(coin.id, coin.index).view_of()), coin.encode())
+}
+
+// Records one block of `txs` whose effects are `effects`, with the outputs that the base rows of
+// the history would hold, and commits it.
+priv fn commit(
+    mut history: store.Store, kind: u8, txs: [txseq.Tx], move effects: Vec<bfrows.Effect>,
+    prices: Option<updates.Prices>,
+) needs { store.Native, headers.Native } fails { apitypes.Error, store.Error } {
+    let batch = bfrows.Batch.new()
+    let height = history.height() + 1
+    let block = bfrows.Block {
+        height, slot: height, number: height, hash: [height.to_u8(); 32], epoch: 1, epoch_slot: height, kind,
+        pool: .None, effects, prices,
+    }
+    for i in 0..block.effects.len() {
+        for k in 0..block.effects[i].created.len() { stage(mut batch, block.effects[i].created[k]) }
+    }
+    for i in 0..txs.len() { record(history, block, i, txs[i], mut batch)? }
+    let previous = history.tip().point
+    let stored = store.Block {
+        slot: height, number: height, hash: [height.to_u8(); 32], parent: [(height - 1).to_u8(); 32],
+        bytes: [height.to_u8()], writes: batch.finish(),
+    }
+    let _ = history.commit(previous, previous, [stored])?
+}
+
+// The block that made the outputs a sample spends and references: one transaction for each
+// output, which made only that output.
+priv fn make_outputs(mut history: store.Store, sample: Sample)
+    needs { store.Native, headers.Native } fails { cbor.Error, apitypes.Error, store.Error }
+{
+    let pieces = list(sample.data.view_of())?
+    let body = transaction.parse_body(sample.facts.kind, pieces[0])?
+    let spent = list(pieces[2])?
+    let referenced = list(pieces[3])?
+    let references = listed_references(pieces[0])?
+    let nothing: Vec<u8> = b"\xa3\x00\x80\x01\x80\x02\x00"
+    let unwitnessed: Vec<u8> = b"\xa0"
+    let txs: Vec<txseq.Tx> = []
+    let effects: Vec<bfrows.Effect> = []
+    for i in 0..spent.len() + referenced.len() {
+        let (input, raw) = if i < spent.len() {
+            (body.inputs[i], spent[i])
+        } else {
+            (references[i - spent.len()], referenced[i - spent.len()])
+        }
+        let created: Vec<bfrows.Coin> = [stored_coin(input.id, input.index.to_u64(), sample.facts.kind, raw)]
+        txs.push(plain_tx(nothing.view_of(), unwitnessed.view_of()))
+        effects.push(effect(input.id, true, [], move created))
+    }
+    commit(mut history, sample.facts.kind, txs.view_of(), move effects, .Some(vector_prices()))?
+}
+
+// The sample's own transaction, in the next block.
+priv fn spend(mut history: store.Store, sample: Sample, prices: Option<updates.Prices>)
+    needs { store.Native, headers.Native } fails { cbor.Error, headers.NativeFault, apitypes.Error, store.Error }
+{
+    let kind = sample.facts.kind
+    let pieces = list(sample.data.view_of())?
+    let body = transaction.parse_body(kind, pieces[0])?
+    let outputs = list(pieces[2])?
+    let spent: Vec<bfrows.Coin> = []
+    for i in 0..body.inputs.len() {
+        spent.push(stored_coin(body.inputs[i].id, body.inputs[i].index.to_u64(), kind, outputs[i]))
+    }
+    let id = id_of(pieces[0])?
+    let created: Vec<bfrows.Coin> = []
+    for i in 0..body.outputs.len() { created.push(stored_coin(id, i, kind, body.outputs[i].of(pieces[0]))) }
+    let effects: Vec<bfrows.Effect> = []
+    effects.push(effect(id, true, move spent, move created))
+    commit(mut history, kind, [plain_tx(pieces[0], pieces[1])], move effects, prices)?
+}
+
+priv fn answer(history: store.Store, path: str, page: apitypes.Page = .{}) -> str
+    needs { store.Native, headers.Native } fails { apitypes.Error }
+{
+    query(history, path, page)? ?? "no route"
+}
+
+priv fn hex32(data: [u8]) -> str needs { headers.Native } fails { headers.NativeFault } {
+    std.enc.hex_32(integrity.data_hash(data)?)
+}
+
+priv fn purpose_name(purpose: u8) -> str {
+    match purpose {
+        0 => "spend",
+        1 => "mint",
+        2 => "cert",
+        3 => "reward",
+        _ => "other",
+    }
+}
+
+// The redeemers, the data and the scripts of the sample's transaction.
+priv fn check_runs(history: store.Store, sample: Sample)
+    needs { store.Native, headers.Native }
+    fails { apitypes.Error, headers.NativeFault, std.Malformed }
+{
+    let facts = sample.facts
+    for i in 0..facts.runs.len() {
+        let run = facts.runs[i]
+        let data = std.enc.hex_decode_vec(run.redeemer)?
+        let data_hash = hex32(data.view_of())?
+        assert answer(history, "/scripts/datum/$data_hash/cbor")? == "{\"cbor\":\"${run.redeemer}\"}"
+        if run.datum is .Some(wanted) {
+            let found = answer(history, "/scripts/datum/$wanted/cbor")?
+            let item = std.enc.hex_decode_vec(found[9..found.len() - 2])?
+            assert hex32(item.view_of())? == wanted
+        }
+        let script = answer(history, "/scripts/${run.hash}")?
+        assert script.contains("\"type\":\"plutusV${run.language}\"")
+
+        // Each script lists its redeemers in the order of their pointers.
+        let expected = "["
+        for j in 0..facts.runs.len() {
+            let other = facts.runs[j]
+            if other.hash != run.hash { continue }
+            let bytes = std.enc.hex_decode_vec(other.redeemer)?
+            let hash = hex32(bytes.view_of())?
+            if expected != "[" { expected.push(",") }
+            expected.push("{\"tx_hash\":\"${facts.tx_id}\",\"tx_index\":${other.index},")
+            expected.push("\"purpose\":\"${purpose_name(other.purpose)}\",")
+            expected.push("\"redeemer_data_hash\":\"$hash\",\"datum_hash\":\"$hash\",")
+            expected.push("\"unit_mem\":\"${other.memory}\",\"unit_steps\":\"${other.steps}\",")
+            expected.push("\"fee\":\"${expected_fee(other.memory, other.steps)}\"}")
+        }
+        expected.push("]")
+        assert answer(history, "/scripts/${run.hash}/redeemers")? == expected
+    }
+}
+
+priv fn check_sample(name: str) needs { std.sys.Fs, std.sys.Env, store.Native, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, cbor.Error, headers.NativeFault, apitypes.Error, store.Error }
+{
+    let dir = std.test.TempDir.with_prefix("bfscripts-runs")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let history = store.open(dir.join("history")?, identity(), true)?
+    defer history.close()
+    let sample = load(name)?
+    make_outputs(mut history, sample)?
+    spend(mut history, sample, .Some(vector_prices()))?
+    check_runs(history, sample)?
+}
+
+test "accepted Vector transactions give their redeemers, data and script types" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        check_sample("vector-testnet-babbage-v1")?
+        check_sample("vector-testnet-babbage-v2-refinput")?
+        check_sample("vector-testnet-conway-native-spend")?
+        check_sample("vector-testnet-conway-withdrawal")?
+        check_sample("vector-testnet-conway-spentref")?
+        check_sample("vector-testnet-conway-nodatum")?
+        check_sample("vector-mainnet-conway-refinput")?
+    }
+}
+
+test "reference script outputs stay until they are spent" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("bfscripts-held")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+
+        // The sample's first input holds its V3 script and spends it away.
+        let sample = load("vector-testnet-conway-spentref")?
+        let path = "/scripts/bdfd59f448b7a00beae455a8f16cd70993083703588b7ab32ce874f3"
+        make_outputs(mut history, sample)?
+        let held = answer(history, "$path/utxos")?
+        assert held.contains("\"tx_hash\":\"23c197033d2fd83e8d55884d53453640fe55515b89ce80412129523224adf562\"")
+        assert held.contains("\"output_index\":0,")
+        assert held.contains("\"reference_script_hash\":\"bdfd59f448b7a00beae455a8f16cd70993083703588b7ab32ce874f3\"")
+        assert held.contains("\"block\":\"0101010101010101010101010101010101010101010101010101010101010101\"")
+        spend(mut history, sample, .Some(vector_prices()))?
+        assert answer(history, "$path/utxos")? == "[]"
+        // The script stays known.
+        assert answer(history, path)?
+            == "{\"script_hash\":\"${path[9..]}\",\"type\":\"plutusV3\",\"serialised_size\":1035}"
+
+        // A reference input reads its output and leaves it.
+        let reading = load("vector-testnet-babbage-v2-refinput")?
+        let script = "/scripts/0f1beb39f87f9f5c0c40896a75158f68c9e41b6b973479a3cd4ed283"
+        make_outputs(mut history, reading)?
+        spend(mut history, reading, .Some(vector_prices()))?
+        assert answer(history, script)?
+            == "{\"script_hash\":\"${script[9..]}\",\"type\":\"plutusV2\",\"serialised_size\":540}"
+        assert answer(history, "$script/utxos")?.contains(
+            "\"tx_hash\":\"99c3251e8afaec620b71155d07aa31a1e1be430efd39d74dfa6954a1453ddf1c\"")
+    }
+}
+
+test "an output spent in the block that made it is not left unspent" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("bfscripts-same-block")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        let sample = load("vector-testnet-conway-spentref")?
+        let pieces = list(sample.data.view_of())?
+        let body = transaction.parse_body(7, pieces[0])?
+        let outputs = list(pieces[2])?
+        let nothing: Vec<u8> = b"\xa3\x00\x80\x01\x80\x02\x00"
+        let unwitnessed: Vec<u8> = b"\xa0"
+        let txs: Vec<txseq.Tx> = []
+        let effects: Vec<bfrows.Effect> = []
+        let spent: Vec<bfrows.Coin> = []
+        for i in 0..body.inputs.len() {
+            let input = body.inputs[i]
+            txs.push(plain_tx(nothing.view_of(), unwitnessed.view_of()))
+            effects.push(effect(input.id, true, [], [stored_coin(input.id, input.index.to_u64(), 7, outputs[i])]))
+            spent.push(stored_coin(input.id, input.index.to_u64(), 7, outputs[i]))
+        }
+        txs.push(plain_tx(pieces[0], pieces[1]))
+        effects.push(effect(id_of(pieces[0])?, true, move spent, []))
+        commit(mut history, 7, txs.view_of(), move effects, .Some(vector_prices()))?
+        assert answer(history, "/scripts/bdfd59f448b7a00beae455a8f16cd70993083703588b7ab32ce874f3/utxos")? == "[]"
+    }
+}
+
+test "a failed transaction records only its collateral return" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("bfscripts-failed")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        // The first spent output of the sample, with a V3 script and an inline datum, returned as
+        // collateral by a transaction with witness scripts and redeemers.
+        let returned = load("vector-testnet-conway-spentref")?
+        let output = list(list(returned.data.view_of())?[2])?[0]
+        let withdrawal = load("vector-testnet-conway-withdrawal")?
+        let pieces = list(withdrawal.data.view_of())?
+        let id = id_of(pieces[0])?
+        let effects: Vec<bfrows.Effect> = []
+        effects.push(effect(id, false, [], [stored_coin(id, 2, 7, output)]))
+        commit(mut history, 7, [plain_tx(pieces[0], pieces[1])], move effects, .Some(vector_prices()))?
+
+        let kept = "/scripts/bdfd59f448b7a00beae455a8f16cd70993083703588b7ab32ce874f3"
+        assert answer(history, "$kept/utxos")?.contains("\"output_index\":2,")
+        assert answer(history, "$kept/redeemers")? == "[]"
+        assert answer(history, "/scripts")?
+            == "[{\"script_hash\":\"bdfd59f448b7a00beae455a8f16cd70993083703588b7ab32ce874f3\"}]"
+        for run in withdrawal.facts.runs {
+            assert (try answer(history, "/scripts/${run.hash}")) is .Err(.Missing)
+            let data = std.enc.hex_decode_vec(run.redeemer)?
+            let data_hash = hex32(data.view_of())?
+            assert (try answer(history, "/scripts/datum/$data_hash")) is .Err(.Missing)
+        }
+    }
+}
+
+test "the declared collateral return of an accepted transaction gives a script but no output" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("bfscripts-declared")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        let returned = load("vector-testnet-conway-spentref")?
+        let output = list(list(returned.data.view_of())?[2])?[0]
+        // {0: [], 1: [], 2: 0, 16: output}
+        let body: Vec<u8> = b"\xa4\x00\x80\x01\x80\x02\x00\x10"
+        body.push_bytes(output)
+        let unwitnessed: Vec<u8> = b"\xa0"
+        let effects: Vec<bfrows.Effect> = []
+        effects.push(effect(id_of(body.view_of())?, true, [], []))
+        commit(mut history, 7, [plain_tx(body.view_of(), unwitnessed.view_of())], move effects, .Some(vector_prices()))?
+        let kept = "/scripts/bdfd59f448b7a00beae455a8f16cd70993083703588b7ab32ce874f3"
+        assert answer(history, "$kept")?.contains("\"type\":\"plutusV3\"")
+        assert answer(history, "$kept/utxos")? == "[]"
+    }
+}
+
+test "a redeemer of a block without execution prices has no fee" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("bfscripts-unpriced")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        let sample = load("vector-testnet-conway-spentref")?
+        make_outputs(mut history, sample)?
+        spend(mut history, sample, .None)?
+        let failed = try answer(history, "/scripts/bdfd59f448b7a00beae455a8f16cd70993083703588b7ab32ce874f3/redeemers")
+        assert failed is .Err(.Internal { .. })
+    }
+}
+
+// The effects of a preview block as the base projection gives them. Outputs from before the block
+// are synthetic: a script output where a spend redeemer stands, a key output elsewhere.
+priv fn preview_effects(txs: [txseq.Tx]) -> Vec<bfrows.Effect>
+    needs { headers.Native } fails { cbor.Error, headers.NativeFault, std.Malformed }
+{
+    // [address, 0] at the script address of the block's own continuing output, and at a key.
+    let script = std.enc.hex_decode_vec("82581d70394c72e8946aa552f3a16d0854f00764f3e023d1aa25b621cd42058400")?
+    let key = std.enc.hex_decode_vec("82581d600000000000000000000000000000000000000000000000000000000000")?
+    let effects: Vec<bfrows.Effect> = []
+    for i in 0..txs.len() {
+        let body = transaction.parse_body(7, txs[i].body)?
+        let witnessed = witnesses.parse(7, txs[i].witnesses)?
+        let spent: Vec<bfrows.Coin> = []
+        for k in 0..body.inputs.len() {
+            let input = body.inputs[k]
+            let index = input.index.to_u64()
+            let made: Option<bfrows.Coin> = made_here(effects, input.id, index)
+            if made is .Some(found) {
+                spent.push(move found)
+                continue
+            }
+            let scripted = witnessed.redeemers.any { r => r.purpose == 0 && r.index.to_u64() == k }
+            let output = if scripted { script.view_of() } else { key.view_of() }
+            spent.push(stored_coin(input.id, index, 7, output))
+        }
+        let id = id_of(txs[i].body)?
+        let created: Vec<bfrows.Coin> = []
+        for n in 0..body.outputs.len() { created.push(stored_coin(id, n, 7, body.outputs[n].of(txs[i].body))) }
+        effects.push(effect(id, true, move spent, move created))
+    }
+    effects
+}
+
+priv fn made_here(effects: Vec<bfrows.Effect>, id: [u8; 32], index: u64) -> Option<bfrows.Coin> {
+    for i in 0..effects.len() {
+        for k in 0..effects[i].created.len() {
+            let output = effects[i].created[k]
+            if output.id == id && output.index == index {
+                return .Some(stored_coin(output.id, output.index, output.kind, output.raw.view_of()))
+            }
+        }
+    }
+    .None
+}
+
+test "a preview block gives its scripts, redeemers and data through project" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("bfscripts-preview")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        let raw = std.sys.Fs.read("fixtures/txseq/preview-conway-4821137.cbor")?
+        let txs = transactions(7, raw.view_of())?
+        let effects = preview_effects(txs.view_of())?
+        let block = bfrows.Block {
+            height: 1, slot: 127_055_999, number: 4_821_137, hash: [1; 32], epoch: 1, epoch_slot: 0, kind: 7,
+            pool: .None, effects, prices: .Some(vector_prices()),
+        }
+        let batch = bfrows.Batch.new()
+        project(history, block, raw.view_of(), mut batch)?
+        let point = history.tip().point
+        let appended = store.Block {
+            slot: 1, number: 1, hash: [1; 32], parent: [0; 32], bytes: [1], writes: batch.finish(),
+        }
+        let _ = history.commit(point, point, [appended])?
+
+        // The witness script of the first transaction comes before the native one of the second.
+        let plutus = "45df5f274b8950b512b08d10656864958659c4ecf3ffad092ef63024"
+        let multisig = "6f8fd51689af88346d4456a7abce97334ea93c37eb2d3676dcb8744b"
+        assert answer(history, "/scripts")? == "[{\"script_hash\":\"$plutus\"},{\"script_hash\":\"$multisig\"}]"
+        assert answer(history, "/scripts", apitypes.Page { descending: true, count: 1 })?
+            == "[{\"script_hash\":\"$multisig\"}]"
+        assert answer(history, "/scripts/$plutus")?
+            == "{\"script_hash\":\"$plutus\",\"type\":\"plutusV3\",\"serialised_size\":472}"
+        assert answer(history, "/scripts/$plutus/json")? == "{\"json\":null}"
+        assert answer(history, "/scripts/$multisig/cbor")? == "{\"cbor\":null}"
+        let program = answer(history, "/scripts/$plutus/cbor")?
+        assert program.len() == 11 + 2 * 472
+        assert integrity.script_hash(3, std.enc.hex_decode_vec(program[9..program.len() - 2])?.view_of())?
+            == script_id(plutus)?
+
+        // The mint redeemer of each of the three transactions that use the witness script.
+        let unit = "923918e403bf43c34b4ef6b48eb2ee04babed17320d8d1b9ff9ad086e86f44ec"
+        let second = "[{\"tx_hash\":\"21c8c9222567396cd3fa27edf4fca479cebce5e8fd5b408438884b4ea494b26a\","
+        second.push("\"tx_index\":0,\"purpose\":\"mint\",\"redeemer_data_hash\":\"$unit\",")
+        second.push("\"datum_hash\":\"$unit\",\"unit_mem\":\"93037\",\"unit_steps\":\"30948776\",\"fee\":\"7600\"}]")
+        assert answer(history, "/scripts/$plutus/redeemers", apitypes.Page { descending: true, count: 2, number: 2 })?
+            == second
+        let all = answer(history, "/scripts/$plutus/redeemers")?
+        assert all.contains("\"unit_mem\":\"109906\",\"unit_steps\":\"37513961\",\"fee\":\"9047\"}]")
+
+        // Inline data of an output and the unit data of the redeemers.
+        let inline = "885b867880135dcf1463e1f8b2a08d356ccd48af3ab6b8b176b7ebc7a9f38bd7"
+        let value = answer(history, "/scripts/datum/$inline")?
+        assert value.starts_with("{\"json_value\":{") && value.contains("131219318371313")
+        assert value.contains("\"constructor\":0")
+        assert answer(history, "/scripts/datum/$unit/cbor")? == "{\"cbor\":\"d87980\"}"
+    }
+}
+
+// Records the transaction of a fixtures/nativescript sample, without the base rows.
+priv fn record_native(history: store.Store, mut batch: bfrows.Batch, kind: u8, data: [u8])
+    needs { store.Native, headers.Native } fails { cbor.Error, headers.NativeFault, apitypes.Error }
+{
+    let pieces = list(data)?
+    let body = transaction.parse_body(kind, pieces[0])?
+    let id = id_of(pieces[0])?
+    let created: Vec<bfrows.Coin> = []
+    for i in 0..body.outputs.len() { created.push(stored_coin(id, i, kind, body.outputs[i].of(pieces[0]))) }
+    let effects: Vec<bfrows.Effect> = []
+    effects.push(effect(id, true, [], move created))
+    let block = bfrows.Block {
+        height: 1, slot: 1, number: 1, hash: [1; 32], epoch: 1, epoch_slot: 0, kind, pool: .None, effects,
+    }
+    record(history, block, 0, plain_tx(pieces[0], pieces[1]), mut batch)?
+}
+
+test "accepted native scripts keep their JSON" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("bfscripts-native")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        let batch = bfrows.Batch.new()
+        let samples: [(str, u8); 4] = [
+            ("vector-mainnet-babbage-any", 6), ("vector-mainnet-conway-timelocks", 7),
+            ("vector-testnet-babbage-after", 6), ("vector-testnet-conway-before", 7),
+        ]
+        for (name, kind) in samples {
+            let data = std.sys.Fs.read("fixtures/nativescript/$name.cbor")?
+            record_native(history, mut batch, kind, data.view_of())?
+        }
+        let point = history.tip().point
+        let appended = store.Block {
+            slot: 1, number: 1, hash: [1; 32], parent: [0; 32], bytes: [1], writes: batch.finish(),
+        }
+        let _ = history.commit(point, point, [appended])?
+
+        let a = "470ded7c9d487c2c3832af84aea70987b2c9a01480192ebbf035d028"
+        let cases: [(str, str); 4] = [
+            (
+                "944e154d587cf03e0b830f6dcc6c51ebfb9e3af85ff2c746d2203422",
+                "{\"type\":\"any\",\"scripts\":[{\"type\":\"sig\",\"keyHash\":\"6d5e4e1c2efc75a476ce96c830fe07b379b34d5fb0a92085b7c5b9ac\"},{\"type\":\"sig\",\"keyHash\":\"5ea6da5ca8b4fd7e18d97f7c28d435a2182d2d0c9a1f5eca1f71809b\"},{\"type\":\"sig\",\"keyHash\":\"d3cb72a967dda6114f21a38bdcee058e9df256657382c6a0e45f154b\"}]}",
+            ),
+            (
+                "5c5f0b9d3d83b2f6d3f77e449545f722f72c882d670d1013922999ad",
+                "{\"type\":\"any\",\"scripts\":[{\"type\":\"sig\",\"keyHash\":\"$a\"},{\"type\":\"all\",\"scripts\":[{\"type\":\"sig\",\"keyHash\":\"$a\"},{\"type\":\"after\",\"slot\":2}]}]}",
+            ),
+            ("13a0e59ca61ab277e909ffd20def27d296051fbc634cf623c02322a5", "{\"type\":\"after\",\"slot\":0}"),
+            (
+                "df53cec06eefde9012ef9759a1b47a6475f8220690d37836e85c0da8",
+                "{\"type\":\"all\",\"scripts\":[{\"type\":\"sig\",\"keyHash\":\"9480077a4c035814acdbce20385b85f0cf0c2c51ff6798ddb5e32c47\"},{\"type\":\"before\",\"slot\":22246686}]}",
+            ),
+        ]
+        for (hash, json) in cases {
+            assert answer(history, "/scripts/$hash/json")? == "{\"json\":$json}"
+            assert answer(history, "/scripts/$hash")?
+                == "{\"script_hash\":\"$hash\",\"type\":\"timelock\",\"serialised_size\":null}"
+            assert answer(history, "/scripts/$hash/cbor")? == "{\"cbor\":null}"
+        }
+    }
+}
+
+test "native script JSON reads indefinite lists and deep nesting" {
+    // [_ 1, [_ [_ 0, h'11..'], [3, 2, []]]]
+    let indefinite: Vec<u8> = b"\x9f\x01\x9f\x9f\x00\x58\x1c"
+    for _ in 0..28u64 { indefinite.push(0x11) }
+    indefinite.push_bytes(b"\xff\x83\x03\x02\x80\xff\xff")
+    let key = "11111111111111111111111111111111111111111111111111111111"
+    let inner = "{\"type\":\"sig\",\"keyHash\":\"$key\"},{\"type\":\"atLeast\",\"required\":2,\"scripts\":[]}"
+    assert native_json(indefinite.view_of())? == "{\"type\":\"all\",\"scripts\":[$inner]}"
+
+    // 20,000 nested `all` scripts around one time lock.
+    let deep: Vec<u8> = []
+    for _ in 0..20_000u64 { deep.push_bytes(b"\x82\x01\x81") }
+    deep.push_bytes(b"\x82\x04\x00")
+    let expected = ""
+    for _ in 0..20_000u64 { expected.push("{\"type\":\"all\",\"scripts\":[") }
+    expected.push("{\"type\":\"after\",\"slot\":0}")
+    for _ in 0..20_000u64 { expected.push("]}") }
+    assert native_json(deep.view_of())? == expected
+}
+
+test "unknown hashes are missing and other paths belong to other modules" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("bfscripts-paths")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        let script = "0000000000000000000000000000000000000000000000000000000a"
+        let data = "000000000000000000000000000000000000000000000000000000000000000a"
+        for path in [
+            "/scripts/$script", "/scripts/$script/json", "/scripts/$script/cbor", "/scripts/$script/redeemers",
+            "/scripts/$script/utxos", "/scripts/datum/$data", "/scripts/datum/$data/cbor",
+            "/scripts/0000000000000000000000000000000000000000000000000000000A", "/scripts/abc", "/scripts/datum",
+        ] {
+            assert (try answer(history, path)) is .Err(.Missing)
+        }
+        assert answer(history, "/scripts")? == "[]"
+        for path in ["/blocks/latest", "/scripts/$script/unknown", "/scripts/datum/$data/json", "/script"] {
+            assert query(history, path, .{})?.is_none()
+        }
+    }
+}
+
+test "a Shelley block without transactions adds no rows" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("bfscripts-empty")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("history")?, identity(), true)?
+        defer history.close()
+        let raw = std.sys.Fs.read("fixtures/txseq/vector-testnet-shelley-43200.cbor")?
+        let block = bfrows.Block {
+            height: 1, slot: 43_200, number: 42_991, hash: [1; 32], epoch: 2, epoch_slot: 0, kind: 2,
+            pool: .None, effects: [],
+        }
+        let batch = bfrows.Batch.new()
+        project(history, block, raw.view_of(), mut batch)?
+        assert batch.finish().is_empty()
+    }
+}

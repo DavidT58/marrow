@@ -79,9 +79,12 @@ def setup(info, folder, links, args):
     k = json.loads(genesis.read_bytes())['securityParam']
     assert info['tip']['block'] > k * 2, 'give at least 12 preprod chunks'
     snapshot = folder / 'peers.json'
-    pools = [{'accumulatedStake': (i + 1) / len(links), 'relativeStake': 1 / len(links),
+    # The file lists only the top 90%. Make the last pool one of the few
+    # reachable peers, so rescaling this prefix to 100% cannot go unnoticed.
+    share = 0.9 / len(links)
+    pools = [{'accumulatedStake': (i + 1) * share, 'relativeStake': share,
               'relays': [{'address': '127.0.0.1', 'port': link.port}]}
-             for i, link in enumerate(links)]
+             for i, link in enumerate(links[1:] + links[:1])]
     snapshot.write_text(json.dumps({'NodeToClientVersion': 23, 'NetworkMagic': info['magic'],
                                     'Point': {'blockPointSlot': info['tip']['slot'],
                                               'blockPointHash': info['tip']['hash']},
@@ -121,7 +124,7 @@ def exercise(name, binary, info, folder, args):
     timeout = args.timeout
     required = args.minimum if args.minimum is not None else 5
     reachable = required - 1
-    links = [Link(info['port']) for _ in range(8)]
+    links = [Link(info['port']) for _ in range(10)]
     for link in links[reachable:]:
         link.down()
     source, topology, k = setup(info, folder, links, args)

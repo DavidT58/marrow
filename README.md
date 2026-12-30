@@ -72,6 +72,8 @@ node=.build/bin/marrow
 
 `replay` starts with the genesis balances, not the follower database. It checks the blocks in order and stops on a refusal or a local error. Add `--max-blocks N` to `replay`, `load` or `follow` to limit a run. The `--utxo` output is for `tools/state/utxo.py compare`, not a startup snapshot.
 
+Add `--progress` to `replay` to see the current chunk and the number of validated blocks on standard error. With a database, the report separates stored blocks from a batch that still waits for a write. During `--resume`, the first counts describe the archive scan and database recovery. They do not indicate readiness. Standard output still contains only the requested result.
+
 Use `replay "$IMMUTABLE" --network vector-testnet --database-path "$DB"` to prepare a validated relay database. Use the same chain and genesis files at launch. Do not use a `follow`, `load`, `cardano-node` or Dingo database for this. The development store format can change. Keep the original history for a clean replay.
 
 To continue an interrupted import, repeat the same `replay` command with `--resume`. Supply the complete archive from chunk zero and the existing `--database-path`. Marrow checks the original archive bytes and index entries against its recovered history before it adds blocks. It uses only its own immutable local checkpoint. Without one it validates the stored blocks from genesis. `--max-blocks` counts the entire prefix, not only new blocks.

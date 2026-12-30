@@ -65,11 +65,14 @@ def resume(args, cmd, work):
     # The failed checks must not have appended any of the 17 remaining blocks.
     assert json.loads(subprocess.check_output([*cmd, '--resume', '--max-blocks', str(cut)],
                                               timeout=args.timeout)) == partial
-    done = subprocess.run([*cmd, '--resume'], capture_output=True, timeout=args.timeout, check=True)
+    done = subprocess.run([*cmd, '--resume', '--progress'], capture_output=True, timeout=args.timeout, check=True)
     match = re.search(rb'resumed import at height (\d+); local checkpoint (\d+); replayed (\d+) blocks', done.stderr)
     assert match and int(match[1]) == cut and 0 < int(match[2]) < cut and int(match[2]) + int(match[3]) == cut, done.stderr
     result = json.loads(done.stdout)
     assert result['height'] == count
+    scan = f'read {cut}/{cut} blocks for resume'.encode()
+    final = f'replay validated and stored {count} blocks, {result["transactions"]} transactions'.encode()
+    assert 0 <= done.stderr.find(scan) < match.start() < done.stderr.find(final), done.stderr
     return result
 
 

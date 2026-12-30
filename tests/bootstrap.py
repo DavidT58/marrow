@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Exercise Genesis selection without a trusted local root.
+
+    python3 tools/reference/reference.py --network cardano-preprod --chunks 12 -- \
+        python3 tests/bootstrap.py BINARY
+
+Both nodes start empty. They see the same stock history over distinct private
+connections from a synthetic ledger peer snapshot. This tests the availability
+threshold, not independence of the sources or real stake weights. The four
+reachable peers serve valid headers beyond k. Open the remaining links only
+after the relay has reached the limit. No more blocks are produced.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import socket
+import tempfile
+import time
+
+import relay
+from relay import n2c, peers
+
+
+class Link(peers.Link):
+    """Observe accepted handshakes. ChainSync can delegate work to one peer."""
+
+    def __init__(self, source):
+        self.accepted = False
+        self.answers = 0
+        super().__init__(0, source, 0)
+        self.port = self.server.getsockname()[1]
+
+    def verdict(self, stream, unit, from_target):
+        if from_target and stream == 0 and unit[8:10] == b'\x83\x01':
+            self.accepted = True
+        if from_target and stream == peers.REMOTE_CHAIN_SYNC:
+            if unit[8:10] == b'\x83\x02':
+                self.answers += 1
+            elif unit[8:] == b'\x81\x01':
+                # The static reference node uses the real date. Hold only the
+                # final historical MsgAwaitReply until it has all the bodies.
+                return peers.HOLD
+        return unit
+
+
+def setup(info, folder, links):
+    source = Path(os.environ['REFERENCE_CONFIG'])
+    config = json.loads(source.read_bytes())['Configuration']
+    assert config.get('Consensus', {}).get('ConsensusMode') == 'GenesisMode', config.get('Consensus')
+    assert len(links) > 5
+    genesis = source.parent / config['Protocol']['ShelleyGenesisFile']
+    k = json.loads(genesis.read_bytes())['securityParam']
+    assert info['tip']['block'] > k * 2, 'give at least 12 preprod chunks'
+    snapshot = folder / 'peers.json'
+    pools = [{'accumulatedStake': (i + 1) / len(links), 'relativeStake': 1 / len(links),
+              'relays': [{'address': '127.0.0.1', 'port': link.port}]}
+             for i, link in enumerate(links)]
+    snapshot.write_text(json.dumps({'NodeToClientVersion': 23, 'NetworkMagic': info['magic'],
+                                    'Point': {'blockPointSlot': info['tip']['slot'],
+                                              'blockPointHash': info['tip']['hash']},
+                                    'bigLedgerPools': pools}))
+    topology = folder / 'topology.json'
+    topology.write_text(json.dumps({'localRoots': [], 'publicRoots': [], 'bootstrapPeers': None,
+                                    'useLedgerAfterSlot': 0, 'peerSnapshotFile': str(snapshot)}))
+    return source, topology, k
+
+
+def held_point(process, sock, magic, k, links, timeout):
+    """A live node stays at the same point with more headers available."""
+    until = time.monotonic() + timeout
+    start, previous, observed = None, None, None
+    with n2c.Client(sock, magic, version=23, timeout=10) as reader:
+        while time.monotonic() < until:
+            relay.check_running(process)
+            reader.send(n2c.STATE_QUERY, [9])
+            assert n2c.decode(reader.receive(n2c.STATE_QUERY)) == [1]
+            point, number = relay.point(reader), n2c.decode(reader.query([2]))
+            height = number[-1] if number else 0
+            active = sum(link.accepted and bool(link.live) for link in links)
+            observed = (height, active, [link.answers for link in links])
+            assert height <= k, f'selected past k with only four peers: {observed}'
+            if active == 4 and any(link.answers for link in links) and height >= k - 10:
+                if point != previous:
+                    previous, start = point, time.monotonic()
+                elif time.monotonic() - start >= 2:
+                    return point, height
+            else:
+                previous = None
+            time.sleep(0.1)
+    raise AssertionError(f'no stable limit near k={k}: last block, peers and segments {observed}')
+
+
+def exercise(name, binary, info, folder, timeout):
+    links = [Link(info['port']) for _ in range(8)]
+    for link in links[4:]:
+        link.down()
+    source, topology, k = setup(info, folder, links)
+    sock = folder / 's'
+    command = [binary, 'run', '--config', source, '--topology', topology, '--database-path', folder / 'db',
+               '--socket-path', sock, '--host-addr', '127.0.0.1', '--port', '22442']
+    read, write = os.pipe()
+    with os.fdopen(read, 'rb') as rx, os.fdopen(write, 'wb') as tx:
+        ipc = None
+        if name == 'stock':
+            command += ['--shutdown-ipc', str(read)]
+            ipc = rx, tx
+        with relay.running(command, folder, name, ipc=ipc) as process:
+            deadline = time.monotonic() + timeout
+            while not sock.exists():
+                relay.check_running(process)
+                assert time.monotonic() < deadline, 'no client socket'
+                time.sleep(0.05)
+            point, number = held_point(process, sock, info['magic'], k, links, timeout)
+            print(f'{name}: four peers held at slot {point[0]}, block {number}, k={k}', flush=True)
+            started = time.monotonic()
+            for link in links[4:]:
+                link.up()
+            tip = info['tip']
+            wanted = [tip['slot'], bytes.fromhex(tip['hash'])]
+            relay.wait_tip(process, sock, info['magic'], 23, wanted, timeout)
+            count = sum(link.accepted for link in links)
+            assert count >= 5, f'reached the tip over only {count} accepted sessions'
+            print(f'{name}: {count} accepted sessions, reached {tip["hash"]} '
+                  f'in {time.monotonic() - started:.2f} s after restoration', flush=True)
+            relay.compare_local(sock, info, 23)
+            relay.check_blocks(info, 22442)
+    return point
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('binary', type=Path)
+    parser.add_argument('--timeout', type=float, default=120)
+    args = parser.parse_args()
+    info = json.loads(Path(os.environ['REFERENCE_READY']).read_bytes())
+    if info['host'] != '127.0.0.1' or {name for _, name in socket.if_nameindex()} != {'lo'}:
+        raise RuntimeError('run through the private reference lab')
+    control = Path(os.environ['REFERENCE_CLI']).with_name('cardano-node')
+    points = []
+    for name, binary in [('stock', control), ('marrow', args.binary)]:
+        with tempfile.TemporaryDirectory(prefix='bootstrap-') as work:
+            points.append(exercise(name, binary, info, Path(work), args.timeout))
+    assert points[0] == points[1], f'different limits: {points}'
+    print('Genesis: the same limit point with four peers and the same final ledger')
+
+
+if __name__ == '__main__':
+    main()

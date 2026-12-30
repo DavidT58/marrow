@@ -171,26 +171,41 @@ class Translations(unittest.TestCase):
             values.metadata_json({1: 2, "1": 3})
 
 
-def babbage_block(number, slot, previous, issuer, txs):
-    """A stored Babbage block of (body, witness set, auxiliary data or None) items."""
+def praos_block(kind, number, slot, previous, issuer, txs):
+    """A stored block of era `kind` (6 Babbage, 7 Conway) of (body, witness set, auxiliary data or
+    None) items."""
     parts = (cbor([Raw(body) for body, _, _ in txs]), cbor([Raw(w) for _, w, _ in txs]),
              cbor({n: Raw(aux) for n, (_, _, aux) in enumerate(txs) if aux is not None}),
              cbor([]))
     header = cbor([[number, slot, previous, issuer, VRF, [bytes(64), bytes(80)],
                     sum(map(len, parts)), h256(b"".join(map(h256, parts))),
                     [KES, 5, 0, bytes(64)], [7, 0]], bytes(448)])
-    return cbor([6, Raw(n2c.head(4, 5) + header + b"".join(parts))]), h256(header)
+    return cbor([kind, Raw(n2c.head(4, 5) + header + b"".join(parts))]), h256(header)
+
+
+def conway_parameters():
+    """The recorded preprod parameters and the Conway ones of a real Conway genesis, which has
+    the ledger's JSON names."""
+    genesis = json.loads((FIXTURES / "epochpulse/conway-genesis.json").read_bytes())
+    found = json.loads(PARAMETERS.read_bytes())
+    found |= {key: genesis[key] for key in (
+        "poolVotingThresholds", "dRepVotingThresholds", "committeeMinSize",
+        "committeeMaxTermLength", "govActionLifetime", "govActionDeposit", "dRepDeposit",
+        "dRepActivity", "minFeeRefScriptCostPerByte")}
+    found["costModels"] |= {"PlutusV3": genesis["plutusV3CostModel"]}
+    return found
 
 
 class Lab:
-    """A chain of 120 Babbage blocks in one chunk, three transactions, and the state at its tip.
+    """A chain of 120 blocks in one chunk, three transactions, and the state at its tip.
 
     Block 0 funds A and B (B with a token), block 5 moves A's coin to the busy address and a
     script address with an inline datum and a reference script, block 110 pays from the busy
     address to a base address with metadata, a witness datum and a native script. Epochs have
-    1000 slots, so the tip's epoch starts with block 100."""
+    1000 slots, so the tip's epoch starts with block 100. In Conway the state also has accounts
+    that delegate only to a DRep, to a pool and a DRep, and to nothing."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, era="Babbage"):
         with mock.patch.object(epoch, "project", functools.partial(epoch.project, detail=True)):
             document, _ = test_ledgerstate.dump("preprod-babbage")  # the real preprod state
         line = next(line for line in document["rows"]["accounts"] if line.split()[3] != "-")
@@ -199,6 +214,18 @@ class Lab:
         header = 0x20 if kind == "script" else 0x00
         self.a = bytes([header]) + b"A" * 28 + bytes.fromhex(hashed)
         self.stake = bytes([0xF0 if kind == "script" else 0xE0]) + bytes.fromhex(hashed)
+        parameters = conway_parameters() if era == "Conway" else json.loads(PARAMETERS.read_bytes())
+        self.parameters = folder / "parameters.json"
+        self.parameters.write_text(json.dumps(parameters))
+        if era == "Conway":
+            self.voter_pool = next(iter(document["pools"]))
+            self.drep_only, self.idle = "key:" + "0a" * 28, "key:" + "00" * 28
+            self.voter = "script:" + "cc" * 28
+            document["rows"]["accounts"] += [
+                f"{self.drep_only} 5 2000000 - key:{'dd' * 28} -",
+                f"{self.idle} 9 2000000 - - -",
+                f"{self.voter} 7 2000000 {self.voter_pool} abstain -"]
+        document["era"] = era
         self.busy, self.b = b"\x60" + b"B" * 28, b"\x60" + b"C" * 28
         script_address = b"\x70" + b"D" * 28
         self.datum = cbor(Tag(121, [1]))
@@ -229,21 +256,20 @@ class Lab:
         blocks, previous, self.hashes = [], None, []
         for i in range(120):
             issuer = POOL_KEYS[0] if i % 3 else POOL_KEYS[1]
-            stored, previous = babbage_block(1000 + i, 10 * i + 5, previous, issuer,
-                                             txs.get(i, []))
+            stored, previous = praos_block(6 if era == "Babbage" else 7, 1000 + i, 10 * i + 5,
+                                           previous, issuer, txs.get(i, []))
             blocks.append((stored, 10 * i + 5))
             self.hashes.append(previous.hex())
         self.immutable = folder / "immutable"
         self.immutable.mkdir()
         write_chunk(self.immutable, 0, blocks)
-
         outputs = {(self.g, 1): [self.b, [20_000_000, {POLICY: {TOKEN: 1000}}]]}
         for txid, tx_body in ((self.t1, moved), (self.t2, self.body)):
             listed = utxo.items(utxo.fields(tx_body)[1], 4)
             outputs |= {(txid, n): Raw(bytes(item)) for n, item in enumerate(listed)
                         if (txid, n) != (self.t1, 0)}
         self.utxo = outputs
-        tip = {"block": 1119, "epoch": 1, "era": "Babbage", "hash": self.hashes[-1], "slot": 1195,
+        tip = {"block": 1119, "epoch": 1, "era": era, "hash": self.hashes[-1], "slot": 1195,
                "slotInEpoch": 195, "slotsToEpochEnd": 805, "syncProgress": "100.00"}
         self.pools = [h224(key).hex() for key in POOL_KEYS]
         template = next(iter(document["pools"].values()))
@@ -280,7 +306,7 @@ if args == ["--version"]:
 elif args[:2] == ["query", "tip"]:
     sys.stdout.write(open({str(inputs / "tip.json")!r}).read())
 elif args[:2] == ["query", "protocol-parameters"]:
-    sys.stdout.write(open({str(PARAMETERS)!r}).read())
+    sys.stdout.write(open({str(self.parameters)!r}).read())
 elif args[:2] == ["query", "utxo"] and "--output-cbor-bin" in args:
     shutil.copyfile({str(inputs / "utxo.cbor")!r}, args[args.index("--out-file") + 1])
 else:
@@ -314,13 +340,17 @@ def read(path):
     return json.loads(Path(path).read_bytes())
 
 
-class Files(unittest.TestCase):
+class Built(unittest.TestCase):
+    """A Lab of one era, recorded and built once."""
+
+    era = "Babbage"
+
     @classmethod
     def setUpClass(cls):
         cls.scratch = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.scratch.cleanup)
         cls.folder = Path(cls.scratch.name)
-        cls.lab = Lab(cls.folder)
+        cls.lab = Lab(cls.folder, cls.era)
         cls.out = cls.folder / "files"
         result = build(cls.lab.state, cls.lab.immutable, cls.out)
         assert result.returncode == 0, result.stdout + result.stderr
@@ -334,6 +364,9 @@ class Files(unittest.TestCase):
 
     def address(self, data):
         return epoch.bech32_encode("addr_test", data)
+
+
+class Files(Built):
 
     def test_values_of_the_newest_transaction_with_unspent_outputs(self):
         lab = self.lab
@@ -518,6 +551,74 @@ class Files(unittest.TestCase):
                 result = build(state, immutable, self.folder / f"out-{change.__name__}")
                 self.assertEqual(result.returncode, 2, result.stdout)
                 self.assertIn(message, result.stderr)
+
+
+class ConwayFiles(Built):
+    era = "Conway"
+
+    def test_parameters_of_both_apis(self):
+        found = self.expected("ogmios", "parameters")
+        ada = values.lovelace
+        expected = {
+            "stakePoolVotingThresholds": {
+                "noConfidence": "51/100",
+                "constitutionalCommittee": {"default": "51/100",
+                                            "stateOfNoConfidence": "51/100"},
+                "hardForkInitiation": "51/100",
+                "protocolParametersUpdate": {"security": "51/100"}},
+            "delegateRepresentativeVotingThresholds": {
+                "noConfidence": "67/100",
+                "constitutionalCommittee": {"default": "67/100", "stateOfNoConfidence": "3/5"},
+                "constitution": "3/4", "hardForkInitiation": "3/5",
+                "protocolParametersUpdate": {"network": "67/100", "economic": "67/100",
+                                             "technical": "67/100", "governance": "3/4"},
+                "treasuryWithdrawals": "67/100"},
+            "constitutionalCommitteeMinSize": 7, "constitutionalCommitteeMaxTermLength": 146,
+            "governanceActionLifetime": 6, "governanceActionDeposit": ada(100_000_000_000),
+            "delegateRepresentativeDeposit": ada(500_000_000),
+            "delegateRepresentativeMaxIdleTime": 20,
+            "minFeeReferenceScripts": {"base": 15.0, "range": 25600, "multiplier": 1.2},
+            "maxReferenceScriptsSizePerTransaction": {"bytes": 204800},
+            "stakePoolPledgeInfluence": "3/10"}
+        self.assertEqual({key: found[key] for key in expected}, expected)
+        self.assertEqual(sorted(found["plutusCostModels"]), ["plutus:v1", "plutus:v3"])
+        served = self.expected("blockfrost", "parameters")
+        expected = {
+            "pvt_motion_no_confidence": 0.51, "pvtpp_security_group": 0.51,
+            "pvt_p_p_security_group": 0.51, "dvt_motion_no_confidence": 0.67,
+            "dvt_committee_no_confidence": 0.6, "dvt_update_to_constitution": 0.75,
+            "dvt_p_p_gov_group": 0.75, "committee_min_size": "7",
+            "committee_max_term_length": "146", "gov_action_lifetime": "6",
+            "gov_action_deposit": "100000000000", "drep_deposit": "500000000",
+            "drep_activity": "20", "min_fee_ref_script_cost_per_byte": 15.0, "a0": 0.3}
+        self.assertEqual({key: served[key] for key in expected}, expected)
+        self.assertEqual([key for key in values.CONWAY_PARAMETERS if served[key] is None], [])
+        self.assertEqual(sorted(served["cost_models_raw"]), ["PlutusV1", "PlutusV3"])
+        self.assertEqual(self.drafts["blockfrost"]["requests"]["parameters"]["ignore"],
+                         ["/cost_models"])
+
+    def test_reward_accounts_follow_the_pinned_ogmios(self):
+        lab = self.lab
+        deposit = {"ada": {"lovelace": 2_000_000}}
+        voting, = self.expected("ogmios", "reward-account-voting")
+        self.assertEqual(voting, {
+            "from": "script", "credential": "cc" * 28,
+            "stakePool": {"id": epoch.bech32_encode("pool", bytes.fromhex(lab.voter_pool))},
+            "delegateRepresentative": {"type": "abstain"},
+            "rewards": {"ada": {"lovelace": 7}}, "deposit": deposit})
+        drep_only, = self.expected("ogmios", "reward-account-drep")
+        self.assertEqual(drep_only, {
+            "from": "verificationKey", "credential": "0a" * 28,
+            "delegateRepresentative": {"type": "registered", "from": "verificationKey",
+                                       "id": "dd" * 28},
+            "rewards": {"ada": {"lovelace": 0}}, "deposit": deposit})  # not the 5 it holds
+        requests = self.drafts["ogmios"]["requests"]
+        self.assertEqual(requests["reward-account-undelegated"]["params"], {"keys": ["00" * 28]})
+        self.assertEqual(self.expected("ogmios", "reward-account-undelegated"), [])
+        listed = {entry["credential"] for entry in self.expected("ogmios", "reward-accounts")}
+        self.assertLessEqual({"cc" * 28, "0a" * 28, lab.account[0].partition(":")[2]}, listed)
+        self.assertIn("00" * 28, requests["reward-accounts"]["params"]["keys"])
+        self.assertNotIn("00" * 28, listed)
 
 
 if __name__ == "__main__":

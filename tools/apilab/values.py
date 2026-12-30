@@ -27,7 +27,9 @@ found. The new folder DIR gets:
 What the point has no fact for, or what the blocks read cannot determine exactly, is left out;
 nothing is made up. expect.json needs a recent transaction: its block must be within k of the tip.
 Expected answers follow the Ogmios v7.0.0 encoders and Blockfrost openapi v0.1.93 with the db-sync
-definitions that its server queries. The parameter requests need a Babbage tip.
+definitions that its server queries. The parameter requests need a Babbage or Conway tip. Reward
+account answers follow the pinned Ogmios: it omits an account without a delegation and gives no
+rewards to one that delegates only to a DRep.
 
 Both steps of one prefix, in one lab:
 
@@ -39,7 +41,9 @@ import argparse
 import binascii
 import collections
 import datetime
+from fractions import Fraction
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -70,6 +74,30 @@ PAGE = 100  # a full Blockfrost page
 BABBAGE = 6  # era numbers of the block encoding; 0 and 1 are Byron
 UNUSED = b"marrow api lab: unused address"  # hashed into the key of the unused address
 SCRIPT_TYPES = ("timelock", "plutusV1", "plutusV2", "plutusV3")
+PARAMETER_ERAS = ("Babbage", "Conway")  # the eras whose protocol parameters are translated
+# Conway parameters: (cardano-cli name, db-sync column).
+POOL_THRESHOLDS = (
+    ("motionNoConfidence", "pvt_motion_no_confidence"),
+    ("committeeNormal", "pvt_committee_normal"),
+    ("committeeNoConfidence", "pvt_committee_no_confidence"),
+    ("hardForkInitiation", "pvt_hard_fork_initiation"),
+    ("ppSecurityGroup", "pvtpp_security_group"))
+DREP_THRESHOLDS = (
+    ("motionNoConfidence", "dvt_motion_no_confidence"),
+    ("committeeNormal", "dvt_committee_normal"),
+    ("committeeNoConfidence", "dvt_committee_no_confidence"),
+    ("updateToConstitution", "dvt_update_to_constitution"),
+    ("hardForkInitiation", "dvt_hard_fork_initiation"),
+    ("ppNetworkGroup", "dvt_p_p_network_group"),
+    ("ppEconomicGroup", "dvt_p_p_economic_group"),
+    ("ppTechnicalGroup", "dvt_p_p_technical_group"),
+    ("ppGovGroup", "dvt_p_p_gov_group"),
+    ("treasuryWithdrawal", "dvt_treasury_withdrawal"))
+CONWAY_STRINGS = (  # amounts, sizes and periods that db-sync gives as strings
+    ("committeeMinSize", "committee_min_size"),
+    ("committeeMaxTermLength", "committee_max_term_length"),
+    ("govActionLifetime", "gov_action_lifetime"), ("govActionDeposit", "gov_action_deposit"),
+    ("dRepDeposit", "drep_deposit"), ("dRepActivity", "drep_activity"))
 CONWAY_PARAMETERS = (  # null before Conway
     "pvt_motion_no_confidence", "pvt_committee_normal", "pvt_committee_no_confidence",
     "pvt_hard_fork_initiation", "dvt_motion_no_confidence", "dvt_committee_normal",
@@ -430,13 +458,56 @@ def ogmios_output(key, row, raw):
     return entry
 
 
-def ogmios_parameters(cli):
-    """queryLedgerState/protocolParameters of Babbage from cardano-cli's JSON."""
+def double(number):
+    """A cardano-cli ratio as the double that db-sync, and the Ogmios fee base, keep."""
+    return float(Fraction(epoch.ratio(number)))
+
+
+def ogmios_conway(cli):
+    """The Conway members of the parameters, as Ogmios v7.0.0 Data/Json/Conway.hs encodes them."""
+    pool, drep = cli["poolVotingThresholds"], cli["dRepVotingThresholds"]
+
+    def committee(thresholds):
+        return {"default": epoch.ratio(thresholds["committeeNormal"]),
+                "stateOfNoConfidence": epoch.ratio(thresholds["committeeNoConfidence"])}
+
+    return {
+        # 25600, 1.2 and 204800 are constants of Conway that the encoder writes itself.
+        "minFeeReferenceScripts": {"base": double(cli["minFeeRefScriptCostPerByte"]),
+                                   "range": 25600, "multiplier": 1.2},
+        "maxReferenceScriptsSizePerTransaction": {"bytes": 204800},
+        "stakePoolVotingThresholds": {
+            "noConfidence": epoch.ratio(pool["motionNoConfidence"]),
+            "constitutionalCommittee": committee(pool),
+            "hardForkInitiation": epoch.ratio(pool["hardForkInitiation"]),
+            "protocolParametersUpdate": {"security": epoch.ratio(pool["ppSecurityGroup"])}},
+        "delegateRepresentativeVotingThresholds": {
+            "noConfidence": epoch.ratio(drep["motionNoConfidence"]),
+            "constitutionalCommittee": committee(drep),
+            "constitution": epoch.ratio(drep["updateToConstitution"]),
+            "hardForkInitiation": epoch.ratio(drep["hardForkInitiation"]),
+            "protocolParametersUpdate": {
+                "network": epoch.ratio(drep["ppNetworkGroup"]),
+                "economic": epoch.ratio(drep["ppEconomicGroup"]),
+                "technical": epoch.ratio(drep["ppTechnicalGroup"]),
+                "governance": epoch.ratio(drep["ppGovGroup"])},
+            "treasuryWithdrawals": epoch.ratio(drep["treasuryWithdrawal"])},
+        "constitutionalCommitteeMinSize": cli["committeeMinSize"],
+        "constitutionalCommitteeMaxTermLength": cli["committeeMaxTermLength"],
+        "governanceActionLifetime": cli["govActionLifetime"],
+        "governanceActionDeposit": lovelace(cli["govActionDeposit"]),
+        "delegateRepresentativeDeposit": lovelace(cli["dRepDeposit"]),
+        "delegateRepresentativeMaxIdleTime": cli["dRepActivity"],
+    }
+
+
+def ogmios_parameters(cli, conway=False):
+    """queryLedgerState/protocolParameters of Babbage or Conway from cardano-cli's JSON."""
     def units(item):
         return {"memory": item["memory"], "cpu": item["steps"]}
 
     prices = cli["executionUnitPrices"]
-    return {
+    found = {
         "minFeeCoefficient": cli["txFeePerByte"],
         "minFeeConstant": lovelace(cli["txFeeFixed"]),
         "maxBlockBodySize": {"bytes": cli["maxBlockBodySize"]},
@@ -464,6 +535,7 @@ def ogmios_parameters(cli):
         "version": {"major": cli["protocolVersion"]["major"],
                     "minor": cli["protocolVersion"]["minor"]},
     }
+    return found | ogmios_conway(cli) if conway else found
 
 
 def ogmios_pool(pool, params):
@@ -476,13 +548,32 @@ def ogmios_pool(pool, params):
             "owners": params["owners"]}
 
 
+def ogmios_drep(drep):
+    """The delegate representative of an epoch.py vote delegation, as the Conway encoder has it."""
+    if drep in ("abstain", "noConfidence"):
+        return {"type": drep}
+    kind, _, hashed = drep.partition(":")
+    return {"type": "registered", "from": "verificationKey" if kind == "key" else "script",
+            "id": hashed}
+
+
 def ogmios_account(name, account):
-    """One entry of queryLedgerState/rewardAccountSummaries; `account` is (reward, deposit, pool)."""
+    """One entry of queryLedgerState/rewardAccountSummaries, or None; `account` is (reward,
+    deposit, pool, DRep).
+
+    Ogmios v7.0.0 (Data/Json/Query.hs, mergeAll) omits an account without a delegation, and gives
+    no rewards to one that delegates only to a DRep."""
     kind, _, hashed = name.partition(":")
-    reward, deposit, pool = account
+    reward, deposit, pool, drep = account
+    if not (pool or drep):
+        return None
     entry = {"from": "verificationKey" if kind == "key" else "script", "credential": hashed}
     if pool:
         entry["stakePool"] = {"id": epoch.bech32_encode("pool", bytes.fromhex(pool))}
+    else:
+        reward = 0
+    if drep:
+        entry["delegateRepresentative"] = ogmios_drep(drep)
     return entry | {"rewards": lovelace(reward), "deposit": lovelace(deposit)}
 
 
@@ -532,7 +623,7 @@ def load_state(folder):
             or document["point"] != {"slot": point["slot"], "hash": point["hash"]}
             or (state.tip["slot"], state.tip["hash"]) != (point["slot"], point["hash"])):
         raise Bad(f"{folder}: tip.json and epoch.json are not at the point of point.json")
-    if point["era"] == "Babbage":
+    if point["era"] in PARAMETER_ERAS:
         current = document["parameters"]["current"]
         for name, key in epoch.PARAMETERS.items():
             given = state.parameters[key]
@@ -572,14 +663,13 @@ class Facts:
                     raise Bad(f"{tx.id}#{index} is neither unspent in utxo.cbor nor spent in the "
                               "blocks")
         self.pools = state.document["pools"]
-        self.accounts, self.voting = {}, set()  # voting: accounts that delegate to a DRep
+        self.accounts = {}  # credential: (reward, deposit, pool, DRep)
         for line in state.document["rows"]["accounts"]:
             name, reward, deposit, pool, drep, _ = line.split(" ")
-            self.accounts[name] = int(reward), int(deposit), None if pool == "-" else pool
-            if drep != "-":
-                self.voting.add(name)
+            self.accounts[name] = (int(reward), int(deposit), None if pool == "-" else pool,
+                                   None if drep == "-" else drep)
         self.mainnet = state.shelley["networkId"] == "Mainnet"
-        self.babbage = state.point["era"] == "Babbage"
+        self.era = state.point["era"]
         self.choose()
 
     def transactions(self):
@@ -609,10 +699,11 @@ class Facts:
         self.pool = next((hashed for block in self.window
                           if block.issuer and (hashed := key_hash(block.issuer)) in self.pools), None)
         self.credential = epoch.stake_reference(self.address)
-        if self.credential not in self.accounts:
+        if not self.accounts.get(self.credential, (0, 0, None, None))[2]:
             names = sorted(self.accounts)
-            self.credential = next((n for n in names if self.accounts[n][2]),
-                                   names[0] if names else None)
+            self.credential = (next((n for n in names if self.accounts[n][2]), None)  # a pool
+                               or (self.credential if self.credential in self.accounts
+                                   else next(iter(names), None)))
         self.asset = next((asset for _, key in self.newest for asset in assets(self.rows[key][2])),
                           None) or next((asset for key in sorted(self.rows)
                                          for asset in assets(self.rows[key][2])), None)
@@ -813,7 +904,7 @@ class Facts:
         prices, tx_units = cli["executionUnitPrices"], cli["maxTxExecutionUnits"]
         block_units, version = cli["maxBlockExecutionUnits"], cli["protocolVersion"]
         cost = str(cli["utxoCostPerByte"])
-        return {
+        found = {
             "epoch": self.chain.epoch(self.tip.slot), "min_fee_a": cli["txFeePerByte"],
             "min_fee_b": cli["txFeeFixed"], "max_block_size": cli["maxBlockBodySize"],
             "max_tx_size": cli["maxTxSize"], "max_block_header_size": cli["maxBlockHeaderSize"],
@@ -832,7 +923,17 @@ class Facts:
             "max_val_size": str(cli["maxValueSize"]),
             "collateral_percent": cli["collateralPercentage"],
             "max_collateral_inputs": cli["maxCollateralInputs"], "coins_per_utxo_size": cost,
-            "coins_per_utxo_word": cost} | dict.fromkeys(CONWAY_PARAMETERS)
+            "coins_per_utxo_word": cost}
+        if self.era != "Conway":
+            return found | dict.fromkeys(CONWAY_PARAMETERS)
+        pool, drep = cli["poolVotingThresholds"], cli["dRepVotingThresholds"]
+        found |= {column: double(pool[name]) for name, column in POOL_THRESHOLDS}
+        found |= {column: double(drep[name]) for name, column in DREP_THRESHOLDS}
+        found |= {column: str(cli[name]) for name, column in CONWAY_STRINGS}
+        return found | {
+            "pvt_p_p_security_group": found["pvtpp_security_group"],
+            "min_fee_ref_script_cost_per_byte": double(cli["minFeeRefScriptCostPerByte"]),
+            "cost_models_raw": cli["costModels"]}
 
     def bf_epoch(self):
         """EpochContent of the tip's epoch, or None where the window does not hold all of it."""
@@ -936,20 +1037,13 @@ def ogmios_draft(facts, leave):
               utxos(facts.by_address[facts.address]), unordered=[""])
     draft.add("common", "utxo-unused", "utxo.cbor holds nothing at the unused address",
               query(utxo_method, addresses=[address_text(facts.unused)]), [], unordered=[""])
-    if facts.babbage:
+    if facts.era in PARAMETER_ERAS:
         draft.add("common", "parameters", "protocol-parameters.json",
-                  query("queryLedgerState/protocolParameters"), ogmios_parameters(state.parameters))
+                  query("queryLedgerState/protocolParameters"),
+                  ogmios_parameters(state.parameters, facts.era == "Conway"))
     else:
-        leave("ogmios parameters", "the translation covers Babbage")
-    plain = facts.accounts.keys() - facts.voting  # the DRep of a Conway account is not translated
-    if facts.credential in plain:
-        draft.add("common", "reward-account", "epoch.json accounts",
-                  query("queryLedgerState/rewardAccountSummaries",
-                        **account_params([facts.credential])),
-                  [ogmios_account(facts.credential, facts.accounts[facts.credential])],
-                  unordered=[""])
-    else:
-        leave("ogmios reward-account", "no registered stake credential without a DRep")
+        leave("ogmios parameters", "the translation covers Babbage and Conway")
+    single_rewards(draft, facts, leave)
     stake_pools = "queryLedgerState/stakePools"
     ignored = ["/*/relays", "/*/metadata"]  # epoch.json does not keep them
     if facts.pool:
@@ -966,16 +1060,59 @@ def ogmios_draft(facts, leave):
     draft.add("large", "utxo-busy", "utxo.cbor, the address with the most outputs",
               query(utxo_method, addresses=[address_text(facts.busy)]),
               utxos(facts.by_address[facts.busy]), unordered=[""])
-    if len(plain) > 1:
-        names = sorted(plain)[:PAGE]
-        draft.add("large", "reward-accounts", "epoch.json accounts",
-                  query("queryLedgerState/rewardAccountSummaries", **account_params(names)),
-                  [ogmios_account(name, facts.accounts[name]) for name in names], unordered=[""])
+    if len(mixed := mixed_accounts(facts.accounts)) > 1:
+        add_rewards(draft, facts, "large", "reward-accounts",
+                    "epoch.json accounts of each kind of delegation", mixed)
     if len(facts.pools) > 1:
         described = [ogmios_pool(pool, params) for pool, params in sorted(facts.pools.items())]
         draft.add("large", "stake-pools", "epoch.json pools", query(stake_pools),
                   {pool["id"]: pool for pool in described}, ignore=ignored)
     return draft
+
+
+def add_rewards(draft, facts, kind, name, source, credentials):
+    """A rewardAccountSummaries request for "key:H" and "script:H" credentials."""
+    entries = [ogmios_account(c, facts.accounts[c]) for c in credentials]
+    draft.add(kind, name, source, {"method": "queryLedgerState/rewardAccountSummaries",
+                                   "params": account_params(credentials)},
+              [entry for entry in entries if entry], unordered=[""])
+
+
+def single_rewards(draft, facts, leave):
+    """An account of each kind of delegation, asked about alone."""
+    accounts = facts.accounts
+
+    def first(wanted):
+        return next((n for n in sorted(accounts) if wanted(*accounts[n][2:])), None)
+
+    chosen = facts.credential if facts.credential and accounts[facts.credential][2] else None
+    if chosen:
+        add_rewards(draft, facts, "common", "reward-account",
+                    "epoch.json: an account with a pool delegation", [chosen])
+    else:
+        leave("ogmios reward-account", "no account has a pool delegation")
+    voting = first(lambda pool, drep: pool and drep)
+    if voting and not (chosen and accounts[chosen][3]):
+        add_rewards(draft, facts, "common", "reward-account-voting",
+                    "epoch.json: a pool delegator that votes through a DRep", [voting])
+    if drep_only := first(lambda pool, drep: drep and not pool):
+        add_rewards(draft, facts, "common", "reward-account-drep",
+                    "epoch.json: an account that delegates only to a DRep; it holds "
+                    f"{accounts[drep_only][0]} lovelace of rewards, stock Ogmios gives none",
+                    [drep_only])
+    if idle := first(lambda pool, drep: not (pool or drep)):
+        add_rewards(draft, facts, "common", "reward-account-undelegated",
+                    "epoch.json: an account without a delegation, which stock Ogmios omits", [idle])
+
+
+def mixed_accounts(accounts):
+    """Up to a page of accounts, each kind of delegation in turn."""
+    groups = collections.defaultdict(list)
+    for name in sorted(accounts):
+        _, _, pool, drep = accounts[name]
+        groups[f"{bool(pool)} {drep and drep.partition(':')[0]}"].append(name)
+    turns = itertools.zip_longest(*(groups[key] for key in sorted(groups)))
+    return [name for turn in turns for name in turn if name][:PAGE]
 
 
 def blockfrost_draft(facts, leave):
@@ -1038,12 +1175,13 @@ def blockfrost_draft(facts, leave):
               get(f"/addresses/{address_text(facts.unused)}"))
     draft.add("common", "tx-unknown", "no transaction has this hash", get(f"/txs/{'0' * 64}"))
     draft.add("common", "genesis", "shelley-genesis.json", get("/genesis"), facts.bf_genesis())
-    if facts.babbage:
+    if facts.era in PARAMETER_ERAS:
+        # Named cost models need a parameter name table. Babbage ignores the raw lists too.
+        ignored = ["/cost_models"] + ([] if facts.era == "Conway" else ["/cost_models_raw"])
         draft.add("common", "parameters", "protocol-parameters.json and the epoch nonce",
-                  get("/epochs/latest/parameters"), facts.bf_parameters(),
-                  ignore=["/cost_models", "/cost_models_raw"])  # named costs need a name table
+                  get("/epochs/latest/parameters"), facts.bf_parameters(), ignore=ignored)
     else:
-        leave("blockfrost parameters", "the translation covers Babbage")
+        leave("blockfrost parameters", "the translation covers Babbage and Conway")
     if facts.labelled:
         found = tx_metadata(facts.labelled)
         draft.add("common", "tx-metadata", "the newest transaction with metadata",

@@ -1,0 +1,279 @@
+// Plutus data in the bytes that `PlutusCore.Data` of plutus
+// 261766ad1d582bce8c86bad1af7a3b0e5355b21c writes (`encodeData`): constructors 0 to 6 as tags 121
+// to 127, 7 to 127 as tags 1280 to 1400 and any other as tag 102; lists and constructor fields
+// indefinite unless empty; maps definite; integers beyond major types 0 and 1 as bignums; byte
+// strings of more than 64 bytes in 64-byte chunks.
+//
+// Every writer appends to the caller's encoder. A list or constructor takes its item count twice:
+// [[list]] or [[constr]] before its items and [[end]] after them.
+namespace scriptdata
+
+priv const CHUNK: u64 = 64
+
+/// The head of constructor `index` with `fields` fields.
+pub fn constr(mut e: cbor.Encoder, index: u64, fields: u64) {
+    constr_tag(mut e, index)
+    list(mut e, fields)
+}
+
+/// The head of a list of `items` items.
+pub fn list(mut e: cbor.Encoder, items: u64) {
+    if items == 0 { e.array(0) } else { e.begin_array() }
+}
+
+/// The end of a list or constructor of `items` items.
+pub fn end(mut e: cbor.Encoder, items: u64) {
+    if items > 0 { e.end_indef() }
+}
+
+/// The head of a map of `pairs` key and value pairs. A map has no end.
+pub fn map(mut e: cbor.Encoder, pairs: u64) { e.map(pairs) }
+
+pub fn int(mut e: cbor.Encoder, value: i64) { e.i64(value) }
+
+pub fn uint(mut e: cbor.Encoder, value: u64) { e.u64(value) }
+
+pub fn bytes(mut e: cbor.Encoder, value: [u8]) {
+    if value.len() <= CHUNK {
+        e.bytes(value)
+        return
+    }
+    e.begin_bytes()
+    let at: u64 = 0
+    while at < value.len() {
+        let stop = std.num.min(at + CHUNK, value.len())
+        e.bytes(value[at..stop])
+        at = stop
+    }
+    e.end_indef()
+}
+
+/// `Bool`: constructor 0 is false, 1 is true.
+pub fn boolean(mut e: cbor.Encoder, value: bool) { constr(mut e, if value { 1 } else { 0 }, 0) }
+
+/// `()`.
+pub fn unit(mut e: cbor.Encoder) { constr(mut e, 0, 0) }
+
+/// `Nothing`.
+pub fn nothing(mut e: cbor.Encoder) { constr(mut e, 1, 0) }
+
+/// The head of `Just`: write the value, then `end(e, 1)`.
+pub fn just(mut e: cbor.Encoder) { constr(mut e, 0, 1) }
+
+// A container of [[data]] whose items are not all read.
+@derive(Copy)
+priv struct Frame {
+    // The items left to read, or `.None` until the break of an indefinite container.
+    left: Option<u64>
+    // A list or constructor with items: a break closes it in the canonical form.
+    open: bool
+    // The indefinite `[index, fields]` array of a tag 102 constructor, whose break follows.
+    wrapped: bool
+}
+
+/// Writes `item`, one Plutus data item that [[outputs.check_data]] accepts (a datum or a redeemer),
+/// in the canonical form: the bytes that the reference writes after it decodes them. It does not
+/// recurse.
+pub fn data(mut e: cbor.Encoder, item: [u8]) fails { cbor.Error } {
+    let d = decoder(item)?
+    let frames: Vec<Frame> = []
+    // The pair counts of the indefinite maps in the order of their heads, read on the first one.
+    let pairs: Vec<u64> = []
+    let maps: u64 = 0
+    loop {
+        let before = d
+        let at = d.at()
+        match d.next(item)? {
+            .Unsigned { value: number } => e.u64(number),
+            .Negative { value: number } => e.neg(number),
+            .Bytes { start, len } => bytes(mut e, item[start..start + len]),
+            .BytesIndef => {
+                d = before
+                let joined = d.bytes(item)?
+                bytes(mut e, joined)
+            },
+            .Array { len } => open_list(mut e, d, item, len, false, mut frames)?,
+            .Map { len } => {
+                let left: Option<u64> = match len {
+                    .Some(count) => {
+                        e.map(count)
+                        .Some(2 * count)
+                    },
+                    .None => {
+                        if pairs.is_empty() { pairs = map_pairs(item)? }
+                        e.map(pairs[maps])
+                        maps += 1
+                        .None
+                    },
+                }
+                frames.push(Frame { left, open: false, wrapped: false })
+            },
+            .Tag { tag } => {
+                if tag == 2 || tag == 3 {
+                    bignum(mut e, mut d, item, tag == 3)?
+                } else {
+                    open_constr(mut e, mut d, item, tag, at, mut frames)?
+                }
+            },
+            _ => fail wire.invalid(at),
+        }
+        // Close the complete containers, then count the next item of the innermost one.
+        loop {
+            if frames.is_empty() {
+                d.expect_end()?
+                return
+            }
+            let top = frames.len() - 1
+            let frame = frames[top]
+            match frame.left {
+                .Some(0) => {},
+                .Some(left) => {
+                    frames[top].left = .Some(left - 1)
+                    break
+                },
+                .None => {
+                    if !(d.peek_kind(item)? is .Break) { break }
+                    d.break_code(item)?
+                },
+            }
+            frames.truncate(top)
+            if frame.open { e.end_indef() }
+            if frame.wrapped { d.break_code(item)? }
+        }
+    }
+}
+
+priv fn constr_tag(mut e: cbor.Encoder, index: u64) {
+    if index < 7 {
+        e.tag(121 + index)
+    } else if index < 128 {
+        e.tag(1280 + index - 7)
+    } else {
+        e.tag(102)
+        e.array(2)
+        e.u64(index)
+    }
+}
+
+// Writes the head of the list whose array head of `len` items was just read, and keeps the array
+// open until its items are read.
+priv fn open_list(
+    mut e: cbor.Encoder, d: cbor.Decoder, item: [u8], len: Option<u64>, wrapped: bool,
+    mut frames: Vec<Frame>,
+) fails { cbor.Error } {
+    let some = match len {
+        .Some(count) => count > 0,
+        .None => !(d.peek_kind(item)? is .Break),
+    }
+    list(mut e, if some { 1 } else { 0 })
+    frames.push(Frame { left: len, open: some, wrapped })
+}
+
+// A constructor after its tag at `at`: tags 121 to 127 and 1280 to 1400 hold the fields, tag 102
+// holds `[index, fields]`.
+priv fn open_constr(
+    mut e: cbor.Encoder, mut d: cbor.Decoder, item: [u8], tag: u64, at: u64, mut frames: Vec<Frame>,
+) fails { cbor.Error } {
+    let wrapped = false
+    let index = if tag >= 121 && tag <= 127 {
+        tag - 121
+    } else if tag >= 1280 && tag <= 1400 {
+        tag - 1280 + 7
+    } else if tag == 102 {
+        let wrapper = d.array(item)?
+        if wrapper is .Some(count) && count != 2 { fail wire.invalid(at) }
+        wrapped = wrapper is .None
+        d.u64(item)?
+    } else {
+        fail wire.invalid(at)
+    }
+    let len = d.array(item)?
+    constr_tag(mut e, index)
+    open_list(mut e, d, item, len, wrapped, mut frames)?
+}
+
+// The byte string of a big integer: within 64 bits the reference writes it as a plain integer.
+priv fn bignum(mut e: cbor.Encoder, mut d: cbor.Decoder, item: [u8], negative: bool) fails { cbor.Error } {
+    let digits = d.bytes(item)?
+    let first: u64 = 0
+    while first < digits.len() && digits[first] == 0 { first += 1 }
+    if digits.len() - first <= 8 {
+        let magnitude: u64 = 0
+        for i in first..digits.len() { magnitude = (magnitude << 8) | digits[i].to_u64() }
+        if negative { e.neg(magnitude) } else { e.u64(magnitude) }
+        return
+    }
+    e.tag(if negative { 3 } else { 2 })
+    bytes(mut e, digits[first..digits.len()])
+}
+
+// A container that [[map_pairs]] reads.
+@derive(Copy)
+priv struct Level {
+    // The items of a definite container, `.None` of an indefinite one.
+    size: Option<u64>
+    // The position in the counts of an indefinite map.
+    slot: Option<u64>
+    // The items read.
+    items: u64
+}
+
+// The pair count of each indefinite map of `item`, in the order of their heads.
+priv fn map_pairs(item: [u8]) -> Vec<u64> fails { cbor.Error } {
+    let d = decoder(item)?
+    let counts: Vec<u64> = []
+    let open: Vec<Level> = []
+    loop {
+        let done = match d.next(item)? {
+            // The tagged item that follows is the item.
+            .Tag { .. } => false,
+            .Array { len } => {
+                open.push(Level { size: len, slot: .None, items: 0 })
+                false
+            },
+            .BytesIndef => {
+                open.push(Level { size: .None, slot: .None, items: 0 })
+                false
+            },
+            .Map { len } => {
+                let slot: Option<u64> = if len is .None {
+                    counts.push(0)
+                    .Some(counts.len() - 1)
+                } else {
+                    .None
+                }
+                let size: Option<u64> = if len is .Some(count) { .Some(2 * count) } else { .None }
+                open.push(Level { size, slot, items: 0 })
+                false
+            },
+            .Break => {
+                if open.is_empty() { fail wire.invalid(d.at()) }
+                let top = open.len() - 1
+                if open[top].slot is .Some(slot) {
+                    if open[top].items % 2 != 0 { fail wire.invalid(d.at()) }
+                    counts[slot] = open[top].items / 2
+                }
+                open.truncate(top)
+                true
+            },
+            _ => true,
+        }
+        // Count a complete item in its container, and close the definite containers that are full.
+        loop {
+            if open.is_empty() {
+                if done { return counts }
+                break
+            }
+            let top = open.len() - 1
+            if done { open[top].items += 1 }
+            if !(open[top].size is .Some(size) && size == open[top].items) { break }
+            open.truncate(top)
+            done = true
+        }
+    }
+}
+
+priv fn decoder(item: [u8]) -> cbor.Decoder fails { cbor.Error } {
+    // Every item takes at least one byte, so the length bounds the items.
+    cbor.Decoder.new(item, cbor.Options { max_bytes: item.len(), max_items: item.len() })?
+}

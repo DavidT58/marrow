@@ -1,6 +1,6 @@
 # Marrow implementation roadmap
 
-**Current work: M3–M5, ledger replay, relay and clients.** M0, M1 and the M2 follower checks passed on Linux x86-64. Marrow also runs between stock nodes in a private network. The results below apply to the stated histories and clients only. A milestone passes on evidence from a named revision, not on the number of completed tasks.
+**Current work: M4–M6, relay, clients and qualification.** M0–M2 and the fixed-history ledger checks passed on Linux x86-64. The results below apply to the stated histories and clients only. A milestone passes on evidence from a named revision, not on the number of completed tasks.
 
 The first release is a six-network relay. **No release gate has authorized a deployment.** Do not put the experimental node in a relay pool.
 
@@ -67,7 +67,9 @@ These are fixed points, not today's heads. The control for both Vector histories
 
 The Cardano mainnet comparison also matched at the Shelley, Allegra and Mary points. The Alonzo run processed 12,933,262 transactions. The [transition checks](tools/transitions) compare the state at the end of the first chunk in each era. They record changes that share a boundary. For Byron, the [reference reader](tools/state/byron.py) reads the stock node's ledger snapshot instead of using a Shelley query.
 
-The earlier preprod run through chunk count 3,187 included 2,253,170 script executions and 1,903 transactions that took the collateral path. The Vector mainnet run included 128,749 script executions. A correct output set alone does not prove the cost of each execution or all refusal rules.
+At the end of the first Conway chunk on preprod, Marrow and node 11.2.4 agreed on 1,491,634 outputs and all 16 groups of epoch data. Marrow processed 2,251,270 script executions and 1,903 transactions that took the collateral path. The Vector mainnet run included 128,749 script executions. A correct output set alone does not prove the cost of each execution or all refusal rules.
+
+The preprod result through 4,200 chunks is an in-memory ledger comparison. A separate import with the durable query index exceeded 32 GiB during a large vote. The release needs a successful persistent run and a restart, not just the in-memory result.
 
 The [Conway corpus](tools/conformance/ledger_rules.py) checks 375 block transaction decisions: 142 acceptances and 233 refusals. All decisions agree. Some transactions fail more than one rule. The [test](pkg/ledger/conformance_tests.blood) lists the cases where the first refusal differs. It excludes 30 witness cases and three decoding cases. It starts from the recorded state at each slot. It does not run an epoch boundary.
 

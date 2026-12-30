@@ -4,16 +4,20 @@ namespace ledgerindex
 // Entries that one scan of the store reads.
 priv const PAGE: u64 = 512
 
+priv fn check_era(db: store.Store, pin: store.Pin, era: localquery.Era) needs { store.Native } fails { Error } {
+    let meta = required(db, pin, [META])?
+    if meta.len() != 2 || meta[0] != FORMAT { fail .Corrupt { reason: "unknown index format" } }
+    if meta[1].to_u64() != era.index() { fail .Corrupt { reason: "the index holds another era" } }
+    if era == .Byron { fail .Unsupported }
+}
+
 /// Writes the result of `request` at the height that `pin` holds, in the form of its era and of
 /// the local version `version`: one item. On a failure `out` gets nothing. Height 0 has no
 /// records: use [[answer_genesis]] there.
 pub fn answer(
     db: store.Store, pin: store.Pin, request: acquire.LedgerRequest, version: localquery.Version, mut out: cbor.Encoder,
 ) needs { store.Native } fails { Error } {
-    let meta = required(db, pin, [META])?
-    if meta.len() != 2 || meta[0] != FORMAT { fail .Corrupt { reason: "unknown index format" } }
-    if meta[1].to_u64() != request.era.index() { fail .Corrupt { reason: "the index holds another era" } }
-    if request.era == .Byron { fail .Unsupported }
+    check_era(db, pin, request.era)?
     let result = cbor.Encoder.new()
     match request.query {
         .EpochNo => result.raw(required(db, pin, [EPOCH])?.view_of()),
@@ -31,11 +35,7 @@ pub fn answer(
             found.finish(mut result)
         },
         .UtxoByAddress { addresses } => {
-            let wanted = try { localanswers.Addresses.new(request.era, addresses.view_of())? } catch {
-                localanswers.Error.Era | localanswers.Error.Parameters | localanswers.Error.TooLarge =>
-                    fail .Ledger { reason: "no addresses in the queried era" },
-                _ => fail .Query { reason: "an address that the era does not read" },
-            }
+            let wanted = filter(request.era, addresses.view_of())?
             let found = utxos(request.era)?
             if !wanted.is_empty() { scan_outputs(db, pin, .Some(wanted), mut found)? }
             found.finish(mut result)
@@ -43,8 +43,24 @@ pub fn answer(
         .DelegationsAndRewards { credentials } => {
             localanswers.write_delegations(accounts(db, pin, credentials)?, mut result)
         },
-        .StakeDeposits { credentials } => localanswers.write_deposits(accounts(db, pin, credentials)?, mut result),
+        .StakeDeposits { credentials } => {
+            if all_deposits(credentials, version) {
+                let from: Vec<u8> = [ACCOUNT]
+                let limits = acquire.Limits {}
+                loop {
+                    let done = deposit_page(db, pin, mut from, mut result)?
+                    if result.len() > limits.max_result_bytes { fail .TooLarge }
+                    if done { break }
+                }
+            } else { localanswers.write_deposits(accounts(db, pin, credentials)?, mut result) }
+        },
         .Other => {
+            let tag = tag_of(request.raw)?
+            if chainanswers.handles(tag) { return chainanswers.answer(db, pin, request, version, mut out) catch { e => fail chain(move e) } }
+            if poolanswers.handles(tag) { return poolanswers.answer(db, pin, request, version, mut out) catch { e => fail pools(move e) } }
+            if govanswers.handles(tag) { return govanswers.answer(db, pin, request, version, mut out) catch { e => fail governance(move e) } }
+            if ratifyanswers.handles(tag) { return ratifyanswers.answer(db, pin, request, version, mut out) catch { e => fail ratification(move e) } }
+            if epochanswers.handles(tag) { return epochanswers.answer(db, pin, request, version, mut out) catch { e => fail reward(move e) } }
             if !whole_utxo(request.raw) { fail .Unsupported }
             let found = utxos(request.era)?
             scan_outputs(db, pin, .None, mut found)?
@@ -81,8 +97,25 @@ priv fn answer_state(
         .DelegationsAndRewards { credentials } => {
             localanswers.delegations_and_rewards(state.stake, credentials.view_of(), mut result)
         },
-        .StakeDeposits { credentials } => localanswers.stake_deposits(state.stake, credentials.view_of(), mut result),
+        .StakeDeposits { credentials } => {
+            if all_deposits(credentials, version) {
+                let list = Vec.new<acquire.Credential>()
+                for key in state.stake.credentials() {
+                    list.push(match key {
+                        .Script(hash) => acquire.Credential { hash, script: true },
+                        .Key(hash) => acquire.Credential { hash, script: false },
+                    })
+                }
+                localanswers.stake_deposits(state.stake, list.view_of(), mut result)
+            } else { localanswers.stake_deposits(state.stake, credentials.view_of(), mut result) }
+        },
         .Other => {
+            let tag = tag_of(request.raw)?
+            if chainanswers.handles(tag) { return chainanswers.answer_genesis(state, request, version, mut out) catch { e => fail chain(move e) } }
+            if poolanswers.handles(tag) { return poolanswers.answer_genesis(state, request, version, mut out) catch { e => fail pools(move e) } }
+            if govanswers.handles(tag) { return govanswers.answer_genesis(state, request, version, mut out) catch { e => fail governance(move e) } }
+            if ratifyanswers.handles(tag) { return ratifyanswers.answer_genesis(state, request, version, mut out) catch { e => fail ratification(move e) } }
+            if epochanswers.handles(tag) { return epochanswers.answer_genesis(state, request, version, mut out) catch { e => fail reward(move e) } }
             if !whole_utxo(request.raw) { fail .Unsupported }
             state_utxo(state, request, mut result)?
         },
@@ -150,24 +183,7 @@ priv fn scan_outputs(
     db: store.Store, pin: store.Pin, wanted: Option<localanswers.Addresses>, mut found: localanswers.Utxos,
 ) needs { store.Native } fails { Error } {
     let from: Vec<u8> = [OUTPUT]
-    loop {
-        let page = try { pin.scan(db, from.view_of(), PAGE)? } catch { e => fail .Store { error: e } }
-        for entry in page {
-            if entry.key.is_empty() || entry.key[0] != OUTPUT { return }
-            let input = output_input(entry.key.view_of())?
-            if wanted is .Some(addresses) {
-                if entry.value.len() < 2 { fail .Corrupt { reason: "a short output record" } }
-                let kept = try { addresses.matches(entry.value[0], entry.value[1..entry.value.len()])? } catch {
-                    _ => fail .Corrupt { reason: "a stored output does not decode" },
-                }
-                if !kept { continue }
-            }
-            add_output(mut found, input, entry.value)?
-        }
-        if page.len() < PAGE { return }
-        from = page[page.len() - 1].key.clone()
-        from.push(0)
-    }
+    while !read_page(db, pin, wanted, mut from, mut found, PAGE)? {}
 }
 
 priv fn output_input(key: [u8]) -> transaction.Input fails { Error } {

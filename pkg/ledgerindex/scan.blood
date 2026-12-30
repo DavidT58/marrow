@@ -1,0 +1,110 @@
+namespace ledgerindex
+
+/// A scan borrows nothing from the request. The session holds the same pin
+/// for all pages, even if the current chain changes during the answer.
+pub struct MapScan {
+    priv era: localquery.Era
+    priv wanted: Option<localanswers.Addresses>
+    priv from: Vec<u8>
+    // The deposit scan writes whole pages directly in credential order.
+    priv outputs: Option<localanswers.Utxos>
+}
+
+priv fn filter(era: localquery.Era, addresses: [[u8]]) -> localanswers.Addresses fails { Error } {
+    localanswers.Addresses.new(era, addresses) catch {
+        localanswers.Error.Era | localanswers.Error.Parameters | localanswers.Error.TooLarge =>
+            fail .Ledger { reason: "no addresses in the queried era" },
+        _ => fail .Query { reason: "an address that the era does not read" },
+    }
+}
+
+priv fn buffer(era: localquery.Era) -> localanswers.Utxos fails { Error } {
+    // Bound the working set, not the number of entries in the chain.
+    localanswers.Utxos.new(era, localanswers.Limits { max_entries: std.u64.MAX }) catch {
+        _ => fail .Ledger { reason: "no outputs in the queried era" },
+    }
+}
+
+/// Opens the queries whose work can grow with all outputs or accounts.
+pub fn map_scan(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest, version: localquery.Version)
+    -> Option<MapScan> needs { store.Native } fails { Error } {
+    if request.query is .StakeDeposits { credentials } && all_deposits(credentials, version) {
+        check_era(db, pin, request.era)?
+        return .Some(MapScan { era: request.era, wanted: .None, from: [ACCOUNT], outputs: .None })
+    }
+    let wanted: Option<localanswers.Addresses> = match request.query {
+        .UtxoByAddress { addresses } => .Some(filter(request.era, addresses.view_of())?),
+        .Other if whole_utxo(request.raw) => .None,
+        _ => return .None,
+    }
+    check_era(db, pin, request.era)?
+    .Some(MapScan { era: request.era, wanted, from: [OUTPUT], outputs: .Some(buffer(request.era)?) })
+}
+
+/// GetCBOR must send the length before the bytes. Its second pass uses this
+/// same pin and the already normalized set of addresses.
+pub fn MapScan.rewind(mut s: MapScan) fails { Error } {
+    if s.outputs.is_none() { s.from = [ACCOUNT]; return }
+    s.from = [OUTPUT]
+    s.outputs = .Some(buffer(s.era)?)
+}
+
+/// Appends part of the map, or nothing if there are no matches yet. True
+/// means the complete map, including the break when needed, has been written.
+pub fn MapScan.next(mut s: MapScan, db: store.Store, pin: store.Pin, mut out: cbor.Encoder) -> bool
+    needs { store.Native } fails { Error } {
+    let .Some(found) = s.outputs.take() else { return deposit_page(db, pin, mut s.from, mut out)? }
+    let end = read_page(db, pin, s.wanted, mut s.from, mut found, 128)?
+    found.drain(end, mut out)
+    s.outputs = .Some(move found)
+    end
+}
+
+priv fn read_page(db: store.Store, pin: store.Pin, wanted: Option<localanswers.Addresses>,
+    mut from: Vec<u8>, mut found: localanswers.Utxos, limit: u64) -> bool needs { store.Native } fails { Error } {
+    if wanted is .Some(empty) && empty.is_empty() { return true }
+    let page = pin.scan(db, from.view_of(), limit) catch { e => fail .Store { error: e } }
+    for entry in page {
+        if entry.key.is_empty() || entry.key[0] != OUTPUT { return true }
+        let input = output_input(entry.key.view_of())?
+        if wanted is .Some(addresses) {
+            if entry.value.len() < 2 { fail .Corrupt { reason: "a short output record" } }
+            let kept = addresses.matches(entry.value[0], entry.value[1..entry.value.len()]) catch {
+                _ => fail .Corrupt { reason: "a stored output does not decode" },
+            }
+            if !kept { continue }
+        }
+        add_output(mut found, input, entry.value)?
+    }
+    if page.len() < limit { return true }
+    from = std.mem.take(mut page[page.len() - 1].key)
+    from.push(0)
+    false
+}
+
+priv fn all_deposits(credentials: [acquire.Credential], version: localquery.Version) -> bool {
+    credentials.is_empty() && version.number() >= 21
+}
+
+priv fn deposit_page(db: store.Store, pin: store.Pin, mut from: Vec<u8>, mut out: cbor.Encoder) -> bool
+    needs { store.Native } fails { Error } {
+    let first = from.len() == 1
+    let page = pin.scan(db, from.view_of(), PAGE) catch { e => fail .Store { error: e } }
+    let entries = Vec.with_capacity<localanswers.Registered>(page.len())
+    for row in page {
+        let key = row.key
+        if key.is_empty() || key[0] != ACCOUNT { break }
+        if key.len() != 30 || key[1] > 1 { fail .Corrupt { reason: "a bad account key" } }
+        let hash: [u8; 28] = [0; 28]
+        let _ = std.slice.copy_bytes(mut hash, key.view_of()[2..])
+        let credential = acquire.Credential { script: key[1] == 0, hash }
+        entries.push(read_account(credential, row.value.view_of())?)
+    }
+    let done = entries.len() < PAGE
+    localanswers.deposit_page(entries.view_of(), first, done, mut out)
+    if !done {
+        from = std.mem.take(mut page[PAGE - 1].key)
+        from.push(0)
+    }
+    done
+}

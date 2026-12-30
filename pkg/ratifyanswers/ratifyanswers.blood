@@ -1,0 +1,166 @@
+// GetGovState (24), GetDRepStakeDistr (26), GetSPOStakeDistr (30), GetRatifyState (32) and
+// GetFuturePParams (33) as cardano-node 10.5.3 and 11.2.4 answer them (cardano-ledger
+// 8af7a3a915a28ddfb091948dadc90b5609376a07, `Api/State/Query.hs`). The distributions, the ratify
+// state and the pulsing snapshot are those that the last boundary's ratification left
+// ([[govstate.State.pulsed]]): votes, proposals and certificates of the epoch do not change them.
+// The proposals, committee, constitution and parameters of GetGovState are those of the ledger.
+namespace ratifyanswers
+
+pub enum Error {
+    Store { error: store.Error }
+    Corrupt { reason: str }
+    Ledger { reason: str }
+    Query { reason: str }
+    TooLarge
+    Unsupported
+}
+
+pub fn Error.describe(e: Error) -> str {
+    match e {
+        .Store { error } => error.describe(),
+        .Corrupt { reason } => "ratification records are corrupt: $reason",
+        .Ledger { reason } => "ratification records: $reason",
+        .Query { reason } => "malformed ledger query: $reason",
+        .TooLarge => "the answer passes its limit",
+        .Unsupported => "unsupported ledger query",
+    }
+}
+
+priv const PAGE: u64 = 512
+// The largest result that `acquire.Server.answer` sends.
+priv const MAX_ANSWER: u64 = 16_777_216
+
+/// Whether tag `tag` of an era query is one of this package's.
+pub fn handles(tag: u64) -> bool { tag == 24 || tag == 26 || tag == 30 || tag == 32 || tag == 33 }
+
+/// Appends the records that the block which `s` applied last changes: call it right after that
+/// block. The first block writes every record. Before Conway there are none.
+pub fn writes(s: ledger.State, change: ledger.Change, mut out: Vec<store.Write>) fails { Error } {
+    if !conway(s) { return }
+    let first = s.height == 1
+    if first || change.epoch_changed() {
+        for record in move boundary_records(s)? {
+            let (key, value) = move record
+            out.push(.Put { key, value })
+        }
+    } else if change.parameters_changed() {
+        // The future parameters become definite at the point of no return of the epoch.
+        out.push(.Put { key: [FUTURE], value: future_record(s)? })
+    }
+    if first {
+        for p in s.gov.proposals() { out.push(.Put { key: live_key(p.id), value: item(p)? }) }
+        return
+    }
+    let actions = change.governance_actions()
+    for id in actions {
+        if s.gov.proposal(id) is .Some(p) {
+            out.push(.Put { key: live_key(id), value: item(p)? })
+        } else {
+            out.push(.Delete { key: live_key(id) })
+        }
+    }
+    if !actions.is_empty() && !change.epoch_changed() {
+        out.push(.Put { key: [LIVE], value: order_record(s.gov.proposals()) })
+    }
+}
+
+/// Checks every record of the store against `s`, at its tip: none is missing, changed or extra.
+pub fn verify(db: store.Store, s: ledger.State) needs { store.Native } fails { Error } {
+    let expected: Vec<(Vec<u8>, Vec<u8>)> = []
+    if s.height > 0 && conway(s) { expected = every_record(s)? }
+    let from: Vec<u8> = [META]
+    let at: u64 = 0
+    loop {
+        let page = try { db.state_scan(from.view_of(), PAGE)? } catch { error => fail Error.Store { error } }
+        for entry in page {
+            if entry.key.is_empty() || entry.key[0] >= END {
+                if at != expected.len() { fail .Corrupt { reason: "a record is missing" } }
+                return
+            }
+            if at == expected.len() || entry.key != expected[at].0 || entry.value != expected[at].1 {
+                fail .Corrupt { reason: "a record differs from the ledger" }
+            }
+            at += 1
+        }
+        if page.len() < PAGE { break }
+        from = page[page.len() - 1].key.clone()
+        from.push(0)
+    }
+    if at != expected.len() { fail .Corrupt { reason: "a record is missing" } }
+}
+
+/// Writes the result of the Conway query `request` at the height that `pin` holds: one item. On a
+/// failure `out` gets nothing. Height 0 has no records: use [[answer_genesis]] there. The forms are
+/// the same in each local version that Conway has.
+pub fn answer(
+    db: store.Store, pin: store.Pin, request: acquire.LedgerRequest, version: localquery.Version, mut out: cbor.Encoder,
+) needs { store.Native } fails { Error } {
+    let _ = version
+    if request.era != .Conway { fail .Unsupported }
+    let query = parse(request.raw)?
+    let loaded = load(db, pin, query)?
+    let result = cbor.Encoder.new()
+    respond(query, loaded.view_of(), mut result)?
+    out.raw(result.view_of())
+}
+
+/// The result of `request` from `s` itself, a ledger that has applied no block.
+pub fn answer_genesis(
+    s: ledger.State, request: acquire.LedgerRequest, version: localquery.Version, mut out: cbor.Encoder,
+) fails { Error } {
+    let _ = version
+    if request.era != .Conway || !conway(s) { fail .Unsupported }
+    if s.height != 0 { fail .Ledger { reason: "the ledger is not at the origin" } }
+    let query = parse(request.raw)?
+    let all = every_record(s)?
+    let result = cbor.Encoder.new()
+    respond(query, all.view_of(), mut result)?
+    out.raw(result.view_of())
+}
+
+/// The `ConwayGovState` of the Conway ledger `s`, the result of GetGovState, which
+/// DebugNewEpochState also holds: one item.
+pub fn write_gov_state(s: ledger.State, mut out: cbor.Encoder) fails { Error } {
+    if !conway(s) { fail .Unsupported }
+    let all = every_record(s)?
+    let result = cbor.Encoder.new()
+    respond(.GovState, all.view_of(), mut result)?
+    out.raw(result.view_of())
+}
+
+priv fn conway(s: ledger.State) -> bool { localquery.Era.from_index(s.time.current_era()) == .Some(.Conway) }
+
+// The records that `query` reads, at the pinned height.
+priv fn load(db: store.Store, pin: store.Pin, query: Query) -> Vec<(Vec<u8>, Vec<u8>)>
+    needs { store.Native } fails { Error } {
+    let key: u8 = match query {
+        .GovState => return scan(db, pin)?,
+        .DrepDistribution { .. } => DREP_DISTRIBUTION,
+        .PoolDistribution { .. } => POOL_DISTRIBUTION,
+        .RatifyState => RATIFY,
+        .FuturePParams => FUTURE,
+    }
+    let wanted: Vec<u8> = [key]
+    let found = try { pin.get(db, wanted.view_of())? } catch { error => fail Error.Store { error } }
+    let .Some(value) = found else { fail .Corrupt { reason: "a record is missing at the pinned height" } }
+    [(wanted, value)]
+}
+
+// Every record at the pinned height.
+priv fn scan(db: store.Store, pin: store.Pin) -> Vec<(Vec<u8>, Vec<u8>)> needs { store.Native } fails { Error } {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    let size: u64 = 0
+    let from: Vec<u8> = [META]
+    loop {
+        let page = try { pin.scan(db, from.view_of(), PAGE)? } catch { error => fail Error.Store { error } }
+        for entry in page {
+            if entry.key.is_empty() || entry.key[0] >= END { return out }
+            size += entry.value.len()
+            if size > MAX_ANSWER { fail .TooLarge }
+            out.push((entry.key.clone(), entry.value.clone()))
+        }
+        if page.len() < PAGE { return out }
+        from = page[page.len() - 1].key.clone()
+        from.push(0)
+    }
+}

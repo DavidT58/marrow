@@ -2,7 +2,7 @@
 """A stake pool from registration to retirement in Marrow's APIs, against the stock ledger and
 chain, on a private network.
 
-    api_pools.py --marrow PATH [--mode run|serve] [--slot SECONDS] [--keep DIR]
+    api_pools.py --marrow PATH [--cancel-retirement] [--mode run|serve] [--slot SECONDS] [--keep DIR]
 
 api_epoch.py's network: vote_cycle.py's genesis, keys and transactions on cardano-node 11.2.4,
 with epochs of 150 slots and a pool deposit of 500 ADA; Marrow follows the reference node, and
@@ -20,6 +20,15 @@ Epochs:
   5  the boundary removes pool4 and its delegations and returns the deposit
   6  the histories of the epochs around the retirement
 
+--cancel-retirement gives pool4 another life from epoch 4 on:
+  4  pool4 registers again, which cancels the retirement; the certificate takes effect in epoch 5
+  5  the boundary keeps pool4, its delegations and its deposit
+  6  pool4 announces its retirement again, in epoch 7
+  7  the boundary removes pool4 and its delegations and returns the deposit, once
+  8  the histories
+It also compares the certificate routes of pool4's transactions, with the effective epochs that
+db-sync gives them.
+
 At one point of each epoch, where the chain rests:
 - vote_cycle.py compares the ledger state, rewards and deposits of both nodes byte for byte, and
   cardano-cli's ledger-state, pool-state, stake-snapshot and stake-distribution give the same
@@ -34,7 +43,8 @@ At one point of each epoch, where the chain rests:
   retired pool is gone. The saturation uses the maximum supply of this chain, not backend-ryo's
   mainnet constant of 45e15. Every answer also fits the pinned openapi schema.
 
-The effective epochs of the certificates are checks of the stock side alone.
+The effective epochs of the certificates are checks of the stock side alone, but for those
+certificate routes.
 
 stdout: one short JSON report. It names pools, accounts and transactions, so two runs of one
 release give the same report, but for the chain's slots, hashes and times. Exit status: 0 all
@@ -81,10 +91,23 @@ MAGIC, EPOCH_SLOTS, ADA = vote_cycle.MAGIC, vote_cycle.EPOCH_SLOTS, clients_flow
 POOL, GENESIS = "pool4", ("pool1", "pool2", "pool3")
 DEPOSIT = 500 * ADA  # of a pool; the CLI's genesis takes none
 RETIRES = 5  # the epoch from which the retirement announced in epoch 3 counts
+RETIRES_AGAIN = 7  # --cancel-retirement: that of the retirement announced in epoch 6
 FUNDS = {"owner": 400_000 * ADA, "alice": 300_000 * ADA, "bob": 200_000 * ADA}
 ACCOUNTS = (*FUNDS, "payout")  # payout: pool4's reward account, never delegated
-STAGES = ("setup", "registered", "updated", "retiring", "retiring-next", "retired", "after")
-# pool4's two registration certificates: the CLI's flags, the path of its metadata URL on the
+# pool4 at each stage: the certificates that the ledger holds as current and future, the retiring
+# epoch, the delegators, and the active stake: an amount; or the accounts of the set snapshot, as
+# their rewards are part of the stake; or None, not checked.
+LIFE = {
+    "setup": (None, None, None, set(), 0),
+    "registered": ("register", None, None, {"owner", "alice"}, 0),
+    "updated": ("register", "update", None, {"owner", "alice", "bob"}, 0),
+    "retiring": ("update", None, RETIRES, {"owner", "bob"}, FUNDS["owner"] + FUNDS["alice"]),
+    "retiring-next": ("update", None, RETIRES, {"owner", "bob"}, sum(FUNDS.values())),
+    "retired": (None, None, None, set(), FUNDS["owner"] + FUNDS["bob"]),
+    "after": (None, None, None, set(), None),
+}
+STAGES = tuple(LIFE)
+# pool4's registration certificates: the CLI's flags, the path of its metadata URL on the
 # loopback anchor server (the CLI fetches it to check the hash), and the relays that they give,
 # as (ipv4, ipv6, dns, dns_srv, port) of Blockfrost; an SRV name has port 0 there.
 CERTIFICATES = {
@@ -103,6 +126,11 @@ CERTIFICATES = {
                   "--pool-relay-ipv4", "192.0.2.20", "--pool-relay-port", 3002),
         "relays": [(None, None, None, "_relays._tcp.pool4.invalid", 0),
                    ("192.0.2.20", None, None, None, 3002)]},
+    "renew": {  # of --cancel-retirement
+        "pledge": 150_000 * ADA, "cost": 450 * ADA, "margin": "0.04", "owners": ("owner",),
+        "metadata": "pool4-c.json",
+        "flags": ("--single-host-pool-relay", "relay-c.invalid", "--pool-relay-port", 3003),
+        "relays": [(None, None, "relay-c.invalid", None, 3003)]},
 }
 RELAY_FIELDS = ("ipv4", "ipv6", "dns", "dns_srv", "port")
 RATIOS = ("live_size", "live_saturation", "active_size", "margin_cost")  # floats
@@ -145,6 +173,11 @@ def relay(entry):
 def planned_relays(stage):
     return [dict(zip(RELAY_FIELDS, (ipv4, address6(ipv6), dns, srv, port)))
             for ipv4, ipv6, dns, srv, port in CERTIFICATES[stage]["relays"]]
+
+
+def stake_address(key):
+    """The testnet stake address of a key hash."""
+    return chain.bech32("stake_test", bytes([0xe0]) + bytes.fromhex(key))
 
 
 def certificates(blocks):
@@ -191,6 +224,12 @@ def first_difference(want, got, path="$"):
 
 class Pools(api_epoch.ApiEpoch):
     """api_epoch.py's network and APIs, with the life of pool4 instead of governance."""
+
+    life = LIFE
+    certificate_epochs = {1: "register", 2: "update"}  # the epoch of a registration: its name
+    retirement_epochs = {3: RETIRES}  # the epoch of a retirement certificate: the epoch it names
+    refunded_from = RETIRES  # the epoch from which the deposit is in the reward account
+    not_covered = NOT_COVERED
 
     def __init__(self, options, run, stock, release, executable, contract):
         super().__init__(options, run, stock, release, executable, contract)
@@ -284,17 +323,24 @@ class Pools(api_epoch.ApiEpoch):
             self.pool_certificate("update"), self.stake_delegation("bob", POOL)],
             signers=[POOL, "owner", "alice", "bob"])
 
+    def retirement_certificate(self, epoch):
+        return self.certificate(
+            f"{POOL}-retire-{epoch}", "stake-pool", "deregistration-certificate",
+            "--cold-verification-key-file", self.vkey(POOL), "--epoch", epoch)
+
     def retire(self):
-        retirement = self.certificate(
-            f"{POOL}-retire", "stake-pool", "deregistration-certificate",
-            "--cold-verification-key-file", self.vkey(POOL), "--epoch", RETIRES)
-        self.transact("retire", certificates=[self.stake_delegation("alice", "pool2"), retirement],
+        self.transact("retire", certificates=[self.stake_delegation("alice", "pool2"),
+                                              self.retirement_certificate(RETIRES)],
                       signers=[POOL, "alice"])
 
+    def actions(self):
+        """The transaction of each stage; a stage without one only waits."""
+        return {"setup": self.setup, "registered": self.register, "updated": self.update,
+                "retiring": self.retire}
+
     def drive(self):
-        actions = {"setup": self.setup, "registered": self.register, "updated": self.update,
-                   "retiring": self.retire}
-        for epoch, stage in enumerate(STAGES):
+        actions = self.actions()
+        for epoch, stage in enumerate(self.life):
             self.enter(epoch)
             if stage in actions:
                 actions[stage]()
@@ -329,7 +375,7 @@ class Pools(api_epoch.ApiEpoch):
             self.planned(stage, view)
             self.compare_ogmios(stage, {"slot": slot, "id": block.hex()})
             self.compare_blockfrost(stage, view)
-            if stage == STAGES[-1]:
+            if stage == next(reversed(self.life)):
                 self.compare_chain_sync(stage, block.hex())
 
     def planned(self, stage, view):
@@ -339,17 +385,7 @@ class Pools(api_epoch.ApiEpoch):
         entry = self.document["pools"].get(pool)
         held = {name for name, (_, key) in self.accounts.items()
                 if view["delegations"].get(key) == pool}
-        # (current certificate, future certificate, retiring epoch, delegators, active stake)
-        current, future, retiring, delegators, active = {
-            "setup": (None, None, None, set(), 0),
-            "registered": ("register", None, None, {"owner", "alice"}, 0),
-            "updated": ("register", "update", None, {"owner", "alice", "bob"}, 0),
-            "retiring": ("update", None, RETIRES, {"owner", "bob"},
-                         FUNDS["owner"] + FUNDS["alice"]),
-            "retiring-next": ("update", None, RETIRES, {"owner", "bob"}, sum(FUNDS.values())),
-            "retired": (None, None, None, set(), FUNDS["owner"] + FUNDS["bob"]),
-            "after": (None, None, None, set(), None),
-        }[stage]
+        current, future, retiring, delegators, active = self.life[stage]
         if current is None:
             self.expect(f"{stage}: the ledger has no pool4", entry is None, entry)
         else:
@@ -362,15 +398,21 @@ class Pools(api_epoch.ApiEpoch):
                     "retiring": retiring, "deposit": DEPOSIT}
             self.expect(f"{stage}: the ledger's pool4", state == want, first_difference(want, state))
         self.expect(f"{stage}: the delegators of pool4", held == delegators, sorted(held))
-        if active is not None:
+        if isinstance(active, set):
+            stakers = {name for name, (_, key) in self.accounts.items()
+                       if snapshot_rows(self.document, "set").get(key, (0, None))[1] == pool}
+            self.expect(f"{stage}: the stakers of pool4 in the set snapshot", stakers == active,
+                        sorted(stakers))
+        elif active is not None:
             stake = self.document["snapshots"]["set"]["pools"].get(pool, {}).get("stake", 0)
             self.expect(f"{stage}: the active stake of pool4", stake == active, stake)
         refund = view["rewards"][self.accounts["payout"][1]]
-        self.expect(f"{stage}: the deposit is in the reward account from epoch {RETIRES}",
-                    refund == (DEPOSIT if view["epoch"] >= RETIRES else 0), refund)
+        self.expect(f"{stage}: the deposit is in the reward account from epoch "
+                    f"{self.refunded_from}",
+                    refund == (DEPOSIT if view["epoch"] >= self.refunded_from else 0), refund)
         if stage == "setup":
             return
-        stage_of = "register" if stage == "registered" else "update"
+        stage_of = [name for at, name in self.certificate_epochs.items() if at <= view["epoch"]][-1]
         found = self.own_certificates(certificates(view["blocks"]))
         latest = [c for c in found if c["certificate"]["type"] == "stakePoolRegistration"][-1]
         params, want = latest["certificate"]["stakePool"], CERTIFICATES[stage_of]
@@ -388,8 +430,8 @@ class Pools(api_epoch.ApiEpoch):
                     first_difference(planned, got))
         ends = [c["certificate"]["stakePool"]["retirementEpoch"] for c in found
                 if c["certificate"]["type"] == "stakePoolRetirement"]
-        self.expect(f"{stage}: the retirement certificate of pool4",
-                    ends == ([RETIRES] if view["epoch"] >= 3 else []), ends)
+        sent = [named for at, named in self.retirement_epochs.items() if at <= view["epoch"]]
+        self.expect(f"{stage}: the retirement certificate of pool4", ends == sent, ends)
 
     def ledger_params(self, stage):
         """pool4's parameters of a certificate as epoch.py's document writes them."""
@@ -572,7 +614,10 @@ class Pools(api_epoch.ApiEpoch):
         own = self.own_certificates(found)
         registrations = [c for c in own if c["certificate"]["type"] == "stakePoolRegistration"]
         retirements = [c for c in own if c["certificate"]["type"] == "stakePoolRetirement"]
-        ends = retirements[-1]["certificate"]["stakePool"]["retirementEpoch"] if retirements else None
+        # A later registration cancels a retirement that is ahead.
+        last = own[-1]["certificate"] if own else None
+        ends = (last["stakePool"]["retirementEpoch"]
+                if last and last["type"] == "stakePoolRetirement" else None)
         retired = ends is not None and ends <= epoch
         active = [self.pool_id(name) for name in GENESIS] + (
             [mine] if registrations and not retired else [])
@@ -630,8 +675,7 @@ class Pools(api_epoch.ApiEpoch):
                                        if delegations.get(key) == pool)),
                 "margin_cost": ratio(params["margin"]), "fixed_cost": str(params["cost"]),
                 "reward_account": params["reward"],
-                "owners": sorted(chain.bech32("stake_test", bytes([0xe0]) + bytes.fromhex(key))
-                                 for key in params["owners"])}
+                "owners": sorted(map(stake_address, params["owners"]))}
 
         def read_detail(body):
             return {**body, "owners": sorted(body["owners"]),
@@ -804,6 +848,73 @@ class Pools(api_epoch.ApiEpoch):
         return asked
 
 
+class CancelRetirement(Pools):
+    """pool4 registers again before its retirement, which cancels it, and retires later."""
+
+    life = {
+        **{stage: LIFE[stage] for stage in STAGES[:4]},
+        "canceled": ("update", "renew", None, {"owner", "bob"}, sum(FUNDS.values())),
+        "kept": ("renew", None, None, {"owner", "bob"}, FUNDS["owner"] + FUNDS["bob"]),
+        "retiring-again": ("renew", None, RETIRES_AGAIN, {"owner", "bob"}, {"owner", "bob"}),
+        "retired": (None, None, None, set(), {"owner", "bob"}),
+        "after": (None, None, None, set(), None),
+    }
+    certificate_epochs = {**Pools.certificate_epochs, 4: "renew"}
+    retirement_epochs = {**Pools.retirement_epochs, 6: RETIRES_AGAIN}
+    refunded_from = RETIRES_AGAIN
+    not_covered = [line.replace("a re-registration that cancels a retirement, ", "")
+                   for line in NOT_COVERED]
+
+    def renew(self):
+        self.transact("renew", certificates=[self.pool_certificate("renew")],
+                      signers=[POOL, "owner"])
+
+    def retire_again(self):
+        self.transact("retire-again", certificates=[self.retirement_certificate(RETIRES_AGAIN)],
+                      signers=[POOL])
+
+    def actions(self):
+        return {**super().actions(), "canceled": self.renew, "retiring-again": self.retire_again}
+
+    def expected_routes(self, view):
+        """Also the certificate routes of pool4's transactions: the history of its parameters,
+        metadata anchors, relays and retirements."""
+        asked = super().expected_routes(view)
+        mine, registered = self.pool_id(POOL), False
+        fields = ("cert_index", "pool_id", "vrf_key", "pledge", "fixed_cost", "reward_account",
+                  "active_epoch")
+
+        def read_updates(body):
+            return [{**{key: row[key] for key in fields},
+                     "margin_cost": ratio(row["margin_cost"]), "owners": sorted(row["owners"]),
+                     "metadata": {key: row["metadata"][key] for key in ("url", "hash")},
+                     "relays": [{**entry, "ipv6": address6(entry["ipv6"])}
+                                for entry in row["relays"]]} for row in body]
+
+        for item in self.own_certificates(certificates(view["blocks"])):
+            certificate = item["certificate"]
+            params = certificate["stakePool"]
+            if certificate["type"] == "stakePoolRetirement":
+                asked.append(api_switch.Question(f"/txs/{item['tx']}/pool_retires", [
+                    {"cert_index": item["index"], "pool_id": mine,
+                     "retiring_epoch": params["retirementEpoch"]}], lambda body: body))
+                continue
+            # As db-sync: a new pool takes effect two epochs later, one that the ledger holds
+            # three.
+            active, registered = item["epoch"] + (3 if registered else 2), True
+            asked.append(api_switch.Question(f"/txs/{item['tx']}/pool_updates", [{
+                "cert_index": item["index"], "pool_id": mine,
+                "vrf_key": params["vrfVerificationKeyHash"],
+                "pledge": str(params["pledge"]["ada"]["lovelace"]),
+                "fixed_cost": str(params["cost"]["ada"]["lovelace"]),
+                "reward_account": params["rewardAccount"], "active_epoch": active,
+                "margin_cost": ratio(Fraction(params["margin"])),
+                "owners": sorted(map(stake_address, params["owners"])),
+                "metadata": {key: params["metadata"][key] for key in ("url", "hash")},
+                "relays": [relay(entry) for entry in params["relays"]]}], read_updates))
+        return asked
+
+
 def summary(lab, status, header, extra):
     """The report: what each stage compared, and where the first field differed."""
     stages = []
@@ -824,7 +935,7 @@ def summary(lab, status, header, extra):
         "scenario": {"checks": len(lab.expected),
                      "failed": [name for name, ok in lab.expected.items() if not ok]},
         "unavailable": lab.unavailable, "target_warnings": lab.warnings(), **extra,
-        "not_covered": NOT_COVERED}
+        "not_covered": lab.not_covered}
 
 
 def inside(options, run):
@@ -836,13 +947,15 @@ def inside(options, run):
     libc.prctl(47, 4, 0, 0, 0)  # no ambient capabilities for the nodes and the CLI
     os.umask(0o077)  # the node refuses keys that others can read
     stock, release, _ = genesis11.pinned_inputs()
-    lab = Pools(options, run, stock, release, *api_epoch.stock_inputs(fetch=False))
+    scenario = CancelRetirement if options.cancel_retirement else Pools
+    lab = scenario(options, run, stock, release, *api_epoch.stock_inputs(fetch=False))
     binary = options.marrow / "bin/marrow" if options.marrow.is_dir() else options.marrow
     header = {"node": f"cardano-node {vote_cycle.RELEASE}", "ogmios": ogmios7.VERSION,
               "blockfrost_openapi": contracts.load_pins()["sources"]["blockfrost"]["version"],
               "marrow_sha256": reference.sha256(binary), "mode": options.mode,
               "magic": MAGIC, "epoch_slots": EPOCH_SLOTS, "slot_seconds": options.slot,
-              "isolation": forkproof.isolation()}
+              "isolation": forkproof.isolation(),
+              **({"cancel_retirement": True} if options.cancel_retirement else {})}
     extra, status = {}, 125
     try:
         lab.execute()
@@ -883,6 +996,8 @@ def parse_args(argv):
                         help="slot length in seconds (default 0.2: epochs of 30 s)")
     parser.add_argument("--keep", type=Path, help="copy launch files, logs, dumps and the report "
                         "to DIR (never keys)")
+    parser.add_argument("--cancel-retirement", action="store_true",
+                        help="a re-registration cancels pool4's retirement; it retires later")
     options = parser.parse_args(argv)
     options.marrow = options.marrow.resolve()
     return options

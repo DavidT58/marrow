@@ -1,0 +1,227 @@
+// GetDRepDelegations (tag 39), `queryDRepDelegations` of cardano-ledger
+// 8af7a3a915a28ddfb091948dadc90b5609376a07. A nonempty set of credential DReps reads the
+// registered DReps and their delegator sets, also empty ones. The empty set, or a set with a
+// predefined DRep, reads the delegation of each account: only the DReps that an account names
+// appear.
+namespace govanswers
+
+priv const DELEGATIONS: u64 = 39
+
+// The delegators that one pass over the account records keeps until it can write them.
+priv const HELD: u64 = 262_144
+
+/// A GetDRepDelegations that reads each account's delegation, one page of one pin for each call
+/// of [[DelegationScan.next]]. The first pass counts the accounts of each DRep; each later pass
+/// writes the next DReps in the ledger's order. It holds at most `held` credentials at once.
+pub struct DelegationScan {
+    // Empty: every DRep.
+    priv wanted: std.BTreeSet<certificates.DRep>
+    priv held: u64
+    priv stage: Stage
+    // Where the next page of the stage starts.
+    priv from: Vec<u8>
+    priv counts: std.BTreeMap<certificates.DRep, u64>
+    // The counts in order, after the first pass.
+    priv found: Vec<(certificates.DRep, u64)>
+    // The pass writes the accounts of found[first] as it reads them and keeps those of
+    // found[first + 1..end] in `sets`.
+    priv first: u64
+    priv end: u64
+    priv sets: Vec<Vec<address.Credential>>
+}
+
+@derive(Copy)
+priv enum Stage {
+    Count
+    // Reads the accounts of one credential kind: the ledger's sets have script hashes first.
+    Gather { kind: u8 }
+    // Writes `sets`, from account `at` of set `set`.
+    Write { set: u64, at: u64 }
+}
+
+/// The scan of a GetDRepDelegations that reads each account's delegation: `.None` for any other
+/// query, also for a set of credential DReps only, which [[answer]] takes from the registered
+/// DReps. It is for a pin above the origin.
+pub fn delegation_scan(request: acquire.LedgerRequest) -> Option<DelegationScan> fails { Error } {
+    if request.era != .Conway || !is_delegations(request.raw) { return .None }
+    let .DrepDelegations { dreps } = parse(request.raw)? else { return .None }
+    if !by_accounts(dreps) { return .None }
+    .Some(DelegationScan {
+        wanted: move dreps, held: HELD, stage: .Count, from: [DELEGATEE], counts: std.BTreeMap.new(),
+        found: [], first: 0, end: 0, sets: [],
+    })
+}
+
+/// Appends the next part of the result map, or nothing. True when the map is complete. Give the
+/// same `pin` to each call.
+pub fn DelegationScan.next(mut s: DelegationScan, db: store.Store, pin: store.Pin, mut out: cbor.Encoder) -> bool
+    needs { store.Native } fails { Error }
+{
+    match s.stage {
+        .Count => s.count(db, pin, mut out)?,
+        .Gather { kind } => s.gather(db, pin, kind, mut out)?,
+        .Write { set, at } => s.write(set, at, mut out),
+    }
+}
+
+/// Starts the answer again: GetCBOR must send its length before its bytes.
+pub fn DelegationScan.rewind(mut s: DelegationScan) {
+    s.stage = .Count
+    s.from = [DELEGATEE]
+    s.counts.clear()
+}
+
+priv fn DelegationScan.count(mut s: DelegationScan, db: store.Store, pin: store.Pin, mut out: cbor.Encoder) -> bool
+    needs { store.Native } fails { Error }
+{
+    let (page, done) = delegations(db, pin, [DELEGATEE], mut s.from)?
+    for (_, drep) in page {
+        if !wants(s.wanted, drep) { continue }
+        let before = s.counts.get_cloned(drep).unwrap_or(0)
+        s.counts.insert(drep, before + 1)
+    }
+    if !done { return false }
+    s.found = s.counts.entries_cloned()
+    s.first = 0
+    open_map(s.found.len(), mut out)
+    s.pass(mut out)
+}
+
+// Starts the pass for found[first], or closes the map: true then.
+priv fn DelegationScan.pass(mut s: DelegationScan, mut out: cbor.Encoder) -> bool {
+    if s.first == s.found.len() {
+        close(s.found.len(), mut out)
+        return true
+    }
+    let (drep, count) = s.found[s.first]
+    open_delegators(drep, count, mut out)
+    s.sets = []
+    s.end = s.first + 1
+    let kept: u64 = 0
+    while s.end < s.found.len() && kept + s.found[s.end].1 <= s.held {
+        kept += s.found[s.end].1
+        s.sets.push(Vec.with_capacity(s.found[s.end].1))
+        s.end += 1
+    }
+    s.from = [DELEGATEE, SCRIPT]
+    s.stage = .Gather { kind: SCRIPT }
+    false
+}
+
+priv fn DelegationScan.gather(
+    mut s: DelegationScan, db: store.Store, pin: store.Pin, kind: u8, mut out: cbor.Encoder,
+) -> bool needs { store.Native } fails { Error } {
+    let (page, done) = delegations(db, pin, [DELEGATEE, kind], mut s.from)?
+    let (written, count) = s.found[s.first]
+    for (credential, drep) in page {
+        if drep == written {
+            write_credential(credential, mut out)
+        } else if position(s.found.view_of()[s.first + 1..s.end], drep) is .Some(i) {
+            s.sets[i].push(credential)
+        }
+    }
+    if !done { return false }
+    if kind == SCRIPT {
+        s.from = [DELEGATEE, KEY]
+        s.stage = .Gather { kind: KEY }
+    } else {
+        close(count, mut out)
+        s.stage = .Write { set: 0, at: 0 }
+    }
+    false
+}
+
+// Writes up to a page of the kept accounts, then starts the next pass.
+priv fn DelegationScan.write(mut s: DelegationScan, set: u64, at: u64, mut out: cbor.Encoder) -> bool {
+    let i = set
+    let from = at
+    let room = PAGE
+    while i < s.sets.len() && room > 0 {
+        let count = s.sets[i].len()
+        if from == 0 { open_delegators(s.found[s.first + 1 + i].0, count, mut out) }
+        let until = std.num.min(count, from + room)
+        for k in from..until { write_credential(s.sets[i][k], mut out) }
+        room -= until - from
+        from = until
+        if from == count {
+            close(count, mut out)
+            i += 1
+            from = 0
+        }
+    }
+    if i < s.sets.len() {
+        s.stage = .Write { set: i, at: from }
+        return false
+    }
+    s.first = s.end
+    s.pass(mut out)
+}
+
+// The key of a map entry and the start of its set of `count` delegators.
+priv fn open_delegators(drep: certificates.DRep, count: u64, mut out: cbor.Encoder) {
+    write_drep(drep, mut out)
+    out.tag(SET_TAG)
+    open_list(count, mut out)
+}
+
+// The account delegations of one page whose keys start with `prefix`, from `from` on, which
+// becomes the start of the next page. True when no record with the prefix is left.
+priv fn delegations(db: store.Store, pin: store.Pin, prefix: [u8], mut from: Vec<u8>)
+    -> (Vec<(address.Credential, certificates.DRep)>, bool) needs { store.Native } fails { Error }
+{
+    let page = pin.scan(db, from.view_of(), PAGE) catch { error => fail Error.Store { error } }
+    let out = Vec.with_capacity<(address.Credential, certificates.DRep)>(page.len())
+    for row in page {
+        if !std.bytes.starts_with(row.key.view_of(), prefix) { return (out, true) }
+        out.push(delegation(row.key.view_of(), row.value.view_of())?)
+    }
+    if page.len() < PAGE { return (out, true) }
+    from = std.mem.take(mut page[page.len() - 1].key)
+    from.push(0)
+    (out, false)
+}
+
+// A record `DELEGATEE, kind, hash` with the DRep of the account.
+priv fn delegation(key: [u8], value: [u8]) -> (address.Credential, certificates.DRep) fails { Error } {
+    if key.len() != 30 || key[1] > SCRIPT { fail .Corrupt { reason: "bad delegation record" } }
+    let hash: [u8; 28] = [0; 28]
+    let _ = std.slice.copy_bytes(mut hash, key[2..])
+    let credential: address.Credential = if key[1] == KEY { .Key { hash } } else { .Script { hash } }
+    (credential, delegated(value)?)
+}
+
+// The DRep of a delegation record.
+priv fn delegated(value: [u8]) -> certificates.DRep fails { Error } {
+    try { drep_of(value)? } catch { cbor.Error { .. } => fail .Corrupt { reason: "bad delegation record" } }
+}
+
+// The position of `drep` in `found`, which is in DRep order.
+priv fn position(found: [(certificates.DRep, u64)], drep: certificates.DRep) -> Option<u64> {
+    (try std.slice.binary_search_by(found, { entry => std.Ord.cmp(entry.0, drep) })).ok()
+}
+
+priv fn is_delegations(raw: [u8]) -> bool {
+    try {
+        let d = cbor.Decoder.standard(raw)?
+        let _ = d.array(raw)?
+        d.u64(raw)? == DELEGATIONS
+    } catch {
+        cbor.Error { .. } => false,
+    }
+}
+
+// Whether a query of `dreps` reads the delegation of each account.
+priv fn by_accounts(dreps: std.BTreeSet<certificates.DRep>) -> bool {
+    dreps.is_empty() || dreps.contains(.AlwaysAbstain) || dreps.contains(.AlwaysNoConfidence)
+}
+
+priv fn wants(dreps: std.BTreeSet<certificates.DRep>, drep: certificates.DRep) -> bool {
+    dreps.is_empty() || dreps.contains(drep)
+}
+
+priv fn credential_drep(c: address.Credential) -> certificates.DRep {
+    match c {
+        .Key { hash } => .Key { hash },
+        .Script { hash } => .Script { hash },
+    }
+}

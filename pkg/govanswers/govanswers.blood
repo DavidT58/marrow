@@ -1,7 +1,8 @@
 // The records of the Conway governance queries, written with each block that changes them, and the
 // answers that `acquire.Server.answer` sends from them at a pinned height. The answers are those of
 // cardano-node 10.5.3 (cardano-ledger-api `Query.hs`): tag 31 reads the proposals of the last epoch
-// boundary's snapshot, the others the ledger as the block left it.
+// boundary's snapshot, the others the ledger as the block left it. Tag 39 is that of node 11.2.4
+// (see delegations.blood).
 namespace govanswers
 
 pub enum Error {
@@ -21,10 +22,16 @@ priv const DELEGATEE: u8 = 0x93
 priv const PROPOSALS: u8 = 0x94
 priv const END: u8 = 0x98
 
+// The kinds of the credential in a delegation record.
+priv const KEY: u8 = 0
+priv const SCRIPT: u8 = 1
+
 priv const PAGE: u64 = 512
 
 /// Whether tag `tag` of an era query is one of this package's.
-pub fn handles(tag: u64) -> bool { tag == 23 || tag == 25 || tag == 27 || tag == 28 || tag == 31 }
+pub fn handles(tag: u64) -> bool {
+    tag == 23 || tag == 25 || tag == 27 || tag == 28 || tag == 31 || tag == DELEGATIONS
+}
 
 /// Appends the records that the block which `s` applied last changes: call it right after that
 /// block. The first block writes every record. Before Conway there are none.
@@ -84,13 +91,26 @@ pub fn verify(db: store.Store, s: ledger.State) needs { store.Native } fails { E
 /// Writes the result of the Conway query `request` at the height that `pin` holds: one item. On a
 /// failure `out` gets nothing. Height 0 has no records: use [[answer_genesis]] there. The forms are
 /// the same in each local version that Conway has.
+///
+/// A GetDRepDelegations of each account's delegation fails [[Error.TooLarge]] when its result
+/// passes `acquire.Limits.max_result_bytes`. [[delegation_scan]] writes it in pages without that
+/// bound.
 pub fn answer(
     db: store.Store, pin: store.Pin, request: acquire.LedgerRequest, version: localquery.Version, mut out: cbor.Encoder,
 ) needs { store.Native } fails { Error } {
     let _ = version
     if request.era != .Conway { fail .Unsupported }
-    let query = parse(request.raw)?
     let result = cbor.Encoder.new()
+    if move delegation_scan(request)? is .Some(scan) {
+        let limits = acquire.Limits {}
+        let done = false
+        while !done {
+            done = scan.next(db, pin, mut result)?
+            if result.len() > limits.max_result_bytes { fail .TooLarge }
+        }
+        return out.raw(result.view_of())
+    }
+    let query = parse(request.raw)?
     match query {
         .Delegatees { credentials } => {
             let found: Vec<(address.Credential, Vec<u8>)> = []
@@ -100,7 +120,7 @@ pub fn answer(
             write_delegatees(found.view_of(), mut result)
         },
         .Constitution => respond(query, required(db, pin, CONSTITUTION)?.view_of(), mut result)?,
-        .Dreps { .. } => respond(query, required(db, pin, DREPS)?.view_of(), mut result)?,
+        .Dreps { .. } | .DrepDelegations { .. } => respond(query, required(db, pin, DREPS)?.view_of(), mut result)?,
         .Committee { .. } => respond(query, required(db, pin, COMMITTEE)?.view_of(), mut result)?,
         .Proposals { .. } => respond(query, required(db, pin, PROPOSALS)?.view_of(), mut result)?,
     }
@@ -128,6 +148,7 @@ pub fn answer_genesis(
         .Dreps { .. } => respond(query, dreps_record(s).view_of(), mut result)?,
         .Committee { .. } => respond(query, committee_record(s)?.view_of(), mut result)?,
         .Proposals { .. } => respond(query, proposals_record(s)?.view_of(), mut result)?,
+        .DrepDelegations { dreps } => write_delegations(state_delegations(s.stake, s.voters, dreps), mut result),
     }
     out.raw(result.view_of())
 }
@@ -154,8 +175,8 @@ priv fn required(db: store.Store, pin: store.Pin, key: u8) -> Vec<u8> needs { st
 
 priv fn delegatee_key(credential: address.Credential) -> Vec<u8> {
     let (kind, hash): (u8, [u8; 28]) = match credential {
-        .Key { hash } => (0, hash),
-        .Script { hash } => (1, hash),
+        .Key { hash } => (KEY, hash),
+        .Script { hash } => (SCRIPT, hash),
     }
     let key: Vec<u8> = [DELEGATEE, kind]
     key.push_bytes(hash)
@@ -166,14 +187,7 @@ priv fn delegatee_key(credential: address.Credential) -> Vec<u8> {
 pub fn pool_vote(db: store.Store, pin: store.Pin, reward: address.Credential)
     -> govstate.DefaultVote needs { store.Native } fails { Error } {
     let .Some(value) = stored(db, pin, delegatee_key(reward))? else { return .No }
-    try {
-        let d = cbor.Decoder.standard(value)?
-        let drep = certificates.read_drep(mut d, value)?
-        d.expect_end()?
-        govstate.vote_of(.Some(drep))
-    } catch {
-        cbor.Error { .. } => fail .Corrupt { reason: "bad delegation record" },
-    }
+    govstate.vote_of(.Some(delegated(value.view_of())?))
 }
 
 priv fn delegatee(s: ledger.State, credential: address.Credential) -> Option<Vec<u8>> {
@@ -189,6 +203,38 @@ priv fn write_delegatees(found: [(address.Credential, Vec<u8>)], mut out: cbor.E
     for i in 0..found.len() {
         write_credential(found[i].0, mut out)
         out.raw(found[i].1.view_of())
+    }
+    close(found.len(), mut out)
+}
+
+// The DReps and delegators of a GetDRepDelegations of `dreps` from a ledger state itself.
+priv fn state_delegations(accounts: staking.State, voting: voters.State, dreps: std.BTreeSet<certificates.DRep>)
+    -> std.BTreeMap<certificates.DRep, Vec<address.Credential>>
+{
+    let found = std.BTreeMap.new<certificates.DRep, Vec<address.Credential>>()
+    if by_accounts(dreps) {
+        for credential in accounts.credentials() {
+            let .Some(account) = accounts.account(credential) else { continue }
+            let .Some(drep) = account.drep else { continue }
+            if !wants(dreps, drep) { continue }
+            let delegators = found.remove(drep).unwrap_or([])
+            delegators.push(credential)
+            found.insert(drep, delegators)
+        }
+    } else {
+        for (credential, _) in voting.dreps() {
+            let drep = credential_drep(credential)
+            if dreps.contains(drep) { found.insert(drep, accounts.drep_delegators(credential)) }
+        }
+    }
+    found
+}
+
+priv fn write_delegations(found: std.BTreeMap<certificates.DRep, Vec<address.Credential>>, mut out: cbor.Encoder) {
+    open_map(found.len(), mut out)
+    found.for_each { drep, delegators =>
+        write_drep(drep, mut out)
+        write_credential_set(delegators.view_of(), mut out)
     }
     close(found.len(), mut out)
 }

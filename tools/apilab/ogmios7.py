@@ -8,9 +8,13 @@
 The lab uses only loopback. Both sides read the same point. The stock node has an immutable
 prefix, so acquire the tip, not an older point. With --database DIR, use a copy of a closed
 Marrow ledger at that point instead of syncing. No submission and no server-side file dump.
+On a large chain, --tail-chunks N selects request inputs from the last N complete chunks
+and the two first points. Both nodes still serve the full prefix. Use a Shelley or later
+suffix with a transaction and a surviving output. This is not a UTxO census.
 """
 import argparse
-from collections import Counter
+from collections import Counter, deque
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -79,6 +83,31 @@ def compare(probe, reference, target):
     return result
 
 
+def probe_inputs(immutable, chunks, profile, config, era, tail):
+    import chain
+    if tail is None or tail == chunks:
+        return chain.read(immutable, chunks, profile, config, era)
+    if not 0 < tail < chunks:
+        raise SystemExit(f'--tail-chunks must be between 1 and {chunks}')
+    inputs = chain.Inputs(profile, era)
+    inputs.genesis(config, profile['genesis'])
+    # Outputs that predate the suffix may no longer exist. Only select recent
+    # outputs and apply every subsequent spend, including collateral.
+    inputs.unspent.clear()
+    inputs.points.extend(point for point, _, _ in islice(chain.indexed_blocks(immutable, 0), 2))
+    recent = deque(maxlen=6)
+    for chunk in range(chunks - tail, chunks):
+        for point, data, _ in chain.indexed_blocks(immutable, chunk):
+            recent.append(point)
+            if data[1] < 2:
+                raise SystemExit('--tail-chunks requires a suffix after Byron')
+            inputs.shelley_block(data, data[1], (2, len(data)))
+    if len(inputs.points) != 2 or len(recent) != 6 or not inputs.transaction or not inputs.unspent:
+        raise SystemExit('not enough points, transactions or unspent outputs for --tail-chunks')
+    inputs.points.extend(recent)
+    return inputs
+
+
 def exercise(args, executable, work):
     import builtin_api as api
     import check
@@ -109,8 +138,8 @@ def exercise(args, executable, work):
                '--host-addr', '127.0.0.1', '--port', str(api.relay.RELAY_PORT), '--topology', topology,
                '--socket-path', sock, '--ogmios-port', str(api.OGMIOS_PORT)]
     with api.relay.running(command, work, 'marrow', signal.SIGTERM, env=env) as proc:
-        inputs = check.chain.read(Path(os.environ['REFERENCE_IMMUTABLE']), info['chunks'], profile,
-                                  config.parent, tip['era'])
+        inputs = probe_inputs(Path(os.environ['REFERENCE_IMMUTABLE']), info['chunks'], profile,
+                              config.parent, tip['era'], args.tail_chunks)
         # 6.15 and 7 have the same query names. Use the shared probe inputs, but always run v7.
         probes = check.ogmios_probes('6.15.0', inputs, tip)
         if args.whole:
@@ -134,6 +163,7 @@ def exercise(args, executable, work):
     totals = Counter(case['verdict'] for case in results)
     report = {'network': name, 'stock': info['node'], 'point': tip, 'ogmios': VERSION,
               'archive_sha256': ARCHIVE[1], 'marrow_sha256': reference.sha256(args.marrow),
+              'chunks': info['chunks'], 'input_chunks': args.tail_chunks or info['chunks'],
               'totals': totals, 'probes': results}
     with args.out.open('x') as stream:
         json.dump(report, stream, indent=2)
@@ -150,6 +180,7 @@ def main():
     parser.add_argument('--out', type=Path)
     parser.add_argument('--timeout', type=int, default=1800)
     parser.add_argument('--whole', action='store_true', help='compare every output; for small UTxO sets only')
+    parser.add_argument('--tail-chunks', type=int, help='select UTxO and transaction inputs from a suffix')
     args = parser.parse_args()
     root = Path(os.environ.get('MARROW_CACHE', Path.home() / '.cache/marrow/m0'))
     sys.path[:0] = [str(ROOT / 'tests'), str(ROOT / 'tools/clients'), str(ROOT / 'tools/reference')]

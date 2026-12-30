@@ -1,0 +1,168 @@
+namespace api
+
+priv enum Outcome {
+    Json { value: str }
+    Reply { reply: apitypes.Reply }
+    Started
+    Wait { reason: Wait }
+}
+
+priv fn json(status: u16, move body: str) -> apitypes.Reply {
+    apitypes.Reply { status, content_type: ogrpc.MEDIA_TYPE, body }
+}
+
+priv fn failure(payload: Payload, e: apitypes.Error) -> apitypes.Reply {
+    match payload {
+        .Rpc { call } => json(400, ogrpc.refuse(call, e)),
+        .Rest { .. } => if e is .NotReady {
+            bfroute.refusal(503, "The index has not reached the selected tip.")
+        } else { bfroute.failure(e) },
+    }
+}
+
+priv fn probe(network: ognetwork.Network, mut stats: apistats.Stats, now: Now, tip: wire.Tip,
+    updated: Option<u64>, time: eras.Timeline, path: str) -> apitypes.Reply
+    needs { std.sys.Fs } fails { apitypes.Error } {
+    let m = stats.sample(now.mono_ms * 1_000_000)?
+    let h = ognetwork.Health {
+        started_unix_ms: now.start_ms, now_unix_ms: now.unix_ms, tip, tip_updated_unix_ms: updated,
+        // Only the recovered writer turns these listeners. A relay at origin
+        // is connected to the ledger, but is not yet synchronized.
+        connected: true,
+        metrics: ognetwork.Metrics {
+            max_resident_kb: m.max_resident_kb, resident_kb: m.resident_kb, cpu_ns: m.cpu_ns,
+            active_connections: m.active_connections, total_connections: m.total_connections,
+            total_messages: m.total_messages, total_unrouted: m.total_unrouted,
+            session_mean_ms: m.session_mean_ms, session_min_ms: m.session_min_ms.to_f64(), session_max_ms: m.session_max_ms.to_f64(),
+        },
+    }
+    if path == "/health" { network.health(time, h)? } else { network.prometheus(time, h)? }
+}
+
+priv fn receive(mut s: Server, mut io: apisocket.Server, move request: apitypes.Request,
+    now: Now, tip: wire.Tip, time: eras.Timeline) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let id = request.id
+    let websocket = request.websocket
+    let cost = REQUEST_OVERHEAD + request.body.len() + 2 * request.target.len() + request.content_type.len()
+    if request.endpoint == .Blockfrost {
+        let route = bfroute.parse(request) catch { e => { io.respond(id, bfroute.failure(e)); return } }
+        let job = Job { cost, payload: .Rest { request, route } }
+        if !s.clients.enqueue(id, false, move job) { io.respond(id, bfroute.refusal(429, "Request queue full.")) }
+        return
+    }
+    if !websocket {
+        let cut = std.text.find(request.target, "?") ?? request.target.len()
+        let path: view str = request.target[..cut]
+        if path == "/metrics" || path == "/health" {
+            if request.method != "GET" { io.respond(id, apitypes.Reply { status: 406, body: "" }); return }
+            let .Some(network) = s.network else { io.respond(id, apitypes.Reply { status: 503, body: "" }); return }
+            let reply = probe(network, mut s.stats, now, tip, s.updated, time, path) catch {
+                e => json(500, ogrpc.failure("null", e)),
+            }
+            io.respond(id, move reply)
+            return
+        }
+        if path != "/" { io.respond(id, apitypes.Reply { status: 404, body: "" }); return }
+        if request.method != "POST" { io.respond(id, apitypes.Reply { status: 406, body: "" }); return }
+    } else { s.stats.message() }
+    let bytes = request.body.view_of()
+    let call = ogrpc.parse(bytes) catch {
+        e => {
+            if websocket { s.stats.unrouted() }
+            io.respond(id, json(400, ogrpc.failure(ogrpc.mirrored_id(bytes), e)))
+            return
+        },
+    }
+    if cost > MAX_HELD - s.clients.held {
+        io.respond(id, json(400, ogrpc.refuse(call, .NotReady)))
+        return
+    }
+    let _ = s.clients.enqueue(id, websocket, Job { cost, payload: .Rpc { call } })
+}
+
+priv fn protocol(mut c: Client, mut window: stream.ChainWindow, call: apitypes.Call, db: store.Store,
+    mut pool: mempool.Pool, epoch_slots: u64, network: u8) -> Outcome
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    if call.method == "findIntersection" {
+        return .Json { value: c.chain.find_intersection(mut window, db, call.params)? }
+    }
+    if call.method == "nextBlock" {
+        return match c.chain.next_block(mut window, db)? {
+            .Await => .Wait { reason: .Chain { tip: db.tip() } },
+            .Backward { result } => .Json { value: result },
+            .Forward { render } => {
+                let raw = render.block.view_of()
+                let transactions = ogtx.block(raw, epoch_slots, network)?
+                let block = ogblock.render(raw, epoch_slots, transactions)?
+                .Json { value: ogchain.forward_result(render.tip, block) }
+            },
+        }
+    }
+    let answer = apipool.ogmios(mut c.monitor, mut pool, call.method, call.params)?
+    match move answer {
+        .Some(.Wait) => .Wait { reason: .Mempool { revision: pool.revision() } },
+        .Some(.Result { json: value }) => .Json { value },
+        .Some(.Transaction { kind, cbor }) => {
+            let value = ogtx.render(kind, cbor.view_of(), network)?
+            .Json { value: "{\"transaction\":$value}" }
+        },
+        .None => fail .Invalid { reason: "unknown mempool method" },
+    }
+}
+
+// A submission always takes the current tip, never an acquired historical
+// view. No transaction is tried while the pool is revalidating its base.
+priv fn transaction(payload: Payload, mut db: store.Store, mut live: ledger.State, mut pool: mempool.Pool,
+    node: rejection.Release) -> Outcome needs { headers.Native, plutus.Native, store.Native }
+    fails { apitypes.Error, admit.Error, headers.NativeFault } {
+    if pool.backlog() > 0 { return wait_for_pool(pool) }
+    let height = db.height()
+    let pin = db.pin(height) catch {
+        store.Error.SnapshotLimit => fail apitypes.Error.NotReady,
+        e => fail apitypes.Error.Internal { reason: e.describe() },
+    }
+    defer db.unpin(move pin)
+    match payload {
+        .Rpc { call } => {
+            let answer = apitx.ogmios(call.method, call.params, db, pin, mut live, mut pool, node) catch {
+                apitypes.Error.NotReady => return wait_for_pool(pool),
+                _ => ?,
+            }
+            let .Some(value) = move answer else { fail apitypes.Error.Invalid { reason: "unknown transaction method" } }
+            .Json { value }
+        },
+        .Rest { request, route } => {
+            let answer = apitx.blockfrost(request.method, route.path, route.query, request.content_type,
+                request.body.view_of(), db, pin, mut live, mut pool, node) catch {
+                apitypes.Error.NotReady => return wait_for_pool(pool),
+                _ => ?,
+            }
+            let .Some(reply) = move answer else { fail apitypes.Error.Missing }
+            .Reply { reply }
+        },
+    }
+}
+
+priv fn wait_for_pool(pool: mempool.Pool) -> Outcome {
+    .Wait { reason: .Admission { revision: pool.revision(), backlog: pool.backlog() } }
+}
+
+priv fn execute(mut s: Server, i: u64, k: u64, payload: Payload, now: Now, mut db: store.Store,
+    history: chainstore.History, mut live: ledger.State, time: eras.Timeline, mut pool: mempool.Pool,
+    node: rejection.Release, launch: genesis.Launch, profile: profiles.Profile) -> Outcome
+    needs { headers.Native, plutus.Native, store.Native } fails { apitypes.Error, admit.Error, headers.NativeFault } {
+    let id = s.clients.list[i].id
+    if payload is .Rest { route, .. } && route.action == .Read {
+        let body = s.bf.read(route, mut db, live, time, mut pool, launch.parameters, now.unix_ms)?
+        return .Reply { reply: bfroute.ok(move body) }
+    }
+    if k == TX { return transaction(payload, mut db, mut live, mut pool, node)? }
+    let .Rpc { call } = payload else { fail apitypes.Error.Missing }
+    if k == LEDGER {
+        let .Some(network) = s.network else { fail apitypes.Error.NotReady }
+        return ledger_answer(mut s.reader, mut s.views, id, s.clients.list[i].websocket, call,
+            mut db, live, history, time, network, launch, profile, s.seed, now.mono_ms)?
+    }
+    protocol(mut s.clients.list[i], mut s.window, call, db, mut pool, launch.parameters.byron.per_epoch,
+        if launch.parameters.network_id == .Mainnet { 1 } else { 0 })?
+}

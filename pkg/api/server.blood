@@ -1,0 +1,167 @@
+namespace api
+
+// These are additional to the slots reserved for node-to-client. Each
+// WebSocket holds at most one acquisition. Allow one working pin and one
+// streamed read in addition to the retained views.
+pub fn slots(settings: operator.Settings) -> u64 {
+    if settings.ogmios.is_some() { 130 } else if settings.blockfrost.is_some() { 1 } else { 0 }
+}
+
+priv const SLICE_NS: u64 = 2_000_000
+priv const PER_TURN: u64 = 64
+
+@derive(Copy)
+priv struct Now { mono_ms: u64, unix_ms: u64, start_ms: u64 }
+
+pub struct Progress {
+    pub busy: bool = false
+    pub clients: bool = false
+    pub indexed: Option<u64> = .None
+    pub current: Option<bool> = .None
+    pub warning: Option<str> = .None
+}
+
+pub linear struct Server {
+    priv io: Option<apisocket.Server>
+    priv bf: apibf.Service
+    priv network: Option<ognetwork.Network>
+    priv clients: Clients = Clients {}
+    priv views: ogview.Sessions
+    priv reader: Reader
+    priv window: stream.ChainWindow = stream.ChainWindow.new()
+    priv follow: bool = false
+    priv stats: apistats.Stats = apistats.Stats.new()
+    priv last: Option<wire.Tip> = .None
+    priv updated: Option<u64> = .None
+    priv expire_ms: u64 = 0
+    priv started: u64
+    priv seed: [u8; 16]
+}
+
+pub fn open(settings: operator.Settings, identity: store.Identity, launch: genesis.Launch, profile: profiles.Profile,
+    version: str, started_ms: u64, seed: [u8; 16]) -> Server
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, store.Native } fails { std.sys.IoError, apitypes.Error } {
+    let network: Option<ognetwork.Network> = if settings.ogmios.is_some() {
+        .Some(ognetwork.Network.new(launch, profile, version)?)
+    } else { .None }
+    let bf = apibf.open(settings.blockfrost.is_some(), settings.database_path, identity, launch, version)?
+    errdefer bf.close()
+    let io: Option<apisocket.Server> = if slots(settings) > 0 {
+        .Some(apisocket.Server.open(settings.ogmios, settings.blockfrost)?)
+    } else { .None }
+    Server { io, bf, network, views: ogview.Sessions.new(), reader: Reader.new(), started: started_ms, seed }
+}
+
+priv fn close_socket(move io: Option<apisocket.Server>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if move io is .Some(open) { open.close() }
+}
+
+pub fn Server.close(move s: Server, mut db: store.Store, mut pool: mempool.Pool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, store.Native } {
+    let Server { io, bf, clients, views, reader, .. } = move s
+    reader.close(mut views, mut db)
+    for client in mut clients.list {
+        views.close(client.id, mut db)
+        client.monitor.close(mut pool)
+    }
+    close_socket(move io)
+    bf.close()
+}
+
+/// A disabled server opens no reactor or index. The caller runs this after
+/// publishing a branch, before pending transactions can tick the ledger.
+pub fn Server.turn(mut s: Server, mut db: store.Store, history: chainstore.History, mut live: ledger.State,
+    time: eras.Timeline, mut pool: mempool.Pool, node: rejection.Release, launch: genesis.Launch,
+    profile: profiles.Profile, mono_ms: u64, unix_ms: u64) -> Progress
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, headers.Native, plutus.Native, store.Native }
+    fails { std.sys.IoError, admit.Error, headers.NativeFault } {
+    let .Some(io) = s.io.take() else { return Progress {} }
+    let now = Now { mono_ms, unix_ms, start_ms: s.started }
+    errdefer io.close()
+    let result = serve(mut s, mut io, mut db, history, mut live, time, mut pool, node, launch, profile, now)?
+    close_socket(std.mem.replace(mut s.io, .Some(io)))
+    result
+}
+
+priv fn serve(mut s: Server, mut io: apisocket.Server, mut db: store.Store, history: chainstore.History,
+    mut live: ledger.State, time: eras.Timeline, mut pool: mempool.Pool, node: rejection.Release,
+    launch: genesis.Launch, profile: profiles.Profile, now: Now) -> Progress
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, headers.Native, plutus.Native, store.Native }
+    fails { std.sys.IoError, admit.Error, headers.NativeFault } {
+    let progress = Progress {}
+    let tip = db.tip()
+    if s.last != .Some(tip) {
+        s.last = .Some(tip)
+        s.updated = if tip.point is .At { .. } { .Some(now.unix_ms) } else { .None }
+        if s.follow {
+            let _ = s.window.sync(db) catch { _ => fail admit.Error { reason: "cannot refresh the API chain window" } }
+        }
+    }
+    io.turn(now.mono_ms)?
+    while io.upgraded() is .Some(id) { s.stats.started(id, now.mono_ms * 1_000_000) }
+    while io.closed() is .Some(id) {
+        if s.reader.id == .Some(id) { s.reader.clear(mut s.views, mut db, now.mono_ms) }
+        s.views.close(id, mut db)
+        s.clients.drop(id, mut pool)
+        s.stats.ended(id, now.mono_ms * 1_000_000)
+    }
+    if now.mono_ms >= s.expire_ms {
+        s.views.expire(mut db, now.mono_ms)
+        s.expire_ms = now.mono_ms + 1_000
+    }
+    progress.busy = s.bf.advance(db, history, live, launch, profile, s.seed) catch {
+        e => {
+            progress.warning = .Some("Blockfrost history stopped: $e")
+            false
+        },
+    }
+    if io.port(.Blockfrost).is_some() {
+        let indexed = s.bf.indexed()
+        progress.current = .Some(indexed == .Some(tip))
+        if indexed is .Some(at) && at.point is .At { slot, .. } { progress.indexed = .Some(slot) }
+    }
+    if s.reader.id.is_some() {
+        let f = launch.parameters.active_slots_coeff
+        let ratio = updates.Ratio { num: f.numerator, den: f.denominator }
+        if s.reader.more(mut s.views, mut db, mut io, ratio, now.mono_ms, mut progress.warning) { progress.busy = true }
+    }
+    let deadline = std.perf.now_ns() + SLICE_NS
+    for count in 0..PER_TURN {
+        if count > 0 && std.perf.now_ns() >= deadline { progress.busy = true; break }
+        let input = io.next()
+        let received = input.is_some()
+        if move input is .Some(request) { receive(mut s, mut io, move request, now, tip, time) }
+        if s.clients.scheduled(io, tip, pool, s.reader.id) is .Some((i, k)) {
+            if k == CHAIN { s.follow = true }
+            let .Some(job) = s.clients.list[i].lines[k].take_job() else { break }
+            let id = s.clients.list[i].id
+            let outcome = execute(mut s, i, k, job.payload, now, mut db, history, mut live, time, mut pool, node,
+                launch, profile) catch {
+                admit.Error { reason } => fail admit.Error { reason },
+                headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+                e => {
+                    if s.clients.list[i].websocket && e is .Invalid { .. } { s.stats.unrouted() }
+                    if e is .Internal { reason } { progress.warning = .Some("API request failed: $reason") }
+                    Outcome.Reply { reply: failure(job.payload, e) }
+                },
+            }
+            match move outcome {
+                .Wait { reason } => {
+                    s.clients.list[i].lines[k].wait = move reason
+                    s.clients.list[i].lines[k].first = .Some(move job)
+                    continue
+                },
+                .Json { value } => {
+                    if job.payload is .Rpc { call } { io.respond(id, json(200, ogrpc.success(call, value))) }
+                },
+                .Reply { reply } => io.respond(id, move reply),
+                .Started => { progress.busy = true },
+            }
+            s.clients.complete(i, k, job.cost, mut pool)
+        } else if !received { break }
+        if count + 1 == PER_TURN { progress.busy = true }
+    }
+    if io.busy() { progress.busy = true }
+    progress.clients = io.has_clients()
+    progress
+}

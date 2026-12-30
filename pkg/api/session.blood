@@ -1,0 +1,129 @@
+namespace api
+
+// A waiting nextBlock or acquireMempool must not block a request on the
+// other protocols of this WebSocket. Order within each protocol is FIFO.
+priv const CHAIN: u64 = 0
+priv const POOL: u64 = 1
+priv const LEDGER: u64 = 2
+priv const TX: u64 = 3
+priv const LANES: u64 = 4
+priv const MAX_HELD: u64 = 33_554_432
+priv const REQUEST_OVERHEAD: u64 = 384
+
+priv enum Payload {
+    Rpc { call: apitypes.Call }
+    Rest { request: apitypes.Request, route: bfroute.Route }
+}
+
+priv struct Job {
+    cost: u64
+    payload: Payload
+}
+
+priv fn lane(payload: Payload) -> u64 {
+    let .Rpc { call } = payload else { return TX }
+    match call.method {
+        "findIntersection" | "nextBlock" => CHAIN,
+        "acquireMempool" | "hasTransaction" | "nextTransaction" | "sizeOfMempool" | "releaseMempool" => POOL,
+        "submitTransaction" | "evaluateTransaction" => TX,
+        _ => LEDGER,
+    }
+}
+
+@derive(Copy)
+priv enum Wait {
+    Ready
+    Chain { tip: wire.Tip }
+    Mempool { revision: mempool.Revision }
+    Reader
+    Admission { revision: mempool.Revision, backlog: u64 }
+}
+
+struct Line {
+    queue: std.VecDeque<Job> = std.VecDeque.new()
+    first: Option<Job> = .None
+    wait: Wait = .Ready
+}
+
+priv struct Client {
+    id: u64
+    websocket: bool
+    chain: ogchain.Cursor = ogchain.Cursor.new()
+    monitor: apipool.Cursor = apipool.Cursor.new()
+    held: u64 = 0
+    lines: [Line; 4] = [Line {}, Line {}, Line {}, Line {}]
+    next: u64 = 0
+}
+
+struct Clients {
+    list: Vec<Client> = []
+    held: u64 = 0
+    next: u64 = 0
+}
+
+fn Clients.enqueue(mut c: Clients, id: u64, websocket: bool, move job: Job) -> bool {
+    if job.cost > MAX_HELD - c.held { return false }
+    let i = if c.list.find_index({ client => client.id == id }) is .Some(at) { at } else {
+        c.list.push(Client { id, websocket })
+        c.list.len() - 1
+    }
+    let k = lane(job.payload)
+    c.held += job.cost
+    c.list[i].held += job.cost
+    c.list[i].websocket = websocket
+    c.list[i].lines[k].queue.push_back(move job)
+    true
+}
+
+fn Clients.drop(mut c: Clients, id: u64, mut pool: mempool.Pool) {
+    let .Some(i) = c.list.find_index({ client => client.id == id }) else { return }
+    let .Some(client) = (try c.list.swap_remove(i)).ok() else { return }
+    c.held -= client.held
+    client.monitor.close(mut pool)
+}
+
+priv fn Line.ready(line: Line, tip: wire.Tip, pool: mempool.Pool, reader_free: bool) -> bool {
+    if line.first.is_none() && line.queue.is_empty() { return false }
+    match line.wait {
+        .Ready => true,
+        .Chain { tip: old } => tip != old,
+        .Mempool { revision } => revision != pool.revision(),
+        .Reader => reader_free,
+        .Admission { revision, backlog } => revision != pool.revision() || backlog != pool.backlog(),
+    }
+}
+
+fn Clients.scheduled(mut c: Clients, io: apisocket.Server, tip: wire.Tip, pool: mempool.Pool,
+    reading: Option<u64>) -> Option<(u64, u64)> {
+    let n = c.list.len()
+    if c.held == 0 { return .None }
+    for offset in 0..n {
+        let i = (c.next + offset) % n
+        // A fragmented WebSocket reply occupies this connection until its
+        // last frame. Do not collect other full responses behind it.
+        if c.list[i].held == 0 || reading == .Some(c.list[i].id) || !io.may_send(c.list[i].id) { continue }
+        for step in 0..LANES {
+            let k = (c.list[i].next + step) % LANES
+            if !c.list[i].lines[k].ready(tip, pool, reading.is_none()) { continue }
+            c.next = i + 1
+            c.list[i].next = k + 1
+            return .Some((i, k))
+        }
+    }
+    .None
+}
+
+fn Line.take_job(mut line: Line) -> Option<Job> {
+    if line.first.is_some() { line.first.take() } else { line.queue.pop_front() }
+}
+
+fn Clients.complete(mut c: Clients, i: u64, k: u64, size: u64, mut pool: mempool.Pool) {
+    c.held -= size
+    c.list[i].held -= size
+    c.list[i].lines[k].wait = .Ready
+    // Each POST is a new stateless call, even on a persistent HTTP socket.
+    if !c.list[i].websocket {
+        c.list[i].chain = ogchain.Cursor.new()
+        c.list[i].monitor.close(mut pool)
+    }
+}

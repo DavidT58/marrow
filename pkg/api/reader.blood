@@ -1,0 +1,175 @@
+namespace api
+
+// Only one historical ledger copy or streamed whole-set scan at once. The
+// transport holds the next bytes, never a queue of fully materialised sets.
+linear struct Reader {
+    id: Option<u64>
+    lease: Option<ogview.Lease>
+    work: Option<Read>
+}
+
+priv enum Read {
+    Outputs { scan: ogutxo.Scan, first: Option<str>, suffix: str }
+    Rewards { branch: chainstore.Inspection, call: apitypes.Call }
+}
+
+priv enum Answer {
+    Json { value: str }
+    Deferred { work: Read }
+    Busy
+}
+
+fn Reader.new() -> Reader { Reader { id: .None, lease: .None, work: .None } }
+
+priv fn give_back(move lease: Option<ogview.Lease>, mut views: ogview.Sessions, mut db: store.Store,
+    now: u64) needs { store.Native } {
+    if move lease is .Some(kept) { views.done(mut db, move kept, now) }
+}
+
+fn Reader.close(move r: Reader, mut views: ogview.Sessions, mut db: store.Store) needs { store.Native } {
+    let Reader { lease, .. } = move r
+    give_back(move lease, mut views, mut db, 0)
+}
+
+fn Reader.clear(mut r: Reader, mut views: ogview.Sessions, mut db: store.Store, now: u64) needs { store.Native } {
+    give_back(std.mem.replace(mut r.lease, .None), mut views, mut db, now)
+    r.id = .None
+    r.work = .None
+}
+
+fn Reader.more(mut r: Reader, mut views: ogview.Sessions, mut db: store.Store, mut io: apisocket.Server,
+    active_slots: updates.Ratio, now: u64, mut warning: Option<str>) -> bool
+    needs { std.sys.Net, std.sys.Poll, store.Native, headers.Native, plutus.Native } {
+    let .Some(id) = r.id else { return false }
+    if !io.may_send(id) { return false }
+    let .Some(work) = r.work.take() else { return false }
+    let .Some(lease) = r.lease else { return false }
+    r.work = continue_read(move work, lease.pin(), db, mut io, id, active_slots, mut warning)
+    if r.work.is_none() { r.clear(mut views, mut db, now) }
+    true
+}
+
+priv fn continue_read(move work: Read, pin: store.Pin, db: store.Store, mut io: apisocket.Server,
+    id: u64, active_slots: updates.Ratio, mut warning: Option<str>) -> Option<Read>
+    needs { std.sys.Net, std.sys.Poll, store.Native, headers.Native, plutus.Native } {
+    match move work {
+        .Outputs { scan, first, suffix } => {
+            if move first is .Some(begin) {
+                if !io.start(id, 200, ogrpc.MEDIA_TYPE) || !io.append(id, move begin) {
+                    io.abort(id)
+                    return .None
+                }
+            } else {
+                let part = ""
+                // A pin can expire mid-stream. Never end a truncated response
+                // successfully or start an error object inside the JSON array.
+                let done = scan.next(db, pin, mut part) catch {
+                    e => {
+                        io.abort(id)
+                        warning = .Some("Ogmios output stream stopped: $e")
+                        return .None
+                    },
+                }
+                if done { part.push(suffix) }
+                if !part.is_empty() && !io.append(id, move part) { io.abort(id); return .None }
+                if done { io.finish(id); return .None }
+            }
+            .Some(.Outputs { scan, first: .None, suffix })
+        },
+        .Rewards { branch, call } => {
+            let ready: Result<bool, chainstore.Error> = if pin.active(db) { try branch.advance(db) }
+                else { .Err(chainstore.Error.Store { error: .SnapshotGone }) }
+            let reply = match move ready {
+                .Ok(false) => return .Some(.Rewards { branch, call }),
+                .Ok(true) => match try ogstake.rewards_provenance(branch.state, active_slots) {
+                    .Ok(value) => json(200, ogrpc.success(call, value)),
+                    .Err(e) => json(400, ogrpc.refuse(call, e)),
+                },
+                .Err(.Store { error: .SnapshotGone }) => json(400, ogrpc.refuse(call, .NotReady)),
+                .Err(e) => json(400, ogrpc.refuse(call, .Internal { reason: e.describe() })),
+            }
+            io.respond(id, move reply)
+            .None
+        },
+    }
+}
+
+priv fn ledger_answer(mut r: Reader, mut views: ogview.Sessions, id: u64, websocket: bool, call: apitypes.Call,
+    mut db: store.Store, live: ledger.State, history: chainstore.History, time: eras.Timeline,
+    network: ognetwork.Network, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16], now: u64)
+    -> Outcome needs { store.Native, headers.Native } fails { apitypes.Error } {
+    if views.handle(id, websocket, call, mut db, time, now)? is .Some(value) { return .Json { value } }
+    if call.method == "queryLedgerState/dump" {
+        fail .Invalid { reason: "server-side file writes are disabled" }
+    }
+    let lease = views.lease(id, mut db, time, now)?
+    errdefer views.done(mut db, move lease, now)
+    let result = resolve(call, lease, db, live, history, time, network, launch, profile, seed, r.id.is_none())?
+    match move result {
+        .Deferred { work } => {
+            give_back(std.mem.replace(mut r.lease, .Some(lease)), mut views, mut db, now)
+            r.id = .Some(id)
+            r.work = .Some(move work)
+            .Started
+        },
+        .Json { value } => { views.done(mut db, move lease, now); .Json { value } },
+        .Busy => { views.done(mut db, move lease, now); .Wait { reason: .Reader } },
+    }
+}
+
+priv fn resolve(call: apitypes.Call, lease: ogview.Lease, db: store.Store, live: ledger.State,
+    history: chainstore.History, time: eras.Timeline, network: ognetwork.Network, launch: genesis.Launch,
+    profile: profiles.Profile, seed: [u8; 16], available: bool) -> Answer
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let pin = lease.pin()
+    let tip = pin.tip()
+    let era = lease.era()
+    let method = call.method
+    let params = call.params
+    if method == "queryNetwork/tip" { return .Json { value: ogchain.network_tip(tip) } }
+    if method == "queryLedgerState/tip" { return .Json { value: ogchain.ledger_tip(tip) } }
+    if network.query(lease.time(time)?, tip, method, params)? is .Some(value) { return .Json { value } }
+    let f = launch.parameters.active_slots_coeff
+    let fraction = updates.Ratio { num: f.numerator, den: f.denominator }
+    if tip.point == .Origin {
+        if live.height == 0 && !live.has_pending() { return initial(live, era, method, params, fraction)? }
+        let genesis_state = ledger.start(launch, profile, seed) catch { _ => fail .Internal { reason: "origin state" } }
+        return initial(genesis_state, era, method, params, fraction)?
+    }
+    if method == "queryLedgerState/utxo" {
+        let scan = ogutxo.open(db, pin, era, params)?
+        let value = ""
+        if scan.next(db, pin, mut value)? { return .Json { value } }
+        if !available { return .Busy }
+        let (prefix, suffix) = ogrpc.success_parts(call)
+        prefix.push(value)
+        return .Deferred { work: .Outputs { scan, first: .Some(prefix), suffix } }
+    }
+    if method == "queryLedgerState/rewardsProvenance" {
+        if live.point() == tip && !live.has_pending() {
+            return .Json { value: ogstake.rewards_provenance(live, fraction)? }
+        }
+        if !available { return .Busy }
+        let branch = history.inspect(db, live, pin, launch, profile, seed) catch {
+            chainstore.Error.Store { error: .SnapshotGone } => fail .NotReady,
+            e => fail .Internal { reason: e.describe() },
+        }
+        return .Deferred { work: .Rewards { branch, call: call.clone() } }
+    }
+    if ogparams.query(db, pin, era, method, params)? is .Some(value) { return .Json { value } }
+    if ogprotocol.query(db, pin, era, method)? is .Some(value) { return .Json { value } }
+    if oggov.query(db, pin, era, method, params)? is .Some(value) { return .Json { value } }
+    if ogstake.query(db, pin, era, method, params)? is .Some(value) { return .Json { value } }
+    fail .Invalid { reason: "unknown query name" }
+}
+
+priv fn initial(state: ledger.State, era: localquery.Era, method: str, params: str, fraction: updates.Ratio)
+    -> Answer fails { apitypes.Error } {
+    if method == "queryLedgerState/utxo" { return .Json { value: ogutxo.origin(state, params)? } }
+    if method == "queryLedgerState/rewardsProvenance" { return .Json { value: ogstake.rewards_provenance(state, fraction)? } }
+    if ogparams.origin(state, era, method, params)? is .Some(value) { return .Json { value } }
+    if ogprotocol.origin(state, era, method)? is .Some(value) { return .Json { value } }
+    if oggov.origin(state, era, method, params)? is .Some(value) { return .Json { value } }
+    if ogstake.origin(state, era, method, params)? is .Some(value) { return .Json { value } }
+    fail .Invalid { reason: "unknown query name" }
+}

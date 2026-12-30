@@ -462,6 +462,31 @@ def cold_private(lab):
     check_exit(process, launch)
 
 
+# Marrow's own APIs, which neither stock program has on loopback: on only when asked for.
+
+@check('cold:run:api-listeners')
+def run_apis(lab):
+    launch = lab.node('vector-testnet', '--ogmios-port', '1337', '--blockfrost-port', '3000')
+    process = lab.start(launch)
+    socket_ready(process, launch)
+    expected = {RELAY_PORT: {'loopback'}, 1337: {'loopback'}, 3000: {'loopback'},
+                **{port: {where} for port, where in NODE_PORTS['vector-testnet'].items()}}
+    process.wait_for(lambda: bindings() == expected, 'the relay, monitoring and API listeners')
+    check_exit(process, launch)
+    assert not bindings(), f'listeners left after the stop: {bindings()}'
+
+
+@check('cold:serve:api-listeners')
+def serve_apis(lab):
+    """Api storage mode serves Blockfrost on Dingo's default port; the relay stays public."""
+    launch = lab.dingo('vector-testnet', '--storage-mode', 'api', '--ogmios-port', '1337', port=None)
+    process = lab.start(launch)
+    dingo_contract(process, launch, {RELAY_PORT: 'public', HEALTH_PORT: 'public', METRICS_PORT: 'loopback',
+                                     1337: 'loopback', 3000: 'loopback'})
+    check_exit(process, launch)
+    assert not bindings(), f'listeners left after the stop: {bindings()}'
+
+
 # Chain metrics of a node whose chain is at origin. Both stock programs export zeros.
 
 def origin_metrics(lab, mode, name):
@@ -554,9 +579,21 @@ def wrong_magic(lab):
     refused(lab, lab.dingo('vector-testnet', '--network-magic', '42'), 2, 'network magic')
 
 
-@check('refusal:serve:api-storage-mode')
-def api_mode(lab):
-    refused(lab, lab.dingo('vector-testnet', '--storage-mode', 'api'), 2, '--storage-mode')
+@check('refusal:serve:blockfrost-in-core-storage-mode')
+def blockfrost_in_core_mode(lab):
+    refused(lab, lab.dingo('vector-testnet', '--blockfrost-port', '3000'), 2, '--blockfrost-port')
+
+
+@check('refusal:serve:api-on-the-relay-port')
+def api_on_relay_port(lab):
+    refused(lab, lab.dingo('vector-testnet', '--storage-mode', 'api', port=3000), 2,
+            'plugins.api.blockfrost.config.port')
+
+
+@check('refusal:run:api-beside-producer-keys')
+def api_beside_producer_keys(lab):
+    refused(lab, lab.node('vector-testnet', '--shelley-kes-key', '/nonexistent', '--start-as-non-producing-node',
+                          '--ogmios-port', '1337'), 2, '--ogmios-port')
 
 
 @check('refusal:serve:query-view-lifetime')

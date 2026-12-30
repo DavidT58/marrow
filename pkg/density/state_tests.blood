@@ -1,0 +1,514 @@
+namespace density
+
+// Deterministic event timelines after the upstream Genesis tests: DensityDisconnect (re-triggered
+// selection), LoE, LongRangeAttack and LoP of ouroboros-consensus 88ae3dbc, the design document's
+// examples, and the Genesis State Machine, historicity and forecast rules.
+
+/// An honest trunk of 10 blocks and a chain that leaves it after 2, at k = 3 and a window of 6.
+priv fn trunk() -> Vec<Header> { chain(slots(0, 10)) }
+
+priv fn stalled(move params: Params) -> State fails { Error } {
+    let honest = trunk()
+    let s = syncing(params)?
+    join(mut s, at(0), 0)?
+    join(mut s, at(0), 1)?
+    // The other peer serves up to the fork, then nothing.
+    send(mut s, at(0), 1, honest, 0, 2)?
+    send(mut s, at(500), 0, honest, 0, 10)?
+    s
+}
+
+// `testDensityDisconnectTriggersChainSel`: the other chain shows a gap after the fork only after the
+// honest chain is complete; its disconnection lifts the limit and the selection moves.
+test "upstream GDD: a disconnection for low density triggers selection" {
+    let honest = trunk()
+    let other = fork(honest, 2, 1, [20])
+    let t = timeline(6)?
+    let s = stalled(plain(3))?
+    let first = settle(mut s, at(500), t)?
+    assert first.disconnects.is_empty()
+    assert first.eagerness == .Limit { point: honest[1].point(), length: 0 }
+    assert selected(s) == honest[4].point()
+    assert s.roll_forward(at(1000), 1, other[2].clone())? == .None
+    let lifted = settle(mut s, at(1000), t)?
+    assert lifted.disconnects == [Disconnect { peer: 1, reason: .DensityTooLow { beaten_by: 0 } }]
+    assert selected(s) == tip_of(honest)
+}
+
+// `testAdversaryHitsTimeouts`: the selection stops k blocks after the fork until the silent peer is
+// gone, here by a ChainSync timeout of the caller.
+test "upstream LoE: a silent fork holds the selection k blocks after it" {
+    let honest = trunk()
+    let t = timeline(6)?
+    let s = stalled(plain(3))?
+    let held = settle(mut s, at(500), t)?
+    assert held.eagerness == .Limit { point: honest[1].point(), length: 0 }
+    assert selected(s) == honest[4].point()
+    let later = s.step(at(100_000_000), t)?
+    assert later.mode == .Syncing && later.choice == .None && later.deadline_ms == .None
+    assert selected(s) == honest[4].point()
+    assert s.remove(1)
+    let free = settle(mut s, at(100_000_000), t)?
+    assert free.disconnects.is_empty()
+    assert selected(s) == tip_of(honest)
+}
+
+// `testWait`, a bucket of 10 tokens at 1 per second.
+test "upstream LoP: a silent peer is disconnected when its bucket empties" {
+    let honest = trunk()
+    let t = timeline(6)?
+    let params = Params { patience: .Some(Patience { capacity: 10, rate: 1 }), ..plain(3) }
+    let s = syncing(params.clone())?
+    join(mut s, at(0), 1)?
+    let entered = s.step(at(0), t)?
+    assert entered.entered == [.Syncing] && entered.deadline_ms == .Some(10_000)
+    // "wait just enough"
+    assert s.step(at(9_000), t)?.disconnects.is_empty()
+    assert s.step(at(9_999), t)?.disconnects.is_empty()
+    // "wait too much"
+    let emptied = s.step(at(10_000), t)?
+    assert emptied.disconnects == [Disconnect { peer: 1, reason: .EmptyBucket }]
+    assert emptied.deadline_ms == .None
+    // An input after the deadline finds the bucket empty even without a step in between.
+    let late = syncing(params)?
+    join(mut late, at(0), 1)?
+    let _ = late.step(at(0), t)?
+    assert late.roll_forward(at(11_000), 1, honest[0].clone())? == .Some(.EmptyBucket)
+    assert (try late.roll_forward(at(11_000), 1, honest[0].clone())) is .Err(.UnknownPeer)
+}
+
+// `testWaitBehindForecastHorizon`: a peer that waits for the forecast keeps its tokens.
+test "upstream LoP: a header past the forecast range stops the leak" {
+    let honest = trunk()
+    let t = timeline(6)?
+    let s = syncing(Params { patience: .Some(Patience { capacity: 10, rate: 1 }), ..plain(3) })?
+    join(mut s, at(0), 1)?
+    send(mut s, at(0), 1, honest, 0, 3)?
+    assert s.beyond_forecast(at(0), 1, 500)? == .None
+    let waiting = settle(mut s, at(1_000_000), t)?
+    assert waiting.disconnects.is_empty() && waiting.deadline_ms == .None
+    // Once the header is forecast it arrives and the bucket leaks again.
+    assert s.roll_forward(at(1_000_000), 1, honest[3].clone())? == .None
+    assert s.step(at(1_000_000), t)?.deadline_ms == .Some(1_010_000)
+}
+
+// `testServe`: 10 blocks, one every 100 ms, against 10 tokens. The bucket lasts while the rate is
+// below (10 + n - 1) / (0.1 * n) = 19 tokens per second.
+test "upstream LoP: serving just fast enough keeps a peer, too slowly loses it" {
+    let honest = chain(slots(0, 11))
+    let t = timeline(6)?
+    for rate in [18u64, 20] {
+        let anchored = Fragment.new(.Some(honest[0].clone()))
+        let params = Params { patience: .Some(Patience { capacity: 10, rate }), ..plain(3) }
+        let s = State.new(params, at(0), anchored, false)?
+        s.set_haa(at(0), true)?
+        s.connect(at(0), 1)?
+        assert s.intersect(at(0), 1, honest[0].point())? == .None
+        let _ = s.step(at(0), t)?
+        let dropped: Option<u64> = .None
+        for n in 1..=10 {
+            if s.roll_forward(at(n * 100), 1, honest[n].clone())? is .Some(reason) {
+                assert reason == .EmptyBucket
+                dropped = .Some(n)
+                break
+            }
+        }
+        // At 20 tokens per second the bucket runs out exactly as block 9 arrives.
+        assert dropped == if rate == 18 { .None } else { .Some(9) }
+    }
+}
+
+// `testDelayAttack`: the silent peer of the LoE test, with and without the Limit on Patience.
+test "upstream LoP: patience breaks a delay that eagerness alone cannot" {
+    let honest = trunk()
+    let t = timeline(6)?
+    for patient in [false, true] {
+        let patience: Option<Patience> = if patient { .Some(Patience { capacity: 10, rate: 1 }) } else { .None }
+        let s = syncing(Params { patience, ..plain(3) })?
+        // Sync from the start, so that the buckets run from time 0.
+        let _ = s.step(at(0), t)?
+        join(mut s, at(0), 0)?
+        join(mut s, at(0), 1)?
+        send(mut s, at(0), 1, honest, 0, 2)?
+        send(mut s, at(500), 0, honest, 0, 2)?
+        let _ = settle(mut s, at(500), t)?
+        send(mut s, at(5_000), 0, honest, 2, 10)?
+        assert s.await_reply(at(5_000), 0, t)? == .None
+        let decision = settle(mut s, at(5_000), t)?
+        assert selected(s) == honest[4].point()
+        if !patient {
+            assert decision.deadline_ms == .None
+            continue
+        }
+        // The peer that sent nothing since the start runs out at 10 s; the waiting one does not leak.
+        assert decision.deadline_ms == .Some(10_000)
+        let emptied = settle(mut s, at(10_000), t)?
+        assert emptied.disconnects == [Disconnect { peer: 1, reason: .EmptyBucket }]
+        assert selected(s) == tip_of(honest)
+    }
+}
+
+// `testLongRangeAttack` and the design document's deadlock example, from the fixtures.
+@derive(std.Json)
+priv struct Scenarios {
+    scenarios: Vec<Scenario>
+}
+
+@derive(std.Json)
+priv struct Scenario {
+    name: str
+    source: str
+    note: str
+    k: u64
+    window: u64
+    honest: Vec<u64>
+    forks: Vec<ForkSpec>
+    disconnects: Vec<Expected>
+}
+
+@derive(std.Json)
+priv struct ForkSpec {
+    after: u64
+    slots: Vec<u64>
+}
+
+@derive(Copy, std.Json)
+priv struct Expected {
+    peer: u64
+    beaten_by: u64
+}
+
+test "fixtures: the sparse chains lose and the honest chain is selected" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("fixtures/density/scenarios.json")?
+        let all = std.json.decode<Scenarios>(text)?
+        assert all.scenarios.len() == 2
+        for scenario in all.scenarios {
+            let honest = chain(scenario.honest)
+            let t = timeline(scenario.window)?
+            let s = syncing(plain(scenario.k))?
+            let chains: Vec<Vec<Header>> = [honest.clone()]
+            for i in 0..scenario.forks.len() {
+                chains.push(fork(honest, scenario.forks[i].after, (i + 1).to_u8(), scenario.forks[i].slots))
+            }
+            for peer in 0..chains.len() {
+                join(mut s, at(0), peer)?
+                send(mut s, at(0), peer, chains[peer], 0, chains[peer].len())?
+            }
+            // Praos alone would follow the longest chain.
+            let longest = chains.any { c => c.len() > honest.len() }
+            let decision = settle(mut s, at(0), t)?
+            let expected: Vec<Disconnect> = []
+            for d in scenario.disconnects {
+                expected.push(Disconnect { peer: d.peer, reason: .DensityTooLow { beaten_by: d.beaten_by } })
+            }
+            assert decision.disconnects == expected
+            assert selected(s) == tip_of(honest)
+            if scenario.name == "long-range fork that is longer but sparse" { assert longest }
+        }
+    }
+}
+
+test "the genesis window is the one of the first slot after the intersection" {
+    // Two eras: windows of 4 slots, then of 10 from slot 10 (epoch 1).
+    let shape: Vec<eras.Params> = [
+        eras.Params { epoch_length: 10, slot_length_ms: 1000, safe_zone: .None, genesis_window: 4 },
+        eras.Params { epoch_length: 10, slot_length_ms: 1000, safe_zone: .None, genesis_window: 10 },
+    ]
+    let t = eras.Timeline.new(SYSTEM_START_MS, shape)?
+    t.confirm(1, 1, .None)?
+    for fork_slot in [8u64, 9] {
+        let shared = chain(slots(0, fork_slot + 1))
+        let a = fork(shared, fork_slot + 1, 1, slots(fork_slot + 1, fork_slot + 13))
+        let b = fork(shared, fork_slot + 1, 2, [fork_slot + 1, fork_slot + 3])
+        let s = syncing(plain(20))?
+        join(mut s, at(0), 1)?
+        join(mut s, at(0), 2)?
+        send(mut s, at(0), 1, a, 0, a.len())?
+        send(mut s, at(0), 2, b, 0, b.len())?
+        let decision = s.step(at(0), t)?
+        assert decision.density is .Judged { window, .. } && window == if fork_slot == 8 { 4 } else { 10 }
+    }
+}
+
+test "missing evidence leaves the peers connected and the limit in place" {
+    // The era history ends at slot 10: the window after a fork at slot 9 is unknown.
+    let shape: Vec<eras.Params> = [
+        eras.Params { epoch_length: 10, slot_length_ms: 1000, safe_zone: .Some(5), genesis_window: 5 },
+    ]
+    let t = eras.Timeline.new(SYSTEM_START_MS, shape)?
+    let shared = chain(slots(0, 10))
+    let dense = fork(shared, 10, 1, slots(10, 20))
+    let sparse = fork(shared, 10, 2, [10])
+    let s = syncing(plain(3))?
+    join(mut s, at(0), 1)?
+    join(mut s, at(0), 2)?
+    send(mut s, at(0), 1, dense, 0, dense.len())?
+    send(mut s, at(0), 2, sparse, 0, sparse.len())?
+    assert s.await_reply(at(0), 2, t)? == .None
+    let decision = s.step(at(0), t)?
+    assert decision.density == .UnknownWindow { slot: 10 }
+    assert decision.disconnects.is_empty()
+    assert decision.eagerness == .Limit { point: shared[9].point(), length: 10 }
+    // k blocks past the shared chain at most.
+    assert decision.choice is .Some(c) && c.to == 13
+
+    // Short forks near the tip: neither chain has more than k blocks, nobody is judged.
+    let t5 = timeline(20)?
+    let base = chain(slots(0, 4))
+    let x = fork(base, 4, 1, [4, 5])
+    let y = fork(base, 4, 2, [4, 6])
+    let near = syncing(plain(3))?
+    join(mut near, at(0), 1)?
+    join(mut near, at(0), 2)?
+    send(mut near, at(0), 1, x, 0, 6)?
+    send(mut near, at(0), 2, y, 0, 6)?
+    // A connected peer without an intersection holds the limit at the immutable tip.
+    near.connect(at(0), 3)?
+    let held = near.step(at(0), t5)?
+    assert held.disconnects.is_empty()
+    assert held.eagerness == .Limit { point: .Origin, length: 0 }
+    assert near.remove(3)
+    let judged = near.step(at(0), t5)?
+    assert judged.disconnects.is_empty()
+    assert judged.eagerness == .Limit { point: base[3].point(), length: 4 }
+    assert judged.density is .Judged { bounds, .. } && bounds.len() == 2 && !bounds[0].more_than_k && bounds[0].upper == 20
+}
+
+// The honest peer goes away while the other chain waits to take over.
+test "without the honest peer the node holds at the immutable tip and never falls back" {
+    let honest = trunk()
+    let t = timeline(6)?
+    let s = stalled(Params { patience: .Some(Patience { capacity: 10, rate: 1 }), ..plain(3) })?
+    let _ = settle(mut s, at(500), t)?
+    let anchor = s.selection().point(0)
+    let tip = selected(s)
+    assert s.remove(0)
+    s.set_haa(at(600), false)?
+    let lost = s.step(at(600), t)?
+    assert lost.mode == .PreSyncing && lost.entered == [.PreSyncing]
+    assert lost.eagerness == .Limit { point: anchor, length: 0 }
+    let other = fork(honest, 2, 1, slots(2, 30))
+    for i in 2..30 { assert s.roll_forward(at(700), 1, other[i].clone())? == .None }
+    // Nothing may pass k blocks after the immutable tip, and no time makes it caught up.
+    let held = settle(mut s, at(1_000_000_000), t)?
+    assert held.mode == .PreSyncing && held.disconnects.is_empty()
+    assert held.deadline_ms == .None
+    assert s.selection().point(0) == anchor && selected(s) == tip
+    assert tip == honest[4].point()
+}
+
+test "the state machine: syncing, caught up, and back after the selection ages" {
+    let honest = chain(slots(0, 10))
+    let t = timeline(6)?
+    let params = Params {
+        max_caught_up_age_ms: .Some(20_000),
+        min_caught_up_ms: 5_000,
+        caught_up_jitter_ms: 1_000,
+        ..plain(3),
+    }
+    let s = State.new(params, at(0), Fragment.new(.None), false)?
+    join(mut s, at(0), 1)?
+    send(mut s, at(0), 1, honest, 0, 10)?
+    // PreSyncing: at most k blocks past the immutable tip.
+    let presync = settle(mut s, at(9_000), t)?
+    assert presync.mode == .PreSyncing && presync.eagerness == .Limit { point: .Origin, length: 0 }
+    assert selected(s) == honest[2].point()
+    s.set_haa(at(9_000), true)?
+    let synced = settle(mut s, at(9_000), t)?
+    assert synced.mode == .Syncing && selected(s) == tip_of(honest)
+    // Idle peers and nothing better: caught up, for at least 5 s.
+    assert s.await_reply(at(10_000), 1, t)? == .None
+    let caught = s.step(at(10_000), t)?
+    assert caught.mode == .CaughtUp && caught.eagerness == .Off && caught.density == .Off
+    assert caught.deadline_ms == .Some(15_000)
+    // Losing the assumption does not leave CaughtUp; only the age does.
+    s.set_haa(at(12_000), false)?
+    assert s.step(at(12_000), t)?.mode == .CaughtUp
+    s.set_haa(at(12_000), true)?
+    // The tip's slot started 9 s after the system start: too old at 29 s, plus 1 s of jitter.
+    assert s.step(at(15_000), t)?.deadline_ms == .Some(30_000)
+    assert s.step(at(29_999), t)?.mode == .CaughtUp
+    let aged = s.step(at(30_000), t)?
+    assert aged.entered == [.PreSyncing, .Syncing] && aged.mode == .Syncing
+}
+
+test "a selection already old after the minimum stay leaves CaughtUp at once" {
+    let honest = chain(slots(0, 3))
+    let t = timeline(6)?
+    let params = Params { max_caught_up_age_ms: .Some(1_000), min_caught_up_ms: 5_000, caught_up_jitter_ms: 60_000, ..plain(3) }
+    let s = syncing(params.clone())?
+    join(mut s, at(10_000), 1)?
+    send(mut s, at(10_000), 1, honest, 0, 3)?
+    assert s.await_reply(at(10_000), 1, t)? == .None
+    let caught = settle(mut s, at(10_000), t)?
+    assert caught.mode == .CaughtUp && caught.deadline_ms == .Some(15_000)
+    assert s.step(at(15_000), t)?.entered[0] == .PreSyncing
+    // The marker of a node that was caught up counts only while the selection is young.
+    for start in [2_500u64, 4_000] {
+        let anchor = Fragment.new(.Some(honest[2].clone()))
+        let restarted = State.new(params.clone(), at(start), anchor, true)?
+        assert restarted.mode() == if start == 2_500 { .CaughtUp } else { .PreSyncing }
+    }
+}
+
+test "caught up compares candidates as Praos does, not by length alone" {
+    let base = chain(slots(0, 3))
+    let t = timeline(6)?
+    let ours = fork(base, 3, 5, [3])
+    let better = fork(base, 3, 2, [8])
+    let worse = fork(base, 3, 9, [4])
+    let far = fork(base, 3, 1, [9])
+    let longer = fork(base, 3, 9, [4, 9])
+    let selection = Fragment.new(.None)
+    for h in ours { selection.append(h.clone(), 100)? }
+    let s = State.new(plain(10), at(9_000), selection, true)?
+    assert s.mode() == .CaughtUp
+    join(mut s, at(9_000), 1)?
+    send(mut s, at(9_000), 1, worse, 0, 4)?
+    join(mut s, at(9_000), 2)?
+    send(mut s, at(9_000), 2, far, 0, 4)?
+    // A higher VRF output, or a lower one 6 slots away, does not switch a Conway chain.
+    assert s.step(at(9_000), t)?.choice == .None
+    join(mut s, at(9_000), 3)?
+    send(mut s, at(9_000), 3, better, 0, 4)?
+    let tie = s.step(at(9_000), t)?
+    assert tie.choice is .Some(c) && c.peer == 3 && c.fork == base[2].point()
+    join(mut s, at(9_000), 4)?
+    send(mut s, at(9_000), 4, longer, 0, 5)?
+    let long = s.step(at(9_000), t)?
+    assert long.choice is .Some(l) && l.peer == 4 && l.from == 3 && l.to == 5 && l.tip.number == 4
+}
+
+test "a chain past the forecast range is refused unless it is preferable" {
+    let honest = chain(slots(0, 6))
+    let t = timeline(6)?
+    // The node holds blocks 2 to 4 on an immutable block 1.
+    let selection = Fragment.new(.Some(honest[1].clone()))
+    for i in 2..5 { selection.append(honest[i].clone(), 100)? }
+    let s = State.new(plain(3), at(0), selection, false)?
+    // A gap larger than the forecast range: the chain with 1 block after block 2 is shorter.
+    let short = fork(honest, 3, 1, [3])
+    s.connect(at(0), 1)?
+    assert s.intersect(at(0), 1, honest[2].point())? == .None
+    send(mut s, at(0), 1, short, 3, 4)?
+    assert s.beyond_forecast(at(0), 1, 1_000)? == .Some(.CandidateTooSparse)
+    // With 3 blocks it is preferable, so the peer waits.
+    let ahead = fork(honest, 3, 2, [3, 4, 5])
+    s.connect(at(0), 2)?
+    assert s.intersect(at(0), 2, honest[2].point())? == .None
+    send(mut s, at(0), 2, ahead, 3, 6)?
+    assert s.beyond_forecast(at(0), 2, 1_000)? == .None
+    assert s.step(at(0), t)?.disconnects.is_empty()
+    // The selection grows to the same length; reported again, the chain is no longer preferable.
+    let next: Vec<Header> = [honest[5].clone()]
+    s.adopt(at(0), honest[4].point(), next)?
+    assert s.beyond_forecast(at(0), 2, 1_000)? == .Some(.CandidateTooSparse)
+}
+
+test "historicity refuses old rollbacks and old idle tips while syncing" {
+    let honest = chain(slots(0, 5))
+    let t = timeline(6)?
+    let params = Params { historicity_cutoff_ms: .Some(10_000), ..plain(3) }
+    for caught in [false, true] {
+        let s = State.new(params.clone(), at(0), Fragment.new(.None), false)?
+        if caught { s.set_haa(at(0), true)? }
+        join(mut s, at(0), 1)?
+        send(mut s, at(0), 1, honest, 0, 5)?
+        assert s.await_reply(at(0), 1, t)? == .None
+        let _ = settle(mut s, at(0), t)?
+        assert s.mode() == if caught { .CaughtUp } else { .PreSyncing }
+        let immutable = s.selection().point(0)
+        s.connect(at(13_000), 2)?
+        assert s.intersect(at(13_000), 2, immutable)? == .None
+        let from: u64 = if caught { 2 } else { 0 }
+        send(mut s, at(13_000), 2, honest, from, 5)?
+        // The oldest header that the rollback removes started at 3 s, exactly 10 s before 13 s.
+        assert s.roll_backward(at(13_000), 2, honest[2].point())? == .None
+        // The tip, at slot 2, is 11 s old at 13.001 s.
+        let refused = s.await_reply(at(13_001), 2, t)?
+        assert refused == if caught { .None } else { .Some(.Historical) }
+    }
+    let s = State.new(params, at(0), Fragment.new(.None), false)?
+    join(mut s, at(20_000), 1)?
+    send(mut s, at(20_000), 1, honest, 0, 5)?
+    assert s.roll_backward(at(20_000), 1, honest[1].point())? == .Some(.Historical)
+    join(mut s, at(20_000), 2)?
+    assert s.await_reply(at(20_000), 2, t)? == .Some(.Historical)
+}
+
+test "rollbacks, intersections and the immutable tip" {
+    let honest = chain(slots(0, 8))
+    let t = timeline(20)?
+    let s = syncing(plain(3))?
+    join(mut s, at(0), 1)?
+    send(mut s, at(0), 1, honest, 0, 8)?
+    // A peer that stopped at block 1 holds the selection 3 blocks after it.
+    join(mut s, at(0), 2)?
+    send(mut s, at(0), 2, honest, 0, 2)?
+    let _ = settle(mut s, at(0), t)?
+    assert s.mode() == .Syncing
+    assert selected(s) == honest[4].point()
+    assert s.remove(2)
+    let _ = settle(mut s, at(0), t)?
+    assert selected(s) == tip_of(honest)
+    // The immutable tip follows k = 3 blocks behind.
+    assert s.selection().point(0) == honest[4].point()
+    assert s.roll_backward(at(1), 1, honest[4].point())? == .None
+    assert s.roll_backward(at(1), 1, honest[3].point())? == .Some(.RolledBackPastIntersection)
+    s.connect(at(1), 3)?
+    assert s.intersect(at(1), 3, honest[3].point())? == .Some(.NoIntersection)
+    s.connect(at(1), 4)?
+    assert (try s.roll_forward(at(1), 4, honest[0].clone())) is .Err(.NotIntersected)
+    assert (try s.connect(at(1), 4)) is .Err(.DuplicatePeer)
+    assert (try s.set_haa(at(0), true)) is .Err(.TimeReversed)
+    assert (try s.adopt(at(1), honest[3].point(), [])) is .Err(.NotOnSelection)
+}
+
+test "a lagging candidate loses its intersection when the immutable tip passes it" {
+    let honest = chain(slots(0, 8))
+    let t = timeline(20)?
+    let s = State.new(plain(3), at(0), Fragment.new(.None), false)?
+    join(mut s, at(0), 2)?
+    send(mut s, at(0), 2, honest, 0, 2)?
+    let selection: Vec<Header> = []
+    for h in honest { selection.push(h.clone()) }
+    s.adopt(at(0), .Origin, selection)?
+    assert s.await_reply(at(0), 2, t)? == .None
+    assert (try s.roll_forward(at(0), 2, honest[2].clone())) is .Err(.NotIntersected)
+    let decision = s.step(at(0), t)?
+    assert decision.choice == .None
+    assert s.intersect(at(0), 2, honest[5].point())? == .None
+    send(mut s, at(0), 2, honest, 6, 8)?
+    assert s.candidate(2)?.len() == 3
+}
+
+test "a rejected block disconnects its chains and a broken header its sender" {
+    let honest = chain(slots(0, 6))
+    let other = fork(honest, 3, 1, [3, 4, 5, 6])
+    let t = timeline(20)?
+    let s = syncing(plain(3))?
+    join(mut s, at(0), 1)?
+    send(mut s, at(0), 1, honest, 0, 6)?
+    join(mut s, at(0), 2)?
+    send(mut s, at(0), 2, other, 0, 7)?
+    assert s.invalid_block(at(1), other[3].point())? == [Disconnect { peer: 2, reason: .InvalidBlock }]
+    join(mut s, at(1), 3)?
+    send(mut s, at(1), 3, other, 0, 3)?
+    assert s.roll_forward(at(1), 3, other[3].clone())? == .Some(.InvalidBlock)
+    // A header that skips a block does not extend the candidate.
+    join(mut s, at(1), 4)?
+    send(mut s, at(1), 4, honest, 0, 2)?
+    assert s.roll_forward(at(1), 4, honest[3].clone())? == .Some(.HeaderError)
+    // A header whose view names another block is refused too.
+    join(mut s, at(1), 5)?
+    send(mut s, at(1), 5, honest, 0, 2)?
+    let mixed = Header { view: honest[3].view.clone(), ..honest[2].clone() }
+    assert s.roll_forward(at(1), 5, mixed)? == .Some(.HeaderError)
+    assert s.peers() == [1]
+    let unlinked: Vec<Header> = [honest[0].clone(), honest[2].clone()]
+    assert (try s.adopt(at(1), .Origin, unlinked)) is .Err(.BadSelection { error: .Envelope { .. } })
+    assert selected(s) == .Origin
+    let _ = settle(mut s, at(1), t)?
+    assert selected(s) == tip_of(honest)
+}

@@ -89,6 +89,8 @@ The [node 11 genesis test](tools/cluster/genesis11.py) used the files from `card
 
 With `--case cli-epoch --operator`, `cardano-cli` also read the KES status and current leadership schedule of each of three disposable pools. Both nodes gave the same 59 eligible slots. All four blocks observed in that epoch were in the correct pool's schedule. Only the stock node forged blocks.
 
+The [schedule test](tools/cluster/leadership.py) checked three private pools over five epochs. The stock CLI gave the same current and next schedules through both Marrow modes and the stock socket. All three nodes refused the next schedule before its time window. A payment in epoch 1 increased a pool's stake for the schedule from epoch 3. After a restart without a peer, both modes returned the same schedules as before. Only the stock node forged blocks.
+
 To repeat one comparison, use the [reference lab](README.md#reference-lab) with `--chunks N` and `tests/replay.py BINARY --pinned`. The [fixed points](tools/state/points.json) include the control release, block hash, epoch nonce and digest of all output rows. For a long Cardano prefix, first run `python3 tools/reference/reference.py --fetch --network NAME --chunks N`. Allow enough time for both programs to replay. Set the timeout on each command. For a different prefix use `--epoch` instead of `--pinned`.
 
 ### Relay and client checks
@@ -171,6 +173,8 @@ All 12 [migration rehearsals](tools/migration/rehearse.py) passed. Each restored
 For revision `0503bc5`, two clean builds produced identical Linux and OCI archives. The [image checks](tools/image/smoke.py) started both entrypoints on each network. They checked the socket version, origin and system start against the selected genesis. Four profiles share a network magic, so a handshake alone cannot identify the chain. All 12 isolated relays stopped cleanly on each host.
 
 The [image sync test](tests/image_sync.py) started the same two images on empty volumes. A topology reload added one Prime testnet peer. Both images reached block 1,068. After a restart without a peer, each still matched 16 stock ledger answers and 64 sampled blocks. Both stopped with exit status 0 and left the source files unchanged.
+
+For revision `52cfc63`, the two offline builds produced the same Linux archive (`485d6c465ed8`) and OCI archive (`d99c81c6cb10`). The image test also ran with `--api`. In both images, the Ogmios HTTP tip, an acquired WebSocket session and the Blockfrost block by height and latest block matched the stock node before and after a peer-free restart.
 
 ### Two-host sync measurements
 
@@ -299,7 +303,7 @@ The [pinned contract checker](tools/apilab/contracts.py) covers 34 Ogmios method
 
 ### API results
 
-One Linux executable (`5fe083fc8997`) passed all 238 named cases in the [coverage matrix](tools/apilab/coverage.py). Four recordings supplied 857 distinct exchanges within their respective runs. The Prime testnet sample ends at block 58,537. The other three samples use private Conway chains. Each sample records the executable digest. The checks cover the response format, method, status and case expectations, not every value in every result.
+One Linux executable (`5fe083fc8997`) passed all 238 named cases in the [coverage matrix](tools/apilab/coverage.py). Five recordings supplied 1,134 exchanges. The Prime testnet sample ends at block 58,537 and the Vector mainnet sample at 504,627. The other three samples use private Conway chains. Each sample records the executable digest. The checks cover the response format, method, status and case expectations, not every value in every result.
 
 | Interface | Successful reply | Only expected errors | No request |
 | --- | ---: | ---: | ---: |
@@ -313,7 +317,15 @@ The [stock client check](tools/apilab/client/proof.mjs) passed 24 reads with `@c
 
 The [address test](tests/api_pages.py) checked both page orders, inclusive ranges and a page boundary between transactions of the same block. The two addresses had 1,389 and 709 transactions on Prime testnet at block 152,203. In the [index recovery test](tests/api_recovery.py) a simulated power cut removed 54 unsynced history blocks. Without a peer the relay rebuilt them from its ledger database. All 157 replies matched. A separate test removed the complete history and compared the rebuilt answers.
 
+The [history upgrade test](tests/api_upgrade.py) changed from format 2 to 3 and back at Prime testnet block 69,423. A forced stop interrupted the new index. All 801 replies matched after the restart, after a clean rebuild and on return to the old build. Each build left the files of the other format unchanged. This prefix has no CIP-68 datum. The separate `api_assets.py --cip68` trial checked metadata after transfers, changes to the reference output and burns.
+
 The [direct Ogmios check](tools/apilab/ogmios7.py) compares the v7 server on the stock node with the built-in service. It counts a closed reference connection as missing evidence. The [Dingo comparison](tools/apilab/paired.py) can start with two empty stores or two closed copies. The time to open an existing store does not count as sync time. The [moving-tip test](tools/cluster/api_load.py) measures block delivery with and without API requests. The [fork test](tools/cluster/api_switch.py) checks that the service never mixes the two branches.
+
+At the pinned Vector mainnet and testnet points, Marrow (`a82904a2d2b4`) matched all 33 available Ogmios 7.0.0 results per network. On each, the reference could not return the Conway genesis and closed the connection on five ledger queries. These six cases do not count as matches.
+
+At Vector mainnet block 504,627, [the stock state and block checks](tools/apilab/values.py) gave independent expectations for the nonces, live stake distribution and reward calculation. Marrow (`5a04cbcd79ca`) matched all three. Dingo 0.103.3 matched the first two. Its reward reply used the Cardano supply of 45 billion instead of Vector's 3 billion. This changed the total and relative stake. The [Ogmios v7 implementation](https://github.com/CardanoSolutions/ogmios/blob/b3a830a1bf2fbfd0ce1fd0fb238aee2d73d7cdbe/server/src/Ogmios/Data/Ledger/Rewards.hs#L134-L140) also assumes Cardano's supply. Marrow uses the network genesis.
+
+On a moving private chain, build `9085bf144733` returned 28,944 correct answers. The stock downstream received all 281 blocks of the measurement windows. The p95 delay from the stock producer to that downstream was 25 ms without readers, 23 ms with Ogmios and 24 ms with Blockfrost. This is one three-round trial, not a sustained rate comparison.
 
 ### A1 — Ogmios
 

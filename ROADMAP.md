@@ -1,6 +1,6 @@
 # Marrow implementation roadmap
 
-**Current work: M4–M6, relay, clients and qualification.** M0–M2 and the fixed-history ledger checks passed on Linux x86-64. The results below apply to the stated histories and clients only. A milestone passes on evidence from a named revision, not on the number of completed tasks.
+**Current work: M6, relay qualification.** Both launch modes run on Linux x86-64. The results below apply to the stated histories, builds and clients only. The full sync comparison is still open.
 
 The first release is a six-network relay. **No release gate has authorized a deployment.** Do not put the experimental node in a relay pool.
 
@@ -48,7 +48,7 @@ The checks are feasibility evidence. They do not establish production safety, a 
 | Cardano preprod | 11.2.4 | 15 | 107,980 | 1,126 |
 | Cardano mainnet | 11.2.4 | 15 | 43,199 | 43,177 |
 
-The Vector testnet configuration comes from 10.4.1. Its recording uses that release. The history test uses 10.5.3. A separate Dingo 0.103.3 peer serves the first 21,417 Vector testnet blocks over version 15. Each byte matches. These tests establish interoperability at the given points, not relay parity.
+The Vector testnet configuration and wire recording use 10.4.1. A separate Dingo 0.103.3 peer served the first 21,417 Vector testnet blocks over version 15. Each byte matched. These tests establish interoperability at the given points, not relay parity.
 
 ### Ledger results
 
@@ -63,15 +63,15 @@ Marrow replayed each prefix from genesis. At the same slot and block hash, the [
 | Cardano preprod | 4,200 | 90,719,996 | Conway | 3,445,289 | 1,964,965 |
 | Cardano mainnet | 1,849 | 39,938,290 | Alonzo | 6,237,279 | 3,226,589 |
 
-These are fixed points, not today's heads. The control for both Vector histories was 10.5.3. The Prime control was 10.1.4. Cardano used 11.2.4 and [pinned block archives](tools/reference/prefixes.json). Its control used `db-analyser` to validate the original blocks, not a downloaded ledger snapshot.
+These are fixed points, not today's heads. Vector mainnet used node 10.5.3. On Vector testnet, the published 10.4.1 release and 10.5.3 both matched Marrow at epoch 534, including all 8,020 outputs. Of these, 18 held V2 scripts and 1,287 held V3 scripts. The Prime control was 10.1.4. Cardano used 11.2.4 and [pinned block archives](tools/reference/prefixes.json). Its control used `db-analyser` to validate the original blocks, not a downloaded ledger snapshot.
 
 The Cardano mainnet comparison also matched at the Shelley, Allegra and Mary points. The Alonzo run processed 12,933,262 transactions. The [transition checks](tools/transitions) compare the state at the end of the first chunk in each era. They record changes that share a boundary. For Byron, the [reference reader](tools/state/byron.py) reads the stock node's ledger snapshot instead of using a Shelley query.
 
 At the end of the first Conway chunk on preprod, Marrow and node 11.2.4 agreed on 1,491,634 outputs and all 16 groups of epoch data. Marrow processed 2,251,270 script executions and 1,903 transactions that took the collateral path. The Vector mainnet run included 128,749 script executions. A correct output set alone does not prove the cost of each execution or all refusal rules.
 
-The preprod result through 4,200 chunks is an in-memory ledger comparison. A separate import with the durable query index exceeded 32 GiB during a large vote. The release needs a successful persistent run and a restart, not just the in-memory result.
+An early persistent preprod import exceeded 32 GiB during a large vote. With the `ledger/7` index, the import passed the vote and the next epoch boundary. After a restart at chunk 3,685, the [socket comparison](tests/governance_stream.py) matched a 214,128,110-byte governance reply and a 107,047,029-byte proposal reply. The import then continued through chunk 4,200. The epoch report and all 1,964,965 outputs matched the reference. The release must repeat this with its own index format.
 
-The [Conway corpus](tools/conformance/ledger_rules.py) checks 375 block transaction decisions: 142 acceptances and 233 refusals. All decisions agree. Some transactions fail more than one rule. The [test](pkg/ledger/conformance_tests.blood) lists the cases where the first refusal differs. It excludes 30 witness cases and three decoding cases. It starts from the recorded state at each slot. It does not run an epoch boundary.
+The [Conway corpus](tools/conformance/ledger_rules.py) checks 377 block transaction decisions: 142 acceptances and 235 refusals. It includes two failures to decode a reference script output. All decisions agree. Some transactions fail more than one rule. The [test](pkg/ledger/conformance_tests.blood) lists the cases where the first refusal differs. It excludes 30 witness cases and one other decoding case. It starts from the recorded state at each slot. It does not run an epoch boundary.
 
 The private [governance](tools/cluster/vote_cycle.py) and [dormancy](tools/cluster/dormancy.py) tests compare answers with node 11.2.4. They cover protocol 10 to 11, deposit returns, DRep expiry, a vote of no confidence and a replacement committee. In the dormancy test all 54 measured boundaries matched. A separate run shortened the checkpoint interval to exercise recovery during those 18 epochs.
 
@@ -79,7 +79,11 @@ The [execution comparison](tools/estimate/compare.py) covers 27 transactions on 
 
 The [private transition test](tools/cluster/script_fork.py) forces Conway while the protocol version is still 7 or 8. The stock producer included a mint with both V1 and V2 scripts. The relay, reader and replay agreed on the outputs. The [horizon tests](fixtures/horizon) compare 46 refusal replies with four stock releases. An error message that contains a call stack is specific to the reference binary.
 
+In the [protocol 11 mint test](tools/cluster/script_after_fork.py), the stock CLI built the same transaction through both sockets after activation. Each node refused the mint with one CPU step less than the required 64,100. With the full budget, a stock producer included the transaction submitted through Marrow. The token, collateral and ledger state matched after a forced restart without a peer.
+
 The [node 11 genesis test](tools/cluster/genesis11.py) used the files from `cardano-cli conway genesis create-testnet-data`. One case used the default clock. The other ran through two short epochs. At origin and after blocks, all 128 protocol comparisons per case and point matched. These tests include initial committee terms, DReps, vote delegations and cost models. An empty vote-delegation filter asks for every delegation on node 11, but none on node 10.
+
+With `--case cli-epoch --operator`, `cardano-cli` also read the KES status and current leadership schedule of each of three disposable pools. Both nodes gave the same 59 eligible slots. All four blocks observed in that epoch were in the correct pool's schedule. Only the stock node forged blocks.
 
 To repeat one comparison, use the [reference lab](README.md#reference-lab) with `--chunks N` and `tests/replay.py BINARY --pinned`. The [fixed points](tools/state/points.json) include the control release, block hash, epoch nonce and digest of all output rows. For a long Cardano prefix, first run `python3 tools/reference/reference.py --fetch --network NAME --chunks N`. Allow enough time for both programs to replay. Set the timeout on each command. For a different prefix use `--epoch` instead of `--pinned`.
 
@@ -110,9 +114,13 @@ The [Genesis check](tests/bootstrap.py) used preprod and 11.2.4 without trusted 
 
 The [closed cluster](tools/cluster/cluster.py) uses two or three independent stock producers. A private payment sent only to Marrow reached a producer and entered a block. The relay switched branches at the rollback limit and retained its branch one block beyond that limit. It rejected a changed body and selected the valid alternative with no new header. Separate runs tested loss of every upstream, delayed bodies and stalled readers.
 
+In a 120-second BlockFetch test, the reader that took 512 bytes per second then drained all 336 ranges (4,704 blocks) without a byte difference. Marrow closed a second connection after 40 seconds when that reader stopped in the middle of a segment. The stock relay kept both connections. The test requires a slow peer to finish and allows a relay to disconnect a stopped peer.
+
 The [arrival test](tools/arrivals/arrivals.py) releases two blocks from the same slot in eight orders. This includes a header that arrives during a disk write. The relay and its reader selected the same block as the stock control. The [transaction test](tools/txexercise/run.py) also checks expiry, conflicting and dependent payments, a full pool, held monitor snapshots and resubmission after a fork.
 
-The [external client test](tools/cluster/clients_flow.py) uses Ogmios 6.8.0 and three stock producers. It checks payment, delegation, mint evaluation, submission, held states and followers across a fork and forced restarts. All 134 checks passed with the `run` rollback policy. The [Dingo policy](DESIGN.md#selection-and-validation) intentionally differs.
+The [external client test](tools/cluster/clients_flow.py) checks payment, delegation, mint evaluation, submission, held states and followers across a fork and forced restarts. With Ogmios 6.15.0 and three stock 11.2.4 producers, 135 checks passed in `run` and 139 in `serve`. Two transactions lost their blocks. `run` left both out of its pool. The [Dingo policy](DESIGN.md#selection-and-validation) in `serve` restored the one without a conflict. It entered a new block.
+
+The `--reference-spend` case used Ogmios 6.8.0, 6.10.0 and 6.15.0. The CLI and both Ogmios clients gave the same budget for a V2 spend with an inline datum. The script came from a reference input. That input and the collateral stayed unspent.
 
 The [fork comparison](tools/forkproof/forkproof.py) uses a stock relay as a control. It checks payments, stake registrations, deposits and governance records on competing branches. It also checks which state the client sees during a switch, after a forced stop and at later epoch boundaries. The private chain uses a short rollback window. A pass there does not prove full-size fork behavior.
 
@@ -137,6 +145,8 @@ The [local checkpoint check](tests/checkpoint.py) compared normal recovery with 
 | Vector mainnet, Conway | 4,354,046 | 28,670 | 65.17 s | 1,549.36 s |
 
 All 12 [migration rehearsals](tools/migration/rehearse.py) passed. Each restored the original database unchanged. The old program then caught up to the same block. Dingo needed `--dingo-single-peer` in the lab on the four Prime and Cardano histories. This changes the control's bootstrap settings, not Marrow's. It does not prove public bootstrap.
+
+For revision `098dee4`, two clean builds produced identical Linux and OCI archives. The [image checks](tools/image/smoke.py) started both entrypoints on each network. They checked the socket version, origin and system start against the selected genesis. Four profiles share a network magic, so a handshake alone cannot identify the chain. All 12 isolated relays stopped cleanly.
 
 ### Two-host sync measurements
 

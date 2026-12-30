@@ -89,13 +89,23 @@ python3 tools/clients/check.py --fetch
 python3 tools/reference/reference.py --network vector-testnet --profile-release --source "$CHAIN_DB" \
   -- python3 tests/relay.py .build/bin/marrow --downstream --clients --matrix /tmp/marrow-queries.json
 python3 tools/cluster/genesis11.py --marrow .build/bin/marrow
+python3 tools/cluster/genesis11.py --marrow .build/bin/marrow --case cli-epoch --operator
 python3 tools/cluster/script_fork.py --marrow .build/bin/marrow --protocol 8
+python3 tools/cluster/script_after_fork.py --marrow .build/bin/marrow
 python3 tools/cluster/clients_flow.py --marrow .build/bin/marrow
+python3 tools/cluster/clients_flow.py --marrow .build/bin/marrow --mode serve --ogmios 6.15.0
+python3 tools/cluster/clients_flow.py --marrow .build/bin/marrow --reference-spend
 python3 tools/cluster/dormancy.py --marrow .build/bin/marrow
 python3 tools/cluster/cluster.py --relay marrow --marrow .build/bin/marrow --scenario bad-body
 ```
 
 The lab copies an immutable prefix and leaves the source unchanged. `--profile-release` selects the exact node release in the profile. Without it the lab uses 10.5.3 for both Vector networks. Add `--node dingo` before `--` to use Dingo as the source peer for a Vector follower check. The private cluster creates disposable identities in memory. No public node participates.
+
+## Check a relay build
+
+Run `python3 tools/release/evidence.py record --out DIR` on each of two Linux build hosts. Use a new output directory on each host. Compare the two records with `python3 tools/release/evidence.py check --build DIR_A --build DIR_B`. Without the test results, this check reports missing evidence.
+
+For a full check, add `--report FILE` for each [two-host sync](tools/sync/bench.py), `--qualification DIR` for each [client test directory](tools/qualification/qualify.py) and `--migration FILE` for each [rollback rehearsal](tools/migration/rehearse.py). Use the packaged build in every case. Each network needs a full sync comparison and both launch modes for the client and migration checks. A passing report does not authorize deployment.
 
 ## Release order
 

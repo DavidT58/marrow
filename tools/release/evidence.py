@@ -37,8 +37,10 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
 from pathlib import Path
 import re
+import signal
 import shutil
 import subprocess
 import sys
@@ -343,16 +345,32 @@ def check_control(findings, kind, spec, manifest, release):
     check_settings(findings, f"the {kind} control", spec["env"].keys())
 
 
-def unverified(run, spec, blocks):
+def unverified(run, spec, blocks, source):
     """Why a successful run does not show what bench.py checks."""
     kind, checks = run["node"], run["checks"]
     required = probe.CORE if kind == "dingo" else probe.STRICT
     problems = [f"{name} not compared" for name in required if name not in checks["state"]]
     problems += probe.state_problems(checks["state"], kind)
+    ready = checks.get("ready_state", {})
+    for name in probe.READY:
+        if ready.get(name) not in ("exact", "equivalent"):
+            problems.append(f"{name} not verified before the forced stop")
+    if source.get("utxo") and any(checks.get("utxo", {}).get(key) != source["utxo"][key]
+                                  for key in ("outputs", "rows_blake2b256")):
+        problems.append("the recovered output set differs from the source")
     if checks["serving"]["chainsync_headers"] != blocks:
         problems.append("did not serve the whole chain")
-    if not {"ready_s", "recovered_s"} <= run["times"].keys():
-        problems.append("no ready and recovery time")
+    samples = source.get("sample_blocks")
+    if not isinstance(samples, int) or not 0 < samples <= blocks or checks["serving"]["blockfetch_blocks"] != samples:
+        problems.append("did not serve the expected block samples")
+    times = run["times"]
+    stages = [times.get(name) for name in ("n2c_s", "tip_s", "fetch_s", "query_s")]
+    if (any(not isinstance(t, (int, float)) or not math.isfinite(t) or t < 0
+            for t in [*stages, times.get("recovered_s")])
+            or stages != sorted(stages) or times.get("ready_s") != stages[-1]):
+        problems.append("missing or inconsistent sync and recovery times")
+    if run.get("stop", {}).get("status") not in (0, -signal.SIGINT):
+        problems.append("no orderly stop after recovery")
     if run["argv"][0] != spec["binary"]:
         problems.append("ran another program than the recorded one")
     if run["resources"].get("oom_kills"):
@@ -372,7 +390,7 @@ def check_runs(findings, document):
     blocks = sum(era["blocks"] for era in document["work"].values())
     for run in runs:
         if run["ok"]:  # the lab gate judges a failed run
-            problems = unverified(run, document["nodes"][run["node"]], blocks)
+            problems = unverified(run, document["nodes"][run["node"]], blocks, document["source"])
             findings.require(not problems, f"run {run['sequence']} ({run['node']}): {'; '.join(problems)}")
 
 

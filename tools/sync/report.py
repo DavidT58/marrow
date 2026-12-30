@@ -73,6 +73,17 @@ def shortfalls(name, runs):
     return reasons
 
 
+def cpu_list(cpus):
+    """The Linux Cpus_allowed_list notation of the assigned logical processors."""
+    ranges = []
+    for cpu in sorted(cpus):
+        if ranges and cpu == ranges[-1][1] + 1:
+            ranges[-1][1] = cpu
+        else:
+            ranges.append([cpu, cpu])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
+
+
 def lab_gate(report):
     """The verdict of the comparison measured here: pass, fail or unproven."""
     names, runs, limits = list(report["nodes"]), report["runs"], report["limits"]
@@ -92,6 +103,9 @@ def lab_gate(report):
             reasons.append("the test driver shares CPUs with the candidates")
     elif set(limits["candidate_cpus"]) & set(limits["source_cpus"]):
         reasons.append("the candidates share CPUs with the source peer")
+    allowed = cpu_list(limits["candidate_cpus"])
+    if not allowed or any(run["resources"].get("cpus_allowed") != allowed for run in done):
+        reasons.append("not every candidate ran on the assigned CPUs")
     if not all(run["resources"].get("memory_limit") for run in done):
         reasons.append("a candidate ran without a memory limit of its own")
     elif not limits.get("memory_bytes") or any(
@@ -103,8 +117,10 @@ def lab_gate(report):
                        "time on Vector mainnet); compare with --tracing quiet")
     if limits["filesystem"] in ("tmpfs", "ramfs"):
         reasons.append("the data volumes are in memory")
-    if any(max(run["resources"]["source_cpu_fraction"], run["resources"].get("source_busy_fraction", 0))
-           > BUSY_SOURCE for run in done):
+    if any("source_busy_fraction" not in run["resources"] for run in done):
+        reasons.append("no measurement of other work on the source CPUs")
+    elif any(max(run["resources"]["source_cpu_fraction"], run["resources"]["source_busy_fraction"])
+             > BUSY_SOURCE for run in done):
         reasons.append("the source peer was busy: it may have limited a candidate")
     if foreign := max((run["resources"]["foreign_cpu_fraction"] for run in done), default=0):
         if foreign > FOREIGN_WORK:
@@ -136,7 +152,7 @@ def lab_gate(report):
     ratio = None
     if "marrow" not in names:
         reasons.append("marrow was not run")
-    elif best and "ready_s" in summary["marrow"]:
+    elif best and summary[best]["ready_s"]["median"] > 0 and "ready_s" in summary["marrow"]:
         ratio = summary["marrow"]["ready_s"]["median"] / summary[best]["ready_s"]["median"]
     verdict = "unproven"
     if not reasons:

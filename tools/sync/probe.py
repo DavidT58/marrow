@@ -16,11 +16,11 @@ import utxo
 N2C_VERSIONS = {"vector-mainnet": 20, "vector-testnet": 20, "prime-mainnet": 18,
                 "prime-testnet": 18, "cardano-mainnet": 23, "cardano-preprod": 23}
 # Answers that must equal the stock node's answers at the fixed point.
-CORE = ("chain point", "block number", "ledger tip", "epoch", "protocol parameters",
-        "stake pools", "UTxO")
+READY = ("chain point", "epoch", "protocol parameters")
+CORE = READY + ("block number", "ledger tip", "stake pools", "UTxO")
 # The consensus nonces and counters too, except for Dingo: v0.103.3 encodes them with one
 # field more than the 10.x nodes (and era bounds and genesis values otherwise).
-STRICT = CORE + ("chain dep state",)
+STRICT = CORE + ("chain dep state", "system start", "era history", "current era", "genesis config")
 PIPELINE = 100  # ChainSync requests in flight
 ERAS = ("Byron", "Byron", "Shelley", "Allegra", "Mary", "Alonzo", "Babbage", "Conway")
 # Bytes of canonical UTxO rows held in memory before they go, sorted, to a temporary run.

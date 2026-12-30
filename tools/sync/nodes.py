@@ -47,6 +47,8 @@ if group:  # a user scope holds this process already
     with open(group + "/cgroup.procs", "w") as procs:
         procs.write("0")
 os.sched_setaffinity(0, cpus)
+if os.sched_getaffinity(0) != set(cpus):
+    sys.exit("the effective processor set differs from the requested one")
 os.write(pipe, str(time.monotonic_ns()).encode())
 os.close(pipe)
 os.execve(argv[0], argv, env)

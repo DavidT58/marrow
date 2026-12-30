@@ -99,6 +99,7 @@ def sync_report(network):
     specs["dingo"]["version"] = "v0.103.3 (commit 1e97487)"
     for kind, spec in specs.items():
         spec["env"] = {"MARROW_CACHE": "/lab/cache"} if kind == "marrow" else {}
+    utxo = {"outputs": point["outputs"], "rows_blake2b256": point["utxo_blake2b256"]}
     order = report.orders(list(specs), 3)
     runs = []
     for turn, row in enumerate(order):
@@ -106,17 +107,21 @@ def sync_report(network):
             runs.append({
                 "sequence": len(runs), "round": turn, "position": position, "node": kind, "ok": True,
                 "argv": [specs[kind]["binary"], "run"],
-                "times": {"tip_s": SECONDS[kind], "ready_s": SECONDS[kind], "recovered_s": 1.0},
+                "times": {"n2c_s": 0.1, "tip_s": SECONDS[kind] - 1.0, "fetch_s": SECONDS[kind],
+                          "query_s": SECONDS[kind], "ready_s": SECONDS[kind], "recovered_s": 1.0},
+                "stop": {"status": 0},
                 "resources": {"cpu_s": 1.0, "rss_peak_bytes": 1, "written_bytes": 1, "data_bytes": 1,
                               "memory_limit": True, "oom_kills": 0, "remote_sessions": 1,
                               "memory_max_bytes": 16 << 30, "swap_max_bytes": 0,
+                              "cpus_allowed": "0", "source_busy_fraction": 0.1,
                               "source_cpu_fraction": 0.1, "foreign_cpu_fraction": 0.0},
                 "checks": {"state": dict.fromkeys(probe.STRICT, "exact"),
+                           "ready_state": dict.fromkeys(probe.READY, "exact"), "utxo": dict(utxo),
                            "serving": {"chainsync_headers": point["height"], "blockfetch_blocks": 1}},
                 **({"dingo_yaml": reference.DINGO_CONFIG + nodes.DINGO_STRICT} if kind == "dingo" else {})})
     return {"schema": "marrow-sync-bench/1", "network": network, "chunks": point["chunks"],
             "source": {"node": f"cardano-node {release}", "tip": {**point["tip"], "era": point["era"]},
-                       "utxo": {"outputs": point["outputs"], "rows_blake2b256": point["utxo_blake2b256"]},
+                       "utxo": utxo, "sample_blocks": 1,
                        "host": dict(HOSTS["source"])},
             "work": {point["era"]: {"blocks": point["height"]}}, "host": dict(HOSTS["bench"]),
             "limits": {"candidate_cpus": [0], "source_cpus": [1], "harness_cpus": [1], "link": "wireguard",
@@ -365,7 +370,7 @@ class Eligibility(unittest.TestCase):
         def slower(document):
             for run in document["runs"]:
                 if run["node"] == "marrow":
-                    run["times"]["ready_s"] = 450.0  # 0.75 of Dingo, above two thirds
+                    run["times"].update(query_s=450.0, ready_s=450.0)  # 0.75 of Dingo, above two thirds
 
         def state(document):
             return first_run(document, "marrow")["checks"]["state"]
@@ -394,6 +399,12 @@ class Eligibility(unittest.TestCase):
             (lambda d: first_run(d, "marrow").update(ok=False, failure="stalled"), "fail", "runs failed"),
             (lambda d: state(d).update(UTxO="different"), "fail", "UTxO: different"),
             (lambda d: state(d).pop("UTxO"), "fail", "UTxO not compared"),
+            (lambda d: first_run(d, "marrow")["checks"]["ready_state"].pop("epoch"), "fail", "before the forced stop"),
+            (lambda d: first_run(d, "marrow")["times"].update(ready_s=100.0), "fail", "inconsistent sync"),
+            (lambda d: first_run(d, "marrow")["checks"]["utxo"].update(outputs=0), "fail", "recovered output set"),
+            (lambda d: first_run(d, "marrow")["checks"]["serving"].update(blockfetch_blocks=0), "fail", "block samples"),
+            (lambda d: first_run(d, "marrow")["stop"].update(status=-9), "fail", "orderly stop"),
+            (lambda d: state(d).update({"genesis config": "different"}), "fail", "genesis config: different"),
             (lambda d: first_run(d, "dingo").update(dingo_yaml=reference.DINGO_CONFIG), "fail",
              "strict UTxO validation"),
             (lambda d: d["runs"].reverse(), "fail", "planned order"),

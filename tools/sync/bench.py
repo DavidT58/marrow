@@ -30,7 +30,7 @@ data volume and that peer as its only upstream, and times from the node's start:
     n2c     its node-to-client socket answers
     tip     its tip is the source's last block (slot and hash)
     fetch   a node-to-node client finds that block and receives its bytes over BlockFetch
-    query   it answers ledger queries at that point
+    query   the answers at that point agree with the source before the forced stop
     ready   the last of these: the time that the gate compares
 
 Then SIGKILL, and a restart without an upstream: the node must come back to the same block
@@ -488,14 +488,19 @@ def sync(lab, process, run, record):
         return process.elapsed()
 
     times["fetch_s"] = until(lab, process, fetched, "BlockFetch of the tip")
-    light = {name: query for name, query in lab.requests.items()
-             if name in ("chain point", "epoch", "protocol parameters")}
+    light = {name: lab.requests[name] for name in probe.READY if name in lab.requests}
+    expected = {name: lab.answers[name] for name in light}
 
     def queried():
-        answers = probe.ask(run / "node.socket", lab.magic, lab.version, light)
+        answers = probe.ask(run / "node.socket", lab.magic, lab.version, light,
+                            lab.tip if lab.headroom else None)
         silent = {name: value for name, value in answers.items() if isinstance(value, str)}
-        if not silent:  # verify() compares the values after the restart
-            return process.elapsed()
+        if not silent:
+            elapsed = process.elapsed()
+            ready = record["checks"]["ready_state"] = probe.compare(expected, answers)
+            if problems := probe.state_problems(ready, record["node"]):
+                raise reference.Failure("incorrect state before SIGKILL: " + "; ".join(problems))
+            return elapsed
         if process.elapsed() > times["tip_s"] + QUERY_WINDOW:
             raise reference.Failure(f"no ledger answers at the tip: {silent}")
         return None
@@ -584,7 +589,7 @@ def run_once(lab, node, sequence):
     plan = lab.plan
     run = Path(plan["work"]) / f"{sequence:02}-{node}"
     run.mkdir()  # fails if the data volume is not new
-    record = {"ok": False, "times": {}, "resources": {}, "checks": {}}
+    record = {"node": node, "ok": False, "times": {}, "resources": {}, "checks": {}}
     processes = []
     try:
         with open(plan["nodes"][node]["binary"], "rb") as binary:  # warm, for every run
@@ -657,6 +662,7 @@ def inside(plan, source=None):
         "schema": "marrow-sync-bench/1", "network": plan["network"], "chunks": plan["chunks"],
         "source": {"node": lab.info["node"], "tip": lab.end, "prefix_sha256": lab.digest,
                    "served_chunks": plan["served_chunks"], "served_tip": lab.info["tip"],
+                   "sample_blocks": sum(length for _, _, length, _ in lab.proof["ranges"]),
                    "available_chunks": plan["available_chunks"]},
         "work": lab.work, "host": plan["host"],
         "limits": {"candidate_cpus": plan["cpus"], "source_cpus": lab.source_cpus,
@@ -677,7 +683,7 @@ def inside(plan, source=None):
             for position, node in enumerate(order):
                 sequence = len(document["runs"])
                 say(f"run {sequence + 1}/{planned}: {node}")
-                record = {"sequence": sequence, "node": node, "round": turn,
+                record = {"sequence": sequence, "round": turn,
                           "position": position, **run_once(lab, node, sequence)}
                 if record["ok"]:
                     say(f"run {sequence + 1}/{planned}: {node} ready in "

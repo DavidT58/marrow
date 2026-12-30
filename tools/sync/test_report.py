@@ -17,6 +17,7 @@ def run(node, ready, ok=True):
             "resources": {"cpu_s": 1.0, "rss_peak_bytes": 1, "written_bytes": 1,
                           "data_bytes": 1, "memory_limit": True, "source_cpu_fraction": 0.1,
                           "memory_max_bytes": 16 << 30, "swap_max_bytes": 0,
+                          "cpus_allowed": "0", "source_busy_fraction": 0.1,
                           "foreign_cpu_fraction": 0.02}}
 
 
@@ -116,6 +117,19 @@ class Gate(unittest.TestCase):
             value = document(self.seconds)
             change(value)
             self.assertEqual(gate(value)["verdict"], "unproven", change.__name__)
+
+    def test_measurements_must_cover_both_cpu_sets(self):
+        value = document(self.seconds)
+        value["limits"].update(candidate_cpus=[0, 8, 1, 9], source_cpus=[2, 3])
+        for row in value["runs"]:
+            row["resources"]["cpus_allowed"] = "0-1,8-9"
+        self.assertEqual(gate(value)["verdict"], "pass")
+        resources = value["runs"][0]["resources"]
+        resources["cpus_allowed"] = "0-1"
+        self.assertEqual(gate(value)["verdict"], "unproven")
+        resources["cpus_allowed"] = "0-1,8-9"
+        del resources["source_busy_fraction"]
+        self.assertEqual(gate(value)["verdict"], "unproven")
 
     def test_equal_memory_and_no_swap_are_observed_not_just_requested(self):
         for key, wrong in (("memory_max_bytes", 32 << 30), ("swap_max_bytes", 1 << 30)):

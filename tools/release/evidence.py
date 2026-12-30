@@ -299,6 +299,9 @@ def check_point(findings, document, point, release):
     blocks = sum(era["blocks"] for era in document["work"].values())
     findings.require(blocks == point["height"],
                      f"{blocks} blocks measured, not the {point['height']} of the release point")
+    transactions = sum(era["transactions"] for era in document["work"].values())
+    findings.require(transactions == point["transactions"],
+                     f"{transactions} transactions measured, not the {point['transactions']} of the release point")
     if utxo := source.get("utxo"):
         findings.require((utxo["outputs"], utxo["rows_blake2b256"])
                          == (point["outputs"], point["utxo_blake2b256"]),

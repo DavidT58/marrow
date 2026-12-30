@@ -32,6 +32,9 @@ def anchor(ref):
 def check_anchor(point, result, digest):
     for key in ('network', 'tip', 'height', 'era', 'protocol', 'epoch', 'nonce'):
         assert result[key] == point[key], (key, result[key], point[key])
+    if 'transactions' in point:
+        for key in ('transactions', 'script_runs', 'collateral_transactions'):
+            assert result[key] == point[key], (key, result[key], point[key])
     assert result['utxo'] == point['outputs'] and result['coin'] == point['lovelace'], result
     assert digest == point['utxo_blake2b256'], (digest, point['utxo_blake2b256'])
     print(f'anchor: {result["network"]} at {point["tip"]["hash"]}, UTxO {digest}', flush=True)

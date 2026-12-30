@@ -218,6 +218,147 @@ priv fn Store.take_snapshot_error(mut s: Store) -> str needs { Native } {
     }
 }
 
+priv const FULL: str = "too many live snapshots"
+
+test "many changes of one key take one overlay entry, at its value before them" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("pin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open(dir.join("db")?, lab(64), true)?
+        defer db.close()
+        db.commit(.Origin, .Origin, [made("R1", "", 1, [put("k", "first")])])?
+        let blocks: Vec<Block> = []
+        let previous = "R1"
+        for slot in 2..=60u64 {
+            let name = "R$slot"
+            let writes: Vec<Write> = [put("k", "$slot.a"), del("k"), put("k", "$slot.b")]
+            if slot % 7 == 0 { writes.push(del("k")) }
+            blocks.push(made(name, previous, slot, writes))
+            previous = name
+        }
+        db.commit(at("R1", 1), at("R1", 1), blocks)?
+        for height in 0..=60u64 {
+            let value = if height == 0 {
+                "<none>"
+            } else if height == 1 {
+                "first"
+            } else if height % 7 == 0 {
+                "<none>"
+            } else {
+                "$height.b"
+            }
+            let pin = db.pin(height)?
+            assert read(pin, db, "k") == value
+            assert scanned(pin, db) == if value == "<none>" { "" } else { "${hex("k")}=$value " }
+            // One entry, whatever the number of changes above the pinned height.
+            let held = if height == 60 { 0 } else { 64 + 2 + if value == "<none>" { 0 } else { value.len() } }
+            assert db.pin_stats().overlay_bytes == held
+            db.unpin(move pin)
+        }
+    }
+}
+
+test "the byte limit counts each overlay exactly, and all of them together" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("pin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        {
+            let db = open(path, lab(8), true)?
+            defer db.close()
+            db.commit(.Origin, .Origin, [made("E1", "", 1, [put("k", std.text.repeat("a", 100))])])?
+            db.commit(at("E1", 1), at("E1", 1), [made("E2", "E1", 2, [put("k", "b")])])?
+        }
+        // At height 1 the overlay holds "k" with its 100 bytes: 64, 2 for the stored key, 100.
+        {
+            let db = open(path, lab(8), false, .{ bytes: 165 })?
+            defer db.close()
+            assert pin_error(mut db, 1) == FULL
+            assert pin_error(mut db, 2) == "pinned"
+        }
+        {
+            let db = open(path, lab(8), false, .{ bytes: 331 })?
+            defer db.close()
+            let one = db.pin(1)?
+            assert db.pin_stats().overlay_bytes == 166
+            assert pin_error(mut db, 1) == FULL
+            db.unpin(move one)
+            assert pin_error(mut db, 1) == "pinned"
+        }
+        let db = open(path, lab(8), false, .{ bytes: 332 })?
+        defer db.close()
+        let one = db.pin(1)?
+        let two = db.pin(1)?
+        assert db.pin_stats().overlay_bytes == 332
+        db.unpin(move one)
+        db.unpin(move two)
+    }
+}
+
+priv fn drop_undo(db: Store, height: u64) needs { Native } fails { Error } {
+    let batch = Native.batch_create()
+    defer Native.batch_destroy(batch)
+    Native.batch_delete(batch, height_key(KIND_UNDO, height))
+    let error: u64 = 0
+    Native.batch_write(db.db, db.write, batch, mut error)
+    check(error, "drop undo")?
+}
+
+test "a refused pin reads no more history than its limits need" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("pin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open(dir.join("db")?, lab(8), true, .{ count: 1, bytes: 200 })?
+        defer db.close()
+        extend(mut db, "A", "", 1, 3)?
+        drop_undo(db, 3)?
+        let corrupt = "database is corrupt: undo record is missing"
+        assert pin_error(mut db, 2) == corrupt
+        // Block 2 alone passes the byte limit at height 1, so the record of block 3 is not read.
+        assert pin_error(mut db, 1) == FULL
+        // A full store reads no record at all.
+        let taken = db.snapshot()?
+        assert pin_error(mut db, 2) == FULL
+        db.release(taken)
+        assert pin_error(mut db, 2) == corrupt
+    }
+}
+
+test "pin statistics cover the live views, their overlays and the oldest age" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("pin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        {
+            let db = open(path, lab(8), true)?
+            defer db.close()
+            extend(mut db, "A", "", 1, 2)?
+            let none = db.pin_stats()
+            assert none.active == 0 && none.overlay_bytes == 0 && none.oldest_ms == 0
+            // utxo/A2 as absent (72), utxo/A1 (74) and last (71).
+            let low = db.pin(1)?
+            // Spins: the store's clock needs no capability, a sleep does.
+            let until = std.perf.now_ns() + 100_000_000
+            while std.perf.now_ns() < until {}
+            let taken = db.snapshot()?
+            let both = db.pin_stats()
+            assert both.active == 2 && both.overlay_bytes == 217 && both.oldest_ms >= 100
+            db.unpin(move low)
+            let one = db.pin_stats()
+            assert one.active == 1 && one.overlay_bytes == 0
+            db.release(taken)
+            assert db.pin_stats().active == 0
+        }
+        // A lapsed pin no longer counts, though the next commit or pin frees it.
+        let db = open(path, lab(8), false, .{ lease_ms: 0 })?
+        defer db.close()
+        let gone = db.pin(1)?
+        let after = db.pin_stats()
+        assert after.active == 0 && after.overlay_bytes == 0 && after.oldest_ms == 0
+        db.unpin(move gone)
+    }
+}
+
 // The model test: random blocks and branch switches, every retained height read back.
 
 priv struct Op {

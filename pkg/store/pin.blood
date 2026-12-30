@@ -7,9 +7,22 @@ namespace store
 priv struct Past {
     // As stored, with the kind prefix.
     key: Vec<u8>
-    // The block height and the position in its undo record.
-    order: u64
     old: Option<Vec<u8>>
+}
+
+/// A stored key while an overlay is collected. It orders as its bytes do, with a faster
+/// comparison than that of `Vec<u8>`.
+priv struct ByteKey {
+    bytes: Vec<u8>
+}
+
+impl std.Eq for ByteKey {
+    fn eq(a: Self, b: Self) -> bool { std.bytes.eq(a.bytes, b.bytes) }
+}
+
+impl std.Ord for ByteKey {
+    fn cmp(a: Self, b: Self) -> std.Ordering { std.bytes.cmp(a.bytes, b.bytes) }
+    fn unordered(_v: Self) -> bool { false }
 }
 
 /// A read view of the ledger state at one height of the retained window. It keeps showing that
@@ -25,13 +38,16 @@ pub struct Pin {
 }
 
 /// Pins the ledger state after the first `height` blocks, at or above the immutable height.
+/// A full store, and overlays beyond `SnapshotLimits.bytes`, fail `SnapshotLimit`: the first
+/// before any history is read, the second as soon as the limit is passed.
 pub fn Store.pin(mut s: Store, height: u64) -> Pin needs { Native } fails { Error } {
     if height < s.immutable { fail .BeyondRollback }
     if height > s.height { fail .UnknownPoint }
+    let (slot, room) = reserve(mut s)?
     // The store is borrowed exclusively, so these reads and the snapshot see one state.
     let tip = tip_at(s.db, s.read, height)?
-    let (past, held) = past_above(s, height)?
-    let view = register(mut s, past, held)?
+    let (past, held) = past_above(s, height, room)?
+    let view = register(mut s, slot, past, held)
     Pin { view, tip }
 }
 
@@ -109,36 +125,50 @@ priv fn state_key_at(iter: IterRef) -> Option<Vec<u8>> needs { Native } {
 }
 
 /// The entries that the blocks above `height` changed, as they were at `height`, sorted by key,
-/// and their size.
-priv fn past_above(s: Store, height: u64) -> (Vec<Past>, u64) needs { Native } fails { Error } {
-    let past: Vec<Past> = []
+/// and their size. Fails `SnapshotLimit` as soon as the size passes `room`. Besides what it
+/// returns, it holds one undo record and the map that collects the entries.
+priv fn past_above(s: Store, height: u64, room: u64) -> (Vec<Past>, u64) needs { Native } fails { Error } {
+    let changed = std.BTreeMap.new<ByteKey, Option<Vec<u8>>>()
+    let held: u64 = 0
     if height < s.height {
         // The undo records follow each other, so one iterator reads them all.
         let iter = Native.iter_create(s.db, s.read)
         defer Native.iter_destroy(iter)
         Native.iter_seek(iter, height_key(KIND_UNDO, height + 1))
+        // Both are reused: only the entries that are kept get copies of their own.
+        let record = std.bytes.Bytes.new()
+        let key = ByteKey { bytes: [] }
         for at in height + 1..=s.height {
             if Native.iter_valid(iter) == 0 || !std.bytes.eq(iter_key(iter), height_key(KIND_UNDO, at)) {
                 check_iter(iter)?
                 fail corrupt("undo record is missing")
             }
-            let entries = decode_undo(iter_value(iter))?
-            while entries.try_pop() is .Some(entry) {
-                let Undo { key, old } = move entry
-                past.push(Past { key, order: (at << 32) | entries.len(), old })
+            let bytes = iter_value_into(iter, mut record)
+            let cursor: u64 = 0
+            for _ in 0..undo_count(bytes, mut cursor)? {
+                let entry = undo_entry(bytes, mut cursor)?
+                key.bytes.clear()
+                key.bytes.push_bytes(entry.key)
+                // Blocks rise and writes keep their order, so the first change of a key holds its
+                // value at `height`.
+                if changed.contains(key) { continue }
+                held += 64 + entry.key.len()
+                if entry.old is .Some(value) { held += value.len() }
+                if held > room { fail .SnapshotLimit }
+                let old: Option<Vec<u8>> = if entry.old is .Some(value) { .Some(value.to_vec()) } else { .None }
+                changed.insert(ByteKey { bytes: key.bytes.clone() }, old)
             }
+            undo_end(bytes, cursor)?
             // Past the last record lie only the tombstones of rolled back blocks.
             if at < s.height { Native.iter_next(iter) }
         }
         check_iter(iter)?
     }
-    // Per key, the lowest block that changed it, at its first change, holds the old value.
-    std.slice.sort_unstable_by(mut past, { a, b => std.bytes.cmp(a.key, b.key).then(a.order.cmp(b.order)) })
-    past.dedup_by({ a, b => std.bytes.eq(a.key, b.key) })
-    let held: u64 = 0
-    for entry in past {
-        held += 64 + entry.key.len()
-        if entry.old is .Some(value) { held += value.len() }
+    // The entries move out of the map in key order, without copies.
+    let past: Vec<Past> = Vec.with_capacity(changed.len())
+    while changed.pop_first() is .Some((key, old)) {
+        let ByteKey { bytes } = move key
+        past.push(Past { key: bytes, old })
     }
     (past, held)
 }

@@ -7,6 +7,7 @@ pub enum Error {
     History
     Policy { error: selector.Error }
     Forecast { error: ledger.Error }
+    Jump { error: JumpError }
 }
 
 // While far behind, a small prefix can otherwise force one disk sync per
@@ -29,6 +30,11 @@ pub struct Coordinator {
     priv bulk: bool = false
     priv k: u64
     priv epoch_slots: u64
+    priv jumps: Jumping
+    priv jumping: bool
+    priv asked: u64 = 0
+    priv agreed: u64 = 0
+    priv missed: u64 = 0
 }
 
 /// The writer must return the trial with the number actually committed. The
@@ -63,9 +69,11 @@ priv fn refresh(mut state: ledger.State, history: chainstore.History, count: u64
 }
 
 pub fn Coordinator.new(move config: selector.Config, now: density.Now, mut state: ledger.State,
-    history: chainstore.History) -> Coordinator fails { Error } {
+    history: chainstore.History, jump_slots: Option<u64>) -> Coordinator fails { Error } {
     let k = config.chain.k
     let epoch_slots = config.chain.byron_epoch_slots
+    let jumping = config.consensus == .Genesis && jump_slots.is_some()
+    let jumps = Jumping.new(jump_slots ?? k) catch { error => fail Error.Jump { error } }
     let selection = fragment(state, history, epoch_slots)?
     let choice = selector.Selector.new(move config, now, move selection, false) catch {
         error => fail Error.Policy { error },
@@ -73,7 +81,7 @@ pub fn Coordinator.new(move config: selector.Config, now: density.Now, mut state
     let views = forecast.Forecast { time: state.time.clone() }
     let height = state.height
     refresh(mut state, history, height, mut views)?
-    Coordinator { choice, views, chain: state.chain(), peers: [], index: Map.new(), k, epoch_slots }
+    Coordinator { choice, views, chain: state.chain(), peers: [], index: Map.new(), k, epoch_slots, jumps, jumping }
 }
 
 pub fn Coordinator.status(mut c: Coordinator, status: selector.Status) { c.choice.status(status) }
@@ -86,12 +94,15 @@ pub fn Coordinator.connect(mut c: Coordinator, now: density.Now, id: u64) fails 
     }
     let pipe = pipeline.Pipeline.new(move limits, intersection_points(c.choice.selection()))
     c.index.insert(id, c.peers.len())
-    c.peers.push(Remote { id, pipe })
+    let engaged = c.jumping && c.choice.mode() != .CaughtUp
+    if engaged { c.jumps.add(id, true) catch { error => fail Error.Jump { error } } }
+    c.peers.push(Remote { id, pipe, engaged })
 }
 
 pub fn Coordinator.close(mut c: Coordinator, id: u64) {
     let _ = c.choice.drop(id)
     let .Some(i) = c.index.remove(id) else { return }
+    if c.peers[i].engaged { let _ = c.jumps.remove(id) }
     let _ = c.peers.swap_remove(i) catch { std.NotFound {} => assert false }
     if i < c.peers.len() { c.index.insert(c.peers[i].id, i) }
 }
@@ -100,6 +111,9 @@ pub struct Progress {
     pub observed: wire.Tip
     pub downloaded: Option<u64>
     pub buffered_bytes: u64
+    pub jumps: u64
+    pub agreements: u64
+    pub misses: u64
 }
 
 /// Advertised heights are used for observations, never to validate progress.
@@ -111,7 +125,8 @@ pub fn Coordinator.progress(c: Coordinator) -> Progress {
         bytes = bytes.saturating_add(p.pipe.buffered())
         if tip.number > best.number || (best.point == .Origin && tip.point != .Origin) { best = tip }
     }
-    Progress { observed: best, downloaded: c.downloaded, buffered_bytes: bytes }
+    Progress { observed: best, downloaded: c.downloaded, buffered_bytes: bytes,
+        jumps: c.asked, agreements: c.agreed, misses: c.missed }
 }
 
 pub fn Coordinator.timeline(c: Coordinator) -> view eras.Timeline from { c } { c.views.time }
@@ -139,7 +154,7 @@ pub fn Coordinator.sync(mut c: Coordinator, id: u64, now: density.Now, state: le
         e => return invalid(mut c.peers[i], e),
     }
     let payload: [u8] = match reply { .RollForward { header, .. } => header, _ => [] }
-    header_message(mut c.peers[i], mut c.choice, c.chain, c.views, now, state, history, event, payload) catch {
+    header_message(mut c.peers[i], mut c.choice, mut c.jumps, c.chain, c.views, now, state, history, event, payload) catch {
         Error.Policy { error: .Backlog } => return false,
         _ => ?,
     }
@@ -168,7 +183,8 @@ pub fn Coordinator.requests(mut c: Coordinator, id: u64, now: u64, stream: pipel
     if c.peers[i].failed { return false }
     match stream {
         .ChainSync => {
-            if c.peers[i].paused || !c.peers[i].backlog.is_empty() { return false }
+            if c.peers[i].pipe.base().is_some() && !c.peers[i].pipe.jumping() &&
+                (c.peers[i].waiting || c.peers[i].paused || !c.peers[i].backlog.is_empty()) { return false }
             while c.peers[i].pipe.next_sync(now, mut out)? {}
         },
         .BlockFetch => {
@@ -204,9 +220,10 @@ priv fn ready(choice: selector.Selector, peers: [Remote], index: Map<u64, u64>) 
 pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.State, history: chainstore.History) -> Step
     needs { headers.Native, std.tasks.Tasks } fails { Error, headers.NativeFault } {
     let close: Vec<u64> = []
+    if c.jumping { jump_answers(mut c, now, state, history)? }
     for p in mut c.peers {
         if p.dirty && !p.failed {
-            resume(mut p, mut c.choice, c.chain, c.views, now, state, history, mut c.proofs) catch {
+            resume(mut p, mut c.choice, mut c.jumps, c.chain, c.views, now, state, history, mut c.proofs) catch {
                 Error.Policy { error: .Backlog } => p.failed = true,
                 _ => ?,
             }
@@ -216,7 +233,8 @@ pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.Stat
             p.failed = true
             close.push(p.id)
         } else {
-            let requesting = !p.pipe.holds_headers(!p.backlog.is_empty())
+            let collecting = !p.engaged || p.pipe.base().is_none() || c.jumps.runs(p.id)
+            let requesting = collecting && !p.pipe.holds_headers(!p.backlog.is_empty())
             if p.requesting != requesting {
                 let reason = c.choice.set_requesting(now, p.id, requesting) catch { error => fail Error.Policy { error } }
                 p.requesting = requesting
@@ -229,7 +247,13 @@ pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.Stat
     c.bulk = decision.fetch != .Deadline
     // A header-count limit can stop both contenders before density can decide.
     let contest_end: Option<u64> = if decision.density is .Judged { contest_end, .. } { contest_end } else { .None }
-    for p in mut c.peers { p.pipe.extend_to(contest_end) }
+    for p in mut c.peers {
+        let end = contest_end
+        if p.engaged && decision.mode == .Syncing && c.jumps.read_until(p.id) is .Some(slot) {
+            end = .Some(std.num.max(end ?? 0, slot))
+        }
+        p.pipe.extend_to(end)
+    }
     for d in decision.disconnects {
         if c.index.lookup(d.peer) is .Some(i) { c.peers[i].failed = true }
         close.push(d.peer)
@@ -240,6 +264,7 @@ pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.Stat
     for id in decision.cold_gaps {
         if c.index.lookup(id) is .Some(i) && c.peers[i].branch.is_some() { reset(mut c.peers[i], c.choice) }
     }
+    if c.jumping { schedule_jumps(mut c)? }
     let out = Step { close, trial: .None, mode: decision.mode, availability: decision.haa,
         fetch: decision.fetch, deadline_ms: decision.deadline_ms }
     let .Some(candidate) = ready(c.choice, c.peers, c.index) else { c.flush_by = .None; return out }

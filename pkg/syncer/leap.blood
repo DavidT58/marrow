@@ -1,0 +1,93 @@
+namespace syncer
+
+// A FindIntersect response says what this peer claims, not what chain to
+// trust. The selector, header state and body pipeline must all hold the
+// same checked prefix before this peer can help with selection.
+priv fn jump_error(error: JumpError) -> Error { .Jump { error } }
+
+priv fn no_jump(mut c: Coordinator, i: u64) {
+    let _ = c.jumps.remove(c.peers[i].id)
+    c.peers[i].engaged = false
+    c.peers[i].waiting = false
+    reset(mut c.peers[i], c.choice)
+}
+
+// The donor can roll back or disconnect between the request and the reply.
+// In that case a successful intersection moved the remote read pointer, so
+// start a fresh search. Do not keep the previous candidate on the new pointer.
+priv fn end_jump(mut c: Coordinator, i: u64, now: density.Now, state: ledger.State, history: chainstore.History,
+    result: pipeline.JumpResult) fails { Error } {
+    let (point, outcome): (wire.Point, JumpAnswer) = match result {
+        .Found { point, .. } => (point, .Found),
+        .Missed { point, .. } => (point, .Missed),
+        .Dropped { point } => (point, .Dropped),
+    }
+    let id = c.peers[i].id
+    let agreement = if c.jumps.dynamo() is .Some(donor) && c.choice.checked(donor) is .Some(chain) {
+        c.jumps.jumped(id, point, outcome, chain) catch { e => fail jump_error(e) }
+    } else {
+        c.jumps.jumped(id, point, .Dropped, c.choice.selection()) catch { e => fail jump_error(e) }
+    }
+    let .Some(matchup) = agreement else {
+        if outcome == .Found { no_jump(mut c, i) }
+        if outcome == .Missed { c.missed += 1 }
+        return
+    }
+    let .Some(source) = c.index.lookup(matchup.donor) else { no_jump(mut c, i); return }
+    let .Some(base) = c.peers[i].pipe.base() else { no_jump(mut c, i); return }
+    // A jump to an already adopted block needs no data from the remote
+    // branch. Otherwise use only the checked donor state at that point.
+    let next: forecast.Branch = if base == point {
+        branch_at(state, history, point)?
+    } else if c.peers[source].branch is .Some(donor) {
+        donor.fork_at(base, point) catch {
+            forecast.BranchError.UnknownPoint | forecast.BranchError.PastBase => { no_jump(mut c, i); return },
+            forecast.BranchError.NotNewest => fail .History,
+        }
+    } else { no_jump(mut c, i); return }
+    let lost = c.choice.agree(now, id, matchup.donor, point) catch { error => fail Error.Policy { error } }
+    if lost.is_some() { c.peers[i].failed = true; return }
+    c.agreed += 1
+    c.peers[i].branch = .Some(move next)
+    c.peers[i].backlog = std.VecDeque.new()
+    c.peers[i].raw.clear()
+    c.peers[i].dirty = false
+}
+
+// Do not pipeline a request behind FindIntersect. Thus no peer can send a
+// new header before this turn has applied its answer. A reset or a change
+// of the immutable anchor can also finish a jump without a network event.
+priv fn jump_answers(mut c: Coordinator, now: density.Now, state: ledger.State, history: chainstore.History)
+    fails { Error } {
+    for i in 0..c.peers.len() {
+        if !c.peers[i].engaged || c.peers[i].failed { continue }
+        if c.peers[i].pipe.take_jump() is .Some(answer) { end_jump(mut c, i, now, state, history, answer)? }
+    }
+}
+
+priv fn schedule_jumps(mut c: Coordinator) fails { Error } {
+    for i in 0..c.peers.len() {
+        if !c.peers[i].engaged || c.peers[i].failed { continue }
+        let id = c.peers[i].id
+        // First establish an ordinary intersection, also after the immutable
+        // anchor moved beyond this peer's chain.
+        if c.peers[i].pipe.base().is_none() { c.peers[i].waiting = false; continue }
+        let next = c.jumps.next(id) catch { e => fail jump_error(e) }
+        c.peers[i].waiting = true
+        match next {
+            .Run => c.peers[i].waiting = false,
+            .Wait => {},
+            .Restart => no_jump(mut c, i),
+            .Jump { donor, point } | .Resume { donor, point } => {
+                if c.index.lookup(donor) is .Some(source) && !c.peers[source].failed &&
+                    c.choice.checked(donor) is .Some(chain) && chain.position(point).is_some() &&
+                    c.peers[source].pipe.jump_target(point) is .Some(target) &&
+                    c.peers[i].pipe.jump(move target) {
+                    c.asked += 1
+                } else {
+                    let _ = c.jumps.jumped(id, point, .Dropped, c.choice.selection()) catch { e => fail jump_error(e) }
+                }
+            },
+        }
+    }
+}

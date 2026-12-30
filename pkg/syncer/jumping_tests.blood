@@ -1,0 +1,468 @@
+namespace syncer
+
+// ChainSync Jumping against peers that hold chains of their own: each answers a FindIntersect as a
+// server does, found when its chain holds the point. The trunk has one Byron block a slot: block n
+// is at slot n and is point n + 1 of its chain. A chain that forks at block f holds points 1 to f
+// of the trunk.
+
+const SIZE: u64 = 10
+
+priv fn hash_of(branch: u8, number: u64) -> [u8; 32] {
+    let hash: [u8; 32] = [0; 32]
+    hash[0] = branch
+    for i in 0..8u64 { hash[31 - i] = ((number >> (8 * i)) & 255).to_u8() }
+    hash
+}
+
+/// `length` blocks: those below block `fork` are the trunk's, the others of `branch`.
+priv fn chain(length: u64, fork: u64, branch: u8) -> density.Fragment fails { density.LinkError } {
+    let out = density.Fragment.new(.None)
+    let previous: Option<[u8; 32]> = .None
+    for n in 0..length {
+        let hash = hash_of(if n < fork { 0 } else { branch }, n)
+        let link = consensus.Link { kind: .Byron, slot: n, number: n, hash, previous }
+        out.append(density.Header { link, view: .Byron { number: n, boundary: false }, time_ms: n * 1000 }, 1000)?
+        previous = .Some(hash)
+    }
+    out
+}
+
+/// Sessions of `peers` whose first intersection is the origin.
+priv fn join(mut j: Jumping, peers: [u64]) fails { JumpError } {
+    for peer in peers { j.add(peer, true)? }
+    for peer in peers { j.set_tip(peer, .Origin)? }
+}
+
+/// `peer` sends blocks `from` to `to` of `own`: each is announced before it is checked.
+priv fn send(mut j: Jumping, peer: u64, own: density.Fragment, from: u64, to: u64) fails { JumpError } {
+    for n in from..to {
+        j.header(peer, own.point(n + 1))?
+        j.set_tip(peer, own.point(n + 1))?
+    }
+}
+
+/// The answer of a server that holds `own`; `dynamo` is the dynamo's candidate.
+priv fn answer(mut j: Jumping, peer: u64, point: wire.Point, own: density.Fragment, dynamo: density.Fragment)
+    -> Option<Agreement> fails { JumpError } {
+    let found: JumpAnswer = if own.position(point) is .Some(_) { .Found } else { .Missed }
+    j.jumped(peer, point, found, dynamo)?
+}
+
+/// Answers the jumps of the jumper `peer` until it has none; the number of them.
+priv fn bisect(mut j: Jumping, peer: u64, own: density.Fragment, dynamo: density.Fragment) -> u64 fails { JumpError } {
+    let asked: u64 = 0
+    while j.role(peer) == .Some(.Jumper) {
+        let .Jump { point, .. } = j.next(peer)? else { break }
+        asked += 1
+        let _ = answer(mut j, peer, point, own, dynamo)?
+    }
+    asked
+}
+
+test "every jumper checks the same point of the dynamo, once in each jump size" {
+    let trunk = chain(60, 60, 0)?
+    let j = Jumping.new(SIZE)?
+    join(mut j, [1, 2, 3])?
+    assert j.dynamo() == .Some(1) && j.role(2) == .Some(.Jumper) && j.role(3) == .Some(.Jumper)
+    send(mut j, 1, trunk, 0, 10)?
+    assert j.next(1)? == .Run && j.next(2)? == .Wait && j.next(3)? == .Wait
+    assert j.read_until(1) == .Some(10) && j.read_until(2) == .None
+    // Block 10 passes the size: the jumpers check the tip before it.
+    send(mut j, 1, trunk, 10, 11)?
+    let first = trunk.point(10)
+    assert j.next(2)? == .Jump { donor: 1, point: first }
+    assert j.next(2)? == .Wait && !j.runs(2) && j.runs(1)
+    assert j.next(3)? == .Jump { donor: 1, point: first }
+    assert j.read_until(1) == .Some(20)
+    assert j.jumped(2, first, .Found, trunk)? == .Some(Agreement { peer: 2, donor: 1, point: first })
+    assert (try j.jumped(3, trunk.point(9), .Found, trunk)) is .Err(.Unexpected)
+    assert j.jumped(3, first, .Found, trunk)? == .Some(Agreement { peer: 3, donor: 1, point: first })
+    assert (try j.jumped(3, first, .Found, trunk)) is .Err(.Unexpected)
+    send(mut j, 1, trunk, 11, 20)?
+    assert j.next(2)? == .Wait
+    send(mut j, 1, trunk, 20, 21)?
+    assert j.next(2)? == .Jump { donor: 1, point: trunk.point(20) }
+    // A miss is searched from the last accepted point, not from the immutable tip.
+    assert j.jumped(2, trunk.point(20), .Missed, trunk)? == .None
+    assert j.next(2)? == .Jump { donor: 1, point: trunk.point(15) }
+    // A later session checks the dynamo's tip once it has an intersection.
+    j.add(4, true)?
+    assert j.next(4)? == .Wait
+    j.set_tip(4, .Origin)?
+    assert j.next(4)? == .Jump { donor: 1, point: trunk.point(21) }
+}
+
+test "no work to jump: a lone dynamo only runs and no point is asked twice" {
+    let trunk = chain(60, 60, 0)?
+    let j = Jumping.new(SIZE)?
+    join(mut j, [1])?
+    send(mut j, 1, trunk, 0, 25)?
+    assert j.next(1)? == .Run && j.runs(1) && !j.rotate(1)
+    // A session of a caught-up node or in Praos mode never jumps.
+    j.add(2, false)?
+    j.set_tip(2, .Origin)?
+    assert j.role(2) == .Some(.Disengaged) && j.next(2)? == .Run && j.runs(2)
+    join(mut j, [3])?
+    assert j.next(3)? == .Jump { donor: 1, point: trunk.point(25) }
+    // A header past the size that the forecast defers is announced again and again: there is nothing
+    // newer to check than the point that is asked, and then the point that the jumper holds.
+    j.header(1, trunk.point(51))?
+    j.header(1, trunk.point(51))?
+    let _ = answer(mut j, 3, trunk.point(25), trunk, trunk)?
+    assert j.next(3)? == .Wait
+    j.header(1, trunk.point(51))?
+    assert j.next(3)? == .Wait && j.read_until(1) == .Some(35)
+    j.set_tip(1, trunk.point(51))?
+    j.header(1, trunk.point(52))?
+    assert j.next(3)? == .Jump { donor: 1, point: trunk.point(51) }
+}
+
+test "a missed point is bisected to the first differing block, and the earliest one objects" {
+    let trunk = chain(60, 60, 0)?
+    let late = chain(60, 33, 1)?
+    let early = chain(60, 5, 2)?
+    let middle = chain(60, 17, 3)?
+    let latest = chain(60, 38, 4)?
+    let j = Jumping.new(40)?
+    join(mut j, [1, 2, 3, 4, 5])?
+    send(mut j, 1, trunk, 0, 41)?
+    assert bisect(mut j, 2, late, trunk)? <= 7
+    assert j.objector() == .Some(2)
+    assert j.next(2)? == .Resume { donor: 1, point: trunk.point(33) }
+    // An earlier disagreement takes over; the old objector waits, its resume unanswered.
+    assert bisect(mut j, 3, early, trunk)? <= 7
+    assert j.objector() == .Some(3) && j.role(2) == .Some(.Jumper) && j.next(2)? == .Wait
+    assert j.jumped(2, trunk.point(33), .Found, trunk)? == .None
+    assert j.next(2)? == .Wait
+    let _ = bisect(mut j, 4, middle, trunk)?
+    let _ = bisect(mut j, 5, latest, trunk)?
+    assert j.objector() == .Some(3) && j.next(4)? == .Wait && j.next(5)? == .Wait
+    // The objector goes on from the newest shared block.
+    assert j.next(3)? == .Resume { donor: 1, point: trunk.point(5) }
+    assert !j.runs(3)
+    let shared = Agreement { peer: 3, donor: 1, point: trunk.point(5) }
+    assert j.jumped(3, trunk.point(5), .Found, trunk)? == .Some(shared)
+    assert j.next(3)? == .Run && j.runs(3)
+    // The other dissenters object in the order of their disagreement.
+    assert j.remove(3) && j.objector() == .Some(4)
+    assert j.next(4)? == .Resume { donor: 1, point: trunk.point(17) }
+    assert j.remove(4) && j.objector() == .Some(2)
+    assert j.next(2)? == .Resume { donor: 1, point: trunk.point(33) }
+}
+
+/// Peers 2 and 3 disagree at blocks 5 and 17; peer 2 runs as the objector.
+priv fn contest(mut j: Jumping, trunk: density.Fragment, early: density.Fragment, middle: density.Fragment)
+    fails { JumpError } {
+    join(mut j, [1, 2, 3])?
+    send(mut j, 1, trunk, 0, 41)?
+    let _ = bisect(mut j, 3, middle, trunk)?
+    let _ = bisect(mut j, 2, early, trunk)?
+    assert j.next(2)? == .Resume { donor: 1, point: trunk.point(5) }
+    let _ = answer(mut j, 2, trunk.point(5), early, trunk)?
+}
+
+test "the objector keeps its part after the rollback to the found point, and loses it when it agrees" {
+    let trunk = chain(60, 60, 0)?
+    let early = chain(60, 5, 2)?
+    let middle = chain(60, 17, 3)?
+    let j = Jumping.new(40)?
+    contest(mut j, trunk, early, middle)?
+    // A server answers the request after the FindIntersect with a rollback to the found point.
+    j.rolled_back(2, trunk.point(5))?
+    assert j.objector() == .Some(2)
+    // Its own block after the shared one is what it disagrees on.
+    j.header(2, early.point(6))?
+    assert j.objector() == .Some(2)
+    // The dynamo's block there: it agrees after all, and the next dissenter resumes.
+    j.header(2, trunk.point(6))?
+    assert j.role(2) == .Some(.Disengaged) && j.next(2)? == .Run && j.objector() == .Some(3)
+    assert j.next(3)? == .Resume { donor: 1, point: trunk.point(17) }
+    let _ = answer(mut j, 3, trunk.point(17), middle, trunk)?
+    // A rollback behind the shared block disengages it as well.
+    j.rolled_back(3, trunk.point(10))?
+    assert j.role(3) == .Some(.Disengaged) && j.objector() == .None && j.dynamo() == .Some(1)
+}
+
+test "a lost dynamo: the running objector takes over and late answers count for nothing" {
+    let trunk = chain(60, 60, 0)?
+    let early = chain(60, 5, 2)?
+    let middle = chain(60, 17, 3)?
+    let j = Jumping.new(40)?
+    join(mut j, [1, 2, 3, 4])?
+    send(mut j, 1, trunk, 0, 41)?
+    let _ = bisect(mut j, 3, early, trunk)?
+    let _ = bisect(mut j, 2, middle, trunk)?
+    assert j.next(3)? == .Resume { donor: 1, point: trunk.point(5) }
+    let _ = answer(mut j, 3, trunk.point(5), early, trunk)?
+    // Peer 4 has a jump in flight while the objector sends its own headers.
+    assert j.next(4)? == .Jump { donor: 1, point: trunk.point(40) }
+    send(mut j, 3, early, 5, 20)?
+    assert j.remove(1)
+    // The running objector goes on, not the first peer in the order.
+    assert j.dynamo() == .Some(3) && j.next(3)? == .Run && j.objector() == .None
+    assert j.role(2) == .Some(.Jumper) && j.role(4) == .Some(.Jumper)
+    assert j.next(4)? == .Wait
+    assert j.jumped(4, trunk.point(40), .Found, early)? == .None
+    // The others check the new dynamo's tip.
+    assert j.next(4)? == .Jump { donor: 3, point: early.point(20) }
+    assert j.next(2)? == .Jump { donor: 3, point: early.point(20) }
+    // Its rollback is judged against the shared block: it was not asked about anything since.
+    j.rolled_back(3, early.point(10))?
+    assert j.dynamo() == .Some(3)
+    // An objector that has not resumed yet does not go first.
+    let k = Jumping.new(40)?
+    join(mut k, [1, 2, 3])?
+    send(mut k, 1, trunk, 0, 41)?
+    let _ = bisect(mut k, 3, early, trunk)?
+    assert k.remove(1) && k.dynamo() == .Some(2) && k.objector() == .None
+}
+
+test "a slow or lost dynamo without an objector: the next peer resumes at its last shared point" {
+    let trunk = chain(60, 60, 0)?
+    let j = Jumping.new(SIZE)?
+    join(mut j, [1, 2, 3])?
+    send(mut j, 1, trunk, 0, 15)?
+    let shared = trunk.point(10)
+    assert bisect(mut j, 2, trunk, trunk)? == 1 && bisect(mut j, 3, trunk, trunk)? == 1
+    assert !j.rotate(2)
+    // Its blocks come too slowly: it goes to the end of the order.
+    assert j.rotate(1)
+    assert j.dynamo() == .Some(2) && j.role(1) == .Some(.Jumper)
+    assert j.next(2)? == .Resume { donor: 2, point: shared }
+    assert j.next(1)? == .Jump { donor: 2, point: shared }
+    assert j.jumped(2, shared, .Found, trunk)? == .Some(Agreement { peer: 2, donor: 2, point: shared })
+    assert j.next(2)? == .Run && j.read_until(2) == .Some(20)
+    assert j.remove(2)
+    assert j.dynamo() == .Some(3) && j.next(3)? == .Resume { donor: 3, point: shared }
+    // Its server does not hold the point any more: it starts again alone, and the last one takes
+    // over once its late answer is in.
+    assert j.jumped(3, shared, .Missed, trunk)? == .None
+    assert j.role(3) == .Some(.Disengaged) && j.next(3)? == .Restart && j.next(3)? == .Run
+    assert j.dynamo() == .Some(1) && j.next(1)? == .Wait
+    assert j.jumped(1, shared, .Found, trunk)? == .None
+    assert j.next(1)? == .Resume { donor: 1, point: trunk.point(15) }
+}
+
+test "a late answer of a jumper still moves its candidate and nothing else" {
+    let trunk = chain(60, 60, 0)?
+    let j = Jumping.new(SIZE)?
+    join(mut j, [1, 2, 3, 4])?
+    send(mut j, 1, trunk, 0, 15)?
+    let asked = trunk.point(10)
+    assert j.next(2)? == .Jump { donor: 1, point: asked }
+    assert j.next(3)? == .Jump { donor: 1, point: asked }
+    assert j.next(4)? == .Jump { donor: 1, point: asked }
+    assert j.rotate(1)
+    // The new dynamo's own late answer is not its concern any more: it resumes.
+    assert j.jumped(2, asked, .Found, trunk)? == .None
+    assert !j.runs(2)
+    assert j.next(2)? == .Resume { donor: 2, point: .Origin }
+    assert j.jumped(3, asked, .Found, trunk)? == .Some(Agreement { peer: 3, donor: 2, point: asked })
+    assert j.jumped(4, asked, .Missed, trunk)? == .None
+    // Both check the new dynamo's tip next, and no search starts from the old point.
+    assert j.next(3)? == .Jump { donor: 2, point: .Origin }
+    assert j.next(4)? == .Jump { donor: 2, point: .Origin }
+}
+
+test "the dynamo keeps its part after a short rollback, and loses it behind its last point or at its tip" {
+    let trunk = chain(60, 60, 0)?
+    let j = Jumping.new(SIZE)?
+    join(mut j, [1, 2, 3])?
+    send(mut j, 1, trunk, 0, 15)?
+    j.rolled_back(1, trunk.point(12))?
+    j.rolled_back(1, trunk.point(10))?
+    assert j.dynamo() == .Some(1)
+    j.rolled_back(1, trunk.point(9))?
+    assert j.role(1) == .Some(.Disengaged) && j.next(1)? == .Run && j.dynamo() == .Some(2)
+    assert j.next(2)? == .Resume { donor: 2, point: .Origin }
+    let _ = j.jumped(2, .Origin, .Found, trunk)?
+    j.await_reply(2)?
+    assert j.role(2) == .Some(.Disengaged) && j.dynamo() == .Some(3)
+}
+
+test "leaving bulk sync: each peer leaves at its tip and a caught-up session never jumps" {
+    let trunk = chain(60, 60, 0)?
+    let j = Jumping.new(SIZE)?
+    join(mut j, [1, 2, 3])?
+    send(mut j, 1, trunk, 0, 11)?
+    let shared = trunk.point(10)
+    let _ = bisect(mut j, 2, trunk, trunk)?
+    let _ = bisect(mut j, 3, trunk, trunk)?
+    send(mut j, 1, trunk, 11, 15)?
+    j.await_reply(1)?
+    assert j.next(1)? == .Run && j.next(2)? == .Resume { donor: 2, point: shared }
+    let _ = j.jumped(2, shared, .Found, trunk)?
+    send(mut j, 2, trunk, 10, 15)?
+    j.await_reply(2)?
+    assert j.next(3)? == .Resume { donor: 3, point: shared }
+    let _ = j.jumped(3, shared, .Found, trunk)?
+    j.await_reply(3)?
+    assert j.dynamo() == .None && j.next(3)? == .Run
+    j.add(4, false)?
+    assert j.role(4) == .Some(.Disengaged) && j.dynamo() == .None
+    // A node that syncs again engages its new sessions.
+    j.add(5, true)?
+    assert j.dynamo() == .Some(5)
+}
+
+test "insufficient coverage: a point that left the dynamo's chain is not concluded from" {
+    let trunk = chain(60, 60, 0)?
+    let early = chain(60, 5, 2)?
+    let j = Jumping.new(40)?
+    join(mut j, [1, 2])?
+    send(mut j, 1, trunk, 0, 41)?
+    assert j.next(2)? == .Jump { donor: 1, point: trunk.point(40) }
+    assert j.jumped(2, trunk.point(40), .Missed, trunk)? == .None
+    assert j.next(2)? == .Jump { donor: 1, point: trunk.point(20) }
+    assert j.jumped(2, trunk.point(20), .Found, trunk.prefix(10))? == .None
+    assert j.role(2) == .Some(.Jumper) && j.next(2)? == .Wait
+    // The same for an objector whose shared block is gone.
+    let k = Jumping.new(40)?
+    join(mut k, [1, 2])?
+    send(mut k, 1, trunk, 0, 41)?
+    let _ = bisect(mut k, 2, early, trunk)?
+    assert k.next(2)? == .Resume { donor: 1, point: trunk.point(5) }
+    assert k.jumped(2, trunk.point(5), .Found, trunk.prefix(3))? == .None
+    assert k.role(2) == .Some(.Jumper) && k.objector() == .None
+}
+
+test "insufficient coverage: a search stops at the immutable tip, and an answer may tell nothing" {
+    let trunk = chain(60, 60, 0)?
+    // The candidate after the immutable tip moved to block 9.
+    let pruned = trunk.prefix(60)
+    pruned.advance(10)
+    let tip = pruned.point(0)
+    assert tip == trunk.point(10) && pruned.point(15) == trunk.point(25)
+    let j = Jumping.new(40)?
+    join(mut j, [1, 2])?
+    send(mut j, 1, trunk, 0, 41)?
+    assert j.next(2)? == .Jump { donor: 1, point: trunk.point(40) }
+    let _ = j.jumped(2, trunk.point(40), .Missed, pruned)?
+    assert j.next(2)? == .Jump { donor: 1, point: pruned.point(15) }
+    // A peer without the immutable tip shares nothing to object from.
+    let k = Jumping.new(SIZE)?
+    k.add(1, true)?
+    k.set_tip(1, tip)?
+    join(mut k, [2])?
+    assert k.next(2)? == .Jump { donor: 1, point: tip }
+    assert k.jumped(2, tip, .Missed, pruned)? == .None
+    assert k.role(2) == .Some(.Disengaged) && k.next(2)? == .Restart && k.next(2)? == .Run
+    join(mut k, [3])?
+    assert k.next(3)? == .Jump { donor: 1, point: tip }
+    assert k.jumped(3, tip, .Dropped, pruned)? == .None
+    assert k.role(3) == .Some(.Jumper) && k.next(3)? == .Wait
+    assert k.rotate(1) && k.dynamo() == .Some(3)
+    assert k.next(3)? == .Resume { donor: 3, point: .Origin }
+    assert k.jumped(3, .Origin, .Dropped, pruned)? == .None
+    assert k.next(3)? == .Restart && k.dynamo() == .Some(1)
+}
+
+@derive(Copy)
+priv struct Rng {
+    state: u64
+}
+
+/// SplitMix64.
+@overflow(wrap)
+priv fn draw(mut r: Rng) -> u64 {
+    r.state += 0x9E3779B97F4A7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+priv fn below(mut r: Rng, n: u64) -> u64 { draw(mut r) % n }
+
+/// The invariants of `CSJInvariants` and of `ContextWith`: one dynamo while a peer is engaged, at
+/// most one objector, and no dissenter with an earlier disagreement than it.
+priv fn check(j: Jumping) {
+    let engaged: u64 = 0
+    let dynamos: u64 = 0
+    let objectors: u64 = 0
+    let objector: u64 = 0
+    let dissenter: u64 = std.u64.MAX
+    for m in j.members {
+        match m.part {
+            .Disengaged { .. } => {},
+            .Dynamo { .. } => { engaged += 1; dynamos += 1 },
+            .Objector { bad, .. } => { engaged += 1; objectors += 1; objector = rank(bad) },
+            .Dissenting { bad, .. } => { engaged += 1; dissenter = std.num.min(dissenter, rank(bad)) },
+            _ => engaged += 1,
+        }
+    }
+    assert dynamos == (if engaged > 0 { 1 } else { 0 })
+    assert objectors <= 1
+    if dissenter != std.u64.MAX { assert objectors == 1 && objector <= dissenter }
+}
+
+/// Random sessions, answers and faults; the answers are not those of any one chain.
+priv fn walk(seed: u64, trunk: density.Fragment) fails { JumpError } {
+    let r = Rng { state: seed }
+    let j = Jumping.new(1 + below(mut r, 8))?
+    let peers: Vec<u64> = []
+    let asked: Vec<(u64, wire.Point)> = []
+    let last: u64 = 0
+    let sent: u64 = 0
+    for _ in 0..600u64 {
+        let pick = below(mut r, 20)
+        if pick < 3 && peers.len() < 7 {
+            last += 1
+            j.add(last, below(mut r, 8) != 0)?
+            j.set_tip(last, .Origin)?
+            peers.push(last)
+        } else if peers.is_empty() {
+            continue
+        } else {
+            let at = below(mut r, peers.len())
+            let peer = peers[at]
+            if pick == 3 {
+                assert j.remove(peer)
+                let _ = peers.swap_remove(at) catch { std.NotFound {} => assert false }
+                asked.retain { a => a.0 != peer }
+            } else if pick == 4 {
+                let _ = j.rotate(peer)
+            } else if pick == 5 && below(mut r, 4) == 0 {
+                j.await_reply(peer)?
+            } else if pick == 6 {
+                j.rolled_back(peer, trunk.point(below(mut r, sent + 1)))?
+            } else if pick < 11 {
+                if j.dynamo() is .Some(d) && sent < trunk.len() {
+                    sent += 1
+                    j.header(d, trunk.point(sent))?
+                    j.set_tip(d, trunk.point(sent))?
+                }
+                if j.objector() is .Some(o) { j.header(o, trunk.point(1 + below(mut r, trunk.len())))? }
+            } else if pick < 16 {
+                match j.next(peer)? {
+                    .Jump { donor, point } => {
+                        assert j.dynamo() == .Some(donor)
+                        asked.push((peer, point))
+                    },
+                    .Resume { donor, point } => {
+                        assert j.dynamo() == .Some(donor) || donor == peer
+                        asked.push((peer, point))
+                    },
+                    _ => {},
+                }
+            } else if !asked.is_empty() {
+                let i = below(mut r, asked.len())
+                let (id, point) = asked[i]
+                let _ = asked.swap_remove(i) catch { std.NotFound {} => assert false }
+                let roll = below(mut r, 9)
+                let answer: JumpAnswer = if roll == 0 { .Dropped } else if roll < 5 { .Missed } else { .Found }
+                if j.jumped(id, point, answer, trunk)? is .Some(agreed) {
+                    assert agreed.peer == id && agreed.point == point && trunk.position(point) is .Some(_)
+                }
+            }
+        }
+        // A peer with an unanswered FindIntersect sends nothing else.
+        for a in asked { assert j.next(a.0)? == .Wait }
+        check(j)
+    }
+}
+
+test "random sessions keep one dynamo, at most one objector and the earliest disagreement" {
+    let trunk = chain(300, 300, 0)?
+    for seed in 1..=60u64 { walk(seed, trunk)? }
+}

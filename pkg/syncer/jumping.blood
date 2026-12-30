@@ -1,0 +1,543 @@
+namespace syncer
+
+// ChainSync Jumping (CSJ) of ouroboros-consensus 88ae3dbc203891130b77247d9efd0f5606da1533 as one
+// deterministic state machine. In Genesis bulk sync one peer, the dynamo, sends headers. The other
+// peers are jumpers: now and then they are asked with a FindIntersect whether their chain holds a
+// point of the dynamo's. A jumper that does not hold it is bisected to the first block where it
+// disagrees; the one that disagrees first becomes the objector and sends its own headers, so that the
+// density rule can judge the two chains. A peer whose part is over (no more headers, a rollback
+// behind the last point) is disengaged and runs ChainSync as without jumping.
+//
+// An answer is only a claim. It moves the candidate of a jumper to headers that the node already
+// checked on the donor's chain ([[Agreement]]) and picks the peers that send their own headers. No
+// header or body is taken without the checks that run without jumping.
+//
+// The controller holds only points. The caller keeps the headers and does the exchanges:
+//  - [[Jumping.add]] when a session starts, [[Jumping.remove]] when it closes, for any reason.
+//  - [[Jumping.set_tip]] after the first intersection and after each header of the peer that passed
+//    validation; [[Jumping.header]] before that validation, also of a header that the forecast
+//    defers; [[Jumping.rolled_back]] and [[Jumping.await_reply]] after the chain accepted them.
+//  - [[Jumping.next]] before each request and before each further reply of the peer. Jump and Resume
+//    discard the replies in flight, then send one FindIntersect (`pipeline.Pipeline.jump` with the
+//    target of the donor) and report it to [[Jumping.jumped]] exactly once, also when the pipeline
+//    could not send it. The first FindIntersect of a session does not wait for an instruction.
+//  - An [[Agreement]] makes the candidate of the peer the candidate of the donor up to its point, in
+//    chain selection, pipeline and header branch. A Resume also needs that header branch: a caller
+//    that cannot build it answers Dropped, and the peer goes on without jumping.
+//  - The patience of a peer runs only while [[Jumping.runs]]; the dynamo reads up to
+//    [[Jumping.read_until]], with `pipeline.Pipeline.extend_to`, even with a full candidate.
+//
+// https://github.com/IntersectMBO/ouroboros-consensus/blob/88ae3dbc203891130b77247d9efd0f5606da1533/ouroboros-consensus/src/ouroboros-consensus/Ouroboros/Consensus/MiniProtocol/ChainSync/Client/Jumping.hs
+// The client that runs the instructions (`nextStep`, `offerJump`, `drainThePipe`, `rollForward`):
+// https://github.com/IntersectMBO/ouroboros-consensus/blob/88ae3dbc203891130b77247d9efd0f5606da1533/ouroboros-consensus/src/ouroboros-consensus/Ouroboros/Consensus/MiniProtocol/ChainSync/Client.hs
+// The design, "The ChainSync Jumping Component":
+// https://github.com/IntersectMBO/ouroboros-consensus/blob/88ae3dbc203891130b77247d9efd0f5606da1533/docs/website/contents/references/miscellaneous/genesis_design.md
+// A real server answers the request after a FindIntersect with a rollback to the found point:
+// https://github.com/IntersectMBO/ouroboros-consensus/blob/88ae3dbc203891130b77247d9efd0f5606da1533/ouroboros-consensus/src/ouroboros-consensus/Ouroboros/Consensus/Storage/ChainDB/Impl/Follower.hs
+
+/// The part of a peer in ChainSync Jumping.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    /// Sends headers and names the points that the jumpers check.
+    Dynamo
+    /// The one disagreeing peer that sends its headers too.
+    Objector
+    /// Only answers whether its chain holds a point.
+    Jumper
+    /// Out of jumping for the rest of its session.
+    Disengaged
+}
+
+/// What the ChainSync client of a peer does next.
+@derive(Copy, Eq, Show)
+pub enum Instruction {
+    /// ChainSync as without jumping.
+    Run
+    /// Send nothing and apply no further reply.
+    Wait
+    /// Ask with FindIntersect whether the peer holds `point` of the chain of `donor`.
+    Jump { donor: u64, point: wire.Point }
+    /// As `Jump`; when found, go on with RequestNext from `point` with the header state there.
+    Resume { donor: u64, point: wire.Point }
+    /// Find an intersection from the local chain again, then run.
+    Restart
+}
+
+/// How the FindIntersect of a `Jump` or `Resume` ended (`pipeline.JumpResult`).
+@derive(Copy, Eq, Show)
+pub enum JumpAnswer {
+    Found
+    Missed
+    /// It tells nothing, as when the local chain left the point before it could be sent.
+    Dropped
+}
+
+/// The chain of `peer` holds `point` of the chain of `donor`.
+@derive(Copy, Eq, Show)
+pub struct Agreement {
+    pub peer: u64
+    pub donor: u64
+    pub point: wire.Point
+}
+
+@derive(Copy, Eq, Show)
+pub enum JumpError {
+    /// A jump size of 0.
+    BadParams
+    UnknownPeer
+    DuplicatePeer
+    /// No `Jump` or `Resume` of this point waits for an answer of the peer.
+    Unexpected
+}
+
+@derive(Copy)
+priv enum Part {
+    /// `resume`: find the intersection at its tip first. `last` is the slot of the last point that the
+    /// jumpers were asked about, plus one, or 0.
+    Dynamo { resume: bool, last: u64 }
+    /// `good` is the newest block that it shares with the dynamo, `bad` the dynamo's block after it.
+    Objector { resume: bool, good: wire.Point, bad: wire.Point }
+    /// Holds what it was asked about; `accepted` is the last point since it became a jumper.
+    Happy { accepted: Option<wire.Point> }
+    /// Holds `good`, not `bad`: it bisects the blocks between.
+    Searching { good: wire.Point, bad: wire.Point }
+    /// Disagrees as an objector does, and waits for its turn.
+    Dissenting { resume: bool, good: wire.Point, bad: wire.Point }
+    Disengaged { restart: bool }
+}
+
+/// A FindIntersect without an answer. `stale`: the part of the peer changed since.
+@derive(Copy)
+priv struct Asked {
+    point: wire.Point
+    resume: bool
+    stale: bool
+}
+
+priv struct Member {
+    id: u64
+    part: Part
+    /// The newest block of its checked candidate, `.None` before its first intersection.
+    tip: Option<wire.Point>
+    /// The point to ask about next.
+    next: Option<wire.Point>
+    asked: Option<Asked>
+}
+
+/// The parts of the peers. While one peer is engaged, exactly one is the dynamo and at most one the
+/// objector. The order of the members decides the elections.
+pub struct Jumping {
+    priv size: u64
+    priv members: Vec<Member>
+}
+
+/// `size`, above 0, is the jump size in slots: the dynamo names a point when it sends a header more
+/// than `size` slots after the last one. The reference takes 2k slots, the forecast range of Byron,
+/// its smallest; it must not be above the smallest Genesis window.
+pub fn Jumping.new(size: u64) -> Jumping fails { JumpError } {
+    if size == 0 { fail .BadParams }
+    Jumping { size, members: [] }
+}
+
+/// A new session. `engage`: Genesis mode and not caught up (`registerClient`); otherwise the peer
+/// never jumps. The first engaged peer is the dynamo. Peers need no other exit when the node catches
+/// up: each one is disengaged by its MsgAwaitReply.
+pub fn Jumping.add(mut j: Jumping, peer: u64, engage: bool) fails { JumpError } {
+    if j.index(peer) is .Some(_) { fail .DuplicatePeer }
+    let part: Part = .Disengaged { restart: false }
+    let next: Option<wire.Point> = .None
+    if engage {
+        if j.find_dynamo() is .Some(d) {
+            part = .Happy { accepted: .None }
+            next = j.members[d].tip
+        } else {
+            part = .Dynamo { resume: false, last: 0 }
+        }
+    }
+    j.members.push(Member { id: peer, part, tip: .None, next, asked: .None })
+}
+
+/// The session closed: a timeout, the density rule, patience or any other fault (`unregisterClient`).
+pub fn Jumping.remove(mut j: Jumping, peer: u64) -> bool {
+    let .Some(i) = j.index(peer) else { return false }
+    let .Some(gone) = j.members.try_remove(i) else { return false }
+    match gone.part {
+        .Dynamo { .. } => j.backfill(),
+        .Objector { .. } => j.elect(),
+        _ => {},
+    }
+    true
+}
+
+/// The newest block of the checked candidate of `peer`.
+pub fn Jumping.set_tip(mut j: Jumping, peer: u64, point: wire.Point) fails { JumpError } {
+    let i = j.member(peer)?
+    if j.members[i].part is .Disengaged { .. } { return }
+    j.members[i].tip = .Some(point)
+}
+
+/// A header of `peer` at `point`, before its validation (`onRollForward`). The dynamo's next header
+/// past the jump size makes the jumpers check its tip. An objector that sends the dynamo's block
+/// after their shared one agrees after all and is disengaged.
+pub fn Jumping.header(mut j: Jumping, peer: u64, point: wire.Point) fails { JumpError } {
+    let i = j.member(peer)?
+    let part = j.members[i].part
+    match part {
+        .Objector { bad, .. } => if point == bad {
+            j.disengage(i, false)
+            j.elect()
+        },
+        .Dynamo { resume, last } => if rank(point) > last.saturating_add(j.size) {
+            let .Some(target) = j.members[i].tip else { return }
+            j.members[i].part = .Dynamo { resume, last: rank(target) }
+            j.offer(target)
+        },
+        _ => {},
+    }
+}
+
+/// The candidate of `peer` rolled back to `point` (`onRollBackward`). The dynamo must not go behind
+/// the last point that the jumpers were asked about, nor the objector behind the shared block.
+pub fn Jumping.rolled_back(mut j: Jumping, peer: u64, point: wire.Point) fails { JumpError } {
+    let i = j.member(peer)?
+    let part = j.members[i].part
+    if part is .Disengaged { .. } { return }
+    j.members[i].tip = .Some(point)
+    match part {
+        // The reference disengages the objector here for any rollback before `bad`, also for the one
+        // to `good` that a server sends after the FindIntersect of its resume.
+        .Objector { good, bad, .. } => if point != good && rank(point) < rank(bad) {
+            j.disengage(i, false)
+            j.elect()
+        },
+        .Dynamo { last, .. } => if rank(point) < last {
+            j.disengage(i, false)
+            j.backfill()
+        },
+        _ => {},
+    }
+}
+
+/// `peer` has no more headers (`onAwaitReply`).
+pub fn Jumping.await_reply(mut j: Jumping, peer: u64) fails { JumpError } {
+    let i = j.member(peer)?
+    let part = j.members[i].part
+    match part {
+        .Dynamo { .. } => {
+            j.disengage(i, false)
+            j.backfill()
+        },
+        .Objector { .. } => {
+            j.disengage(i, false)
+            j.elect()
+        },
+        .Disengaged { .. } => {},
+        _ => j.disengage(i, false),
+    }
+}
+
+/// What the client of `peer` does next (`nextInstruction`). A `Jump` or `Resume` is given once; the
+/// peer then waits for [[Jumping.jumped]].
+pub fn Jumping.next(mut j: Jumping, peer: u64) -> Instruction fails { JumpError } {
+    let i = j.member(peer)?
+    if j.members[i].asked is .Some(_) { return .Wait }
+    let part = j.members[i].part
+    match part {
+        .Dynamo { resume, last } => {
+            if !resume { return .Run }
+            let .Some(point) = j.members[i].tip else { return .Run }
+            j.members[i].part = .Dynamo { resume: false, last }
+            j.ask(i, peer, point, true)
+        },
+        .Objector { resume, good, bad } => {
+            if !resume { return .Run }
+            let .Some(d) = j.find_dynamo() else { return .Wait }
+            j.members[i].part = .Objector { resume: false, good, bad }
+            let donor = j.members[d].id
+            j.ask(i, donor, good, true)
+        },
+        .Disengaged { restart } => {
+            if !restart { return .Run }
+            j.members[i].part = .Disengaged { restart: false }
+            .Restart
+        },
+        _ => {
+            // Without an intersection there is no candidate to move.
+            if j.members[i].tip is .None { return .Wait }
+            let .Some(d) = j.find_dynamo() else { return .Wait }
+            let .Some(point) = j.members[i].next.take() else { return .Wait }
+            let donor = j.members[d].id
+            j.ask(i, donor, point, false)
+        },
+    }
+}
+
+/// The FindIntersect of `point` ended (`processJumpResult`). `chain` is the candidate of
+/// [[Jumping.dynamo]]. An agreement is the caller's to apply before anything else of the peer.
+pub fn Jumping.jumped(mut j: Jumping, peer: u64, point: wire.Point, answer: JumpAnswer, chain: density.Fragment)
+    -> Option<Agreement> fails { JumpError } {
+    let i = j.member(peer)?
+    let .Some(asked) = j.members[i].asked else { fail .Unexpected }
+    if asked.point != point { fail .Unexpected }
+    j.members[i].asked = .None
+    if asked.resume { return if asked.stale { .None } else { j.resumed(i, point, answer, chain) } }
+    // A jumper that became the dynamo before the answer resumes instead.
+    let part = j.members[i].part
+    if !(part is .Happy { .. } | .Searching { .. }) { return .None }
+    let .Some(d) = j.find_dynamo() else { return .None }
+    let donor = j.members[d].id
+    if answer == .Dropped || chain.position(point) is .None {
+        // Nothing learnt, or the dynamo left the point: the next jump asks again.
+        if part is .Searching { .. } {
+            j.members[i].part = .Happy { accepted: .None }
+            j.members[i].next = .None
+        }
+        return .None
+    }
+    if answer == .Found {
+        j.members[i].tip = .Some(point)
+        // A part that changed while the FindIntersect was out: as in the reference, the answer
+        // still moves the candidate, and nothing else follows from it.
+        if !asked.stale {
+            match part {
+                .Searching { bad, .. } => j.search(i, point, bad, chain),
+                _ => j.members[i].part = .Happy { accepted: .Some(point) },
+            }
+        }
+        return .Some(Agreement { peer, donor, point })
+    }
+    if asked.stale { return .None }
+    match part {
+        .Searching { good, .. } => j.search(i, good, point, chain),
+        .Happy { accepted } => j.search(i, accepted ?? chain.point(0), point, chain),
+        _ => {},
+    }
+    .None
+}
+
+/// Moves the dynamo's part to the next engaged peer and the dynamo to the end of the order, as when
+/// its blocks come too slowly (`rotateDynamo`). False when `peer` is not the dynamo or no other peer
+/// is engaged.
+pub fn Jumping.rotate(mut j: Jumping, peer: u64) -> bool {
+    let .Some(i) = j.index(peer) else { return false }
+    if !(j.members[i].part is .Dynamo { .. }) { return false }
+    let .Some(old) = j.members.try_remove(i) else { return false }
+    j.members.push(move old)
+    let .Some(d) = j.first_engaged() else { return false }
+    if d == j.members.len() - 1 { return false }
+    j.promote(d)
+    true
+}
+
+pub fn Jumping.role(j: Jumping, peer: u64) -> Option<Role> {
+    let .Some(i) = j.index(peer) else { return .None }
+    let role: Role = match j.members[i].part {
+        .Dynamo { .. } => .Dynamo,
+        .Objector { .. } => .Objector,
+        .Disengaged { .. } => .Disengaged,
+        _ => .Jumper,
+    }
+    .Some(role)
+}
+
+pub fn Jumping.dynamo(j: Jumping) -> Option<u64> {
+    let .Some(d) = j.find_dynamo() else { return .None }
+    .Some(j.members[d].id)
+}
+
+pub fn Jumping.objector(j: Jumping) -> Option<u64> {
+    let .Some(o) = j.find_objector() else { return .None }
+    .Some(j.members[o].id)
+}
+
+/// Whether `peer` runs ChainSync now: jumpers and peers that wait for an answer do not, and only
+/// then does their patience run.
+pub fn Jumping.runs(j: Jumping, peer: u64) -> bool {
+    let .Some(i) = j.index(peer) else { return false }
+    if j.members[i].asked is .Some(_) { return false }
+    match j.members[i].part {
+        .Dynamo { resume, .. } => !resume,
+        .Objector { resume, .. } => !resume,
+        .Disengaged { .. } => true,
+        _ => false,
+    }
+}
+
+/// The dynamo asks the jumpers about its next point only when it sends a header of this slot or
+/// later: read up to it even with a full candidate. `.None` for the other peers.
+pub fn Jumping.read_until(j: Jumping, peer: u64) -> Option<u64> {
+    let .Some(i) = j.index(peer) else { return .None }
+    if j.members[i].part is .Dynamo { last, .. } { return .Some(last.saturating_add(j.size)) }
+    .None
+}
+
+/// The slot of `point` plus one, 0 at the origin.
+priv fn rank(point: wire.Point) -> u64 {
+    match point {
+        .Origin => 0,
+        .At { slot, .. } => slot.saturating_add(1),
+    }
+}
+
+priv fn Jumping.index(j: Jumping, peer: u64) -> Option<u64> { j.members.find_index { m => m.id == peer } }
+
+priv fn Jumping.member(j: Jumping, peer: u64) -> u64 fails { JumpError } {
+    let .Some(i) = j.index(peer) else { fail .UnknownPeer }
+    i
+}
+
+priv fn Jumping.find_dynamo(j: Jumping) -> Option<u64> { j.members.find_index { m => m.part is .Dynamo { .. } } }
+
+priv fn Jumping.find_objector(j: Jumping) -> Option<u64> { j.members.find_index { m => m.part is .Objector { .. } } }
+
+priv fn Jumping.first_engaged(j: Jumping) -> Option<u64> {
+    j.members.find_index { m => !(m.part is .Disengaged { .. }) }
+}
+
+priv fn Jumping.ask(mut j: Jumping, i: u64, donor: u64, point: wire.Point, resume: bool) -> Instruction {
+    j.members[i].asked = .Some(Asked { point, resume, stale: false })
+    if resume { .Resume { donor, point } } else { .Jump { donor, point } }
+}
+
+/// Changes the part of member `i`: what was planned for it or asked of it no longer counts.
+priv fn Jumping.demote(mut j: Jumping, i: u64, part: Part) {
+    j.members[i].part = part
+    j.members[i].next = .None
+    let asked = j.members[i].asked
+    if asked is .Some(a) { j.members[i].asked = .Some(Asked { stale: true, ..a }) }
+}
+
+priv fn Jumping.disengage(mut j: Jumping, i: u64, restart: bool) {
+    j.demote(i, .Disengaged { restart })
+    j.members[i].tip = .None
+}
+
+/// Lets every jumper that does not hold `target` yet check it.
+priv fn Jumping.offer(mut j: Jumping, target: wire.Point) {
+    for i in 0..j.members.len() {
+        let asked = j.members[i].asked
+        if asked is .Some(a) && !a.stale && a.point == target { continue }
+        let part = j.members[i].part
+        if part is .Happy { accepted } && accepted != .Some(target) { j.members[i].next = .Some(target) }
+    }
+}
+
+/// Bisects the blocks of `chain` between `good`, which the jumper `i` holds, and `bad`, which it
+/// does not (`lookForIntersection`). A shared point that the chain no longer holds is its anchor,
+/// the immutable tip.
+priv fn Jumping.search(mut j: Jumping, i: u64, good: wire.Point, bad: wire.Point, chain: density.Fragment) {
+    let .Some(b) = chain.position(bad) else {
+        j.members[i].part = .Happy { accepted: .None }
+        j.members[i].next = .None
+        return
+    }
+    // Without the immutable tip no objection can start from the chain.
+    if b == 0 {
+        j.disengage(i, true)
+        return
+    }
+    let at = chain.position(good) ?? 0
+    let g = if at < b { at } else { 0 }
+    if b - g == 1 {
+        j.dissent(i, chain.point(g), chain.point(b))
+        return
+    }
+    j.members[i].part = .Searching { good: chain.point(g), bad }
+    j.members[i].next = .Some(chain.point(b - (b - g) / 2))
+}
+
+/// The jumper `i` disagrees first at `bad`. The earliest disagreement objects.
+priv fn Jumping.dissent(mut j: Jumping, i: u64, good: wire.Point, bad: wire.Point) {
+    j.members[i].next = .None
+    if j.find_objector() is .Some(o) {
+        let part = j.members[o].part
+        if part is .Objector { resume, good: held, bad: first } {
+            if rank(first) <= rank(bad) {
+                j.members[i].part = .Dissenting { resume: true, good, bad }
+                return
+            }
+            // It waits. A resume without its answer is sent again.
+            let asked = j.members[o].asked
+            let again = resume || (asked is .Some(a) && a.resume)
+            j.demote(o, .Dissenting { resume: again, good: held, bad: first })
+        }
+    }
+    j.members[i].part = .Objector { resume: true, good, bad }
+}
+
+/// The waiting dissenter with the earliest disagreement objects (`electNewObjector`).
+priv fn Jumping.elect(mut j: Jumping) {
+    let best: Option<u64> = .None
+    let first: u64 = 0
+    for i in 0..j.members.len() {
+        if j.members[i].part is .Dissenting { bad, .. } && (best is .None || rank(bad) < first) {
+            best = .Some(i)
+            first = rank(bad)
+        }
+    }
+    let .Some(i) = best else { return }
+    let part = j.members[i].part
+    if part is .Dissenting { resume, good, bad } { j.members[i].part = .Objector { resume, good, bad } }
+}
+
+/// The dynamo's part is free: a running objector takes it without a new intersection, else the first
+/// engaged peer (`backfillDynamo`).
+priv fn Jumping.backfill(mut j: Jumping) {
+    if j.find_objector() is .Some(o) && j.members[o].part is .Objector { resume: false, .. } {
+        j.promote(o)
+        return
+    }
+    if j.first_engaged() is .Some(d) { j.promote(d) }
+}
+
+/// Member `d` is the dynamo; every other engaged peer becomes a jumper that checks its tip
+/// (`promoteToDynamo`).
+priv fn Jumping.promote(mut j: Jumping, d: u64) {
+    let tip = j.members[d].tip
+    let part: Part = match j.members[d].part {
+        .Objector { resume: false, good, .. } => .Dynamo { resume: false, last: rank(good) },
+        _ => .Dynamo { resume: tip.is_some(), last: rank(tip ?? .Origin) },
+    }
+    j.members[d].part = part
+    j.members[d].next = .None
+    for i in 0..j.members.len() {
+        if i == d || j.members[i].part is .Disengaged { .. } { continue }
+        j.demote(i, .Happy { accepted: .None })
+        j.members[i].next = tip
+    }
+}
+
+/// The answer to a `Resume` of a dynamo or an objector.
+priv fn Jumping.resumed(mut j: Jumping, i: u64, point: wire.Point, answer: JumpAnswer, chain: density.Fragment)
+    -> Option<Agreement> {
+    let peer = j.members[i].id
+    let part = j.members[i].part
+    match part {
+        .Dynamo { .. } => {
+            if answer == .Found {
+                j.members[i].tip = .Some(point)
+                return .Some(Agreement { peer, donor: peer, point })
+            }
+            // It cannot be followed from the point: it starts alone from the local chain.
+            j.disengage(i, true)
+            j.backfill()
+        },
+        .Objector { .. } => {
+            let .Some(d) = j.find_dynamo() else { return .None }
+            let donor = j.members[d].id
+            if answer != .Found {
+                j.disengage(i, true)
+                j.elect()
+            } else if chain.position(point) is .None {
+                // The dynamo left the point, so the disagreement is over.
+                j.members[i].part = .Happy { accepted: .None }
+                j.elect()
+            } else {
+                j.members[i].tip = .Some(point)
+                return .Some(Agreement { peer, donor, point })
+            }
+        },
+        _ => {},
+    }
+    .None
+}

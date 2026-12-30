@@ -71,6 +71,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -405,16 +406,18 @@ def stake_reference(address):
     raise Bad(f"not an output address: {address}")
 
 
-def output_stake(rows):
-    """({credential: coin}, {pointer: coin}) of the unspent outputs, without zeros."""
+def output_balances(rows):
+    """Total lovelace and the two stake maps, including only nonzero stake."""
+    total = 0
     by_credential, by_pointer = {}, {}
     for row in rows:
         reference, coin = stake_reference(row[2]), row[3]
+        total += coin
         if reference is None or not coin:
             continue
         target = by_pointer if isinstance(reference, tuple) else by_credential
         target[reference] = target.get(reference, 0) + coin
-    return by_credential, by_pointer
+    return total, (by_credential, by_pointer)
 
 
 def derived_now(registered, output_stakes, pools, protocol_major):
@@ -492,9 +495,8 @@ def project(answers, detail=False):
     stakes = {}
     for name, key in (("mark", "pstakeMark"), ("set", "pstakeSet"), ("go", "pstakeGo")):
         stakes[name], rows[name] = node_snapshot(snapshots[key], answers["mainnet"])
-    outputs = answers["utxo"]
-    stakes["now"], rows["now"] = derived_now(registered, output_stake(outputs), pools,
-                                             protocol["current"][0])
+    total, output_stakes = output_balances(answers["utxo"])
+    stakes["now"], rows["now"] = derived_now(registered, output_stakes, pools, protocol["current"][0])
 
     update = ledger["possibleRewardUpdate"]
     if update is None:
@@ -521,7 +523,7 @@ def project(answers, detail=False):
             "deposits": amount(utxo_state["deposited"]),
             "feeSnapshot": signed(snapshots["feeSS"]),
             "rewards": sum(account["reward"] for account in registered.values()),
-            "utxo": sum(row[3] for row in outputs)}
+            "utxo": total}
     if "donation" in utxo_state:
         pots["donation"] = amount(utxo_state["donation"])
     elif governed is None:
@@ -563,6 +565,7 @@ def project(answers, detail=False):
     if detail:
         document["rows"] = rows
     internals = {"accounts": registered, "stake": utxo_state["stake"], "rows": rows,
+                 "output_stakes": output_stakes,
                  "implied": governed is not None and "donation" not in utxo_state}
     return document, internals
 
@@ -639,7 +642,7 @@ def checks(document, internals, answers, query, size):
     stake = shape(internals["stake"], "credentials", "pointers")  # no pointers in Conway
     node = ({k: v for k, v in mapping(stake["credentials"], credential, amount).items() if v},
             {k: v for k, v in pairs(stake.get("pointers", []), pointer, amount).items() if v})
-    derived = output_stake(answers["utxo"])
+    derived = internals["output_stakes"]
     if document["protocol"]["current"][0] >= CONWAY_MAJOR:
         derived = derived[0], {}  # Conway no longer tracks the stake of pointers
     require(node == derived, "stake of outputs, node against UTxO set", node, derived)
@@ -838,9 +841,9 @@ def node_answer(node, era, network, what):
     raise Bad(f"no query of the node for {name}")
 
 
-def stock_utxo(path, network, tip):
+def stock_utxo(stream, network, tip):
     """Reuse only a canonical reference dump for the same exact block."""
-    headers, rows = utxo.from_canonical(path.read_bytes())
+    headers, rows = utxo.read_canonical(stream)
     if headers != {"network": network, "point": f"{tip['slot']} {tip['hash']}", "era": tip["era"]}:
         raise Bad("the UTxO dump is not a stock dump at this network, point and era")
     return rows
@@ -876,12 +879,13 @@ def dump_command(args):
                    int(args.magic or os.environ.get("REFERENCE_MAGIC", 0)),
                    NETWORK_IDS[genesis["networkId"]])
     tip = utxo.lab_tip(query)
-    answers = ask(query, stock_utxo(args.utxo, network, tip) if args.utxo else None)
-    window = 4 * amount(genesis["securityParam"]) / Fraction(genesis["activeSlotsCoeff"])
-    answers |= {"tip": tip, "network": network, "window": window,
-                "supply": amount(genesis["maxLovelaceSupply"]),
-                "mainnet": NETWORK_IDS[genesis["networkId"]]}
-    document, internals = project(answers, args.detail)
+    with args.utxo.open("rb") if args.utxo else nullcontext() as saved:
+        answers = ask(query, stock_utxo(saved, network, tip) if saved else None)
+        window = 4 * amount(genesis["securityParam"]) / Fraction(genesis["activeSlotsCoeff"])
+        answers |= {"tip": tip, "network": network, "window": window,
+                    "supply": amount(genesis["maxLovelaceSupply"]),
+                    "mainnet": NETWORK_IDS[genesis["networkId"]]}
+        document, internals = project(answers, args.detail)
     report = checks(document, internals, answers, query, args.sample)
     if utxo.lab_tip(query)["hash"] != tip["hash"]:
         raise Bad("the tip moved during the queries")

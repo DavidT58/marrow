@@ -134,12 +134,13 @@ def byron(profile, results):
     immutable = Path(os.environ["REFERENCE_IMMUTABLE"])
     config = Path(os.environ["REFERENCE_CONFIG"])
     folder = config.parents[len(Path(profile["config"]["path"]).parts) - 1]
-    headers, rows = utxo.load(results / "marrow.tsv")
-    marrow = json.loads(headers["replay"])
     expected, transactions = byron_ledger(immutable, len(list(immutable.glob("*.chunk"))),
                                           folder / profile["genesis"]["byron"]["path"],
                                           profile["requires_network_magic"])
-    counts, _, first = utxo.compare(expected, rows)
+    with (results / "marrow.tsv").open("rb") as stream:
+        headers, rows = utxo.read_canonical(stream)
+        marrow = json.loads(headers["replay"])
+        counts, _, first = utxo.compare(expected, rows)
     equal = first is None and marrow["transactions"] == transactions
     record = {"marrow": marrow, "transactions": transactions, "outputs": len(expected),
               "lovelace": sum(row[3] for row in expected), "counts": counts,
@@ -167,14 +168,18 @@ def compared(results):
     found = {}
     marrow = results / "marrow.tsv"
     if marrow.is_file():
-        headers, rows = utxo.load(marrow)
-        found["marrow"] = json.loads(headers["replay"])
-        stock = results / "stock.tsv"
-        if stock.is_file():
-            expected = utxo.load(stock)[1]
-            found["utxo"] = {"outputs": len(expected), "lovelace": sum(row[3] for row in expected),
-                             "digest": utxo.summary(expected)[-1].split()[1],
-                             "equal": utxo.compare(expected, rows)[2] is None}
+        with marrow.open("rb") as stream:
+            headers, rows = utxo.read_canonical(stream)
+            found["marrow"] = json.loads(headers["replay"])
+            del headers
+            stock = results / "stock.tsv"
+            if stock.is_file():
+                totals = utxo.Summary()
+                with stock.open("rb") as control:
+                    _, expected = utxo.read_canonical(control)
+                    equal = utxo.compare(totals.observe(expected), rows)[2] is None
+                found["utxo"] = {"outputs": totals.count, "lovelace": totals.coin,
+                                 "digest": totals.digest.hexdigest(), "equal": equal}
     report, stock = results / "marrow-epoch.json", results / "stock-epoch.json"
     if report.is_file() and stock.is_file():
         ours, omitted = epoch.load(report), []  # strict: only detail rows may be left out

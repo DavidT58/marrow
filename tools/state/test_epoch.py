@@ -175,11 +175,16 @@ class Projection(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root, "outputs.tsv")
             path.write_text(utxo.canonical(headers, found["utxo"]))
-            self.assertEqual(epoch.stock_utxo(path, found["network"], tip), found["utxo"])
+            with path.open("rb") as stream:
+                rows = epoch.stock_utxo(stream, found["network"], tip)
+                document, internals = epoch.project(found | {"utxo": rows})
+            self.assertEqual(document["pots"]["utxo"], 944)
+            self.assertEqual(internals["output_stakes"],
+                             ({f"key:{A}": 100, f"key:{B}": 200}, {(2498243, 27, 3): 4}))
             for field in ("network", "point", "era", "replay"):
                 path.write_text(utxo.canonical(headers | {field: "foreign"}, found["utxo"]))
-                with self.assertRaises(utxo.Bad):
-                    epoch.stock_utxo(path, found["network"], tip)
+                with path.open("rb") as stream, self.assertRaises(utxo.Bad):
+                    epoch.stock_utxo(stream, found["network"], tip)
 
     def test_node_11_accounts_keep_the_delegation_and_refuse_inconsistent_balances(self):
         state = {"accounts": {f"keyHash-{A}": {"reward": 7, "balance": 7, "deposit": 2,

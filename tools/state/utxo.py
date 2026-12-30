@@ -35,6 +35,7 @@ import argparse
 import binascii
 import collections
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -279,7 +280,7 @@ def tx_out(data):
 
 def ordered(rows):
     rows.sort(key=lambda row: row[:2])
-    for first, second in zip(rows, rows[1:]):
+    for first, second in itertools.pairwise(rows):
         if first[:2] == second[:2]:
             raise Bad(f"{first[0]}#{first[1]} appears twice")
     return rows
@@ -471,8 +472,15 @@ def row_line(row):
 
 
 def canonical(headers, rows):
-    lines = [HEADER, *(f"# {key} {text}" for key, text in headers.items()), *map(row_line, rows)]
-    return "".join(line + "\n" for line in lines)
+    return "".join(canonical_lines(headers, rows))
+
+
+def canonical_lines(headers, rows):
+    yield HEADER + "\n"
+    for key, text in headers.items():
+        yield f"# {key} {text}\n"
+    for row in rows:
+        yield row_line(row) + "\n"
 
 
 def assets_ordered(column):
@@ -484,39 +492,52 @@ def assets_ordered(column):
             and all(int(quantity) < 2**64 for _, quantity in parts))
 
 
-def from_canonical(data):
-    lines = data.decode().split("\n")
-    if lines[0] != HEADER or lines.pop() != "":
-        raise Bad(f"a canonical file starts with {HEADER!r} and ends with LF")
-    headers, rows = {}, []
-    for number, line in enumerate(lines[1:], 2):
-        if line.startswith("# ") and not rows:
-            key, _, text = line[2:].partition(" ")
-            if key in headers:
-                raise Bad(f"line {number}: header {key} appears twice")
-            headers[key] = text
-            continue
+def read_canonical(stream):
+    """Read the headers now and validate the rows as the caller consumes them."""
+    framing = f"a canonical file starts with {HEADER!r} and ends with LF"
+    if stream.readline() != (HEADER + "\n").encode():
+        raise Bad(framing)
+    headers = {}
+    lines = enumerate(stream, 2)
+    for number, raw in lines:
+        if not raw.startswith(b"# "):
+            return headers, parse_rows(itertools.chain(((number, raw),), lines))
+        if not raw.endswith(b"\n"):
+            raise Bad(framing)
+        key, _, text = raw[2:-1].decode().partition(" ")
+        if key in headers:
+            raise Bad(f"line {number}: header {key} appears twice")
+        headers[key] = text
+    return headers, iter(())
+
+
+def parse_rows(lines):
+    previous = None
+    for number, raw in lines:
+        if not raw.endswith(b"\n"):
+            raise Bad(f"line {number}: a canonical file ends with LF")
+        line = raw[:-1].decode()
         match = ROW.fullmatch(line)
         if not match:
             raise Bad(f"line {number}: not a canonical row")
         row = (match[1], int(match[2]), match[3], int(match[4]), match[5], match[6], match[7])
         if row[1] > 0xFFFF or row[3] >= 2**64 or not assets_ordered(row[4]):
             raise Bad(f"line {number}: a number or the asset order is wrong")
-        if rows and rows[-1][:2] >= row[:2]:
+        if previous is not None and previous >= row[:2]:
             raise Bad(f"line {number}: rows are out of order or repeated")
-        rows.append(row)
-    return headers, rows
+        previous = row[:2]
+        yield row
 
 
-def load(path, *, wrapped_plutus=False):
+def read_input(stream, *, wrapped_plutus=False):
     """(headers, rows) of a canonical file, or of a cardano-cli CBOR, CBOR hex or JSON file."""
-    data = Path(path).read_bytes()
-    if data.startswith(b"#"):
-        return from_canonical(data)
+    if stream.peek(1).startswith(b"#"):
+        return read_canonical(stream)
+    data = stream.read()
     if data.lstrip().startswith(b"{"):
         rows = from_json(data, wrapped_plutus=wrapped_plutus)
-        if lost := [row for row in rows if None in row]:
-            raise Bad(f"{lost[0][0]}#{lost[0][1]}: the JSON does not keep the bytes of a native "
+        if lost := next((row for row in rows if None in row), None):
+            raise Bad(f"{lost[0]}#{lost[1]}: the JSON does not keep the bytes of a native "
                       "script; use CBOR output")
         return {}, rows
     if data and data[0] >> 5 != 5:  # not a CBOR map, so CBOR as hex text
@@ -526,50 +547,72 @@ def load(path, *, wrapped_plutus=False):
 
 # Projections, comparison and controls
 
-def summary(rows):
-    """A compact projection of rows, as lines."""
-    digest = hashlib.blake2b(digest_size=32)
-    policies, assets, kinds = set(), set(), collections.Counter()
-    coin = 0
-    for row in rows:
-        digest.update(f"{row_line(row)}\n".encode())
-        coin += row[3]
-        kinds["byron"] += row[2].startswith("82")
+class Summary:
+    """A projection that needs the distinct asset names, not every unspent output."""
+
+    def __init__(self):
+        self.digest = hashlib.blake2b(digest_size=32)
+        self.policies, self.assets, self.kinds = set(), set(), collections.Counter()
+        self.count = self.coin = 0
+
+    def add(self, row):
+        self.digest.update(f"{row_line(row)}\n".encode())
+        self.count += 1
+        self.coin += row[3]
+        self.kinds["byron"] += row[2].startswith("82")
         if row[4] != "-":
-            kinds["with assets"] += 1
+            self.kinds["with assets"] += 1
             for asset in row[4].split(","):
                 name = asset.partition("=")[0]
-                assets.add(name)
-                policies.add(name[:56])
-        kinds["datum", row[5].partition(":")[0]] += 1
-        kinds["script", row[6].partition(":")[0]] += 1
-    scripts = ", ".join(f"{name} {kinds['script', str(language)]}"
-                        for language, name in enumerate(("native", "V1", "V2", "V3")))
-    return [f"rows {len(rows)} (Byron addresses {kinds['byron']})",
-            f"lovelace {coin}",
-            f"assets {len(assets)} of {len(policies)} policies on {kinds['with assets']} outputs",
-            f"datum hashes {kinds['datum', 'hash']}, inline datums {kinds['datum', 'inline']}",
-            f"reference scripts {scripts}",
-            f"digest {digest.hexdigest()}"]
+                self.assets.add(name)
+                self.policies.add(name[:56])
+        self.kinds["datum", row[5].partition(":")[0]] += 1
+        self.kinds["script", row[6].partition(":")[0]] += 1
+
+    def observe(self, rows):
+        for row in rows:
+            self.add(row)
+            yield row
+
+    def lines(self):
+        kinds = self.kinds
+        scripts = ", ".join(f"{name} {kinds['script', str(language)]}"
+                            for language, name in enumerate(("native", "V1", "V2", "V3")))
+        return [f"rows {self.count} (Byron addresses {kinds['byron']})",
+                f"lovelace {self.coin}",
+                f"assets {len(self.assets)} of {len(self.policies)} policies on {kinds['with assets']} outputs",
+                f"datum hashes {kinds['datum', 'hash']}, inline datums {kinds['datum', 'inline']}",
+                f"reference scripts {scripts}",
+                f"digest {self.digest.hexdigest()}"]
+
+
+def summary(rows):
+    totals = Summary()
+    for row in rows:
+        totals.add(row)
+    return totals.lines()
 
 
 def compare(a, b):
-    """The counts, differing columns and first difference of two ordered row lists."""
+    """Merge two ordered streams. Read both to the end, even after a difference."""
     counts = dict.fromkeys(("same", "different", "only in A", "only in B"), 0)
     columns, first = collections.Counter(), None
-    i = j = 0
-    while i < len(a) or j < len(b):
-        x = a[i] if i < len(a) else None
-        y = b[j] if j < len(b) else None
+    a, b = iter(a), iter(b)
+    left, right = next(a, None), next(b, None)
+    while left is not None or right is not None:
+        x, y = left, right
         if x and y and x[:2] == y[:2]:
             kind = "same" if x == y else "different"
-            columns.update(name for name, p, q in zip(COLUMNS, x, y) if p != q)
+            if kind == "different":
+                columns.update(name for name, p, q in zip(COLUMNS, x, y) if p != q)
         elif y is None or (x is not None and x[:2] < y[:2]):
             kind, y = "only in A", None
         else:
             kind, x = "only in B", None
-        i += x is not None
-        j += y is not None
+        if x is not None:
+            left = next(a, None)
+        if y is not None:
+            right = next(b, None)
         counts[kind] += 1
         if kind != "same" and first is None:
             first = x, y
@@ -769,7 +812,8 @@ def dump_command(args):
 
     headers = {"network": network} if network else {}
     headers |= {"point": f"{tip['slot']} {tip['hash']}", "era": tip["era"]}
-    args.out.write_text(canonical(headers, rows))
+    with args.out.open("w", encoding="utf-8") as stream:
+        stream.writelines(canonical_lines(headers, rows))
     print(f"point slot {tip['slot']} {tip['hash']} block {tip['block']} ({tip['era']})")
     print("\n".join(summary(rows)))
     if not args.no_controls:
@@ -780,7 +824,8 @@ def dump_command(args):
 
 
 def normalize_command(args):
-    text = canonical(*load(args.input, wrapped_plutus=args.wrapped_plutus))
+    with open(args.input, "rb") as stream:
+        text = canonical(*read_input(stream, wrapped_plutus=args.wrapped_plutus))
     if args.out:
         args.out.write_text(text)
     else:
@@ -789,19 +834,24 @@ def normalize_command(args):
 
 
 def summary_command(args):
-    print("\n".join(summary(load(args.input)[1])))
+    with open(args.input, "rb") as stream:
+        print("\n".join(summary(read_input(stream)[1])))
     return 0
 
 
 def compare_command(args):
-    (headers_a, a), (headers_b, b) = load(args.a), load(args.b)
-    for key in ("network", "point"):
-        left, right = headers_a.get(key), headers_b.get(key)
-        if left and right and left != right and not args.any_point:
-            raise Bad(f"different {key}: A {left}, B {right} (--any-point compares anyway)")
-    for side, rows in (("A", a), ("B", b)):
-        print("\n".join(f"{side} {line}" for line in summary(rows)))
-    counts, columns, first = compare(a, b)
+    left, right = Summary(), Summary()
+    with open(args.a, "rb") as a, open(args.b, "rb") as b:
+        headers_a, rows_a = read_input(a)
+        headers_b, rows_b = read_input(b)
+        for key in ("network", "point"):
+            x, y = headers_a.get(key), headers_b.get(key)
+            if x and y and x != y and not args.any_point:
+                raise Bad(f"different {key}: A {x}, B {y} (--any-point compares anyway)")
+        del headers_a, headers_b  # a Marrow header can include the entire epoch report
+        counts, columns, first = compare(left.observe(rows_a), right.observe(rows_b))
+    for side, totals in (("A", left), ("B", right)):
+        print("\n".join(f"{side} {line}" for line in totals.lines()))
     print(", ".join(f"{kind} {count}" for kind, count in counts.items()))
     if first is None:
         return 0

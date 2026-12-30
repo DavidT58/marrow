@@ -174,7 +174,8 @@ class Answers(unittest.TestCase):
             source.write_text(legacy)
             status, text, error = run("normalize", source, "--wrapped-plutus")
             self.assertEqual((status, error), (0, ""))
-            self.assertEqual(utxo.from_canonical(text.encode())[1], utxo.from_cbor(answer))
+            _, rows = utxo.read_canonical(io.BytesIO(text.encode()))
+            self.assertEqual(list(rows), utxo.from_cbor(answer))
         document[f"{txid}#0"]["referenceScript"] = {"script": {"type": "all", "scripts": []}}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "native.json")
@@ -266,6 +267,24 @@ class Comparison(unittest.TestCase):
             status, _, err = run("compare", first, third)
             self.assertEqual(status, 2)
             self.assertIn("out of order", err)
+
+    def test_bad_tail_overrides_an_earlier_difference(self):
+        row = ("00" * 32, 0, "00", 1, "-", "-", "-")
+        with tempfile.TemporaryDirectory() as directory:
+            empty, full = self.files(directory, ("9 aa", []), ("9 aa", [row]))
+            first = full.read_bytes()
+            status, out, _ = run("compare", empty, full)
+            self.assertEqual(status, 1)
+            self.assertIn("same 0, different 0, only in A 0, only in B 1\n", out)
+            self.assertIn(f"B digest {utxo.blake2b(first.splitlines(keepends=True)[-1])}\n", out)
+            for data, reason in ((first[:-1], "LF"), (first + first.splitlines(keepends=True)[-1], "repeated"),
+                                 (first + b"# extra header\n", "not a canonical row"),
+                                 (empty.read_bytes() + b"# point 9 aa\n", "appears twice")):
+                full.write_bytes(data)
+                for paths in ((empty, full), (full, empty)):
+                    status, out, error = run("compare", *paths)
+                    self.assertEqual((status, out), (2, ""))
+                    self.assertIn(reason, error)
 
 
 class Controls(unittest.TestCase):

@@ -1,0 +1,184 @@
+// The answers are those that fixtures/classicepoch/capture.py stores: ANSWERS_DIR/NETWORK-POINT/
+// holds the results of the queries 8, 12 and 24. A point `N` follows the ImmutableDB chunks 0 to
+// N - 1; a point `N+K` follows them and the first K blocks of chunk N. To capture a point between
+// two chunk boundaries, make its ImmutableDB with `capture.py prefix`.
+namespace classicepochcheck
+
+priv const USAGE: str = "usage: classicepochcheck NETWORK IMMUTABLE_DIR ANSWERS_DIR OUT_DIR POINT..."
+priv const CHUNK_SLOTS: u64 = 21600
+priv const MANIFEST: str = "fixtures/profiles/manifest.json"
+
+priv struct Point {
+    name: str
+    chunks: u64
+    blocks: u64
+}
+
+priv struct Unusable {
+    reason: str
+}
+
+/// Replays the ImmutableDB of NETWORK and, at each POINT, compares the answers of
+/// `classicepoch.encode` with those of the stock node. Give the points in chain order. Writes each
+/// answer that differs to OUT_DIR. The ledger starts from the genesis files of the profiles
+/// (`make fetch`); run from the workspace root. Exit status: 0 every answer is equal, 1 an answer
+/// differs, 2 unusable arguments or input.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 5 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    provide { headers.Native, plutus.Native, std.tasks.PoolTasks } {
+        try {
+            run(args)?
+        } catch {
+            Unusable { reason } => {
+                std.sys.Stdio.eprintln("classicepochcheck: $reason")
+                2
+            },
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, headers.Native, plutus.Native }
+    fails { Unusable }
+{
+    let network = args[0].clone()
+    let points = parsed(args.view_of()[4..args.len()])?
+    let store = immutable.Store.open(args[1], immutable.Options { chunk_slots: CHUNK_SLOTS }) catch {
+        immutable.Error { chunk, fault } => fail Unusable { reason: "chunk $chunk: $fault" },
+        std.sys.IoError { path, kind } => fail Unusable { reason: "cannot use '$path': $kind" },
+    }
+    let state = started(network)?
+    // The next block to apply.
+    let number: u64 = 0
+    let next: u64 = 0
+    let differ: u64 = 0
+    for point in points {
+        while number < point.chunks {
+            apply_blocks(mut state, store, number, next, .None)?
+            number += 1
+            next = 0
+        }
+        if point.blocks > next {
+            apply_blocks(mut state, store, number, next, .Some(point.blocks))?
+            next = point.blocks
+        }
+        let name = "$network-${point.name}"
+        let found = compared(state, "${args[2]}/$name", "${args[3]}/$name")?
+        std.sys.Stdio.eprintln("$name: block ${state.height - 1}, $found answers differ")
+        differ += found
+    }
+    if differ == 0 { 0 } else { 1 }
+}
+
+priv fn parsed(words: [str]) -> Vec<Point> fails { Unusable } {
+    let out: Vec<Point> = []
+    for word in words {
+        let parts = word.split("+")
+        if parts.len() > 2 { fail Unusable { reason: "point '$word' is not N or N+K" } }
+        let chunks = std.num.parse_u64(parts[0]) catch { _ => fail Unusable { reason: "point '$word' is not N or N+K" } }
+        let blocks = if parts.len() == 2 {
+            std.num.parse_u64(parts[1]) catch { _ => fail Unusable { reason: "point '$word' is not N or N+K" } }
+        } else {
+            0
+        }
+        if out.len() > 0 {
+            let at = out.len() - 1
+            if chunks < out[at].chunks || (chunks == out[at].chunks && blocks < out[at].blocks) {
+                fail Unusable { reason: "point '$word' precedes the one before it" }
+            }
+        }
+        out.push(Point { name: word.clone(), chunks, blocks })
+    }
+    out
+}
+
+priv fn started(network: str) -> ledger.State needs { std.sys.Env, std.sys.Fs, headers.Native } fails { Unusable } {
+    let text = std.sys.Fs.read_text(MANIFEST) catch { _ => fail Unusable { reason: "cannot read $MANIFEST" } }
+    let manifest = profiles.load(text) catch { _ => fail Unusable { reason: "$MANIFEST is not a valid manifest" } }
+    let .Some(at) = manifest.profiles.find_index({ p => p.name == network }) else {
+        fail Unusable { reason: "no profile '$network'" }
+    }
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let config = "$cache/profiles/$network/${manifest.profiles[at].config.path}"
+    let launch = genesis.load(manifest, config, .Some(network.clone())) catch {
+        headers.NativeFault { call, code } => fail Unusable { reason: "native $call: $code" },
+        e => fail Unusable { reason: e.line() },
+    }
+    ledger.start(launch, manifest.profiles[launch.profile], [5; 16]) catch {
+        headers.NativeFault { call, code } => fail Unusable { reason: "native $call: $code" },
+        e => fail Unusable { reason: "the ledger does not start: $e" },
+    }
+}
+
+// Applies the blocks of chunk `number` from `from` up to `to`, or to its end, with the header
+// proofs in parallel.
+priv fn apply_blocks(mut state: ledger.State, store: immutable.Store, number: u64, from: u64, to: Option<u64>)
+    needs { std.sys.Fs, std.tasks.Tasks, headers.Native, plutus.Native } fails { Unusable } {
+    let chunk = store.chunk(number) catch {
+        immutable.Error { chunk, fault } => fail Unusable { reason: "chunk $chunk: $fault" },
+        std.sys.IoError { path, kind } => fail Unusable { reason: "cannot use '$path': $kind" },
+    }
+    let end = to ?? chunk.len()
+    if end > chunk.len() { fail Unusable { reason: "chunk $number holds ${chunk.len()} blocks" } }
+    let i = from
+    while i < end {
+        if end - i < 8 || !state.can_prepare(chunk.entry(i).slot) {
+            let _ = state.apply(chunk.block(i)) catch {
+                headers.NativeFault { call, code } => fail Unusable { reason: "native $call: $code" },
+                e => fail Unusable { reason: "chunk $number block $i: $e" },
+            }
+            i += 1
+            continue
+        }
+        let count = std.num.min(2048, end - i)
+        let proofs = std.tasks.for_n_bounded(count, 16, { n => state.prepare(chunk.header(i + n)) })
+        for proof in proofs {
+            let _ = state.apply_prepared(chunk.block(i), proof) catch {
+                headers.NativeFault { call, code } => fail Unusable { reason: "native $call: $code" },
+                e => fail Unusable { reason: "chunk $number block $i: $e" },
+            }
+            i += 1
+        }
+    }
+}
+
+// The number of answers of `state` that differ from those in `folder`; each differing answer goes
+// to the files `kept-*.cbor`. The node wraps the result of an era query in a one-element array.
+priv fn compared(state: ledger.State, folder: str, kept: str) -> u64
+    needs { std.sys.Fs, std.sys.Stdio } fails { Unusable } {
+    let version = localquery.Version.new(state.local_version()) catch {
+        _ => fail Unusable { reason: "no local version ${state.local_version()}" },
+    }
+    let differ: u64 = 0
+    for (tag, file) in [(8u64, "epoch-state"), (12u64, "new-epoch-state"), (24u64, "gov-state")] {
+        let answer = cbor.Encoder.new()
+        // Conway's GetGovState is an answer of the governance queries.
+        if tag == 24 && state.time.current_era() == 6 {
+            let refused: Result<(), classicepoch.Error> = try classicepoch.encode(state, version, tag, mut answer)
+            if !(refused is .Err(.Query { .. }) && answer.len() == 0) {
+                std.sys.Stdio.eprintln("$folder: gov-state of a Conway ledger is not refused")
+                differ += 1
+            }
+            continue
+        }
+        classicepoch.encode(state, version, tag, mut answer) catch {
+            e => fail Unusable { reason: "$folder/$file: ${e.describe()}" },
+        }
+        let reply = std.sys.Fs.read("$folder/$file.cbor") catch {
+            std.sys.IoError { path, kind } => fail Unusable { reason: "cannot read '$path': $kind" },
+        }
+        if reply.len() > 0 && reply[0] == 0x81 && std.bytes.eq(answer.view_of(), reply[1..reply.len()]) { continue }
+        let at: u64 = 0
+        while at < answer.len() && at + 1 < reply.len() && answer.view_of()[at] == reply[at + 1] { at += 1 }
+        std.sys.Stdio.eprintln("$folder/$file: ${answer.len()} bytes, the node ${reply.len()} with its wrapper, first difference at $at")
+        std.sys.Fs.write("$kept-$file.cbor", answer.view_of().to_vec()) catch {
+            std.sys.IoError { path, kind } => fail Unusable { reason: "cannot write '$path': $kind" },
+        }
+        differ += 1
+    }
+    differ
+}

@@ -1,0 +1,169 @@
+// The ranking queries over more pools and delegations than one page: the paged load against one
+// pass over the same records, and the limit on the rewards.
+namespace epochanswers
+
+// A hash that sorts in the order of `n`.
+priv fn member_hash(tag: u8, n: u64) -> [u8; 28] {
+    let out: [u8; 28] = [0; 28]
+    out[0] = tag
+    out[1] = (n >> 8).to_u8()
+    out[2] = (n & 0xff).to_u8()
+    out
+}
+
+// The delegator `i`, a script for every third one.
+priv fn delegator(i: u64) -> address.Credential {
+    let hash = member_hash(0x30, i)
+    if i % 3 == 0 { .Script { hash } } else { .Key { hash } }
+}
+
+priv fn pair(mut out: cbor.Encoder, num: u64, den: u64) {
+    out.array(2)
+    out.u64(num)
+    out.u64(den)
+}
+
+// Records of a Conway index of `pools` pools and `delegators` delegations, in key order. Pool `p`
+// has the key hash of delegator `3p + 1` as its owner, which delegates to it for an even `p` only.
+// Many pools rate the same.
+priv fn reward_index(pools: u64, delegators: u64, release: u64) -> Vec<store.Entry> {
+    let records: Vec<store.Entry> = []
+    for i in 0..delegators {
+        let pool = if i % 3 == 1 { if (i / 3) % 2 == 0 { i / 3 } else { i / 3 + 1 } } else { i * 7 }
+        records.push(delegation_entry(delegator(i), member_hash(0x20, pool % pools), 1_000_000 * (1 + i)))
+    }
+    let estimates = cbor.Encoder.new()
+    let ranked: u64 = 0
+    for p in 0..pools {
+        let value = cbor.Encoder.new()
+        value.array(4)
+        value.u64(if p % 4 == 0 { 0 } else { 500_000 * p })
+        value.u64(340_000_000 + p % 3)
+        pair(mut value, p % 4, 10)
+        value.array(1)
+        value.bytes(member_hash(0x30, 3 * p + 1))
+        records.push(store.Entry { key: pool_key(member_hash(0x20, p)), value: value.finish() })
+        if p % 5 != 0 {
+            estimates.array(2)
+            estimates.bytes(member_hash(0x20, p))
+            estimates.u64(std.f64.to_bits(1.0 + 0.05 * (p % 7).to_f64()))
+            ranked += 1
+        }
+    }
+    let history = cbor.Encoder.new()
+    history.array(2)
+    history.u64(2_000_000_000_000)
+    history.array(ranked)
+    history.raw(estimates.view_of())
+    records.push(store.Entry { key: [HISTORY], value: history.finish() })
+    let params = cbor.Encoder.new()
+    params.array(6)
+    params.u64(FORMAT)
+    params.u64(6)
+    params.u64(release)
+    params.u64(100)
+    pair(mut params, 6, 20)
+    params.u64(30_000_000_000_000_000)
+    records.push(store.Entry { key: [PARAMS], value: params.finish() })
+    records.sort_by { a, b => std.bytes.cmp(a.key.view_of(), b.key.view_of()) }
+    records
+}
+
+priv fn add_block(mut db: store.Store, move writes: Vec<store.Write>) needs { store.Native } fails { store.Error } {
+    let height = db.height() + 1
+    let hash: [u8; 32] = [height.to_u8(); 32]
+    let parent: [u8; 32] = if height == 1 { [0; 32] } else { [(height - 1).to_u8(); 32] }
+    let tip = db.tip().point
+    let _ = db.commit(tip, tip, [store.Block { slot: height, number: height, hash, parent, bytes: [], writes }])?
+}
+
+priv fn conway(raw: [u8]) -> acquire.LedgerRequest from { raw } {
+    acquire.LedgerRequest { era: .Conway, query: .Other, raw }
+}
+
+// `[2, set]` of amounts, two scripts and three keys, one of them unregistered, in order.
+priv fn many_targets() -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(2)
+    e.tag(258)
+    e.array(9)
+    for coin in [0u64, 1, 10_000_000_000, 5_000_000_000_000_000] {
+        e.array(2)
+        e.u64(0)
+        e.u64(coin)
+    }
+    for i in [0u64, 3] { credential_target(mut e, 1, member_hash(0x30, i)) }
+    for hash in [member_hash(0x30, 1), member_hash(0x30, 4), member_hash(0x31, 1)] { credential_target(mut e, 0, hash) }
+    e.finish()
+}
+
+test "the paged load of many pools and delegations answers as one pass over the records" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("ranking")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let version = localquery.Version.new(18)?
+        for release in [10u64, 11] {
+            let records = reward_index(600, 1_500, release)
+            let writes: Vec<store.Write> = [
+                .Put { key: records[i].key.clone(), value: records[i].value.clone() } for i in 0..records.len()
+            ]
+            add_block(mut db, move writes)?
+            let pin = db.pin(db.height())?
+            for query in [many_targets(), [0x81, 0x12]] {
+                let expected = cbor.Encoder.new()
+                answer_records(records.view_of(), conway(query.view_of()), version, mut expected)?
+                let paged = cbor.Encoder.new()
+                answer(db, pin, conway(query.view_of()), version, mut paged)?
+                assert std.bytes.eq(paged.view_of(), expected.view_of())
+                // Two pages of pools, three of delegations and, for the rewards, two of rating.
+                let ranking = Ranking.new(db, pin, conway(query.view_of()))?
+                let steps: u64 = 1
+                while !ranking.step(db, pin)? { steps += 1 }
+                assert steps >= 5 && ranking.pools() == 600
+            }
+            db.unpin(move pin)
+        }
+    }
+}
+
+test "too many member rewards are refused before the delegations are read" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("ranking")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let records = reward_index(257, 1, 10)
+        let writes: Vec<store.Write> = [
+            .Put { key: records[i].key.clone(), value: records[i].value.clone() } for i in 0..records.len()
+        ]
+        // A damaged delegation record, which a load of the delegations meets.
+        writes.push(.Put { key: delegation_key(.Key { hash: member_hash(0x40, 1) }), value: [0] })
+        add_block(mut db, move writes)?
+        let e = cbor.Encoder.new()
+        e.array(2)
+        e.u64(2)
+        e.tag(258)
+        e.array(MAX_TARGETS)
+        for coin in 0..MAX_TARGETS {
+            e.array(2)
+            e.u64(0)
+            e.u64(coin)
+        }
+        let targets = e.finish()
+
+        let pin = db.pin(1)?
+        let over = Ranking.new(db, pin, conway(targets.view_of()))?
+        assert (try over.step(db, pin)) is .Err(.TooLarge)
+        db.unpin(move pin)
+        // 256 pools reach the limit and no more.
+        add_block(mut db, [.Delete { key: pool_key(member_hash(0x20, 256)) }])?
+        let exact = db.pin(2)?
+        let within = Ranking.new(db, exact, conway(targets.view_of()))?
+        assert !within.step(db, exact)?
+        assert (try within.step(db, exact)) is .Err(.Corrupt { .. })
+        db.unpin(move exact)
+    }
+}

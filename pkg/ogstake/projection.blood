@@ -1,0 +1,194 @@
+// `projectedRewards` and `stakePoolsPerformances` at a pinned height, written a part at a time.
+// The reward index is read a page at a time, and neither the matrix of the rewards nor its JSON is
+// held whole.
+namespace ogstake
+
+// Where the result of a [[Projection]] stands.
+@derive(Copy)
+priv enum Progress {
+    // The index is read; nothing is written.
+    Reading
+    // The object opens next.
+    Opening
+    // Its members come next.
+    Members
+    Done
+}
+
+/// The result of projectedRewards or stakePoolsPerformances in parts, in the order and the form of
+/// [[query]]. Every check of the request and every limit of the answer comes before the first byte.
+pub struct Projection {
+    priv ranking: epochanswers.Ranking
+    priv performances: bool
+    // The names of the targets of projectedRewards, and the names of the first pools, made as they
+    // are first written.
+    priv targets: Vec<str>
+    priv names: Vec<str> = []
+    // The next member: the target and the pool of a reward, or the pool of a performance.
+    priv target: u64 = 0
+    priv pool: u64 = 0
+    // The stake of all pools, which the head of the performances gives.
+    priv active: u64 = 0
+    // `.None` once a part has failed: the object cannot be completed.
+    priv progress: Option<Progress>
+}
+
+/// Starts the result of [[query]] for projectedRewards or stakePoolsPerformances at the height that
+/// `pin` holds, for a caller that sends it in parts: call [[Projection.next]] until it is true.
+/// Fails `.Invalid` for params that Ogmios refuses, `.Rpc` 2002 in an era without the query
+/// (Byron), `.TooLarge` over the limit of targets, and `.NotReady` at the origin, where the index
+/// has no records (see [[origin]]), or once the pin has expired.
+pub fn projection(db: store.Store, pin: store.Pin, era: localquery.Era, method: str, params: str) -> Projection
+    needs { store.Native } fails { apitypes.Error }
+{
+    let .Some(request) = read_request(method, params)? else { fail internal("not a reward ranking method") }
+    accept(request, era)?
+    if !pin.active(db) || pin.tip().point is .Origin { fail .NotReady }
+    let (targets, raw, performances): (Vec<Target>, Vec<u8>, bool) = match move request {
+        .ProjectedRewards { targets } => {
+            let raw = targets_query(targets.view_of())
+            (targets, raw, false)
+        },
+        .Performances => ([], [0x81, 0x12], true),
+        .StakePools { .. } | .AccountSummaries { .. } | .LiveDistribution | .Provenance =>
+            fail internal("not a reward ranking method"),
+    }
+    // The query of the node, with its limit on the targets.
+    let asked = acquire.LedgerRequest { era, query: .Other, raw: raw.view_of() }
+    let ranking = epochanswers.Ranking.new(db, pin, asked) catch { e => fail ranking_error(e) }
+    // No target asks for no reward: the answer is `{}` without the index.
+    let progress: Progress = if !performances && targets.is_empty() { .Opening } else { .Reading }
+    Projection {
+        ranking, performances, targets: [target_label(targets[i]) for i in 0..targets.len()],
+        progress: .Some(progress),
+    }
+}
+
+/// Appends the next part of the object to `out`, possibly nothing: while the index is read, a call
+/// reads one page and appends nothing. True when the object is complete; a later call appends
+/// nothing. Each call takes the `db` and `pin` of [[projection]]. A part ends with the first member
+/// that takes it to 64 KiB. After a failure the result cannot be completed: abandon it (a later
+/// call fails `.NotReady`).
+pub fn Projection.next(mut s: Projection, db: store.Store, pin: store.Pin, mut out: str) -> bool
+    needs { store.Native } fails { apitypes.Error }
+{
+    let .Some(progress) = s.progress.take() else { fail .NotReady }
+    // A part from memory must not complete the result of a view that is gone.
+    if !pin.active(db) { fail .NotReady }
+    let after: Progress = match progress {
+        .Reading => {
+            if s.ranking.step(db, pin) catch { e => fail ranking_error(e) } {
+                s.add_stake()?
+                .Opening
+            } else {
+                .Reading
+            }
+        },
+        .Opening => if s.write(true, mut out)? { .Done } else { .Members },
+        .Members => if s.write(false, mut out)? { .Done } else { .Members },
+        .Done => .Done,
+    }
+    s.progress = .Some(after)
+    after is .Done
+}
+
+// The values of the head that need every pool.
+priv fn Projection.add_stake(mut s: Projection) fails { apitypes.Error } {
+    if !s.performances { return }
+    for at in 0..s.ranking.pools() {
+        s.active = s.active.checked_add(s.ranking.pool(at).stake) catch { std.Overflow => fail malformed() }
+    }
+}
+
+// Writes the next members, up to the size of a part; `open` starts the object. True when it is
+// complete.
+priv fn Projection.write(mut s: Projection, open: bool, mut out: str) -> bool fails { apitypes.Error } {
+    if s.performances { s.write_performances(open, mut out) } else { s.write_rewards(open, mut out)? }
+}
+
+// `{target: {pool: coin}}`, as [[projected_json]].
+priv fn Projection.write_rewards(mut s: Projection, open: bool, mut out: str) -> bool fails { apitypes.Error } {
+    let start = out.len()
+    let pools = s.ranking.pools()
+    if open { out.push("{") }
+    while s.target < s.targets.len() && out.len() - start < PAGE_BYTES {
+        if s.pool == 0 {
+            if s.target > 0 { out.push(",") }
+            out.push("\"")
+            out.push(s.targets[s.target])
+            out.push("\":{")
+        }
+        let members = std.json.Writer.new()
+        members.begin_object()
+        let from = s.pool
+        // A target that opens here has at least one of its pools.
+        while s.pool < pools && (s.pool == from || out.len() - start + members.len() < PAGE_BYTES) {
+            if s.pool == s.names.len() { s.names.push(apiaddr.pool(s.ranking.pool(s.pool).id)) }
+            let coin = s.ranking.member_reward(s.target, s.pool) catch { e => fail ranking_error(e) }
+            write_ada(mut members, s.names[s.pool], coin)
+            s.pool += 1
+        }
+        members.end_object()
+        push_members(mut out, move members, from > 0)
+        if s.pool == pools {
+            out.push("}")
+            s.target += 1
+            s.pool = 0
+        }
+    }
+    if s.target < s.targets.len() { return false }
+    out.push("}")
+    true
+}
+
+// `{…, "stakePools": {pool: …}}`, as [[performances_json]].
+priv fn Projection.write_performances(mut s: Projection, open: bool, mut out: str) -> bool {
+    if open {
+        let params = s.ranking.reward_params()
+        let head = std.json.Writer.new()
+        head.begin_object()
+        let a0 = updates.Ratio.new(params.a0.num, params.a0.den)
+        write_totals(mut head, params.n_opt, a0, params.pot, s.active, params.total)
+        head.end_object()
+        let object = head.finish()
+        // The object stays open for the map of the pools.
+        out.push(object[..object.len() - 1])
+        out.push(",\"stakePools\":{")
+    }
+    let pools = s.ranking.pools()
+    let members = std.json.Writer.new()
+    members.begin_object()
+    let from = s.pool
+    while s.pool < pools && (s.pool == from || members.len() < PAGE_BYTES) {
+        let pool = s.ranking.pool(s.pool)
+        write_performance(mut members, Performance {
+            id: pool.id, stake: pool.stake, pledge: pool.pledge, owner_stake: pool.owner_stake, cost: pool.cost,
+            margin: updates.Ratio.new(pool.margin.num, pool.margin.den), performance: pool.performance,
+        })
+        s.pool += 1
+    }
+    members.end_object()
+    push_members(mut out, move members, from > 0)
+    if s.pool < pools { return false }
+    out.push("}}")
+    true
+}
+
+// Appends the members of the object that `part` holds, after a comma when `more` come before them.
+priv fn push_members(mut out: str, move part: std.json.Writer, more: bool) {
+    let object = part.finish()
+    let members = object[1..object.len() - 1]
+    if members.is_empty() { return }
+    if more { out.push(",") }
+    out.push(members)
+}
+
+// As [[index_error]], for the reward index that a [[Projection]] reads itself.
+priv fn ranking_error(error: epochanswers.Error) -> apitypes.Error {
+    match error {
+        .TooLarge => .TooLarge,
+        .Unsupported => unavailable(),
+        .Store { error: e } => store_error(e),
+        _ => internal(error.describe()),
+    }
+}

@@ -1,0 +1,172 @@
+// The reward index read a page at a time: the whole load of [[answer]], and the two queries that
+// rank pools, for a caller that answers in parts. A load holds the pools and the stake of the
+// targets; the delegations only pass through it.
+namespace epochanswers
+
+// Where a load stands.
+@derive(Copy)
+priv enum Phase {
+    Pools
+    Delegations
+    Loaded
+}
+
+priv struct Load {
+    index: Index
+    // The owners of the pools, from the end of the pools phase.
+    owners: Vec<([u8; 28], u64)> = []
+    // The key at which the next page of the phase starts.
+    from: Vec<u8>
+    phase: Phase = .Pools
+    // The records read, at most `MAX_SCANNED`.
+    read: u64 = 0
+}
+
+priv fn Load.new(db: store.Store, pin: store.Pin, params: Params, targets: [Target]) -> Load
+    needs { store.Native } fails { Error }
+{
+    let history = read_history(required(db, pin, [HISTORY])?.view_of())?
+    Load { index: Index.new(params, move history, targets), from: [POOL] }
+}
+
+// Counts the next page of pools or delegations. True once all are counted. `targets` are those of
+// [[Load.new]].
+priv fn Load.step(mut l: Load, db: store.Store, pin: store.Pin, targets: [Target]) -> bool
+    needs { store.Native } fails { Error }
+{
+    match l.phase {
+        .Pools => {
+            for entry in next_page(db, pin, mut l.from, mut l.read)? {
+                l.index.add_pool(entry.key.view_of(), entry.value.view_of())?
+            }
+            if l.from.is_empty() {
+                // An answer over its limit needs no delegation.
+                check_rewards(targets.len(), l.index.pools.len())?
+                l.owners = l.index.owners()
+                l.from = [DELEGATION]
+                l.phase = .Delegations
+            }
+        },
+        .Delegations => {
+            for entry in next_page(db, pin, mut l.from, mut l.read)? {
+                l.index.add_delegation(l.owners.view_of(), targets, entry.key.view_of(), entry.value.view_of())?
+            }
+            if l.from.is_empty() { l.phase = .Loaded }
+        },
+        .Loaded => {},
+    }
+    l.phase is .Loaded
+}
+
+priv fn load(db: store.Store, pin: store.Pin, params: Params, targets: [Target]) -> Index
+    needs { store.Native } fails { Error }
+{
+    let reading = Load.new(db, pin, params, targets)?
+    while !reading.step(db, pin, targets)? {}
+    let Load { index, .. } = move reading
+    index
+}
+
+/// One pool of GetRewardInfoPools.
+pub struct RewardInfoPool {
+    pub id: [u8; 28]
+    /// The stake delegated to it.
+    pub stake: u64
+    pub pledge: u64
+    /// The stake of its owners that the node release counts.
+    pub owner_stake: u64
+    pub cost: u64
+    /// As registered: not in lowest terms.
+    pub margin: updates.Ratio
+    /// The performance that its history gives.
+    pub performance: f64
+}
+
+/// The ledger's `RewardParams` of GetRewardInfoPools.
+@derive(Copy)
+pub struct RewardParams {
+    /// The number of pools that the ledger aims at.
+    pub n_opt: u64
+    /// As the parameters hold it.
+    pub a0: updates.Ratio
+    /// The rewards that the pools of the epoch share.
+    pub pot: u64
+    /// The circulating lovelace.
+    pub total: u64
+}
+
+/// GetNonMyopicMemberRewards or GetRewardInfoPools at a pin, read from the index a page at a time
+/// for a caller that answers in parts. Once [[Ranking.step]] is true it gives the values of the
+/// answer one at a time; it holds no answer.
+pub struct Ranking {
+    priv load: Load
+    // The targets of GetNonMyopicMemberRewards, which ranks the pools.
+    priv targets: Vec<Target>
+    priv ranks: bool
+    // The desirability of the ranked pools among the first `scored` pools.
+    priv ranked: Vec<(f64, u64)> = []
+    priv scored: u64 = 0
+    priv top: Vec<bool> = []
+    priv ready: bool = false
+}
+
+/// Starts the query of `request`, whose `raw` is the era query, at the height that `pin` holds, and
+/// reads its parameters and history. Fails as [[answer]] does, and `.Unsupported` for a query that
+/// ranks no pools.
+pub fn Ranking.new(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest) -> Ranking
+    needs { store.Native } fails { Error }
+{
+    let (query, params) = opened(db, pin, request)?
+    let (targets, ranks): (Vec<Target>, bool) = match move query {
+        .NonMyopicRewards { targets } => (targets, true),
+        .RewardInfo => ([], false),
+        .Proposals => fail .Unsupported,
+    }
+    let load = Load.new(db, pin, params, targets.view_of())?
+    Ranking { load, targets, ranks }
+}
+
+/// Reads the next page of the index, or rates the next page of pools. True once the query can be
+/// answered; a later call reads nothing. Each call takes the `db` and `pin` of [[Ranking.new]].
+/// Each size limit of the query fails here: the number of records, and the number of rewards once
+/// the pools are read.
+pub fn Ranking.step(mut r: Ranking, db: store.Store, pin: store.Pin) -> bool needs { store.Native } fails { Error } {
+    if r.ready { return true }
+    if !(r.load.phase is .Loaded) {
+        r.ready = r.load.step(db, pin, r.targets.view_of())? && !r.ranks
+        return r.ready
+    }
+    let end = std.num.min(r.load.index.pools.len(), r.scored + PAGE)
+    while r.scored < end {
+        r.load.index.score(r.scored, mut r.ranked)
+        r.scored += 1
+    }
+    if end == r.load.index.pools.len() {
+        r.top = r.load.index.top_of(mut r.ranked)
+        r.ready = true
+    }
+    r.ready
+}
+
+/// The number of pools of the answer, in the ascending order of their ids. Call it once
+/// [[Ranking.step]] is true, as the other values of the answer.
+pub fn Ranking.pools(r: Ranking) -> u64 { r.load.index.pools.len() }
+
+pub fn Ranking.pool(r: Ranking, at: u64) -> RewardInfoPool {
+    let pool = r.load.index.pools[at]
+    RewardInfoPool {
+        id: pool.record.id, stake: pool.stake, pledge: pool.record.pledge, owner_stake: pool.owned,
+        cost: pool.record.cost, margin: pool.record.margin, performance: pool.performance,
+    }
+}
+
+pub fn Ranking.reward_params(r: Ranking) -> RewardParams {
+    let params = r.load.index.params
+    RewardParams { n_opt: params.n_opt.to_u64(), a0: params.a0, pot: r.load.index.history.pot, total: params.total }
+}
+
+/// The reward of a member with the stake of the target at `target` of the request from the pool at
+/// `at`: the coin of that target and pool in the answer of GetNonMyopicMemberRewards.
+pub fn Ranking.member_reward(r: Ranking, target: u64, at: u64) -> u64 fails { Error } {
+    r.load.index.member_reward(at, r.load.index.members[target], r.top[at])?
+}

@@ -3,7 +3,8 @@
 
     tools/reference/reference.py --network cardano-preprod --chunks 3685 -- \
         python3 tests/api_votes.py BINARY --database PATH \\
-            [--rewards STOCK_EPOCH_JSON | --rewards-only STOCK_EPOCH_JSON | --representatives-only]
+            [--rewards STOCK_EPOCH_JSON | --rewards-only STOCK_EPOCH_JSON | \\
+             --representatives-only | --stake-only STOCK_EPOCH_JSON]
 
 Use a stopped Marrow database with the same tip. No peers, Blockfrost or submission.
 Read a small query while a client holds the stream. Disconnect that client, then
@@ -13,6 +14,8 @@ epoch dump at this point. The reward result must cross an HTTP chunk boundary.
 Use --rewards-only at a point without a large vote.
 Use --representatives-only to check the full delegate representative list against
 the three local queries of Ogmios 7 on node 11. Also ask for a subset at the held point.
+Use --stake-only for large pool, account and projected reward queries. This case
+also needs the stock Ogmios 7.0.0 binary from tools/apilab/ogmios7.py --fetch.
 """
 import argparse
 import contextlib
@@ -177,7 +180,10 @@ def check_representatives(info, point):
                       'tip_during_hold_ms': round(elapsed * 1000, 3)}), flush=True)
 
 
-def exercise(binary, database, folder, rewards, votes, representatives):
+def exercise(args, folder):
+    binary, database = args.binary.resolve(), args.database.resolve()
+    rewards = args.rewards or args.rewards_only
+    votes = not (args.rewards_only or args.representatives_only or args.stake_only)
     info = json.loads(Path(os.environ['REFERENCE_READY']).read_bytes())
     assert info['host'] == '127.0.0.1' and {n for _, n in socket.if_nameindex()} == {'lo'}
     tip = info['tip']
@@ -194,7 +200,10 @@ def exercise(binary, database, folder, rewards, votes, representatives):
                str(api.relay.RELAY_PORT), '--ogmios-host', '127.0.0.1', '--ogmios-port', str(api.OGMIOS_PORT)]
     with api.relay.running(command, folder, 'marrow', signal.SIGTERM) as proc:
         gov.wait_ready(proc, sock, info['magic'], wanted, 7200, gov.VERSION)
-        if representatives:
+        if args.stake_only:
+            import api_stake
+            return api_stake.exercise(info, point, folder, args.stake_only, request)
+        if args.representatives_only:
             check_representatives(info, point)
         if rewards:
             check_rewards(rewards, point, info['profile'])
@@ -224,8 +233,8 @@ if __name__ == '__main__':
     reward.add_argument('--rewards-only', type=Path, help='check just the stock reward report and its delegators')
     reward.add_argument('--representatives-only', action='store_true',
                         help='check just the list of DReps, their stake and their delegators')
+    reward.add_argument('--stake-only', type=Path,
+                        help='check large stake projections with a detailed stock epoch dump')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='marrow-api-votes-') as work:
-        exercise(args.binary.resolve(), args.database.resolve(), Path(work),
-                 args.rewards or args.rewards_only, not (args.rewards_only or args.representatives_only),
-                 args.representatives_only)
+        exercise(args, Path(work))

@@ -1,0 +1,388 @@
+// The records of the Conway governance queries, written with each block that changes them, and the
+// answers that `acquire.Server.answer` sends from them at a pinned height. The answers are those of
+// cardano-node 10.5.3 (cardano-ledger-api `Query.hs`): tag 31 reads the proposals of the last epoch
+// boundary's snapshot, the others the ledger as the block left it.
+namespace govanswers
+
+pub enum Error {
+    Store { error: store.Error }
+    Corrupt { reason: str }
+    Ledger { reason: str }
+    Query { reason: str }
+    TooLarge
+    Unsupported
+}
+
+priv const CONSTITUTION: u8 = 0x90
+priv const DREPS: u8 = 0x91
+priv const COMMITTEE: u8 = 0x92
+// One record per delegating account, `0x93, key or script, hash`: its DRep.
+priv const DELEGATEE: u8 = 0x93
+priv const PROPOSALS: u8 = 0x94
+priv const END: u8 = 0x98
+
+priv const PAGE: u64 = 512
+
+/// Whether tag `tag` of an era query is one of this package's.
+pub fn handles(tag: u64) -> bool { tag == 23 || tag == 25 || tag == 27 || tag == 28 || tag == 31 }
+
+/// Appends the records that the block which `s` applied last changes: call it right after that
+/// block. The first block writes every record. Before Conway there are none.
+pub fn writes(s: ledger.State, change: ledger.Change, mut out: Vec<store.Write>) fails { Error } {
+    if !conway(s) { return }
+    let first = s.height == 1
+    if first || change.governance_changed() {
+        for record in move records(s)? {
+            let (key, value) = move record
+            out.push(.Put { key, value })
+        }
+    }
+    let credentials = if first { s.stake.credentials() } else { change.accounts() }
+    for credential in credentials {
+        if delegatee(s, credential) is .Some(value) {
+            out.push(.Put { key: delegatee_key(credential), value })
+        } else if !first {
+            out.push(.Delete { key: delegatee_key(credential) })
+        }
+    }
+}
+
+/// Checks every record of the store against `s`, at its tip: none is missing, changed or extra.
+pub fn verify(db: store.Store, s: ledger.State) needs { store.Native } fails { Error } {
+    let expected: Vec<(Vec<u8>, Vec<u8>)> = []
+    if s.height > 0 && conway(s) {
+        expected = records(s)?
+        for credential in s.stake.credentials() {
+            if delegatee(s, credential) is .Some(value) { expected.push((delegatee_key(credential), value)) }
+        }
+        expected.sort_by { a, b => std.bytes.cmp(a.0.view_of(), b.0.view_of()) }
+    }
+    let from: Vec<u8> = [CONSTITUTION]
+    let at: u64 = 0
+    let done = false
+    while !done {
+        let page = try { db.state_scan(from.view_of(), PAGE)? } catch { error => fail Error.Store { error } }
+        done = page.len() < PAGE
+        for entry in page {
+            if entry.key[0] >= END {
+                done = true
+                break
+            }
+            if at == expected.len() || entry.key != expected[at].0 || entry.value != expected[at].1 {
+                fail .Corrupt { reason: "a governance record differs from the ledger" }
+            }
+            at += 1
+        }
+        if !done {
+            from = page[page.len() - 1].key.clone()
+            from.push(0)
+        }
+    }
+    if at != expected.len() { fail .Corrupt { reason: "a governance record is missing" } }
+}
+
+/// Writes the result of the Conway query `request` at the height that `pin` holds: one item. On a
+/// failure `out` gets nothing. Height 0 has no records: use [[answer_genesis]] there. The forms are
+/// the same in each local version that Conway has.
+pub fn answer(
+    db: store.Store, pin: store.Pin, request: acquire.LedgerRequest, version: localquery.Version, mut out: cbor.Encoder,
+) needs { store.Native } fails { Error } {
+    let _ = version
+    if request.era != .Conway { fail .Unsupported }
+    let query = parse(request.raw)?
+    let result = cbor.Encoder.new()
+    match query {
+        .Delegatees { credentials } => {
+            let found: Vec<(address.Credential, Vec<u8>)> = []
+            for credential in sorted(credentials.view_of()) {
+                if stored(db, pin, delegatee_key(credential))? is .Some(value) { found.push((credential, value)) }
+            }
+            write_delegatees(found.view_of(), mut result)
+        },
+        .Constitution => respond(query, required(db, pin, CONSTITUTION)?.view_of(), mut result)?,
+        .Dreps { .. } => respond(query, required(db, pin, DREPS)?.view_of(), mut result)?,
+        .Committee { .. } => respond(query, required(db, pin, COMMITTEE)?.view_of(), mut result)?,
+        .Proposals { .. } => respond(query, required(db, pin, PROPOSALS)?.view_of(), mut result)?,
+    }
+    out.raw(result.view_of())
+}
+
+/// The result of `request` from `s` itself, a ledger that has applied no block.
+pub fn answer_genesis(
+    s: ledger.State, request: acquire.LedgerRequest, version: localquery.Version, mut out: cbor.Encoder,
+) fails { Error } {
+    let _ = version
+    if request.era != .Conway || !conway(s) { fail .Unsupported }
+    if s.height != 0 { fail .Ledger { reason: "the ledger is not at the origin" } }
+    let query = parse(request.raw)?
+    let result = cbor.Encoder.new()
+    match query {
+        .Delegatees { credentials } => {
+            let found: Vec<(address.Credential, Vec<u8>)> = []
+            for credential in sorted(credentials.view_of()) {
+                if delegatee(s, credential) is .Some(value) { found.push((credential, value)) }
+            }
+            write_delegatees(found.view_of(), mut result)
+        },
+        .Constitution => respond(query, constitution_record(s).view_of(), mut result)?,
+        .Dreps { .. } => respond(query, dreps_record(s).view_of(), mut result)?,
+        .Committee { .. } => respond(query, committee_record(s)?.view_of(), mut result)?,
+        .Proposals { .. } => respond(query, proposals_record(s)?.view_of(), mut result)?,
+    }
+    out.raw(result.view_of())
+}
+
+priv fn conway(s: ledger.State) -> bool { localquery.Era.from_index(s.time.current_era()) == .Some(.Conway) }
+
+priv fn records(s: ledger.State) -> Vec<(Vec<u8>, Vec<u8>)> fails { Error } {
+    [
+        ([CONSTITUTION], constitution_record(s)),
+        ([DREPS], dreps_record(s)),
+        ([COMMITTEE], committee_record(s)?),
+        ([PROPOSALS], proposals_record(s)?),
+    ]
+}
+
+priv fn stored(db: store.Store, pin: store.Pin, key: Vec<u8>) -> Option<Vec<u8>> needs { store.Native } fails { Error } {
+    try { pin.get(db, key.view_of())? } catch { error => fail Error.Store { error } }
+}
+
+priv fn required(db: store.Store, pin: store.Pin, key: u8) -> Vec<u8> needs { store.Native } fails { Error } {
+    let .Some(value) = stored(db, pin, [key])? else { fail .Corrupt { reason: "a governance record is missing" } }
+    value
+}
+
+priv fn delegatee_key(credential: address.Credential) -> Vec<u8> {
+    let (kind, hash): (u8, [u8; 28]) = match credential {
+        .Key { hash } => (0, hash),
+        .Script { hash } => (1, hash),
+    }
+    let key: Vec<u8> = [DELEGATEE, kind]
+    key.push_bytes(hash)
+    key
+}
+
+priv fn delegatee(s: ledger.State, credential: address.Credential) -> Option<Vec<u8>> {
+    let .Some(account) = s.stake.account(credential) else { return .None }
+    let .Some(drep) = account.drep else { return .None }
+    let out = cbor.Encoder.new()
+    write_drep(drep, mut out)
+    .Some(out.finish())
+}
+
+priv fn write_delegatees(found: [(address.Credential, Vec<u8>)], mut out: cbor.Encoder) {
+    open_map(found.len(), mut out)
+    for i in 0..found.len() {
+        write_credential(found[i].0, mut out)
+        out.raw(found[i].1.view_of())
+    }
+    close(found.len(), mut out)
+}
+
+priv fn constitution_record(s: ledger.State) -> Vec<u8> {
+    let out = cbor.Encoder.new()
+    write_constitution(s.gov.constitution(), mut out)
+    out.finish()
+}
+
+// `[[credential, state], ...]` in the reference's order. The expiry counts the dormant epochs that
+// the ledger has not yet added (`updateDormantDRepExpiry` in the query).
+priv fn dreps_record(s: ledger.State) -> Vec<u8> {
+    let epoch = s.account.epoch()
+    let dormant = s.voters.dormant_epochs()
+    let dreps = s.voters.dreps()
+    dreps.sort_by { a, b => order(a.0, b.0) }
+    let pairs: Vec<(Vec<u8>, Vec<u8>)> = []
+    for (credential, drep) in dreps {
+        let shifted = drep.expiry.wrapping_add(dormant)
+        let expiry = if shifted >= epoch { shifted } else { drep.expiry }
+        let state = cbor.Encoder.new()
+        write_drep_state(expiry, drep.anchor, drep.deposit, s.stake.drep_delegators(credential).view_of(), mut state)
+        let key = cbor.Encoder.new()
+        write_credential(credential, mut key)
+        pairs.push((key.finish(), state.finish()))
+    }
+    pair_record(pairs.view_of())
+}
+
+// `[[key, value], ...]`, each as a byte string.
+priv fn pair_record(pairs: [(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let out = cbor.Encoder.new()
+    out.array(pairs.len())
+    for i in 0..pairs.len() {
+        out.array(2)
+        out.bytes(pairs[i].0.view_of())
+        out.bytes(pairs[i].1.view_of())
+    }
+    out.finish()
+}
+
+// The committee members after the actions that the next boundary enacts.
+priv fn next_members(s: ledger.State) -> Vec<governance.Member> fails { Error } {
+    let members = s.gov.members()
+    for id in s.gov.ratified().enacted {
+        let .Some(pending) = s.gov.proposal(id) else { continue }
+        match pending.kind {
+            .NoConfidence => members = [],
+            .UpdateCommittee { .. } => {
+                let raw = pending.raw.view_of()
+                let proposal = try { governance.parse_proposal(raw)? } catch {
+                    cbor.Error { .. } => fail .Corrupt { reason: "a stored proposal does not decode" },
+                }
+                if proposal.action is .UpdateCommittee { removed, added, .. } {
+                    let kept: Vec<governance.Member> = []
+                    for member in members {
+                        if !removed.contains(member.cold) && term(added.view_of(), member.cold) is .None { kept.push(member) }
+                    }
+                    for member in added { kept.push(member) }
+                    members = kept
+                }
+            },
+            _ => {},
+        }
+    }
+    members
+}
+
+priv fn term(members: [governance.Member], cold: address.Credential) -> Option<u64> {
+    for member in members {
+        if member.cold == cold { return .Some(member.expires) }
+    }
+    .None
+}
+
+priv fn authorization(all: [(address.Credential, voters.Authorization)], cold: address.Credential) -> Option<u64> {
+    for i in 0..all.len() {
+        if all[i].0 == cold { return .Some(i) }
+    }
+    .None
+}
+
+priv fn committee_record(s: ledger.State) -> Vec<u8> fails { Error } {
+    let threshold: Option<updates.Ratio> = if s.gov.committee() is .Some(committee) {
+        .Some(committee.threshold)
+    } else {
+        .None
+    }
+    committee_state(s.gov.members().view_of(), next_members(s)?.view_of(), s.voters.authorizations().view_of(), threshold, s.account.epoch())
+}
+
+// `queryCommitteeMembersState` without filters: `[threshold list, epoch, [[cold, state, hot, status], ...]]`,
+// where `hot` is empty unless the member has authorized a hot credential. `current` is the
+// committee in office, `next` the one after the next boundary.
+priv fn committee_state(
+    current: [governance.Member], next: [governance.Member],
+    authorized: [(address.Credential, voters.Authorization)], ratio: Option<updates.Ratio>, epoch: u64,
+) -> Vec<u8> {
+    let cold: Vec<address.Credential> = []
+    for member in current { cold.push(member.cold) }
+    for member in next { if !cold.contains(member.cold) { cold.push(member.cold) } }
+    for i in 0..authorized.len() { if !cold.contains(authorized[i].0) { cold.push(authorized[i].0) } }
+    cold.sort_by { a, b => order(a, b) }
+
+    let threshold = cbor.Encoder.new()
+    if ratio is .Some(r) {
+        threshold.array(1)
+        threshold.tag(30)
+        threshold.array(2)
+        threshold.u64(r.num)
+        threshold.u64(r.den)
+    } else {
+        threshold.array(0)
+    }
+
+    let out = cbor.Encoder.new()
+    out.array(3)
+    out.bytes(threshold.finish().view_of())
+    out.u64(epoch)
+    out.array(cold.len())
+    for credential in cold {
+        let in_current = term(current, credential)
+        let in_next = term(next, credential)
+        // Active 0, Expired 1, Unrecognized 2.
+        let status: u64 = if in_current is .Some(last) { if epoch > last { 1 } else { 0 } } else { 2 }
+        let hot = cbor.Encoder.new()
+        let state = cbor.Encoder.new()
+        state.array(4)
+        match authorization(authorized, credential) {
+            .Some(i) => match authorized[i].1 {
+                .Hot { credential: key } => {
+                    state.array(2)
+                    state.u64(0)
+                    write_credential(key, mut state)
+                    write_credential(key, mut hot)
+                },
+                .Resigned { anchor } => {
+                    state.array(2)
+                    state.u64(2)
+                    match anchor {
+                        .Some(a) => {
+                            state.array(1)
+                            write_anchor(a.url.view_of(), a.hash, mut state)
+                        },
+                        .None => state.array(0),
+                    }
+                },
+            },
+            .None => {
+                state.array(1)
+                state.u64(1)
+            },
+        }
+        state.u64(status)
+        if in_current is .Some(last) {
+            state.array(1)
+            state.u64(last)
+        } else {
+            state.array(0)
+        }
+        write_change(in_current, in_next, epoch, mut state)
+        let key = cbor.Encoder.new()
+        write_credential(credential, mut key)
+        out.array(4)
+        out.bytes(key.finish().view_of())
+        out.bytes(state.finish().view_of())
+        out.bytes(hot.finish().view_of())
+        out.u64(status)
+    }
+    out.finish()
+}
+
+// `NextEpochChange`: enacted 0, removed 1, unchanged 2, expiring 3, a new term 4.
+priv fn write_change(current: Option<u64>, next: Option<u64>, epoch: u64, mut out: cbor.Encoder) {
+    let word: u64 = match (current, next) {
+        (.None, .Some(_)) => 0,
+        (_, .None) => 1,
+        (.Some(before), .Some(after)) => {
+            if before != after && after != epoch {
+                out.array(2)
+                out.u64(4)
+                out.u64(after)
+                return
+            }
+            if before == epoch || after == epoch { 3 } else { 2 }
+        },
+    }
+    out.array(1)
+    out.u64(word)
+}
+
+// `[[id, state], ...]` of the last boundary's snapshot, in its order.
+priv fn proposals_record(s: ledger.State) -> Vec<u8> fails { Error } {
+    let out = cbor.Encoder.new()
+    if s.gov.pulsed() is .Some(snapshot) {
+        out.array(snapshot.proposals.len())
+        for i in 0..snapshot.proposals.len() {
+            let id = cbor.Encoder.new()
+            write_id(snapshot.proposals[i].id, mut id)
+            let state = cbor.Encoder.new()
+            write_action_state(snapshot.proposals[i], mut state)?
+            out.array(2)
+            out.bytes(id.finish().view_of())
+            out.bytes(state.finish().view_of())
+        }
+    } else {
+        out.array(0)
+    }
+    out.finish()
+}

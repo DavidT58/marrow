@@ -53,8 +53,8 @@ ASSET = r"[0-9a-f]{56}\.(?:[0-9a-f]{2}){0,32}=[1-9][0-9]{0,19}"
 ROW = re.compile(
     r"([0-9a-f]{64})\t(0|[1-9][0-9]{0,4})\t((?:[0-9a-f]{2})+)\t(0|[1-9][0-9]{0,19})\t"
     rf"(-|{ASSET}(?:,{ASSET})*)\t(-|(?:hash|inline):[0-9a-f]{{64}})\t(-|[0-3]:[0-9a-f]{{56}})")
-# The keys that cardano-cli writes for an output, and the reference script types. A Plutus
-# script in JSON carries its bytes; a native one does not.
+# Text envelopes keep the script bytes. Only older JSON-native scripts
+# describe the script instead of preserving its encoding.
 JSON_KEYS = {"address", "value", "datum", "datumhash", "inlineDatum", "inlineDatumhash",
              "inlineDatumRaw", "referenceScript"}
 PLUTUS = {"PlutusScriptV1": 1, "PlutusScriptV2": 2, "PlutusScriptV3": 3}
@@ -412,8 +412,7 @@ def json_datum(output):
 
 
 def json_script(output, wrapped_plutus):
-    """The script column of a JSON output; None for a native reference script, whose bytes
-    the JSON does not keep."""
+    """Return None only for native script trees without original bytes."""
     reference = output.get("referenceScript")
     if reference is None:
         return "-"
@@ -424,6 +423,13 @@ def json_script(output, wrapped_plutus):
         # A Plutus program is itself encoded. Strip the old text envelope's
         # extra byte string only when the exporting dialect requires it.
         return script_column(PLUTUS[kind], bytestring(program) if wrapped_plutus else program)
+    if kind == "SimpleScript":
+        # cardano-cli 11 writes the native CBOR item, not a byte string.
+        program = unhex(script.get("cborHex"))
+        parts = array(program, 2, 3)
+        if len(parts) != (3 if uint(parts[0], 5) == 3 else 2):
+            raise Bad("wrong native script field count")
+        return script_column(0, program)
     if kind in NATIVE:
         return None
     raise Bad(f"unknown reference script type {kind!r}")

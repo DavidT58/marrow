@@ -183,6 +183,17 @@ class Answers(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertIn("native script", err)
 
+    def test_native_script_envelope_keeps_the_original_item(self):
+        program = "8201818200581c83ffcc26a977eb2cb7238334b91ec94de72fba2e8b58dda4d2afea6f"
+        script = {"type": "SimpleScript", "cborHex": program}
+        output = {"referenceScript": {"script": script, "scriptLanguage": "SimpleScriptLanguage"}}
+        ref = head(6, 24) + bstr(bytes.fromhex("8200" + program))
+        self.assertEqual(utxo.json_script(output, False), utxo.script_ref(ref))
+        for damaged in (program + "00", "820380", "820680", "80", ""):
+            script["cborHex"] = damaged
+            with self.assertRaises(utxo.Bad):
+                utxo.json_script(output, False)
+
     def test_refuses_what_it_cannot_keep_exactly(self):
         txid = "11" * 32
         good = query_answer([((txid, 0), self.output(1))])

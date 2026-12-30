@@ -120,6 +120,17 @@ python3 tools/apilab/coverage.py --server-binary .build/bin/marrow --require cas
 
 `--require cases` checks the named cases, including expected errors. Add `--require answers` to require a successful answer on every route. A valid `404` does not meet that requirement. Exit code `2` means incomplete evidence or an input error. Neither check proves ledger agreement or performance.
 
+For a [balance check](tools/apilab/balances.py), set `STOCK` to the directory that `values.py record` wrote. Use `--dump "$STOCK"` instead of `--state "$STOCK"` for a pinned `stock.tsv` and `stock-epoch.json` with detailed rows. These files must come from the reference node.
+
+```sh
+python3 tools/apilab/balances.py --state "$STOCK" --out "$CASES"
+tools/isolate/isolate.py offline -- python3 tools/apilab/reopen.py \
+  --marrow .build/bin/marrow --database "$CLOSED_DB" --work "$WORK" \
+  --manifest "$CASES/blockfrost-balances.manifest.json"
+```
+
+Use new directories for `CASES` and `WORK`. Stop the node before you copy its database. The [restart test](tools/apilab/reopen.py) copies `CLOSED_DB` into `WORK`. It starts `serve` without a peer and waits for the index. It then starts `run` on the same copy. Both modes must give the expected answers at the same point. Allow space for the copy and the index.
+
 ## Follow and replay
 
 Use a private test peer. Use a fresh directory for `DB`. `IMMUTABLE` must point to a stopped copy of the reference node's `immutable` directory, starting at chunk zero.

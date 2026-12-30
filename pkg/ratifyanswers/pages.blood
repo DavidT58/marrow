@@ -1,0 +1,195 @@
+// The stored records of one live proposal. The proposal record [LIVE, id] holds what stays as it
+// is while the proposal is live: the last three elements of its GovActionState. Its votes are in
+// pages [LIVE, id, map, kind, h0, h1], where `map` is its vote map (0 committee, 1 DRep, 2 pool),
+// `kind` is 0 for a script credential and 1 for a key credential (0 for pools), and h0, h1 start the
+// voter's hash. A page value is (hash, vote) per voter, in hash order. So the pages of a proposal,
+// in key order, give the entries of its three maps in the order of the reference. A block writes
+// only the pages of the votes that it changes, and a removal deletes at most one page per prefix.
+namespace ratifyanswers
+
+priv const VOTE_KEY_BYTES: u64 = 39
+// A hash of 28 bytes and the vote.
+priv const VOTE_BYTES: u64 = 29
+priv const COMMITTEE_VOTES: u8 = 0
+priv const DREP_VOTES: u8 = 1
+priv const POOL_VOTES: u8 = 2
+priv const VOTE_MAPS: u8 = 3
+
+// The record [LIVE, id] of the proposal with the 34 id bytes `id`.
+priv fn proposal_key(id: [u8]) -> Vec<u8> {
+    let key: Vec<u8> = [LIVE]
+    key.push_bytes(id)
+    key
+}
+
+priv fn proposal_record(p: govstate.Pending) -> Vec<u8> fails { Error } {
+    let out = cbor.Encoder.new()
+    govanswers.write_proposal(p, mut out) catch { _ => fail .Ledger { reason: "a proposal does not encode" } }
+    out.finish()
+}
+
+// The page of a vote, as the four bytes of its key after the id. Voters in the ledger's order have
+// pages that do not fall.
+priv fn page_of(map: u8, kind: u8, hash: [u8; 28]) -> u32 {
+    (map.to_u32() << 24) | (kind.to_u32() << 16) | (hash[0].to_u32() << 8) | hash[1].to_u32()
+}
+
+priv fn credential_page(map: u8, voter: address.Credential) -> u32 {
+    match voter {
+        .Script { hash } => page_of(map, 0, hash),
+        .Key { hash } => page_of(map, 1, hash),
+    }
+}
+
+priv fn voter_page(voter: governance.Voter) -> u32 {
+    match voter {
+        .Committee { hot } => credential_page(COMMITTEE_VOTES, hot),
+        .Drep { credential } => credential_page(DREP_VOTES, credential),
+        .StakePool { pool } => page_of(POOL_VOTES, 0, pool),
+    }
+}
+
+priv fn page_key(id: governance.ActionId, at: u32) -> Vec<u8> {
+    let key = live_key(id)
+    key.push(((at >> 24) & 0xff).to_u8())
+    key.push(((at >> 16) & 0xff).to_u8())
+    key.push(((at >> 8) & 0xff).to_u8())
+    key.push((at & 0xff).to_u8())
+    key
+}
+
+priv fn push_vote(mut out: Vec<u8>, hash: [u8; 28], vote: governance.Vote) {
+    out.push_bytes(hash)
+    out.push(govanswers.vote_word(vote).to_u8())
+}
+
+priv fn credential_hash(c: address.Credential) -> [u8; 28] {
+    match c {
+        .Script { hash } | .Key { hash } => hash,
+    }
+}
+
+// The value of the page `at` of `p`; empty when it has no vote there.
+priv fn page_value(p: govstate.Pending, at: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let map = (at >> 24).to_u8()
+    if map == POOL_VOTES {
+        let i = std.slice.partition_point(p.pool_votes.view_of()) { v => page_of(POOL_VOTES, 0, v.pool) < at }
+        while i < p.pool_votes.len() && page_of(POOL_VOTES, 0, p.pool_votes[i].pool) == at {
+            push_vote(mut out, p.pool_votes[i].pool, p.pool_votes[i].vote)
+            i += 1
+        }
+        return out
+    }
+    let votes: [govstate.CredentialVote] = if map == COMMITTEE_VOTES {
+        p.committee_votes.view_of()
+    } else {
+        p.drep_votes.view_of()
+    }
+    let i = std.slice.partition_point(votes) { v => credential_page(map, v.voter) < at }
+    while i < votes.len() && credential_page(map, votes[i].voter) == at {
+        push_vote(mut out, credential_hash(votes[i].voter), votes[i].vote)
+        i += 1
+    }
+    out
+}
+
+priv fn add_page(mut out: Vec<u32>, at: u32) {
+    if out.is_empty() || out[out.len() - 1] != at { out.push(at) }
+}
+
+// The pages that hold the votes of `p`, in key order.
+priv fn pages(p: govstate.Pending) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for v in p.committee_votes { add_page(mut out, credential_page(COMMITTEE_VOTES, v.voter)) }
+    for v in p.drep_votes { add_page(mut out, credential_page(DREP_VOTES, v.voter)) }
+    for v in p.pool_votes { add_page(mut out, page_of(POOL_VOTES, 0, v.pool)) }
+    out
+}
+
+// The records of one live proposal.
+priv fn proposal_records(p: govstate.Pending, mut out: Vec<(Vec<u8>, Vec<u8>)>) fails { Error } {
+    out.push((live_key(p.id), proposal_record(p)?))
+    for at in pages(p) { out.push((page_key(p.id, at), page_value(p, at))) }
+}
+
+// Writes one GovActionState from the records of a live proposal: [[ItemWriter.start]], then
+// [[ItemWriter.votes]] for each vote page in key order, then [[ItemWriter.finish]] with its proposal
+// record. A map is definite up to 23 entries and indefinite above, so the writer holds at most the
+// first 23 entries of one map; the rest goes to `out` as it comes. The paged reader in scan.blood
+// drives it, so it and its calls are not file-private.
+struct ItemWriter {
+    // The map under way, and how many entries it has.
+    priv map: u8
+    priv count: u64
+    priv held: cbor.Encoder
+}
+
+// The head of the state of the proposal with the 34 id bytes `id`.
+fn ItemWriter.start(id: [u8], mut out: cbor.Encoder) -> ItemWriter {
+    out.array(7)
+    out.array(2)
+    out.bytes(id[0..32])
+    out.u64((id[32].to_u64() << 8) | id[33].to_u64())
+    ItemWriter { map: COMMITTEE_VOTES, count: 0, held: cbor.Encoder.new() }
+}
+
+// The entries of the vote page `page` of this proposal, whose key is `key`.
+fn ItemWriter.votes(mut w: ItemWriter, key: [u8], page: [u8], mut out: cbor.Encoder) fails { Error } {
+    if key.len() != VOTE_KEY_BYTES || page.is_empty() || page.len() % VOTE_BYTES != 0 {
+        fail .Corrupt { reason: "a bad vote page" }
+    }
+    let map = key[35]
+    let kind = key[36]
+    if map < w.map || map >= VOTE_MAPS || kind > 1 || (map == POOL_VOTES && kind != 0) {
+        fail .Corrupt { reason: "a misplaced vote page" }
+    }
+    while w.map < map { w.end_map(mut out) }
+    for i in 0..page.len() / VOTE_BYTES {
+        let entry = page[i * VOTE_BYTES..(i + 1) * VOTE_BYTES]
+        if entry[28] > 2 { fail .Corrupt { reason: "an unknown vote" } }
+        w.count += 1
+        if w.count <= DEFINITE {
+            write_vote(map, kind, entry, mut w.held)
+            continue
+        }
+        if w.count == DEFINITE + 1 {
+            out.begin_map()
+            out.raw(w.held.view_of())
+            w.held.clear()
+        }
+        write_vote(map, kind, entry, mut out)
+    }
+}
+
+priv fn write_vote(map: u8, kind: u8, entry: [u8], mut out: cbor.Encoder) {
+    if map == POOL_VOTES {
+        out.bytes(entry[0..28])
+    } else {
+        let hash: [u8; 28] = [0; 28]
+        let _ = std.slice.copy_bytes(mut hash, entry[0..28])
+        write_credential(if kind == 0 { .Script { hash } } else { .Key { hash } }, mut out)
+    }
+    out.u64(entry[28].to_u64())
+}
+
+// Ends the map under way and starts the next one.
+priv fn ItemWriter.end_map(mut w: ItemWriter, mut out: cbor.Encoder) {
+    if w.count > DEFINITE {
+        out.end_indef()
+    } else {
+        out.map(w.count)
+        out.raw(w.held.view_of())
+    }
+    w.map += 1
+    w.count = 0
+    w.held.clear()
+}
+
+// The rest of the state: the empty maps that no page reached, then the proposal record.
+fn ItemWriter.finish(move w: ItemWriter, proposal: [u8], mut out: cbor.Encoder) fails { Error } {
+    if proposal.is_empty() || proposal[0] != 0x84 { fail .Corrupt { reason: "a bad proposal record" } }
+    let rest = move w
+    while rest.map < VOTE_MAPS { rest.end_map(mut out) }
+    out.raw(proposal)
+}

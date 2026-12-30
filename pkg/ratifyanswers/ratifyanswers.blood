@@ -34,7 +34,9 @@ priv const MAX_ANSWER: u64 = 16_777_216
 pub fn handles(tag: u64) -> bool { tag == 24 || tag == 26 || tag == 30 || tag == 32 || tag == 33 }
 
 /// Appends the records that the block which `s` applied last changes: call it right after that
-/// block. The first block writes every record. Before Conway there are none.
+/// block. The first block writes every record. Before Conway there are none. A live proposal has a
+/// record that does not change and pages of its votes (pages.blood), so a block writes only the
+/// pages of its ballots.
 pub fn writes(s: ledger.State, change: ledger.Change, mut out: Vec<store.Write>) fails { Error } {
     if !conway(s) { return }
     let first = s.height == 1
@@ -48,26 +50,62 @@ pub fn writes(s: ledger.State, change: ledger.Change, mut out: Vec<store.Write>)
         out.push(.Put { key: [FUTURE], value: future_record(s)? })
     }
     if first {
-        for p in s.gov.proposals() { out.push(.Put { key: live_key(p.id), value: item(p)? }) }
+        let records: Vec<(Vec<u8>, Vec<u8>)> = []
+        for p in s.gov.proposals() { proposal_records(p, mut records)? }
+        for record in move records {
+            let (key, value) = move record
+            out.push(.Put { key, value })
+        }
         return
     }
-    let actions = change.governance_actions()
-    for id in actions {
+    let proposed = change.proposed_actions()
+    let votes = change.governance_votes()
+    for id in change.governance_actions() {
         if s.gov.proposal(id) is .Some(p) {
-            out.push(.Put { key: live_key(id), value: item(p)? })
+            if proposed.contains(id) { out.push(.Put { key: live_key(id), value: proposal_record(p)? }) }
+            write_pages(p, votes.view_of(), mut out)
         } else {
-            out.push(.Delete { key: live_key(id) })
+            // It left at the boundary, before the ballots of this block.
+            let .Some(p) = change.removed_action(id) else {
+                fail .Ledger { reason: "a proposal left without its record" }
+            }
+            delete_records(p, mut out)
         }
     }
-    if !actions.is_empty() && !change.epoch_changed() {
+    // The order changes with new proposals only; at a boundary, the boundary records hold it.
+    if !proposed.is_empty() && !change.epoch_changed() {
         out.push(.Put { key: [LIVE], value: order_record(s.gov.proposals()) })
+    }
+}
+
+// Every record of the proposal `p`, which left the live set.
+priv fn delete_records(p: govstate.Pending, mut out: Vec<store.Write>) {
+    out.push(.Delete { key: live_key(p.id) })
+    for at in pages(p) { out.push(.Delete { key: page_key(p.id, at) }) }
+}
+
+// The pages of `p` that the ballots `votes`, in action and voter order, changed.
+priv fn write_pages(p: govstate.Pending, votes: [(governance.ActionId, governance.Voter)], mut out: Vec<store.Write>) {
+    let from = std.slice.partition_point(votes) { v => v.0.cmp(p.id) is .Less }
+    let last: Option<u32> = .None
+    for i in from..votes.len() {
+        if votes[i].0 != p.id { break }
+        let at = voter_page(votes[i].1)
+        if last == .Some(at) { continue }
+        last = .Some(at)
+        let value = page_value(p, at)
+        if value.is_empty() {
+            out.push(.Delete { key: page_key(p.id, at) })
+        } else {
+            out.push(.Put { key: page_key(p.id, at), value })
+        }
     }
 }
 
 /// Checks every record of the store against `s`, at its tip: none is missing, changed or extra.
 pub fn verify(db: store.Store, s: ledger.State) needs { store.Native } fails { Error } {
     let expected: Vec<(Vec<u8>, Vec<u8>)> = []
-    if s.height > 0 && conway(s) { expected = every_record(s)? }
+    if s.height > 0 && conway(s) { expected = stored_records(s)? }
     let from: Vec<u8> = [META]
     let at: u64 = 0
     loop {
@@ -91,16 +129,26 @@ pub fn verify(db: store.Store, s: ledger.State) needs { store.Native } fails { E
 
 /// Writes the result of the Conway query `request` at the height that `pin` holds: one item. On a
 /// failure `out` gets nothing. Height 0 has no records: use [[answer_genesis]] there. The forms are
-/// the same in each local version that Conway has.
+/// the same in each local version that Conway has. A GetGovState that passes the limit of one
+/// answer needs [[GovScan]].
 pub fn answer(
     db: store.Store, pin: store.Pin, request: acquire.LedgerRequest, version: localquery.Version, mut out: cbor.Encoder,
 ) needs { store.Native } fails { Error } {
     let _ = version
     if request.era != .Conway { fail .Unsupported }
     let query = parse(request.raw)?
-    let loaded = load(db, pin, query)?
     let result = cbor.Encoder.new()
-    respond(query, loaded.view_of(), mut result)?
+    if query is .GovState {
+        let scan = GovScan {}
+        let done = false
+        while !done {
+            done = scan.next(db, pin, mut result)?
+            if result.len() > MAX_ANSWER { fail .TooLarge }
+        }
+    } else {
+        let loaded = load(db, pin, query)?
+        respond(query, loaded.view_of(), mut result)?
+    }
     out.raw(result.view_of())
 }
 
@@ -130,37 +178,19 @@ pub fn write_gov_state(s: ledger.State, mut out: cbor.Encoder) fails { Error } {
 
 priv fn conway(s: ledger.State) -> bool { localquery.Era.from_index(s.time.current_era()) == .Some(.Conway) }
 
-// The records that `query` reads, at the pinned height.
+// The record that `query` reads, at the pinned height.
 priv fn load(db: store.Store, pin: store.Pin, query: Query) -> Vec<(Vec<u8>, Vec<u8>)>
     needs { store.Native } fails { Error } {
     let key: u8 = match query {
-        .GovState => return scan(db, pin)?,
         .DrepDistribution { .. } => DREP_DISTRIBUTION,
         .PoolDistribution { .. } => POOL_DISTRIBUTION,
         .RatifyState => RATIFY,
         .FuturePParams => FUTURE,
+        // [[answer]] reads GetGovState with [[GovScan]].
+        .GovState => fail .Unsupported,
     }
     let wanted: Vec<u8> = [key]
     let found = try { pin.get(db, wanted.view_of())? } catch { error => fail Error.Store { error } }
     let .Some(value) = found else { fail .Corrupt { reason: "a record is missing at the pinned height" } }
     [(wanted, value)]
-}
-
-// Every record at the pinned height.
-priv fn scan(db: store.Store, pin: store.Pin) -> Vec<(Vec<u8>, Vec<u8>)> needs { store.Native } fails { Error } {
-    let out: Vec<(Vec<u8>, Vec<u8>)> = []
-    let size: u64 = 0
-    let from: Vec<u8> = [META]
-    loop {
-        let page = try { pin.scan(db, from.view_of(), PAGE)? } catch { error => fail Error.Store { error } }
-        for entry in page {
-            if entry.key.is_empty() || entry.key[0] >= END { return out }
-            size += entry.value.len()
-            if size > MAX_ANSWER { fail .TooLarge }
-            out.push((entry.key.clone(), entry.value.clone()))
-        }
-        if page.len() < PAGE { return out }
-        from = page[page.len() - 1].key.clone()
-        from.push(0)
-    }
 }

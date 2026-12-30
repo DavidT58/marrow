@@ -46,7 +46,7 @@ In `serve` mode, `localStateQueryViewMaxLifetime` limits each database view. The
 
 Marrow saves local checkpoints after it validates and commits blocks. On restart it checks the original block bytes and points against the last immutable checkpoint, then replays the rest. Without a checkpoint it starts from genesis. Use `run --validate-db` for a full replay. Do not import a checkpoint from another node.
 
-Use the same node release and network profile on restart. The development database records the validation rules. The current rules use `ledger/6`. Earlier rules did not check every withdrawal network on the collateral path. Keep the old directory and replay the original blocks into a new directory. `--validate-db` does not convert a database.
+Use the same node release and network profile on restart. The development database records the validation rules and the index format. `ledger/7` stores live votes in pages. A database from an earlier build can have an incompatible index or older withdrawal rules. Keep the old directory and replay the original blocks into a new directory. `--validate-db` does not convert a database.
 
 Health checks can run before the ledger is ready. Peer and node socket listeners open only after the ledger and its query records agree. `SIGHUP` reloads the topology. `SIGINT` and `SIGTERM` stop the relay.
 

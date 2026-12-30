@@ -1,0 +1,109 @@
+namespace ratifyanswers
+
+// A GetGovState can exceed the single-reply limit just in votes. Send
+// the live actions in submission order, and each voter's map in key order.
+// The server schedules one such reader, so at most one of the large frozen
+// records waits in memory regardless of the number of open clients.
+priv const CHUNK: u64 = 131_072
+priv const VOTE_PAGES: u64 = 128
+
+@derive(Copy)
+priv enum Phase { Head, Actions, Tail, End }
+
+pub struct GovScan {
+    priv phase: Phase = .Head
+    priv meta: Vec<u8> = []
+    priv order: Vec<u8> = []
+    priv offset: u64 = 0
+    priv writer: Option<ItemWriter> = .None
+    priv from: Vec<u8> = []
+    priv tail: u64 = 0
+    priv held: Vec<u8> = []
+    priv sent: u64 = 0
+}
+
+/// Open only a GetGovState. The reader borrows no request buffer.
+pub fn GovScan.open(raw: [u8]) -> GovScan fails { Error } {
+    if !(parse(raw)? is .GovState) { fail .Unsupported }
+    GovScan {}
+}
+
+/// Count and send GetCBOR on the same pin, without retaining the first pass.
+pub fn GovScan.rewind(mut s: GovScan) { s = GovScan {} }
+
+priv fn pinned_record(db: store.Store, pin: store.Pin, key: [u8]) -> Vec<u8> needs { store.Native } fails { Error } {
+    let entry = pin.get(db, key) catch { error => fail Error.Store { error } }
+    let .Some(data) = move entry else { fail .Corrupt { reason: "missing governance record at the pinned point" } }
+    data
+}
+
+// An action can span many pages. Start the next page just past the last
+// consumed key. A short page or the next action ends this one.
+priv fn GovScan.action(mut s: GovScan, db: store.Store, pin: store.Pin, mut out: cbor.Encoder)
+    needs { store.Native } fails { Error } {
+    let id = s.order.view_of()[s.offset..s.offset + ID_BYTES]
+    let key = proposal_key(id)
+    let writer = if s.writer.take() is .Some(held) { move held } else {
+        s.from = key.clone()
+        s.from.push(0)
+        ItemWriter.start(id, mut out)
+    }
+    let page = pin.scan(db, s.from.view_of(), VOTE_PAGES) catch { error => fail Error.Store { error } }
+    let start = out.len()
+    for i in 0..page.len() {
+        if !std.bytes.starts_with(page[i].key.view_of(), key.view_of()) { break }
+        writer.votes(page[i].key.view_of(), page[i].value.view_of(), mut out)?
+        if out.len() - start >= CHUNK || i + 1 == VOTE_PAGES {
+            s.from = std.mem.take(mut page[i].key)
+            s.from.push(0)
+            s.writer = .Some(move writer)
+            return
+        }
+    }
+    let proposal = pinned_record(db, pin, key.view_of())?
+    writer.finish(proposal.view_of(), mut out)?
+    s.offset += ID_BYTES
+}
+
+/// Append one part of the answer. True means the complete item has been sent.
+pub fn GovScan.next(mut s: GovScan, db: store.Store, pin: store.Pin, mut out: cbor.Encoder) -> bool
+    needs { store.Native } fails { Error } {
+    match s.phase {
+        .Head => {
+            s.meta = pinned_record(db, pin, [META])?
+            s.order = pinned_record(db, pin, [LIVE])?
+            if s.order.len() % ID_BYTES != 0 { fail .Corrupt { reason: "a bad list of proposals" } }
+            gov_head(s.meta.view_of(), s.order.len() / ID_BYTES, mut out)?
+            s.phase = .Actions
+        },
+        .Actions => {
+            if s.offset < s.order.len() {
+                s.action(db, pin, mut out)?
+            } else {
+                gov_middle(s.meta.view_of(), s.order.len() / ID_BYTES, mut out)?
+                s.order = []
+                s.meta = []
+                s.phase = .Tail
+            }
+        },
+        .Tail => {
+            if s.sent == 0 {
+                s.held = pinned_record(db, pin, [GOV_TAIL[s.tail]])?
+                // The header goes out once. The frozen CBOR item follows
+                // directly from this record, not a second full-size encoder.
+                gov_tail(s.tail, [], mut out)
+            }
+            let end = std.num.min(s.sent + CHUNK, s.held.len())
+            out.raw(s.held.view_of()[s.sent..end])
+            s.sent = end
+            if end == s.held.len() {
+                s.tail += 1
+                s.held = []
+                s.sent = 0
+                if s.tail == GOV_TAIL.len() { s.phase = .End; return true }
+            }
+        },
+        .End => return true,
+    }
+    false
+}

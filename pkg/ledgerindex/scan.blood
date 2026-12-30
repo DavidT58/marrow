@@ -11,7 +11,19 @@ pub struct MapScan {
     // The deposit scan writes whole pages directly in credential order.
     priv outputs: Option<localanswers.Utxos>
     priv delegations: Option<govanswers.DelegationScan> = .None
+    priv projection: Option<Projection> = .None
 }
+
+// Only the active reader may load a large frozen record. Other sessions
+// retain the small request and their own acquisition, not a copy of the data.
+priv enum Projection {
+    Live { scan: ratifyanswers.GovScan }
+    Frozen { version: localquery.Version, raw: Vec<u8> }
+    Sending { bytes: Vec<u8>, at: u64 }
+}
+
+/// Whether this scan needs the server's large-record reader.
+pub fn MapScan.exclusive(s: MapScan) -> bool { s.projection.is_some() }
 
 priv fn filter(era: localquery.Era, addresses: [[u8]]) -> localanswers.Addresses fails { Error } {
     localanswers.Addresses.new(era, addresses) catch {
@@ -28,7 +40,7 @@ priv fn buffer(era: localquery.Era) -> localanswers.Utxos fails { Error } {
     }
 }
 
-/// Opens the queries whose work can grow with all outputs or accounts.
+/// Open a query whose work can grow with the number of outputs, accounts or votes.
 pub fn map_scan(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest, version: localquery.Version)
     -> Option<MapScan> needs { store.Native } fails { Error } {
     if request.query is .StakeDeposits { credentials } && all_deposits(credentials, version) {
@@ -41,6 +53,22 @@ pub fn map_scan(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest,
             check_era(db, pin, request.era)?
             return .Some(MapScan {
                 era: request.era, wanted: .None, merge: .None, from: [], outputs: .None, delegations: move scan,
+            })
+        }
+    }
+    if request.query is .Other && request.era == .Conway {
+        let projection: Option<Projection> = match tag_of(request.raw)? {
+            24 => {
+                let scan = ratifyanswers.GovScan.open(request.raw) catch { e => fail ratification(move e) }
+                .Some(.Live { scan })
+            },
+            25 | 26 | 27 | 30 | 31 | 32 | 39 => .Some(.Frozen { version, raw: request.raw.to_vec() }),
+            _ => .None,
+        }
+        if projection.is_some() {
+            check_era(db, pin, request.era)?
+            return .Some(MapScan {
+                era: request.era, wanted: .None, merge: .None, from: [], outputs: .None, projection,
             })
         }
     }
@@ -57,6 +85,14 @@ pub fn map_scan(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest,
 /// GetCBOR must send the length before the bytes. Its second pass uses this
 /// same pin and the original filter.
 pub fn MapScan.rewind(mut s: MapScan) fails { Error } {
+    if s.projection.take() is .Some(projection) {
+        s.projection = .Some(match move projection {
+            .Live { scan } => { scan.rewind(); Projection.Live { scan } },
+            .Sending { bytes, .. } => .Sending { bytes, at: 0 },
+            pending => pending,
+        })
+        return
+    }
     if s.delegations.take() is .Some(scan) {
         scan.rewind()
         s.delegations = .Some(move scan)
@@ -68,10 +104,31 @@ pub fn MapScan.rewind(mut s: MapScan) fails { Error } {
     s.outputs = .Some(buffer(s.era)?)
 }
 
-/// Appends part of the map, or nothing if there are no matches yet. True
-/// means the complete map, including the break when needed, has been written.
+/// Append a page, or nothing if there are no matches yet. True means the
+/// entire reply, including any CBOR break markers, has been written.
 pub fn MapScan.next(mut s: MapScan, db: store.Store, pin: store.Pin, mut out: cbor.Encoder) -> bool
     needs { store.Native } fails { Error } {
+    if s.projection.take() is .Some(work) {
+        let (bytes, at) = match move work {
+            .Live { scan } => {
+                let done = scan.next(db, pin, mut out) catch { e => fail ratification(move e) }
+                s.projection = .Some(.Live { scan })
+                return done
+            },
+            .Frozen { version, raw } => {
+                let request = acquire.LedgerRequest { era: s.era, query: .Other, raw: raw.view_of() }
+                let body = cbor.Encoder.new()
+                answer(db, pin, request, version, mut body)?
+                (body.finish(), 0u64)
+            },
+            .Sending { bytes, at } => (move bytes, at),
+        }
+        let end = std.num.min(at + 131_072, bytes.len())
+        let done = end == bytes.len()
+        out.raw(bytes.view_of()[at..end])
+        s.projection = .Some(.Sending { bytes, at: end })
+        return done
+    }
     if s.delegations.take() is .Some(scan) {
         let done = scan.next(db, pin, mut out) catch { e => fail governance(move e) }
         s.delegations = .Some(move scan)

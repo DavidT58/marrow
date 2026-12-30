@@ -1,0 +1,170 @@
+namespace ledger
+
+/// The era-specific state of a branch. The block links, chain point and UTxOs
+/// live outside this state, because they survive the transition to Shelley.
+pub struct Byron {
+    priv magic: u32
+    priv requires_magic: bool
+    priv delegates: byroncert.DelegationState
+    priv window: consensus.PbftState
+    priv updates: byronupdate.State
+    priv fees: u64 = 0
+}
+
+pub struct ByronUndo {
+    priv tick: byroncert.DelegationUndo
+    priv scheduled: Option<byroncert.DelegationUndo> = .None
+    priv window: Option<consensus.PbftDelta> = .None
+    priv updates: byronupdate.State
+    priv txs: Vec<utxo.Undo> = []
+    priv fees: u64
+}
+
+@derive(Eq, Show)
+pub enum ByronError {
+    WrongEra
+    Header { reason: byroncert.Refusal }
+    Proof { reason: byronbody.Refusal }
+    Votes { reason: byronupdate.Refusal }
+    Delegation { reason: byroncert.DelegationError }
+    SignatureWindow { reason: consensus.PbftError }
+    Transaction { index: u64, reason: byrontx.Refusal }
+    Unspent { reason: utxo.Error }
+    Decode { at: u64, what: str }
+    NegativeMultiplier
+}
+
+pub fn Byron.new(json: [u8], requires_magic: bool, threshold: f64, fork_epoch: Option<u64>) -> Byron
+    needs { headers.Native } fails { headers.NativeFault, byroncert.GenesisError, consensus.PbftError } {
+    let genesis = byronupdate.genesis(json)?
+    let cfg = genesis.config
+    if fork_epoch is .Some(epoch) { cfg.trigger = .AtEpoch(epoch) }
+    let initial = byroncert.GenesisDelegation {
+        protocol_magic: cfg.network_magic,
+        delegation: move genesis.delegation,
+        certificates: move genesis.certificates,
+    }
+    let delegates = byroncert.DelegationState.new(initial, cfg.k)
+    let window = consensus.PbftState.new(consensus.PbftParams.new(cfg.k, threshold)?)
+    Byron { magic: cfg.network_magic, requires_magic, delegates, window, updates: byronupdate.State.new(cfg) }
+}
+
+pub fn Byron.transition(s: Byron) -> Option<byronupdate.Transition> { s.updates.transition() }
+pub fn Byron.fees(s: Byron) -> u64 { s.fees }
+pub fn ByronUndo.transactions(undo: ByronUndo) -> u64 { undo.txs.len() }
+
+/// `info` is the result of `blocks.inspect` on this very `raw`. The caller has
+/// checked origin, magic, parent, slot order, block number and checkpoint. Tick the
+/// delegation map before using it for either a signature or an update vote.
+pub fn Byron.apply(mut s: Byron, mut coins: utxo.Utxo, info: blocks.Block, raw: [u8]) -> ByronUndo
+    needs { headers.Native } fails { ByronError, headers.NativeFault } {
+    if info.header.kind > blocks.BYRON_MAIN { fail .WrongEra }
+    let tick = s.delegates.tick(info.header.slot) catch { reason => fail .Delegation { reason } }
+    let undo = ByronUndo { tick, fees: s.fees, updates: s.updates.clone() }
+    try {
+        apply_byron(mut s, mut coins, info, raw, mut undo)?
+    } catch {
+        problem => {
+            s.revert(mut coins, move undo)?
+            fail problem
+        },
+    }
+    undo
+}
+
+pub fn Byron.revert(mut s: Byron, mut coins: utxo.Utxo, move undo: ByronUndo) fails { ByronError } {
+    if undo.scheduled is .Some(item) {
+        s.delegates.rollback(item) catch { reason => fail .Delegation { reason } }
+    }
+    s.delegates.rollback(undo.tick) catch { reason => fail .Delegation { reason } }
+    if undo.window is .Some(change) {
+        s.window.revert(change) catch { reason => fail .SignatureWindow { reason } }
+    }
+    while undo.txs.try_pop() is .Some(item) {
+        coins.revert(move item) catch { reason => fail .Unspent { reason } }
+    }
+    s.updates = move undo.updates
+    s.fees = undo.fees
+}
+
+priv fn apply_byron(mut s: Byron, mut coins: utxo.Utxo, info: blocks.Block, raw: [u8], mut undo: ByronUndo)
+    needs { headers.Native } fails { ByronError, headers.NativeFault } {
+    let body = byronbody.verify(raw) catch {
+        byronbody.Malformed { at, what } => fail .Decode { at, what },
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        reason => fail .Proof { reason },
+    }
+    let slot = info.header.slot
+    let boundary = info.header.kind == blocks.BYRON_BOUNDARY
+    let signed: Option<byroncert.Verified> = if !boundary {
+        let verified = byroncert.verify(raw[info.start..info.end], s.magic, s.delegates.map()) catch {
+            byroncert.Malformed { at, what } => fail .Decode { at, what },
+            headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+            reason => fail .Header { reason },
+        }
+        let delta = s.window.apply(consensus.Signer { slot, genesis: verified.genesis }) catch {
+            reason => fail .SignatureWindow { reason },
+        }
+        undo.window = .Some(delta)
+        .Some(verified)
+    } else { .None }
+    try {
+        if signed is .Some(header) {
+            s.updates.apply_verified(s.delegates.map(), header, raw)?
+        } else {
+            s.updates.apply_block(s.delegates.map(), raw)?
+            return
+        }
+    } catch {
+        byronupdate.Malformed { at, what } => fail .Decode { at, what },
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        reason => fail .Votes { reason },
+    }
+    try {
+        undo.scheduled = .Some(s.delegates.apply(slot, byroncert.delegation_payload(raw)?)?)
+    } catch {
+        byroncert.Malformed { at, what } => fail .Decode { at, what },
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        reason => fail .Delegation { reason },
+    }
+    if body.tx_count == 0 { return }
+    if s.updates.parameters().fee_multiplier_nano < 0 { fail .NegativeMultiplier }
+    try {
+        let p = s.updates.parameters()
+        let rules = byrontx.Rules {
+            protocol_magic: s.magic, requires_magic: s.requires_magic, max_tx_size: p.max_tx_size,
+            fee_summand: p.fee_summand, fee_multiplier_nano: p.fee_multiplier_nano.to_u64(),
+        }
+        let txs = byrontx.parse_block(raw)?
+        // Give the validator only the inputs on this branch. It resolves dependencies
+        // inside the block, and checks every witness before we change the output set.
+        let external = Vec.new<byrontx.Entry>()
+        for tx in txs {
+            for input in tx.inputs {
+                if !coins.contains(input) { continue }
+                let output = coins.lookup(input)?.output()?
+                external.push(byrontx.Entry {
+                    input, output: byrontx.Output { address: output.address.to_vec(), lovelace: output.value.coin },
+                })
+            }
+        }
+        let effects = byrontx.resolve(txs, external, rules)?
+        for effect in effects {
+            let spent = Vec.with_capacity<transaction.Input>(effect.spent.len())
+            for entry in effect.spent { spent.push(entry.input) }
+            spent.sort()
+            let made = Vec.with_capacity<utxo.Entry>(effect.produced.len())
+            for entry in effect.produced {
+                let cell = utxo.Cell.coin_only(entry.output.address, entry.output.lovelace)
+                made.push(utxo.Entry { input: entry.input, cell })
+            }
+            undo.txs.push(coins.replace(spent, move made)?)
+            s.fees += effect.fee
+        }
+    } catch {
+        cbor.Error { at, fault } => fail .Decode { at, what: "$fault" },
+        byrontx.Rejected { index, reason } => fail .Transaction { index, reason },
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        reason => fail .Unspent { reason },
+    }
+}

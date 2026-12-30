@@ -27,6 +27,14 @@ def main(binary):
         shelley = json.loads((root / entry['genesis']['shelley']['path']).read_bytes())
         assert named['shelley_epoch_slots'] == shelley['epochLength'], name
         assert named['network_id'] == shelley['networkId'], name
+        byron = json.loads((root / entry['genesis']['byron']['path']).read_bytes())
+        balances = [int(v) for key in ('nonAvvmBalances', 'avvmDistr') for v in byron[key].values()]
+        first = len([e for e in entry['hard_fork_epochs'].values() if e == 0])
+        if first:
+            balances = [v for v in balances if v] + list(shelley['initialFunds'].values())
+        assert named['origin_era'] == first, named
+        assert named['origin_outputs'] == len(balances) and named['origin_coin'] == sum(balances), named
+        assert named['origin_pools'] == len(shelley.get('staking', {}).get('pools', {})), named
         peers = json.loads((root / entry['topology']['path']).read_bytes())
         assert named['local_roots'] == len(peers.get('Producers', peers.get('localRoots', []))), name
         assert named['public_roots'] == len(peers.get('publicRoots', [])), name

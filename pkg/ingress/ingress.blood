@@ -41,7 +41,8 @@ pub struct Limits {
     pub conn_bytes: u64 = 4_194_304,
     /// From [[Ingress.open]] to the accepted handshake, or to the end after a refusal.
     pub handshake_ns: u64 = 10_000_000_000,
-    /// One unfinished SDU or message, or a paused connection.
+    /// One unfinished SDU or message, or a paused connection. The time of an input pause
+    /// ([[Ingress.input_paused]]) does not count for unfinished input.
     pub stall_ns: u64 = 30_000_000_000,
 }
 
@@ -126,6 +127,8 @@ priv struct Conn {
     /// When the unfinished SDU started to arrive.
     sdu_since: Option<u64>,
     paused_since: Option<u64>,
+    /// Since when the caller has not read this connection: the clocks of its unfinished input stop.
+    held_since: Option<u64>,
     fault: Option<Fault>,
 }
 
@@ -186,6 +189,7 @@ pub fn Ingress.open(mut g: Ingress, conn: u64, profile: u64, now_ns: u64) -> boo
         opened: now_ns,
         sdu_since: .None,
         paused_since: .None,
+        held_since: .None,
         fault: .None,
     })
     true
@@ -222,6 +226,8 @@ pub fn Ingress.input(
     let .Some(i) = g.index.lookup(conn) else {
         return .Reject
     }
+    // The caller reads again, also before it gave the `.Resumed` event.
+    g.read_again(i, now_ns)
     try {
         g.read(i, input, mut out, now_ns, deliver)?
     } catch {
@@ -233,7 +239,9 @@ pub fn Ingress.input(
 }
 
 /// Follows the reactor: give it every event of every turn. For a connection that closed, answers
-/// why the ingress rejected it.
+/// why the ingress rejected it. A `.Paused` connection ends after `stall_ns` without `.Resumed`;
+/// a caller that limits the pause itself gives [[Ingress.input_paused]] and
+/// [[Ingress.input_resumed]] instead.
 pub fn Ingress.event(mut g: Ingress, event: transport.Event, now_ns: u64) -> Option<Fault> {
     match event {
         .Accepted(_) => .None,
@@ -250,6 +258,38 @@ pub fn Ingress.event(mut g: Ingress, event: transport.Event, now_ns: u64) -> Opt
             .None
         },
         .Closed { conn, .. } => g.forget(conn),
+    }
+}
+
+/// The caller does not read `conn` until it reads again, for example while its output drains: the
+/// clocks of its unfinished SDU and messages stop. The pause itself has no limit here.
+pub fn Ingress.input_paused(mut g: Ingress, conn: u64, now_ns: u64) {
+    if g.index.lookup(conn) is .Some(i) && g.conns[i].held_since is .None {
+        g.conns[i].held_since = .Some(now_ns)
+    }
+}
+
+/// The caller reads `conn` again: the unfinished input gets the rest of its time. The next
+/// [[Ingress.input]] of `conn` does this too.
+pub fn Ingress.input_resumed(mut g: Ingress, conn: u64, now_ns: u64) {
+    if g.index.lookup(conn) is .Some(i) {
+        g.read_again(i, now_ns)
+    }
+}
+
+priv fn Ingress.read_again(mut g: Ingress, i: u64, now_ns: u64) {
+    let .Some(since) = g.conns[i].held_since else {
+        return
+    }
+    g.conns[i].held_since = .None
+    let held: u64 = now_ns.saturating_sub(since)
+    if g.conns[i].sdu_since is .Some(t) {
+        g.conns[i].sdu_since = .Some(t.saturating_add(held))
+    }
+    for c in 0..g.conns[i].channels.len() {
+        if g.conns[i].channels[c].buffered > 0 {
+            g.conns[i].channels[c].since = g.conns[i].channels[c].since.saturating_add(held)
+        }
     }
 }
 
@@ -519,10 +559,14 @@ priv fn Conn.deadline(c: Conn, limits: Limits) -> Option<u64> {
     if !(c.phase is .Ready { .. }) {
         best = sooner(best, c.opened.saturating_add(limits.handshake_ns))
     }
-    if c.sdu_since is .Some(t) {
+    if c.paused_since is .Some(t) {
         best = sooner(best, t.saturating_add(limits.stall_ns))
     }
-    if c.paused_since is .Some(t) {
+    // While the caller does not read, unfinished input cannot go on.
+    if c.held_since is .Some(_) {
+        return best
+    }
+    if c.sdu_since is .Some(t) {
         best = sooner(best, t.saturating_add(limits.stall_ns))
     }
     for channel in c.channels {

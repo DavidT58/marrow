@@ -7,6 +7,9 @@ priv const SECOND_NS: u64 = 1_000_000_000
 // `timeLimitsKeepAlive`. TxSubmission2 gives its own limit.
 priv const CHAIN_SYNC_IDLE_NS: u64 = 3_373 * SECOND_NS
 priv const KEEP_ALIVE_NS: u64 = 97 * SECOND_NS
+// The input that the reference holds for KeepAlive while a reply is due (`keepAliveProtocolLimits`,
+// same revision): 1280 bytes and one SDU header, plus 10 %. Each message counts as one SDU.
+priv const KEEP_ALIVE_QUEUE_BYTES: u64 = 1_416
 
 /// The sessions of one node-to-node connection. Like the reference, a session that the peer ended
 /// with MsgDone starts again at its next message, and a limit runs only for a started protocol.
@@ -22,6 +25,10 @@ struct PeerConn {
     inbound: poolwire.Inbound
     inbound_deadline: Option<u64>
     keepalive: exchange.KeepAlive
+    /// Client messages that came while a reply was due, oldest first, with their sizes. A peer
+    /// need not wait for the reply: the reference reads them from its input queue in turn.
+    keepalive_queue: std.VecDeque<(exchange.KeepAlive.Request, u64)>
+    keepalive_queued: u64
     keepalive_deadline: Option<u64>
     sharing: sharing.State
 }
@@ -37,6 +44,8 @@ fn PeerConn.new(conn: u64, epoch_slots: u64, sharing_agreed: bool) -> PeerConn {
         inbound: poolwire.Inbound.new(conn),
         inbound_deadline: .None,
         keepalive: exchange.KeepAlive.new(),
+        keepalive_queue: std.VecDeque.new(),
+        keepalive_queued: 0,
         keepalive_deadline: .None,
         sharing: .Idle,
     }
@@ -83,9 +92,15 @@ fn PeerConn.receive(
                 }
             },
             KEEP_ALIVE => {
-                if p.keepalive == .Done { p.keepalive = exchange.KeepAlive.new() }
-                p.keepalive = p.keepalive.request(exchange.KeepAlive.Request.decode(message)?)?
-                p.keepalive_deadline = .None
+                let request = exchange.KeepAlive.Request.decode(message)?
+                if p.keepalive is .Waiting { .. } {
+                    let size: u64 = wire.PREFIX + message.len()
+                    if p.keepalive_queued + size > KEEP_ALIVE_QUEUE_BYTES { return .Some(.Backlog) }
+                    p.keepalive_queue.push_back((request, size))
+                    p.keepalive_queued += size
+                } else {
+                    p.read_keepalive(request)?
+                }
             },
             PEER_SHARING => {
                 if !p.sharing_agreed { return .Some(.Disabled) }
@@ -109,6 +124,14 @@ fn PeerConn.receive(
         _ => ?,
     }
     .None
+}
+
+/// Takes a client message of KeepAlive while no reply is due. A session that ended with MsgDone
+/// starts again.
+fn PeerConn.read_keepalive(mut p: PeerConn, request: exchange.KeepAlive.Request) fails { exchange.Error } {
+    if p.keepalive == .Done { p.keepalive = exchange.KeepAlive.new() }
+    p.keepalive = p.keepalive.request(request)?
+    p.keepalive_deadline = .None
 }
 
 /// Appends one payload of `protocol`, if one is due, and returns whether it did; `.Err` says why
@@ -149,6 +172,12 @@ fn PeerConn.drain(
                 p.keepalive = p.keepalive.reply(reply)?
                 reply.put(mut out)
                 p.keepalive_deadline = .Some(now_ns + KEEP_ALIVE_NS)
+                // Then what came meanwhile, up to the next ping. The limit runs only without it.
+                while !(p.keepalive is .Waiting { .. }) {
+                    let .Some((request, size)) = p.keepalive_queue.pop_front() else { break }
+                    p.keepalive_queued -= size
+                    p.read_keepalive(request)?
+                }
                 true
             },
             PEER_SHARING => {

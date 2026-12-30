@@ -1,0 +1,166 @@
+// The mempool methods of Ogmios, which are LocalTxMonitor with JSON answers, after
+// `server/src/Ogmios/App/Protocol/TxMonitor.hs` and `Data/Protocol/TxMonitor.hs` of ogmios v7.0.0.
+namespace apipool
+
+/// The mempool session of one Ogmios connection: empty until `acquireMempool`. It holds the bytes
+/// of its snapshot, so call [[Cursor.close]] when the connection ends.
+pub struct Cursor {
+    priv snapshot: Option<mempool.Snapshot>
+    /// An `acquireMempool` waits for the pool to differ from `snapshot`.
+    priv waiting: bool
+}
+
+pub fn Cursor.new() -> Cursor { Cursor { snapshot: .None, waiting: false } }
+
+/// Releases the snapshot; the session is empty again.
+pub fn Cursor.close(mut cursor: Cursor, mut pool: mempool.Pool) {
+    cursor.waiting = false
+    if std.mem.replace(mut cursor.snapshot, .None) is .Some(held) { pool.release(move held) }
+}
+
+/// The outcome of one mempool request.
+@derive(Eq, Show)
+pub enum Answer {
+    /// The JSON result.
+    Result { json: str }
+    /// `nextTransaction` with all fields: render the ledger transaction `cbor` of the block kind
+    /// `kind` (1 Byron, 2 Shelley to 7 Conway) and answer `{"transaction": <rendered>}`.
+    Transaction { kind: u8, cbor: Vec<u8> }
+    /// Not answered: an `acquireMempool` waits for a change of the pool. Keep this request and the
+    /// later mempool requests of the connection, and give them to [[ogmios]] again, in order, after
+    /// the pool changes.
+    Wait
+}
+
+@derive(Copy)
+priv enum Method {
+    Acquire
+    Next { all: bool }
+    Has { hash: [u8; 32] }
+    Size
+    Release
+}
+
+/// Answers one request of a mempool method, with `params` as the raw JSON object of the request.
+/// `.None` for a method of another protocol.
+pub fn ogmios(mut cursor: Cursor, mut pool: mempool.Pool, method: str, params: str) -> Option<Answer>
+    needs { headers.Native } fails { apitypes.Error }
+{
+    let request: Method = match method {
+        "acquireMempool" => .Acquire,
+        "nextTransaction" => .Next { all: wants_all(params)? },
+        "hasTransaction" => .Has { hash: wanted_id(params)? },
+        "sizeOfMempool" => .Size,
+        "releaseMempool" => .Release,
+        _ => return .None,
+    }
+    // The requests behind a waiting acquisition wait for it.
+    if cursor.waiting && !(request is .Acquire) { return .Some(.Wait) }
+    let answer: Answer = match request {
+        .Acquire => acquire(mut cursor, mut pool),
+        .Next { all } => next(mut cursor, pool, all)?,
+        .Has { hash } => has(cursor, hash)?,
+        .Size => size(cursor)?,
+        .Release => release(mut cursor, mut pool)?,
+    }
+    .Some(answer)
+}
+
+// The first acquisition is immediate; a later one waits until a new snapshot would differ, as
+// MsgAwaitAcquire does.
+priv fn acquire(mut cursor: Cursor, mut pool: mempool.Pool) -> Answer {
+    let same = if cursor.snapshot is .Some(held) { pool.unchanged(held) } else { false }
+    if same {
+        cursor.waiting = true
+        return .Wait
+    }
+    cursor.close(mut pool)
+    let snapshot = pool.acquire()
+    let slot = snapshot.slot
+    cursor.snapshot = .Some(snapshot)
+    .Result { json: "{\"acquired\":\"mempool\",\"slot\":$slot}" }
+}
+
+priv fn next(mut cursor: Cursor, pool: mempool.Pool, all: bool) -> Answer
+    needs { headers.Native } fails { apitypes.Error }
+{
+    let held = std.mem.replace(mut cursor.snapshot, .None)
+    let .Some(snapshot) = move held else { fail not_acquired() }
+    let answer = try take(pool, mut snapshot, all)
+    cursor.snapshot = .Some(snapshot)
+    answer?
+}
+
+priv fn take(pool: mempool.Pool, mut snapshot: mempool.Snapshot, all: bool) -> Answer
+    needs { headers.Native } fails { apitypes.Error }
+{
+    let .Some(tx) = next_payment(pool, mut snapshot)? else { return .Result { json: "{\"transaction\":null}" } }
+    if !all { return .Result { json: "{\"transaction\":{\"id\":\"${std.enc.hex_32(txid(tx)?)}\"}}" } }
+    let kind = block_kind(tx)?
+    let ledger: [u8] = if kind == blocks.BYRON_MAIN {
+        let .Some(aux) = byron_aux(tx)? else { fail undecodable() }
+        aux
+    } else {
+        tx.payload
+    }
+    .Transaction { kind, cbor: ledger.to_vec() }
+}
+
+priv fn has(cursor: Cursor, hash: [u8; 32]) -> Answer fails { apitypes.Error } {
+    // A snapshot compares ids by their hash alone.
+    let present = if cursor.snapshot is .Some(held) {
+        held.has(txwire.TxId { era: .Conway, kind: 0, hash })
+    } else {
+        fail not_acquired()
+    }
+    .Result { json: "$present" }
+}
+
+priv fn size(cursor: Cursor) -> Answer fails { apitypes.Error } {
+    let (capacity, used, count) = if cursor.snapshot is .Some(held) {
+        (word(held.capacity.bytes), word(held.used.bytes), word(held.count()))
+    } else {
+        fail not_acquired()
+    }
+    .Result { json: "{\"maxCapacity\":{\"bytes\":$capacity},\"currentSize\":{\"bytes\":$used},\"transactions\":{\"count\":$count}}" }
+}
+
+// LocalTxMonitor carries these as 32-bit numbers.
+priv fn word(value: u64) -> u64 { std.num.min(value, std.u32.MAX.to_u64()) }
+
+priv fn release(mut cursor: Cursor, mut pool: mempool.Pool) -> Answer fails { apitypes.Error } {
+    if cursor.snapshot.is_none() { fail not_acquired() }
+    cursor.close(mut pool)
+    .Result { json: "{\"released\":\"mempool\"}" }
+}
+
+priv fn not_acquired() -> apitypes.Error {
+    .Rpc { code: 4000, message: "You must acquire a mempool snapshot prior to accessing it.", data: "null" }
+}
+
+// `nextTransaction` takes `fields`, absent or null, or `"all"`.
+priv fn wants_all(params: str) -> bool fails { apitypes.Error } {
+    let .Some(fields) = member(params, "fields")? else { return false }
+    if fields != "all" { fail .Invalid { reason: "params.fields must be \"all\"" } }
+    true
+}
+
+priv fn wanted_id(params: str) -> [u8; 32] fails { apitypes.Error } {
+    let .Some(text) = member(params, "id")? else { fail .Invalid { reason: "params.id is required" } }
+    let .Some(hash) = hash_of(text) else { fail invalid_hash() }
+    hash
+}
+
+// The string member `name` of `params`, `.None` when it is absent or null.
+priv fn member(params: str, name: str) -> Option<str> fails { apitypes.Error } {
+    let bytes = std.bytes.of_str(params)
+    let doc = try { std.json.Doc.parse_bytes(bytes.view_of())? } catch {
+        std.json.Bad { .. } => fail .Invalid { reason: "params must be a JSON object" },
+    }
+    let root = doc.root()
+    if !root.is_object() { fail .Invalid { reason: "params must be a JSON object" } }
+    let .Some(value) = root.get(name) else { return .None }
+    if value.is_null() { return .None }
+    let .Some(text) = value.as_str() else { fail .Invalid { reason: "params.$name must be a string" } }
+    .Some(text.clone())
+}

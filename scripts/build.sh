@@ -25,6 +25,7 @@ case ${1-} in
             blood --frozen lint "${packages[@]}"
             # Pure test processes run without LD_LIBRARY_PATH. Keep the test
             # library search path in their executables, not in the node.
+            MARROW_TEST_CC="$BLOOD_CC" BLOOD_CC="$PWD/scripts/test-cc" \
             LD_RUN_PATH="$PWD/pkg/plutus/lib:$MARROW_TOOLCHAIN/usr/lib/x86_64-linux-gnu" \
                 blood --frozen test --engine native --release "${packages[@]}"
             python3 tests/launch.py "$bin/marrow"

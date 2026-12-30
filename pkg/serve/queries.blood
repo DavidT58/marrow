@@ -1,0 +1,142 @@
+namespace serve
+
+/// A bad message, a full snapshot table or an expired lease ends one session.
+/// A corrupt store or an invariant failure must instead stop the node.
+priv enum QueryError {
+    Close
+    Stop { detail: str }
+}
+
+pub struct Client {
+    priv id: u64
+    priv version: localquery.Version
+    priv server: acquire.Server<store.Pin>
+}
+
+priv fn stop(e: store.Error) -> QueryError {
+    match e {
+        .SnapshotLimit | .SnapshotGone => .Close,
+        _ => .Stop { detail: e.describe() },
+    }
+}
+
+priv fn index_error(e: ledgerindex.Error) -> QueryError {
+    match e {
+        .Store { error } => stop(error),
+        .Ledger { .. } | .Corrupt { .. } => .Stop { detail: e.describe() },
+        .TooLarge | .Query { .. } | .Unsupported => .Close,
+    }
+}
+
+priv fn select_height(db: store.Store, target: localquery.Target) -> Result<u64, localquery.AcquireFailure>
+    needs { store.Native } fails { QueryError } {
+    match target {
+        .VolatileTip => .Ok(db.height()),
+        .ImmutableTip => .Ok(db.immutable_height()),
+        .SpecificPoint { point } => {
+            let height = db.height_of(point) catch { e => fail stop(e) }
+            if height is .Some(h) && h >= db.immutable_height() { return .Ok(h) }
+            let head = db.point_at(db.immutable_height()) catch { e => fail stop(e) }
+            let .Some(anchor) = head else { fail .Stop { detail: "missing immutable point" } }
+            .Err(acquire.failure(point, anchor))
+        },
+    }
+}
+
+priv fn select(mut c: Client, mut db: store.Store, time: eras.Timeline, start: localquery.SystemStart,
+    target: localquery.Target, mut out: cbor.Encoder) needs { store.Native } fails { QueryError } {
+    let height = match select_height(db, target)? {
+        .Ok(h) => h,
+        .Err(reason) => {
+            c.server.unavailable(reason, mut out) catch { _ => fail QueryError.Close }
+            return
+        },
+    }
+    let pin = db.pin(height) catch { e => fail stop(e) }
+    let view = acquire.view_at(time, pin.tip(), start) catch {
+        _ => {
+            db.unpin(move pin)
+            fail QueryError.Stop { detail: "the pinned tip is outside the committed history" }
+        },
+    }
+    if move c.server.acquired(move view, move pin, mut out) is .Some(unused) {
+        db.unpin(move unused)
+        fail .Close
+    }
+}
+
+// GetCBOR writes the result of the inner query at the highest supported
+// version, as a byte string. Bound recursive wrappers independently of CBOR.
+priv fn answer(db: store.Store, pin: store.Pin, origin: Option<ledger.State>, request: acquire.LedgerRequest,
+    version: localquery.Version, depth: u64, mut out: cbor.Encoder)
+    needs { store.Native } fails { QueryError, cbor.Error, localquery.Error, acquire.Error } {
+    if request.query is .Other && request.era != .Byron {
+        let raw = request.raw
+        let d = cbor.Decoder.standard(raw)?
+        if d.array(raw)? == .Some(2) && d.u64(raw)? == 9 {
+            if depth >= 8 { fail QueryError.Close }
+            let nested = wire.raw(mut d, raw)?
+            d.expect_end()?
+            let payload = cbor.Encoder.new()
+            let inner = acquire.read_ledger_query(request.era, nested, acquire.Limits {})?
+            if inner is .Some(query) {
+                let highest = if version.number() >= 21 { 23u16 } else { 20u16 }
+                answer(db, pin, origin, query, localquery.Version.new(highest)?, depth + 1, mut payload)?
+            } else { wire.put_point(mut payload, pin.tip().point) }
+            out.bytes(payload.view_of())
+            return
+        }
+    }
+    if pin.tip().point is .Origin {
+        let .Some(initial) = origin else { fail QueryError.Close }
+        ledgerindex.answer_genesis(initial, request, version, mut out) catch { e => fail index_error(e) }
+    } else {
+        ledgerindex.answer(db, pin, request, version, mut out) catch { e => fail index_error(e) }
+    }
+}
+
+priv fn consume(mut c: Client, mut db: store.Store, time: eras.Timeline, start: localquery.SystemStart,
+    origin: Option<ledger.State>, message: [u8], mut out: cbor.Encoder)
+    needs { store.Native } fails { QueryError, cbor.Error, localquery.Error, acquire.Error } {
+    let step = c.server.receive(message, mut out)?
+    match move step {
+        .Reply => {},
+        .Release { pin } => db.unpin(move pin),
+        .Done => c.server = acquire.Server.new(c.version, acquire.Limits {}),
+        .Select { target, released } => {
+            if move released is .Some(pin) { db.unpin(move pin) }
+            select(mut c, mut db, time, start, target, mut out)?
+        },
+        .Ledger { request } => {
+            let .Some(pin) = c.server.pin() else { fail QueryError.Close }
+            let result = cbor.Encoder.new()
+            answer(db, pin, origin, request, c.version, 0, mut result)?
+            c.server.answer(result.view_of(), mut out)?
+        },
+    }
+}
+
+priv fn query(mut clients: Vec<Client>, mut db: store.Store, time: eras.Timeline, start: localquery.SystemStart,
+    origin: Option<ledger.State>, id: u64, message: [u8], mut reply: std.bytes.Bytes)
+    needs { store.Native } fails { QueryError } {
+    for i in 0..clients.len() {
+        if clients[i].id != id { continue }
+        let out = cbor.Encoder.new()
+        consume(mut clients[i], mut db, time, start, origin, message, mut out) catch {
+            QueryError.Stop { detail } => fail .Stop { detail },
+            _ => fail .Close,
+        }
+        reply.push_bytes(out.view_of())
+        return
+    }
+    fail .Close
+}
+
+priv fn release(mut clients: Vec<Client>, mut db: store.Store, id: u64) needs { store.Native } {
+    for i in 0..clients.len() {
+        if clients[i].id != id { continue }
+        let .Some(c) = (try clients.swap_remove(i)).ok() else { return }
+        if move c.server.close() is .Some(pin) { db.unpin(move pin) }
+        return
+    }
+}

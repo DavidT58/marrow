@@ -1,0 +1,185 @@
+namespace serve
+
+pub struct Error { pub reason: str }
+
+pub struct Config {
+    pub magic: u32
+    pub system_start_s: u64
+    pub epoch_slots: u64
+    pub release: str
+    pub sharing: bool
+    pub sharing_seed: u64
+}
+
+/// All incoming protocols share the same committed history. Only a writer can
+/// call `chain_changed`, after committing the index records with the new tip.
+pub struct Server {
+    pub responder: respond.Responder
+    priv clients: Vec<Client>
+    priv genesis: Option<ledger.State>
+    priv start: localquery.SystemStart
+    priv fault: Option<str>
+    priv live: u64
+    priv output: cbor.Encoder
+}
+
+pub fn Server.new(config: Config, move genesis: Option<ledger.State>) -> Server {
+    Server {
+        responder: respond.Responder.new(respond.Config { epoch_slots: config.epoch_slots, sharing_seed: config.sharing_seed }),
+        clients: [], genesis, start: localquery.SystemStart.from_unix_ms(config.system_start_s * 1000),
+        fault: .None, live: 0, output: cbor.Encoder.new(),
+    }
+}
+
+pub fn Server.live(s: Server) -> u64 { s.live }
+
+priv const PEER: u64 = 0
+priv const CLIENT: u64 = 1
+priv const PEER_SLOTS: u64 = 64
+priv const CLIENT_SLOTS: u64 = 16
+
+priv fn protocol(n: u16, size: u64) -> ingress.Protocol {
+    // Allow one more SDU for the bytes across a message boundary.
+    ingress.Protocol { number: n, limit: size + 65_543 }
+}
+
+priv fn profiles(config: Config) -> Vec<ingress.Profile> fails { handshake.Error } {
+    let current = config.release.starts_with("11.")
+    let peer: Vec<u16> = if current { [14, 15] } else { [14] }
+    let local: Vec<u16> = if current { [23] }
+        else if config.release.starts_with("10.1.") { [16, 17, 18] }
+        else { [16, 17, 18, 19, 20] }
+    let sharing: handshake.Sharing = if config.sharing { .Enabled } else { .Disabled }
+    let small = exchange.SMALL_MESSAGE_LIMIT
+    [ingress.Profile {
+        offer: handshake.Offer.peer(move peer, config.magic, false, sharing)?,
+        protocols: [protocol(respond.CHAIN_SYNC, small), protocol(respond.BLOCK_FETCH, small),
+            protocol(respond.TX_SUBMISSION, txwire.LARGE_MESSAGE_LIMIT), protocol(respond.KEEP_ALIVE, small),
+            protocol(respond.PEER_SHARING, small)],
+    }, ingress.Profile {
+        offer: handshake.Offer.local(move local, config.magic)?,
+        protocols: [protocol(respond.LOCAL_CHAIN_SYNC, small), protocol(respond.LOCAL_SUBMISSION, localtx.MAX_REQUEST_BYTES),
+            protocol(localquery.PROTOCOL, localquery.REQUEST_LIMIT), protocol(respond.LOCAL_MONITOR, small)],
+    }]
+}
+
+priv fn listen(mut h: hub.Hub, spec: operator.Listen, kind: u64, slots: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, Error } {
+    let port = spec.port
+    for name in spec.hosts {
+        let addr = std.sys.SocketAddr.parse_ip(name, port) catch {
+            std.Malformed => fail Error { reason: "invalid listener address: $name" },
+        }
+        port = h.listen_tcp(addr, kind, slots)?
+    }
+}
+
+/// Register only the listeners enabled by the selected operator mode. A failed
+/// bind closes all earlier listeners and releases any socket path we claimed.
+pub fn listen_all(settings: operator.Settings, config: Config) -> hub.Hub
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc }
+    fails { Error, std.sys.IoError } {
+    let offers = profiles(config) catch { e => fail Error { reason: "handshake configuration: $e" } }
+    let connections = hub.Hub.open(move offers, hub.Limits {
+        socket: transport.Limits { max_conns: 2 * PEER_SLOTS + 3 * CLIENT_SLOTS },
+        mux: ingress.Limits { conn_bytes: localquery.REQUEST_LIMIT + 1_048_576 },
+    })?
+    errdefer { let _ = connections.shutdown(0) { _, _ => .Continue } }
+    if settings.relay is .Some(spec) { listen(mut connections, spec, PEER, PEER_SLOTS)? }
+    if settings.private is .Some(spec) { listen(mut connections, spec, CLIENT, CLIENT_SLOTS)? }
+    if settings.socket is .Some(socket) {
+        let mode = lifecycle.prepare_socket(socket, settings.make_socket_dir)?
+        connections.listen_unix(socket.path, mode, CLIENT, CLIENT_SLOTS) catch {
+            transport.ClaimError { path, why } => fail Error { reason: "socket $path: ${why.text()}" },
+            _ => ?,
+        }
+    }
+    connections
+}
+
+priv fn opened(mut s: Server, session: hub.Session) -> ingress.Verdict {
+    let id = session.conn.id
+    let kind: respond.Kind = if session.conn.profile == CLIENT { .Local } else { .Peer }
+    if !(s.responder.open(id, kind, session.version, session.data) ?? false) { return .Reject }
+    s.live += 1
+    if kind == .Local {
+        let .Ok(version) = try localquery.Version.new(session.version) else { return .Reject }
+        s.clients.push(Client { id, version, server: acquire.Server.new(version, acquire.Limits {}) })
+    }
+    .Continue
+}
+
+priv fn closed(mut s: Server, mut db: store.Store, mut pool: mempool.Pool, id: u64) needs { store.Native } {
+    release(mut s.clients, mut db, id)
+    if s.responder.close(id, mut db, mut pool) { s.live -= 1 }
+}
+
+priv fn deliver(mut s: Server, mut db: store.Store, mut pool: mempool.Pool, time: eras.Timeline,
+    notice: hub.Notice, mut reply: std.bytes.Bytes) -> ingress.Verdict needs { headers.Native, store.Native } {
+    match notice {
+        .Closed { conn, .. } => closed(mut s, mut db, mut pool, conn.id),
+        .Accepted(_) => {},
+        .Opened(session) => return opened(mut s, session),
+        .Message { session, protocol, ours, bytes } => {
+            if ours || s.fault.is_some() { return .Reject }
+            let id = session.conn.id
+            if session.conn.profile == CLIENT && protocol == localquery.PROTOCOL {
+                query(mut s.clients, mut db, time, s.start, s.genesis, id, bytes, mut reply) catch {
+                    QueryError.Close => return .Reject,
+                    QueryError.Stop { detail } => { s.fault = .Some(detail); return .Reject },
+                }
+            } else {
+                s.responder.receive(id, protocol, bytes, std.perf.now_ns()) catch {
+                    headers.NativeFault { call, code } => {
+                        s.fault = .Some("native call $call failed: $code")
+                        return .Reject
+                    },
+                    respond.Error { .. } => return .Reject,
+                }
+            }
+        },
+    }
+    .Continue
+}
+
+pub fn Server.turn(mut s: Server, mut h: hub.Hub, mut db: store.Store, mut pool: mempool.Pool,
+    time: eras.Timeline, wait_ns: u64)
+    needs { headers.Native, store.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, Error } {
+    let delay = if s.responder.deadline() is .Some(at) {
+        std.num.min(wait_ns, at.saturating_sub(std.perf.now_ns()))
+    } else { wait_ns }
+    h.turn(.Some(delay)) { notice, mut reply => deliver(mut s, mut db, mut pool, time, notice, mut reply) }?
+    if move s.fault.take() is .Some(reason) { fail Error { reason } }
+    for conn in s.responder.expired(std.perf.now_ns(), mut db, mut pool) {
+        s.live -= 1
+        let _ = h.drop_conn(conn)
+    }
+}
+
+/// Limit a turn even with a local reader that drains faster than the writer.
+/// True means there is more work and the next turn must not sleep.
+pub fn Server.flush(mut s: Server, mut h: hub.Hub, mut db: store.Store, mut pool: mempool.Pool) -> bool
+    needs { headers.Native, store.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, Error } {
+    let bytes: u64 = 0
+    for _ in 0..256 {
+        s.output.clear()
+        let channel = s.responder.next_output(mut db, mut pool, mut s.output, std.perf.now_ns(), |id| h.admits(id)) catch {
+            respond.Error { conn, .. } => { let _ = h.drop_conn(conn); continue },
+            headers.NativeFault { call, code } => fail Error { reason: "native call $call failed: $code" },
+            e => fail Error { reason: e.describe() },
+        }
+        let .Some(ch) = channel else { return false }
+        if !h.send(ch.conn, ch.protocol, false, s.output.view_of())? { let _ = h.drop_conn(ch.conn) }
+        bytes += s.output.len()
+        if bytes >= 4_194_304 { return true }
+    }
+    true
+}
+
+pub fn Server.shutdown(mut s: Server, move h: hub.Hub, mut db: store.Store, mut pool: mempool.Pool, timeout_ns: u64)
+    -> transport.Drain needs { store.Native, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    h.shutdown(timeout_ns) { notice, _ =>
+        if notice is .Closed { conn, .. } { closed(mut s, mut db, mut pool, conn.id) }
+        .Continue
+    }
+}

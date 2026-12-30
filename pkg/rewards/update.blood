@@ -1,0 +1,351 @@
+// The calculation of one epoch's reward update (`startStep` and `completeRupd` in one pass) and
+// what it pays.
+namespace rewards
+
+/// The protocol parameters of the epoch before the one that calculates (`prevPParams`). Ratios are
+/// fractions of the same range as in the ledger; `a0` can be above 1.
+@derive(Eq, Show)
+pub struct Params {
+    pub rho: updates.Ratio
+    pub tau: updates.Ratio
+    pub a0: updates.Ratio
+    /// Decentralisation. `.None` from Babbage on, which the ledger reads as 0, also when the epoch
+    /// that made the blocks had a value.
+    pub d: Option<updates.Ratio>
+    pub n_opt: u16
+    /// Selects the rules of the era: [[Update]] keeps it for payment.
+    pub protocol_major: u64
+}
+
+/// The reward parameters of `params`, the parameters of the epoch before ([[updates.State]]
+/// `previous`).
+pub fn Params.from_updates(params: updates.Params) -> Params {
+    Params {
+        rho: params.rho,
+        tau: params.tau,
+        a0: params.a0,
+        d: params.d,
+        n_opt: params.n_opt,
+        protocol_major: params.protocol_version.major,
+    }
+}
+
+/// The values of the epoch that calculates, besides the parameters, the stake and the blocks.
+@derive(Copy, Eq, Show)
+pub struct Epoch {
+    /// The reserves during the epoch.
+    pub reserves: u64
+    /// `ssFee`: the fee pot at the boundary into the epoch ([[Snapshots]] `fees`).
+    pub fees: u64
+    /// `maxLovelaceSupply` of the Shelley genesis.
+    pub max_supply: u64
+    /// `activeSlotsCoeff` of the Shelley genesis, in (0, 1].
+    pub active_slots: updates.Ratio
+    /// The number of slots of the epoch.
+    pub slots: u64
+}
+
+/// The blocks that one pool made in the epoch before (`BlocksMade`), at least one. Blocks of the
+/// overlay slots of genesis delegates do not count.
+@derive(Copy, Eq, Show)
+pub struct Blocks {
+    pub pool: [u8; 28]
+    pub count: u64
+}
+
+/// The reward of the pool operator, paid to the reward account of the pool, or of a delegator.
+@derive(Copy, Eq, Ord, Show)
+pub enum Kind {
+    Leader
+    Member
+}
+
+@derive(Eq, Show)
+pub struct Reward {
+    pub credential: address.Credential
+    pub kind: Kind
+    /// The pool that the reward comes from.
+    pub pool: [u8; 28]
+    /// Leader rewards can be 0: before protocol 3 such a reward still hides a later one.
+    pub amount: u64
+}
+
+/// The reward update (`RewardUpdate`). When the next epoch starts, the treasury gains `treasury`,
+/// the reserves change by `reserves`, the fee pot loses `fees` and [[Update.credits]] are paid.
+/// Together they move no value: `treasury + reserves + paid = fees`.
+@derive(Eq, Show)
+pub struct Update {
+    /// `deltaT`
+    pub treasury: u64
+    /// `deltaR`: the expansion that leaves the reserves, less the part that no reward takes.
+    pub reserves: i64
+    /// `-deltaF`
+    pub fees: u64
+    /// `_R`, what the pools shared (`rewardPotNM`).
+    pub pot: u64
+    /// In ascending order of credential, then leader rewards before member rewards, then pool.
+    pub rewards: Vec<Reward>
+    pub protocol_major: u64
+}
+
+/// What one credential is paid.
+@derive(Copy, Eq, Show)
+pub struct Credit {
+    pub credential: address.Credential
+    pub amount: u64
+}
+
+/// Why no update can be calculated.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A parameter outside its range: a zero denominator, `rho`, `tau` or `d` above 1, an active
+    /// slot coefficient outside (0, 1] or `n_opt` 0.
+    Parameters
+    /// The reserves exceed the supply, or nothing is outside them although a pool made blocks.
+    Supply
+    /// `d` is below 0.8 and the epoch expects no block: the ledger divides by zero.
+    NoExpectedBlocks
+    /// The stakers, pools or blocks are not in strictly ascending order of credential or pool.
+    Order
+    /// `blocks` names a pool without a block.
+    NoBlocks { pool: [u8; 28] }
+    /// The margin of a pool that made blocks is not a fraction from 0 to 1.
+    Margin { pool: [u8; 28] }
+    /// A sum or result does not fit in 64 bits.
+    Overflow
+}
+
+// What one pool of the snapshot made and holds.
+@derive(Copy)
+priv struct Tally {
+    blocks: u64
+    stake: u64
+    // The stake of the owners that delegate to it.
+    owned: u64
+}
+
+// No pool whose member rewards the staker gets, or no member reward in the pool.
+priv const NONE: u32 = 0xffff_ffff
+
+/// The reward update of an epoch. `snapshot` is the go snapshot, `blocks` the blocks of the epoch
+/// before in ascending order of pool, and `registered` tells which credentials have an account when
+/// the calculation starts. Only rounds before protocol 7 ask it.
+pub fn calculate(
+    params: Params,
+    epoch: Epoch,
+    snapshot: staking.Snapshot,
+    blocks: [Blocks],
+    registered: address.Credential -> bool,
+) -> Update fails { Error } {
+    check(params, epoch)?
+    let tallies: Vec<Tally> = Vec.filled(snapshot.pools.len(), Tally { blocks: 0, stake: 0, owned: 0 })
+    let made = count_blocks(snapshot.pools, blocks, mut tallies)?
+    // For each staker the position of the pool whose member rewards it can get.
+    let member_of: Vec<u32> = Vec.with_capacity(snapshot.stakers.len())
+    let active = count_stake(snapshot, mut tallies, mut member_of)?
+
+    let full = if params.d is .Some(d) { big(d.num).mul(big(5)) >= big(d.den).mul(big(4)) } else { false }
+    let pot = pot(params, epoch, made, full)?
+    let total = epoch.max_supply - epoch.reserves
+    let prefilter = params.protocol_major <= 6
+
+    let leaders: Vec<Reward> = []
+    let splits: Vec<Split> = []
+    let split_of: Vec<u32> = Vec.filled(snapshot.pools.len(), NONE)
+    let i: u64 = 0
+    for pool in snapshot.pools {
+        let tally = tallies[i]
+        let at = i
+        i += 1
+        if tally.blocks == 0 { continue }
+        if total == 0 { fail Error.Supply }
+        let margin = pool.params.margin
+        if margin.denominator == 0 || margin.numerator > margin.denominator {
+            fail Error.Margin { pool: pool.id }
+        }
+        let pledge = pool.params.pledge
+        let cost = pool.params.cost
+        let max = if pledge <= tally.owned {
+            max_pool(pot.rewards, params.n_opt, params.a0, tally.stake, pledge, total)?
+        } else {
+            0
+        }
+        let pool_pot = performed(max, full, tally.blocks, made, tally.stake, active)?
+        let account = pool.params.reward_account.credential
+        if !prefilter || registered(account) {
+            let amount = leader_reward(pool_pot, cost, margin, tally.owned, tally.stake)?
+            leaders.push(Reward { credential: account, kind: .Leader, pool: pool.id, amount })
+        }
+        if pool_pot > cost {
+            split_of[at] = splits.len().to_u32()
+            splits.push(split(pool_pot, cost, margin, tally.stake))
+        }
+    }
+
+    let members: Vec<Reward> = []
+    for i in 0..snapshot.stakers.len() {
+        let at = member_of[i]
+        if at == NONE { continue }
+        let of = split_of[at.to_u64()]
+        if of == NONE { continue }
+        let staker = snapshot.stakers[i]
+        let amount = member_reward(splits[of.to_u64()], staker.stake)?
+        if amount == 0 || (prefilter && !registered(staker.credential)) { continue }
+        members.push(Reward { credential: staker.credential, kind: .Member, pool: staker.pool, amount })
+    }
+
+    let rewards = merge(move leaders, move members)
+    let paid = delivered(rewards, params.protocol_major)?
+    Update {
+        treasury: pot.treasury,
+        reserves: reserves_change(pot, paid)?,
+        fees: epoch.fees,
+        pot: pot.rewards,
+        rewards,
+        protocol_major: params.protocol_major,
+    }
+}
+
+/// What the ledger pays each credential, in ascending order: from protocol 3 on the sum of its
+/// rewards, before that its first reward only (`aggregateRewards`). The amount of a credential
+/// that has no account when the update is applied goes to the treasury instead.
+pub fn Update.credits(u: Update) -> Vec<Credit> {
+    let credits: Vec<Credit> = []
+    loop (start: u64 = 0) {
+        if start >= u.rewards.len() { break }
+        let credential = u.rewards[start].credential
+        let amount = u.rewards[start].amount
+        let end = start + 1
+        while end < u.rewards.len() && u.rewards[end].credential == credential {
+            // `delivered` checked this sum.
+            if u.protocol_major > 2 { amount += u.rewards[end].amount }
+            end += 1
+        }
+        if amount > 0 { credits.push(Credit { credential, amount }) }
+        continue(end)
+    }
+    credits
+}
+
+priv fn check(params: Params, epoch: Epoch) fails { Error } {
+    let d = params.d ?? updates.Ratio { num: 0, den: 1 }
+    let f = epoch.active_slots
+    if !unit(params.rho) || !unit(params.tau) || !unit(d) || params.a0.den == 0 || params.n_opt == 0
+        || !unit(f) || f.num == 0
+    {
+        fail Error.Parameters
+    }
+    if epoch.reserves > epoch.max_supply { fail Error.Supply }
+}
+
+priv fn unit(r: updates.Ratio) -> bool { r.den != 0 && r.num <= r.den }
+
+// The blocks of each pool of the snapshot and of all pools.
+priv fn count_blocks(pools: [staking.PoolSnapshot], blocks: [Blocks], mut tallies: Vec<Tally>)
+    -> u64 fails { Error }
+{
+    for i in 1..pools.len() {
+        if std.bytes.cmp(pools[i - 1].id, pools[i].id) != .Less { fail Error.Order }
+    }
+    let made: u64 = 0
+    for i in 0..blocks.len() {
+        let entry = blocks[i]
+        if i > 0 && std.bytes.cmp(blocks[i - 1].pool, entry.pool) != .Less { fail Error.Order }
+        if entry.count == 0 { fail Error.NoBlocks { pool: entry.pool } }
+        made = add(made, entry.count)?
+        if position(pools, entry.pool) is .Some(at) { tallies[at].blocks = entry.count }
+    }
+    made
+}
+
+// The stake of each pool and of its owners, and the active stake (at least 1). `member_of` gets
+// for each staker the position of its pool, or NONE for an owner and for a pool outside the
+// snapshot.
+priv fn count_stake(snapshot: staking.Snapshot, mut tallies: Vec<Tally>, mut member_of: Vec<u32>)
+    -> u64 fails { Error }
+{
+    let active: u64 = 0
+    for i in 0..snapshot.stakers.len() {
+        let staker = snapshot.stakers[i]
+        if i > 0 && snapshot.stakers[i - 1].credential >= staker.credential { fail Error.Order }
+        active = add(active, staker.stake)?
+        let of = NONE
+        if position(snapshot.pools, staker.pool) is .Some(at) {
+            // No larger than `active`.
+            tallies[at].stake += staker.stake
+            if owns(snapshot.pools[at], staker.credential) {
+                tallies[at].owned += staker.stake
+            } else {
+                of = at.to_u32()
+            }
+        }
+        member_of.push(of)
+    }
+    std.num.max(active, 1)
+}
+
+// The position of `pool` in `pools`, which are in ascending order.
+priv fn position(pools: [staking.PoolSnapshot], pool: [u8; 28]) -> Option<u64> {
+    loop (low: u64 = 0, high: u64 = pools.len()) {
+        if low >= high { break .None }
+        let middle = low + (high - low) / 2
+        match std.bytes.cmp(pools[middle].id, pool) {
+            .Less => continue(middle + 1, high),
+            .Greater => continue(low, middle),
+            .Equal => break .Some(middle),
+        }
+    }
+}
+
+// Whether `credential` is the key of an owner of `pool`.
+priv fn owns(pool: staking.PoolSnapshot, credential: address.Credential) -> bool {
+    if credential is .Key(hash) { pool.params.owners.contains(hash) } else { false }
+}
+
+// Both lists in one, in the order of [[Update]] `rewards`; `members` is in ascending order of
+// credential.
+priv fn merge(move leaders: Vec<Reward>, move members: Vec<Reward>) -> Vec<Reward> {
+    leaders.sort_by { a, b =>
+        match std.Ord.cmp(a.credential, b.credential) {
+            .Equal => std.bytes.cmp(a.pool, b.pool),
+            other => other,
+        }
+    }
+    let rewards: Vec<Reward> = Vec.with_capacity(leaders.len() + members.len())
+    let next: u64 = 0
+    for member in move members {
+        while next < leaders.len() && leaders[next].credential <= member.credential {
+            rewards.push(leaders[next].clone())
+            next += 1
+        }
+        rewards.push(member)
+    }
+    while next < leaders.len() {
+        rewards.push(leaders[next].clone())
+        next += 1
+    }
+    rewards
+}
+
+// The sum of what [[Update.credits]] pays (`sumRewards`).
+priv fn delivered(rewards: [Reward], protocol_major: u64) -> u64 fails { Error } {
+    let paid: u64 = 0
+    let last: Option<address.Credential> = .None
+    for reward in rewards {
+        if protocol_major > 2 || last != .Some(reward.credential) { paid = add(paid, reward.amount)? }
+        last = .Some(reward.credential)
+    }
+    paid
+}
+
+// `deltaR`: the undistributed rest of the pot comes back to the reserves, which paid the expansion.
+priv fn reserves_change(pot: Pot, paid: u64) -> i64 fails { Error } {
+    let rest = signed(pot.rewards)? - signed(paid)?
+    let drawn = signed(pot.drawn)?
+    rest.checked_sub(drawn) catch { std.Overflow => fail Error.Overflow }
+}
+
+priv fn signed(n: u64) -> i64 fails { Error } {
+    if n > 0x7fff_ffff_ffff_ffff { fail Error.Overflow }
+    n.to_i64()
+}

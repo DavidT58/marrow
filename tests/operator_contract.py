@@ -584,6 +584,26 @@ def blockfrost_in_core_mode(lab):
     refused(lab, lab.dingo('vector-testnet', '--blockfrost-port', '3000'), 2, '--blockfrost-port')
 
 
+@check('refusal:run:blockfrost-documents', 'run')
+@check('refusal:serve:blockfrost-documents', 'serve')
+def wrong_document(lab, mode):
+    """A change of even one byte must stop startup before the database opens."""
+    option = '--governance-documents'
+    extra = [option, 'public.json']
+    if mode == 'serve':
+        launch = lab.dingo('vector-testnet', '--storage-mode', 'api', *extra)
+    else:
+        launch = lab.node('vector-testnet', '--blockfrost-port', '3000', *extra)
+    refused(lab, launch, 1, 'public.json')
+    content = '{"title":"Change the block size"}'
+    digest = hashlib.blake2b(content.encode(), digest_size=32).hexdigest()
+    catalog = launch.folder / 'public.json'
+    catalog.write_text(json.dumps({digest: content + '\n'}))
+    refused(lab, launch, 1, option, 'hash')
+    catalog.write_text(json.dumps({digest: content}))
+    run_and_stop(lab, launch)
+
+
 @check('refusal:serve:api-on-the-relay-port')
 def api_on_relay_port(lab):
     refused(lab, lab.dingo('vector-testnet', '--storage-mode', 'api', port=3000), 2,

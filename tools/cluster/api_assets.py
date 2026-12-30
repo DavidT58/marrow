@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Blockfrost v0's script, datum, asset, policy and address data against the stock ledger.
 
-    api_assets.py --marrow PATH [--mode run|serve] [--keep DIR] [--samples DIR]
+    api_assets.py --marrow PATH [--cip68] [--mode run|serve] [--keep DIR] [--samples DIR]
 
 The private network of api_payments: loopback only, disposable keys on a tmpfs, the pinned
 cardano-node 10.5.3, Conway from genesis, one stock producer, Marrow with its built-in APIs and
@@ -17,10 +17,16 @@ none goes through Marrow. Marrow and the control hold each one in a block before
   scripts; outputs with an inline datum, a datum hash and an embedded datum; a spend of two of
   them through a reference script with a redeemer each; a spent reference script output.
 
-The checks run once with the outputs locked and once after they are spent. The expected values
-come from the stock CLI, the signed transactions and the stock blocks. Where openapi leaves an
-order or a choice open, they follow the queries of blockfrost-backend-ryo (97ed2674) over
-db-sync. Every answer must also fit the pinned openapi v0.1.93 contract of tools/apilab.
+With --cip68 the load is instead two CIP-68 pairs of the native-script policy, a (333) and a (222)
+user token, each with its reference token (100) on a key address. One transaction mints them, the
+second gives both reference tokens a new inline datum, the third moves one to an output without a
+datum and burns the other, and the last burns the first.
+
+The checks run with the outputs locked and after they are spent; with --cip68, after each of its
+transactions. The expected values come from the stock CLI, the signed transactions and the stock
+blocks. Where openapi leaves an order or a choice open, they follow the queries of
+blockfrost-backend-ryo (97ed2674) over db-sync. Every answer must also fit the pinned openapi
+v0.1.93 contract of tools/apilab.
 
 stdout: one JSON report. Exit status: 0 all checks pass, 1 a check fails, 2 inconclusive (the
 producer did not take a forging switch), 125 the harness fails.
@@ -70,8 +76,25 @@ DATA = {
     "2": ("02", {"int": 2}),
     "3": ("03", {"int": 3}),
 }
-INLINE_JSON = {cbor: value for cbor, value in DATA.values()}
 AMOUNTS = ("amount", "output_amount", "received_sum", "sent_sum")
+# The pairs of --cip68: by asset name, the CIP-67 label of the user token and its datums at the
+# mint and after the update, each (metadata, version, extra). The reference token has the same
+# name under label (100). Version 3 may give a URI in chunks.
+REFERENCE = "000643b0"
+NO_EXTRA = {"constructor": 0, "fields": []}
+CIP68 = {
+    "coin": ("0014df10", [  # (333), fungible; "edition" is not in the schema of the label
+        ({"name": "Marrow coin", "description": "A coin", "ticker": "MRW", "decimals": 6,
+          "edition": 7}, 1, NO_EXTRA),
+        ({"name": "Marrow coin II", "description": "A new coin", "decimals": 2}, 2,
+         {"int": 42})]),
+    "art": ("000de140", [  # (222), an NFT
+        ({"name": "Marrow art", "image": "ipfs://marrow-art", "mediaType": "image/png"}, 1,
+         NO_EXTRA),
+        ({"name": "Marrow art II", "image": ["ipfs://marrow-", "art-2"],
+          "files": [{"mediaType": "image/png", "src": "ipfs://marrow-art-2"}]}, 3,
+         {"constructor": 1, "fields": []})]),
+}
 
 
 class Out(NamedTuple):
@@ -115,8 +138,19 @@ class Script(NamedTuple):
     cbor: str = None  # the program of a Plutus script
 
 
-def data_hash(name):
-    return peers.blake2b(bytes.fromhex(DATA[name][0])).hex()
+def data_hash(cbor):
+    return peers.blake2b(bytes.fromhex(cbor)).hex()
+
+
+def script_data(value):
+    """`value` as script data in the detailed JSON schema, text as its UTF-8 bytes."""
+    if isinstance(value, str):
+        return {"bytes": value.encode().hex()}
+    if isinstance(value, int):
+        return {"int": value}
+    if isinstance(value, list):
+        return {"list": [script_data(item) for item in value]}
+    return {"map": [{"k": script_data(k), "v": script_data(v)} for k, v in value.items()]}
 
 
 def cli_unit(unit):
@@ -181,7 +215,8 @@ def middle(rows, positions):
 class Assets(api_payments.Payments):
     """api_payments's network, with script, datum and asset transactions as its load."""
 
-    not_covered = ["CIP-68 and registry metadata; Byron, pointer and payment-credential addresses",
+    not_covered = ["CIP-68, which --cip68 proves; registry metadata",
+                   "Byron, pointer and payment-credential addresses",
                    "a failing script; cert, reward, vote and propose redeemers; Plutus V1",
                    "lists of more than 100; rollbacks and an index rebuild: api_switch.py"]
 
@@ -193,12 +228,16 @@ class Assets(api_payments.Payments):
         self.answered, self.nonconforming = 0, []
         self.asset_cases = {}
         self.ledger, self.spent, self.txs, self.known = {}, {}, [], set()
+        self.data = dict(DATA)  # name: (CBOR hex, detailed JSON schema)
 
-    def drive(self):
+    def setup(self):
         self.prepare_keys()
         self.prepare_data()
         self.warm_up()
         self.apis_ready()
+
+    def drive(self):
+        self.setup()
         # Use actual mint and address facts for cases a quiet archive may lack.
         unit = self.units[0]
         values = {"asset": unit, "policy_id": unit[:56], "address": self.actors["alice"],
@@ -215,6 +254,9 @@ class Assets(api_payments.Payments):
         self.prove("locked")
         self.spend_outputs()
         self.prove("spent")
+        self.conclude()
+
+    def conclude(self):
         self.results["api_answers"] = self.answered
         self.check("every Blockfrost answer fits the pinned openapi v0.1.93 contract",
                    not self.nonconforming, self.nonconforming[:3])
@@ -273,7 +315,7 @@ class Assets(api_payments.Payments):
             found[name] = self.cli("conway", "transaction", "hash-script-data",
                                    "--script-data-cbor-file", self.files[name]).strip()
         self.check("the stock CLI hashes each datum's bytes with blake2b-256",
-                   found == {name: data_hash(name) for name in DATA}, found)
+                   found == {name: data_hash(DATA[name][0]) for name in DATA}, found)
 
         issued = self.scripts["native"].hash
         self.units = (issued + TEST, self.policy + NFT, issued)  # test, nft, the empty name
@@ -282,7 +324,7 @@ class Assets(api_payments.Payments):
         self.results["facts"] = {
             "scripts": {name: {"hash": s.hash, "type": s.type} for name, s in self.scripts.items()},
             "assets": dict(zip(("test", "nft", "unnamed"), self.units)),
-            "datums": {name: data_hash(name) for name in DATA}}
+            "datums": {name: data_hash(cbor) for name, (cbor, _) in DATA.items()}}
 
     def tx_out(self, out):
         """The --tx-out arguments of a declared output."""
@@ -340,8 +382,9 @@ class Assets(api_payments.Payments):
         for ref, out in zip(outputs, outs):
             entry = found.get(ref, {})
             kind, name = out.datum or (None, None)
+            cbor, value = self.data[name] if name else (None, None)
             wanted = (out.address, {"lovelace": out.ada * ADA, **out.assets},
-                      name and data_hash(name), DATA[name][1] if kind == "inline" else None,
+                      cbor and data_hash(cbor), value if kind == "inline" else None,
                       bool(out.script))
             got = (entry.get("address"), api_payments.units_of(entry.get("value", {})),
                    entry.get("inlineDatumhash") or entry.get("datumhash"),
@@ -353,10 +396,11 @@ class Assets(api_payments.Payments):
         for index, ref in enumerate(outputs):
             out = outs[index] if index < len(outs) else Out(None, 0)  # the change
             kind, name = out.datum or (None, None)
+            cbor = name and self.data[name][0]
             entry = found[ref]
             self.ledger[ref] = Output(
                 ref, txid, index, entry["address"], api_payments.units_of(entry["value"]), block,
-                name and data_hash(name), DATA[name][0] if kind == "inline" else None,
+                cbor and data_hash(cbor), cbor if kind == "inline" else None,
                 out.script and self.scripts[out.script].hash)
             if kind in ("inline", "embed"):
                 self.known.add(name)
@@ -473,6 +517,42 @@ class Assets(api_payments.Payments):
                     "consumed_by_tx": self.spent.get(ref)} for ref in tx.outputs]
         return {"hash": tx.id, "inputs": sorted(inputs, key=input_key), "outputs": outputs}
 
+    def detail(self, unit, onchain=None, standard=None, extra=None):
+        """/assets/{asset}: the mints and burns of the transactions, and on-chain metadata."""
+        minted = [tx for tx in self.txs if unit in tx.mint]
+        return {
+            "asset": unit, "policy_id": unit[:56], "asset_name": unit[56:] or None,
+            "fingerprint": bech32("asset", peers.blake2b(bytes.fromhex(unit), 20)),
+            "quantity": str(sum(tx.mint[unit] for tx in minted)),
+            "initial_mint_tx_hash": minted[0].id, "mint_or_burn_count": len(minted),
+            "onchain_metadata": onchain, "onchain_metadata_standard": standard,
+            "onchain_metadata_extra": extra, "metadata": None}
+
+    def unspent_of(self, unit):
+        """What /assets/{asset}/addresses and /utxos give, from the unspent outputs."""
+        unspent = [o for o in self.live() if unit in o.units]
+        holders = {}  # by the oldest unspent output of each, as db-sync orders them
+        for output in unspent:
+            holders[output.address] = holders.get(output.address, 0) + output.units[unit]
+        inline = dict(self.data.values())
+        return ([{"address": a, "quantity": str(q)} for a, q in holders.items()],
+                [self.output_row(o, block_height=o.block["block"],
+                                 block_time=self.start + o.block["slot"],
+                                 inline_datum_json=inline.get(o.inline)) for o in unspent])
+
+    def address_facts(self, name):
+        return {"address": self.actors[name], "stake_address": self.stake.get(name),
+                "type": "shelley", "script": name == "locker"}
+
+    def extended_amount(self, held, decimals):
+        """The amounts of /addresses/{address}/extended of `held`; `decimals` has those of each
+        asset with on-chain metadata."""
+        return [{"unit": unit, "quantity": str(quantity),
+                 "decimals": 6 if unit == "lovelace" else decimals.get(unit),
+                 "has_nft_onchain_metadata": unit in decimals}
+                for unit, quantity in sorted(
+                    held.items(), key=lambda entry: (entry[0] != "lovelace", entry[0]))]
+
     # Checks
 
     def fetch(self, path, expected_status):
@@ -563,8 +643,8 @@ class Assets(api_payments.Payments):
 
     def prove_datums(self, phase):
         cases = []
-        for name, (cbor, value) in DATA.items():
-            path, shown = f"/scripts/datum/{data_hash(name)}", name in self.known
+        for name, (cbor, value) in self.data.items():
+            path, shown = f"/scripts/datum/{data_hash(cbor)}", name in self.known
             cases += [(path, {"json_value": value} if shown else 404),
                       (f"{path}/cbor", {"cbor": cbor} if shown else 404)]
         self.expect_each(f"{phase}: /scripts/datum gives what the chain showed, else 404", cases)
@@ -586,18 +666,11 @@ class Assets(api_payments.Payments):
             (f"/assets/policy/{policy}?order=desc", issued[::-1]),
             (f"/assets/policy/{self.policy}", [listed[nft]])])
         for name, unit in zip(("test", "nft", "unnamed"), self.units):
-            self.prove_asset(phase, name, unit, minted[unit], listed[unit]["quantity"])
+            self.prove_asset(phase, name, unit, minted[unit])
 
-    def prove_asset(self, phase, name, unit, minted, supply):
-        base, described = f"/assets/{unit}", unit == self.units[0]
-        detail = {
-            "asset": unit, "policy_id": unit[:56], "asset_name": unit[56:] or None,
-            "fingerprint": bech32("asset", peers.blake2b(bytes.fromhex(unit), 20)),
-            "quantity": supply, "initial_mint_tx_hash": minted[0][0].id,
-            "mint_or_burn_count": len(minted),
-            "onchain_metadata": CIP25 if described else None,
-            "onchain_metadata_standard": "CIP25v1" if described else None,
-            "onchain_metadata_extra": None, "metadata": None}
+    def prove_asset(self, phase, name, unit, minted):
+        base = f"/assets/{unit}"
+        detail = self.detail(unit, *((CIP25, "CIP25v1") if unit == self.units[0] else ()))
         history = [{"tx_hash": tx.id, "action": "minted" if quantity > 0 else "burned",
                     "amount": str(quantity)} for tx, quantity in minted]
         self.expect_each(f"{phase}: /assets gives the detail and mint history of {name}", [
@@ -614,14 +687,7 @@ class Assets(api_payments.Payments):
             (f"{base}/transactions", rows),
             (f"{base}/transactions?order=desc&count=2", rows[::-1][:2]),
             (f"{base}/transactions?{window}", selected)])
-        unspent = [o for o in self.live() if unit in o.units]
-        holders = {}  # by the oldest unspent output of each, as db-sync orders them
-        for output in unspent:
-            holders[output.address] = holders.get(output.address, 0) + output.units[unit]
-        holders = [{"address": a, "quantity": str(q)} for a, q in holders.items()]
-        held = [self.output_row(o, block_height=o.block["block"],
-                                block_time=self.start + o.block["slot"],
-                                inline_datum_json=INLINE_JSON.get(o.inline)) for o in unspent]
+        holders, held = self.unspent_of(unit)
         cases = [(f"{base}/addresses", holders), (f"{base}/addresses?order=desc", holders[::-1]),
                  (f"{base}/addresses?count=1&page=2", holders[1:2]), (f"{base}/utxos", held),
                  (f"{base}/utxos?order=desc", held[::-1])]
@@ -636,14 +702,9 @@ class Assets(api_payments.Payments):
             base = f"/addresses/{address}"
             made = [o for o in self.ledger.values() if o.address == address]
             now = [o for o in self.live() if o.address == address]
-            common = {"address": address, "stake_address": self.stake.get(name),
-                      "type": "shelley", "script": name == "locker"}
+            common = self.address_facts(name)
             amount = total(now)
-            extended = [{"unit": unit, "quantity": str(quantity),
-                         "decimals": 6 if unit == "lovelace" else None,
-                         "has_nft_onchain_metadata": unit == self.units[0]}
-                        for unit, quantity in sorted(
-                            amount.items(), key=lambda held: (held[0] != "lovelace", held[0]))]
+            extended = self.extended_amount(amount, {self.units[0]: None})
             rows = [self.output_row(o, tx_index=o.index) for o in now]
             cases = [(base, {**common, "amount": amount}),
                      (f"{base}/extended", {**common, "amount": extended}, by_unit),
@@ -709,6 +770,105 @@ class Assets(api_payments.Payments):
             "/addresses/nothing", f"/addresses/{issuer}/utxos/zz")])
 
 
+class Cip68(Assets):
+    """The pairs of CIP68 as blockfrost-backend-ryo (97ed2674) reads them. The metadata of a user
+    token is the datum, first seen last, of any output that ever held its reference token, spent
+    or not (assets_asset_utxo_datum.sql), so a datum-less output and a burn keep it. Supply,
+    holders, outputs and address amounts are those of the unspent outputs
+    (assets_asset_addresses.sql, addresses_address_extended.sql)."""
+
+    not_covered = ["(444) tokens, and version 4 with its nested 721 map, which backend-ryo rejects",
+                   "a reference output with a datum hash; a return to an earlier datum, which "
+                   "db-sync stores once, so backend-ryo keeps the newer one",
+                   "rollbacks and an index rebuild: api_switch.py"]
+
+    def prepare_data(self):
+        """Also the datums of CIP68, encoded by the stock CLI."""
+        super().prepare_data()
+        for name, (_, datums) in CIP68.items():
+            for at, (fields, version, extra) in enumerate(datums):
+                value = {"constructor": 0, "fields": [script_data(fields), {"int": version}, extra]}
+                key, cbor = f"{name}{at}", self.encoded(value)
+                self.data[key] = cbor.hex(), value
+                self.files[key] = self.folder / f"{key}.cbor"
+                self.files[key].write_bytes(cbor)
+
+    def encoded(self, value):
+        """The stock CLI's CBOR of the script data `value`: the inline datum of a body that it
+        builds offline."""
+        source, body = self.folder / "data.json", self.folder / "data.body"
+        source.write_text(json.dumps(value))
+        self.cli("conway", "transaction", "build-raw", "--tx-in", f"{'0' * 64}#0",
+                 "--tx-out", f"{self.actors['keeper']}+{ADA}", "--tx-out-inline-datum-file", source,
+                 "--fee", "0", "--out-file", body)
+        tx = bytes.fromhex(json.loads(body.read_bytes())["cborHex"])
+        return peers.decode(tx)[0][0][1][0][2][1][2]  # body, output, datum option, #6.24 bytes
+
+    def shown(self, fields):
+        """`fields` as blockfrost-utils (cip68.js) gives them: URI chunks joined, and a field
+        outside the schema of the label, here "edition", as its CBOR."""
+        return {key: self.encoded(script_data(value)).hex() if key == "edition"
+                else "".join(value) if key == "image" and isinstance(value, list) else value
+                for key, value in fields.items()}
+
+    def drive(self):
+        self.setup()
+        policy = self.scripts["native"].hash
+        self.pairs = {name: (policy + REFERENCE + name.encode().hex(),
+                             policy + label + name.encode().hex())
+                      for name, (label, _) in CIP68.items()}
+        self.results["facts"]["cip68"] = self.pairs
+        (coin_ref, coin), (art_ref, art) = self.pairs.values()
+        _, alice, _, courier, _, keeper = self.actors.values()
+        keys = [self.folder / "keeper.skey", self.wallet_key]
+        native = ["--mint-script-file", self.scripts["native"].file, "--witness-override", "3"]
+
+        mint = self.place("mint", [(self.genesis_input(), [])], [
+            Out(keeper, 10, {coin_ref: 1}, ("inline", "coin0")),
+            Out(keeper, 10, {art_ref: 1}, ("inline", "art0")),
+            Out(alice, 10, {coin: 1000, art: 1})], [self.genesis_key, self.wallet_key],
+            mint={coin_ref: 1, art_ref: 1, coin: 1000, art: 1}, extra=native)
+        self.prove_pairs("minted", 0)
+        update = self.place("update", [(f"{mint}#{at}", []) for at in (0, 1, 3)], [
+            Out(keeper, 10, {coin_ref: 1}, ("inline", "coin1")),
+            Out(keeper, 10, {art_ref: 1}, ("inline", "art1"))], keys)
+        self.prove_pairs("updated", 1)
+        moved = self.place("detach", [(f"{update}#{at}", []) for at in range(3)],
+                           [Out(courier, 10, {coin_ref: 1})], keys, mint={art_ref: -1},
+                           extra=native)
+        self.prove_pairs("coin reference without datum, art reference burned", 1)
+        self.place("burn", [(f"{moved}#0", []), (f"{moved}#1", [])], [],
+                   [self.folder / "receiver.skey", self.wallet_key], mint={coin_ref: -1},
+                   extra=native)
+        self.prove_pairs("both references burned", 1)
+        self.conclude()
+
+    def prove_pairs(self, phase, at):
+        """Both pairs while no block is forged; their metadata is that of datum `at`."""
+        metadata, tokens, decimals = [], [], {}
+        for name, (reference, user) in self.pairs.items():
+            fields, version, extra = CIP68[name][1][at]
+            metadata.append((f"/assets/{user}", self.detail(
+                user, self.shown(fields), f"CIP68v{version}", self.encoded(extra).hex())))
+            decimals[user] = fields.get("decimals")
+            tokens.append((f"/assets/{reference}", self.detail(reference)))
+            for unit in (reference, user):
+                holders, held = self.unspent_of(unit)
+                tokens += [(f"/assets/{unit}/addresses", holders), (f"/assets/{unit}/utxos", held)]
+        extended = [(f"/addresses/{address}/extended", {**self.address_facts(name), "amount":
+                     self.extended_amount(total(o for o in self.live() if o.address == address),
+                                          decimals)}, by_unit)
+                    for name, address in self.actors.items()
+                    if any(o.address == address for o in self.ledger.values())]
+        with self.quiet():
+            self.expect_each(f"{phase}: /assets gives each user token its reference datum",
+                             metadata)
+            self.expect_each(f"{phase}: /assets gives the unspent supply, holders and outputs",
+                             tokens)
+            self.expect_each(f"{phase}: /addresses/extended gives amounts, decimals and metadata",
+                             extended)
+
+
 def inside(args, run):
     """Runs in the private namespaces: loopback only, disposable keys on a tmpfs."""
     isolation = forkproof.isolation()
@@ -723,9 +883,10 @@ def inside(args, run):
     os.umask(0o077)
     network = argparse.Namespace(
         name="api-assets", producers=1, relay="marrow", marrow=args.marrow, mode=args.mode,
-        scenario="api-assets", k=10, f=0.5, epoch=500, conway_epoch=0, magic=4242, delay=0.02,
-        order="minority", depth="k", keep=args.keep, tx=False, reference_spend=False)
-    flow = Assets(network, run, *cluster.pinned_inputs())
+        scenario="api-cip68" if args.cip68 else "api-assets", k=10, f=0.5, epoch=500,
+        conway_epoch=0, magic=4242, delay=0.02, order="minority", depth="k", keep=args.keep,
+        tx=False, reference_spend=False)
+    flow = (Cip68 if args.cip68 else Assets)(network, run, *cluster.pinned_inputs())
     if args.samples:
         import sample
         flow.samples = sample.Observations()
@@ -780,6 +941,8 @@ def parse_args(argv):
                         help="marrow binary or release prefix")
     parser.add_argument("--mode", choices=("run", "serve"), default="run",
                         help="marrow run (default) or marrow serve --storage-mode api")
+    parser.add_argument("--cip68", action="store_true",
+                        help="prove the CIP-68 reference and user tokens instead")
     parser.add_argument("--keep", type=Path,
                         help="copy configurations, manifest, logs and report to DIR (never keys)")
     parser.add_argument("--samples", type=Path,

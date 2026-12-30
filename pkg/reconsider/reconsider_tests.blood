@@ -1,0 +1,289 @@
+namespace reconsider
+
+// Data: real public blocks and facts that were read without this package.
+// - testdata/: the three Prime testnet blocks of the transactions of fixtures/admission, as the
+//   ImmutableDB holds them (chunk 27, slots 584847 and 585487; chunk 47, slot 1015768). The
+//   second spends output 0 of the first, and the third its output 1.
+// - fixtures/txseq: a preview block with spends of its own transactions.
+// - fixtures/blocks: Byron blocks of Vector mainnet, whose Byron epochs have 21,600 slots.
+priv const EPOCH_SLOTS: u64 = 21_600
+priv const WHOLE: u64 = std.u64.MAX
+priv const SLOTS: [u64; 3] = [584847, 585487, 1015768]
+priv const PREVIEW_SLOT: u64 = 127_055_999
+
+priv const AMPLE: mempool.Cost = mempool.Cost {
+    bytes: 1_000_000, ex_memory: 1_000_000_000, ex_steps: 1_000_000_000_000, ref_script_bytes: 1_000_000,
+    validation_micros: 1_000_000_000,
+}
+
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+priv fn block(slot: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    read("pkg/reconsider/testdata/prime-testnet-$slot.block")?
+}
+
+priv fn signed(slot: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    read("fixtures/admission/prime-testnet-$slot.cbor")?
+}
+
+priv fn preview() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    read("fixtures/txseq/preview-conway-4821137.cbor")?
+}
+
+/// The walk over the lost Prime blocks, oldest first, with one byte budget for all of them.
+priv fn walk(limit: u64, mut out: Vec<Vec<u8>>) -> u64
+    needs { std.sys.Fs, headers.Native } fails { std.sys.IoError, txseq.Malformed, txseq.Mismatch, headers.NativeFault }
+{
+    let left = limit
+    for slot in SLOTS { left -= returned(block(slot)?, EPOCH_SLOTS, left, mut out)? }
+    limit - left
+}
+
+priv fn pool_at(slot: u64) -> mempool.Pool {
+    mempool.Pool.new(mempool.Base { point: .At { slot, hash: [1; 32] }, slot }, AMPLE, [7; 16])
+}
+
+/// Answers every queued transaction as still valid, in the order of the queue, and returns the
+/// number of inputs that a transaction before it in the pool creates.
+priv fn revalidate(mut pool: mempool.Pool) -> u64 fails { cbor.Error, mempool.Refused } {
+    let linked: u64 = 0
+    while pool.backlog() != 0 {
+        let .Some(next) = pool.queued() else { assert false; break }
+        assert next.returned
+        let effects = mempool.Effects.from_tx(next.tx, true)?
+        let cost = mempool.Cost {
+            bytes: next.tx.wire.len(), ex_memory: 0, ex_steps: 0, ref_script_bytes: 0, validation_micros: 1,
+        }
+        for input in effects.spends {
+            match pool.resolve(input) {
+                .Pending { .. } => linked += 1,
+                .Ledger => {},
+                .Unavailable => assert false,
+            }
+        }
+        let revision = pool.revision()
+        let _ = pool.accept(revision, move effects, cost)?
+    }
+    linked
+}
+
+@derive(std.Json)
+priv struct Signed {
+    txs: Vec<SignedTx>
+}
+
+@derive(std.Json)
+priv struct SignedTx {
+    txid: str
+    signature_at: u64
+}
+
+@derive(std.Json)
+priv struct PreviewFacts {
+    tx_ids: Vec<str>
+}
+
+priv fn facts() -> Signed needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Signed>(std.sys.Fs.read_text("fixtures/admission/facts.json")?)?
+}
+
+test "the lost blocks give back the signed payments byte for byte, with the ids of the chain" {
+    provide { std.sys.Host, headers.Native } {
+        let items: Vec<Vec<u8>> = []
+        let size = walk(WHOLE, mut items)?
+        assert size == items[0].len() + items[1].len() + items[2].len()
+        let committed: Vec<txwire.TxId> = []
+        for slot in SLOTS { ids(block(slot)?, EPOCH_SLOTS, mut committed)? }
+        let chain = facts()?
+        let back = received(items)?
+        assert back.len() == 3 && committed.len() == 3
+        for i in 0..3u64 {
+            assert back[i].tx.era == .Babbage
+            assert std.bytes.eq(back[i].tx.payload, signed(SLOTS[i])?)
+            assert back[i].id == committed[i]
+            assert std.enc.hex_str(committed[i].hash) == chain.txs[i].txid
+        }
+    }
+}
+
+test "rebase takes the payments back in order, each child on the outputs of its parent" {
+    provide { std.sys.Host, headers.Native } {
+        let items: Vec<Vec<u8>> = []
+        let _ = walk(WHOLE, mut items)?
+        let pool = pool_at(SLOTS[0])
+        let report = pool.rebase(pool.base(), AMPLE, [], received(items)?)
+        assert report == mempool.Rebased { queued: 3, removed: 0, expired: 0, skipped: 0 }
+        // Both children spend an output of the first payment.
+        assert revalidate(mut pool)? == 2
+        assert pool.len() == 3
+        let back = received(items)?
+        for entry in back {
+            let .Some(held) = pool.get(entry.id) else { assert false; return }
+            assert std.bytes.eq(held.wire, entry.tx.wire)
+        }
+    }
+}
+
+test "a block with spends of its own transactions keeps each parent before its child" {
+    provide { std.sys.Host, headers.Native } {
+        let data = preview()?
+        let items: Vec<Vec<u8>> = []
+        let _ = returned(data, EPOCH_SLOTS, WHOLE, mut items)?
+        let committed: Vec<txwire.TxId> = []
+        ids(data, EPOCH_SLOTS, mut committed)?
+        let chain = std.json.decode<PreviewFacts>(std.sys.Fs.read_text("fixtures/txseq/preview-conway-4821137.json")?)?
+        assert committed.len() == 9 && chain.tx_ids.len() == 9
+        for i in 0..committed.len() { assert std.enc.hex_str(committed[i].hash) == chain.tx_ids[i] }
+
+        let back = received(items)?
+        assert back.len() == 9
+        for i in 0..back.len() { assert back[i].id == committed[i] && back[i].tx.era == .Conway }
+        let pool = pool_at(PREVIEW_SLOT)
+        let report = pool.rebase(pool.base(), AMPLE, [], back)
+        assert report == mempool.Rebased { queued: 9, removed: 0, expired: 0, skipped: 0 }
+        // The block spends 7 outputs of its own transactions.
+        assert revalidate(mut pool)? == 7
+        assert pool.len() == 9
+    }
+}
+
+test "a byte limit skips what does not fit and takes what follows, as rebase does" {
+    provide { std.sys.Host, headers.Native } {
+        let data = preview()?
+        let all: Vec<Vec<u8>> = []
+        let size = returned(data, EPOCH_SLOTS, WHOLE, mut all)?
+        let lengths: Vec<u64> = [item.len() for item in all]
+        let total: u64 = 0
+        for length in lengths { total += length }
+        assert all.len() == 9 && size == total
+
+        // The first is larger than these limits; the second fits the first of them exactly.
+        assert lengths[2] < lengths[1] && lengths[1] < lengths[0]
+        for limit in [lengths[1], lengths[1] - 1, 1_000, 0] {
+            let some: Vec<Vec<u8>> = []
+            let taken = returned(data, EPOCH_SLOTS, limit, mut some)?
+            let expected: Vec<u64> = []
+            let left = limit
+            for i in 0..all.len() {
+                if lengths[i] <= left {
+                    left -= lengths[i]
+                    expected.push(i)
+                }
+            }
+            assert taken == limit - left && some.len() == expected.len()
+            for i in 0..some.len() { assert std.bytes.eq(some[i], all[expected[i]]) }
+
+            // The pool keeps the same ones from all of them with a capacity of as many bytes.
+            let pool = pool_at(PREVIEW_SLOT)
+            let report = pool.rebase(
+                pool.base(), mempool.Cost { bytes: limit, ..AMPLE }, [], received(all)?,
+            )
+            assert report.queued == some.len() && report.skipped == all.len() - some.len()
+            for item in some {
+                let .Some(next) = pool.queued() else { assert false; return }
+                assert std.bytes.eq(next.tx.wire, item)
+                let revision = pool.revision()
+                pool.discard(revision)?
+            }
+        }
+        let first: Vec<Vec<u8>> = []
+        assert returned(data, EPOCH_SLOTS, lengths[1], mut first)? == lengths[1]
+        assert first.len() == 1 && std.bytes.eq(first[0], all[1])
+    }
+}
+
+test "one budget for the walk of several blocks skips the payment that does not fit" {
+    provide { std.sys.Host, headers.Native } {
+        let all: Vec<Vec<u8>> = []
+        let _ = walk(WHOLE, mut all)?
+        assert all[1].len() > all[2].len()
+        let budget = all[0].len() + all[2].len()
+        let some: Vec<Vec<u8>> = []
+        assert walk(budget, mut some)? == budget
+        assert some.len() == 2 && std.bytes.eq(some[0], all[0]) && std.bytes.eq(some[1], all[2])
+    }
+}
+
+test "Byron blocks and Byron items give nothing back" {
+    provide { std.sys.Host, headers.Native } {
+        let items: Vec<Vec<u8>> = []
+        let committed: Vec<txwire.TxId> = []
+        for name in ["vector-mainnet-ebb", "vector-mainnet-byron"] {
+            let data = read("fixtures/blocks/$name.block")?
+            assert returned(data, EPOCH_SLOTS, WHOLE, mut items)? == 0
+            ids(data, EPOCH_SLOTS, mut committed)?
+        }
+        assert items.is_empty() && committed.is_empty()
+        // A Byron transaction item: `[0, [0, []]]`.
+        let byron: Vec<Vec<u8>> = [[0x82, 0x00, 0x82, 0x00, 0x80]]
+        assert received(byron)?.is_empty()
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Verdict {
+    Accepted
+    Malformed
+    Size
+    Hash
+}
+
+priv fn judge(data: [u8], mut items: Vec<Vec<u8>>, mut committed: Vec<txwire.TxId>) -> (Verdict, Verdict)
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    let first: Verdict = try {
+        let _ = returned(data, EPOCH_SLOTS, WHOLE, mut items)?
+        Verdict.Accepted
+    } catch {
+        txseq.Malformed { .. } => .Malformed,
+        txseq.Mismatch.BodySize { .. } => .Size,
+        txseq.Mismatch.BodyHash => .Hash,
+        _ => ?,
+    }
+    let second: Verdict = try {
+        ids(data, EPOCH_SLOTS, mut committed)?
+        Verdict.Accepted
+    } catch {
+        txseq.Malformed { .. } => .Malformed,
+        txseq.Mismatch.BodySize { .. } => .Size,
+        txseq.Mismatch.BodyHash => .Hash,
+        _ => ?,
+    }
+    (first, second)
+}
+
+test "a changed body or a broken block is refused and gives nothing back" {
+    provide { std.sys.Host, headers.Native } {
+        let data = block(585487)?
+        let payload = signed(585487)?
+        // A byte of the first signature, which the block holds in its witness segment.
+        let signature_at = facts()?.txs[1].signature_at
+        let signature = payload.view_of()[signature_at..signature_at + 64]
+        let at = std.bytes.find(data, 0, data.len(), signature)
+        assert at < data.len()
+        let changed = data.clone()
+        changed[at] ^= 1
+
+        let trailing = data.clone()
+        trailing.push(0)
+        let other_era = data.clone()
+        other_era[1] = 5
+        // The protocol version [8, 0] before the 451 bytes of the header signature, as a map. The
+        // block still reads, but it has no Praos header.
+        let header_end = blocks.inspect(data, EPOCH_SLOTS)?.end
+        let no_header = data.clone()
+        assert no_header[header_end - 454] == 0x82
+        no_header[header_end - 454] = 0xa1
+
+        let items: Vec<Vec<u8>> = [[0x00]]
+        let committed: Vec<txwire.TxId> = []
+        assert judge(changed, mut items, mut committed)? == (.Hash, .Hash)
+        assert judge(data.view_of()[0..data.len() - 1], mut items, mut committed)? == (.Malformed, .Malformed)
+        assert judge(trailing, mut items, mut committed)? == (.Malformed, .Malformed)
+        assert judge(other_era, mut items, mut committed)? == (.Malformed, .Malformed)
+        assert judge(no_header, mut items, mut committed)? == (.Malformed, .Malformed)
+        assert items.len() == 1 && committed.is_empty()
+        assert judge(data, mut items, mut committed)? == (.Accepted, .Accepted)
+        assert items.len() == 2 && committed.len() == 1
+    }
+}

@@ -4,6 +4,7 @@
     python3 tools/clients/check.py --fetch
     python3 tools/reference/reference.py --network NAME [--source DIR] [--chunks N] -- \\
         python3 tools/clients/check.py [--socket PATH] [--only REGEX] [--report FILE]
+                                       [--ledger-dump]
 
 --fetch downloads the pinned Ogmios releases and the cardano-cli of each launch fixture that the
 reference does not run into $MARROW_CACHE (default ~/.cache/marrow/m0). It needs the network.
@@ -17,6 +18,13 @@ the tip, or give its declared error. With --socket, the target (Marrow on the sa
 example synced from REFERENCE_PORT in the same network) must reach the reference tip, and each
 answer must equal the stock node's answer. An Ogmios that cannot start on the target counts as
 a failure of each of its probes; the CLI probes still run.
+
+--ledger-dump also asks for the whole ledger state: queryLedgerState/dump of Ogmios 6.10.0 (the
+EpochState, base16 in the reply) or 6.15.0 (the NewEpochState, written to a file), and query
+ledger-state of each cardano-cli. Ogmios 6.8.0 has no dump, 6.10.0 cannot decode a Conway one,
+and cardano-cli 11 refuses the query before Conway. It is for short prefixes: the stdout of
+cardano-cli, an Ogmios reply or the dump that Ogmios 6.15.0 writes (into a named pipe) is at
+most DUMP_LIMIT bytes, and a reply at most DUMP_FRAMES WebSocket frames.
 
 No transaction is submitted. Exit 0: all probes pass; 1: a probe fails or differs; 2: the check
 could not run.
@@ -33,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import NamedTuple
 
@@ -57,12 +66,33 @@ VOLATILE = {"health": ("startTime", "lastTipUpdate", "metrics", "networkSynchron
 # Lists whose order carries no meaning.
 UNORDERED = ("utxo", "rewardAccountSummaries", "delegateRepresentatives",
              "operationalCertificates", "constitutionalCommittee", "governanceProposals")
+DUMP = "queryLedgerState/dump"
+# The firm limits of --ledger-dump: the bytes of one dump (the stdout of cardano-cli, an Ogmios
+# reply or the dump that Ogmios writes) and the WebSocket frames of one reply.
+DUMP_LIMIT = 16 << 20
+DUMP_FRAMES = 1024
 NOT_PROBED = {
     "submitTransaction, transaction submit": "no submissions",
-    "queryLedgerState/dump, query ledger-state": "the whole ledger",
     "query leadership-schedule": "needs a pool VRF signing key",
     "query kes-period-info": "needs an operational certificate",
 }
+
+
+def dump_gap(version, era):
+    """Why Ogmios `version` cannot give the ledger state at a tip of `era`, or None."""
+    if DUMP not in ogmios.ADDED.get(version, ()):
+        return f"Ogmios {version} has no ledger dump"
+    # Its DeserialiseFailure for the EpochState of cardano-node 10.5.3 at a Conway tip.
+    if version == "6.10.0" and ERAS.index(era.lower()) >= ERAS.index("conway"):
+        return "Ogmios 6.10.0 cannot decode the Conway ledger state of cardano-node 10.5.3"
+
+
+def not_probed(version, era, dump):
+    """{request: why no probe asks it}, with Ogmios `version` at a tip of `era`."""
+    if not dump:
+        return {**NOT_PROBED, f"{DUMP}, query ledger-state": "the whole ledger; --ledger-dump asks"}
+    why = dump_gap(version, era)
+    return {**NOT_PROBED, DUMP: why} if why else NOT_PROBED
 
 
 class Probe(NamedTuple):
@@ -74,13 +104,14 @@ class Probe(NamedTuple):
     errors: tuple = ()  # the error codes that a working node gives
     unavailable: tuple = (2001, 2002)  # era mismatch, unavailable in the current era
     verify: object = None  # an independent check of the stock answers
+    limit: int = 0  # a ledger dump: at most this many bytes of the answer
 
 
 def point(slot_hash):
     return {"slot": slot_hash[0], "id": slot_hash[1].hex()}
 
 
-def ogmios_probes(version, inputs, tip):
+def ogmios_probes(version, inputs, tip, dump=False):
     outputs = inputs.unspent_outputs(3)
     references = [{"transaction": {"id": t.hex()}, "index": i} for t, i, _ in outputs]
     missing = {"transaction": {"id": "00" * 32}, "index": 0}
@@ -186,6 +217,9 @@ def ogmios_probes(version, inputs, tip):
         probes.append(Probe("ogmios", "evaluateTransaction of a spent transaction", [
             ("evaluateTransaction", {"transaction": {"cbor": inputs.transaction[1].hex()}})],
             since="babbage", unavailable=(3003,) if tip["era"] == "Alonzo" else (3000, 3003)))
+    if dump and not dump_gap(version, tip["era"]):
+        # 6.15.0 writes the dump to a file of its server and replies null.
+        probes.append(one(DUMP, {"to": None} if version == "6.15.0" else None, limit=DUMP_LIMIT))
     known = {m for added in ogmios.ADDED.values() for m in added}
     have = set(ogmios.ADDED.get(version, ()))
     gone = set(ogmios.REMOVED.get(version, ()))
@@ -195,10 +229,10 @@ def ogmios_probes(version, inputs, tip):
 
 # cardano-cli 11 reads these only from Conway on (its supportedEra).
 CLI11_CONWAY = {"stake-pools", "stake-distribution", "stake-address-info", "protocol-state",
-                "stake-snapshot", "pool-state", "ledger-peer-snapshot"}
+                "stake-snapshot", "pool-state", "ledger-peer-snapshot", "ledger-state"}
 
 
-def cli_probes(inputs, system_start, major):
+def cli_probes(inputs, system_start, major, dump=False):
     outputs = inputs.unspent_outputs(3)
     tx_ins = [a for t, i, _ in outputs for a in ("--tx-in", f"{t.hex()}#{i}")]
     tx_ins += ["--tx-in", "00" * 32 + "#0"]
@@ -227,8 +261,11 @@ def cli_probes(inputs, system_start, major):
         ("era-history", [], "byron"),
         ("ledger-peer-snapshot", [], "shelley"),
     ]
+    if dump:
+        queries.append(("ledger-state", [], "shelley"))
     probes = [Probe("cli", f"query {name}", ["query", *name.split(" --")[0].split(), *args],
-                    since="conway" if major >= 11 and name in CLI11_CONWAY else since)
+                    since="conway" if major >= 11 and name in CLI11_CONWAY else since,
+                    limit=DUMP_LIMIT if name == "ledger-state" else 0)
               for name, args, since in queries]
     for name, args in (("constitution", []), ("gov-state", []), ("committee-state", []),
                        ("drep-state", ["--all-dreps"]), ("treasury", [])):
@@ -264,6 +301,51 @@ def normalize(probe, value):
     return value
 
 
+def drain(pipe, limit, digest, size):
+    """Add to `digest` and size[0] what a writer sends into the descriptor `pipe`, until its end
+    or until over `limit` bytes. Then close the pipe, so that a longer write fails."""
+    with open(pipe, "rb", buffering=0) as stream:
+        while size[0] <= limit and (chunk := stream.read(1 << 16)):
+            digest.update(chunk)
+            size[0] += len(chunk)
+
+
+def ledger_dump(session, params, limit):
+    """The response to queryLedgerState/dump with the size and SHA-256 of the dump as its result:
+    Ogmios 6.10.0 replies with it in base16, 6.15.0 writes it to "to" and replies null."""
+    size, digest = [0], hashlib.sha256()
+    if params is None:
+        response = session.call(DUMP)
+        if "result" in response:
+            data = bytes.fromhex(response["result"])
+            size, digest = [len(data)], hashlib.sha256(data)
+    else:
+        # "to" is a named pipe: the dump does not reach a disk.
+        with tempfile.TemporaryDirectory(prefix="dump.") as folder:
+            path = os.path.join(folder, "ledger-state.cbor")
+            os.mkfifo(path)
+            reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)  # the writer's open then works
+            writer = os.open(path, os.O_WRONLY)  # no end of the pipe before the reply
+            os.set_blocking(reader, True)
+            thread = threading.Thread(target=drain, args=(reader, limit, digest, size),
+                                      daemon=True)
+            thread.start()
+            try:
+                response = session.call(DUMP, {"to": path})
+            finally:
+                os.close(writer)
+                thread.join(10)
+                if thread.is_alive():
+                    raise ogmios.ClientError("the ledger dump did not finish")
+                if size[0] > limit:  # also the cause when the write of Ogmios failed
+                    raise ogmios.ClientError(f"a ledger dump of over {limit} bytes")
+    if "result" in response:
+        if not size[0]:
+            raise ogmios.ClientError("an empty ledger dump")
+        response["result"] = {"bytes": size[0], "sha256": digest.hexdigest()}
+    return response
+
+
 def run_ogmios(probe, port):
     """(status, answers or None, message) of the probe."""
     responses = []
@@ -282,8 +364,10 @@ def run_ogmios(probe, port):
                 connection.close()
         steps = [(m, p) for m, p in probe.steps if m not in ("health", "http")]
         if steps:
-            with ogmios.Session(port) as session:
-                responses += [session.call(method, params) for method, params in steps]
+            with ogmios.Session(port, timeout=60 if probe.limit else 30, max_bytes=probe.limit,
+                                max_frames=DUMP_FRAMES if probe.limit else 0) as session:
+                responses += [ledger_dump(session, params, probe.limit) if method == DUMP
+                              else session.call(method, params) for method, params in steps]
     except (ogmios.ClientError, OSError, ValueError, http.client.HTTPException) as error:
         return "failed", None, short(f"{type(error).__name__}: {error}")
     errors = [r["error"] for r in responses if "error" in r]
@@ -299,15 +383,33 @@ def run_ogmios(probe, port):
             status = "ok"
     elif probe.errors:
         status, message = "error", f"no error, expected {probe.errors}"
+    elif probe.limit:
+        message = f"a dump of {answers[0]['bytes']} bytes"
     return status, answers, short(message)
 
 
+def capped(command, limit):
+    """subprocess.run with a text result of a command whose stdout is at most `limit` bytes, else
+    None. The kernel refuses a larger file; SIGXFSZ stays ignored in the child (EFBIG)."""
+    with tempfile.TemporaryFile() as out:
+        done = subprocess.run(["prlimit", f"--fsize={limit + 1}", "--", *command], stdout=out,
+                              stderr=subprocess.PIPE, timeout=60, restore_signals=False)
+        if os.fstat(out.fileno()).st_size > limit:
+            return None
+        out.seek(0)
+        return subprocess.CompletedProcess(command, done.returncode, out.read().decode(),
+                                           done.stderr.decode(errors="replace"))
+
+
 def run_cli(probe, cli, network, socket_path):
+    command = [cli, *probe.steps, *network, "--socket-path", socket_path]
     try:
-        done = subprocess.run([cli, *probe.steps, *network, "--socket-path", socket_path],
-                              capture_output=True, text=True, timeout=60)
+        done = (capped(command, probe.limit) if probe.limit else
+                subprocess.run(command, capture_output=True, text=True, timeout=60))
     except subprocess.TimeoutExpired:
         return "failed", None, "no answer in 60 s"
+    if done is None:
+        return "failed", None, f"cardano-cli wrote over {probe.limit} bytes"
     if done.returncode < 0:
         return "failed", None, f"cardano-cli got signal {-done.returncode}"
     if done.returncode:
@@ -321,7 +423,8 @@ def run_cli(probe, cli, network, socket_path):
         value = json.loads(done.stdout)
     except ValueError:
         value = done.stdout.split()
-    return "ok", normalize(probe, value), ""
+    message = f"a dump of {len(done.stdout)} characters" if probe.limit else ""
+    return "ok", normalize(probe, value), message
 
 
 def show(value):
@@ -482,11 +585,12 @@ def check(args, root, manifest):
     network = (["--mainnet"] if profile["network_id"] == "Mainnet"
                else ["--testnet-magic", env["REFERENCE_MAGIC"]])
 
-    probes = [(probe, None) for probe in ogmios_probes(version, inputs, tip)]
+    probes = [(probe, None) for probe in ogmios_probes(version, inputs, tip, args.ledger_dump)]
     absent = []
     for label, cli in clis.items():
         commands = {(): cli_commands(cli, []), ("conway",): cli_commands(cli, ["conway"])}
-        for probe in cli_probes(inputs, start, int(versions[label].split(".")[0])):
+        for probe in cli_probes(inputs, start, int(versions[label].split(".")[0]),
+                                args.ledger_dump):
             group = ("conway",) if probe.steps[0] == "conway" else ()
             command = probe.steps[len(group) + 1]
             if command in commands[group]:
@@ -503,6 +607,9 @@ def check(args, root, manifest):
         (not inputs.transaction, "no Shelley-based transaction readable at this tip: no evaluateTransaction probe"),
         (era < ERAS.index("conway"), f"the tip is in {tip['era']}: Conway queries are only "
                                      "checked as unavailable"),
+        (args.ledger_dump and era < ERAS.index("conway")
+         and any(v.startswith("11.") for v in versions.values()),
+         "cardano-cli 11 reads no ledger state before Conway: only its refusal is checked"),
     ) if missing]
     data.append("older points: this reference holds only its immutable tip, so only the tip is "
                 "acquired")
@@ -586,13 +693,14 @@ def check(args, root, manifest):
         print(f"absent command: {line}")
     for line in data:
         print(f"data: {line}")
-    for name, why in NOT_PROBED.items():
+    skipped = not_probed(version, tip["era"], args.ledger_dump)
+    for name, why in skipped.items():
         print(f"not probed: {name} ({why})")
     if args.report:
         args.report.write_text(json.dumps({
             "profile": network_name, "tip": tip, "ogmios": version, "cardano_cli": versions,
             "target_pool_limit": args.pool_limit, "errors": errors,
-            "absent": absent, "data": data, "not_probed": NOT_PROBED, "probes": results,
+            "absent": absent, "data": data, "not_probed": skipped, "probes": results,
         }, indent=1) + "\n")
     return 1 if failures else 0
 
@@ -607,6 +715,8 @@ def main(argv):
                         help="default: the launch fixture's release")
     parser.add_argument("--only", help="run the probes whose 'client name' matches")
     parser.add_argument("--report", type=Path, help="write the results as JSON")
+    parser.add_argument("--ledger-dump", action="store_true",
+                        help="also compare the whole ledger state; for short prefixes only")
     parser.add_argument("--port", type=int, default=1337, help="ogmios port (the next for --socket)")
     parser.add_argument("--timeout", type=float, default=120,
                         help="seconds for Ogmios and the target to reach the tip")

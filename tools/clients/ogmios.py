@@ -126,7 +126,9 @@ class Server:
 class Session:
     """One WebSocket connection, so one node-to-client connection of Ogmios."""
 
-    def __init__(self, port, timeout=30):
+    def __init__(self, port, timeout=30, *, max_bytes=0, max_frames=0):
+        self.max_bytes = max_bytes
+        self.max_frames = max_frames
         self.socket = socket.create_connection(("127.0.0.1", port), timeout=timeout)
         key = base64.b64encode(os.urandom(16)).decode()
         self.socket.sendall((f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
@@ -153,6 +155,7 @@ class Session:
             self.frame(8, b"\x03\xe8")
         except OSError:
             pass
+        self.stream.close()
         self.socket.close()
 
     def frame(self, opcode, payload):
@@ -174,13 +177,19 @@ class Session:
         return data
 
     def receive(self):
-        """The next text message."""
+        """Read one message. Check any limits before reading the next frame payload."""
         message = bytearray()
+        frames = 0
         while True:
+            if self.max_frames and frames == self.max_frames:
+                raise ClientError(f"a reply of over {self.max_frames} frames")
+            frames += 1
             first, second = self.read(2)
             length = second & 0x7f
             if length >= 126:
                 length = int.from_bytes(self.read(2 if length == 126 else 8), "big")
+            if self.max_bytes and len(message) + length > self.max_bytes:
+                raise ClientError(f"a reply of over {self.max_bytes} bytes")
             payload = self.read(length)
             if first & 0x0f == 8:
                 raise ClientError(f"ogmios closed the connection: {payload[2:][:200]!r}")

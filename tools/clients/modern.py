@@ -3,7 +3,7 @@
 
     python3 tools/clients/modern.py --fetch
     python3 tools/reference/reference.py --network NAME [--source DIR] [--chunks N] -- \\
-        python3 tools/clients/modern.py --socket TARGET [--json FILE] [--only REGEX]
+        python3 tools/clients/modern.py --socket TARGET [--json FILE] [--only REGEX] [--ledger-dump]
 
 TARGET is the node socket of the relay in serve mode on the reference's prefix, as
 tests/relay.py --modern-clients runs it. NAME is an Apex network. Its stock node is
@@ -37,7 +37,8 @@ Probes:
   must be TARGET's plain answer as a byte string.
 - ogmios, cli: the probes of check.py, on TARGET and on a socket that offers version 23 with the
   converted stock answers (Bridge). The results must be equal. From Conway on,
-  evaluateTransaction takes the newest transaction that Conway can read.
+  evaluateTransaction takes the newest transaction that Conway can read. With --ledger-dump
+  also the ledger dumps of Ogmios and cardano-cli (see check.py).
 Every connection of every client to TARGET must accept version 23.
 
 Verdicts: PASS, DIFF (another answer), FAIL (the client or the target fails), UNCOMPARED (works,
@@ -905,10 +906,10 @@ def run(args, root, manifest):
     start = datetime.fromisoformat(genesis["systemStart"].replace("Z", "+00:00"))
     network = (["--mainnet"] if profile["network_id"] == "Mainnet"
                else ["--testnet-magic", str(magic)])
-    probes = [(probe, None) for probe in check.ogmios_probes(OGMIOS, inputs, tip)]
+    probes = [(probe, None) for probe in check.ogmios_probes(OGMIOS, inputs, tip, args.ledger_dump)]
     commands = {(): check.cli_commands(cli, []), ("conway",): check.cli_commands(cli, ["conway"])}
     absent = []
-    for probe in check.cli_probes(inputs, start, int(cli_version.split(".")[0])):
+    for probe in check.cli_probes(inputs, start, int(cli_version.split(".")[0]), args.ledger_dump):
         group = ("conway",) if probe.steps[0] == "conway" else ()
         if probe.steps[len(group) + 1] in commands[group]:
             probes.append((probe, cli))
@@ -1037,7 +1038,8 @@ def run(args, root, manifest):
         print(f"absent command: {line}")
     for line in data:
         print(f"data: {line}")
-    for name, why in check.NOT_PROBED.items():
+    skipped = check.not_probed(OGMIOS, tip["era"], args.ledger_dump)
+    for name, why in skipped.items():
         print(f"not probed: {name} ({why})")
     for line in limitations:
         print(f"limitation: {line}")
@@ -1048,7 +1050,7 @@ def run(args, root, manifest):
             "binaries": {"cli": reference.sha256(Path(cli)), "ogmios": reference.sha256(executable)},
             "target_pool_limit": args.pool_limit, "stock_version": version,
             "negotiation": negotiation, "absent": absent, "data": data,
-            "not_probed": check.NOT_PROBED, "limitations": limitations, "probes": results,
+            "not_probed": skipped, "limitations": limitations, "probes": results,
             "totals": totals, "errors": problems,
         }, indent=1) + "\n")
     return 1 if totals["DIFF"] or totals["FAIL"] or problems else 0
@@ -1065,6 +1067,9 @@ def main(argv):
     parser.add_argument("--pool-limit", type=int,
                         help="require this target mempool byte capacity instead of the stock one")
     parser.add_argument("--port", type=int, default=1337, help="ogmios port (and the next)")
+    parser.add_argument("--ledger-dump", action="store_true",
+                        help="also compare the whole ledger state of Ogmios and cardano-cli; for "
+                             "short prefixes only")
     parser.add_argument("--timeout", type=float, default=120,
                         help="seconds for the target and Ogmios to reach the tip, and without data")
     args = parser.parse_args(argv)

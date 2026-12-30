@@ -315,15 +315,18 @@ def exercise(args, work):
                                         *(['--serve'] if args.mode == 'serve' else []),
                                         '--reference', reader, '--socket', sock, '--json', args.matrix],
                                        check=True, timeout=600)
+        dump = ['--ledger-dump'] if args.ledger_dump else []
         if args.clients:
             subprocess.run([sys.executable, ROOT / 'tools/clients/check.py', '--socket', sock,
                             *(['--pool-limit', '1048576'] if args.mode == 'serve' else []),
                             *(['--report', args.client_report] if args.client_report else []),
+                            *dump,
                             *(['--only', args.only] if args.only else [])], check=True, timeout=max(300, args.timeout))
         if args.modern_clients:
             subprocess.run([sys.executable, ROOT / 'tools/clients/modern.py', '--socket', sock,
                             '--pool-limit', '1048576',
                             *(['--json', args.modern_report] if args.modern_report else []),
+                            *dump,
                             *(['--only', args.only] if args.only else [])], check=True, timeout=max(1800, args.timeout))
         if args.matrix and not args.downstream:
             subprocess.run([sys.executable, ROOT / 'tools/clients/matrix.py', '--socket', sock,
@@ -353,6 +356,8 @@ if __name__ == '__main__':
     parser.add_argument('--timeout', type=int, default=120)
     parser.add_argument('--downstream', action='store_true')
     parser.add_argument('--clients', action='store_true')
+    parser.add_argument('--ledger-dump', action='store_true',
+                        help='include the external clients’ whole ledger queries on a small prefix')
     parser.add_argument('--spent', action='store_true',
                         help='compare historical spent transaction errors at the recorded tip')
     parser.add_argument('--client-report', help='write the client check results as JSON')
@@ -364,6 +369,8 @@ if __name__ == '__main__':
     parser.add_argument('--matrix', help='compare raw queries by negotiated version and write a JSON report')
     parser.add_argument('--only', help='client probe name regex for a focused run')
     args = parser.parse_args()
+    if args.ledger_dump and not (args.clients or args.modern_clients):
+        parser.error('--ledger-dump requires --clients or --modern-clients')
     if args.client_report and not args.clients:
         parser.error('--client-report requires --clients')
     if args.modern_report and not args.modern_clients:

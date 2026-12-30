@@ -1,0 +1,478 @@
+// The pending transactions, after `Ouroboros/Consensus/Mempool/{Update,TxSeq}.hs` of
+// ouroboros-consensus 88ae3dbc203891130b77247d9efd0f5606da1533:
+// - they form one list, each valid on top of the ledger state of the tip and of those before it;
+// - a new ledger state or a removal validates the list again, in the same order;
+// - ticket numbers only grow, so a reader that has seen ticket `n` asks only for later ones;
+// - the capacity bounds a new admission in every measure, never what is already in.
+// Where the reference holds its lock during the validation, the caller here takes [[Pool.revision]]
+// before it and passes it with the verdict.
+namespace mempool
+
+/// The ledger state that the pending transactions are checked against.
+@derive(Copy, Eq, Show)
+pub struct Base {
+    /// The tip of the chain.
+    pub point: wire.Point
+    /// The slot of the block that would take the transactions, against which validity intervals count.
+    pub slot: u64
+}
+
+/// The base on the tip `point`, ticked as the reference mempool ticks it: to the slot after the tip's.
+pub fn Base.from_tip(point: wire.Point) -> Base {
+    let slot: u64 = match point { .Origin => 0, .At { slot, .. } => slot + 1 }
+    Base { point, slot }
+}
+
+/// Names the state that a validation read. Every change of the transactions or of the base gives a
+/// new one.
+@derive(Copy, Eq, Show)
+pub struct Revision {
+    priv number: u64
+}
+
+/// Why the pool did not take a verdict. None of them is a ledger rejection.
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    /// The pool changed since the revision: validate again.
+    Stale
+    /// Transactions wait to be validated again: answer them first.
+    Busy
+    /// The pool already holds a transaction with this hash.
+    Duplicate
+    /// A pending transaction consumes this input, or the pending transaction that it names does not
+    /// create it.
+    Conflict { input: transaction.Input }
+    /// The slot of the base is outside the validity interval.
+    OutsideValidity
+    /// It does not fit even into an empty pool.
+    TooLarge
+    /// There is no room now: try again after the pool changes, where the reference blocks.
+    Full
+    /// [[Pool.keep]] of a returned transaction, which this pool never validated.
+    Unvalidated
+}
+
+/// What pending transactions do to an output reference.
+@derive(Copy)
+pub enum Resolution {
+    /// None of them touches it: the ledger state of [[Pool.base]] decides.
+    Ledger
+    /// A pending transaction creates it and none consumes it: the bytes of the output.
+    Pending { output: [u8] }
+    /// A pending transaction consumes it, or the pending transaction that it names does not create it.
+    Unavailable
+}
+
+/// The next transaction to validate again.
+pub struct Queued {
+    pub id: txwire.TxId
+    pub tx: txwire.Tx
+    /// It comes from a block that the chain lost: the pool has no effects for it yet.
+    pub returned: bool
+    /// The verdict of its first validation, which [[Pool.keep]] keeps, so a validator need not run
+    /// its scripts again. Without meaning for a returned one.
+    pub phase2_valid: bool
+}
+
+/// What a [[Pool.rebase]] did.
+@derive(Copy, Eq, Show)
+pub struct Rebased {
+    /// Transactions that wait to be validated again.
+    pub queued: u64
+    /// Transactions of `removed` that the pool held.
+    pub removed: u64
+    /// Transactions whose validity interval does not hold the new slot.
+    pub expired: u64
+    /// Returned transactions that the pool held already, or that would pass its byte capacity.
+    pub skipped: u64
+}
+
+@derive(Copy, Eq)
+priv enum State {
+    Admitted
+    Queued
+    /// Not in the pool, but a snapshot holds it.
+    Gone
+}
+
+priv struct Entry {
+    id: txwire.TxId
+    wire: Vec<u8>
+    payload_at: u64
+    effects: Effects
+    cost: Cost
+    ticket: u64
+    state: State
+    returned: bool
+    /// The snapshots that hold it.
+    pins: u64
+}
+
+// The hashes and references come from peers, so the maps use a keyed hash.
+@derive(Copy, Eq)
+priv struct Hash32 {
+    bytes: [u8; 32]
+}
+
+@derive(Copy, Eq)
+priv struct OutKey {
+    id: [u8; 32]
+    index: u16
+}
+
+impl std.SipHash for Hash32 {
+    @inline fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { key.hash13(x.bytes) }
+}
+
+impl std.SipHash for OutKey {
+    @inline fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        key.hash13(x.id) ^ key.hash13_le(x.index.to_u64(), 2)
+    }
+}
+
+/// The pool. The pending transactions of [[Pool.base]] are in validation order; after a change of the
+/// ledger they wait in a queue until the validator has answered each one.
+pub struct Pool {
+    priv base: Base
+    priv limits: Cost
+    priv entries: std.SlotMap<Entry>
+    /// The validated ones, oldest first; their tickets grow along the list.
+    priv order: Vec<std.SlotMap.Key<Entry>>
+    /// Those to validate again, the next one last.
+    priv queue: Vec<std.SlotMap.Key<Entry>>
+    /// Every one of `order` and `queue`, by hash.
+    priv ids: std.SecureMap<Hash32, std.SlotMap.Key<Entry>>
+    /// The outputs that the validated ones consume.
+    priv spent: std.SecureMap<OutKey, ()>
+    priv used: Cost
+    priv tickets: u64
+    priv changes: u64
+    priv restarts: u64
+    /// The state before the running validation: snapshots show it until the validation ends, as the
+    /// reference does. Present only while the queue is not empty.
+    priv before: Option<Snapshot>
+}
+
+/// An empty pool. `seed` keys the hash of the internal maps: give random bytes.
+pub fn Pool.new(base: Base, capacity: Cost, seed: [u8; 16]) -> Pool {
+    Pool {
+        base,
+        limits: capacity,
+        entries: std.SlotMap.new(),
+        order: [],
+        queue: [],
+        ids: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)),
+        spent: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)),
+        used: NOTHING,
+        tickets: 0,
+        changes: 0,
+        restarts: 0,
+        before: .None,
+    }
+}
+
+pub fn Pool.base(pool: Pool) -> Base { pool.base }
+
+pub fn Pool.capacity(pool: Pool) -> Cost { pool.limits }
+
+/// The sum of the measures of the validated transactions.
+pub fn Pool.used(pool: Pool) -> Cost { pool.used }
+
+/// The number of validated transactions.
+pub fn Pool.len(pool: Pool) -> u64 { pool.order.len() }
+
+/// The number of transactions that wait to be validated again.
+pub fn Pool.backlog(pool: Pool) -> u64 { pool.queue.len() }
+
+/// The number of transactions whose bytes are in memory: the validated and waiting ones, and those that
+/// only snapshots still hold.
+pub fn Pool.stored(pool: Pool) -> u64 { pool.entries.len() }
+
+pub fn Pool.revision(pool: Pool) -> Revision { Revision { number: pool.changes } }
+
+/// Grows when validation starts again from the base: then the validated transactions are empty, and
+/// the validator drops what it derived from them (the pending certificates, for example).
+pub fn Pool.generation(pool: Pool) -> u64 { pool.restarts }
+
+/// What the validated transactions do to `input`. The validator resolves inputs, reference inputs and
+/// collateral with this before it asks the ledger.
+pub fn Pool.resolve(pool: Pool, input: transaction.Input) -> Resolution from { pool } {
+    if pool.spent.contains(OutKey { id: input.id, index: input.index }) { return .Unavailable }
+    let .Some(key) = pool.ids.get_cloned(Hash32 { bytes: input.id }) else { return .Ledger }
+    let .Some(entry) = pool.entries.get_view(key) else { return .Ledger }
+    if entry.state != .Admitted { return .Ledger }
+    for output in entry.effects.creates {
+        if output.index == input.index { return .Pending { output: entry.wire.view_of()[output.span.start..output.span.end] } }
+    }
+    .Unavailable
+}
+
+/// Whether the validated transactions have `id`. As in the reference (`compareCardanoGenTxId`), an id is
+/// its hash: the era and the Byron kind do not count here and in the other lookups.
+pub fn Pool.contains(pool: Pool, id: txwire.TxId) -> bool {
+    let .Some(entry) = entry_of(pool, id) else { return false }
+    entry.state == .Admitted
+}
+
+/// Whether the pool has `id`, validated or waiting. TxSubmission2 need not request it.
+pub fn Pool.knows(pool: Pool, id: txwire.TxId) -> bool { entry_of(pool, id) is .Some(_) }
+
+/// A validated transaction, byte for byte as it was admitted.
+pub fn Pool.get(pool: Pool, id: txwire.TxId) -> Option<txwire.Tx> from { pool } {
+    let .Some(entry) = entry_of(pool, id) else { return .None }
+    if entry.state != .Admitted { return .None }
+    .Some(entry_tx(entry))
+}
+
+priv fn entry_of(pool: Pool, id: txwire.TxId) -> Option<view Entry> from { pool } {
+    let .Some(key) = pool.ids.get_cloned(Hash32 { bytes: id.hash }) else { return .None }
+    pool.entries.get_view(key)
+}
+
+priv fn entry_tx(entry: Entry) -> txwire.Tx from { entry } {
+    let wire: [u8] = entry.wire.view_of()
+    txwire.Tx { era: entry.id.era, wire, payload: wire[entry.payload_at..] }
+}
+
+/// Adds a new transaction that the validator found valid against the current state, and returns its
+/// ticket. `revision` is the one that the validator read; `tx` as [[txwire.Tx.parse]] gives it.
+pub fn Pool.admit(
+    mut pool: Pool, revision: Revision, id: txwire.TxId, tx: txwire.Tx, move effects: Effects, cost: Cost,
+) -> u64 fails { Refused } {
+    if revision != pool.revision() { fail .Stale }
+    if !pool.queue.is_empty() { fail .Busy }
+    assert id.era == tx.era
+    let hash = Hash32 { bytes: id.hash }
+    if pool.ids.contains(hash) { fail .Duplicate }
+    if refusal(pool, effects) is .Some(refused) { fail refused }
+    if exceeds(cost, pool.limits) { fail .TooLarge }
+    if !fits(pool.used, cost, pool.limits) { fail .Full }
+    let key = pool.entries.insert(Entry {
+        id,
+        wire: tx.wire.to_vec(),
+        payload_at: tx.wire.len() - tx.payload.len(),
+        effects,
+        cost,
+        ticket: 0,
+        state: .Queued,
+        returned: false,
+        pins: 0,
+    })
+    pool.ids.insert(hash, key)
+    append(mut pool, key)
+}
+
+/// Whether a new transaction of this measure has room now: the check that the reference makes before
+/// it validates.
+pub fn Pool.has_room(pool: Pool, cost: Cost) -> bool { fits(pool.used, cost, pool.limits) }
+
+// The timing bounds and the conflicts of a transaction that would be the last of the list.
+priv fn refusal(pool: Pool, effects: Effects) -> Option<Refused> {
+    if !effects.valid_at(pool.base.slot) { return .Some(.OutsideValidity) }
+    for input in effects.spends {
+        if pool.resolve(input) is .Unavailable { return .Some(.Conflict(input)) }
+    }
+    for input in effects.reads {
+        if pool.resolve(input) is .Unavailable { return .Some(.Conflict(input)) }
+    }
+    .None
+}
+
+// Puts a validated entry at the end of the list. It keeps its ticket where that is still the highest,
+// as in the reference; else, after a returned transaction, it gets a new one.
+priv fn append(mut pool: Pool, key: std.SlotMap.Key<Entry>) -> u64 {
+    let top: u64 = if pool.order.is_empty() { 0 } else { ticket_of(pool, pool.order[pool.order.len() - 1]) }
+    let at = index_of(pool, key)
+    let ticket = pool.entries.values_view()[at].ticket
+    if ticket <= top {
+        pool.tickets += 1
+        ticket = pool.tickets
+    }
+    pool.used = plus(pool.used, pool.entries.values_view()[at].cost)
+    for i in 0..pool.entries.values_view()[at].effects.spends.len() {
+        let input = pool.entries.values_view()[at].effects.spends[i]
+        pool.spent.insert(OutKey { id: input.id, index: input.index }, ())
+    }
+    let values = pool.entries.values_mut()
+    values[at].ticket = ticket
+    values[at].state = .Admitted
+    values[at].returned = false
+    pool.order.push(key)
+    pool.changes += 1
+    ticket
+}
+
+// `key` names an entry that the pool holds.
+priv fn index_of(pool: Pool, key: std.SlotMap.Key<Entry>) -> u64 {
+    let .Some(i) = pool.entries.index_of(key) else { assert false; return 0 }
+    i
+}
+
+priv fn ticket_of(pool: Pool, key: std.SlotMap.Key<Entry>) -> u64 { pool.entries.values_view()[index_of(pool, key)].ticket }
+
+/// The next transaction to validate again, against [[Pool.resolve]] and [[Pool.base]]. Answer it with
+/// [[Pool.keep]], [[Pool.accept]] or [[Pool.discard]].
+pub fn Pool.queued(pool: Pool) -> Option<Queued> from { pool } {
+    if pool.queue.is_empty() { return .None }
+    let .Some(entry) = pool.entries.get_view(pool.queue[pool.queue.len() - 1]) else { return .None }
+    .Some(Queued {
+        id: entry.id, tx: entry_tx(entry), returned: entry.returned, phase2_valid: entry.effects.phase2_valid,
+    })
+}
+
+/// The validator checked the queued transaction again, and it is still valid: every input and
+/// reference resolves ([[Pool.resolve]], then the ledger of the base) and the other rules hold. Its
+/// effects and measure stay. It returns the ticket. Unless the refusal is `Stale` or `Unvalidated`, a
+/// refused one leaves the pool: apply what else it changes to the pending state only on success.
+pub fn Pool.keep(mut pool: Pool, revision: Revision) -> u64 fails { Refused } {
+    let key = head(pool, revision)?
+    if pool.entries.values_view()[index_of(pool, key)].returned { fail .Unvalidated }
+    revalidate(mut pool, key)?
+}
+
+/// As [[Pool.keep]], with new effects and a new measure, which a returned one needs. It returns the
+/// ticket. Unless the refusal is `Stale`, a refused one leaves the pool.
+pub fn Pool.accept(mut pool: Pool, revision: Revision, move effects: Effects, cost: Cost) -> u64 fails { Refused } {
+    let key = head(pool, revision)?
+    let at = index_of(pool, key)
+    let values = pool.entries.values_mut()
+    values[at].effects = effects
+    values[at].cost = cost
+    revalidate(mut pool, key)?
+}
+
+/// The queued transaction is not valid on the new state.
+pub fn Pool.discard(mut pool: Pool, revision: Revision) fails { Refused } {
+    let key = head(pool, revision)?
+    pool.queue.truncate(pool.queue.len() - 1)
+    forget(mut pool, key)
+    pool.changes += 1
+    settle(mut pool)
+}
+
+priv fn head(pool: Pool, revision: Revision) -> std.SlotMap.Key<Entry> fails { Refused } {
+    if revision != pool.revision() || pool.queue.is_empty() { fail .Stale }
+    pool.queue[pool.queue.len() - 1]
+}
+
+// Moves the head of the queue to the end of the list, or drops it. Only a returned transaction is
+// new to the pool, so only it has to fit the capacity.
+priv fn revalidate(mut pool: Pool, key: std.SlotMap.Key<Entry>) -> u64 fails { Refused } {
+    pool.queue.truncate(pool.queue.len() - 1)
+    let i = index_of(pool, key)
+    let refused: Option<Refused> = match refusal(pool, pool.entries.values_view()[i].effects) {
+        .Some(reason) => .Some(reason),
+        .None if !pool.entries.values_view()[i].returned => .None,
+        .None if exceeds(pool.entries.values_view()[i].cost, pool.limits) => .Some(.TooLarge),
+        .None if !fits(pool.used, pool.entries.values_view()[i].cost, pool.limits) => .Some(.Full),
+        .None => .None,
+    }
+    if refused is .Some(reason) {
+        forget(mut pool, key)
+        pool.changes += 1
+        settle(mut pool)
+        fail reason
+    }
+    let ticket = append(mut pool, key)
+    settle(mut pool)
+    ticket
+}
+
+// Ends a validation: from now on snapshots show the new state.
+priv fn settle(mut pool: Pool) {
+    if !pool.queue.is_empty() { return }
+    if std.mem.replace(mut pool.before, .None) is .Some(old) { pool.release(move old) }
+}
+
+// Takes an entry out of the pool. Its bytes stay while a snapshot holds them.
+priv fn forget(mut pool: Pool, key: std.SlotMap.Key<Entry>) {
+    let i = index_of(pool, key)
+    let _ = pool.ids.remove(Hash32 { bytes: pool.entries.values_view()[i].id.hash })
+    if pool.entries.values_view()[i].pins == 0 {
+        let _ = pool.entries.remove(key)
+    } else {
+        let values = pool.entries.values_mut()
+        values[i].state = .Gone
+    }
+}
+
+/// Moves to a new ledger state. `removed` are the transactions that the new blocks hold, or that the
+/// operator withdraws; `returned` those of the blocks that the chain lost, oldest first.
+///
+/// Where the base or the set of transactions changes, every pending transaction waits in the queue:
+/// first the returned ones, then the others in their order. A new `capacity` alone changes nothing
+/// else. The queue keeps the order of an interrupted validation. Answer all of it before the next
+/// admission; [[Pool.acquire]] shows the state before the change until then. The reference returns no
+/// transaction of a lost block to its mempool: give no `returned` to do the same.
+pub fn Pool.rebase(
+    mut pool: Pool, base: Base, capacity: Cost, removed: [txwire.TxId], returned: [txwire.Received],
+) -> Rebased {
+    let report = Rebased { queued: 0, removed: 0, expired: 0, skipped: 0 }
+    if pool.before is .None { pool.before = .Some(pool.acquire()) }
+    // By hash: at an era boundary a block can hold a pending transaction under the next era.
+    for id in removed {
+        let .Some(key) = pool.ids.get_cloned(Hash32 { bytes: id.hash }) else { continue }
+        forget(mut pool, key)
+        report.removed += 1
+    }
+    let work: Vec<std.SlotMap.Key<Entry>> = []
+    let size: u64 = 0
+    for received in returned {
+        let hash = Hash32 { bytes: received.id.hash }
+        let length = received.tx.wire.len()
+        if pool.ids.contains(hash) || !room(size, length, capacity.bytes) {
+            report.skipped += 1
+            continue
+        }
+        size += length
+        let key = pool.entries.insert(Entry {
+            id: received.id,
+            wire: received.tx.wire.to_vec(),
+            payload_at: length - received.tx.payload.len(),
+            effects: Effects {
+                spends: [], reads: [], creates: [], valid_from: .None, expires_at: .None, phase2_valid: true,
+            },
+            cost: NOTHING,
+            ticket: 0,
+            state: .Queued,
+            returned: true,
+            pins: 0,
+        })
+        pool.ids.insert(hash, key)
+        work.push(key)
+    }
+    let moved = base != pool.base
+    pool.base = base
+    pool.limits = capacity
+    if !moved && report.removed == 0 && work.is_empty() {
+        report.queued = pool.queue.len()
+        settle(mut pool)
+        return report
+    }
+    // The returned ones, then the list, then what still waited.
+    for key in pool.order { work.push(key) }
+    for i in 0..pool.queue.len() { work.push(pool.queue[pool.queue.len() - 1 - i]) }
+    pool.order.clear()
+    pool.queue.clear()
+    pool.spent.clear()
+    pool.used = NOTHING
+    for i in 0..work.len() {
+        let key = work[work.len() - 1 - i]
+        // A removed one is no longer in the pool.
+        let .Some(at) = pool.entries.index_of(key) else { continue }
+        if pool.entries.values_view()[at].state == .Gone { continue }
+        if !pool.entries.values_view()[at].returned && !pool.entries.values_view()[at].effects.valid_at(base.slot) {
+            forget(mut pool, key)
+            report.expired += 1
+            continue
+        }
+        let values = pool.entries.values_mut()
+        values[at].state = .Queued
+        pool.queue.push(key)
+    }
+    pool.changes += 1
+    pool.restarts += 1
+    report.queued = pool.queue.len()
+    settle(mut pool)
+    report
+}

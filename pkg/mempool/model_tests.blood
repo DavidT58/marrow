@@ -1,0 +1,461 @@
+// A model of the reference mempool over invented unspent outputs: one list, each transaction valid on
+// top of the chain and of the ones before it, as `implAddTx` and `revalidateTxsFor` of
+// ouroboros-consensus 88ae3dbc203891130b77247d9efd0f5606da1533 build it. A new ledger state moves the
+// list into a queue that is validated one by one, in order. Random runs of admissions, duplicates,
+// blocks, rollbacks, fork switches, capacity changes and interrupted validations must give the same
+// list, tickets, measures and outputs in the model and in the pool, whose validator here sees only
+// [[Pool.resolve]] and the chain. Snapshots must show the last list that was complete.
+namespace mempool
+
+@derive(Copy)
+priv struct Rng {
+    state: u64
+}
+
+priv fn Rng.below(mut rng: Rng, n: u64) -> u64 {
+    rng.state ^= rng.state << 13
+    rng.state ^= rng.state >> 7
+    rng.state ^= rng.state << 17
+    rng.state % n
+}
+
+priv struct Item {
+    hash: [u8; 32]
+    spends: Vec<transaction.Input>
+    reads: Vec<transaction.Input>
+    outputs: u64
+    until: Option<u64>
+    cost: Cost
+    sample: Sample
+}
+
+// Ticket 0 marks a returned transaction that was never admitted.
+@derive(Copy)
+priv struct Held {
+    item: u64
+    ticket: u64
+}
+
+priv struct Block {
+    ledger: Vec<transaction.Input>
+    slot: u64
+    items: Vec<u64>
+}
+
+// What a snapshot shows: the last state whose queue was empty.
+priv struct Complete {
+    items: Vec<u64>
+    tickets: Vec<u64>
+    slot: u64
+    capacity: Cost
+    used: Cost
+}
+
+priv struct Model {
+    ledger: Vec<transaction.Input>
+    slot: u64
+    capacity: Cost
+    items: Vec<Item>
+    pending: Vec<Held>
+    queue: Vec<Held>
+    tickets: u64
+    complete: Complete
+}
+
+priv fn publish(mut model: Model) {
+    if !model.queue.is_empty() { return }
+    let items: Vec<u64> = []
+    let tickets: Vec<u64> = []
+    for held_tx in model.pending {
+        items.push(held_tx.item)
+        tickets.push(held_tx.ticket)
+    }
+    model.complete = Complete { items, tickets, slot: model.slot, capacity: model.capacity, used: model_used(model) }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Outcome {
+    Admitted(u64)
+    Full
+    Duplicate
+    Rejected
+    Busy
+}
+
+priv fn item_hash(serial: u64) -> [u8; 32] {
+    let hash: [u8; 32] = [0; 32]
+    for i in 0..8u64 { hash[i] = (serial >> (8 * i)).to_u8() }
+    hash[31] = 0xab
+    hash
+}
+
+priv fn serial_of(hash: [u8; 32]) -> u64 {
+    let serial: u64 = 0
+    for i in 0..8u64 { serial |= hash[i].to_u64() << (8 * i) }
+    serial
+}
+
+// The reference rule: every input and reference is unspent and the slot is before the end.
+priv fn apply(mut unspent: Vec<transaction.Input>, item: Item, slot: u64) -> bool {
+    for input in item.spends { if !unspent.contains(input) { return false } }
+    for input in item.reads { if !unspent.contains(input) { return false } }
+    if item.until is .Some(end) && slot >= end { return false }
+    unspent.retain { input => !item.spends.contains(input) }
+    for index in 0..item.outputs { unspent.push(transaction.Input { id: item.hash, index: index.to_u16() }) }
+    true
+}
+
+priv fn unspent_after(model: Model) -> Vec<transaction.Input> {
+    let unspent = model.ledger.clone()
+    for held_tx in model.pending { assert apply(mut unspent, model.items[held_tx.item], model.slot) }
+    unspent
+}
+
+priv fn model_used(model: Model) -> Cost {
+    let total = NOTHING
+    for held_tx in model.pending { total = plus(total, model.items[held_tx.item].cost) }
+    total
+}
+
+priv fn in_list(list: Vec<Held>, item: u64) -> bool {
+    for held_tx in list { if held_tx.item == item { return true } }
+    false
+}
+
+priv fn holds(model: Model, item: u64) -> bool { in_list(model.pending, item) || in_list(model.queue, item) }
+
+priv fn model_admit(mut model: Model, item: u64) -> Outcome {
+    if !fits(model_used(model), model.items[item].cost, model.capacity) { return .Full }
+    if holds(model, item) { return .Duplicate }
+    let unspent = unspent_after(model)
+    if !apply(mut unspent, model.items[item], model.slot) { return .Rejected }
+    if !model.queue.is_empty() { return .Busy }
+    model.tickets += 1
+    model.pending.push(Held { item, ticket: model.tickets })
+    .Admitted(model.tickets)
+}
+
+// Queues the returned ones, then the list, then what still waited, on a new ledger state.
+priv fn model_rebase(
+    mut model: Model, move ledger: Vec<transaction.Input>, slot: u64, removed: Vec<u64>, returned: Vec<u64>,
+) {
+    let changed = slot != model.slot || removed.len() > 0
+    model.pending.retain { held_tx => !removed.contains(held_tx.item) }
+    model.queue.retain { held_tx => !removed.contains(held_tx.item) }
+    let work: Vec<Held> = []
+    let size: u64 = 0
+    for item in returned {
+        let length = model.items[item].sample.wire.len()
+        if holds(model, item) || in_list(work, item) || size + length > model.capacity.bytes { continue }
+        size += length
+        work.push(Held { item, ticket: 0 })
+    }
+    if !changed && work.is_empty() { return }
+    for held_tx in model.pending { work.push(Held { item: held_tx.item, ticket: held_tx.ticket }) }
+    for held_tx in model.queue { work.push(Held { item: held_tx.item, ticket: held_tx.ticket }) }
+    model.ledger = ledger
+    model.slot = slot
+    model.pending = []
+    model.queue = []
+    for held_tx in work {
+        let expired = if model.items[held_tx.item].until is .Some(end) { slot >= end } else { false }
+        if held_tx.ticket != 0 && expired { continue }
+        model.queue.push(Held { item: held_tx.item, ticket: held_tx.ticket })
+    }
+}
+
+// Validates the next queued one.
+priv fn model_step(mut model: Model) {
+    let item = model.queue[0].item
+    let ticket = model.queue[0].ticket
+    model.queue.drop_front(1)
+    if ticket == 0 && !fits(model_used(model), model.items[item].cost, model.capacity) { return }
+    let unspent = unspent_after(model)
+    if !apply(mut unspent, model.items[item], model.slot) { return }
+    let top: u64 = if model.pending.is_empty() { 0 } else { model.pending[model.pending.len() - 1].ticket }
+    if ticket <= top {
+        model.tickets += 1
+        ticket = model.tickets
+    }
+    model.pending.push(Held { item, ticket })
+}
+
+// What a node's validator does: every input resolves against the pool, then against the chain.
+priv fn valid(pool: Pool, ledger: Vec<transaction.Input>, effects: Effects) -> bool {
+    for input in effects.spends {
+        match pool.resolve(input) {
+            .Ledger => if !ledger.contains(input) { return false },
+            .Pending { .. } => {},
+            .Unavailable => return false,
+        }
+    }
+    for input in effects.reads {
+        match pool.resolve(input) {
+            .Ledger => if !ledger.contains(input) { return false },
+            .Pending { .. } => {},
+            .Unavailable => return false,
+        }
+    }
+    effects.valid_at(pool.base().slot)
+}
+
+priv fn pool_admit(mut pool: Pool, model: Model, item: u64) -> Outcome fails { cbor.Error } {
+    let cost = model.items[item].cost
+    let tx = txwire.Tx.parse(model.items[item].sample.wire.view_of())?
+    let id = model.items[item].sample.id
+    if !pool.has_room(cost) { return .Full }
+    if pool.knows(id) { return .Duplicate }
+    let effects = Effects.from_tx(tx, true)?
+    if !valid(pool, model.ledger, effects) { return .Rejected }
+    let revision = pool.revision()
+    match try pool.admit(revision, id, tx, effects, cost) {
+        .Ok(ticket) => .Admitted(ticket),
+        .Err(reason) => {
+            assert reason == .Busy
+            .Busy
+        },
+    }
+}
+
+// Answers the next queued transaction in the pool.
+priv fn pool_step(mut pool: Pool, model: Model) fails { cbor.Error } {
+    let .Some(next) = pool.queued() else { assert false; return }
+    let item = serial_of(next.id.hash)
+    let returned = next.returned
+    let effects = Effects.from_tx(next.tx, true)?
+    let revision = pool.revision()
+    if !valid(pool, model.ledger, effects) {
+        assert (try pool.discard(revision)) is .Ok(_)
+        return
+    }
+    let result = if returned {
+        try pool.accept(revision, effects, model.items[item].cost)
+    } else {
+        try pool.keep(revision)
+    }
+    // Only a returned one has to find room again.
+    if result is .Err(reason) { assert returned && (reason == .Full || reason == .TooLarge) }
+}
+
+priv fn outputs_agree(pool: Pool, model: Model) {
+    let unspent = unspent_after(model)
+    let known = model.ledger.clone()
+    for item in model.items {
+        for index in 0..item.outputs { known.push(transaction.Input { id: item.hash, index: index.to_u16() }) }
+        for input in item.spends { known.push(input) }
+    }
+    for input in known {
+        let there = match pool.resolve(input) {
+            .Ledger => model.ledger.contains(input),
+            .Pending { .. } => true,
+            .Unavailable => false,
+        }
+        assert there == unspent.contains(input)
+    }
+}
+
+priv fn lists_agree(pool: Pool, model: Model) {
+    let listed_in_pool = pool.since(0, 10_000)
+    assert listed_in_pool.len() == model.pending.len() && pool.len() == model.pending.len()
+    for i in 0..listed_in_pool.len() {
+        assert serial_of(listed_in_pool[i].id.hash) == model.pending[i].item
+        assert listed_in_pool[i].ticket == model.pending[i].ticket
+    }
+    assert pool.used() == model_used(model)
+    assert pool.backlog() == model.queue.len()
+    for i in 0..model.items.len() { assert pool.knows(model.items[i].sample.id) == holds(model, i) }
+}
+
+// Mostly an unspent output, the recent ones more often; sometimes any output, spent or never made.
+priv fn pick(mut rng: Rng, model: Model, unspent: Vec<transaction.Input>) -> transaction.Input {
+    if rng.below(8) != 0 && !unspent.is_empty() {
+        return unspent[unspent.len() - 1 - rng.below(std.num.min(unspent.len(), 8))]
+    }
+    if model.items.is_empty() || rng.below(4) == 0 { return input(LEDGER, rng.below(16).to_u16()) }
+    let item = model.items.len() - 1 - rng.below(std.num.min(model.items.len(), 6))
+    transaction.Input { id: model.items[item].hash, index: rng.below(model.items[item].outputs).to_u16() }
+}
+
+priv fn generate(mut rng: Rng, mut model: Model, unspent: Vec<transaction.Input>) -> u64 {
+    let item = model.items.len()
+    let hash = item_hash(item)
+    let spends: Vec<transaction.Input> = [pick(mut rng, model, unspent)]
+    if rng.below(3) == 0 {
+        let other = pick(mut rng, model, unspent)
+        if !spends.contains(other) { spends.push(other) }
+    }
+    let reads: Vec<transaction.Input> = []
+    if rng.below(3) == 0 {
+        let other = pick(mut rng, model, unspent)
+        if !spends.contains(other) { reads.push(other) }
+    }
+    let outputs = 1 + rng.below(3)
+    let until: Option<u64> = if rng.below(5) == 0 { .Some(model.slot + 1 + rng.below(4)) } else { .None }
+    let cost = Cost {
+        bytes: 50 + rng.below(150), ex_memory: rng.below(20), ex_steps: rng.below(2000),
+        ref_script_bytes: rng.below(6), validation_micros: 1 + rng.below(3),
+    }
+    let body = sample_of(hash, Shape { spends: spends.clone(), refs: reads.clone(), outputs, until })
+    model.items.push(Item { hash, spends, reads, outputs, until, cost, sample: body })
+    item
+}
+
+priv fn capacity_of(mut rng: Rng) -> Cost {
+    Cost {
+        bytes: 700 + rng.below(1_500), ex_memory: 60 + rng.below(100), ex_steps: 6_000 + rng.below(8_000),
+        ref_script_bytes: 20 + rng.below(30), validation_micros: 8 + rng.below(20),
+    }
+}
+
+// A block on `ledger` at `slot`: pending transactions that fit it, and sometimes ones that the pool
+// never saw, which then compete with the pending ones.
+priv fn make_block(mut rng: Rng, mut model: Model, mut ledger: Vec<transaction.Input>, slot: u64) -> Vec<u64> {
+    let included: Vec<u64> = []
+    let waiting: Vec<u64> = []
+    for held_tx in model.pending { waiting.push(held_tx.item) }
+    for item in waiting {
+        if rng.below(2) == 0 { continue }
+        if apply(mut ledger, model.items[item], slot) { included.push(item) }
+    }
+    for _ in 0..rng.below(3) {
+        let unspent = ledger.clone()
+        let foreign = generate(mut rng, mut model, unspent)
+        if apply(mut ledger, model.items[foreign], slot) { included.push(foreign) }
+    }
+    included
+}
+
+priv fn ids_of(model: Model, items: Vec<u64>) -> Vec<txwire.TxId> {
+    let ids: Vec<txwire.TxId> = []
+    for item in items { ids.push(model.items[item].sample.id) }
+    ids
+}
+
+// Rolls back up to three blocks and, half of the time, adds a new block of the other fork.
+priv fn switch_fork(mut rng: Rng, mut pool: Pool, mut model: Model, mut chain: Vec<Block>) fails { cbor.Error } {
+    let depth = 1 + rng.below(std.num.min(chain.len(), 3))
+    let at = chain.len() - depth
+    let ledger = chain[at].ledger.clone()
+    let slot = chain[at].slot
+    let lost: Vec<u64> = []
+    for i in at..chain.len() {
+        for item in chain[i].items { lost.push(item) }
+    }
+    chain.truncate(at)
+    let gained: Vec<u64> = []
+    if rng.below(2) == 0 {
+        let next_ledger = ledger.clone()
+        gained = make_block(mut rng, mut model, mut next_ledger, slot + 1)
+        chain.push(Block { ledger, slot, items: gained.clone() })
+        ledger = next_ledger
+        slot += 1
+    }
+    let returned: Vec<txwire.Received> = []
+    let lost_only: Vec<u64> = []
+    for item in lost {
+        if gained.contains(item) { continue }
+        lost_only.push(item)
+        let tx = txwire.Tx.parse(model.items[item].sample.wire.view_of())?
+        returned.push(txwire.Received { id: model.items[item].sample.id, tx })
+    }
+    let removed = ids_of(model, gained)
+    let _ = pool.rebase(base(slot), model.capacity, removed, returned)
+    model_rebase(mut model, move ledger, slot, gained, lost_only)
+}
+
+priv fn run(seed: u64, steps: u64) fails { cbor.Error } {
+    let rng = Rng { state: 0x9e37_79b9_7f4a_7c15 ^ (seed + 1) }
+    let ledger: Vec<transaction.Input> = []
+    for i in 0..16u64 { ledger.push(input(LEDGER, i.to_u16())) }
+    let capacity = capacity_of(mut rng)
+    let complete = Complete { items: [], tickets: [], slot: 100, capacity, used: NOTHING }
+    let model = Model { ledger, slot: 100, capacity, items: [], pending: [], queue: [], tickets: 0, complete }
+    let pool = empty_pool(capacity)
+    let chain: Vec<Block> = []
+    let held_snapshot: Option<Snapshot> = .None
+    let expected = model.complete.clone()
+    for _ in 0..steps {
+        match rng.below(16) {
+            0 | 1 | 2 | 3 | 4 | 5 => {
+                let unspent = unspent_after(model)
+                let item = generate(mut rng, mut model, unspent)
+                let wanted = model_admit(mut model, item)
+                assert pool_admit(mut pool, model, item)? == wanted
+            },
+            6 => if !model.items.is_empty() {
+                let item = if !model.pending.is_empty() && rng.below(2) == 0 {
+                    model.pending[rng.below(model.pending.len())].item
+                } else {
+                    rng.below(model.items.len())
+                }
+                let wanted = model_admit(mut model, item)
+                assert pool_admit(mut pool, model, item)? == wanted
+            },
+            7 | 8 => {
+                let slot = model.slot + 1 + rng.below(2)
+                let next_ledger = model.ledger.clone()
+                let included = make_block(mut rng, mut model, mut next_ledger, slot)
+                chain.push(Block { ledger: model.ledger.clone(), slot: model.slot, items: included.clone() })
+                let removed = ids_of(model, included)
+                let _ = pool.rebase(base(slot), model.capacity, removed, [])
+                model_rebase(mut model, move next_ledger, slot, included, [])
+            },
+            9 => if !chain.is_empty() { switch_fork(mut rng, mut pool, mut model, mut chain)? },
+            10 => {
+                model.capacity = capacity_of(mut rng)
+                let _ = pool.rebase(pool.base(), model.capacity, [], [])
+            },
+            11 | 12 | 13 => {
+                // Answer part of the queue, so that later changes meet an unfinished validation.
+                if !model.queue.is_empty() {
+                    for _ in 0..1 + rng.below(model.queue.len()) {
+                        pool_step(mut pool, model)?
+                        model_step(mut model)
+                        lists_agree(pool, model)
+                    }
+                }
+            },
+            14 => {
+                while !model.queue.is_empty() {
+                    pool_step(mut pool, model)?
+                    model_step(mut model)
+                }
+            },
+            _ => match move held_snapshot {
+                .None => {
+                    let snapshot = pool.acquire()
+                    expected = model.complete.clone()
+                    assert snapshot.slot == expected.slot && snapshot.capacity == expected.capacity
+                    assert snapshot.used == expected.used && snapshot.count() == expected.items.len()
+                    held_snapshot = .Some(snapshot)
+                },
+                .Some(snapshot) => {
+                    let remaining = snapshot
+                    let same_list = expected.tickets == model.complete.tickets && expected.slot == model.complete.slot
+                    assert pool.unchanged(remaining) == same_list
+                    for item in expected.items {
+                        assert remaining.has(model.items[item].sample.id)
+                        let .Some(tx) = pool.next_tx(mut remaining) else { assert false; break }
+                        assert same(tx.wire, model.items[item].sample.wire)
+                    }
+                    assert pool.next_tx(mut remaining) is .None
+                    pool.release(remaining)
+                    held_snapshot = .None
+                },
+            },
+        }
+        publish(mut model)
+        lists_agree(pool, model)
+        outputs_agree(pool, model)
+    }
+    while !model.queue.is_empty() {
+        pool_step(mut pool, model)?
+        model_step(mut model)
+    }
+    if (std.mem.replace(mut held_snapshot, .None)) is .Some(snapshot) { pool.release(snapshot) }
+    assert pool.stored() == pool.len()
+}
+
+test "random runs give the list of the reference model" {
+    for seed in 0..40u64 { run(seed, 300)? }
+}

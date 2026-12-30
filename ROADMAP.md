@@ -61,9 +61,11 @@ Marrow replayed each prefix from genesis. At the same slot and block hash, the [
 | Prime mainnet | 3,794 | 81,950,340 | Babbage | 3,040,313 | 5,201 |
 | Prime testnet | 3,821 | 82,533,577 | Babbage | 3,060,563 | 54,243 |
 | Cardano preprod | 3,187 | 68,839,186 | Conway | 2,622,666 | 1,491,713 |
-| Cardano mainnet | 209 | 4,514,380 | Shelley | 4,491,765 | 728,763 |
+| Cardano mainnet | 1,069 | 23,090,396 | Mary | 5,407,975 | 1,415,268 |
 
 These are fixed points, not today's heads. The control for both Vector histories was 10.5.3. The Prime control was 10.1.4. Cardano used 11.2.4 and [pinned block archives](tools/reference/prefixes.json). Its control used `db-analyser` to validate the original blocks, not a downloaded ledger snapshot.
+
+The Cardano mainnet comparison also matched at the Shelley and Allegra points. The Mary run processed 4,659,531 transactions. The [transition checks](tools/transitions) compare the state at the end of the first chunk in each era. They record changes that share a boundary.
 
 The preprod run included 2,253,170 script executions and 1,903 transactions that took the collateral path. The Vector mainnet run included 128,749 script executions. A correct output set alone does not prove the cost of each execution or all refusal rules.
 
@@ -84,15 +86,27 @@ Each stock downstream reached the expected hash with only Marrow as its peer. Th
 
 The checks include expected error replies, not only successful reads. They do not cover every query in every era. The Cardano prefixes use a process-local historical clock for Marrow. The test delays the last historical `AwaitReply` to the stock reader until outstanding bodies arrive. The relay has one trusted root and no peer sharing in this test. This is not a live Genesis bootstrap test.
 
-In a separate [Genesis check](tests/bootstrap.py) on preprod, Marrow and 11.2.4 had no trusted local roots. With only four reachable ledger peers, both stopped at block 2,159. When more peers became available, both reached block 8,685. The endpoints used one stock source. This tests the peer threshold, not independent sources of stake.
+The [Genesis check](tests/bootstrap.py) used preprod and 11.2.4 without trusted local roots. With a minimum of 3, 5 or 6 ledger peers, both nodes stopped at block 2,159 when one peer was missing. Both resumed when the missing peer became available. The endpoints used one stock source. This tests the peer threshold, not independent sources of stake.
 
 The [closed cluster](tools/cluster/cluster.py) uses two or three independent stock producers. A private payment sent only to Marrow reached a producer and entered a block. The relay switched branches at the rollback limit and retained its branch one block beyond that limit. It rejected a changed body and selected the valid alternative with no new header. Separate runs tested loss of every upstream, delayed bodies and stalled readers.
 
 The [arrival test](tools/arrivals/arrivals.py) releases two blocks from the same slot in eight orders. This includes a header that arrives during a disk write. The relay and its reader selected the same block as the stock control. The [transaction test](tools/txexercise/run.py) also checks expiry, conflicting and dependent payments, a full pool, held monitor snapshots and resubmission after a fork.
 
+The [Byron check](tests/byron.py) sent four original historical payments through two Marrow relays to a stock node in the isolated lab. The [pool check](tools/txexercise/run.py) uses a separate private network. The Dingo limit counts the submitted bytes and the outputs that the pool retains. The monitor reports the ledger measure. A payment can fit the second limit and wait at the first.
+
 The [restart checks](tests/relay_restart.py) cover interrupted writes, restart from a partial log, client reads across stops and signals during recovery. They model loss of data without a completed sync. They do not simulate a disk that fails to preserve a completed sync.
 
 The [sync benchmark](tools/sync/bench.py) measures the time to a durable, readable and fetchable tip. Neither a single run nor a local history replay qualifies for the [performance gate](#performance-gates).
+
+One two-host check used 197,696 Vector testnet blocks through slot 755,998. The source ran 10.4.1. The receiver started from an empty directory for each run. Each node reached the same hash, served a block and recovered after a forced stop.
+
+| Receiver | Median time to ready | Range, three runs |
+| --- | ---: | ---: |
+| `cardano-node` 10.4.1 | 225.45 s | 222.75–231.91 s |
+| Dingo 0.103.3 | 317.64 s | 309.24–319.55 s |
+| Marrow | 37.36 s | 36.98–37.56 s |
+
+This prefix contains only 17 transactions and ends in Babbage. The nodes do not expose the same internal validation counters. This result does not establish full-chain speed or release eligibility.
 
 ## First work queue
 

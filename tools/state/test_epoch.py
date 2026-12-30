@@ -269,6 +269,22 @@ class Checks(unittest.TestCase):
         self.assertIn("check stake-address-info: 3 of 3 accounts", report)
         self.assertIn("check reward update: pots and rewards balance (4 paid)", report)
 
+    def test_signed_fees_still_have_to_balance(self):
+        found = answers()
+        state = found["ledger"]["stateBefore"]
+        state["esLState"]["utxoState"]["fees"] = -5
+        state["esSnapshots"]["feeSS"] = -5
+        state["esAccountState"]["treasury"] += 13
+        document, _ = epoch.project(found)
+        self.assertEqual((document["pots"]["fees"], document["pots"]["feeSnapshot"]), (-5, -5))
+        self.assertIn("check supply: 1000 lovelace in all pots", self.check(found))
+        state["esLState"]["utxoState"]["fees"] -= 1
+        with self.assertRaises(utxo.Bad):
+            self.check(found)
+        state["esLState"]["utxoState"]["fees"] = -(2**63) - 1
+        with self.assertRaises(utxo.Bad):
+            epoch.project(found)
+
     def test_reports_the_account_cross_check_that_old_cli_refuses(self):
         report = self.check(answers(), refusal=OptionalQueries.MISMATCH)
         self.assertIn("check stake-address-info: unavailable in this era", report)

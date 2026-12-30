@@ -516,9 +516,10 @@ def project(answers, detail=False):
 
     pots = {"reserves": amount(account_state["reserves"]),
             "treasury": amount(account_state["treasury"]),
-            "fees": amount(utxo_state["fees"]),
+            # A late first block can leave a signed balance until the next update.
+            "fees": signed(utxo_state["fees"]),
             "deposits": amount(utxo_state["deposited"]),
-            "feeSnapshot": amount(snapshots["feeSS"]),
+            "feeSnapshot": signed(snapshots["feeSS"]),
             "rewards": sum(account["reward"] for account in registered.values()),
             "utxo": sum(row[3] for row in outputs)}
     if "donation" in utxo_state:

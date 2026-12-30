@@ -707,12 +707,19 @@ def replay_signals(lab, db):
     run.line(r'validating \d+ stored blocks')
     started = time.monotonic()
     assert run.listening() == total
+    recovery = run.log.read_text()
+    if 'against local checkpoint' in recovery:
+        resumed = re.search(r'recovered from local checkpoint at height (\d+); replayed (\d+) blocks', recovery)
+        assert resumed and sum(map(int, resumed.groups())) == total, recovery[-400:]
+        print(f'{lab.name}: {resumed.group(0)}', flush=True)
     replay = time.monotonic() - started
     run.stop(signal.SIGINT)
     bound = max(0.3, 0.4 * replay)  # a stop that waits for the replay takes 0.8 of it
     for sig, options in ((signal.SIGTERM, []), (signal.SIGINT, ['--validate-db'])):
         run = Relay(lab, db, *options)
         run.line(r'validating \d+ stored blocks')
+        if options:
+            assert 'stored blocks from genesis' in run.log.read_text()
         time.sleep(replay / 5)
         seconds = run.stop(sig, bound)
         assert 'relay listening' not in run.log.read_text(), 'listened after the stop'

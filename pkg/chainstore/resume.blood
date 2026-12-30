@@ -1,0 +1,175 @@
+namespace chainstore
+
+// This cache is local to one validated store. A checkpoint can be written
+// at a volatile tip, but is never *read* until its block is immutable. The
+// ordinary ledger replay reconstructs the complete rollback window above it.
+// A process can stop between writes without exposing an incomplete record.
+priv const INTERVAL: u64 = 32_768
+priv const CHECK_BYTES: u64 = 8_388_608
+
+/// The digest before each change lets a switch discard exactly the replaced suffix.
+priv struct Journal {
+    change: ledger.Change
+    before: [u8; 32]
+}
+
+/// Given the original bytes, bind not just the header point but also every
+/// body, the block number and the ordering of boundary and regular blocks.
+priv fn extend(before: [u8; 32], tip: wire.Tip, raw: [u8]) -> [u8; 32] needs { headers.Native } fails { Error } {
+    let .At { slot, hash } = tip.point else { fail .Diverged { reason: "a stored block cannot be origin" } }
+    let body = digest(raw)?
+    let row: [u8; 112] = [0; 112]
+    for i in 0..32u64 {
+        row[i] = before[i]
+        row[32 + i] = hash[i]
+        row[64 + i] = body[i]
+    }
+    std.bytes.store_u64_be_slice(mut row, 96, slot)
+    std.bytes.store_u64_be_slice(mut row, 104, tip.number)
+    digest(row)?
+}
+
+priv fn digest(data: [u8]) -> [u8; 32] needs { headers.Native } fails { Error } {
+    let hash: [u8; 32] = [0; 32]
+    headers.blake2b(data, mut hash) catch { headers.NativeFault { call, code } => fail Error.Native { call, code } }
+    hash
+}
+
+/// One per validated writer. The immutable importer observes each original
+/// block too, even when checking an already committed prefix.
+pub struct Recorder {
+    priv prefix: [u8; 32] = [0; 32]
+    priv next: u64 = INTERVAL
+    priv writing: Option<store.CheckpointWrite> = .None
+}
+
+pub fn Recorder.new() -> Recorder { Recorder {} }
+
+pub fn Recorder.observe(mut s: Recorder, tip: wire.Tip, raw: [u8]) needs { headers.Native } fails { Error } {
+    s.prefix = extend(s.prefix, tip, raw)?
+}
+
+priv fn keep(mut h: History, move change: ledger.Change, raw: [u8]) needs { headers.Native } fails { Error } {
+    let head = change.block.header
+    let point = wire.Point.At { slot: head.slot, hash: change.hash }
+    let before = h.recorder.prefix
+    h.recorder.observe(wire.Tip { point, number: head.number }, raw)?
+    h.journals.push_back(Journal { change, before })
+}
+
+/// Capture only a committed ledger, with no prospective transaction overlay.
+/// Reduce the frequency of large writes on chains with millions of outputs.
+pub fn Recorder.capture(mut s: Recorder, db: store.Store, state: ledger.State)
+    needs { headers.Native, store.Native } fails { Error } {
+    if state.height < s.next || s.writing.is_some() { return }
+    if state.height != db.height() || state.point() != db.tip() { fail .StaleTip }
+    let distance = std.num.max(INTERVAL, std.num.min(262_144u64, state.coins.len() / 8))
+    s.next = state.height.saturating_add(distance)
+    if !(db.checkpoint_due() catch { error => fail Error.Store { error } }) { return }
+    let w = checkpoint.Writer.new(state.coins.len().saturating_mul(128))
+    w.fixed([0; 32])
+    w.fixed(s.prefix)
+    state.save_resume(mut w) catch { error => fail Error.Ledger { error } }
+    let data = w.finish()
+    if data.len() > store.MAX_CHECKPOINT_BYTES { return }
+    let check = digest(data.view_of()[32..])?
+    for i in 0..32u64 { data[i] = check[i] }
+    let pending = db.begin_checkpoint(state.height, state.point(), move data) catch { error => fail Error.Store { error } }
+    s.writing = .Some(move pending)
+}
+
+/// Write one chunk. Returns true when the writer has more work.
+pub fn Recorder.write_part(mut s: Recorder, mut db: store.Store) -> bool needs { store.Native } fails { Error } {
+    let .Some(pending) = s.writing.take() else { return false }
+    let done = pending.advance(mut db) catch { error => fail Error.Store { error } }
+    if !done { s.writing = .Some(move pending) }
+    !done
+}
+
+pub fn History.write_part(mut h: History, mut db: store.Store) -> bool needs { store.Native } fails { Error } {
+    if h.unusable { fail .Unusable }
+    h.recorder.write_part(mut db)?
+}
+
+// Read the original history in bounded turns before interpreting any saved
+// ledger bytes. A missing block or a changed mapping fails recovery even if
+// it is older than the rollback window. The ledger and sockets remain private.
+priv struct Restore {
+    target: u64
+    tip: wire.Tip
+    input: Option<store.CheckpointRead>
+    checked: u64 = 0
+    record: Vec<u8> = []
+    at: u64 = 0
+    outputs: Option<ledger.Loading> = .None
+}
+
+/// Normal startup only. Explicit validation and archive replay always start
+/// with genesis and run every ledger rule again.
+pub fn Recovery.use_local(mut r: Recovery, db: store.Store) needs { store.Native } fails { Error } {
+    if r.history.base > 0 || !r.history.journals.is_empty() || r.restore.is_some() { fail .Unusable }
+    let found = db.latest_checkpoint() catch { error => fail Error.Store { error } }
+    if move found is .Some(reader) {
+        let target = reader.height
+        if target == 0 || target > db.immutable_height() { fail .Corrupt { height: target, reason: "mutable checkpoint" } }
+        r.restore = .Some(Restore { target, tip: reader.tip, input: .Some(move reader) })
+    }
+}
+
+pub fn Recovery.checked(r: Recovery) -> u64 {
+    if r.restore is .Some(load) { load.checked } else { r.history.base + r.history.journals.len() }
+}
+
+pub fn Recovery.checkpoint_height(r: Recovery) -> u64 {
+    if r.restore is .Some(load) { load.target } else { 0 }
+}
+
+priv fn bad_record(height: u64, reason: str) -> Error { .Corrupt { height, reason: reason.clone() } }
+
+priv fn restore_page(mut load: Restore, db: store.Store, mut state: ledger.State, mut h: History) -> bool
+    needs { store.Native, headers.Native } fails { Error } {
+    let height = load.target
+    if load.checked < height {
+        let until = std.num.min(height, load.checked.saturating_add(2048))
+        let bytes: u64 = 0
+        while load.checked < until && bytes < CHECK_BYTES {
+            let at = load.checked + 1
+            let raw = db.block_at(at) catch { error => fail Error.Store { error } }
+            let .Some(block) = move raw else { fail bad_record(at, "missing checkpoint block") }
+            let tip = db.tip_at_height(at) catch { error => fail Error.Store { error } }
+            h.recorder.observe(tip, block.view_of())?
+            bytes += block.len()
+            load.checked = at
+        }
+        return false
+    }
+    if load.input.take() is .Some(input) {
+        let done = input.advance(db) catch { error => fail Error.Store { error } }
+        if !done { load.input = .Some(move input); return false }
+        let data = input.finish() catch { error => fail Error.Store { error } }
+        if data.len() < 64 || !std.bytes.eq(data.view_of()[..32], digest(data.view_of()[32..])?) {
+            fail bad_record(height, "checkpoint checksum differs")
+        }
+        if !std.bytes.eq(data.view_of()[32..64], h.recorder.prefix) {
+            fail bad_record(height, "checkpoint block prefix differs")
+        }
+        load.record = move data
+        load.at = 64
+        return false
+    }
+    let r = checkpoint.Reader.new(load.record.view_of()[load.at..])
+    let done = try {
+        let outputs = if load.outputs.take() is .Some(loading) { loading } else { state.begin_resume(mut r)? }
+        let end = outputs.advance(mut state, mut r)?
+        if end { r.end()? } else { load.outputs = .Some(outputs) }
+        end
+    } catch { _ => fail bad_record(height, "invalid ledger checkpoint") }
+    load.at = load.record.len() - r.remaining()
+    if !done { return false }
+    if state.height != height || state.point() != load.tip { fail bad_record(height, "checkpoint names another block") }
+    h.base = height
+    h.base_point = load.tip.point
+    h.base_number = load.tip.number
+    h.recorder.next = height.saturating_add(INTERVAL)
+    true
+}

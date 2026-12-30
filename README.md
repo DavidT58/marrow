@@ -40,7 +40,9 @@ node=.build/bin/marrow
 
 The second example uses the Vector testnet profile. `serve` uses Dingo launch settings. It does not run Dingo. A request for a producer or an unavailable API stops the launch.
 
-Marrow checks the stored blocks from genesis on restart. Health checks can run before the ledger is ready. Peer and node socket listeners open only after the ledger and its query records agree. `SIGHUP` reloads the topology. `SIGINT` and `SIGTERM` stop the relay.
+Marrow saves local checkpoints after it validates and commits blocks. On restart it checks the original block bytes and points against the last immutable checkpoint, then replays the rest. Without a checkpoint it starts from genesis. Use `run --validate-db` for a full replay. Do not import a checkpoint from another node.
+
+Health checks can run before the ledger is ready. Peer and node socket listeners open only after the ledger and its query records agree. `SIGHUP` reloads the topology. `SIGINT` and `SIGTERM` stop the relay.
 
 ## Follow and replay
 

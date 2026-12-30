@@ -238,12 +238,12 @@ def ogmios_plans(ogmios, values):
     else:
         yield plan("has-transaction", "hasTransaction", [], ("tx_hash",), "websocket")
     yield plan("mempool", "acquireMempool",
-               [{"request": rpc("acquireMempool")}, {"request": rpc("nextTransaction")},
+               [{"request": rpc("acquireMempool")}, {"request": rpc("nextTransaction", {})},
                 {"request": rpc("nextTransaction", {"fields": "all"})}, *has,
                 {"request": rpc("sizeOfMempool")}, {"request": rpc("releaseMempool")}],
                transport="websocket")
     yield plan("mempool-not-acquired", "nextTransaction",
-               [{"request": rpc("nextTransaction"),
+               [{"request": rpc("nextTransaction", {}),
                  "expect": {"outcome": "error", "code": 4000}}], transport="websocket")
 
 

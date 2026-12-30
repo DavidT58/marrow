@@ -475,7 +475,8 @@ def request(method, identifier, params=None):
 
 
 def result_of(label, reply, method, identifier):
-    need('result' in reply, f'{label}: {text(reply)[:600]}')
+    if 'result' not in reply:
+        raise AssertionError(f'{label}: {text(reply)[:600]}')
     expect(f'{label}: envelope', [reply.get('jsonrpc'), reply.get('method'), reply.get('id')],
            ['2.0', method, identifier])
     return reply['result']
@@ -732,12 +733,15 @@ class Run:
 
     def ogmios_mempool(self):
         with Session() as session:
-            session.error('nextTransaction', 4000)
+            session.error('nextTransaction', -32600)
+            session.error('nextTransaction', 4000, {})
             held = session.result('acquireMempool')
             need(held.get('acquired') == 'mempool' and held.get('slot', -1) >= self.tip.slot, f'acquireMempool {held}')
             size = session.result('sizeOfMempool')
             expect('empty mempool', [size['currentSize'], size['transactions']], [{'bytes': 0}, {'count': 0}])
-            expect('nextTransaction', session.result('nextTransaction'), {'transaction': None})
+            error = session.error('nextTransaction', -32600)
+            expect('missing params', error['message'], 'Invalid request: field "params" not found.')
+            expect('nextTransaction', session.result('nextTransaction', {}), {'transaction': None})
             expect('hasTransaction', session.result('hasTransaction', {'id': UNKNOWN}), False)
             expect('releaseMempool', session.result('releaseMempool'), {'released': 'mempool'})
             session.error('sizeOfMempool', 4000)

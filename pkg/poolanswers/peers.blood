@@ -1,0 +1,192 @@
+// GetLedgerPeerSnapshot: the pools of the distribution that elects the leaders which have a usable
+// relay, the largest first. All ledger peers: each with its share of the active stake. Big ledger
+// peers: the first ones until their share of these pools' stake passes 90%
+// (`accumulateBigLedgerStake` of ouroboros-network f4bf3dd066553e48695800a4df0c5b0870060400). The
+// relays of a pool are its current ones, then its pending ones (`queryStakePoolRelays` of
+// cardano-ledger). Node 10 has the big ledger peers only, and writes the tip slot; node 11 also
+// writes its block hash and the network magic.
+namespace poolanswers
+
+priv struct Peer {
+    id: [u8; 28]
+    stake: u64
+    /// The list of access points, as cardano-binary writes it.
+    relays: Vec<u8>
+}
+
+priv fn write_peers(
+    index: Index, tip: wire.Point, big: bool, current_form: bool, mut out: cbor.Encoder,
+) fails { Error } {
+    let .Some(snapshot) = index.snapshot else { fail .Ledger { reason: "no snapshots" } }
+    let peers: Vec<Peer> = []
+    let listed_stake: u64 = 0
+    for pool in snapshot.pools {
+        if pool.leader is .Some(entry) {
+            let (stake, _) = entry
+            let found = try std.slice.binary_search_by(index.pools.view_of()) { record => std.bytes.cmp(record.id, pool.id) }
+            let .Ok(at) = found else { continue }
+            let list = cbor.Encoder.new()
+            list.begin_array()
+            let count = put_access_points(index.pools[at].params.view_of(), mut list)?
+            if index.pools[at].future is .Some(params) { count += put_access_points(params.view_of(), mut list)? }
+            if count == 0 { continue }
+            list.end_indef()
+            listed_stake = sum(listed_stake, stake)?
+            peers.push(Peer { id: pool.id, stake, relays: list.finish() })
+        }
+    }
+    peers.sort_by { a, b => {
+        let order = std.Ord.cmp(b.stake, a.stake)
+        if order == .Equal { std.bytes.cmp(a.id, b.id) } else { order }
+    } }
+    // Big ledger peers share the stake of the pools with a relay; all of them, the active stake.
+    let whole = std.num.max(if big { listed_stake } else { snapshot.leader_total }, 1)
+    // A big ledger peer is listed while the ones before it hold at most 90% of that stake.
+    let limit = if big { whole / 10 * 9 + whole % 10 * 9 / 10 } else { std.u64.MAX }
+    out.array(2)
+    if current_form {
+        out.u64(if big { 2 } else { 3 })
+        out.array(3)
+        match tip {
+            .Origin => {
+                out.array(1)
+                out.u64(0)
+            },
+            .At { slot, hash } => {
+                out.array(3)
+                out.u64(1)
+                out.u64(slot)
+                out.bytes(hash)
+            },
+        }
+        out.u64(index.format.magic.to_u64())
+    } else {
+        out.u64(1)
+        out.array(2)
+        match tip {
+            .Origin => {
+                out.array(1)
+                out.u64(0)
+            },
+            .At { slot, .. } => {
+                out.array(2)
+                out.u64(1)
+                out.u64(slot)
+            },
+        }
+    }
+    out.begin_array()
+    let held: u64 = 0
+    for peer in peers {
+        if held > limit { break }
+        held = sum(held, peer.stake)?
+        if big {
+            out.array(if current_form { 3 } else { 2 })
+            put_fraction(held, whole, mut out)
+            if !current_form { out.array(2) }
+        } else {
+            out.array(2)
+        }
+        put_fraction(peer.stake, whole, mut out)
+        out.raw(peer.relays.view_of())
+    }
+    out.end_indef()
+}
+
+// A `Rational` of cardano-binary, which has no tag.
+priv fn put_fraction(numerator: u64, denominator: u64, mut out: cbor.Encoder) {
+    let common = gcd(numerator, denominator)
+    out.array(2)
+    out.u64(numerator / common)
+    out.u64(denominator / common)
+}
+
+// Writes the `LedgerRelayAccessPoint` of each relay of the pool parameters that has one, and
+// returns how many: an address needs its port, and a name without a port is an SRV record.
+priv fn put_access_points(params: [u8], mut out: cbor.Encoder) -> u64 fails { Error } {
+    try {
+        let d = cbor.Decoder.standard(params)?
+        if d.array(params)? != .Some(9) { fail .Corrupt { reason: "a bad pool record" } }
+        for _ in 0..7u64 { d.skip(params)? }
+        let relays = d.array(params)?
+        let written: u64 = 0
+        loop (i: u64 = 0) {
+            if relays is .Some(n) && i == n || relays is .None && d.peek_kind(params)? is .Break { break }
+            written += put_access_point(mut d, params, mut out)?
+            continue(i + 1)
+        }
+        written
+    } catch {
+        cbor.Error { .. } => fail .Corrupt { reason: "a bad pool record" },
+        e => fail e,
+    }
+}
+
+priv fn put_access_point(mut d: cbor.Decoder, data: [u8], mut out: cbor.Encoder) -> u64 fails { cbor.Error, Error } {
+    let _ = d.array(data)?
+    let tag = d.u64(data)?
+    if tag == 2 {
+        out.array(2)
+        out.u64(3)
+        out.bytes(d.str_slice(data)?)
+        return 1
+    }
+    let port = read_optional_port(mut d, data)?
+    if tag == 1 {
+        let name = d.str_slice(data)?
+        if port is .Some(number) {
+            out.array(3)
+            out.u64(0)
+            out.u64(number)
+        } else {
+            out.array(2)
+            out.u64(3)
+        }
+        out.bytes(name)
+        return 1
+    }
+    let ipv4 = read_optional_bytes(mut d, data)?
+    let ipv6 = read_optional_bytes(mut d, data)?
+    let .Some(number) = port else { return 0 }
+    if ipv4 is .Some(octets) {
+        // Four octets in network order.
+        out.array(3)
+        out.u64(1)
+        out.u64(number)
+        out.begin_array()
+        for octet in octets { out.u64(octet.to_u64()) }
+        out.end_indef()
+        return 1
+    }
+    let .Some(address6) = ipv6 else { return 0 }
+    if address6.len() != 16 { fail .Corrupt { reason: "a bad relay address" } }
+    // Four 32-bit words, each little-endian, are eight 16-bit groups.
+    out.array(3)
+    out.u64(2)
+    out.u64(number)
+    out.begin_array()
+    for word in 0..4u64 {
+        let at = word * 4
+        for high in [at + 2, at] {
+            out.u64(address6[high + 1].to_u64() * 256 + address6[high].to_u64())
+        }
+    }
+    out.end_indef()
+    1
+}
+
+priv fn read_optional_port(mut d: cbor.Decoder, data: [u8]) -> Option<u64> fails { cbor.Error } {
+    if d.peek_kind(data)? is .Null {
+        d.null(data)?
+        return .None
+    }
+    .Some(d.u64(data)?)
+}
+
+priv fn read_optional_bytes(mut d: cbor.Decoder, data: [u8]) -> Option<Vec<u8>> fails { cbor.Error } {
+    if d.peek_kind(data)? is .Null {
+        d.null(data)?
+        return .None
+    }
+    .Some(d.bytes(data)?)
+}

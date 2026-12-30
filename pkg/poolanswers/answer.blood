@@ -1,0 +1,458 @@
+// The queries, read from the index at a pinned height or from the ledger at the origin. Their forms
+// follow ouroboros-consensus 358305b09f8fa1a85f076b20a51b4af03e827071 (cardano-node 10.1.4) and
+// 8e3afe103e49c0b1ba66ce0ece5a24dc87e34e26 (cardano-node 10.5.3, which adds the big ledger peers
+// at local version 19) up to local version 20, and 88ae3dbc203891130b77247d9efd0f5606da1533 with
+// cardano-ledger 8af7a3a915a28ddfb091948dadc90b5609376a07 (cardano-node 11.2.4) from 21.
+namespace poolanswers
+
+/// From this local version on the queries and results have the forms of node 11.
+priv const LEDGER_FORM: u16 = 21
+/// The first local version of node 10 with the big ledger peers.
+priv const NODE_10_PEERS: u16 = 19
+// Entries that one scan of the store reads, and the most that one query reads.
+priv const PAGE: u64 = 512
+priv const MAX_SCANNED: u64 = 4_194_304
+
+// The query tags of the block queries.
+priv const STAKE_DISTRIBUTION: u64 = 5
+priv const STAKE_POOLS: u64 = 16
+priv const POOL_PARAMS: u64 = 17
+priv const POOL_STATE: u64 = 19
+priv const STAKE_SNAPSHOTS: u64 = 20
+priv const POOL_DISTRIBUTION: u64 = 21
+priv const LEDGER_PEERS: u64 = 34
+priv const POOL_DISTRIBUTION_2: u64 = 36
+priv const STAKE_DISTRIBUTION_2: u64 = 37
+
+priv enum Query {
+    /// GetStakeDistribution and GetStakeDistribution2: the current stake over the circulation.
+    Current
+    StakePools
+    Params { ids: Vec<[u8; 28]> }
+    State { ids: Option<Vec<[u8; 28]>> }
+    Snapshots { ids: Option<Vec<[u8; 28]>> }
+    /// GetPoolDistr: from the `set` snapshot.
+    SetDistribution { ids: Option<Vec<[u8; 28]>> }
+    /// GetPoolDistr2: from the distribution that elects the leaders.
+    LeaderDistribution { ids: Option<Vec<[u8; 28]>> }
+    /// GetLedgerPeerSnapshot, of the big ledger peers or of all.
+    Peers { big: bool }
+}
+
+// The records that a query reads.
+priv struct Index {
+    format: Format
+    pools: Vec<PoolRecord>
+    delegations: Vec<([u8; 28], u64)>
+    snapshot: Option<Snapshot>
+}
+
+/// Whether this package answers the block query `tag` in some local version.
+pub fn handles(tag: u64) -> bool {
+    tag == STAKE_DISTRIBUTION || tag == STAKE_POOLS || tag == POOL_PARAMS || tag == POOL_STATE
+        || tag == STAKE_SNAPSHOTS || tag == POOL_DISTRIBUTION || tag == POOL_DISTRIBUTION_2
+        || tag == STAKE_DISTRIBUTION_2 || tag == LEDGER_PEERS
+}
+
+/// Writes the result of `request`, whose `raw` is the era query, at the height that `pin` holds, in
+/// the form of the local version `version`: one item. On a failure `out` gets nothing. Height 0 has
+/// no records: use [[answer_genesis]] there.
+pub fn answer(
+    db: store.Store, pin: store.Pin, request: acquire.LedgerRequest, version: localquery.Version, mut out: cbor.Encoder,
+) needs { store.Native } fails { Error } {
+    let (tag, query) = read_query(request, version)?
+    let format = read_format(required(db, pin, [FORMAT_KEY])?.view_of())?
+    if format.era != request.era.index() { fail .Corrupt { reason: "the pool index holds another era" } }
+    let index = Index { format, pools: [], delegations: [], snapshot: .None }
+    match query {
+        .StakePools => load_pools(db, pin, mut index)?,
+        .Current => {
+            load_pools(db, pin, mut index)?
+            for entry in scan(db, pin, DELEGATION)? { index.delegations.push(read_delegation(entry.value.view_of())?) }
+        },
+        .Params { ids } => load_ids(db, pin, ids.view_of(), mut index)?,
+        .State { ids } => if ids is .Some(wanted) {
+            load_ids(db, pin, wanted.view_of(), mut index)?
+        } else {
+            load_pools(db, pin, mut index)?
+        },
+        .Snapshots { .. } | .SetDistribution { .. } | .LeaderDistribution { .. } => {
+            index.snapshot = .Some(read_snapshot(required(db, pin, [SNAPSHOTS])?.view_of())?)
+        },
+        .Peers { .. } => {
+            load_pools(db, pin, mut index)?
+            index.snapshot = .Some(read_snapshot(required(db, pin, [SNAPSHOTS])?.view_of())?)
+        },
+    }
+    write_result(tag, query, index, pin.tip().point, version, mut out)?
+}
+
+/// Writes the result of `request` at the origin, from `state`, a ledger that has applied no block.
+/// The store has no records there.
+pub fn answer_genesis(
+    state: ledger.State, request: acquire.LedgerRequest, version: localquery.Version, mut out: cbor.Encoder,
+) fails { Error } {
+    if state.height != 0 { fail .Ledger { reason: "the ledger is not at the origin" } }
+    answer_state(state, request, version, mut out)?
+}
+
+// The same result from the records that the state gives: the origin, and the tests of the index.
+priv fn answer_state(
+    state: ledger.State, request: acquire.LedgerRequest, version: localquery.Version, mut out: cbor.Encoder,
+) fails { Error } {
+    let (tag, query) = read_query(request, version)?
+    if state.time.current_era() != request.era.index() { fail .Ledger { reason: "the ledger is in another era" } }
+    let records = current(state)?
+    let format_record: Option<Format> = .None
+    let pools: Vec<PoolRecord> = []
+    let delegations: Vec<([u8; 28], u64)> = []
+    let snapshot: Option<Snapshot> = .None
+    for record in records {
+        let key = record.key.view_of()
+        let value = record.value.view_of()
+        if key[0] == FORMAT_KEY {
+            format_record = .Some(read_format(value)?)
+        } else if key[0] == SNAPSHOTS {
+            snapshot = .Some(read_snapshot(value)?)
+        } else if key[0] == POOL {
+            pools.push(read_pool(key, value)?)
+        } else {
+            delegations.push(read_delegation(value)?)
+        }
+    }
+    if query is .Params { ids } { keep(mut pools, ids.view_of()) }
+    if query is .State { ids } && ids is .Some(wanted) { keep(mut pools, wanted.view_of()) }
+    let .Some(format) = format_record else { fail .Ledger { reason: "no format record" } }
+    write_result(tag, query, Index { format, pools, delegations, snapshot }, state.point().point, version, mut out)?
+}
+
+priv fn keep(mut pools: Vec<PoolRecord>, ids: [[u8; 28]]) {
+    pools.retain { pool => has(ids, pool.id) }
+}
+
+// Whether the ascending `ids` hold `id`.
+priv fn has(ids: [[u8; 28]], id: [u8; 28]) -> bool {
+    let found = try std.slice.binary_search_by(ids) { item => std.bytes.cmp(item, id) }
+    found is .Ok(_)
+}
+
+// The tag and the arguments of the era query, in the forms that the version has.
+priv fn read_query(request: acquire.LedgerRequest, version: localquery.Version) -> (u64, Query) fails { Error } {
+    if request.era == .Byron { fail .Unsupported }
+    let raw = request.raw
+    let current_form = version.number() >= LEDGER_FORM
+    try {
+        let d = cbor.Decoder.standard(raw)?
+        let .Some(length) = d.array(raw)? else { fail .Query { reason: "not a query" } }
+        let tag = d.u64(raw)?
+        if !handles(tag) { fail .Unsupported }
+        // Node 11 replaced GetStakeDistribution and GetPoolDistr.
+        let legacy_only = tag == STAKE_DISTRIBUTION || tag == POOL_DISTRIBUTION
+        let current_only = tag == POOL_DISTRIBUTION_2 || tag == STAKE_DISTRIBUTION_2
+        if legacy_only && current_form || current_only && !current_form { fail .Unsupported }
+        let plain = tag == STAKE_DISTRIBUTION || tag == STAKE_POOLS || tag == STAKE_DISTRIBUTION_2
+            || tag == LEDGER_PEERS && !current_form
+        if tag == LEDGER_PEERS && version.number() < NODE_10_PEERS { fail .Unsupported }
+        if length != (if plain { 1 } else { 2 }) { fail .Query { reason: "the wrong number of arguments" } }
+        let query: Query = if tag == LEDGER_PEERS {
+            // Node 11 takes a kind: all ledger peers (0) or the big ones (1). Node 10 has the big ones.
+            let kind: u64 = if current_form { d.u64(raw)? } else { 1 }
+            if kind > 1 { fail .Query { reason: "not a kind of ledger peers" } }
+            .Peers { big: kind == 1 }
+        } else if tag == STAKE_POOLS {
+            .StakePools
+        } else if plain {
+            .Current
+        } else if tag == POOL_PARAMS {
+            .Params { ids: read_set(mut d, raw)? }
+        } else if tag == POOL_STATE {
+            .State { ids: read_maybe_set(mut d, raw)? }
+        } else if tag == STAKE_SNAPSHOTS {
+            .Snapshots { ids: read_maybe_set(mut d, raw)? }
+        } else if tag == POOL_DISTRIBUTION {
+            .SetDistribution { ids: read_maybe_set(mut d, raw)? }
+        } else {
+            .LeaderDistribution { ids: read_maybe_set(mut d, raw)? }
+        }
+        d.expect_end()?
+        (tag, query)
+    } catch {
+        cbor.Error { .. } => fail .Query { reason: "not a query" },
+        e => fail e,
+    }
+}
+
+// `Maybe` of cardano-binary: an array of no item or of one.
+priv fn read_maybe_set(mut d: cbor.Decoder, raw: [u8]) -> Option<Vec<[u8; 28]>> fails { cbor.Error, Error } {
+    match d.array(raw)? {
+        .Some(0) => .None,
+        .Some(1) => .Some(read_set(mut d, raw)?),
+        _ => fail .Query { reason: "not an optional set" },
+    }
+}
+
+// A `Set` of cardano-binary: tag 258 and a definite list in strictly ascending order.
+priv fn read_set(mut d: cbor.Decoder, raw: [u8]) -> Vec<[u8; 28]> fails { cbor.Error, Error } {
+    if d.peek_kind(raw)? != .Tag || d.tag(raw)? != SET_TAG { fail .Query { reason: "not a set" } }
+    let .Some(count) = d.array(raw)? else { fail .Query { reason: "not a set" } }
+    let ids: Vec<[u8; 28]> = []
+    for _ in 0..count {
+        let bytes = d.bytes_slice(raw)?
+        if bytes.len() != 28 { fail .Query { reason: "not a pool id" } }
+        let id: [u8; 28] = [0; 28]
+        for i in 0..28u64 { id[i] = bytes[i] }
+        if ids.len() > 0 && std.bytes.cmp(ids[ids.len() - 1], id) != .Less { fail .Query { reason: "an unordered set" } }
+        ids.push(id)
+    }
+    ids
+}
+
+priv fn load_pools(db: store.Store, pin: store.Pin, mut index: Index) needs { store.Native } fails { Error } {
+    for entry in scan(db, pin, POOL)? { index.pools.push(read_pool(entry.key.view_of(), entry.value.view_of())?) }
+}
+
+priv fn load_ids(
+    db: store.Store, pin: store.Pin, ids: [[u8; 28]], mut index: Index,
+) needs { store.Native } fails { Error } {
+    if ids.len() > MAX_SCANNED { fail .TooLarge }
+    for id in ids {
+        let key = pool_key(id)
+        if get(db, pin, key.view_of())? is .Some(value) {
+            index.pools.push(read_pool(key.view_of(), value.view_of())?)
+        }
+    }
+}
+
+// Every record whose key starts with `kind`, in key order.
+priv fn scan(db: store.Store, pin: store.Pin, kind: u8) -> Vec<store.Entry> needs { store.Native } fails { Error } {
+    let out: Vec<store.Entry> = []
+    let from: Vec<u8> = [kind]
+    loop {
+        let page = try { pin.scan(db, from.view_of(), PAGE)? } catch { e => fail .Store { error: e } }
+        let full = page.len() == PAGE
+        for entry in move page {
+            if entry.key.is_empty() || entry.key[0] != kind { return out }
+            if out.len() == MAX_SCANNED { fail .TooLarge }
+            out.push(entry)
+        }
+        if !full { return out }
+        from = out[out.len() - 1].key.clone()
+        from.push(0)
+    }
+}
+
+priv fn get(db: store.Store, pin: store.Pin, key: [u8]) -> Option<Vec<u8>> needs { store.Native } fails { Error } {
+    try { pin.get(db, key)? } catch { e => fail .Store { error: e } }
+}
+
+priv fn required(db: store.Store, pin: store.Pin, key: Vec<u8>) -> Vec<u8> needs { store.Native } fails { Error } {
+    let .Some(value) = get(db, pin, key.view_of())? else {
+        fail .Corrupt { reason: "a pool record is missing at the pinned height" }
+    }
+    value
+}
+
+priv fn write_result(
+    tag: u64, query: Query, move index: Index, tip: wire.Point, version: localquery.Version, mut out: cbor.Encoder,
+) fails { Error } {
+    let current_form = version.number() >= LEDGER_FORM
+    let era = index.format.era
+    let result = cbor.Encoder.new()
+    match query {
+        .StakePools => {
+            // cardano-binary writes a set with its tag and a definite length.
+            result.tag(SET_TAG)
+            result.array(index.pools.len())
+            for pool in index.pools { result.bytes(pool.id) }
+        },
+        .Params { .. } => write_params(index.pools.view_of(), mut result),
+        .State { .. } => write_state(index.pools.view_of(), current_form, mut result),
+        .Current => write_current(index, tag == STAKE_DISTRIBUTION_2, mut result)?,
+        .Snapshots { ids } => {
+            let .Some(snapshot) = index.snapshot else { fail .Ledger { reason: "no snapshots" } }
+            write_snapshots(snapshot, ids, current_form, index.format.major, mut result)
+        },
+        .SetDistribution { ids } => {
+            let .Some(snapshot) = index.snapshot else { fail .Ledger { reason: "no snapshots" } }
+            write_set_distribution(snapshot, ids, era, mut result)
+        },
+        .LeaderDistribution { ids } => {
+            let .Some(snapshot) = index.snapshot else { fail .Ledger { reason: "no snapshots" } }
+            write_leader_distribution(snapshot, ids, era, mut result)
+        },
+        .Peers { big } => write_peers(index, tip, big, current_form, mut result)?,
+    }
+    out.raw(result.view_of())
+}
+
+priv fn write_params(pools: [PoolRecord], mut out: cbor.Encoder) {
+    open_map(pools.len(), mut out)
+    for pool in pools {
+        out.bytes(pool.id)
+        out.raw(pool.params.view_of())
+    }
+    close(pools.len(), mut out)
+}
+
+// `QueryPoolStateResult`: the parameters, the pending ones, the retirements and the deposits. Node
+// 10 keeps the deposits apart and has none for the pools of the genesis.
+priv fn write_state(pools: [PoolRecord], current_form: bool, mut out: cbor.Encoder) {
+    let pending: u64 = 0
+    let retiring: u64 = 0
+    let paid: u64 = 0
+    for pool in pools {
+        if pool.future is .Some(_) { pending += 1 }
+        if pool.retiring is .Some(_) { retiring += 1 }
+        if current_form || !pool.genesis { paid += 1 }
+    }
+    out.array(4)
+    write_params(pools, mut out)
+    open_map(pending, mut out)
+    for pool in pools {
+        if pool.future is .Some(params) {
+            out.bytes(pool.id)
+            out.raw(params.view_of())
+        }
+    }
+    close(pending, mut out)
+    open_map(retiring, mut out)
+    for pool in pools {
+        if pool.retiring is .Some(epoch) {
+            out.bytes(pool.id)
+            out.u64(epoch)
+        }
+    }
+    close(retiring, mut out)
+    open_map(paid, mut out)
+    for pool in pools {
+        if !current_form && pool.genesis { continue }
+        out.bytes(pool.id)
+        out.u64(pool.deposit)
+    }
+    close(paid, mut out)
+}
+
+// The share of each pool with a delegator: its current stake over the circulation. Node 11 adds
+// the stake and the total of all delegated stake.
+priv fn write_current(move index: Index, with_stake: bool, mut out: cbor.Encoder) fails { Error } {
+    let Index { format, pools: records, delegations, .. } = move index
+    delegations.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    let total: u64 = 0
+    let pools: Vec<([u8; 28], u64)> = []
+    for (pool, stake) in delegations {
+        total = sum(total, stake)?
+        let n = pools.len()
+        if n > 0 && pools[n - 1].0 == pool { pools[n - 1].1 = sum(pools[n - 1].1, stake)? } else { pools.push((pool, stake)) }
+    }
+    // Delegations to a pool that is not registered give no entry.
+    let listed: Vec<([u8; 28], u64, [u8; 32])> = []
+    for (pool, stake) in pools {
+        let found = try std.slice.binary_search_by(records.view_of()) { record => std.bytes.cmp(record.id, pool) }
+        if found is .Ok(i) { listed.push((pool, stake, vrf_of(records[i].params.view_of())?)) }
+    }
+    if with_stake { out.array(2) }
+    open_map(listed.len(), mut out)
+    for (pool, stake, vrf) in listed {
+        out.bytes(pool)
+        out.array(if with_stake { 3 } else { 2 })
+        put_ratio(stake, format.circulation, format.era, mut out)
+        if with_stake { out.u64(stake) }
+        out.bytes(vrf)
+    }
+    close(listed.len(), mut out)
+    if with_stake { out.u64(std.num.max(total, 1)) }
+}
+
+priv fn vrf_of(params: [u8]) -> [u8; 32] fails { Error } {
+    try {
+        let d = cbor.Decoder.standard(params)?
+        let _ = d.array(params)?
+        let _ = d.bytes_slice(params)?
+        wire.digest(d.bytes_slice(params)?)?
+    } catch {
+        cbor.Error { .. } => fail .Corrupt { reason: "a bad pool record" },
+    }
+}
+
+// `StakeSnapshots`. Before protocol 11 every requested pool is listed; node 11 writes its ledger's
+// form, and from protocol 11 it lists only the pools with stake.
+priv fn write_snapshots(
+    snapshot: Snapshot, ids: Option<Vec<[u8; 28]>>, current_form: bool, major: u64, mut out: cbor.Encoder,
+) {
+    let listed: Vec<([u8; 28], u64, u64, u64)> = []
+    if ids is .Some(wanted) {
+        for id in wanted {
+            if find(snapshot.pools.view_of(), id) is .Some(i) {
+                let pool = snapshot.pools[i].clone()
+                listed.push((id, pool.mark, pool.set, pool.go))
+            } else {
+                listed.push((id, 0, 0, 0))
+            }
+        }
+    } else {
+        for pool in snapshot.pools { listed.push((pool.id, pool.mark, pool.set, pool.go)) }
+    }
+    if current_form && major >= 11 { listed.retain { entry => entry.1 > 0 || entry.2 > 0 || entry.3 > 0 } }
+    out.array(4)
+    if current_form { open_map(listed.len(), mut out) } else { out.map(listed.len()) }
+    for (id, mark, set, go) in listed {
+        out.bytes(id)
+        out.array(3)
+        out.u64(mark)
+        out.u64(set)
+        out.u64(go)
+    }
+    if current_form { close(listed.len(), mut out) }
+    // Node 11 keeps each total above zero.
+    for total in [snapshot.mark_total, snapshot.set_total, snapshot.go_total] {
+        out.u64(if current_form { std.num.max(total, 1) } else { total })
+    }
+}
+
+priv fn wanted(ids: Option<Vec<[u8; 28]>>, id: [u8; 28]) -> bool {
+    match ids {
+        .Some(set) => has(set.view_of(), id),
+        .None => true,
+    }
+}
+
+priv fn write_set_distribution(snapshot: Snapshot, ids: Option<Vec<[u8; 28]>>, era: u64, mut out: cbor.Encoder) {
+    let listed: Vec<([u8; 28], u64, [u8; 32])> = []
+    for pool in snapshot.pools {
+        if !wanted(ids, pool.id) { continue }
+        if pool.set_vrf is .Some(vrf) { listed.push((pool.id, pool.set, vrf)) }
+    }
+    open_map(listed.len(), mut out)
+    for (id, stake, vrf) in listed {
+        out.bytes(id)
+        out.array(2)
+        put_ratio(stake, std.num.max(snapshot.set_total, 1), era, mut out)
+        out.bytes(vrf)
+    }
+    close(listed.len(), mut out)
+}
+
+priv fn write_leader_distribution(snapshot: Snapshot, ids: Option<Vec<[u8; 28]>>, era: u64, mut out: cbor.Encoder) {
+    // Node 11 takes an empty set as every pool.
+    let all = ids is .Some(set) && set.is_empty()
+    let listed: Vec<([u8; 28], u64, [u8; 32])> = []
+    for pool in snapshot.pools {
+        if !all && !wanted(ids, pool.id) { continue }
+        if pool.leader is .Some(entry) {
+            let (stake, vrf) = entry
+            listed.push((pool.id, stake, vrf))
+        }
+    }
+    let total = std.num.max(snapshot.leader_total, 1)
+    out.array(2)
+    open_map(listed.len(), mut out)
+    for (id, stake, vrf) in listed {
+        out.bytes(id)
+        out.array(3)
+        put_ratio(stake, total, era, mut out)
+        out.u64(stake)
+        out.bytes(vrf)
+    }
+    close(listed.len(), mut out)
+    out.u64(total)
+}

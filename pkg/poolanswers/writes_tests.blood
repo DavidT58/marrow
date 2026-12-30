@@ -1,0 +1,176 @@
+// The index of real blocks from the genesis of the Prime testnet (fixtures/poolanswers, see
+// answer_tests.blood).
+namespace poolanswers
+
+priv fn prefix() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("fixtures/poolanswers/prime-testnet-prefix.blocks")?
+    let d = cbor.Decoder.standard(data)?
+    let chain: Vec<Vec<u8>> = []
+    while d.at() < data.len() {
+        let start = d.at()
+        d.skip(data)?
+        chain.push(data[start..d.at()].to_vec())
+    }
+    chain
+}
+
+priv fn prime() -> ledger.State
+    needs { std.sys.Fs, std.sys.Env, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, headers.NativeFault } {
+    let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let launch = genesis.load(manifest, "$cache/profiles/prime-testnet/configuration.yaml", .Some("prime-testnet"))?
+    ledger.start(launch, manifest.profiles[launch.profile], [9; 16])?
+}
+
+priv fn identity() -> store.Identity {
+    let digest: [u8; 32] = [0x50; 32]
+    store.Identity { network: "poolanswers/prime-testnet", magic: 3311, genesis: [digest], rollback_window: 8 }
+}
+
+priv fn stored(raw: [u8], change: ledger.Change, move changes: Vec<store.Write>) -> store.Block {
+    let header = change.block.header
+    store.Block {
+        slot: header.slot, number: header.number, hash: change.hash, parent: header.previous ?? [0; 32],
+        bytes: raw.to_vec(), writes: changes,
+    }
+}
+
+priv fn origin_answer(state: ledger.State, raw: [u8]) -> Vec<u8> fails { Error, localquery.Error } {
+    let request = acquire.LedgerRequest { era: .Babbage, query: .Other, raw }
+    let out = cbor.Encoder.new()
+    answer_genesis(state, request, localquery.Version.new(18)?, mut out)?
+    out.finish()
+}
+
+priv fn state_answers(state: ledger.State, queries: [Captured]) -> Vec<Vec<u8>> fails { Error, localquery.Error } {
+    let out: Vec<Vec<u8>> = []
+    for q in queries {
+        let request = acquire.LedgerRequest { era: .Babbage, query: .Other, raw: q.raw.view_of() }
+        let result = cbor.Encoder.new()
+        answer_state(state, request, localquery.Version.new(18)?, mut result)?
+        out.push(result.finish())
+    }
+    out
+}
+
+priv fn pinned_answers(mut db: store.Store, height: u64, queries: [Captured]) -> Vec<Vec<u8>>
+    needs { store.Native } fails { localquery.Error, store.Error, Error } {
+    let pin = db.pin(height)?
+    let out: Vec<Vec<u8>> = []
+    for q in queries {
+        let request = acquire.LedgerRequest { era: .Babbage, query: .Other, raw: q.raw.view_of() }
+        let result = cbor.Encoder.new()
+        answer(db, pin, request, localquery.Version.new(18)?, mut result)?
+        out.push(result.finish())
+    }
+    db.unpin(move pin)
+    out
+}
+
+priv fn mismatch(db: store.Store, state: ledger.State) -> bool needs { store.Native } {
+    let checked: Result<(), Error> = try verify(db, state)
+    match checked {
+        .Ok(_) => false,
+        .Err(error) => error is .Corrupt { .. },
+    }
+}
+
+test "at the origin the genesis pools have the parameters that the reference writes for them" {
+    provide { std.sys.Host, headers.Native } {
+        let state = prime()?
+        let first = std.enc.hex_decode_vec("a6500f8ee0c887495aaa339d7fc9820e098385b0dd608bbf8452917f")?
+        let second = std.enc.hex_decode_vec("d83c01cbdd3468741cb9bb7366a7d2088d20307d07dd6332fc8e0415")?
+        let all = named(captured("prime-testnet")?.view_of(), "17all")?
+        let d = cbor.Decoder.standard(all.view_of())?
+        let expected = cbor.Encoder.new()
+        expected.map(2)
+        let .Some(count) = d.map(all.view_of())? else { fail Error.Corrupt { reason: "no parameters" } }
+        for _ in 0..count {
+            let id = d.bytes_slice(all.view_of())?
+            let start = d.at()
+            d.skip(all.view_of())?
+            if std.bytes.eq(id, first.view_of()) || std.bytes.eq(id, second.view_of()) {
+                expected.bytes(id)
+                expected.raw(all[start..d.at()])
+            }
+        }
+        let raw = std.enc.hex_decode_vec(
+            "8211d9010282581ca6500f8ee0c887495aaa339d7fc9820e098385b0dd608bbf8452917f581cd83c01cbdd3468741cb9bb7366a7d2088d20307d07dd6332fc8e0415",
+        )?
+        assert origin_answer(state, raw.view_of())? == expected.finish()
+        // Node 10 lists the genesis pools, and no deposit for them.
+        let set = std.enc.hex_decode_vec(
+            "d9010282581ca6500f8ee0c887495aaa339d7fc9820e098385b0dd608bbf8452917f581cd83c01cbdd3468741cb9bb7366a7d2088d20307d07dd6332fc8e0415",
+        )?
+        assert origin_answer(state, std.enc.hex_decode_vec("8110")?.view_of())? == set
+        let no_deposits = origin_answer(state, std.enc.hex_decode_vec("821380")?.view_of())?
+        assert no_deposits[no_deposits.len() - 3..no_deposits.len()] == [0xa0, 0xa0, 0xa0]
+    }
+}
+
+test "the records of each height answer as the ledger of that height, across a rollback, and recovery checks them" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let chain = prefix()?
+        let queries = captured("prime-testnet")?
+        let state = prime()?
+        let dir = std.test.TempDir.with_prefix("poolanswers")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        verify(db, state)?
+        let expected: Vec<Vec<Vec<u8>>> = []
+        let changes: Vec<ledger.Change> = []
+        for raw in chain {
+            let change = state.apply(raw.view_of())?
+            let out: Vec<store.Write> = []
+            writes(state, change, mut out)?
+            let tip = db.tip().point
+            let _ = db.commit(tip, tip, [stored(raw.view_of(), change, move out)])?
+            changes.push(change)
+            expected.push(state_answers(state, queries.view_of())?)
+        }
+        verify(db, state)?
+        for height in 1..=chain.len() {
+            assert pinned_answers(mut db, height, queries.view_of())? == expected[height - 1]
+        }
+        let .Some(first) = db.point_at(1)? else {
+            assert false
+            return
+        }
+        let tip = db.tip().point
+        let _ = db.commit(tip, first, [])?
+        while changes.len() > 1 {
+            let change = changes.pop()?
+            state.revert(move change)?
+        }
+        verify(db, state)?
+        assert pinned_answers(mut db, 1, queries.view_of())? == expected[0]
+        // A record that the ledger does not have, and one that differs from it.
+        let next = chain[1].view_of()
+        let change = state.apply(next)?
+        let extra: Vec<store.Write> = []
+        writes(state, change, mut extra)?
+        extra.push(.Put { key: [POOL, 0xff], value: [0] })
+        let tip = db.tip().point
+        let _ = db.commit(tip, tip, [stored(next, change, move extra)])?
+        assert mismatch(db, state)
+        let pool = records_of(db)?
+        state.revert(move change)?
+        let tip = db.tip().point
+        let _ = db.commit(tip, first, [])?
+        verify(db, state)?
+        let change = state.apply(next)?
+        let damaged: Vec<store.Write> = [.Put { key: pool, value: [0] }]
+        let tip = db.tip().point
+        let _ = db.commit(tip, tip, [stored(next, change, move damaged)])?
+        assert mismatch(db, state)
+    }
+}
+
+// The key of the first pool record of the store.
+priv fn records_of(db: store.Store) -> Vec<u8> needs { store.Native } fails { store.Error, std.NotFound } {
+    let found = db.state_scan([POOL], 1)?
+    if found.is_empty() { fail std.NotFound {} }
+    found[0].key.clone()
+}

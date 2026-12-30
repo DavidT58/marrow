@@ -1,0 +1,737 @@
+namespace byronupdate
+
+// Public inputs:
+// - fixtures/byronupdate/vector-{mainnet,testnet}-updates.blocks: stored blocks of the public
+//   Vector chain databases, as stored, concatenated in chain order: the boundary block, every
+//   block that registers an update proposal or a vote, the blocks around each rule boundary
+//   (2k slots after confirmation, k blocks after candidacy, the first block of epoch 1) and the
+//   last Byron block. A replay of the complete Byron chains (62 195 and 42 991 stored blocks,
+//   each header verified) passes through the same states at these blocks.
+// - fixtures/blocks/vector-{mainnet,testnet}-shelley.block: the first block after Byron.
+// - fixtures/byronbody/pallas-byron5.block (Cardano mainnet) and pallas-byron8.block (preprod),
+//   real blocks from txpipe/pallas (see byronbody's tests).
+// - fixtures/byronupdate/golden-{proposal,vote}.cbor: cardano-ledger
+//   8af7a3a915a28ddfb091948dadc90b5609376a07 (Apache-2.0),
+//   eras/byron/ledger/impl/golden/cbor/update/{Proposal,Vote}, decoded from their hex dumps:
+//   `exampleProposal` and `exampleVote`. Their example keys are random bytes, not key pairs, so
+//   they test the encoding, not the signatures (the real blocks do that).
+// - fixtures/byronupdate/cardano-mainnet-byron-genesis-excerpt.json: byroncert's excerpt of the
+//   pinned Cardano mainnet genesis with its `blockVersionData` added.
+
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path)?
+}
+
+priv fn network(path: str) -> Genesis needs { std.sys.Fs, headers.Native } fails { std.sys.IoError, byroncert.GenesisError, headers.NativeFault } {
+    genesis(read(path)?.view_of())?
+}
+
+priv fn vector(name: str) -> Genesis needs { std.sys.Fs, headers.Native } fails { std.sys.IoError, byroncert.GenesisError, headers.NativeFault } {
+    network("fixtures/byroncert/vector-$name-byron-genesis.json")?
+}
+
+priv fn pallas(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    read("fixtures/byronbody/pallas-$name.block")?
+}
+
+/// The stored blocks that a fixture concatenates.
+priv fn stored_blocks(path: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = read(path)?
+    let d = decoder(data)?
+    let out: Vec<Vec<u8>> = []
+    while !d.is_empty() {
+        let start = d.at()
+        d.skip(data)?
+        let one: Vec<u8> = []
+        one.push_bytes(data[start..d.at()])
+        out.push(one)
+    }
+    out
+}
+
+/// The block number (difficulty) of a stored Byron block.
+priv fn number_of(block: [u8]) -> u64 fails { cbor.Error } {
+    let d = decoder(block)?
+    let _ = d.array(block)?
+    let kind = d.u64(block)?
+    let _ = d.array(block)?
+    let _ = d.array(block)?
+    for _ in 0..3 { d.skip(block)? }
+    let _ = d.array(block)?
+    d.skip(block)?
+    if kind == 1 { d.skip(block)? }
+    let _ = d.array(block)?
+    d.u64(block)?
+}
+
+priv struct Replay {
+    priv state: State
+    priv delegation: Vec<byroncert.Delegation>
+    priv blocks: Vec<Vec<u8>>
+    priv next: u64
+}
+
+priv fn Replay.open(name: str) -> Replay needs { std.sys.Fs, headers.Native } fails { std.sys.IoError, cbor.Error, byroncert.GenesisError, headers.NativeFault } {
+    let start = vector(name)?
+    Replay {
+        state: State.new(start.config),
+        delegation: start.delegation.clone(),
+        blocks: stored_blocks("fixtures/byronupdate/vector-$name-updates.blocks")?,
+        next: 0,
+    }
+}
+
+/// Applies the fixture blocks up to block `number`, which the fixture holds.
+priv fn Replay.to(mut r: Replay, number: u64) needs { headers.Native } fails { cbor.Error, Malformed, Refusal, headers.NativeFault } {
+    let applied: u64 = 0
+    while r.next < r.blocks.len() && number_of(r.blocks[r.next])? <= number {
+        r.state.apply_block(r.delegation, r.blocks[r.next])?
+        applied = number_of(r.blocks[r.next])?
+        r.next += 1
+    }
+    assert applied == number
+}
+
+priv fn Replay.block(r: Replay, number: u64) -> Vec<u8> fails { cbor.Error } {
+    for block in r.blocks {
+        if number_of(block)? == number { return block.clone() }
+    }
+    assert false
+    []
+}
+
+/// The stage of the only pending update, which has `version`.
+priv fn only(state: State, version: [u64; 3]) -> Stage {
+    let pending = state.pending()
+    assert pending.len() == 1 && pending[0].version == version
+    pending[0].stage
+}
+
+priv fn candidate(slot: u64, epoch: u64, stable: bool) -> Stage { .Candidate { slot, epoch, stable } }
+
+/// The slot and previous hash of a stored block of a later era.
+priv fn later_era_start(block: [u8]) -> (u64, [u8; 32]) fails { cbor.Error } {
+    let d = decoder(block)?
+    let _ = d.array(block)?
+    let _ = d.u64(block)?
+    for _ in 0..3 { let _ = d.array(block)? }
+    d.skip(block)?
+    let slot = d.u64(block)?
+    let previous: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut previous, d.bytes_slice(block)?)
+    (slot, previous)
+}
+
+/// The hash of a stored main block's header.
+priv fn hash_of(block: [u8]) -> [u8; 32] needs { headers.Native } fails { Malformed, headers.NativeFault } {
+    let .Main { header, .. } = split(block)? else {
+        assert false
+        fail Malformed { at: 0, what: "a boundary block" }
+    }
+    headers.header_hash(1, block[header.start..header.end])?
+}
+
+/// The update payload of a stored main block.
+priv fn payload_of(block: [u8]) -> Vec<u8> fails { Malformed } {
+    let out: Vec<u8> = []
+    if split(block)? is .Main { payload, .. } { out.push_bytes(block[payload.start..payload.end]) }
+    out
+}
+
+/// The refusal of a block applied to a copy of `state`, or `.None` when it applies. A refused
+/// block leaves the state alone.
+priv fn refused(state: State, delegation: [byroncert.Delegation], block: [u8]) -> Option<Refusal>
+    needs { headers.Native } fails { Malformed, headers.NativeFault }
+{
+    let attempt = state.clone()
+    try {
+        attempt.apply_block(delegation, block)?
+        .None
+    } catch {
+        Malformed { at, what } => fail Malformed { at, what },
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        e => {
+            assert attempt == state
+            .Some(e)
+        },
+    }
+}
+
+/// The refusal of the update rules for one payload, without header and body checks.
+priv fn rejected(state: State, delegation: [byroncert.Delegation], payload: [u8]) -> Option<Refusal>
+    needs { headers.Native } fails { Malformed, headers.NativeFault }
+{
+    let attempt = state.clone()
+    try {
+        let update = read_payload(payload)?
+        register(mut attempt, delegation, payload, update)?
+        .None
+    } catch {
+        Malformed { at, what } => fail Malformed { at, what },
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        e => .Some(e),
+    }
+}
+
+priv fn protocol_refusal(state: State, version: [u64; 3], parameters: Parameters, size: u64) -> Option<Refusal> {
+    try {
+        check_protocol(state, version, parameters, size)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn software_refusal(state: State, proposal: Proposal) -> Option<Refusal> {
+    try {
+        check_software(state, proposal)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn without(delegation: [byroncert.Delegation], delegate: [u8; 64]) -> Vec<byroncert.Delegation> {
+    let out: Vec<byroncert.Delegation> = []
+    for entry in delegation {
+        if entry.delegate != delegate {
+            out.push(byroncert.Delegation { genesis: entry.genesis, delegate: entry.delegate })
+        }
+    }
+    out
+}
+
+priv fn flipped(data: [u8], at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(data)
+    out[at] ^= 1
+    out
+}
+
+test "a Byron genesis gives the parameters and the adoption threshold of its network" {
+    provide { std.sys.Host, headers.Native } {
+        for name in ["mainnet", "testnet"] {
+            let config = vector(name)?.config
+            assert config.network_magic == 764_824_073 && config.k == 2160 && config.genesis_keys == 5
+            assert config.trigger == .AtVersion(2)
+            assert config.parameters == Parameters {
+                script_version: 0,
+                slot_duration_ms: 1000,
+                max_block_size: 2_000_000,
+                max_header_size: 2_000_000,
+                max_tx_size: 4096,
+                max_proposal_size: 700,
+                mpc_threshold: 20_000_000_000_000,
+                heavy_delegation_threshold: 300_000_000_000,
+                update_vote_threshold: 1_000_000_000_000,
+                update_proposal_threshold: 100_000_000_000_000,
+                update_proposal_ttl: 10_000,
+                softfork_init: 900_000_000_000_000,
+                softfork_min: 600_000_000_000_000,
+                softfork_decrement: 50_000_000_000_000,
+                fee_summand: 155_381,
+                fee_multiplier_nano: 43_946_000_000,
+                unlock_stake_epoch: std.u64.MAX,
+            }
+            // 60 % of 5 genesis keys.
+            assert adoption_threshold(State.new(config)) == 3
+        }
+        // Cardano has 7 genesis keys: 4 of them. Two keys (the Prime chains) give 1.
+        let preprod = network("fixtures/byroncert/cardano-preprod-byron-genesis.json")?.config
+        let mainnet = network("fixtures/byronupdate/cardano-mainnet-byron-genesis-excerpt.json")?.config
+        assert preprod.genesis_keys == 7 && mainnet.genesis_keys == 7 && mainnet.parameters.slot_duration_ms == 20_000
+        assert adoption_threshold(State.new(preprod)) == 4 && adoption_threshold(State.new(mainnet)) == 4
+        assert adoption_threshold(State.new(Config { genesis_keys: 2, parameters: preprod.parameters.clone(), ..preprod })) == 1
+
+        let text = std.sys.Fs.read_text("fixtures/byroncert/vector-mainnet-byron-genesis.json")?
+        for (from, to, field) in [
+            ("\"updateImplicit\": \"10000\"", "\"updateImplicit\": 10000", "updateImplicit"),
+            ("\"minThd\": \"600000000000000\"", "\"minThd\": \"1000000000000001\"", "minThd"),
+            ("\"scriptVersion\": 0", "\"scriptVersion\": \"0\"", "scriptVersion"),
+        ] {
+            let changed = text.replace(from, to)
+            let error = try {
+                let _ = genesis(std.bytes.of_str(changed).view_of())?
+                ""
+            } catch {
+                byroncert.GenesisError.Field { field } => field,
+                headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+                e => "$e",
+            }
+            assert error == field
+        }
+    }
+}
+
+test "Vector mainnet: the two updates from proposal to adoption and the Shelley transition" {
+    provide { std.sys.Host, headers.Native } {
+        let r = Replay.open("mainnet")?
+        r.to(1219)?
+        assert only(r.state, [1, 0, 0]) == .Registered { slot: 5604 }
+        r.to(1435)?
+        assert only(r.state, [1, 0, 0]) == .Voting { votes: 1 }
+        // The third vote confirms; the software version applies at once.
+        r.to(1437)?
+        assert only(r.state, [1, 0, 0]) == .Confirmed { slot: 5892 } && r.state.application("cardano-sl") == .Some(1)
+        r.to(1439)?
+        // Headers carry version 1.0.0 before the confirmation is 2k = 4320 slots old.
+        r.to(4825)?
+        assert only(r.state, [1, 0, 0]) == .Confirmed { slot: 5892 }
+        r.to(4826)?
+        assert only(r.state, [1, 0, 0]) == .Endorsing { endorsements: 1 }
+        r.to(4827)?
+        r.to(4828)?
+        assert only(r.state, [1, 0, 0]) == candidate(10_214, 1, false)
+        // Stable k blocks later; version 1 is not the Shelley version.
+        r.to(6987)?
+        assert only(r.state, [1, 0, 0]) == candidate(10_214, 1, false)
+        r.to(6988)?
+        assert only(r.state, [1, 0, 0]) == candidate(10_214, 1, true)
+        assert r.state.transition() == .None && r.state.adopted() == [0, 0, 0]
+        // The first block of epoch 1 adopts it.
+        r.to(13_937)?
+        assert r.state.adopted() == [1, 0, 0] && r.state.pending().is_empty()
+
+        r.to(50_681)?
+        assert only(r.state, [2, 0, 0]) == .Registered { slot: 67_530 }
+        r.to(50_737)?
+        assert only(r.state, [2, 0, 0]) == .Registered { slot: 67_530 }
+        r.to(50_842)?
+        r.to(50_843)?
+        assert only(r.state, [2, 0, 0]) == .Voting { votes: 2 }
+        r.to(50_844)?
+        assert only(r.state, [2, 0, 0]) == .Confirmed { slot: 67_750 }
+        r.to(50_845)?
+        r.to(54_299)?
+        assert only(r.state, [2, 0, 0]) == .Confirmed { slot: 67_750 }
+        r.to(54_300)?
+        assert only(r.state, [2, 0, 0]) == .Endorsing { endorsements: 1 }
+        r.to(54_302)?
+        assert only(r.state, [2, 0, 0]) == candidate(72_073, 4, false) && r.state.transition() == .None
+        r.to(56_461)?
+        assert r.state.transition() == .None
+        r.to(56_462)?
+        assert only(r.state, [2, 0, 0]) == candidate(72_073, 4, true)
+        assert r.state.transition() == .Some(Transition { epoch: 4, slot: 86_400 })
+        r.to(62_194)?
+        assert r.state.adopted() == [1, 0, 0] && r.state.transition() == .Some(Transition { epoch: 4, slot: 86_400 })
+
+        // The chain itself: Byron ends with that block, and the next one is in epoch 4.
+        let shelley = read("fixtures/blocks/vector-mainnet-shelley.block")?
+        let (slot, previous) = later_era_start(shelley)?
+        assert slot == 86_412 && previous == hash_of(r.block(62_194)?)?
+    }
+}
+
+test "Vector testnet: the same two updates, with Shelley from epoch 2" {
+    provide { std.sys.Host, headers.Native } {
+        let r = Replay.open("testnet")?
+        r.to(2191)?
+        assert only(r.state, [1, 0, 0]) == .Registered { slot: 2358 }
+        r.to(2372)?
+        assert only(r.state, [1, 0, 0]) == .Voting { votes: 2 }
+        r.to(2377)?
+        assert only(r.state, [1, 0, 0]) == .Confirmed { slot: 2560 }
+        r.to(6696)?
+        assert only(r.state, [1, 0, 0]) == .Confirmed { slot: 2560 }
+        // Block 6697 is in slot 6880, exactly 2k slots after the confirmation.
+        r.to(6697)?
+        assert only(r.state, [1, 0, 0]) == .Endorsing { endorsements: 1 }
+        r.to(6699)?
+        assert only(r.state, [1, 0, 0]) == candidate(6882, 1, false)
+        r.to(8859)?
+        assert only(r.state, [1, 0, 0]) == candidate(6882, 1, true) && r.state.transition() == .None
+        r.to(21_417)?
+        assert r.state.adopted() == [1, 0, 0]
+        r.to(21_461)?
+        assert only(r.state, [2, 0, 0]) == .Registered { slot: 21_644 }
+        r.to(21_551)?
+        assert only(r.state, [2, 0, 0]) == .Voting { votes: 1 }
+        r.to(21_556)?
+        assert only(r.state, [2, 0, 0]) == .Confirmed { slot: 21_765 }
+        r.to(25_878)?
+        assert only(r.state, [2, 0, 0]) == candidate(26_087, 2, false)
+        r.to(28_037)?
+        assert r.state.transition() == .None
+        r.to(28_038)?
+        assert r.state.transition() == .Some(Transition { epoch: 2, slot: 43_200 })
+        r.to(42_990)?
+
+        let shelley = read("fixtures/blocks/vector-testnet-shelley.block")?
+        let (slot, previous) = later_era_start(shelley)?
+        assert slot == 43_200 && previous == hash_of(r.block(42_990)?)?
+    }
+}
+
+test "a refused block changes nothing: order, era, header, proof and vote rules" {
+    provide { std.sys.Host, headers.Native } {
+        let r = Replay.open("mainnet")?
+        r.to(1219)?
+        let votes = r.block(1437)?
+        let update = read_payload(payload_of(votes)?)?
+        // The block's voters are not its issuer, so the header still verifies without one. The
+        // first vote counts before the second one is refused, and neither is kept.
+        assert refused(r.state, without(r.delegation, update.votes[1].voter), votes)? == .Some(.VoterNotDelegate)
+        // A changed vote signature breaks the update proof of the header.
+        assert refused(r.state, r.delegation, flipped(votes, votes.len() - 10))? == .Some(.UpdateProof)
+        r.to(1437)?
+        assert refused(r.state, r.delegation, votes)? == .Some(.DuplicateVote)
+        assert refused(r.state, r.delegation, r.block(1219)?)? == .Some(.OutOfOrder)
+        assert refused(r.state, r.delegation, r.block(0)?)? == .Some(.OutOfOrder)
+        // A header byte that the signature covers, and another network's delegates.
+        assert refused(r.state, r.delegation, flipped(votes, 40))? == .Some(.Header(.BadSignature))
+        let testnet = vector("testnet")?
+        assert refused(r.state, testnet.delegation, votes)? == .Some(.Header(.NotDelegate))
+
+        let fresh = State.new(vector("mainnet")?.config)
+        assert refused(fresh, r.delegation, votes)? == .Some(.UnknownProposal)
+        let proposal = r.block(1219)?
+        let issuer = read_payload(payload_of(proposal)?)?
+        let .Some(signed) = issuer.proposal else { assert false
+            return }
+        assert refused(fresh, without(r.delegation, signed.issuer), proposal)? == .Some(.InvalidProposer)
+
+        // With Shelley forced at epoch 3, the Byron blocks of epoch 3 are too late.
+        let forced = Replay.open("mainnet")?
+        forced.state = State.new(Config { trigger: .AtEpoch(3), ..vector("mainnet")?.config })
+        forced.to(13_937)?
+        assert forced.state.transition() == .Some(Transition { epoch: 3, slot: 64_800 })
+        assert refused(forced.state, forced.delegation, forced.block(50_681)?)? == .Some(.LaterEra { epoch: 3 })
+
+        // With a header that the caller verified, the same state; with another one, refused.
+        let other = byroncert.verify(votes[split_header(votes)?..split_header_end(votes)?], 764_824_073, r.delegation)?
+        let next_block = r.block(1438)?
+        let header = byroncert.verify(next_block[split_header(next_block)?..split_header_end(next_block)?], 764_824_073, r.delegation)?
+        let verified_state = r.state.clone()
+        verified_state.apply_verified(r.delegation, header, next_block)?
+        let whole = r.state.clone()
+        whole.apply_block(r.delegation, next_block)?
+        assert verified_state == whole && whole != r.state
+        let state = r.state.clone()
+        let outcome = try {
+            state.apply_verified(r.delegation, other, next_block)?
+            Option<Refusal>.None
+        } catch {
+            Malformed { at, what } => fail Malformed { at, what },
+            headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+            e => .Some(e),
+        }
+        assert outcome == .Some(.OtherHeader) && state == r.state
+
+        // Not a stored Byron block: truncated, trailing bytes, or a later era.
+        let shelley = read("fixtures/blocks/vector-mainnet-shelley.block")?
+        for bad in [votes[0..votes.len() - 1], flipped(votes, 1)[..], shelley[..]] {
+            let malformed = try {
+                let _ = refused(r.state, r.delegation, bad)?
+                false
+            } catch {
+                Malformed { .. } => true,
+                headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+            }
+            assert malformed
+        }
+    }
+}
+
+priv fn split_header(block: [u8]) -> u64 fails { Malformed } {
+    let .Main { header, .. } = split(block)? else { fail Malformed { at: 0, what: "a boundary block" } }
+    header.start
+}
+
+priv fn split_header_end(block: [u8]) -> u64 fails { Malformed } {
+    let .Main { header, .. } = split(block)? else { fail Malformed { at: 0, what: "a boundary block" } }
+    header.end
+}
+
+test "proposal and vote signatures cover the original bytes" {
+    provide { std.sys.Host, headers.Native } {
+        let r = Replay.open("mainnet")?
+        r.to(0)?
+        let proposal = payload_of(r.block(1219)?)?
+        let update = read_payload(proposal)?
+        let .Some(signed) = update.proposal else { assert false
+            return }
+        assert rejected(r.state, r.delegation, proposal)? == .None
+        // The major version of the proposal.
+        assert rejected(r.state, r.delegation, flipped(proposal, signed.body.start + 1))?
+            == .Some(.InvalidProposalSignature)
+
+        r.to(1219)?
+        let votes = payload_of(r.block(1437)?)?
+        let item = read_payload(votes)?.votes[0].upid_item
+        assert rejected(r.state, r.delegation, votes)? == .None
+        // Byte `item.end` is the decision, which the reference ignores: the signature covers True.
+        let negative = flipped(votes, item.end)
+        assert negative[item.end] == 0xf4 && rejected(r.state, r.delegation, negative)? == .None
+        assert rejected(r.state, r.delegation, flipped(votes, item.end + 10))? == .Some(.InvalidVoteSignature)
+        let relabelled = r.state.clone()
+        relabelled.config.network_magic += 1
+        assert rejected(relabelled, r.delegation, votes)? == .Some(.InvalidVoteSignature)
+    }
+}
+
+test "the reference encoder's update payload decodes to its example values and follows the rules" {
+    provide { std.sys.Host, headers.Native } {
+        let proposal = read("fixtures/byronupdate/golden-proposal.cbor")?
+        let vote = read("fixtures/byronupdate/golden-vote.cbor")?
+        let payload: Vec<u8> = [0x82, 0x81]
+        payload.push_bytes(proposal)
+        payload.push(0x9f)
+        payload.push_bytes(vote)
+        payload.push(0xff)
+        let update = read_payload(payload)?
+        let .Some(signed) = update.proposal else { assert false
+            return }
+        assert signed.version == [1, 1, 1] && signed.app == "Golden" && signed.number == 99 && !signed.tags_ok
+        assert signed.item.start == 2 && signed.item.end == 2 + proposal.len()
+        // The vote names the proposal by the hash of its original bytes.
+        let upid: [u8; 32] = [0; 32]
+        headers.blake2b(proposal, mut upid)?
+        assert update.votes.len() == 1 && update.votes[0].upid == upid && update.votes[0].voter == signed.issuer
+
+        let start = vector("mainnet")?.config
+        let changed = apply_change(signed.change, start.parameters)
+        assert changed == Parameters {
+            script_version: 999,
+            slot_duration_ms: 999,
+            max_block_size: 999,
+            max_header_size: 999,
+            max_tx_size: 999,
+            max_proposal_size: 999,
+            mpc_threshold: 99,
+            heavy_delegation_threshold: 99,
+            update_vote_threshold: 99,
+            update_proposal_threshold: 99,
+            update_proposal_ttl: 99,
+            softfork_init: 99,
+            softfork_min: 99,
+            softfork_decrement: 99,
+            fee_summand: 999,
+            fee_multiplier_nano: 77_000_000_000,
+            unlock_stake_epoch: 99,
+        }
+        // `canUpdate` on these values: the size first, then the block, tx and script limits.
+        let state = State.new(start)
+        state.version = [1, 0, 0]
+        let size = signed.item.end - signed.item.start
+        assert protocol_refusal(state, signed.version, changed, size) == .Some(.ProposalTooLarge)
+        assert protocol_refusal(state, signed.version, changed, 700) == .Some(.MaxTxSizeTooLarge)
+        let fitting = Parameters { max_tx_size: 998, ..changed }
+        assert protocol_refusal(state, signed.version, fitting, 700) == .Some(.InvalidScriptVersion)
+
+        // The software rules on the same proposal.
+        assert software_refusal(state, signed) == .Some(.InvalidSystemTag)
+        signed.tags_ok = true
+        assert software_refusal(state, signed) == .Some(.InvalidSoftwareVersion)
+        state.applications.push(Application { name: "Golden", number: 98 })
+        assert software_refusal(state, signed) == .None
+        signed.app = "Golden-Golden"
+        assert software_refusal(state, signed) == .Some(.InvalidApplicationName)
+    }
+}
+
+test "Cardano mainnet's first software update restates the parameters and needs four votes" {
+    provide { std.sys.Host, headers.Native } {
+        let start = network("fixtures/byronupdate/cardano-mainnet-byron-genesis-excerpt.json")?
+        let block = pallas("byron5")?
+        let update = read_payload(payload_of(block)?)?
+        let .Some(signed) = update.proposal else { assert false
+            return }
+        assert apply_change(signed.change, start.config.parameters) == start.config.parameters
+        let state = State.new(start.config)
+        state.apply_block(start.delegation, block)?
+        // Software only: no protocol update is pending, and one vote does not confirm it.
+        assert state.pending().is_empty() && state.application("csl-daedalus") == .None
+        assert state.proposals.len() == 1 && state.proposals[0].votes.len() == 1
+        assert refused(state, start.delegation, block)? == .Some(.DuplicateSoftwareVersion)
+    }
+}
+
+test "preprod's Shelley proposal is confirmed by the votes of its own block" {
+    provide { std.sys.Host, headers.Native } {
+        let start = network("fixtures/byroncert/cardano-preprod-byron-genesis.json")?
+        let block = pallas("byron8")?
+        let fresh = State.new(start.config)
+        assert refused(fresh, start.delegation, block)? == .Some(.InvalidProtocolVersion)
+        // As after preprod's first update, to version 1.0.0 with cardano-sl 1.
+        let state = State.new(start.config)
+        state.version = [1, 0, 0]
+        state.applications.push(Application { name: "cardano-sl", number: 1 })
+        state.apply_block(start.delegation, block)?
+        assert only(state, [2, 0, 0]) == .Confirmed { slot: 43_211 }
+        assert state.proposals[0].votes.len() == 7 && state.proposals[0].confirmed == .Some(43_211)
+    }
+}
+
+test "proposals expire, and block and header sizes are limited, at the exact bound" {
+    provide { std.sys.Host, headers.Native } {
+        let config = vector("mainnet")?.config
+        // The proposal is registered in slot 5604; the first vote comes in slot 5889.
+        for (ttl, kept) in [(285u64, true), (284, false)] {
+            let r = Replay.open("mainnet")?
+            r.state = State.new(Config { parameters: Parameters { update_proposal_ttl: ttl, ..config.parameters }, ..config })
+            r.to(1435)?
+            assert r.state.pending().is_empty() == !kept
+            // The next block's votes confirm the proposal before the time to live is checked.
+            let next = refused(r.state, r.delegation, r.block(1437)?)?
+            assert next == if kept { .None } else { .Some(.UnknownProposal) }
+        }
+        let r = Replay.open("mainnet")?
+        // A block without updates, so that only the block's own limits apply.
+        let block = r.block(4825)?
+        // The limit counts the block without its `[1, ..]` wrapper, and the header item.
+        let size = block.len() - 2
+        let header = split_header_end(block)? - split_header(block)?
+        for (parameters, expected) in [
+            (Parameters { max_block_size: size, ..config.parameters }, Option<Refusal>.None),
+            (Parameters { max_block_size: size - 1, ..config.parameters }, .Some(.BlockTooLarge)),
+            (Parameters { max_header_size: header, ..config.parameters }, .None),
+            (Parameters { max_header_size: header - 1, ..config.parameters }, .Some(.HeaderTooLarge)),
+        ] {
+            let state = State.new(Config { parameters, ..config })
+            assert refused(state, r.delegation, block)? == expected
+        }
+        // A boundary block has a fixed limit of 2 000 000 bytes. It has no signature, so its
+        // body can be any item: here a byte string that fills the block to the limit.
+        let boundary = r.block(0)?
+        for (size, expected) in [(2_000_000u64, Option<Refusal>.None), (2_000_001, .Some(.BlockTooLarge))] {
+            assert refused(State.new(config), r.delegation, boundary_of_size(boundary, size)?)? == expected
+        }
+    }
+}
+
+/// The boundary block `[0, [header, body, extra]]` with a body of zeros that makes the block
+/// after its wrapper `size` bytes long.
+priv fn boundary_of_size(block: [u8], size: u64) -> Vec<u8> fails { cbor.Error } {
+    let d = decoder(block)?
+    let _ = d.array(block)?
+    let _ = d.u64(block)?
+    let start = d.at()
+    let _ = d.array(block)?
+    let header_start = d.at()
+    d.skip(block)?
+    let header = block[header_start..d.at()]
+    d.skip(block)?
+    let extra = block[d.at()..block.len()]
+    // The array head, the header, a byte string with a 5-byte head, and the extra data.
+    let fill = size - 1 - header.len() - 5 - extra.len()
+    let out: Vec<u8> = Vec.with_capacity(start + size)
+    out.push_bytes(block[0..start])
+    out.push(0x83)
+    out.push_bytes(header)
+    out.push(0x5a)
+    for shift in [24u64, 16, 8, 0] { out.push(((fill >> shift) & 0xff).to_u8()) }
+    out.push_bytes(Vec.filled(fill, 0u8))
+    out.push_bytes(extra)
+    out
+}
+
+test "an epoch transition adopts candidates of 4k slots, and the next era needs 2k slots or k blocks" {
+    provide { std.sys.Host, headers.Native } {
+        let config = vector("mainnet")?.config
+        let larger = Parameters { max_block_size: 3_000_000, ..config.parameters }
+        let state = State.new(config)
+        state.slot = 100
+        // 4k = 8640 slots before the first slot of epoch 1.
+        state.candidates.push(Candidate { slot: 12_960, number: 10, version: [1, 0, 0], parameters: larger.clone() })
+        assert state.parameters_at(21_599) == config.parameters && state.parameters_at(21_600) == larger
+        state.candidates[0].slot = 12_961
+        assert state.parameters_at(21_600) == config.parameters && state.parameters_at(43_200) == larger
+
+        // Shelley needs 2k slots or k blocks after the candidacy.
+        state.candidates[0] = Candidate { slot: 12_960, number: 10, version: [2, 0, 0], parameters: larger.clone() }
+        state.number = 10
+        for (slot, number, known) in [(17_279u64, 10u64, false), (17_280, 10, true), (13_000, 2169, false), (13_000, 2170, true)] {
+            state.slot = slot
+            state.number = number
+            assert state.transition().is_some() == known
+        }
+        // As in the reference, an endorsement exactly 4k slots before an epoch: the next era
+        // is expected one epoch later than Byron adopts the version, and then forgotten.
+        state.slot = 17_280
+        assert state.transition() == .Some(Transition { epoch: 2, slot: 43_200 })
+        advance(mut state, due_candidate(state, 21_600), 21_600, 2200)
+        assert state.adopted() == [2, 0, 0] && state.transition() == .None
+
+        // A boundary block makes the transition too: the genesis one, moved to epoch 1. The
+        // first block of that epoch shares its slot and follows it.
+        let r = Replay.open("mainnet")?
+        r.to(6988)?
+        let boundary = r.block(0)?
+        let at = boundary_epoch_at(boundary)?
+        assert boundary[at] == 0
+        r.state.apply_block(r.delegation, flipped(boundary, at))?
+        assert r.state.adopted() == [1, 0, 0] && r.state.pending().is_empty()
+        r.to(13_937)?
+    }
+}
+
+/// The offset of the epoch of a stored boundary block.
+priv fn boundary_epoch_at(block: [u8]) -> u64 fails { cbor.Error } {
+    let d = decoder(block)?
+    let _ = d.array(block)?
+    let _ = d.u64(block)?
+    let _ = d.array(block)?
+    let _ = d.array(block)?
+    for _ in 0..3 { d.skip(block)? }
+    let _ = d.array(block)?
+    d.at()
+}
+
+test "a fee policy rounds its summand half to even and keeps the sign of its multiplier" {
+    // `[summand, multiplier]` in units of 10^-9: 1.5 and 2.5 lovelace both give 2.
+    let cases: [(Vec<u8>, u64, i64); 3] = [
+        ([0x82, 0x1a, 0x59, 0x68, 0x2f, 0x00, 0x20], 2, -1),
+        ([0x82, 0x1a, 0x95, 0x02, 0xf9, 0x00, 0x39, 0x01, 0xf3], 2, -500),
+        ([0x82, 0xc2, 0x44, 0x3b, 0x9a, 0xca, 0x00, 0x1b, 0x00, 0x00, 0x00, 0x0a, 0x3b, 0x62, 0xbe, 0x80], 1, 43_946_000_000),
+    ]
+    for (encoded, summand, multiplier) in cases {
+        let (got_summand, got_multiplier) = fee_coefficients(encoded)?
+        assert got_summand == summand && got_multiplier == multiplier
+    }
+    // -1 lovelace wraps to 2^64 - 1, above the lovelace maximum.
+    let refused = try {
+        let _ = fee_coefficients([0x82, 0x3a, 0x3b, 0x9a, 0xc9, 0xff, 0x00])?
+        false
+    } catch {
+        Malformed { .. } => true,
+        e => fail e,
+    }
+    assert refused
+}
+
+test "the next version and new parameters follow canUpdate at their bounds" {
+    provide { std.sys.Host, headers.Native } {
+        let config = vector("mainnet")?.config
+        let p = config.parameters
+        let state = State.new(config)
+        state.version = [1, 0, 0]
+        for (version, allowed) in [
+            ([1u64, 1, 0], true), ([2, 0, 0], true), ([2, 0, 5], true), ([1, 0, 1], false), ([1, 2, 0], false),
+            ([2, 1, 0], false), ([3, 0, 0], false), ([0, 1, 0], false), ([1, 0, 0], false),
+        ] {
+            let expected: Option<Refusal> = if allowed { .None } else { .Some(.InvalidProtocolVersion) }
+            assert protocol_refusal(state, version, p, 100) == expected
+        }
+        let next: [u64; 3] = [1, 1, 0]
+        for (parameters, size, expected) in [
+            (p.clone(), 700u64, Option<Refusal>.None),
+            (p.clone(), 701, .Some(.ProposalTooLarge)),
+            (Parameters { max_block_size: 4_000_000, ..p }, 100, .None),
+            (Parameters { max_block_size: 4_000_001, ..p }, 100, .Some(.MaxBlockSizeTooLarge)),
+            (Parameters { max_tx_size: 2_000_000, ..p }, 100, .Some(.MaxTxSizeTooLarge)),
+            (Parameters { script_version: 1, ..p }, 100, .None),
+            (Parameters { script_version: 2, ..p }, 100, .Some(.InvalidScriptVersion)),
+        ] {
+            assert protocol_refusal(state, next, parameters, size) == expected
+        }
+        // Script versions are Word16: from 65535 the next one is 0.
+        state.parameters.script_version = 0xffff
+        assert protocol_refusal(state, next, Parameters { script_version: 0, ..p }, 100) == .None
+        state.proposals.push(Record {
+            upid: [0; 32], registered: 0, protocol: .Some(Protocol { version: next, parameters: p.clone() }), software: .None,
+            votes: [], confirmed: .None,
+        })
+        assert protocol_refusal(state, next, p, 100) == .Some(.DuplicateProtocolVersion)
+    }
+}

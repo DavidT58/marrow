@@ -1,0 +1,561 @@
+// The Byron update system of cardano-ledger 8af7a3a915a28ddfb091948dadc90b5609376a07
+// (`Cardano.Chain.Update.Validation.{Interface, Registration, Voting, Endorsement}`), run for
+// each block in the order of `Block.Validation.updateBlock` as ouroboros-consensus calls it, and
+// the Byron-to-next-era rule of ouroboros-consensus 88ae3dbc203891130b77247d9efd0f5606da1533
+// (`Byron.ByronHFC.byronTransition`).
+//
+// One block: a new epoch adopts the newest candidate that is 4k slots old (PVBUMP); the header
+// and block size limits; the proposal (UPIREG); the votes in order (UPIVOTE); and the issuer's
+// endorsement of the header's protocol version (UPIEND), which also drops proposals that did
+// not get enough votes in time.
+//
+// The null update proposals that the reference accepts on its old staging network (magic
+// 633343913) are refused here.
+namespace byronupdate
+
+// The reference's fixed size limit of an epoch boundary block (`updateChainBoundary`).
+priv const MAX_BOUNDARY_BYTES: u64 = 2_000_000
+
+// Signing domain tags of cardano-crypto's `SignUSProposal` and `SignUSVote`.
+priv const TAG_PROPOSAL: u8 = 0x04
+priv const TAG_VOTE: u8 = 0x06
+
+/// Why a well-formed block is refused. The state does not change.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// The header does not verify (`byroncert`).
+    Header(byroncert.Refusal)
+    /// The block holds another header than the verified one.
+    OtherHeader
+    /// The header proof does not cover the update payload.
+    UpdateProof
+    /// The block is before the last applied slot.
+    OutOfOrder
+    /// The Byron era ended: the block's slot is in the epoch `epoch` or later.
+    LaterEra { epoch: u64 }
+    HeaderTooLarge
+    BlockTooLarge
+    /// No genesis key delegates to the proposal's issuer.
+    InvalidProposer
+    InvalidProposalSignature
+    /// The proposal changes neither the protocol version and parameters nor a software version.
+    NullProposal
+    DuplicateProtocolVersion
+    /// The version is not the next major or minor version after the adopted one.
+    InvalidProtocolVersion
+    ProposalTooLarge
+    MaxBlockSizeTooLarge
+    MaxTxSizeTooLarge
+    InvalidScriptVersion
+    InvalidSystemTag
+    DuplicateSoftwareVersion
+    InvalidApplicationName
+    InvalidSoftwareVersion
+    /// The vote is for a proposal that is not registered.
+    UnknownProposal
+    /// No genesis key delegates to the voter.
+    VoterNotDelegate
+    DuplicateVote
+    InvalidVoteSignature
+    /// A value that the reference accepts but this package cannot hold: a natural number of
+    /// 2^64 or more, or a fee multiplier outside the 64-bit signed range.
+    Unsupported
+}
+
+/// The end of the Byron era: the next era starts with the first slot of `epoch`.
+@derive(Copy, Eq, Show)
+pub struct Transition {
+    pub epoch: u64
+    pub slot: u64
+}
+
+/// How far a protocol update proposal is (ouroboros-consensus `Byron.Ledger.Inspect`).
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// Registered at `slot`, without votes.
+    Registered { slot: u64 }
+    /// Some genesis keys voted.
+    Voting { votes: u64 }
+    /// Enough votes at `slot`; endorsements count from 2k slots later.
+    Confirmed { slot: u64 }
+    /// Endorsements count, from this many genesis keys.
+    Endorsing { endorsements: u64 }
+    /// Enough endorsements at `slot`: it takes effect at the start of `epoch`, once `stable`
+    /// (2k slots or k blocks deep, which is when the next era can rely on it).
+    Candidate { slot: u64, epoch: u64, stable: bool }
+}
+
+/// A protocol update that is not yet adopted.
+@derive(Copy, Eq, Show)
+pub struct Pending {
+    pub version: [u64; 3]
+    pub stage: Stage
+}
+
+/// The update interface state (`UPI.State`) of one chain, and the facts the hard-fork
+/// combinator adds: the block number of each candidate. Clone it to keep a rollback point.
+@derive(Eq)
+pub struct State {
+    priv config: Config
+    /// The adopted protocol version and parameters.
+    priv version: [u64; 3]
+    priv parameters: Parameters
+    /// Updates with enough endorsements, oldest first. Their versions increase.
+    priv candidates: Vec<Candidate>
+    /// The registered update proposals: `proposalRegistrationSlot` and the maps by `UpId`.
+    priv proposals: Vec<Record>
+    /// The confirmed software version of each application.
+    priv applications: Vec<Application>
+    /// The genesis keys that endorsed a confirmed version.
+    priv endorsements: Vec<Endorsement>
+    /// The slot and block number of the last applied block.
+    priv slot: u64
+    priv number: u64
+}
+
+@derive(Eq, Show)
+priv struct Candidate {
+    priv slot: u64
+    priv number: u64
+    priv version: [u64; 3]
+    priv parameters: Parameters
+}
+
+@derive(Eq)
+priv struct Record {
+    priv upid: [u8; 32]
+    priv registered: u64
+    /// The protocol update, if the proposal changes the version or parameters.
+    priv protocol: Option<Protocol>
+    /// The software update, until it is confirmed.
+    priv software: Option<Application>
+    /// The genesis keys whose delegates voted.
+    priv votes: Vec<[u8; 64]>
+    priv confirmed: Option<u64>
+}
+
+@derive(Eq, Show)
+priv struct Protocol {
+    priv version: [u64; 3]
+    priv parameters: Parameters
+}
+
+@derive(Eq, Show)
+priv struct Application {
+    priv name: str
+    priv number: u64
+}
+
+@derive(Eq)
+priv struct Endorsement {
+    priv version: [u64; 3]
+    priv genesis: [u8; 64]
+}
+
+/// The state before the first block of a chain.
+pub fn State.new(config: Config) -> State
+    requires config.k > 0
+{
+    State {
+        config: config.clone(),
+        version: [0, 0, 0],
+        parameters: config.parameters.clone(),
+        candidates: [],
+        proposals: [],
+        applications: [],
+        endorsements: [],
+        slot: 0,
+        number: 0,
+    }
+}
+
+/// Applies one stored Byron block `[0, epoch boundary block]` or `[1, block]`, which must be the
+/// whole of `block`. `delegation` is the delegation map at this block: ticked to its slot, before
+/// its certificates (byroncert's `DelegationState`); `genesis` gives the first one. A boundary
+/// block only moves the state to its epoch; its size limit is the reference's fixed one. A main block's header must verify
+/// (byroncert), its update proof must cover the update payload, and the update rules must accept
+/// the payload. On failure the state does not change.
+pub fn State.apply_block(mut s: State, delegation: [byroncert.Delegation], block: [u8])
+    needs { headers.Native } fails { Malformed, Refusal, headers.NativeFault }
+{
+    match split(block)? {
+        .Boundary { epoch, number, size } => apply_boundary(mut s, epoch, number, size)?,
+        .Main { header: at, size, update_hash, payload } => {
+            let header = block[at.start..at.end]
+            let verified = verify_header(header, s.config.network_magic, delegation)?
+            apply_main(mut s, delegation, verified, header.len(), size, update_hash, block[payload.start..payload.end])?
+        }
+    }
+}
+
+/// [[State.apply_block]] for a main block whose header the caller already verified with
+/// `byroncert.verify` against the same delegation map.
+pub fn State.apply_verified(mut s: State, delegation: [byroncert.Delegation], header: byroncert.Verified, block: [u8])
+    needs { headers.Native } fails { Malformed, Refusal, headers.NativeFault }
+{
+    let .Main { header: at, size, update_hash, payload } = split(block)? else { fail .OtherHeader }
+    let item = block[at.start..at.end]
+    if headers.header_hash(1, item)? != header.hash { fail .OtherHeader }
+    apply_main(mut s, delegation, header, item.len(), size, update_hash, block[payload.start..payload.end])?
+}
+
+/// The protocol version that the last epoch transition adopted.
+pub fn State.adopted(s: State) -> [u64; 3] { s.version }
+
+/// The adopted protocol parameters.
+pub fn State.parameters(s: State) -> view Parameters from { s } { s.parameters }
+
+/// The parameters that the rules of a block at `slot` use: those after the epoch transition
+/// that such a block makes.
+pub fn State.parameters_at(s: State, slot: u64) -> view Parameters from { s } {
+    match due_candidate(s, slot) {
+        .Some(i) => s.candidates[i].parameters,
+        .None => s.parameters,
+    }
+}
+
+/// The confirmed version of the software `name`.
+pub fn State.application(s: State, name: str) -> Option<u64> {
+    for app in s.applications {
+        if app.name == name { return .Some(app.number) }
+    }
+    .None
+}
+
+/// The protocol updates that are not adopted: candidates, newest first, then the other
+/// registered proposals.
+pub fn State.pending(s: State) -> Vec<Pending> {
+    let out: Vec<Pending> = []
+    let zone = s.config.k.saturating_mul(2)
+    for i in 0..s.candidates.len() {
+        let at = s.candidates.len() - 1 - i
+        let slot = s.candidates[at].slot
+        out.push(Pending {
+            version: s.candidates[at].version,
+            stage: .Candidate { slot, epoch: effective_epoch(s, slot), stable: is_stable(s, s.candidates[at]) },
+        })
+    }
+    for record in s.proposals {
+        let .Some(protocol) = record.protocol else { continue }
+        if has_candidate(s, protocol.version) { continue }
+        let endorsements = endorsement_count(s, protocol.version)
+        let stage: Stage = if endorsements > 0 {
+            .Endorsing { endorsements }
+        } else if record.confirmed is .Some(at) {
+            if s.slot.saturating_sub(at) >= zone { .Endorsing { endorsements: 0 } } else { .Confirmed { slot: at } }
+        } else if record.votes.len() > 0 {
+            .Voting { votes: record.votes.len() }
+        } else {
+            .Registered { slot: record.registered }
+        }
+        out.push(Pending { version: protocol.version, stage })
+    }
+    out
+}
+
+/// Where the Byron era ends, once the chain up to the last applied block fixes it. With a
+/// version trigger: the newest candidate of that major version that is 2k slots or k blocks
+/// deep names the first epoch of the next era. `.None` while no such candidate exists.
+pub fn State.transition(s: State) -> Option<Transition> {
+    let epoch_slots = s.config.k.saturating_mul(10)
+    match s.config.trigger {
+        .AtEpoch(epoch) => .Some(Transition { epoch, slot: epoch.saturating_mul(epoch_slots) }),
+        .AtVersion(major) => {
+            for i in 0..s.candidates.len() {
+                let at = s.candidates.len() - 1 - i
+                if s.candidates[at].version[0] == major && is_stable(s, s.candidates[at]) {
+                    let epoch = effective_epoch(s, s.candidates[at].slot)
+                    return .Some(Transition { epoch, slot: epoch.saturating_mul(epoch_slots) })
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn is_stable(s: State, c: Candidate) -> bool {
+    s.slot.saturating_sub(c.slot) >= s.config.k.saturating_mul(2) || s.number.saturating_sub(c.number) >= s.config.k
+}
+
+/// The epoch in which the hard-fork combinator expects the update of a candidate to take effect:
+/// the one after the last slot that can still be in this era, 4k slots after the endorsement.
+priv fn effective_epoch(s: State, slot: u64) -> u64 {
+    slot.saturating_add(s.config.k.saturating_mul(4)) / s.config.k.saturating_mul(10) + 1
+}
+
+priv fn apply_boundary(mut s: State, epoch: u64, number: u64, size: u64) fails { Malformed, Refusal } {
+    let slot = absolute_slot(s, epoch, 0)?
+    check_slot(s, slot)?
+    if size > MAX_BOUNDARY_BYTES { fail .BlockTooLarge }
+    advance(mut s, due_candidate(s, slot), slot, number)
+}
+
+priv fn apply_main(
+    mut s: State, delegation: [byroncert.Delegation], header: byroncert.Verified, header_size: u64,
+    block_size: u64, update_hash: [u8; 32], payload: [u8],
+) needs { headers.Native } fails { Malformed, Refusal, headers.NativeFault } {
+    let slot = absolute_slot(s, header.epoch, header.slot)?
+    check_slot(s, slot)?
+    let digest: [u8; 32] = [0; 32]
+    headers.blake2b(payload, mut digest)?
+    if digest != update_hash { fail .UpdateProof }
+    let update = read_payload(payload)?
+    let parameters = s.parameters_at(slot)
+    if header_size > parameters.max_header_size { fail .HeaderTooLarge }
+    if block_size > parameters.max_block_size { fail .BlockTooLarge }
+    let adopted = due_candidate(s, slot)
+    if update.proposal.is_none() && update.votes.is_empty() {
+        // Nothing below can fail.
+        advance(mut s, adopted, slot, header.number)
+        register_endorsement(mut s, header.protocol_version, header.genesis)
+    } else {
+        let next = s.clone()
+        advance(mut next, adopted, slot, header.number)
+        register(mut next, delegation, payload, update)?
+        register_endorsement(mut next, header.protocol_version, header.genesis)
+        let _ = std.mem.replace(mut s, move next)
+    }
+}
+
+priv fn absolute_slot(s: State, epoch: u64, slot: u64) -> u64 fails { Malformed } {
+    let epoch_slots = s.config.k.saturating_mul(10)
+    try {
+        epoch.checked_mul(epoch_slots)?.checked_add(slot)?
+    } catch {
+        std.Overflow {} => fail Malformed { at: 0, what: "slot number above 2^64" },
+    }
+}
+
+priv fn check_slot(s: State, slot: u64) fails { Refusal } {
+    if slot < s.slot { fail .OutOfOrder }
+    if s.transition() is .Some(end) && slot >= end.slot { fail .LaterEra { epoch: end.epoch } }
+}
+
+/// The candidate that the epoch transition before a block at `slot` adopts, if the block starts
+/// a new epoch: the newest one that is at least 4k slots old at the epoch's first slot. Gives
+/// its position in `candidates`.
+priv fn due_candidate(s: State, slot: u64) -> Option<u64> {
+    let epoch_slots = s.config.k.saturating_mul(10)
+    let epoch = slot / epoch_slots
+    if epoch <= s.slot / epoch_slots { return .None }
+    let first = epoch.saturating_mul(epoch_slots)
+    let delay = s.config.k.saturating_mul(4)
+    for i in 0..s.candidates.len() {
+        let at = s.candidates.len() - 1 - i
+        if s.candidates[at].slot.saturating_add(delay) <= first {
+            return if s.candidates[at].version == s.version { .None } else { .Some(at) }
+        }
+    }
+    .None
+}
+
+/// Moves the state to a block at `slot`, first adopting `adopted`: a new version clears every
+/// proposal, vote, candidate and endorsement; application versions stay.
+priv fn advance(mut s: State, adopted: Option<u64>, slot: u64, number: u64) {
+    if adopted is .Some(at) {
+        let version = s.candidates[at].version
+        let parameters = s.candidates[at].parameters.clone()
+        s.version = version
+        s.parameters = parameters
+        s.candidates.clear()
+        s.proposals.clear()
+        s.endorsements.clear()
+    }
+    s.slot = slot
+    s.number = number
+}
+
+/// The number of genesis keys that must vote for an update, and then endorse it: the minimal
+/// softfork threshold of the adopted parameters times the number of genesis keys, rounded down.
+priv fn adoption_threshold(s: State) -> u64 {
+    s.parameters.softfork_min.saturating_mul(s.config.genesis_keys) / PORTION
+}
+
+priv fn register(mut s: State, delegation: [byroncert.Delegation], data: [u8], update: Payload)
+    needs { headers.Native } fails { Refusal, headers.NativeFault }
+{
+    if update.proposal is .Some(proposal) { register_proposal(mut s, delegation, data, proposal)? }
+    for vote in update.votes { cast_vote(mut s, delegation, data, vote)? }
+    // A confirmed software update sets the version of its application.
+    for i in 0..s.proposals.len() {
+        if s.proposals[i].confirmed.is_none() { continue }
+        let software = std.mem.replace(mut s.proposals[i].software, .None)
+        if software is .Some(app) { set_application(mut s, move app) }
+    }
+}
+
+/// `Registration.registerProposal`.
+priv fn register_proposal(mut s: State, delegation: [byroncert.Delegation], data: [u8], p: Proposal)
+    needs { headers.Native } fails { Refusal, headers.NativeFault }
+{
+    if delegator(delegation, p.issuer).is_none() { fail .InvalidProposer }
+    // The signature covers the tag, the magic, the head of the five-element array that was
+    // signed, and the original items.
+    let message = cbor.Encoder.with_capacity(p.body.end - p.body.start + 8)
+    message.raw([TAG_PROPOSAL])
+    message.u64(s.config.network_magic.to_u64())
+    message.raw([0x85])
+    message.raw(data[p.body.start..p.body.end])
+    if !headers.ed25519_verify(p.issuer[0..32], p.signature, message.view_of())? { fail .InvalidProposalSignature }
+    let parameters = apply_change(p.change, s.parameters)
+    let changes_protocol = p.version != s.version || parameters != s.parameters
+    let changes_software = match s.application(p.app) {
+        .Some(number) => number != p.number,
+        .None => true,
+    }
+    if !changes_protocol && !changes_software { fail .NullProposal }
+    let protocol: Option<Protocol> = if changes_protocol {
+        check_protocol(s, p.version, parameters, p.item.end - p.item.start)?
+        .Some(Protocol { version: p.version, parameters })
+    } else {
+        .None
+    }
+    let software: Option<Application> = if changes_software {
+        check_software(s, p)?
+        .Some(Application { name: p.app.clone(), number: p.number })
+    } else {
+        .None
+    }
+    let upid: [u8; 32] = [0; 32]
+    headers.blake2b(data[p.item.start..p.item.end], mut upid)?
+    s.proposals.push(Record { upid, registered: s.slot, protocol, software, votes: [], confirmed: .None })
+}
+
+/// `registerProtocolUpdate`: the version follows the adopted one and no other proposal has it;
+/// `canUpdate` accepts the new parameters.
+priv fn check_protocol(s: State, version: [u64; 3], parameters: Parameters, size: u64) fails { Refusal } {
+    for record in s.proposals {
+        if record.protocol is .Some(other) && other.version == version { fail .DuplicateProtocolVersion }
+    }
+    let next_minor = version[0] == s.version[0] && version[1] == s.version[1] + 1
+    let next_major = version[0] == s.version[0] + 1 && version[1] == 0
+    if !newer(version, s.version) || !(next_minor || next_major) { fail .InvalidProtocolVersion }
+    if size > s.parameters.max_proposal_size { fail .ProposalTooLarge }
+    if parameters.max_block_size > s.parameters.max_block_size.saturating_mul(2) { fail .MaxBlockSizeTooLarge }
+    if parameters.max_tx_size >= parameters.max_block_size { fail .MaxTxSizeTooLarge }
+    // Script versions are Word16 and the difference wraps: the same or the next one.
+    if (parameters.script_version + 0x1_0000 - s.parameters.script_version) % 0x1_0000 > 1 {
+        fail .InvalidScriptVersion
+    }
+}
+
+/// `registerSoftwareUpdate`.
+priv fn check_software(s: State, p: Proposal) fails { Refusal } {
+    if !p.tags_ok { fail .InvalidSystemTag }
+    for record in s.proposals {
+        if record.software is .Some(app) && app.name == p.app { fail .DuplicateSoftwareVersion }
+    }
+    if p.app.len() > 12 || !is_ascii(std.bytes.of_str(p.app)) { fail .InvalidApplicationName }
+    let next = match s.application(p.app) {
+        .Some(number) => p.number == (number + 1) % 0x1_0000_0000,
+        .None => p.number == 0 || p.number == 1,
+    }
+    if !next { fail .InvalidSoftwareVersion }
+}
+
+/// `Voting.registerVoteWithConfirmation`.
+priv fn cast_vote(mut s: State, delegation: [byroncert.Delegation], data: [u8], v: Vote)
+    needs { headers.Native } fails { Refusal, headers.NativeFault }
+{
+    let .Some(i) = find_proposal(s, v.upid) else { fail .UnknownProposal }
+    let .Some(genesis) = delegator(delegation, v.voter) else { fail .VoterNotDelegate }
+    if s.proposals[i].votes.contains(genesis) { fail .DuplicateVote }
+    // The signature covers the tag, the magic, the head of the two-element array, the original
+    // proposal id and `True`.
+    let message = cbor.Encoder.with_capacity(48)
+    message.raw([TAG_VOTE])
+    message.u64(s.config.network_magic.to_u64())
+    message.raw([0x82])
+    message.raw(data[v.upid_item.start..v.upid_item.end])
+    message.raw([0xf5])
+    if !headers.ed25519_verify(v.voter[0..32], v.signature, message.view_of())? { fail .InvalidVoteSignature }
+    s.proposals[i].votes.push(genesis)
+    if s.proposals[i].votes.len() >= adoption_threshold(s) && s.proposals[i].confirmed.is_none() {
+        s.proposals[i].confirmed = .Some(s.slot)
+    }
+}
+
+/// `Interface.registerEndorsement`: counts the issuer's genesis key for the header's version
+/// once its proposal was confirmed 2k slots ago, makes a candidate of it at the threshold, and
+/// drops proposals that did not get enough votes within their time to live.
+priv fn register_endorsement(mut s: State, version: [u64; 3], genesis: [u8; 64]) {
+    let zone = s.config.k.saturating_mul(2)
+    for record in s.proposals {
+        // Registration refuses a second proposal for one version.
+        if !(record.protocol is .Some(p) && p.version == version) { continue }
+        let .Some(confirmed) = record.confirmed else { break }
+        if confirmed.saturating_add(zone) > s.slot { break }
+        let endorsement = Endorsement { version, genesis }
+        if !s.endorsements.contains(endorsement) { s.endorsements.push(endorsement) }
+        let newest = if s.candidates.is_empty() { true } else { newer(version, s.candidates[s.candidates.len() - 1].version) }
+        if newest && endorsement_count(s, version) >= adoption_threshold(s) {
+            let .Some(protocol) = record.protocol else { break }
+            let parameters = protocol.parameters.clone()
+            s.candidates.push(Candidate { slot: s.slot, number: s.number, version, parameters })
+        }
+        break
+    }
+    // Endorsements exist only for confirmed proposals, which stay, so they need no pruning.
+    let ttl = s.parameters.update_proposal_ttl
+    let slot = s.slot
+    s.proposals.retain { record => record.confirmed.is_some() || slot <= record.registered.saturating_add(ttl) }
+}
+
+priv fn find_proposal(s: State, upid: [u8; 32]) -> Option<u64> {
+    for i in 0..s.proposals.len() {
+        if s.proposals[i].upid == upid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn has_candidate(s: State, version: [u64; 3]) -> bool {
+    for c in s.candidates {
+        if c.version == version { return true }
+    }
+    false
+}
+
+priv fn endorsement_count(s: State, version: [u64; 3]) -> u64 {
+    let n: u64 = 0
+    for e in s.endorsements {
+        if e.version == version { n += 1 }
+    }
+    n
+}
+
+priv fn set_application(mut s: State, move app: Application) {
+    for i in 0..s.applications.len() {
+        if s.applications[i].name == app.name {
+            s.applications[i].number = app.number
+            return
+        }
+    }
+    s.applications.push(move app)
+}
+
+/// The genesis key that lets `key` sign for it (`Delegation.lookupR`).
+priv fn delegator(delegation: [byroncert.Delegation], key: [u8; 64]) -> Option<[u8; 64]> {
+    for entry in delegation {
+        if entry.delegate == key { return .Some(entry.genesis) }
+    }
+    .None
+}
+
+priv fn newer(a: [u64; 3], b: [u64; 3]) -> bool {
+    for i in 0..3 {
+        if a[i] != b[i] { return a[i] > b[i] }
+    }
+    false
+}
+
+priv fn verify_header(header: [u8], magic: u32, delegation: [byroncert.Delegation]) -> byroncert.Verified
+    needs { headers.Native } fails { Malformed, Refusal, headers.NativeFault }
+{
+    try {
+        byroncert.verify(header, magic, delegation)?
+    } catch {
+        byroncert.Malformed { at, what } => fail Malformed { at, what },
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        e => fail Refusal.Header(e),
+    }
+}

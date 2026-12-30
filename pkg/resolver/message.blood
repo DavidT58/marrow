@@ -1,0 +1,247 @@
+namespace resolver
+
+// The DNS wire format (RFC 1035) as far as a stub resolver needs it: a query with one question
+// and EDNS0 (RFC 6891), and of a reply the A, AAAA, CNAME and SRV answers (RFC 2782), the SOA of
+// the authority section (RFC 2308) and the extended error code. Names are kept in wire form,
+// lower-cased, so comparing bytes compares names.
+
+priv const TYPE_A: u16 = 1
+priv const TYPE_CNAME: u16 = 5
+priv const TYPE_SOA: u16 = 6
+priv const TYPE_AAAA: u16 = 28
+priv const TYPE_SRV: u16 = 33
+priv const TYPE_OPT: u16 = 41
+priv const CLASS_IN: u16 = 1
+
+/// The UDP payload size offered with EDNS0 (the DNS flag day 2020 value).
+priv const UDP_SIZE: u16 = 1232
+
+priv const NOERROR: u16 = 0
+priv const FORMERR: u16 = 1
+priv const NXDOMAIN: u16 = 3
+priv const NOTIMP: u16 = 4
+
+/// A reply that does not parse.
+@derive(Copy, Show)
+priv struct Malformed {}
+
+priv struct Cname {
+    owner: Vec<u8>
+    target: Vec<u8>
+    ttl: u32
+}
+
+priv struct AddressRecord {
+    owner: Vec<u8>
+    address: std.sys.IpAddr
+    ttl: u32
+}
+
+priv struct Service {
+    owner: Vec<u8>
+    priority: u16
+    weight: u16
+    port: u16
+    /// The root (one zero byte): no service here.
+    target: Vec<u8>
+    ttl: u32
+}
+
+priv struct Reply {
+    rcode: u16
+    truncated: bool = false
+    /// The server sent an OPT record.
+    opt: bool = false
+    cnames: Vec<Cname> = []
+    addresses: Vec<AddressRecord> = []
+    services: Vec<Service> = []
+    /// From the SOA of the authority section: the smaller of its TTL and MINIMUM field.
+    negative_ttl: Option<u32> = .None
+}
+
+/// The lower-case wire form of `name`, with or without a final dot. `.None` for the root, an empty
+/// label, a label over 63 bytes or a name over 255.
+priv fn encode_name(name: str) -> Option<Vec<u8>> {
+    let end = if name.ends_with(".") { name.len() - 1 } else { name.len() }
+    // 255 bytes of wire form are 253 characters of text.
+    if end == 0 || end > 253 { return .None }
+    let out = Vec.with_capacity<u8>(end + 2)
+    let start: u64 = 0
+    for i in 0..=end {
+        if i < end && name.byte(i) != '.' { continue }
+        let len = i - start
+        if len == 0 || len > 63 { return .None }
+        out.push(len.to_u8())
+        for j in start..i { out.push(std.text.ascii_lower(name.byte(j))) }
+        start = i + 1
+    }
+    out.push(0)
+    .Some(out)
+}
+
+/// The text of a wire name, without the final dot.
+priv fn name_text(wire: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(wire.len())
+    let at: u64 = 0
+    while at < wire.len() && wire[at] != 0 {
+        if at > 0 { out.push_byte('.') }
+        let end = std.num.min(at + 1 + wire[at].to_u64(), wire.len())
+        out.push_bytes(wire[at + 1..end])
+        at = end
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The wire name at `at` of `msg` and the offset after it. A compression pointer must point
+/// before the start of the labels that it ends, so no chain of pointers can loop.
+priv fn read_name(msg: [u8], at: u64) -> (Vec<u8>, u64) fails { Malformed } {
+    let out: Vec<u8> = []
+    let pos = at
+    let floor = at
+    let after: Option<u64> = .None
+    while true {
+        if pos >= msg.len() { fail Malformed {} }
+        let len = msg[pos]
+        if len & 0xc0 == 0xc0 {
+            if pos + 1 >= msg.len() { fail Malformed {} }
+            let target = ((len & 0x3f).to_u64() << 8) | msg[pos + 1].to_u64()
+            if target >= floor { fail Malformed {} }
+            if after is .None { after = .Some(pos + 2) }
+            floor = target
+            pos = target
+            continue
+        }
+        // 0x40 and 0x80 are reserved label types.
+        if len & 0xc0 != 0 { fail Malformed {} }
+        if len == 0 { break }
+        let end = pos + 1 + len.to_u64()
+        if end > msg.len() || out.len() + len.to_u64() + 2 > 255 { fail Malformed {} }
+        out.push(len)
+        for i in pos + 1..end { out.push(std.text.ascii_lower(msg[i])) }
+        pos = end
+    }
+    out.push(0)
+    (out, after ?? pos + 1)
+}
+
+/// The query for `name` (wire form) with recursion desired and, when `edns`, an OPT record.
+priv fn encode_query(id: u16, name: [u8], qtype: u16, edns: bool) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(name.len() + 27)
+    out.push_u16_be(id)
+    out.push_u16_be(0x0100)
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(if edns { 1 } else { 0 })
+    out.push_bytes(name)
+    out.push_u16_be(qtype)
+    out.push_u16_be(CLASS_IN)
+    if edns {
+        out.push(0)
+        out.push_u16_be(TYPE_OPT)
+        out.push_u16_be(UDP_SIZE)
+        out.push_u32_be(0)
+        out.push_u16_be(0)
+    }
+    out
+}
+
+priv fn need(msg: [u8], at: u64, len: u64) fails { Malformed } {
+    if at > msg.len() || len > msg.len() - at { fail Malformed {} }
+}
+
+priv fn u16_at(msg: [u8], at: u64) -> u16 {
+    (msg[at].to_u16() << 8) | msg[at + 1].to_u16()
+}
+
+priv fn u32_at(msg: [u8], at: u64) -> u32 {
+    (u16_at(msg, at).to_u32() << 16) | u16_at(msg, at + 2).to_u32()
+}
+
+/// A TTL; RFC 2181 reads one with the top bit set as 0.
+priv fn ttl_at(msg: [u8], at: u64) -> u32 {
+    let ttl = u32_at(msg, at)
+    if ttl > 0x7fff_ffff { 0 } else { ttl }
+}
+
+/// The reply to the query `id` for `name` (wire form) and `qtype`. `.None` when `msg` is not that
+/// reply: another id, not a response or another question.
+priv fn decode_reply(msg: [u8], id: u16, name: [u8], qtype: u16) -> Option<Reply> fails { Malformed } {
+    if msg.len() < 12 || u16_at(msg, 0) != id { return .None }
+    let flags = u16_at(msg, 2)
+    if flags & 0x8000 == 0 || flags & 0x7800 != 0 { return .None }
+    let reply = Reply { rcode: flags & 0x000f, truncated: flags & 0x0200 != 0 }
+    let at: u64 = 12
+    let questions = u16_at(msg, 4)
+    if questions == 1 {
+        let (asked, next) = read_name(msg, at)?
+        need(msg, next, 4)?
+        if asked.view_of() != name || u16_at(msg, next) != qtype || u16_at(msg, next + 2) != CLASS_IN {
+            return .None
+        }
+        at = next + 4
+    } else if questions != 0 || reply.rcode == NOERROR {
+        // Only an error reply may leave out the question.
+        return .None
+    }
+    // A truncated reply is asked again over TCP; its records may be cut.
+    if reply.truncated { return .Some(reply) }
+    for section in 0..3 {
+        let count = u16_at(msg, 6 + 2 * section)
+        for _ in 0..count {
+            let (owner, next) = read_name(msg, at)?
+            need(msg, next, 10)?
+            let rtype = u16_at(msg, next)
+            let class = u16_at(msg, next + 2)
+            let data = next + 10
+            let len = u16_at(msg, next + 8).to_u64()
+            need(msg, data, len)?
+            at = data + len
+            if section == 2 {
+                // The OPT record holds the high bits of the error code in its TTL.
+                if rtype == TYPE_OPT {
+                    reply.opt = true
+                    reply.rcode |= ((u32_at(msg, next + 4) >> 24) << 4).to_u16()
+                }
+                continue
+            }
+            if class != CLASS_IN { continue }
+            let ttl = ttl_at(msg, next + 4)
+            if section == 1 {
+                if rtype == TYPE_SOA {
+                    let (_, serial) = read_name(msg, read_name(msg, data)?.1)?
+                    if serial + 20 != data + len { fail Malformed {} }
+                    reply.negative_ttl = .Some(std.num.min(ttl, ttl_at(msg, serial + 16)))
+                }
+                continue
+            }
+            if rtype == TYPE_A {
+                if len != 4 { fail Malformed {} }
+                let ip = std.sys.Ipv4Addr.from_octets([msg[data], msg[data + 1], msg[data + 2], msg[data + 3]])
+                reply.addresses.push(AddressRecord { owner, address: .V4(ip), ttl })
+            } else if rtype == TYPE_AAAA {
+                if len != 16 { fail Malformed {} }
+                let octets: [u8; 16] = [0; 16]
+                for i in 0..16 { octets[i] = msg[data + i] }
+                reply.addresses.push(AddressRecord { owner, address: .V6(std.sys.Ipv6Addr.from_octets(octets)), ttl })
+            } else if rtype == TYPE_CNAME {
+                let (target, end) = read_name(msg, data)?
+                if end != data + len { fail Malformed {} }
+                reply.cnames.push(Cname { owner, target, ttl })
+            } else if rtype == TYPE_SRV {
+                if len < 7 { fail Malformed {} }
+                let (target, end) = read_name(msg, data + 6)?
+                if end != data + len { fail Malformed {} }
+                reply.services.push(Service {
+                    owner,
+                    priority: u16_at(msg, data),
+                    weight: u16_at(msg, data + 2),
+                    port: u16_at(msg, data + 4),
+                    target,
+                    ttl,
+                })
+            }
+        }
+    }
+    .Some(reply)
+}

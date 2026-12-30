@@ -1,0 +1,329 @@
+/// `resolver`: a DNS client for the peer scheduler. `start` takes a `peers.Query` and never blocks;
+/// `poll` moves retransmissions and deadlines and returns the finished lookups, each as the
+/// event `peers` takes. One task owns a resolver.
+namespace resolver
+
+// The sockets: each transmission has its own connected UDP socket or TCP connection, so the kernel
+// drops packets from other sources and every query leaves from a fresh port.
+
+/// The longest DNS message, and its TCP length prefix.
+priv const MAX_MESSAGE: u64 = 65_535
+
+priv struct Socket {
+    used: bool = false
+    txn: u64 = 0
+    tcp: bool = false
+    connecting: bool = false
+    /// TCP: the query after its length, and the bytes of it that left.
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// TCP: the reply so far.
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+@derive(Copy, Eq)
+priv struct FileStamp {
+    modified: i64
+    len: u64
+    inode: u64
+}
+
+@derive(Copy, Eq)
+priv struct Stamps {
+    resolv_conf: Option<FileStamp> = .None
+    hosts: Option<FileStamp> = .None
+}
+
+priv struct Loaded {
+    servers: Vec<std.sys.SocketAddr>
+    hosts: Vec<HostEntry>
+    stamps: Stamps
+}
+
+pub linear struct Resolver {
+    priv engine: Engine,
+    priv source: Source,
+    priv stamps: Stamps,
+    priv poller: std.sys.Poller,
+    priv ready: Vec<std.sys.PollEvent>,
+    priv sockets: Vec<Socket>,
+    priv fds: Vec<Option<std.os.Fd>>,
+    priv datagram: std.bytes.Bytes,
+}
+
+/// Reads the source and opens a poller. A host file that is missing is empty.
+pub fn Resolver.open(config: Config) -> Resolver
+    needs { std.sys.Fs, std.sys.Poll, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno }
+    requires config.timing.attempts > 0 && config.timing.attempt_millis > 0 && config.timing.question_millis > 0
+        && config.limits.lookups > 0 && config.limits.questions > 0
+{
+    let seed: u64 = 0
+    for b in std.sys.Random.bytes(8)? { seed = (seed << 8) | b.to_u64() }
+    let loaded = load(config.source)?
+    let engine = Engine {
+        servers: move loaded.servers,
+        hosts: move loaded.hosts,
+        families: config.families,
+        timing: config.timing,
+        limits: config.limits,
+        rng: std.rand.seeded(seed),
+    }
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    Resolver {
+        engine,
+        source: config.source.clone(),
+        stamps: loaded.stamps,
+        poller,
+        ready: [],
+        sockets: [],
+        fds: Vec.new_linear<Option<std.os.Fd>>(),
+        datagram: std.bytes.Bytes.with_capacity(MAX_MESSAGE),
+    }
+}
+
+/// Takes one lookup; `id` names its answer, which a later [[Resolver.poll]] returns. Ids must be
+/// unique among the open lookups. `now` as for [[Resolver.poll]].
+pub fn Resolver.start(mut r: Resolver, id: u64, query: peers.Query, now: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+{
+    r.reload()
+    lookup(mut r.engine, id, query, now)
+    r.perform(now)
+}
+
+/// Drops lookup `id` and what only it waits for; it gets no answer. `false` when no open lookup or
+/// pending answer has this id.
+pub fn Resolver.cancel(mut r: Resolver, id: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let found = cancel_lookup(mut r.engine, id)
+    // Only closes: no message leaves here, so the time does not matter.
+    r.perform(0)
+    found
+}
+
+/// Retransmits, gives up on late questions, reads what arrived after waiting at most
+/// `wait_millis` for it, and returns the finished lookups. `now` is in milliseconds and must not
+/// go backwards.
+pub fn Resolver.poll(mut r: Resolver, now: u64, wait_millis: u64) -> Vec<Answer>
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    tick(mut r.engine, now)
+    r.perform(now)
+    let wait = match next_wakeup(r.engine) {
+        .Some(at) => std.num.min(wait_millis, at.saturating_sub(now)),
+        .None => wait_millis,
+    }
+    let timeout_ns = std.num.min(wait, 3_600_000) * 1_000_000
+    let _ = std.sys.Poll.wait(mut r.poller, mut r.ready, .Some(timeout_ns))?
+    for i in 0..r.ready.len() {
+        let event: std.sys.PollEvent = r.ready[i]
+        r.serve(event, now)
+    }
+    r.perform(now)
+    std.mem.take(mut r.engine.answers)
+}
+
+/// When [[Resolver.poll]] has to run even without a ready socket: a time in the past with answers
+/// to hand out, `.None` while no lookup is open.
+pub fn Resolver.wakeup(r: Resolver) -> Option<u64> {
+    next_wakeup(r.engine)
+}
+
+/// Closes every socket and the poller; open lookups get no answer.
+pub fn Resolver.close(move r: Resolver) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let Resolver { poller, fds, .. } = move r
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move held => close_held(move held) }
+    std.sys.Poll.close(mut poller)?
+}
+
+priv fn stamp_of(path: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlock) else { return .None }
+    defer std.sys.close_quiet(move fd)
+    let .Ok(stat) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    .Some(FileStamp { modified: stat.modified.ns, len: stat.len, inode: stat.inode })
+}
+
+/// The contents and stamp of `path`; a missing file is empty.
+priv fn read_file(path: str) -> (Vec<u8>, Option<FileStamp>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stamp = stamp_of(path)
+    let fd: std.os.Fd = match (try std.sys.Fs.open(path, .ReadNonBlock)) {
+        .Ok(fd) => fd,
+        .Err(e) => if e.kind is .NotFound { return ([], .None) } else { fail e },
+    }
+    defer std.sys.close_quiet(move fd)
+    let data = std.bytes.Bytes.with_capacity(4_096)
+    let _ = std.sys.Fs.read_at(fd, 0, MAX_FILE + 1, mut data)?
+    if data.len() > MAX_FILE { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    (data.into_vec(), stamp)
+}
+
+priv fn load(source: Source) -> Loaded needs { std.sys.Fs } fails { std.sys.IoError } {
+    match source {
+        .Static { servers, hosts } => Loaded { servers: servers.clone(), hosts: parse_hosts(hosts), stamps: Stamps {} },
+        .Files { resolv_conf, hosts } => {
+            let (conf, conf_stamp) = read_file(resolv_conf)?
+            let (names, hosts_stamp) = read_file(hosts)?
+            Loaded {
+                servers: server_addresses(parse_resolv_conf(conf)),
+                hosts: parse_hosts(names),
+                stamps: Stamps { resolv_conf: conf_stamp, hosts: hosts_stamp },
+            }
+        },
+    }
+}
+
+/// Reads the files again when one of them changed. A file that cannot be read keeps the old
+/// configuration and is tried again at the next lookup.
+priv fn Resolver.reload(mut r: Resolver) needs { std.sys.Fs } {
+    let .Files { resolv_conf, hosts } = r.source else { return }
+    let stamps = Stamps { resolv_conf: stamp_of(resolv_conf), hosts: stamp_of(hosts) }
+    if stamps == r.stamps { return }
+    let .Ok(loaded) = try load(r.source) else { return }
+    r.stamps = loaded.stamps
+    configure(mut r.engine, move loaded.servers, move loaded.hosts)
+}
+
+/// Does the engine's actions until there are none; a socket that cannot be opened or written is
+/// reported back, which may give further actions.
+priv fn Resolver.perform(mut r: Resolver, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    while !r.engine.actions.is_empty() {
+        let actions = std.mem.take(mut r.engine.actions)
+        for action in move actions {
+            match action {
+                .Close { txn } => r.close_socket(txn),
+                .Send { txn, server, tcp, message } => {
+                    if (try r.open_socket(txn, server, tcp, message)) is .Err(_) { on_error(mut r.engine, txn, now) }
+                },
+            }
+        }
+    }
+}
+
+priv fn Resolver.free_slot(mut r: Resolver) -> u64 {
+    if r.sockets.find_index({ s => !s.used }) is .Some(i) { return i }
+    r.sockets.push(Socket {})
+    r.fds.push_linear(.None)
+    r.sockets.len() - 1
+}
+
+priv fn Resolver.open_socket(mut r: Resolver, txn: u64, server: std.sys.SocketAddr, tcp: bool, message: [u8])
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    let slot = r.free_slot()
+    if !tcp {
+        let fd = std.sys.dial_udp(server)?
+        r.watch(slot, move fd, std.sys.Interest.of(.Readable))?
+        r.sockets[slot] = Socket { used: true, txn }
+        if r.fds[slot] is .Some(socket) { std.sys.Net.send(socket, message)? }
+        return
+    }
+    let out = std.bytes.Bytes.with_capacity(message.len() + 2)
+    out.push_u16_be(message.len().to_u16())
+    out.push_bytes(message)
+    let connecting = false
+    match std.sys.Net.connect_start(server)? {
+        .Connected { fd } => r.watch(slot, move fd, std.sys.Interest.of(.Writable))?,
+        .InProgress { fd } => {
+            connecting = true
+            r.watch(slot, move fd, std.sys.Interest.of(.Writable))?
+        },
+    }
+    r.sockets[slot] = Socket { used: true, txn, tcp: true, connecting, out }
+}
+
+/// Watches `fd` in `slot`; on a failure it is closed.
+priv fn Resolver.watch(mut r: Resolver, slot: u64, move fd: std.os.Fd, interest: std.sys.Interest)
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    let ready: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut r.poller, fd.borrow(), std.sys.Token { raw: slot }, interest)?
+    }
+    if ready is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    close_held(std.mem.replace<Option<std.os.Fd>>(mut r.fds[slot], .Some(move fd)))
+}
+
+priv fn close_held(move held: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn Resolver.close_socket(mut r: Resolver, txn: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(slot) = r.sockets.find_index({ s => s.used && s.txn == txn }) else { return }
+    r.sockets[slot] = Socket {}
+    if r.fds[slot] is .Some(fd) {
+        if (try std.sys.Poll.deregister_fd(mut r.poller, fd.borrow())) is .Err(_) {
+            // Closing the socket removes the registration too.
+        }
+    }
+    close_held(std.mem.replace<Option<std.os.Fd>>(mut r.fds[slot], .None))
+}
+
+priv fn Resolver.serve(mut r: Resolver, event: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let slot = event.token.raw
+    if slot >= r.sockets.len() || !r.sockets[slot].used { return }
+    let txn = r.sockets[slot].txn
+    let done: Result<(), std.sys.IoError> = if r.sockets[slot].tcp {
+        try r.stream(slot, txn, event, now)
+    } else {
+        try r.datagrams(slot, txn, now)
+    }
+    if done is .Err(_) { on_error(mut r.engine, txn, now) }
+}
+
+/// Reads a few datagrams; on a connected socket the kernel passes only those of the server.
+priv fn Resolver.datagrams(mut r: Resolver, slot: u64, txn: u64, now: u64)
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    for _ in 0..4 {
+        r.datagram.clear()
+        if r.fds[slot] is .Some(fd) {
+            match (try std.sys.Net.recv_upto(fd, mut r.datagram, MAX_MESSAGE)) {
+                .Ok(_) => {},
+                .Err(e) => if e.kind is .WouldBlock { return } else { fail e },
+            }
+        }
+        on_reply(mut r.engine, txn, r.datagram.view_of(), now)
+        // A decision about this transmission: what else it got does not matter.
+        if !r.engine.actions.is_empty() { return }
+    }
+}
+
+/// Connects, sends the query and collects the reply of a TCP transmission.
+priv fn Resolver.stream(mut r: Resolver, slot: u64, txn: u64, event: std.sys.PollEvent, now: u64)
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    if r.fds[slot] is .Some(fd) {
+        if r.sockets[slot].connecting {
+            if !(event.writable || event.error || event.hangup) { return }
+            std.sys.Net.connect_finish(fd)?
+            r.sockets[slot].connecting = false
+        }
+        if r.sockets[slot].sent < r.sockets[slot].out.len() {
+            match (try std.sys.Net.send_from(fd, r.sockets[slot].out, r.sockets[slot].sent)) {
+                .Ok(n) => r.sockets[slot].sent += n,
+                .Err(e) => if !(e.kind is .WouldBlock) { fail e },
+            }
+            if r.sockets[slot].sent < r.sockets[slot].out.len() { return }
+            std.sys.Poll.modify_fd(mut r.poller, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))?
+            return
+        }
+        let room = MAX_MESSAGE + 2 - r.sockets[slot].input.len()
+        match (try std.sys.Net.recv_upto(fd, mut r.sockets[slot].input, room)) {
+            .Ok(n) => if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } },
+            .Err(e) => if e.kind is .WouldBlock { return } else { fail e },
+        }
+    }
+    let input = r.sockets[slot].input.view_of()
+    if input.len() < 2 { return }
+    let len = (input[0].to_u64() << 8) | input[1].to_u64()
+    if input.len() < 2 + len { return }
+    on_reply(mut r.engine, txn, input[2..2 + len], now)
+}

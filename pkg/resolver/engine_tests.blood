@@ -1,0 +1,646 @@
+/// The engine with scripted servers and a caller's clock: no socket, every reply is built here.
+namespace resolver
+
+priv fn at(text: str) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.parse(text) ?? std.sys.SocketAddr.localhost(1)
+}
+
+priv fn first() -> std.sys.SocketAddr { at("10.0.0.1:53") }
+priv fn second() -> std.sys.SocketAddr { at("10.0.0.2:53") }
+
+priv fn engine_with(servers: [std.sys.SocketAddr], hosts: str, families: Families, limits: Limits, seed: u64) -> Engine {
+    Engine {
+        servers: servers.to_vec(),
+        hosts: parse_hosts(hosts),
+        families,
+        timing: TIMING,
+        limits,
+        rng: std.rand.seeded(seed),
+    }
+}
+
+priv fn engine(families: Families) -> Engine { engine_with([first()], "", families, Limits {}, 1) }
+
+priv fn host(name: str) -> peers.Query { .Host { name: name.clone(), port: 3001 } }
+
+// ---- the server side of the script ----
+
+/// The question name of a query and the offset after it.
+priv fn question_of(msg: [u8]) -> (Vec<u8>, u64) {
+    read_name(msg, 12) catch { Malformed { .. } => ([], 12) }
+}
+
+priv struct Rr {
+    name: str
+    rtype: u16
+    ttl: u32
+    data: Vec<u8>
+}
+
+priv fn wire(name: str) -> Vec<u8> {
+    if name == "." { return [0] }
+    encode_name(name) ?? [0]
+}
+
+priv fn a(name: str, ttl: u32, ip: str) -> Rr {
+    let address = std.sys.Ipv4Addr.parse(ip) ?? std.sys.Ipv4Addr.UNSPECIFIED
+    let data: Vec<u8> = []
+    for b in address.octets() { data.push(b) }
+    Rr { name: name.clone(), rtype: TYPE_A, ttl, data }
+}
+
+priv fn aaaa(name: str, ttl: u32, ip: str) -> Rr {
+    let address = std.sys.Ipv6Addr.parse(ip) ?? std.sys.Ipv6Addr.UNSPECIFIED
+    let data: Vec<u8> = []
+    for b in address.octets() { data.push(b) }
+    Rr { name: name.clone(), rtype: TYPE_AAAA, ttl, data }
+}
+
+priv fn cname(name: str, ttl: u32, target: str) -> Rr {
+    Rr { name: name.clone(), rtype: TYPE_CNAME, ttl, data: wire(target) }
+}
+
+priv fn srv(name: str, ttl: u32, priority: u16, weight: u16, port: u16, target: str) -> Rr {
+    let data: Vec<u8> = []
+    data.push_u16_be(priority)
+    data.push_u16_be(weight)
+    data.push_u16_be(port)
+    data.push_bytes(wire(target))
+    Rr { name: name.clone(), rtype: TYPE_SRV, ttl, data }
+}
+
+priv fn soa(zone: str, ttl: u32, minimum: u32) -> Rr {
+    let data = wire("ns.lab.test")
+    data.push_bytes(wire("admin.lab.test"))
+    for value in [1u32, 3600, 600, 86400, minimum] { data.push_u32_be(value) }
+    Rr { name: zone.clone(), rtype: TYPE_SOA, ttl, data }
+}
+
+/// A reply to `query` as a server sends it: the query's id and question, the flags of an answer
+/// with `rcode` (and TC when `truncated`), then the records. The question's name is compressed.
+priv fn reply_with(query: [u8], rcode: u16, truncated: bool, answers: [Rr], authority: [Rr]) -> Vec<u8> {
+    let question = question_of(query)
+    let out: Vec<u8> = []
+    out.push(query[0])
+    out.push(query[1])
+    out.push_u16_be(0x8580 | rcode | (if truncated { 0x0200u16 } else { 0 }))
+    out.push_u16_be(1)
+    out.push_u16_be(answers.len().to_u16())
+    out.push_u16_be(authority.len().to_u16())
+    out.push_u16_be(0)
+    for i in 12..question.1 + 4 { out.push(query[i]) }
+    for r in answers { put(mut out, r, question.0) }
+    for r in authority { put(mut out, r, question.0) }
+    out
+}
+
+priv fn put(mut out: Vec<u8>, r: Rr, question: [u8]) {
+    let name = wire(r.name)
+    if name.view_of() == question {
+        out.push(0xc0)
+        out.push(12)
+    } else {
+        out.push_bytes(name)
+    }
+    out.push_u16_be(r.rtype)
+    out.push_u16_be(CLASS_IN)
+    out.push_u32_be(r.ttl)
+    out.push_u16_be(r.data.len().to_u16())
+    out.push_bytes(r.data)
+}
+
+priv fn reply(query: [u8], answers: [Rr]) -> Vec<u8> { reply_with(query, NOERROR, false, answers, []) }
+
+priv fn negative(query: [u8], rcode: u16, ttl: u32) -> Vec<u8> {
+    reply_with(query, rcode, false, [], [soa("lab.test", ttl, ttl)])
+}
+
+// ---- what the engine did ----
+
+priv struct Sent {
+    txn: u64
+    server: std.sys.SocketAddr
+    tcp: bool
+    name: str
+    qtype: u16
+    message: Vec<u8>
+}
+
+/// The messages and closed transmissions since the last call.
+priv fn actions(mut e: Engine) -> (Vec<Sent>, Vec<u64>) {
+    let sent: Vec<Sent> = []
+    let closed: Vec<u64> = []
+    for action in move std.mem.take(mut e.actions) {
+        match action {
+            .Close { txn } => closed.push(txn),
+            .Send { txn, server, tcp, message } => {
+                let question = question_of(message)
+                let qtype = u16_at(message, question.1)
+                let name = name_text(question.0)
+                sent.push(Sent { txn, server, tcp, name, qtype, message })
+            },
+        }
+    }
+    (sent, closed)
+}
+
+priv fn sends(mut e: Engine) -> Vec<Sent> { actions(mut e).0 }
+
+priv fn answers(mut e: Engine) -> Vec<Answer> { std.mem.take(mut e.answers) }
+
+priv fn resolved_to(id: u64, addresses: [std.sys.SocketAddr], ttl_millis: u64) -> Answer {
+    Answer { id, outcome: .Resolved { addresses: addresses.to_vec(), ttl_millis } }
+}
+
+priv fn failed(id: u64, failure: Failure) -> Answer { Answer { id, outcome: .Failed { failure } } }
+
+/// Answers every sent question of type `qtype` with `records`.
+priv fn answer_type(mut e: Engine, sent: [Sent], qtype: u16, records: [Rr], now: u64) {
+    for s in sent {
+        if s.qtype == qtype { on_reply(mut e, s.txn, reply(s.message, records), now) }
+    }
+}
+
+// ---- tests ----
+
+test "a host lookup asks AAAA and A, merges them with the query port and the longest TTL" {
+    let e = engine(.Both)
+    lookup(mut e, 7, host("Relay.Lab.test."), 0)
+    let sent = sends(mut e)
+    assert sent.len() == 2 && sent[0].qtype == TYPE_AAAA && sent[1].qtype == TYPE_A
+    assert sent[0].name == "relay.lab.test" && sent[0].server == first() && !sent[0].tcp
+    answer_type(mut e, sent, TYPE_A, [a("relay.lab.test", 30, "192.0.2.1"), a("relay.lab.test", 30, "192.0.2.2")], 10)
+    assert answers(mut e).is_empty()
+    answer_type(mut e, sent, TYPE_AAAA, [aaaa("relay.lab.test", 5_000, "2001:db8::1")], 20)
+    assert answers(mut e) == [resolved_to(7, [at("[2001:db8::1]:3001"), at("192.0.2.1:3001"), at("192.0.2.2:3001")], 900_000)]
+    assert e.questions.is_empty() && e.lookups.is_empty()
+    assert actions(mut e).1.len() == 2
+}
+
+test "TTLs below a minute read as a minute, and a TTL with the top bit set as zero" {
+    let e = engine(.V4)
+    lookup(mut e, 1, host("one.lab.test"), 0)
+    answer_type(mut e, sends(mut e), TYPE_A, [a("one.lab.test", 5, "192.0.2.1")], 0)
+    lookup(mut e, 2, host("two.lab.test"), 0)
+    answer_type(mut e, sends(mut e), TYPE_A, [a("two.lab.test", 0x8000_0000, "192.0.2.2")], 0)
+    assert answers(mut e) == [resolved_to(1, [at("192.0.2.1:3001")], 60_000), resolved_to(2, [at("192.0.2.2:3001")], 60_000)]
+}
+
+test "NXDOMAIN from every family is no such name, no address at all is an empty success" {
+    let e = engine(.Both)
+    lookup(mut e, 1, host("missing.lab.test"), 0)
+    for s in sends(mut e) { on_reply(mut e, s.txn, negative(s.message, NXDOMAIN, 30), 0) }
+    lookup(mut e, 2, host("empty.lab.test"), 0)
+    for s in sends(mut e) { on_reply(mut e, s.txn, negative(s.message, NOERROR, 30), 0) }
+    let done = answers(mut e)
+    assert done == [failed(1, .NoSuchName), resolved_to(2, [], 60_000)]
+    match done[0].clone().event() {
+        .ResolveFailed { id, no_such_name } => assert id == 1 && no_such_name,
+        _ => assert false,
+    }
+    match done[1].clone().event() {
+        .Resolved { id, addresses, ttl_millis } => assert id == 2 && addresses.is_empty() && ttl_millis == 60_000,
+        _ => assert false,
+    }
+}
+
+test "one family that fails does not fail the lookup, but it keeps NXDOMAIN from being certain" {
+    let e = engine(.Both)
+    lookup(mut e, 1, host("relay.lab.test"), 0)
+    let sent = sends(mut e)
+    answer_type(mut e, sent, TYPE_A, [a("relay.lab.test", 100, "192.0.2.1")], 0)
+    for s in sent {
+        if s.qtype == TYPE_AAAA { on_reply(mut e, s.txn, reply_with(s.message, 2, false, [], []), 0) }
+    }
+    // SERVFAIL is retried on the same single server until the attempts are used up.
+    for _ in 0..2 {
+        for s in sends(mut e) { on_reply(mut e, s.txn, reply_with(s.message, 2, false, [], []), 0) }
+    }
+    assert answers(mut e) == [resolved_to(1, [at("192.0.2.1:3001")], 100_000)]
+
+    lookup(mut e, 2, host("gone.lab.test"), 0)
+    let sent = sends(mut e)
+    for s in sent {
+        if s.qtype == TYPE_AAAA { on_reply(mut e, s.txn, negative(s.message, NXDOMAIN, 30), 0) }
+    }
+    for s in sent {
+        if s.qtype == TYPE_A { on_reply(mut e, s.txn, reply_with(s.message, 5, false, [], []), 0) }
+    }
+    for _ in 0..2 {
+        for s in sends(mut e) { on_reply(mut e, s.txn, reply_with(s.message, 5, false, [], []), 0) }
+    }
+    assert answers(mut e) == [failed(2, .Server { rcode: 5 })]
+}
+
+test "the listening families choose the record types asked" {
+    let v4 = engine(.V4)
+    lookup(mut v4, 1, host("relay.lab.test"), 0)
+    let sent = sends(mut v4)
+    assert sent.len() == 1 && sent[0].qtype == TYPE_A
+    let v6 = engine(.V6)
+    lookup(mut v6, 1, host("relay.lab.test"), 0)
+    let sent = sends(mut v6)
+    assert sent.len() == 1 && sent[0].qtype == TYPE_AAAA
+}
+
+test "errors move on to the next server at once and report the last one" {
+    let e = engine_with([first(), second()], "", .V4, Limits {}, 1)
+    lookup(mut e, 1, host("relay.lab.test"), 0)
+    let one = sends(mut e)
+    on_reply(mut e, one[0].txn, reply_with(one[0].message, 2, false, [], []), 1)
+    let (two, closed) = actions(mut e)
+    assert two.len() == 1 && two[0].server == second() && closed == [one[0].txn]
+    on_error(mut e, two[0].txn, 2)
+    let three = sends(mut e)
+    assert three[0].server == first()
+    on_reply(mut e, three[0].txn, reply_with(three[0].message, 5, false, [], []), 3)
+    assert answers(mut e) == [failed(1, .Server { rcode: 5 })]
+}
+
+test "a silent server is retried on the next, and its late reply still counts" {
+    let e = engine_with([first(), second()], "", .V4, Limits {}, 1)
+    lookup(mut e, 1, host("relay.lab.test"), 0)
+    let one = sends(mut e)
+    assert next_wakeup(e) == .Some(1_000)
+    tick(mut e, 999)
+    assert sends(mut e).is_empty()
+    tick(mut e, 1_000)
+    let two = sends(mut e)
+    assert two.len() == 1 && two[0].server == second()
+    on_reply(mut e, one[0].txn, reply(one[0].message, [a("relay.lab.test", 100, "192.0.2.1")]), 1_500)
+    assert answers(mut e) == [resolved_to(1, [at("192.0.2.1:3001")], 100_000)]
+    assert actions(mut e).1 == [one[0].txn, two[0].txn]
+    assert next_wakeup(e) == .None
+}
+
+test "a question fails at its deadline" {
+    let e = engine(.V4)
+    lookup(mut e, 1, host("relay.lab.test"), 0)
+    tick(mut e, 1_000)
+    tick(mut e, 2_000)
+    let (sent, _) = actions(mut e)
+    assert sent.len() == 3
+    assert next_wakeup(e) == .Some(3_000)
+    tick(mut e, 2_999)
+    assert answers(mut e).is_empty() && sends(mut e).is_empty()
+    tick(mut e, 3_000)
+    assert answers(mut e) == [failed(1, .Timeout)]
+    assert actions(mut e).1.len() == 3
+}
+
+test "a truncated reply is asked again over TCP of the same server" {
+    let e = engine_with([first(), second()], "", .V4, Limits {}, 1)
+    lookup(mut e, 1, host("big.lab.test"), 0)
+    let udp = sends(mut e)
+    on_reply(mut e, udp[0].txn, reply_with(udp[0].message, NOERROR, true, [], []), 1)
+    let (tcp, closed) = actions(mut e)
+    assert tcp.len() == 1 && tcp[0].tcp && tcp[0].server == first() && closed == [udp[0].txn]
+    on_reply(mut e, tcp[0].txn, reply(tcp[0].message, [a("big.lab.test", 100, "192.0.2.1")]), 2)
+    assert answers(mut e) == [resolved_to(1, [at("192.0.2.1:3001")], 100_000)]
+}
+
+test "a server that refuses EDNS is asked without it" {
+    let e = engine(.V4)
+    lookup(mut e, 1, host("relay.lab.test"), 0)
+    let one = sends(mut e)
+    assert u16_at(one[0].message, 10) == 1
+    on_reply(mut e, one[0].txn, reply_with(one[0].message, FORMERR, false, [], []), 0)
+    let two = sends(mut e)
+    assert two.len() == 1 && u16_at(two[0].message, 10) == 0 && two[0].message.len() + 11 == one[0].message.len()
+    on_reply(mut e, two[0].txn, reply(two[0].message, [a("relay.lab.test", 100, "192.0.2.1")]), 0)
+    assert answers(mut e) == [resolved_to(1, [at("192.0.2.1:3001")], 100_000)]
+}
+
+test "CNAME chains are followed, a target left out is asked, and loops end" {
+    let e = engine(.V4)
+    lookup(mut e, 1, host("chain.lab.test"), 0)
+    answer_type(mut e, sends(mut e), TYPE_A, [
+        cname("chain.lab.test", 50, "alias.lab.test"),
+        cname("alias.lab.test", 300, "relay.lab.test"),
+        a("relay.lab.test", 200, "192.0.2.1"),
+        a("unrelated.lab.test", 200, "192.0.2.9"),
+    ], 0)
+    assert answers(mut e) == [resolved_to(1, [at("192.0.2.1:3001")], 200_000)]
+
+    lookup(mut e, 2, host("outside.lab.test"), 0)
+    answer_type(mut e, sends(mut e), TYPE_A, [cname("outside.lab.test", 300, "relay.other.test")], 0)
+    let target = sends(mut e)
+    assert target.len() == 1 && target[0].name == "relay.other.test"
+    answer_type(mut e, target, TYPE_A, [a("relay.other.test", 100, "203.0.113.5")], 0)
+    assert answers(mut e) == [resolved_to(2, [at("203.0.113.5:3001")], 100_000)]
+
+    lookup(mut e, 3, host("loop.lab.test"), 0)
+    answer_type(mut e, sends(mut e), TYPE_A, [cname("loop.lab.test", 9, "loop2.lab.test"), cname("loop2.lab.test", 9, "loop.lab.test")], 0)
+    assert answers(mut e) == [failed(3, .CnameChain)]
+
+    lookup(mut e, 4, host("nodata.lab.test"), 0)
+    for s in sends(mut e) {
+        let records = [cname("nodata.lab.test", 300, "void.lab.test")]
+        on_reply(mut e, s.txn, reply_with(s.message, NOERROR, false, records, [soa("lab.test", 30, 30)]), 0)
+    }
+    assert answers(mut e) == [resolved_to(4, [], 60_000)]
+}
+
+test "replies for another id or question are ignored, broken ones count as failed attempts" {
+    let e = engine(.V4)
+    lookup(mut e, 1, host("relay.lab.test"), 0)
+    let one = sends(mut e)
+    let other = reply(one[0].message, [a("relay.lab.test", 100, "192.0.2.6")])
+    other[1] = other[1] ^ 1
+    on_reply(mut e, one[0].txn, other, 0)
+    let asked = encode_query(u16_at(one[0].message, 0), wire("other.lab.test"), TYPE_A, true)
+    on_reply(mut e, one[0].txn, reply(asked, [a("other.lab.test", 100, "192.0.2.6")]), 0)
+    let (sent, closed) = actions(mut e)
+    assert sent.is_empty() && closed.is_empty() && answers(mut e).is_empty()
+
+    let cut = reply(one[0].message, [a("relay.lab.test", 100, "192.0.2.1")])
+    cut.truncate(cut.len() - 2)
+    on_reply(mut e, one[0].txn, cut, 0)
+    let (two, closed) = actions(mut e)
+    assert two.len() == 1 && closed == [one[0].txn]
+    on_reply(mut e, two[0].txn, reply(two[0].message, [a("relay.lab.test", 100, "192.0.2.1")]), 0)
+    assert answers(mut e) == [resolved_to(1, [at("192.0.2.1:3001")], 100_000)]
+}
+
+/// The target and port chosen for one SRV lookup with `seed`.
+priv fn pick(seed: u64, records: [Rr]) -> (str, u16) {
+    let e = engine_with([first()], "", .V4, Limits {}, seed)
+    lookup(mut e, 1, .Srv { name: "_cardano._tcp.lab.test" }, 0)
+    let service = sends(mut e)
+    assert service.len() == 1 && service[0].qtype == TYPE_SRV
+    on_reply(mut e, service[0].txn, reply(service[0].message, records), 0)
+    let target = sends(mut e)
+    assert target.len() == 1
+    let chosen = target[0].name.clone()
+    answer_type(mut e, target, TYPE_A, [a(chosen, 1_000, "192.0.2.1")], 0)
+    let done = answers(mut e)
+    match done[0].outcome.clone() {
+        .Resolved { addresses, ttl_millis } => {
+            // The TTL is the SRV record's, not the address record's.
+            assert ttl_millis == 200_000
+            (chosen, addresses[0].port())
+        },
+        _ => ("", 0),
+    }
+}
+
+test "SRV takes the lowest priority and draws one target by weight, with its port" {
+    let records = [
+        srv("_cardano._tcp.lab.test", 200, 20, 100, 3009, "c.lab.test"),
+        srv("_cardano._tcp.lab.test", 200, 10, 3, 3001, "a.lab.test"),
+        srv("_cardano._tcp.lab.test", 200, 10, 1, 3002, "b.lab.test"),
+        srv("_cardano._tcp.lab.test", 200, 5, 1, 3003, "."),
+    ]
+    let a_count: u64 = 0
+    let b_count: u64 = 0
+    for seed in 0..400u64 {
+        let (target, port) = pick(seed, records)
+        if target == "a.lab.test" && port == 3001 { a_count += 1 }
+        if target == "b.lab.test" && port == 3002 { b_count += 1 }
+    }
+    // A draw from 0 to the total weight 4: a takes 4 of 5 values, b one.
+    assert a_count + b_count == 400 && a_count > 290 && b_count > 50
+
+    let unweighted = [
+        srv("_cardano._tcp.lab.test", 200, 1, 0, 3001, "a.lab.test"),
+        srv("_cardano._tcp.lab.test", 200, 1, 0, 3002, "b.lab.test"),
+    ]
+    for seed in 0..20u64 { assert pick(seed, unweighted).0 == "a.lab.test" }
+}
+
+test "an SRV service of '.' gives no address, SRV failures fail the lookup" {
+    let e = engine(.Both)
+    lookup(mut e, 1, .Srv { name: "_none._tcp.lab.test" }, 0)
+    let sent = sends(mut e)
+    on_reply(mut e, sent[0].txn, reply(sent[0].message, [srv("_none._tcp.lab.test", 300, 0, 0, 0, ".")]), 0)
+    lookup(mut e, 2, .Srv { name: "_gone._tcp.lab.test" }, 0)
+    let sent = sends(mut e)
+    on_reply(mut e, sent[0].txn, negative(sent[0].message, NXDOMAIN, 30), 0)
+    assert sends(mut e).is_empty()
+    assert answers(mut e) == [resolved_to(1, [], 60_000), failed(2, .NoSuchName)]
+}
+
+test "answers are cached for their smallest TTL and negative ones for their SOA" {
+    let e = engine(.Both)
+    lookup(mut e, 1, host("relay.lab.test"), 0)
+    let sent = sends(mut e)
+    answer_type(mut e, sent, TYPE_A, [a("relay.lab.test", 120, "192.0.2.1")], 0)
+    answer_type(mut e, sent, TYPE_AAAA, [aaaa("relay.lab.test", 600, "2001:db8::1")], 0)
+    let _ = answers(mut e)
+    let _ = actions(mut e)
+
+    // 100 s later: no query, the TTL counts down.
+    lookup(mut e, 2, .Host { name: "relay.lab.test", port: 6000 }, 100_000)
+    assert sends(mut e).is_empty()
+    assert answers(mut e) == [resolved_to(2, [at("[2001:db8::1]:6000"), at("192.0.2.1:6000")], 500_000)]
+
+    // The A records expire first; only they are asked again.
+    lookup(mut e, 3, host("relay.lab.test"), 130_000)
+    let again = sends(mut e)
+    assert again.len() == 1 && again[0].qtype == TYPE_A
+    answer_type(mut e, again, TYPE_A, [a("relay.lab.test", 120, "192.0.2.2")], 130_000)
+    let _ = answers(mut e)
+
+    lookup(mut e, 4, host("missing.lab.test"), 200_000)
+    for s in sends(mut e) { on_reply(mut e, s.txn, negative(s.message, NXDOMAIN, 30), 200_000) }
+    lookup(mut e, 5, host("missing.lab.test"), 229_000)
+    assert sends(mut e).is_empty()
+    assert answers(mut e) == [failed(4, .NoSuchName), failed(5, .NoSuchName)]
+    lookup(mut e, 6, host("missing.lab.test"), 230_000)
+    assert sends(mut e).len() == 2
+
+    // New nameservers drop what the old ones said.
+    configure(mut e, [second()], [])
+    lookup(mut e, 7, host("relay.lab.test"), 240_000)
+    let sent = sends(mut e)
+    assert sent.len() == 2 && sent[0].server == second()
+}
+
+test "server failures and replies without a SOA are not cached" {
+    let e = engine(.V4)
+    lookup(mut e, 1, host("a.lab.test"), 0)
+    for s in sends(mut e) { on_reply(mut e, s.txn, reply_with(s.message, NXDOMAIN, false, [], []), 0) }
+    lookup(mut e, 2, host("a.lab.test"), 0)
+    let sent = sends(mut e)
+    assert sent.len() == 1
+    for s in sent { on_reply(mut e, s.txn, reply_with(s.message, 5, false, [], []), 0) }
+    for _ in 0..2 {
+        for s in sends(mut e) { on_reply(mut e, s.txn, reply_with(s.message, 5, false, [], []), 0) }
+    }
+    lookup(mut e, 3, host("a.lab.test"), 0)
+    assert sends(mut e).len() == 1
+}
+
+test "the cache stays within its limit and keeps what expires last" {
+    let e = engine_with([first()], "", .V4, Limits { cache: 2 }, 1)
+    for entry in [("x.lab.test", 500u32), ("y.lab.test", 100u32), ("z.lab.test", 300u32)] {
+        lookup(mut e, 1, host(entry.0), 0)
+        answer_type(mut e, sends(mut e), TYPE_A, [a(entry.0, entry.1, "192.0.2.1")], 0)
+    }
+    assert e.cache.len() == 2
+    lookup(mut e, 2, host("x.lab.test"), 0)
+    lookup(mut e, 3, host("z.lab.test"), 0)
+    assert sends(mut e).is_empty()
+    lookup(mut e, 4, host("y.lab.test"), 0)
+    assert sends(mut e).len() == 1
+}
+
+test "lookups share questions; cancel drops only what nobody else waits for" {
+    let e = engine(.Both)
+    lookup(mut e, 1, host("relay.lab.test"), 0)
+    lookup(mut e, 2, .Host { name: "relay.lab.test", port: 6000 }, 0)
+    let sent = sends(mut e)
+    assert sent.len() == 2
+    assert cancel_lookup(mut e, 1)
+    assert actions(mut e).1.is_empty()
+    answer_type(mut e, sent, TYPE_A, [a("relay.lab.test", 100, "192.0.2.1")], 0)
+    assert actions(mut e).1 == [sent[1].txn]
+    assert cancel_lookup(mut e, 2)
+    assert actions(mut e).1 == [sent[0].txn]
+    assert e.questions.is_empty() && e.lookups.is_empty() && answers(mut e).is_empty()
+    assert !cancel_lookup(mut e, 2)
+}
+
+test "too many lookups are refused and questions beyond the limit wait" {
+    let e = engine_with([first()], "", .V4, Limits { lookups: 2, questions: 1 }, 1)
+    lookup(mut e, 1, host("a.lab.test"), 0)
+    lookup(mut e, 2, host("b.lab.test"), 0)
+    lookup(mut e, 3, host("c.lab.test"), 0)
+    let sent = sends(mut e)
+    assert sent.len() == 1 && sent[0].name == "a.lab.test"
+    assert answers(mut e) == [failed(3, .Busy)]
+    // The waiting question has its own full deadline.
+    on_reply(mut e, sent[0].txn, reply(sent[0].message, [a("a.lab.test", 100, "192.0.2.1")]), 2_500)
+    let next = sends(mut e)
+    assert next.len() == 1 && next[0].name == "b.lab.test"
+    tick(mut e, 5_499)
+    assert answers(mut e) == [resolved_to(1, [at("192.0.2.1:3001")], 100_000)]
+    tick(mut e, 5_500)
+    assert answers(mut e) == [failed(2, .Timeout)]
+}
+
+test "cancelling the question in flight leaves the waiting one due at once" {
+    let e = engine_with([first()], "", .V4, Limits { questions: 1 }, 1)
+    lookup(mut e, 1, host("a.lab.test"), 0)
+    lookup(mut e, 2, host("b.lab.test"), 0)
+    let sent = sends(mut e)
+    assert cancel_lookup(mut e, 1) && actions(mut e).1 == [sent[0].txn]
+    assert next_wakeup(e) == .Some(0)
+    tick(mut e, 10)
+    let next = sends(mut e)
+    assert next.len() == 1 && next[0].name == "b.lab.test" && next_wakeup(e) == .Some(1_010)
+}
+
+test "a reply of the largest size is read and cut to the address limit" {
+    let e = engine(.V4)
+    lookup(mut e, 1, host("huge.lab.test"), 0)
+    let udp = sends(mut e)
+    on_reply(mut e, udp[0].txn, reply_with(udp[0].message, NOERROR, true, [], []), 0)
+    let tcp = sends(mut e)
+    let many = huge_answer(tcp[0].message)
+    assert many.len() > 64_000 && many.len() <= 65_535
+    on_reply(mut e, tcp[0].txn, many, 0)
+    let done = answers(mut e)
+    match done[0].outcome.clone() {
+        .Resolved { addresses, .. } => assert addresses.len() == 32 && addresses[0] == at("10.0.0.0:3001"),
+        _ => assert false,
+    }
+}
+
+/// About 64 kB: 4000 A records, as much as a TCP reply can hold.
+priv fn huge_answer(query: [u8]) -> Vec<u8> {
+    let records: Vec<Rr> = []
+    for i in 0..4_000u32 {
+        records.push(a("huge.lab.test", 100, "10.0.${i / 256}.${i % 256}"))
+    }
+    reply(query, records)
+}
+
+/// Runs the scheduler's lookups in the resolver against a scripted lab.test zone and returns the
+/// addresses it then connects to, sorted.
+priv fn connects_after_resolving(text: str, dialect: topology.Dialect) -> Vec<std.sys.SocketAddr>
+    fails { topology.Error, peers.Error }
+{
+    let scheduler = peers.Peers.new(peers.Config { seed: 1 }, topology.parse(text, dialect)?)?
+    let e = engine(.V4)
+    for action in scheduler.poll(0) {
+        if action is .Resolve { id, query } { lookup(mut e, id, query, 0) }
+    }
+    for _ in 0..2 {
+        for s in sends(mut e) {
+            let record = if s.qtype == TYPE_SRV {
+                srv("_cardano._tcp.lab.test", 100, 0, 0, 3005, "target.lab.test")
+            } else {
+                a(s.name, 100, if s.name == "target.lab.test" { "192.0.2.5" } else { "192.0.2.1" })
+            }
+            on_reply(mut e, s.txn, reply(s.message, [record]), 0)
+        }
+    }
+    for answer in move answers(mut e) { scheduler.handle(0, answer.event()) }
+    let connects: Vec<std.sys.SocketAddr> = []
+    for action in scheduler.poll(0) {
+        if action is .Connect { address, .. } { connects.push(address) }
+    }
+    connects.sort()
+    connects
+}
+
+test "names of node 10 and node 11 topologies resolve into scheduler connections" {
+    let legacy = "{\"Producers\": [{\"addr\": \"Relay.lab.test\", \"port\": 3001, \"valency\": 2}]}"
+    assert connects_after_resolving(legacy, .Legacy)? == [at("192.0.2.1:3001")]
+    let roots = "{\"localRoots\": [{\"accessPoints\": [{\"address\": \"relay.lab.test\", \"port\": 3001}], \"valency\": 1}], \"publicRoots\": []}"
+    assert connects_after_resolving(roots, .P2p)? == [at("192.0.2.1:3001")]
+    // Node 11: fully qualified names, and an access point without a port is an SRV name.
+    let srv_roots = "{\"localRoots\": [{\"accessPoints\": [{\"address\": \"relay.lab.test\", \"port\": 3001}, {\"address\": \"_cardano._tcp.lab.test\"}], \"valency\": 2}], \"publicRoots\": []}"
+    assert connects_after_resolving(srv_roots, .P2pNode11)? == [at("192.0.2.1:3001"), at("192.0.2.5:3005")]
+}
+
+test "literals and hosts file names need no query" {
+    let hosts = "# lab\n10.1.1.1  peer-a Peer-B.lab  # trailing\n::1 peer-a\nfe80::1%eth0 peer-z\nbogus peer-z\n"
+    let e = engine_with([first()], hosts, .Both, Limits {}, 1)
+    lookup(mut e, 1, host("192.0.2.7"), 0)
+    lookup(mut e, 2, host("2001:db8::7"), 0)
+    lookup(mut e, 3, host("PEER-A."), 0)
+    lookup(mut e, 4, host("peer-b.lab"), 0)
+    assert sends(mut e).is_empty()
+    assert answers(mut e) == [
+        resolved_to(1, [at("192.0.2.7:3001")], 900_000),
+        resolved_to(2, [at("[2001:db8::7]:3001")], 900_000),
+        resolved_to(3, [at("[::1]:3001"), at("10.1.1.1:3001")], 60_000),
+        resolved_to(4, [at("10.1.1.1:3001")], 60_000),
+    ]
+    lookup(mut e, 5, host("peer-z"), 0)
+    assert sends(mut e).len() == 2
+
+    // Only the listening family of a hosts entry counts; without it the name is asked.
+    let v4 = engine_with([first()], "::1 peer-a", .V4, Limits {}, 1)
+    lookup(mut v4, 1, host("peer-a"), 0)
+    assert sends(mut v4).len() == 1
+
+    // An SRV target in the hosts file keeps the SRV port and TTL.
+    let e = engine_with([first()], "10.2.2.2 target.lab.test", .V4, Limits {}, 1)
+    lookup(mut e, 6, .Srv { name: "_cardano._tcp.lab.test" }, 0)
+    let sent = sends(mut e)
+    on_reply(mut e, sent[0].txn, reply(sent[0].message, [srv("_cardano._tcp.lab.test", 200, 0, 0, 4000, "Target.lab.test")]), 0)
+    assert answers(mut e) == [resolved_to(6, [at("10.2.2.2:4000")], 200_000)]
+}
+
+test "without a nameserver only literals and the hosts file answer" {
+    let e = engine_with([], "10.1.1.1 peer-a", .Both, Limits {}, 1)
+    lookup(mut e, 1, host("peer-a"), 0)
+    lookup(mut e, 2, host("relay.lab.test"), 0)
+    lookup(mut e, 3, .Srv { name: "_cardano._tcp.lab.test" }, 0)
+    assert sends(mut e).is_empty()
+    assert answers(mut e) == [resolved_to(1, [at("10.1.1.1:3001")], 60_000), failed(2, .NoServers), failed(3, .NoServers)]
+}
+
+test "names that are not DNS names are refused" {
+    let e = engine(.Both)
+    lookup(mut e, 1, host("a..lab.test"), 0)
+    let long: str = ""
+    for _ in 0..64 { long.push("a") }
+    lookup(mut e, 2, host(long), 0)
+    lookup(mut e, 3, .Srv { name: "." }, 0)
+    assert sends(mut e).is_empty()
+    assert answers(mut e) == [failed(1, .BadName), failed(2, .BadName), failed(3, .BadName)]
+}

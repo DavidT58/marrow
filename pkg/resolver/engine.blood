@@ -1,0 +1,528 @@
+namespace resolver
+
+// The deterministic core: lookups, the questions they share, replies, retries and the cache. The
+// caller gives the time (milliseconds) and the random seed and moves the messages; nothing here
+// touches a socket.
+
+/// The reference clips DNS TTLs to this range, in seconds.
+priv const MIN_TTL: u32 = 60
+priv const MAX_TTL: u32 = 900
+
+/// What one question gave.
+priv enum Found {
+    /// The records of the asked type at the end of the CNAME chain, possibly none.
+    Records { addresses: Vec<AddressRecord>, services: Vec<Service> },
+    Failed { failure: Failure },
+}
+
+priv struct Lookup {
+    id: u64
+    /// The name of the open questions: the SRV name, then the chosen target.
+    name: Vec<u8>
+    /// Waiting for the SRV records of `name`.
+    service: bool
+    port: u16
+    /// The TTL of the chosen SRV record.
+    service_ttl: Option<u32> = .None
+    v6: Option<Found> = .None
+    v4: Option<Found> = .None
+}
+
+@derive(Eq, Hash)
+priv struct Key {
+    name: Vec<u8>
+    qtype: u16
+}
+
+@derive(Copy)
+priv struct Transmission {
+    txn: u64
+    server: std.sys.SocketAddr
+    query_id: u16
+    tcp: bool
+}
+
+priv struct Question {
+    key: Key
+    /// The name on the wire: the key's name or the CNAME target that replaced it.
+    ask: Vec<u8>
+    cnames: u64 = 0
+    /// The smallest TTL of the CNAME records followed.
+    chain_ttl: u32 = std.u32.MAX
+    edns: bool = true
+    /// Attempts started; TCP, EDNS and CNAME steps are not counted.
+    attempts: u32 = 0
+    /// When the newest transmission left.
+    sent: u64 = 0
+    /// Set by the first transmission; a question without one waits for a free slot.
+    deadline: Option<u64> = .None
+    open: Vec<Transmission> = []
+    last: Failure = .Timeout
+}
+
+priv struct Entry {
+    stored: u64
+    expires: u64
+    found: Found
+}
+
+/// What the socket side must do, in order.
+priv enum Action {
+    /// Send `message` to `server` on a new socket; over TCP, after its length.
+    Send { txn: u64, server: std.sys.SocketAddr, tcp: bool, message: Vec<u8> },
+    Close { txn: u64 },
+}
+
+priv struct Engine {
+    servers: Vec<std.sys.SocketAddr>
+    hosts: Vec<HostEntry>
+    families: Families
+    timing: Timing
+    limits: Limits
+    rng: std.rand.Rng
+    lookups: Vec<Lookup> = []
+    questions: Vec<Question> = []
+    cache: Map<Key, Entry> = Map.new()
+    txns: u64 = 0
+    actions: Vec<Action> = []
+    answers: Vec<Answer> = []
+}
+
+/// Replaces the nameservers and hosts entries. Cached answers may belong to another network.
+priv fn configure(mut e: Engine, move servers: Vec<std.sys.SocketAddr>, move hosts: Vec<HostEntry>) {
+    e.servers = servers
+    e.hosts = hosts
+    e.cache = Map.new()
+}
+
+/// Takes one lookup; literals, hosts file names and cached names are answered at once.
+priv fn lookup(mut e: Engine, id: u64, query: peers.Query, now: u64) {
+    if e.lookups.len() >= e.limits.lookups { return give(mut e, id, .Failed { failure: .Busy }) }
+    match query {
+        .Host { name, port } => {
+            if (try std.sys.IpAddr.parse(name)) is .Ok(ip) {
+                return resolved(mut e, id, [std.sys.SocketAddr.from_ip(ip, port)], MAX_TTL)
+            }
+            let .Some(wire) = encode_name(name) else { return give(mut e, id, .Failed { failure: .BadName }) }
+            e.lookups.push(Lookup { id, name: wire, service: false, port })
+            enter_addresses(mut e, e.lookups.len() - 1, now)
+        },
+        .Srv { name } => {
+            let .Some(wire) = encode_name(name) else { return give(mut e, id, .Failed { failure: .BadName }) }
+            e.lookups.push(Lookup { id, name: wire, service: true, port: 0 })
+            enter_service(mut e, e.lookups.len() - 1, now)
+        },
+    }
+    pump(mut e, now)
+}
+
+/// The SRV step of lookup `i`: the cache, else a question.
+priv fn enter_service(mut e: Engine, i: u64, now: u64) {
+    let key = Key { name: e.lookups[i].name.clone(), qtype: TYPE_SRV }
+    if cached(e, key, now) is .Some(found) { return choose_target(mut e, i, found.clone(), now) }
+    if e.servers.is_empty() { return finish(mut e, i, .Failed { failure: .NoServers }) }
+    ask(mut e, move key)
+}
+
+/// The address step of lookup `i`: the hosts file, else the cache, else questions.
+priv fn enter_addresses(mut e: Engine, i: u64, now: u64) {
+    let named = hosts_addresses(e.hosts, name_text(e.lookups[i].name), e.families)
+    if !named.is_empty() {
+        let .Some(l) = e.lookups.try_remove(i) else { return }
+        let addresses: Vec<std.sys.SocketAddr> = []
+        for ip in named { addresses.push(std.sys.SocketAddr.from_ip(ip, l.port)) }
+        return resolved(mut e, l.id, move addresses, l.service_ttl ?? MIN_TTL)
+    }
+    if e.servers.is_empty() { return finish(mut e, i, .Failed { failure: .NoServers }) }
+    if e.families != .V4 { take_or_ask(mut e, i, TYPE_AAAA, now) }
+    if e.families != .V6 { take_or_ask(mut e, i, TYPE_A, now) }
+    settle(mut e, i)
+}
+
+priv fn take_or_ask(mut e: Engine, i: u64, qtype: u16, now: u64) {
+    let key = Key { name: e.lookups[i].name.clone(), qtype }
+    if cached(e, key, now) is .Some(found) { fill(mut e, i, qtype, found.clone()) } else { ask(mut e, move key) }
+}
+
+priv fn fill(mut e: Engine, i: u64, qtype: u16, move found: Found) {
+    if qtype == TYPE_AAAA { e.lookups[i].v6 = .Some(found) } else { e.lookups[i].v4 = .Some(found) }
+}
+
+/// A question for `key`, unless one is open already.
+priv fn ask(mut e: Engine, move key: Key) {
+    if e.questions.find_index({ q => q.key == key }) is .Some(_) { return }
+    let name = key.name.clone()
+    e.questions.push(Question { key, ask: name })
+}
+
+priv struct Merge {
+    addresses: Vec<std.sys.SocketAddr> = []
+    ttl: u32 = 0
+    answered: bool = false
+    /// `NoSuchName` unless some family failed otherwise.
+    failure: Failure = .NoSuchName
+}
+
+priv fn add(mut m: Merge, found: Found, port: u16, limit: u64) {
+    match found {
+        .Records { addresses, .. } => {
+            m.answered = true
+            for record in addresses {
+                let address = std.sys.SocketAddr.from_ip(record.address, port)
+                if m.addresses.len() < limit && !m.addresses.contains(address) { m.addresses.push(address) }
+                m.ttl = std.num.max(m.ttl, record.ttl)
+            }
+        },
+        .Failed { failure } => if m.failure == .NoSuchName { m.failure = failure },
+    }
+}
+
+/// Answers lookup `i` once every asked family has its result: one family that fails does not fail
+/// the lookup, as in the reference.
+priv fn settle(mut e: Engine, i: u64) {
+    if e.families != .V4 && e.lookups[i].v6 is .None || e.families != .V6 && e.lookups[i].v4 is .None { return }
+    let .Some(l) = e.lookups.try_remove(i) else { return }
+    let merge = Merge {}
+    if l.v6 is .Some(found) { add(mut merge, found, l.port, e.limits.addresses) }
+    if l.v4 is .Some(found) { add(mut merge, found, l.port, e.limits.addresses) }
+    if !merge.answered { return give(mut e, l.id, .Failed { failure: merge.failure }) }
+    let ttl = if merge.addresses.is_empty() { MIN_TTL } else { l.service_ttl ?? merge.ttl }
+    resolved(mut e, l.id, move merge.addresses, ttl)
+}
+
+/// The reference SRV selection: of the targets other than "." with the lowest priority, one drawn
+/// by weight (the first whose running weight reaches a draw from 0 to the total weight).
+priv fn pick_service(services: [Service], mut rng: std.rand.Rng) -> Option<u64> {
+    let best: Option<u16> = .None
+    for s in services {
+        if s.target.len() > 1 && (best is .None || best is .Some(p) && s.priority < p) { best = .Some(s.priority) }
+    }
+    let .Some(priority) = best else { return .None }
+    let total: u64 = 0
+    for s in services {
+        if s.target.len() > 1 && s.priority == priority { total += s.weight.to_u64() }
+    }
+    let draw = rng.below(total + 1)
+    let sum: u64 = 0
+    for i in 0..services.len() {
+        if services[i].target.len() > 1 && services[i].priority == priority {
+            sum += services[i].weight.to_u64()
+            if sum >= draw { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Replaces the SRV question of lookup `i` by the address questions of one target.
+priv fn choose_target(mut e: Engine, i: u64, move found: Found, now: u64) {
+    match found {
+        .Failed { failure } => finish(mut e, i, .Failed { failure }),
+        .Records { services, .. } => {
+            let .Some(at) = pick_service(services, mut e.rng) else {
+                return finish(mut e, i, .Resolved { addresses: [], ttl_millis: MIN_TTL.to_u64() * 1_000 })
+            }
+            e.lookups[i].service = false
+            e.lookups[i].name = services[at].target.clone()
+            e.lookups[i].port = services[at].port
+            e.lookups[i].service_ttl = .Some(services[at].ttl)
+            enter_addresses(mut e, i, now)
+        },
+    }
+}
+
+priv fn finish(mut e: Engine, i: u64, move outcome: Outcome) {
+    let .Some(l) = e.lookups.try_remove(i) else { return }
+    give(mut e, l.id, move outcome)
+}
+
+priv fn give(mut e: Engine, id: u64, move outcome: Outcome) {
+    e.answers.push(Answer { id, outcome })
+}
+
+/// A successful answer with the reference TTL range and at most `Limits.addresses` addresses.
+priv fn resolved(mut e: Engine, id: u64, move addresses: Vec<std.sys.SocketAddr>, ttl: u32) {
+    addresses.truncate(e.limits.addresses)
+    let seconds = std.num.clamp(ttl, MIN_TTL, MAX_TTL)
+    give(mut e, id, .Resolved { addresses, ttl_millis: seconds.to_u64() * 1_000 })
+}
+
+/// Starts waiting questions while fewer than the limit are in flight.
+priv fn pump(mut e: Engine, now: u64) {
+    while e.questions.find_index({ q => q.deadline is .None }) is .Some(i) {
+        if e.servers.is_empty() {
+            conclude(mut e, i, .Failed { failure: .NoServers }, 0, now)
+            continue
+        }
+        let flying: u64 = 0
+        for q in e.questions {
+            if q.deadline is .Some(_) { flying += 1 }
+        }
+        if flying >= e.limits.questions { return }
+        attempt(mut e, i, now)
+    }
+}
+
+/// Starts the next attempt of question `i`, on the next server. Without one left, the question
+/// ends once nothing is open or its time is up.
+priv fn attempt(mut e: Engine, i: u64, now: u64) {
+    let late = e.questions[i].deadline is .Some(d) && now >= d
+    if late || e.questions[i].attempts >= e.timing.attempts || e.servers.is_empty() {
+        let idle = e.questions[i].open.is_empty()
+        if late || idle {
+            let failure = if e.servers.is_empty() { Failure.NoServers } else if idle { e.questions[i].last } else { Failure.Timeout }
+            conclude(mut e, i, .Failed { failure }, 0, now)
+        }
+        return
+    }
+    let server = e.servers[e.questions[i].attempts.to_u64() % e.servers.len()]
+    e.questions[i].attempts += 1
+    transmit(mut e, i, server, false, now)
+}
+
+priv fn transmit(mut e: Engine, i: u64, server: std.sys.SocketAddr, tcp: bool, now: u64) {
+    e.txns += 1
+    let query_id = (e.rng.next() & 0xffff).to_u16()
+    if e.questions[i].deadline is .None { e.questions[i].deadline = .Some(now + e.timing.question_millis) }
+    e.questions[i].sent = now
+    e.questions[i].open.push(Transmission { txn: e.txns, server, query_id, tcp })
+    let message = encode_query(query_id, e.questions[i].ask, e.questions[i].key.qtype, e.questions[i].edns)
+    e.actions.push(.Send { txn: e.txns, server, tcp, message })
+}
+
+priv fn close_one(mut e: Engine, i: u64, txn: u64) {
+    e.questions[i].open.retain({ t => t.txn != txn })
+    e.actions.push(.Close { txn })
+}
+
+priv fn close_all(mut e: Engine, i: u64) {
+    for t in e.questions[i].open { e.actions.push(.Close { txn: t.txn }) }
+    e.questions[i].open.clear()
+}
+
+/// Drops a failed transmission; the next attempt starts at once when no other one is open.
+priv fn drop_transmission(mut e: Engine, i: u64, txn: u64, failure: Failure, now: u64) {
+    close_one(mut e, i, txn)
+    e.questions[i].last = failure
+    if e.questions[i].open.is_empty() { attempt(mut e, i, now) }
+}
+
+priv fn waits_for(l: Lookup, key: Key, families: Families) -> bool {
+    if l.name != key.name { return false }
+    if l.service { return key.qtype == TYPE_SRV }
+    key.qtype == TYPE_AAAA && families != .V4 && l.v6 is .None
+        || key.qtype == TYPE_A && families != .V6 && l.v4 is .None
+}
+
+/// Removes question `i`, caches its result for `keep` seconds and gives it to each lookup that
+/// waits for it.
+priv fn conclude(mut e: Engine, i: u64, move found: Found, keep: u32, now: u64) {
+    close_all(mut e, i)
+    let .Some(q) = e.questions.try_remove(i) else { return }
+    let Question { key, .. } = move q
+    let qtype = key.qtype
+    let waiting: Vec<u64> = []
+    for l in e.lookups {
+        if waits_for(l, key, e.families) { waiting.push(l.id) }
+    }
+    if keep > 0 { remember(mut e, move key, found.clone(), keep, now) }
+    for id in waiting {
+        let .Some(j) = e.lookups.find_index({ l => l.id == id }) else { continue }
+        if e.lookups[j].service {
+            choose_target(mut e, j, found.clone(), now)
+        } else {
+            fill(mut e, j, qtype, found.clone())
+            settle(mut e, j)
+        }
+    }
+}
+
+priv fn find_transmission(e: Engine, txn: u64) -> Option<(u64, Transmission)> {
+    for i in 0..e.questions.len() {
+        for t in e.questions[i].open {
+            if t.txn == txn { return .Some((i, t)) }
+        }
+    }
+    .None
+}
+
+/// A message that arrived for transmission `txn`.
+priv fn on_reply(mut e: Engine, txn: u64, message: [u8], now: u64) {
+    let .Some(at) = find_transmission(e, txn) else { return }
+    let i = at.0
+    let t = at.1
+    match (try decode_reply(message, t.query_id, e.questions[i].ask, e.questions[i].key.qtype)) {
+        .Err(_) => drop_transmission(mut e, i, txn, .Malformed, now),
+        // Not the reply: over UDP the server's answer may still come; TCP brings only one.
+        .Ok(.None) => if t.tcp { drop_transmission(mut e, i, txn, .Malformed, now) },
+        .Ok(.Some(reply)) => take_reply(mut e, i, t, reply, now),
+    }
+    pump(mut e, now)
+}
+
+/// A socket error of transmission `txn`, for example a refused port.
+priv fn on_error(mut e: Engine, txn: u64, now: u64) {
+    let .Some(at) = find_transmission(e, txn) else { return }
+    drop_transmission(mut e, at.0, txn, .Unreachable, now)
+    pump(mut e, now)
+}
+
+priv fn take_reply(mut e: Engine, i: u64, t: Transmission, reply: Reply, now: u64) {
+    if reply.truncated {
+        if t.tcp { return drop_transmission(mut e, i, t.txn, .Malformed, now) }
+        close_one(mut e, i, t.txn)
+        return transmit(mut e, i, t.server, true, now)
+    }
+    // A server without EDNS refuses the OPT record (RFC 6891 section 7): ask it without.
+    if (reply.rcode == FORMERR || reply.rcode == NOTIMP) && !reply.opt && e.questions[i].edns {
+        e.questions[i].edns = false
+        close_one(mut e, i, t.txn)
+        return transmit(mut e, i, t.server, t.tcp, now)
+    }
+    if reply.rcode != NOERROR && reply.rcode != NXDOMAIN {
+        return drop_transmission(mut e, i, t.txn, .Server { rcode: reply.rcode }, now)
+    }
+    accept(mut e, i, t, reply, now)
+}
+
+/// Follows the CNAME chain of an answer and ends the question, or asks for a target whose records
+/// the server did not send.
+priv fn accept(mut e: Engine, i: u64, t: Transmission, reply: Reply, now: u64) {
+    let name = e.questions[i].ask.clone()
+    let steps = e.questions[i].cnames
+    let chain = e.questions[i].chain_ttl
+    while reply.cnames.find_index({ c => c.owner == name }) is .Some(k) {
+        steps += 1
+        if steps > e.limits.cnames { return conclude(mut e, i, .Failed { failure: .CnameChain }, 0, now) }
+        chain = std.num.min(chain, reply.cnames[k].ttl)
+        name = reply.cnames[k].target.clone()
+    }
+    let negative = std.num.min(std.num.min(chain, reply.negative_ttl ?? 0), MAX_TTL)
+    if reply.rcode == NXDOMAIN { return conclude(mut e, i, .Failed { failure: .NoSuchName }, negative, now) }
+
+    let qtype = e.questions[i].key.qtype
+    let addresses: Vec<AddressRecord> = []
+    let services: Vec<Service> = []
+    let keep = std.num.min(chain, MAX_TTL)
+    for record in reply.addresses {
+        let wanted = match record.address {
+            .V4(_) => qtype == TYPE_A,
+            .V6(_) => qtype == TYPE_AAAA,
+        }
+        if wanted && record.owner == name {
+            keep = std.num.min(keep, record.ttl)
+            addresses.push(record.clone())
+        }
+    }
+    for s in reply.services {
+        if qtype == TYPE_SRV && s.owner == name {
+            keep = std.num.min(keep, s.ttl)
+            services.push(s.clone())
+        }
+    }
+    if addresses.is_empty() && services.is_empty() {
+        if name != e.questions[i].ask && reply.negative_ttl is .None {
+            close_all(mut e, i)
+            e.questions[i].ask = name
+            e.questions[i].cnames = steps
+            e.questions[i].chain_ttl = chain
+            return transmit(mut e, i, t.server, false, now)
+        }
+        keep = negative
+    }
+    conclude(mut e, i, .Records { addresses, services }, keep, now)
+}
+
+/// Ends late questions, sends due retransmissions and starts waiting questions.
+priv fn tick(mut e: Engine, now: u64) {
+    // By key: a conclusion changes the list.
+    let due: Vec<Key> = []
+    for q in e.questions {
+        let .Some(deadline) = q.deadline else { continue }
+        if now >= deadline || q.attempts < e.timing.attempts && now >= q.sent + e.timing.attempt_millis {
+            due.push(Key { name: q.key.name.clone(), qtype: q.key.qtype })
+        }
+    }
+    for key in due {
+        if e.questions.find_index({ q => q.key == key }) is .Some(i) { attempt(mut e, i, now) }
+    }
+    pump(mut e, now)
+}
+
+/// When `tick` has work next: `.Some(0)` when there is work now, `.None` without open lookups.
+priv fn next_wakeup(e: Engine) -> Option<u64> {
+    if !e.answers.is_empty() { return .Some(0) }
+    let best: Option<u64> = .None
+    let flying: u64 = 0
+    for q in e.questions {
+        let .Some(deadline) = q.deadline else { continue }
+        flying += 1
+        let at = if q.attempts < e.timing.attempts { std.num.min(deadline, q.sent + e.timing.attempt_millis) } else { deadline }
+        if best is .None || best is .Some(b) && at < b { best = .Some(at) }
+    }
+    // A cancel can free a slot for a waiting question.
+    if e.questions.len() > flying && flying < e.limits.questions { return .Some(0) }
+    best
+}
+
+/// Forgets lookup `id` and the questions that no other lookup waits for.
+priv fn cancel_lookup(mut e: Engine, id: u64) -> bool {
+    if e.lookups.find_index({ l => l.id == id }) is .Some(i) {
+        let _ = e.lookups.try_remove(i)
+        let k = e.questions.len()
+        while k > 0 {
+            k -= 1
+            if !wanted(e, k) {
+                close_all(mut e, k)
+                let _ = e.questions.try_remove(k)
+            }
+        }
+        return true
+    }
+    if e.answers.find_index({ a => a.id == id }) is .Some(i) {
+        let _ = e.answers.try_remove(i)
+        return true
+    }
+    false
+}
+
+priv fn wanted(e: Engine, k: u64) -> bool {
+    for l in e.lookups {
+        if waits_for(l, e.questions[k].key, e.families) { return true }
+    }
+    false
+}
+
+/// A cached result that is still valid, with its TTLs reduced by its age.
+priv fn cached(e: Engine, key: Key, now: u64) -> Option<Found> {
+    let .Some(entry) = e.cache.get_view(key) else { return .None }
+    if now >= entry.expires { return .None }
+    let age = (now.saturating_sub(entry.stored) / 1_000).to_u32()
+    match entry.found {
+        .Failed { failure } => .Some(.Failed { failure }),
+        .Records { addresses, services } => {
+            let aged = addresses.clone()
+            for i in 0..aged.len() { aged[i].ttl = aged[i].ttl.saturating_sub(age) }
+            let offers = services.clone()
+            for i in 0..offers.len() { offers[i].ttl = offers[i].ttl.saturating_sub(age) }
+            .Some(.Records { addresses: aged, services: offers })
+        },
+    }
+}
+
+priv fn remember(mut e: Engine, move key: Key, move found: Found, keep: u32, now: u64) {
+    if e.limits.cache == 0 { return }
+    if !e.cache.contains(key) && e.cache.len() >= e.limits.cache {
+        // The entry that expires first makes room, so expired ones go first.
+        let soonest: Option<(u64, u64)> = .None
+        let keys = e.cache.keys_view()
+        for k in 0..keys.len() {
+            let .Some(entry) = e.cache.get_view(keys[k]) else { continue }
+            if soonest is .None || soonest is .Some(s) && entry.expires < s.0 { soonest = .Some((entry.expires, k)) }
+        }
+        if soonest is .Some(s) {
+            let victim = Key { name: keys[s.1].name.clone(), qtype: keys[s.1].qtype }
+            let _ = e.cache.remove(victim)
+        }
+    }
+    e.cache.insert(move key, Entry { stored: now, expires: now + keep.to_u64() * 1_000, found })
+}

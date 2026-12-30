@@ -67,7 +67,7 @@ These are fixed points, not today's heads. The control for both Vector histories
 
 The preprod run included 2,253,170 script executions and 1,903 transactions that took the collateral path. The Vector mainnet run included 128,749 script executions. A correct output set alone does not prove the cost of each execution or all refusal rules.
 
-To repeat one comparison, use the [reference lab](README.md#reference-lab) with `--chunks` and `tests/replay.py --epoch`. For a long Cardano prefix, first run `python3 tools/reference/reference.py --fetch --network NAME --chunks N`. Allow enough time for both programs to replay. A changed prefix, profile, node or state invalidates the cached control.
+To repeat one comparison, use the [reference lab](README.md#reference-lab) with `--chunks N` and `tests/replay.py BINARY --pinned`. The [fixed points](tools/state/points.json) include the control release, block hash, epoch nonce and digest of all output rows. For a long Cardano prefix, first run `python3 tools/reference/reference.py --fetch --network NAME --chunks N`. Allow enough time for both programs to replay. Set the timeout on each command. For a different prefix use `--epoch` instead of `--pinned`.
 
 ### Relay and client checks
 
@@ -84,7 +84,11 @@ Each stock downstream reached the expected hash with only Marrow as its peer. Th
 
 The checks include expected error replies, not only successful reads. They do not cover every query in every era. The Cardano prefixes use a process-local historical clock for Marrow. The test delays the last historical `AwaitReply` to the stock reader until outstanding bodies arrive. The relay has one trusted root and no peer sharing in this test. This is not a live Genesis bootstrap test.
 
+In a separate [Genesis check](tests/bootstrap.py) on preprod, Marrow and 11.2.4 had no trusted local roots. With only four reachable ledger peers, both stopped at block 2,159. When more peers became available, both reached block 8,685. The endpoints used one stock source. This tests the peer threshold, not independent sources of stake.
+
 The [closed cluster](tools/cluster/cluster.py) uses two or three independent stock producers. A private payment sent only to Marrow reached a producer and entered a block. The relay switched branches at the rollback limit and retained its branch one block beyond that limit. It rejected a changed body and selected the valid alternative with no new header. Separate runs tested loss of every upstream, delayed bodies and stalled readers.
+
+The [arrival test](tools/arrivals/arrivals.py) releases two blocks from the same slot in eight orders. This includes a header that arrives during a disk write. The relay and its reader selected the same block as the stock control. The [transaction test](tools/txexercise/run.py) also checks expiry, conflicting and dependent payments, a full pool, held monitor snapshots and resubmission after a fork.
 
 The [restart checks](tests/relay_restart.py) cover interrupted writes, restart from a partial log, client reads across stops and signals during recovery. They model loss of data without a completed sync. They do not simulate a disk that fails to preserve a completed sync.
 

@@ -107,6 +107,8 @@ Run `python3 tools/release/evidence.py record --out DIR` on each of two Linux bu
 
 For a full check, add `--report FILE` for each [two-host sync](tools/sync/bench.py), `--qualification DIR` for each [client test directory](tools/qualification/qualify.py) and `--migration FILE` for each [rollback rehearsal](tools/migration/rehearse.py). Use the packaged build in every case. Each network needs a full sync comparison and both launch modes for the client and migration checks. A passing report does not authorize deployment.
 
+Use the same test revision on both sync hosts and for the release check. The receiver compares the hashes of the test files with those of the source before the run. The release check also checks the hashes of the migration tools. Missing hashes leave a check unproven. A different test revision fails the check.
+
 ## Release order
 
 1. **Relay v1.0.** Sync from genesis, select the chain, validate and relay blocks and transactions, and serve local clients. Prove this on Cardano mainnet and preprod, Apex Fusion Prime mainnet and testnet, and Apex Fusion Vector mainnet and testnet.

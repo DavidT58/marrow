@@ -67,7 +67,7 @@ These are fixed points, not today's heads. Vector mainnet used node 10.5.3. On V
 
 The Cardano mainnet comparison also matched at the Shelley, Allegra and Mary points. The Alonzo run processed 12,933,262 transactions. The [transition checks](tools/transitions) compare the state at the end of the first chunk in each era. They record changes that share a boundary. For Byron, the [reference reader](tools/state/byron.py) reads the stock node's ledger snapshot instead of using a Shelley query.
 
-At the end of the first Conway chunk on preprod, Marrow and node 11.2.4 agreed on 1,491,634 outputs and all 16 groups of epoch data. Marrow processed 2,251,270 script executions and 1,903 transactions that took the collateral path. The Vector mainnet run included 128,749 script executions. A correct output set alone does not prove the cost of each execution or all refusal rules.
+At the end of the first Conway chunk on preprod, Marrow and node 11.2.4 agreed on 1,491,634 outputs and all 16 groups of epoch data. Marrow counted 2,251,270 Plutus purposes and 1,903 transactions that took the collateral path. The Vector mainnet run included 128,749 purposes. `script_runs` counts the planned purposes in each transaction. It is not a count of evaluator calls. A transaction that takes the collateral path can stop at its first failing script.
 
 An early persistent preprod import exceeded 32 GiB during a large vote. With the `ledger/7` index, the import passed the vote and the next epoch boundary. After a restart at chunk 3,685, the [socket comparison](tests/governance_stream.py) matched a 214,128,110-byte governance reply and a 107,047,029-byte proposal reply. The import then continued through chunk 4,200. The epoch report and all 1,964,965 outputs matched the reference. The release must repeat this with its own index format.
 
@@ -110,11 +110,13 @@ The [connection tests](tests/duplex.py) ran both protocol directions on one TCP 
 
 In the [firewalled root test](tests/inbound.py), the relay demoted a peer with ChainSync and BlockFetch replies outstanding. It finished those exchanges, kept the TCP connection, served blocks in the reverse direction and restarted the initiator protocols on that connection. Both launch modes passed.
 
-The [Genesis check](tests/bootstrap.py) used preprod and 11.2.4 without trusted local roots. With a minimum of 3, 5 or 6 ledger peers, both nodes stopped at block 2,159 when one peer was missing. Both resumed when the missing peer became available. The endpoints used one stock source. This tests the peer threshold, not independent sources of stake.
+The [Genesis check](tests/bootstrap.py) used preprod and node 11.2.4 without trusted local roots. With a minimum of 3, 5 or 6 ledger peers, both nodes stopped at block 2,159 when one peer was missing. In the ten-pool test, both programs reached all ten endpoints. With a minimum of six, each lost its busiest header source after the missing peers returned. Both reached block 8,685. All 16 local answers and 558 sampled blocks matched. The endpoints used one stock source. This tests the peer threshold, not independent sources of stake.
 
 The [closed cluster](tools/cluster/cluster.py) uses two or three independent stock producers. A private payment sent only to Marrow reached a producer and entered a block. The relay switched branches at the rollback limit and retained its branch one block beyond that limit. It rejected a changed body and selected the valid alternative with no new header. Separate runs tested loss of every upstream, delayed bodies and stalled readers.
 
-In a 120-second BlockFetch test, the reader that took 512 bytes per second then drained all 336 ranges (4,704 blocks) without a byte difference. Marrow closed a second connection after 40 seconds when that reader stopped in the middle of a segment. The stock relay kept both connections. The test requires a slow peer to finish and allows a relay to disconnect a stopped peer.
+In a 120-second BlockFetch test, a reader started KeepAlive, took 512 bytes per second and then drained all 362 ranges (4,706 blocks) without a byte difference. Marrow closed a second connection after 40 seconds when that reader stopped in the middle of a segment. The stock relay kept both connections. The test requires a slow peer to finish and allows a relay to disconnect a stopped peer.
+
+The [recovery test](tools/cluster/soak.py) also kept the slow reader for 600 seconds. The old relay closed the connection after 247,808 bytes. With the corrected peer clock, the reader got all 144 ranges. The relay recovered after an outage and caught up with its reference. This was one cycle, not a long-term reliability result.
 
 The [arrival test](tools/arrivals/arrivals.py) releases two blocks from the same slot in eight orders. This includes a header that arrives during a disk write. The relay and its reader selected the same block as the stock control. The [transaction test](tools/txexercise/run.py) also checks expiry, conflicting and dependent payments, a full pool, held monitor snapshots and resubmission after a fork.
 
@@ -128,11 +130,15 @@ The [enactment test](tools/cluster/enact_rollback.py) crosses an epoch boundary 
 
 The [long fork test](tools/cluster/contested.py) used two independent branches with a rollback limit of 2,160 blocks. Both relays moved from that limit on the sparse branch to the same tip 5,401 blocks past the fork on the dense branch. Marrow took 3.44 s. The stock node missed the 30 s deadline. A separate observation recorded its switch at 47.99 s. The stock timing check remains a failure. One trial does not establish a speed ratio.
 
+With `--ledger-peers`, the [same test](tools/cluster/contested.py) uses no trusted root. Ten proxy addresses with synthetic stake serve two independent branches. Both relays stopped at height 2,160 with four endpoints available. When all ten became available, both dropped the sparse peers and served the entire denser branch. With `--keep-sparse-online`, Marrow also finished after the sparse peers reconnected. The stock relay reached only 2,160 blocks past the fork in 600 s in that case.
+
 The [Byron check](tests/byron.py) sent four original historical payments through two Marrow relays to a stock node in the isolated lab. The [pool check](tools/txexercise/run.py) uses a separate private network. The Dingo limit counts the submitted bytes and the outputs that the pool retains. The monitor reports the ledger measure. A payment can fit the second limit and wait at the first.
 
 The [watermark checks](tools/txexercise/watermarks.py) cover eviction of an oldest payment, removal of its dependent, immediate refusal above the rejection threshold and reuse of the same session. All 33 checks passed in each of Babbage and Conway in `serve` mode. The separate `run` scenarios passed all 32 checks in each era. These scenarios keep the different rollback rules of the two launch modes.
 
 The [restart checks](tests/relay_restart.py) cover interrupted writes, restart from a partial log, client reads across stops and signals during recovery. They model loss of data without a completed sync. They do not simulate a disk that fails to preserve a completed sync.
+
+The [checkpoint test](tests/checkpoint_fault.py) interrupted a first import and a rotation during `replay --resume`. It also dropped an unsynced write, stopped just after a sync and sent `SIGTERM` during a write. After recovery, all four runs agreed with the stock node at height 337,567 on preprod. Each check covered 21,550 sampled blocks and 16 local answers.
 
 The [local checkpoint check](tests/checkpoint.py) compared normal recovery with a full replay of the same stored blocks. Each path had to serve the stock block samples and the same local state. These are single observations, not network sync benchmarks.
 
@@ -146,7 +152,7 @@ The [local checkpoint check](tests/checkpoint.py) compared normal recovery with 
 
 All 12 [migration rehearsals](tools/migration/rehearse.py) passed. Each restored the original database unchanged. The old program then caught up to the same block. Dingo needed `--dingo-single-peer` in the lab on the four Prime and Cardano histories. This changes the control's bootstrap settings, not Marrow's. It does not prove public bootstrap.
 
-For revision `098dee4`, two clean builds produced identical Linux and OCI archives. The [image checks](tools/image/smoke.py) started both entrypoints on each network. They checked the socket version, origin and system start against the selected genesis. Four profiles share a network magic, so a handshake alone cannot identify the chain. All 12 isolated relays stopped cleanly.
+For revision `0503bc5`, two clean builds produced identical Linux and OCI archives. The [image checks](tools/image/smoke.py) started both entrypoints on each network. They checked the socket version, origin and system start against the selected genesis. Four profiles share a network magic, so a handshake alone cannot identify the chain. All 12 isolated relays stopped cleanly on each host.
 
 ### Two-host sync measurements
 

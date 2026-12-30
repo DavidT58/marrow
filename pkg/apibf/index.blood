@@ -1,0 +1,158 @@
+namespace apibf
+
+// Change this number when the interpretation of any indexed row changes.
+priv const FORMAT: u32 = 1
+
+pub linear struct Service {
+    priv index: Option<bfhistory.Index>
+    priv data: Context
+}
+
+priv struct Context {
+    root: str
+    genesis_json: str
+    // Start the private ledger only for a gap, not on an ordinary live commit.
+    source: Option<bfreplay.Source> = .None
+    supply: Option<(wire.Tip, str)> = .None
+    need_supply: bool = false
+}
+
+pub fn open(enabled: bool, database: str, identity: store.Identity, launch: genesis.Launch, version: str)
+    -> Service needs { store.Native, std.sys.Fs } fails { apitypes.Error } {
+    if !enabled { return Service { index: .None, data: Context { root: "", genesis_json: "" } } }
+    let params = parameters.from_shelley(launch.files.shelley.bytes.view_of()) catch {
+        e => fail .Internal { reason: "Shelley parameters: $e" },
+    }
+    let data = Context {
+        root: bfnetwork.root("https://docs.blockfrost.io/", version),
+        genesis_json: bfnetwork.genesis_content(launch.parameters, params.update_quorum, params.max_lovelace_supply),
+    }
+    let index = bfhistory.open("$database/blockfrost", identity, FORMAT)?
+    Service { index: .Some(index), data }
+}
+
+priv fn close_index(move index: Option<bfhistory.Index>) needs { store.Native } {
+    if move index is .Some(x) { x.close() }
+}
+
+pub fn Service.close(move s: Service) needs { store.Native } {
+    let Service { index, .. } = move s
+    close_index(move index)
+}
+
+pub fn Service.indexed(s: Service) -> Option<wire.Tip> {
+    if s.index is .Some(index) { .Some(index.store().tip()) } else { .None }
+}
+
+/// One step per turn. If projection fails, drop the index handle and keep the
+/// relay available. No query can read a partially projected or stale branch.
+pub fn Service.advance(mut s: Service, db: store.Store, history: chainstore.History, live: ledger.State,
+    launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> bool
+    needs { store.Native, std.sys.Fs, headers.Native, plutus.Native } fails { apitypes.Error } {
+    let .Some(index) = s.index.take() else { return false }
+    let result = step(mut index, mut s.data, db, history, live, launch, profile, seed) catch {
+        e => {
+            index.close()
+            s.data.source = .None
+            fail e
+        },
+    }
+    match result {
+        .Rebuild => {
+            s.data.source = .None
+            s.data.supply = .None
+            let fresh = index.rebuild()?
+            close_index(std.mem.replace(mut s.index, .Some(fresh)))
+            true
+        },
+        .Continue { busy } => {
+            close_index(std.mem.replace(mut s.index, .Some(index)))
+            busy
+        },
+    }
+}
+
+@derive(Copy)
+priv enum Progress { Rebuild, Continue { busy: bool } }
+
+priv fn step(mut index: bfhistory.Index, mut data: Context, db: store.Store, history: chainstore.History,
+    live: ledger.State, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> Progress
+    needs { store.Native, headers.Native, plutus.Native } fails { apitypes.Error } {
+    let job = match index.next(db)? {
+        .Diverged => return .Rebuild,
+        .Waiting => return .Continue { busy: false },
+        .Current => {
+            if !data.need_supply || !live.has_pending() { return .Continue { busy: false } }
+            // A transaction can leave a speculative epoch tick in `live`.
+            // Reconstruct the selected ledger before serving the supply.
+            let tip = db.tip()
+            let .Some(raw) = (db.block_at(db.height()) catch { e => fail .Internal { reason: e.describe() } }) else {
+                return .Continue { busy: false }
+            }
+            let source = if data.source.take() is .Some(held) { move held } else { bfreplay.Source.new(launch, profile, seed)? }
+            let ready = source.prepare(db, db.height(), tip.point, raw.view_of())?
+            if ready { data.need_supply = false }
+            data.source = .Some(move source)
+            return .Continue { busy: !ready }
+        },
+        .Block(next) => next,
+    }
+    let point = wire.Point.At { slot: job.slot, hash: job.hash }
+    let batch = bfrows.Batch.new()
+    if job.height == live.height && live.point().point == point && !live.has_pending() &&
+        history.change(job.height) is .Some(change) {
+        build(index.store(), job, live, change, launch, mut batch)?
+    } else {
+        let source = if data.source.take() is .Some(held) { move held } else { bfreplay.Source.new(launch, profile, seed)? }
+        let ready = source.prepare(db, job.height, point, job.raw.view_of())?
+        if ready {
+            let .Some(change) = source.change() else { fail .Internal { reason: "missing projection journal" } }
+            build(index.store(), job, source.state(), change, launch, mut batch)?
+        }
+        data.source = .Some(move source)
+        if !ready { return .Continue { busy: true } }
+    }
+    let applied = index.apply(db, job, batch.finish())?
+    .Continue { busy: !applied || !index.current(db) }
+}
+
+priv fn build(history: store.Store, job: bfhistory.Job, state: ledger.State, change: ledger.Change,
+    launch: genesis.Launch, mut batch: bfrows.Batch) needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let expected = wire.Point.At { slot: job.slot, hash: job.hash }
+    if state.height != job.height || change.hash != job.hash || state.point().point != expected {
+        fail .Internal { reason: "history journal does not match its block" }
+    }
+    let p = launch.parameters
+    if job.height == 1 {
+        let start = ledger.history(p) catch { e => fail .Internal { reason: "genesis timeline: $e" } }
+        let net = origin.Network { magic: p.network_magic, requires_magic: p.requires_network_magic,
+            mainnet: p.network_id == .Mainnet, first_era: (start.current_era() + 1).to_u8() }
+        let coins = bfproject.genesis(launch.files.byron.bytes.view_of(), launch.files.shelley.bytes.view_of(), net, mut batch)?
+        bfaddress.seed(history, coins.view_of(), p.hashes.byron, mut batch)?
+        bfnetwork.seed(coins.view_of(), mut batch)?
+    }
+    let raw = job.raw.view_of()
+    let block = bfproject.project(history, raw, job.height, state.time, p.byron.per_epoch, mut batch)?
+    if block.hash != job.hash || block.slot != job.slot || block.number != job.number {
+        fail .Internal { reason: "projected header does not match its store entry" }
+    }
+    if block.kind >= blocks.ALONZO && state.protocol.current.scripts is .Some(scripts) {
+        block.prices = .Some(scripts.prices)
+        if job.height == 1 || change.parameters_changed() { batch.set_prices(block.epoch, scripts.prices) }
+    }
+    if job.height == 1 || change.parameters_changed() {
+        bfnetwork.record_epoch(history, block.epoch, block.kind, state.protocol.current, state.gov.params(),
+            state.epoch_nonce(), mut batch)?
+    }
+    let removed = bfproject.translation(history, block, change, mut batch)?
+    if !removed.is_empty() { bfaddress.retire(history, removed.view_of(), mut batch)? }
+    bfnetwork.project(history, block, raw, mut batch)?
+    bfblocks.project(history, block, raw, state, change, mut batch)
+    bfaddress.project(history, block, raw, state.stake, mut batch)?
+    bfassets.project(history, block, raw, mut batch)?
+    bfscripts.project(history, block, raw, mut batch)?
+    bfmetadata.project(history, block, raw, mut batch)?
+    bfepochs.project(history, block, raw, state, mut batch)?
+    bfaccounts.project(history, block, raw, state, change, mut batch)?
+    bfgov.project(history, block, raw, state, change, mut batch)?
+}

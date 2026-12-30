@@ -1,0 +1,307 @@
+namespace forgeguard
+
+// Whether one unsigned candidate may leave the private producer stage. The transitions here are
+// pure: they take the journal's state and the caller's evidence, and they only ever narrow what
+// may be released later. `journal.blood` makes each change durable before the answer.
+
+/// The chain that a journal and every input are bound to. Deployments reuse network magics,
+/// so the genesis hash is part of the identity.
+@derive(Copy, Eq, Show)
+pub struct Chain {
+    pub magic: u32
+    /// The hash of the chain's Shelley genesis file.
+    pub genesis: [u8; 32]
+}
+
+/// One pool on one chain. A journal serves one binding for its whole life.
+@derive(Copy, Eq, Show)
+pub struct Binding {
+    pub chain: Chain
+    /// The pool id: Blake2b-224 of its cold verification key.
+    pub pool: [u8; 28]
+}
+
+/// Ownership evidence from the operator's fencing authority: `holder` alone may produce for
+/// `binding` in the slots from `from` to `until`, exclusive. A later decision has a higher
+/// generation; one without slots revokes. The guard never infers a grant and never extends one.
+@derive(Eq, Show)
+pub struct Grant {
+    pub binding: Binding
+    /// The producer instance: stable across its restarts, different on every other instance.
+    pub holder: [u8; 16]
+    pub generation: u64
+    pub from: u64
+    pub until: u64
+}
+
+/// An unsigned block candidate.
+@derive(Eq, Show)
+pub struct Candidate {
+    pub binding: Binding
+    /// The era index of `eras.Timeline`.
+    pub era: u64
+    pub slot: u64
+    pub number: u64
+    pub parent: wire.Point
+    /// Blake2b-256 of the exact header body bytes that a signer would sign. It covers the
+    /// block body, the operational certificate, the VRF result and every other field.
+    pub digest: [u8; 32]
+}
+
+/// The result of the local validation of one candidate on its parent state.
+@derive(Eq, Show)
+pub struct Receipt {
+    pub digest: [u8; 32]
+    pub parent: wire.Point
+    pub slot: u64
+    pub era: u64
+    pub valid: bool
+}
+
+/// A wall clock reading in Unix milliseconds, and the most it can differ from true time, as the
+/// caller's time source states it.
+@derive(Copy, Eq, Show)
+pub struct Clock {
+    pub unix_ms: u64
+    pub error_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// A candidate is ready only before this offset into its slot; the slot length caps it.
+    pub deadline_ms: u64
+    /// A reading less certain than this is no clock at all.
+    pub max_error_ms: u64
+}
+
+/// One readiness question. The caller presents the current evidence each time.
+@derive(Eq, Show)
+pub struct Request {
+    pub candidate: Candidate
+    pub receipt: Receipt
+    pub grant: Grant
+    pub clock: Clock
+}
+
+/// The one intent of a slot.
+@derive(Eq, Show)
+pub struct Reservation {
+    pub slot: u64
+    pub era: u64
+    pub number: u64
+    pub parent_slot: u64
+    pub parent_hash: [u8; 32]
+    pub digest: [u8; 32]
+    /// The grant generation of the first reservation.
+    pub generation: u64
+}
+
+/// Every error means: do not publish or sign the candidate.
+@derive(Eq, Show)
+pub enum Error {
+    /// The journal, the grant or the candidate names another chain or pool.
+    WrongBinding
+    /// The journal belongs to another producer instance.
+    WrongHolder
+    /// The slot holds a different intent. Nothing replaces it, also after a rollback.
+    Conflict { held: Reservation }
+    /// The slot is below the journal floor: it can get no new intent.
+    Closed { floor: u64 }
+    /// The grant names another holder.
+    NotOwner { holder: [u8; 16] }
+    /// A later grant has replaced this one.
+    Superseded { generation: u64 }
+    /// Different grants used this generation. Only a later one can own again.
+    ConflictingGrant { generation: u64 }
+    /// A grant gave this slot to another holder, which is not proven stopped.
+    Contested
+    /// The slot is outside the grant.
+    OutsideGrant
+    /// The clock reading is too uncertain.
+    UncertainClock { error_ms: u64 }
+    /// The era history does not reach the slot.
+    PastHorizon
+    /// The candidate's era is not the era of its slot.
+    WrongEra { expected: u64 }
+    /// The slot has not started.
+    Early
+    /// The release deadline of the slot has passed.
+    Late
+    /// The parent is not the current tip, or the slot or number does not follow it.
+    StaleParent
+    /// The receipt does not prove that this candidate is valid on its parent.
+    BadReceipt
+    /// Another guard holds the journal.
+    Busy
+    /// There is no journal. Only an operator creates one.
+    Missing
+    /// A journal exists already.
+    Exists
+    /// The journal is damaged or has another format.
+    Corrupt { reason: str }
+    /// A file operation failed.
+    Io { reason: str }
+    /// A write failed or the journal directory changed. Open a new guard.
+    Poisoned
+}
+
+/// The most runs of other holders' slots that a journal keeps apart.
+priv const MAX_RUNS: u64 = 64
+
+/// Slots from `from` to `until`, exclusive.
+@derive(Copy, Eq, Show)
+priv struct Run {
+    from: u64
+    until: u64
+}
+
+/// What a journal records. The floor and the grant generation never go back.
+@derive(Eq, Show)
+priv struct State {
+    binding: Binding
+    /// The producer instance of the journal.
+    holder: [u8; 16]
+    /// The lowest slot that can get a new intent.
+    floor: u64
+    /// The latest intent. Its slot is below `floor`.
+    held: Option<Reservation> = .None
+    /// The grant of the highest generation seen.
+    grant: Option<Grant> = .None
+    /// Two different grants had that generation.
+    conflicted: bool = false
+    /// Slots that grants gave to other holders: disjoint runs in slot order.
+    others: Vec<Run> = []
+    /// Not yet durable.
+    changed: bool = false
+}
+
+/// Records a grant. It only narrows what may be released: a later generation replaces the
+/// current grant, and a grant to another holder keeps its slots from this one, whatever its
+/// generation.
+priv fn learn(mut s: State, g: Grant) fails { Error } {
+    if g.binding != s.binding { fail .WrongBinding }
+    if g.holder != s.holder { exclude(mut s, g.from, g.until) }
+    let (newest, same): (Option<u64>, bool) = match s.grant {
+        .Some(current) => (.Some(current.generation), current == g),
+        .None => (.None, false),
+    }
+    if newest is .Some(n) && g.generation < n { fail .Superseded { generation: n } }
+    if newest != .Some(g.generation) {
+        s.grant = .Some(g.clone())
+        s.conflicted = false
+        s.changed = true
+    } else if !same && !s.conflicted {
+        s.conflicted = true
+        s.changed = true
+    }
+    if s.conflicted { fail .ConflictingGrant { generation: g.generation } }
+}
+
+/// Adds the slots from `from` to `until` to those of other holders. Runs below the floor are
+/// dropped. Past `MAX_RUNS` the two lowest runs become one, which only refuses more.
+priv fn exclude(mut s: State, from: u64, until: u64) {
+    // A run that ends at the floor still covers the latest intent.
+    if from >= until || until < s.floor { return }
+    for r in s.others {
+        if r.from <= from && until <= r.until { return }
+    }
+    let joined = Run { from, until }
+    let runs: Vec<Run> = []
+    let placed = false
+    for r in s.others {
+        if r.until < s.floor { continue }
+        if r.until < joined.from {
+            runs.push(r)
+        } else if joined.until < r.from {
+            if !placed {
+                runs.push(joined)
+                placed = true
+            }
+            runs.push(r)
+        } else {
+            joined = Run { from: std.num.min(joined.from, r.from), until: std.num.max(joined.until, r.until) }
+        }
+    }
+    if !placed { runs.push(joined) }
+    if runs.len() > MAX_RUNS {
+        runs[1].from = runs[0].from
+        runs.drop_front(1)
+    }
+    s.others = runs
+    s.changed = true
+}
+
+/// One readiness decision. The reservation it returns must be durable before the candidate
+/// leaves the producer.
+priv fn decide(mut s: State, limits: Limits, r: Request, tip: wire.Tip, time: eras.Timeline) -> Reservation
+    fails { Error }
+{
+    let c = r.candidate
+    if c.binding != s.binding { fail .WrongBinding }
+    learn(mut s, r.grant)?
+    let replay: Option<Reservation> = match s.held {
+        .Some(h) if h.slot == c.slot => {
+            if !same_intent(h, c) { fail .Conflict { held: h.clone() } }
+            .Some(h.clone())
+        },
+        _ => {
+            if c.slot < s.floor { fail .Closed { floor: s.floor } }
+            .None
+        },
+    }
+    owns(s, r.grant, c.slot)?
+    on_time(limits, r.clock, c, time)?
+    extends(c, tip)?
+    if !proves(r.receipt, c) { fail .BadReceipt }
+    match move replay {
+        .Some(h) => return h,
+        .None => (),
+    }
+    let .At { slot: parent_slot, hash: parent_hash } = c.parent else { fail .StaleParent }
+    let intent = Reservation {
+        slot: c.slot, era: c.era, number: c.number, parent_slot, parent_hash, digest: c.digest,
+        generation: r.grant.generation,
+    }
+    s.held = .Some(intent.clone())
+    // `owns` holds the slot below the end of the grant, so this cannot overflow.
+    s.floor = c.slot + 1
+    s.changed = true
+    intent
+}
+
+priv fn same_intent(h: Reservation, c: Candidate) -> bool {
+    h.slot == c.slot && h.era == c.era && h.number == c.number && h.digest == c.digest
+        && c.parent == wire.Point.At { slot: h.parent_slot, hash: h.parent_hash }
+}
+
+/// `learn` has made `g` the current grant. It must name this holder and cover the slot, and no
+/// grant may have given the slot to another holder.
+priv fn owns(s: State, g: Grant, slot: u64) fails { Error } {
+    if g.holder != s.holder { fail .NotOwner { holder: g.holder } }
+    if slot < g.from || slot >= g.until { fail .OutsideGrant }
+    for r in s.others {
+        if r.from <= slot && slot < r.until { fail .Contested }
+    }
+}
+
+priv fn on_time(limits: Limits, clock: Clock, c: Candidate, time: eras.Timeline) fails { Error } {
+    if clock.error_ms > limits.max_error_ms { fail .UncertainClock { error_ms: clock.error_ms } }
+    let era = time.era_of(c.slot) catch { _ => fail .PastHorizon }
+    if c.era != era.index { fail .WrongEra { expected: era.index } }
+    let start = time.time_of(c.slot) catch { _ => fail .PastHorizon }
+    let window = std.num.min(limits.deadline_ms, era.params.slot_length_ms)
+    // Both ends must hold for every instant that the clock's error allows.
+    if clock.unix_ms < start.saturating_add(clock.error_ms) { fail .Early }
+    if clock.unix_ms.saturating_add(clock.error_ms) >= start.saturating_add(window) { fail .Late }
+}
+
+priv fn extends(c: Candidate, tip: wire.Tip) fails { Error } {
+    let .At { slot, .. } = tip.point else { fail .StaleParent }
+    if c.parent != tip.point || c.slot <= slot || c.number == 0 || c.number - 1 != tip.number {
+        fail .StaleParent
+    }
+}
+
+priv fn proves(r: Receipt, c: Candidate) -> bool {
+    r.valid && r.digest == c.digest && r.parent == c.parent && r.slot == c.slot && r.era == c.era
+}

@@ -1,0 +1,254 @@
+namespace forgeguard
+
+// The journal: one small file per pool and producer instance, replaced atomically for each
+// change, so that a crash leaves the old or the new state and never a part of one. A guard holds
+// an exclusive lock on the journal's directory for as long as it lives. Nothing here reads a key
+// or reaches the network.
+
+/// "FORGEGRD".
+priv const MAGIC: u64 = 0x464F524745475244
+priv const VERSION: u32 = 1
+/// Above the largest journal: 64 runs take 1 KiB.
+priv const MAX_BYTES: u64 = 4096
+
+/// The journal of one binding, locked until [[Guard.close]].
+pub linear struct Guard {
+    priv dir: str
+    priv lock: std.os.Fd
+    priv limits: Limits
+    priv state: State
+    priv poisoned: bool = false
+}
+
+/// Creates the journal of `binding` for the producer instance `holder` in `dir`. `floor` is the
+/// first slot that may get an intent: when this instance replaces another one, the first slot
+/// after the last one that the other may have signed. A journal is never created over another
+/// one. Never restore one from a backup: that forgets intents.
+pub fn Guard.create(dir: str, binding: Binding, holder: [u8; 16], floor: u64) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+        std.sys.IoError { kind, .. } => if !(kind is .Exists) { fail io_failure(kind) },
+    }
+    // A new directory entry is durable only once its parent is.
+    let parent: str = std.path.parent(dir) ?? ""
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind),
+    }
+    let lock = lock_directory(dir)?
+    defer std.sys.close_quiet(move lock)
+    let present = std.sys.Fs.exists(journal_path(dir)) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind),
+    }
+    if present { fail .Exists }
+    write(dir, State { binding, holder, floor })?
+}
+
+/// Opens and locks the journal of `binding` for the producer instance `holder`.
+pub fn Guard.open(dir: str, binding: Binding, holder: [u8; 16], limits: Limits) -> Guard
+    needs { std.sys.Fs } fails { Error }
+{
+    let lock = lock_directory(dir)?
+    errdefer std.sys.close_quiet(move lock)
+    let data = std.sys.Fs.read_regular_bounded(journal_path(dir), MAX_BYTES) catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => fail .Missing,
+            .Invalid => fail .Corrupt { reason: "not a journal file" },
+            _ => fail io_failure(kind),
+        },
+    }
+    let state = decode(data.view_of(), binding, holder)?
+    // A process that failed during a write can leave a file that is visible but not yet
+    // durable. Writing it again makes it durable before any decision rests on it.
+    write(dir, state)?
+    Guard { dir: dir.clone(), lock: move lock, limits, state }
+}
+
+/// Records ownership evidence, ours or another holder's, so that a loss of ownership is durable.
+pub fn Guard.observe(mut g: Guard, grant: Grant) needs { std.sys.Fs } fails { Error } {
+    g.usable()?
+    let learned = try learn(mut g.state, grant)
+    g.save()?
+    learned?
+}
+
+/// Decides whether the candidate is ready to leave the producer, and makes the slot's intent
+/// durable before it says so. The same request again is checked anew and writes nothing, so ask
+/// again with a fresh clock and tip just before the candidate goes on.
+pub fn Guard.reserve(mut g: Guard, request: Request, tip: wire.Tip, time: eras.Timeline) -> Reservation
+    needs { std.sys.Fs } fails { Error }
+{
+    g.usable()?
+    let decision = try decide(mut g.state, g.limits, request, tip, time)
+    g.save()?
+    decision?
+}
+
+/// The latest reserved intent. It stays after a rollback of the chain and after a restart.
+pub fn Guard.held(g: Guard) -> Option<Reservation> { g.state.held.clone() }
+
+/// The lowest slot that can still get a new intent.
+pub fn Guard.floor(g: Guard) -> u64 { g.state.floor }
+
+/// Releases the lock.
+pub fn Guard.close(move g: Guard) needs { std.sys.Fs } {
+    let Guard { lock, .. } = move g
+    std.sys.close_quiet(move lock)
+}
+
+priv fn Guard.usable(mut g: Guard) needs { std.sys.Fs } fails { Error } {
+    if !g.poisoned && same_directory(g.dir, g.lock) { return }
+    g.poisoned = true
+    fail .Poisoned
+}
+
+/// Writes a changed state. After a failed write the disk may or may not hold the change, so the
+/// guard refuses everything until a new one reads the journal.
+priv fn Guard.save(mut g: Guard) needs { std.sys.Fs } fails { Error } {
+    if !g.state.changed { return }
+    write(g.dir, g.state) catch {
+        e => {
+            g.poisoned = true
+            fail e
+        },
+    }
+    g.state.changed = false
+}
+
+/// Locks the journal directory. The lock lasts as long as the descriptor; a crash drops it.
+priv fn lock_directory(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(dir, .ReadNonBlock) catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { fail .Missing } else { fail io_failure(kind) },
+    }
+    errdefer std.sys.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { kind, .. } => fail io_failure(kind) }
+    if !(stat.kind is .Dir) { fail .Io { reason: "the journal directory is not a directory" } }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { fail .Busy } else { fail io_failure(kind) },
+    }
+    move fd
+}
+
+/// Whether `dir` still names the locked directory. Another guard could lock a directory that
+/// was put in its place.
+priv fn same_directory(dir: str, lock: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        let held = std.sys.Fs.stat_fd(lock)?.file_id()
+        held is .Some(_) && held == std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?.file_id()
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn journal_path(dir: str) -> str { "$dir/journal" }
+
+priv fn io_failure(kind: std.sys.IoKind) -> Error { .Io { reason: kind.message() } }
+
+/// Replaces the journal: a new file, flushed, renamed over the old one, and the directory
+/// flushed.
+priv fn write(dir: str, s: State) needs { std.sys.Fs } fails { Error } {
+    let image = encode(s)
+    std.sys.Fs.write_durable(journal_path(dir), image.view_of(), .Stable) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind),
+    }
+}
+
+/// Magic, version, binding, holder, floor, intent, grant and the other holders' runs, then the
+/// CRC-32 of all of them.
+priv fn encode(s: State) -> Vec<u8> {
+    let w = checkpoint.Writer.new(512)
+    w.word(MAGIC)
+    w.uint(VERSION)
+    w.uint(s.binding.chain.magic)
+    w.fixed(s.binding.chain.genesis)
+    w.fixed(s.binding.pool)
+    w.fixed(s.holder)
+    w.word(s.floor)
+    w.flag(s.held is .Some(_))
+    if s.held is .Some(h) {
+        w.word(h.slot)
+        w.word(h.era)
+        w.word(h.number)
+        w.word(h.parent_slot)
+        w.fixed(h.parent_hash)
+        w.fixed(h.digest)
+        w.word(h.generation)
+    }
+    w.flag(s.grant is .Some(_))
+    if s.grant is .Some(g) {
+        w.fixed(g.holder)
+        w.word(g.generation)
+        w.word(g.from)
+        w.word(g.until)
+        w.flag(s.conflicted)
+    }
+    w.word(s.others.len())
+    for run in s.others {
+        w.word(run.from)
+        w.word(run.until)
+    }
+    let image = w.finish()
+    let sum = std.hash.crc32(image.view_of())
+    image.push_u32_be(sum)
+    image
+}
+
+priv fn decode(data: [u8], binding: Binding, holder: [u8; 16]) -> State fails { Error } {
+    if data.len() < 4 { fail .Corrupt { reason: "too short" } }
+    let end = data.len() - 4
+    if std.hash.crc32(data[0..end]) != std.bytes.load_u32_be(data, end) {
+        fail .Corrupt { reason: "checksum mismatch" }
+    }
+    let r = checkpoint.Reader.new(data[0..end])
+    let s = fields(mut r) catch { e => fail .Corrupt { reason: "$e" } }
+    if s.binding != binding { fail .WrongBinding }
+    if s.holder != holder { fail .WrongHolder }
+    if s.held is .Some(h) && h.slot >= s.floor { fail .Corrupt { reason: "an intent above the floor" } }
+    for i in 0..s.others.len() {
+        if s.others[i].from >= s.others[i].until || (i > 0 && s.others[i - 1].until >= s.others[i].from) {
+            fail .Corrupt { reason: "runs out of order" }
+        }
+    }
+    s
+}
+
+priv fn fields(mut r: checkpoint.Reader) -> State fails { checkpoint.Error } {
+    if r.word()? != MAGIC || r.uint()? != VERSION { fail .Invalid }
+    let magic = r.uint()?
+    let genesis = r.hash32()?
+    let pool = r.hash28()?
+    let holder = instance(mut r)?
+    let floor = r.word()?
+    let s = State { binding: Binding { chain: Chain { magic, genesis }, pool }, holder, floor }
+    if r.flag()? {
+        let slot = r.word()?
+        let era = r.word()?
+        let number = r.word()?
+        let parent_slot = r.word()?
+        let parent_hash = r.hash32()?
+        let digest = r.hash32()?
+        let generation = r.word()?
+        s.held = .Some(Reservation { slot, era, number, parent_slot, parent_hash, digest, generation })
+    }
+    if r.flag()? {
+        let grantee = instance(mut r)?
+        let generation = r.word()?
+        let from = r.word()?
+        let until = r.word()?
+        s.grant = .Some(Grant { binding: s.binding, holder: grantee, generation, from, until })
+        s.conflicted = r.flag()?
+    }
+    let count = r.count(16)?
+    if count > MAX_RUNS { fail .Invalid }
+    for _ in 0..count {
+        let from = r.word()?
+        let until = r.word()?
+        s.others.push(Run { from, until })
+    }
+    r.end()?
+    s
+}
+
+priv fn instance(mut r: checkpoint.Reader) -> [u8; 16] fails { checkpoint.Error } {
+    let id: [u8; 16] = [0; 16]
+    r.fixed(mut id)?
+    id
+}

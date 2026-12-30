@@ -1,0 +1,349 @@
+namespace forgeguard
+
+// The journal across restarts, process failures, power loss and damage. `SimFs` keeps what a
+// power loss keeps; one test uses the host file system.
+
+priv fn prior() -> wire.Tip { tip(39, [1; 32], 5) }
+priv fn next_tip() -> wire.Tip { tip(40, [2; 32], 6) }
+priv fn first_request() -> Request { request(40, prior(), [10; 32], granted(us(), 1, 0, 1000)) }
+priv fn second_request() -> Request { request(41, next_tip(), [11; 32], granted(us(), 1, 0, 1000)) }
+
+priv fn create(dir: str) needs { std.sys.Fs } fails { Error } { Guard.create(dir, pool(), us(), 0)? }
+
+/// One producer process: open the journal, ask once, close it.
+priv fn session(dir: str, r: Request, parent: wire.Tip, time: eras.Timeline) -> Reservation
+    needs { std.sys.Fs } fails { Error }
+{
+    let g = Guard.open(dir, pool(), us(), limits())?
+    defer Guard.close(move g)
+    g.reserve(r, parent, time)?
+}
+
+priv fn observed(dir: str, grant: Grant) needs { std.sys.Fs } fails { Error } {
+    let g = Guard.open(dir, pool(), us(), limits())?
+    defer Guard.close(move g)
+    g.observe(grant)?
+}
+
+priv fn held_after_restart(dir: str) -> Option<Reservation> needs { std.sys.Fs } fails { Error } {
+    let g = Guard.open(dir, pool(), us(), limits())?
+    defer Guard.close(move g)
+    g.held()
+}
+
+priv fn opening(dir: str, binding: Binding, holder: [u8; 16]) -> Option<Error> needs { std.sys.Fs } {
+    match (try Guard.open(dir, binding, holder, limits())) {
+        .Ok(g) => {
+            g.close()
+            .None
+        },
+        .Err(e) => .Some(e),
+    }
+}
+
+test "a journal is created once and opens only for its binding and holder" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            assert opening("/producer", pool(), us()) == .Some(.Missing)
+            create("/producer")?
+            let again = try create("/producer")
+            assert again is .Err(.Exists)
+            assert opening("/producer", pool(), us()) == .None
+            let other = Binding { chain: pool().chain, pool: [4; 28] }
+            assert opening("/producer", other, us()) == .Some(.WrongBinding)
+            assert opening("/producer", pool(), them()) == .Some(.WrongHolder)
+            std.sys.Fs.create_dir_mode("/empty", 0o700)?
+            assert opening("/empty", pool(), us()) == .Some(.Missing)
+        }
+    }
+}
+
+test "one guard holds a journal at a time" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            create("/producer")?
+            let g = Guard.open("/producer", pool(), us(), limits())?
+            let second = opening("/producer", pool(), us())
+            let created = try create("/producer")
+            g.close()
+            assert second == .Some(.Busy)
+            assert created is .Err(.Busy)
+            assert opening("/producer", pool(), us()) == .None
+        }
+    }
+}
+
+test "the floor of a new journal closes the slots before it" {
+    let time = timeline()?
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            Guard.create("/producer", pool(), us(), 41)?
+            let before = try session("/producer", first_request(), prior(), time)
+            assert before is .Err(.Closed { floor: 41 })
+            let held = session("/producer", second_request(), next_tip(), time)?
+            assert held.slot == 41
+        }
+    }
+}
+
+test "a restart keeps the slot's intent, and only the same candidate passes again" {
+    let time = timeline()?
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            create("/producer")?
+            let held = session("/producer", first_request(), prior(), time)?
+            assert held_after_restart("/producer")? == .Some(held.clone())
+            let other = request(40, prior(), [11; 32], granted(us(), 1, 0, 1000))
+            let refused = try session("/producer", other, prior(), time)
+            assert refused is .Err(.Conflict { .. })
+            assert session("/producer", first_request(), prior(), time)? == held
+        }
+    }
+}
+
+test "a loss of ownership is durable" {
+    let time = timeline()?
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            create("/producer")?
+            let _ = session("/producer", first_request(), prior(), time)?
+            observed("/producer", granted(them(), 2, 50, 1000))?
+            let replay = try session("/producer", first_request(), prior(), time)
+            assert replay is .Err(.Superseded { generation: 2 })
+            let next = try session("/producer", second_request(), next_tip(), time)
+            assert next is .Err(.Superseded { generation: 2 })
+            // We own again with a later grant, but never the slots that they were given.
+            let ours = granted(us(), 3, 0, 2000)
+            observed("/producer", ours)?
+            let later = tip(59, [3; 32], 7)
+            let contested = try session("/producer", request(60, later, [12; 32], ours), later, time)
+            assert contested is .Err(.Contested)
+            assert session("/producer", request(41, next_tip(), [11; 32], ours), next_tip(), time)?.generation == 3
+        }
+    }
+}
+
+test "conflicting grants stay refused across a restart" {
+    let time = timeline()?
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            create("/producer")?
+            observed("/producer", granted(us(), 3, 0, 1000))?
+            let conflicting = try observed("/producer", granted(them(), 3, 0, 1000))
+            assert conflicting is .Err(.ConflictingGrant { generation: 3 })
+            let r = request(40, prior(), [10; 32], granted(us(), 3, 0, 1000))
+            let refused = try session("/producer", r, prior(), time)
+            assert refused is .Err(.ConflictingGrant { generation: 3 })
+            assert held_after_restart("/producer")? == .None
+        }
+    }
+}
+
+/// Reserves while no file may grow, so that the new journal cannot be written.
+priv fn full_disk(dir: str, time: eras.Timeline) -> (Result<Reservation, Error>, Result<Reservation, Error>)
+    needs { std.sys.Fs, std.sim.Disk } fails { Error }
+{
+    let g = Guard.open(dir, pool(), us(), limits())?
+    defer Guard.close(move g)
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+    let first = try g.reserve(first_request(), prior(), time)
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let second = try g.reserve(first_request(), prior(), time)
+    (first, second)
+}
+
+test "a failed write releases nothing and poisons the guard" {
+    let time = timeline()?
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            create("/producer")?
+            let (first, second) = full_disk("/producer", time)?
+            assert first is .Err(.Io { .. })
+            assert second is .Err(.Poisoned)
+            assert held_after_restart("/producer")? == .None
+        }
+    }
+}
+
+test "a journal directory replaced under a guard poisons it" {
+    let time = timeline()?
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            create("/producer")?
+            let g = Guard.open("/producer", pool(), us(), limits())?
+            let moved = try std.sys.Fs.rename("/producer", "/moved")
+            let created = try create("/producer")
+            let refused = try g.reserve(first_request(), prior(), time)
+            g.close()
+            assert moved is .Ok(_) && created is .Ok(_)
+            assert refused is .Err(.Poisoned)
+        }
+    }
+}
+
+test "a partial or altered journal is refused, and a stray file beside it is ignored" {
+    let time = timeline()?
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            create("/producer")?
+            let held = session("/producer", first_request(), prior(), time)?
+            let image = std.sys.Fs.read("/producer/journal")?
+            for cut in [0u64, 4, 100, image.len() - 1] {
+                std.sys.Fs.write("/producer/journal", image.view_of()[0..cut].to_vec())?
+                assert opening("/producer", pool(), us()) is .Some(.Corrupt { .. })
+            }
+            for i in 0..image.len() {
+                let altered = image.clone()
+                altered[i] = altered[i] ^ 1
+                std.sys.Fs.write("/producer/journal", altered)?
+                assert opening("/producer", pool(), us()) is .Some(.Corrupt { .. })
+            }
+            std.sys.Fs.write("/producer/journal", image)?
+            std.sys.Fs.write("/producer/journal.new", [1, 2, 3])?
+            assert held_after_restart("/producer")? == .Some(held)
+        }
+    }
+}
+
+test "the largest state fits the journal and reads back" {
+    let s = fresh()
+    for i in 0..MAX_RUNS { exclude(mut s, i * 10, i * 10 + 5) }
+    s.grant = .Some(granted(them(), 9, 0, 1000))
+    s.held = .Some(Reservation {
+        slot: 5, era: 1, number: 9, parent_slot: 4, parent_hash: [1; 32], digest: [2; 32], generation: 8,
+    })
+    s.floor = 6
+    s.conflicted = true
+    assert s.others.len() == MAX_RUNS
+    let image = encode(s)
+    assert image.len() <= MAX_BYTES
+    s.changed = false
+    assert decode(image.view_of(), pool(), us())? == s
+}
+
+// The sweep's steps may fail only as a file system does.
+priv fn steady_time() -> eras.Timeline fails { std.sys.IoError } {
+    timeline() catch { e => fail std.sys.io(.Invalid, "$e") }
+}
+
+priv fn sweep_setup() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let time = steady_time()?
+    try {
+        create("/producer")?
+        let _ = session("/producer", first_request(), prior(), time)?
+    } catch {
+        e => fail std.sys.io(.Invalid, "$e"),
+    }
+}
+
+priv fn sweep_run() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let time = steady_time()?
+    try {
+        let _ = session("/producer", second_request(), next_tip(), time)?
+    } catch {
+        e => fail std.sys.io(.Invalid, "$e"),
+    }
+}
+
+/// The journal reads whole, holds the first or the second intent, and gives neither slot to
+/// another candidate.
+priv fn intact(time: eras.Timeline) -> bool needs { std.sys.Fs } fails { Error } {
+    let g = Guard.open("/producer", pool(), us(), limits())?
+    defer Guard.close(move g)
+    let .Some(held) = g.held() else { return false }
+    let expected: [u8; 32] = if held.slot == 40 { [10; 32] } else { [11; 32] }
+    if (held.slot != 40 && held.slot != 41) || held.digest != expected || g.floor() != held.slot + 1 {
+        return false
+    }
+    let other = request(40, prior(), [12; 32], granted(us(), 1, 0, 1000))
+    let first = try g.reserve(other, prior(), time)
+    if held.slot == 40 { return first is .Err(.Conflict { .. }) }
+    let replaced = request(41, next_tip(), [13; 32], granted(us(), 1, 0, 1000))
+    let second = try g.reserve(replaced, next_tip(), time)
+    first is .Err(.Closed { .. }) && second is .Err(.Conflict { .. })
+}
+
+priv fn sweep_verify() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let time = steady_time()?
+    try { intact(time)? } catch { e => fail std.sys.io(.Invalid, "$e") }
+}
+
+priv layer PowerLoss: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { sweep_setup()? }
+    fn run() fails { std.sys.IoError } { sweep_run()? }
+    fn verify() -> bool fails { std.sys.IoError } { sweep_verify()? }
+}
+
+test "power loss at any write edge leaves a whole journal that keeps its intents" {
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, PowerLoss } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline() && sweep.passed()
+    assert sweep.edges() >= 4
+}
+
+test "an acknowledged intent survives a power loss at any seed" {
+    let time = timeline()?
+    for seed in 0..64 {
+        provide { std.sim.SimDisk } {
+            let held = provide { std.sys.SimFs } {
+                create("/producer")?
+                session("/producer", first_request(), prior(), time)?
+            }
+            std.sim.Disk.crash(seed)
+            provide { std.sys.SimFs } {
+                assert held_after_restart("/producer")? == .Some(held)
+            }
+        }
+    }
+}
+
+/// Reserves while the disk stops after write edge `edge`, as when the process dies there.
+priv fn cut_reservation(dir: str, edge: u64, time: eras.Timeline)
+    needs { std.sys.Fs, std.sim.Disk } fails { Error, std.sys.IoError }
+{
+    let g = Guard.open(dir, pool(), us(), limits())?
+    defer Guard.close(move g)
+    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: edge, before: false })?
+    let _ = try g.reserve(first_request(), prior(), time)
+    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: 0, before: false })?
+}
+
+// A process can die between the rename and the flush of the directory. The next guard reads the
+// new journal, so it must make it durable before it replays an intent from it.
+test "what a restarted guard reads survives a later power loss" {
+    let time = timeline()?
+    for edge in 1..=6 {
+        for seed in 0..16 {
+            provide { std.sim.SimDisk } {
+                provide { std.sys.SimFs } { create("/producer")? }
+                provide { std.sys.SimFs } { cut_reservation("/producer", edge, time)? }
+                let read = provide { std.sys.SimFs } { held_after_restart("/producer")? }
+                std.sim.Disk.crash(seed)
+                provide { std.sys.SimFs } {
+                    assert held_after_restart("/producer")? == read
+                }
+            }
+        }
+    }
+}
+
+test "the host file system gives one guard the lock and keeps the intent" {
+    let time = timeline()?
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("forgeguard")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.join("producer")?
+        create(dir)?
+        let g = Guard.open(dir, pool(), us(), limits())?
+        let second = opening(dir, pool(), us())
+        let held = try g.reserve(first_request(), prior(), time)
+        g.close()
+        assert second == .Some(.Busy)
+        assert held is .Ok(_)
+        assert held_after_restart(dir)? is .Some(_)
+        let other = request(40, prior(), [12; 32], granted(us(), 1, 0, 1000))
+        let refused = try session(dir, other, prior(), time)
+        assert refused is .Err(.Conflict { .. })
+    }
+}

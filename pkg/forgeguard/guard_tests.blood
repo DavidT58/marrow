@@ -1,0 +1,318 @@
+namespace forgeguard
+
+// The pure transition. Slots last one second from `START_MS`; slot 40 starts at 1,040,000 ms.
+
+priv const START_MS: u64 = 1_000_000
+
+priv fn pool() -> Binding {
+    Binding { chain: Chain { magic: 764824073, genesis: [7; 32] }, pool: [3; 28] }
+}
+
+priv fn us() -> [u8; 16] { [1; 16] }
+priv fn them() -> [u8; 16] { [2; 16] }
+
+priv fn fresh() -> State { State { binding: pool(), holder: us(), floor: 0 } }
+
+/// Two eras of 100 slots. The second starts at epoch 0, so every slot is in it: era 1.
+priv fn timeline() -> eras.Timeline fails { eras.Error } {
+    let params = eras.Params { epoch_length: 100, slot_length_ms: 1000, safe_zone: .None, genesis_window: 10 }
+    let t = eras.Timeline.new(START_MS, [params, params])?
+    t.confirm(1, 0, .None)?
+    t
+}
+
+priv fn limits() -> Limits { Limits { deadline_ms: 500, max_error_ms: 50 } }
+
+priv fn granted(holder: [u8; 16], generation: u64, from: u64, until: u64) -> Grant {
+    Grant { binding: pool(), holder, generation, from, until }
+}
+
+priv fn tip(slot: u64, hash: [u8; 32], number: u64) -> wire.Tip {
+    wire.Tip { point: .At { slot, hash }, number }
+}
+
+priv fn at(slot: u64, offset_ms: u64) -> Clock {
+    Clock { unix_ms: START_MS + slot * 1000 + offset_ms, error_ms: 0 }
+}
+
+/// A validated candidate for `slot` on `parent`, asked 100 ms into the slot.
+priv fn request(slot: u64, parent: wire.Tip, digest: [u8; 32], grant: Grant) -> Request {
+    let candidate = Candidate {
+        binding: pool(), era: 1, slot, number: parent.number + 1, parent: parent.point, digest,
+    }
+    Request {
+        candidate,
+        receipt: Receipt { digest, parent: parent.point, slot, era: 1, valid: true },
+        grant: grant.clone(),
+        clock: at(slot, 100),
+    }
+}
+
+priv fn refusal(mut s: State, r: Request, tip: wire.Tip, time: eras.Timeline) -> Option<Error> {
+    match (try decide(mut s, limits(), r, tip, time)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "a ready candidate reserves its slot once, and the same request changes nothing" {
+    let time = timeline()?
+    let s = fresh()
+    let parent = tip(39, [1; 32], 5)
+    let r = request(40, parent, [10; 32], granted(us(), 1, 0, 1000))
+    let held = decide(mut s, limits(), r, parent, time)?
+    assert held.slot == 40 && held.digest == [10; 32] && held.generation == 1
+    assert s.floor == 41 && s.changed
+    s.changed = false
+    assert decide(mut s, limits(), r, parent, time)? == held
+    assert !s.changed
+}
+
+test "another candidate for a held slot conflicts, also after a rollback" {
+    let time = timeline()?
+    let s = fresh()
+    let parent = tip(39, [1; 32], 5)
+    let ours = granted(us(), 1, 0, 1000)
+    let held = decide(mut s, limits(), request(40, parent, [10; 32], ours), parent, time)?
+    assert refusal(mut s, request(40, parent, [11; 32], ours), parent, time) == .Some(.Conflict { held: held.clone() })
+    // The chain rolls back and offers another parent for the slot.
+    let fork = tip(38, [2; 32], 4)
+    assert refusal(mut s, request(40, fork, [12; 32], ours), fork, time) == .Some(.Conflict { held: held.clone() })
+    // The first candidate no longer extends the tip, and after its window it is late.
+    assert refusal(mut s, request(40, parent, [10; 32], ours), fork, time) == .Some(.StaleParent)
+    let late = request(40, parent, [10; 32], ours)
+    late.clock = at(40, 700)
+    assert refusal(mut s, late, parent, time) == .Some(.Late)
+    assert s.held == .Some(held.clone()) && s.floor == 41
+    // It is ready again only once its parent is current, in time.
+    assert decide(mut s, limits(), request(40, parent, [10; 32], ours), parent, time)? == held
+}
+
+test "slots below the latest intent are closed" {
+    let time = timeline()?
+    let s = fresh()
+    let ours = granted(us(), 1, 0, 1000)
+    let first = tip(39, [1; 32], 5)
+    let _ = decide(mut s, limits(), request(40, first, [10; 32], ours), first, time)?
+    let later = tip(44, [3; 32], 6)
+    let _ = decide(mut s, limits(), request(45, later, [11; 32], ours), later, time)?
+    let between = tip(41, [4; 32], 6)
+    assert refusal(mut s, request(42, between, [12; 32], ours), between, time) == .Some(.Closed { floor: 46 })
+    assert refusal(mut s, request(40, first, [10; 32], ours), first, time) == .Some(.Closed { floor: 46 })
+}
+
+test "the candidate must extend the current tip" {
+    let time = timeline()?
+    let s = fresh()
+    let parent = tip(39, [1; 32], 5)
+    let ours = granted(us(), 1, 0, 1000)
+    let moved = tip(39, [9; 32], 5)
+    assert refusal(mut s, request(40, parent, [10; 32], ours), moved, time) == .Some(.StaleParent)
+    assert refusal(mut s, request(39, parent, [10; 32], ours), parent, time) == .Some(.StaleParent)
+    let numbered = request(40, parent, [10; 32], ours)
+    numbered.candidate.number = 7
+    assert refusal(mut s, numbered, parent, time) == .Some(.StaleParent)
+    let origin = wire.Tip { point: .Origin, number: 0 }
+    assert refusal(mut s, request(40, origin, [10; 32], ours), origin, time) == .Some(.StaleParent)
+    assert s.held == .None && s.floor == 0
+}
+
+test "a candidate is ready only inside its slot's window, by a certain enough clock" {
+    let time = timeline()?
+    let s = fresh()
+    let parent = tip(39, [1; 32], 5)
+    let r = request(40, parent, [10; 32], granted(us(), 1, 0, 1000))
+    r.clock = Clock { unix_ms: 1_039_999, error_ms: 0 }
+    assert refusal(mut s, r, parent, time) == .Some(.Early)
+    r.clock = Clock { unix_ms: 1_040_010, error_ms: 30 }
+    assert refusal(mut s, r, parent, time) == .Some(.Early)
+    r.clock = at(40, 500)
+    assert refusal(mut s, r, parent, time) == .Some(.Late)
+    r.clock = Clock { unix_ms: 1_040_480, error_ms: 30 }
+    assert refusal(mut s, r, parent, time) == .Some(.Late)
+    r.clock = at(41, 0)
+    assert refusal(mut s, r, parent, time) == .Some(.Late)
+    r.clock = Clock { unix_ms: 1_040_100, error_ms: 51 }
+    assert refusal(mut s, r, parent, time) == .Some(.UncertainClock { error_ms: 51 })
+    assert s.held == .None && s.floor == 0
+    r.clock = Clock { unix_ms: 1_040_450, error_ms: 49 }
+    assert refusal(mut s, r, parent, time) == .None
+}
+
+test "a deadline beyond the slot ends with the slot" {
+    let time = timeline()?
+    let s = fresh()
+    let parent = tip(39, [1; 32], 5)
+    let long = Limits { deadline_ms: 5000, max_error_ms: 50 }
+    let r = request(40, parent, [10; 32], granted(us(), 1, 0, 1000))
+    r.clock = at(40, 1000)
+    let after = try decide(mut s, long, r, parent, time)
+    assert after is .Err(.Late)
+    r.clock = at(40, 999)
+    let inside = try decide(mut s, long, r, parent, time)
+    assert inside is .Ok(_)
+}
+
+test "the era and the horizon come from the era history" {
+    let time = timeline()?
+    let s = fresh()
+    let parent = tip(39, [1; 32], 5)
+    let r = request(40, parent, [10; 32], granted(us(), 1, 0, 1000))
+    r.candidate.era = 0
+    r.receipt.era = 0
+    assert refusal(mut s, r, parent, time) == .Some(.WrongEra { expected: 1 })
+    // A history whose safe zone ends at slot 100.
+    let params = eras.Params { epoch_length: 100, slot_length_ms: 1000, safe_zone: .Some(10), genesis_window: 10 }
+    let short = eras.Timeline.new(START_MS, [params])?
+    let far = tip(149, [2; 32], 9)
+    assert refusal(mut s, request(150, far, [10; 32], granted(us(), 1, 0, 1000)), far, short) == .Some(.PastHorizon)
+}
+
+test "candidate, grant and journal must name one chain and pool" {
+    let time = timeline()?
+    let s = fresh()
+    let parent = tip(39, [1; 32], 5)
+    let ours = granted(us(), 1, 0, 1000)
+    let other_chain = Binding { chain: Chain { magic: 764824073, genesis: [8; 32] }, pool: [3; 28] }
+    let other_pool = Binding { chain: pool().chain, pool: [4; 28] }
+    for binding in [other_chain, other_pool] {
+        let r = request(40, parent, [10; 32], ours)
+        r.candidate.binding = binding
+        assert refusal(mut s, r, parent, time) == .Some(.WrongBinding)
+        let q = request(40, parent, [10; 32], ours)
+        q.grant.binding = binding
+        assert refusal(mut s, q, parent, time) == .Some(.WrongBinding)
+    }
+    assert s.grant == .None && !s.changed
+}
+
+test "the receipt must prove this very candidate" {
+    let time = timeline()?
+    let s = fresh()
+    let parent = tip(39, [1; 32], 5)
+    let good = request(40, parent, [10; 32], granted(us(), 1, 0, 1000))
+    let bad: Vec<Receipt> = [
+        Receipt { valid: false, ..good.receipt },
+        Receipt { digest: [11; 32], ..good.receipt },
+        Receipt { parent: wire.Point.At { slot: 39, hash: [9; 32] }, ..good.receipt },
+        Receipt { slot: 41, ..good.receipt },
+        Receipt { era: 0, ..good.receipt },
+    ]
+    for receipt in bad {
+        let r = good.clone()
+        r.receipt = receipt.clone()
+        assert refusal(mut s, r, parent, time) == .Some(.BadReceipt)
+    }
+    assert s.held == .None
+    assert refusal(mut s, good, parent, time) == .None
+}
+
+test "only the grant's holder, inside its slots, may release" {
+    let time = timeline()?
+    let parent = tip(39, [1; 32], 5)
+    let cases: Vec<(Grant, Error)> = [
+        (granted(them(), 1, 0, 1000), .NotOwner { holder: them() }),
+        (granted(us(), 1, 0, 40), .OutsideGrant),
+        (granted(us(), 1, 41, 100), .OutsideGrant),
+        (granted(us(), 1, 40, 40), .OutsideGrant),
+    ]
+    for case in cases {
+        let s = fresh()
+        let r = request(40, parent, [10; 32], case.0)
+        let got = refusal(mut s, r, parent, time)
+        assert got is .Some(e) && e == case.1
+        assert s.held == .None
+    }
+}
+
+test "a later grant supersedes an older one, also for a replay" {
+    let time = timeline()?
+    let s = fresh()
+    let parent = tip(39, [1; 32], 5)
+    let ours = granted(us(), 1, 0, 1000)
+    let _ = decide(mut s, limits(), request(40, parent, [10; 32], ours), parent, time)?
+    learn(mut s, granted(them(), 2, 50, 1000))?
+    assert refusal(mut s, request(40, parent, [10; 32], ours), parent, time) == .Some(.Superseded { generation: 2 })
+    let next = tip(44, [2; 32], 6)
+    assert refusal(mut s, request(45, next, [11; 32], ours), next, time) == .Some(.Superseded { generation: 2 })
+}
+
+test "a later grant without slots revokes until a newer one" {
+    let time = timeline()?
+    let s = fresh()
+    let parent = tip(39, [1; 32], 5)
+    let ours = granted(us(), 1, 0, 1000)
+    learn(mut s, ours)?
+    learn(mut s, granted(us(), 2, 0, 0))?
+    assert refusal(mut s, request(40, parent, [10; 32], ours), parent, time) == .Some(.Superseded { generation: 2 })
+    assert s.held == .None
+    assert refusal(mut s, request(40, parent, [10; 32], granted(us(), 3, 0, 1000)), parent, time) == .None
+}
+
+test "two grants with one generation own nothing until a later one" {
+    let time = timeline()?
+    let s = fresh()
+    let parent = tip(39, [1; 32], 5)
+    let ours = granted(us(), 3, 0, 1000)
+    learn(mut s, ours)?
+    let second = try learn(mut s, granted(them(), 3, 0, 1000))
+    assert second is .Err(.ConflictingGrant { generation: 3 })
+    assert refusal(mut s, request(40, parent, [10; 32], ours), parent, time) == .Some(.ConflictingGrant { generation: 3 })
+    // A later grant owns again, but not the slots that the other holder was given.
+    let later = granted(us(), 4, 0, 2000)
+    assert refusal(mut s, request(40, parent, [10; 32], later), parent, time) == .Some(.Contested)
+    let far = tip(1039, [2; 32], 50)
+    assert refusal(mut s, request(1040, far, [11; 32], later), far, time) == .None
+}
+
+test "a takeover may not use slots that the earlier holder still had" {
+    let time = timeline()?
+    let s = fresh()
+    learn(mut s, granted(them(), 1, 0, 100))?
+    // We take over at slot 30, although they held until slot 100.
+    let ours = granted(us(), 2, 30, 200)
+    let parent = tip(39, [1; 32], 5)
+    assert refusal(mut s, request(40, parent, [10; 32], ours), parent, time) == .Some(.Contested)
+    let free = tip(99, [2; 32], 6)
+    assert refusal(mut s, request(100, free, [11; 32], ours), free, time) == .None
+}
+
+test "a grant that arrives late still protects its holder's slots" {
+    let time = timeline()?
+    let s = fresh()
+    let ours = granted(us(), 2, 100, 200)
+    learn(mut s, ours)?
+    let old = try learn(mut s, granted(them(), 1, 50, 150))
+    assert old is .Err(.Superseded { generation: 2 })
+    let parent = tip(119, [1; 32], 5)
+    assert refusal(mut s, request(120, parent, [10; 32], ours), parent, time) == .Some(.Contested)
+    let free = tip(149, [2; 32], 6)
+    assert refusal(mut s, request(150, free, [11; 32], ours), free, time) == .None
+}
+
+test "slots given to others join, stay bounded and are never forgotten" {
+    let s = fresh()
+    // Renewals of our own grant record nothing.
+    for i in 0..100u64 { learn(mut s, granted(us(), i + 1, i * 10, i * 10 + 20))? }
+    assert s.others.is_empty()
+    for span in [(0u64, 10u64), (10, 20), (15, 30), (40, 50), (35, 41)] {
+        let older = try learn(mut s, granted(them(), 1, span.0, span.1))
+        assert older is .Err(.Superseded { .. })
+    }
+    assert s.others.len() == 2
+    assert s.others[0] == Run { from: 0, until: 30 } && s.others[1] == Run { from: 35, until: 50 }
+    // Past the bound the two lowest runs become one, which covers their gap too.
+    for i in 0..80u64 { exclude(mut s, 100 + i * 10, 105 + i * 10) }
+    assert s.others.len() == MAX_RUNS
+    assert s.others[0] == Run { from: 0, until: 265 }
+    assert s.others[63] == Run { from: 890, until: 895 }
+    s.changed = false
+    exclude(mut s, 101, 104)
+    assert !s.changed
+    // Runs below the floor go with the next new run; one that ends at the floor stays.
+    s.floor = 605
+    exclude(mut s, 2000, 2005)
+    assert s.others.len() == 31 && s.others[0] == Run { from: 600, until: 605 }
+    exclude(mut s, 10, 20)
+    assert s.others.len() == 31
+}

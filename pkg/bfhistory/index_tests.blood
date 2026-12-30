@@ -1,0 +1,282 @@
+namespace bfhistory
+
+// A lab ledger database: blocks named by branch and height, such as "B3", hashed by their names.
+// Their bytes are the names.
+
+priv fn lab(window: u64) -> store.Identity {
+    let genesis: [u8; 32] = [0xA1; 32]
+    store.Identity { network: "lab", magic: 42, genesis: [genesis], rollback_window: window }
+}
+
+priv fn hash_of(name: str) -> [u8; 32] {
+    let hash: [u8; 32] = [0; 32]
+    for i in 0..std.num.min(name.len(), 32) { hash[i] = name.byte(i) }
+    hash
+}
+
+/// Rolls `db` back to its first `keep` blocks and appends `names`, in one commit.
+priv fn extend(mut db: store.Store, keep: u64, names: [str]) needs { store.Native } fails { store.Error } {
+    let base = db.tip().point
+    let target = db.tip_at_height(keep)?.point
+    let parent: [u8; 32] = [0; 32]
+    if target is .At { hash, .. } { parent = hash }
+    let blocks: Vec<store.Block> = []
+    for i in 0..names.len() {
+        let n = keep + i + 1
+        let hash = hash_of(names[i])
+        blocks.push(store.Block { slot: n, number: n, hash, parent, bytes: std.bytes.of_str(names[i]), writes: [] })
+        parent = hash
+    }
+    let _ = db.commit(base, target, blocks)?
+}
+
+/// Rows as a projector makes them: a trail that reads the rows of earlier blocks, and a row for
+/// each block.
+priv fn rows(index: store.Store, job: Job) -> Vec<store.Write> needs { store.Native } fails { store.Error } {
+    let trail: Vec<u8> = index.state("trail")? ?? []
+    trail.push_bytes(job.raw.view_of())
+    let at = std.bytes.of_str("at/")
+    at.push_bytes(job.raw.view_of())
+    [
+        .Put { key: std.bytes.of_str("trail"), value: trail },
+        .Put { key: at, value: std.bytes.of_str("${job.height}") },
+    ]
+}
+
+priv fn read(index: store.Store, key: str) -> str needs { store.Native } fails { store.Error } {
+    if index.state(key)? is .Some(bytes) { std.text.from_utf8_lossy(bytes) } else { "<none>" }
+}
+
+priv fn contents(index: store.Store) -> str needs { store.Native } fails { store.Error } {
+    let out = ""
+    for entry in index.state_scan("", 100)? {
+        out.push("${std.enc.hex_str(entry.key)}=${std.enc.hex_str(entry.value)}\n")
+    }
+    out
+}
+
+/// Indexes until the index is current, waits or finds that it diverged.
+priv fn follow(mut x: Index, db: store.Store) -> str needs { store.Native } fails { store.Error, apitypes.Error } {
+    loop {
+        let next = x.next(db)?
+        match move next {
+            .Current => break "current",
+            .Waiting => break "waiting",
+            .Diverged => break "diverged",
+            .Block(job) => {
+                let writes = rows(x.store(), job)?
+                if !x.apply(db, job, move writes)? { break "moved" }
+            },
+        }
+    }
+}
+
+priv fn next_job(mut x: Index, db: store.Store) -> Job needs { store.Native } fails { apitypes.Error } {
+    let next = x.next(db)?
+    match move next {
+        .Block(job) => job,
+        _ => fail .Missing,
+    }
+}
+
+priv fn refusal(root: str, chain: store.Identity, format: u32) -> str needs { store.Native, std.sys.Fs } {
+    try {
+        open(root, chain, format)?.close()
+        "opened"
+    } catch {
+        e => "$e"
+    }
+}
+
+/// Builds the index of `db` in `root` and closes it.
+priv fn built(root: str, db: store.Store, window: u64) -> str
+    needs { store.Native, std.sys.Fs } fails { store.Error, apitypes.Error } {
+    let x = open(root, lab(window), 1)?
+    defer x.close()
+    follow(mut x, db)?
+}
+
+/// An index of `db`, left diverged by the ledger database `other`, after the ledger database was
+/// first replaced by `resync`, a copy of the same chain that is synced again.
+priv fn diverged(root: str, db: store.Store, mut resync: store.Store, other: store.Store) -> Index
+    needs { store.Native, std.sys.Fs } fails { store.Error, apitypes.Error } {
+    let x = open(root, lab(2), 1)?
+    errdefer x.close()
+    assert follow(mut x, db)? == "current"
+    assert x.store().immutable_height() == 4
+    // The new database is far behind: the index keeps its rows and waits.
+    assert follow(mut x, resync)? == "waiting"
+    extend(mut resync, 0, ["A1", "A2", "A3"])?
+    assert follow(mut x, resync)? == "waiting"
+    assert x.store().height() == 6 && !x.current(resync)
+    // Once it passes the index's rollback window, the index rolls back to it and follows.
+    extend(mut resync, 3, ["A4", "A5"])?
+    assert follow(mut x, resync)? == "current"
+    assert read(x.store(), "trail")? == "A1A2A3A4A5"
+    assert follow(mut x, other)? == "diverged"
+    assert x.store().height() == 5 && read(x.store(), "trail")? == "A1A2A3A4A5"
+    x
+}
+
+test "extension reads the earlier rows, applies each block once and survives a restart" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfhistory")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("ledger")?, lab(8), true)?
+        defer db.close()
+        extend(mut db, 0, ["A1", "A2", "A3"])?
+        let root = dir.join("history")?
+        assert built(root, db, 8)? == "current"
+
+        let x = open(root, lab(8), 1)?
+        defer x.close()
+        assert x.current(db) && x.store().tip() == db.tip()
+        assert x.next(db)? is .Current
+        assert read(x.store(), "trail")? == "A1A2A3" && read(x.store(), "at/A2")? == "2"
+        extend(mut db, 3, ["A4"])?
+        assert !x.current(db)
+        let job = next_job(mut x, db)?
+        assert job.height == 4 && job.slot == 4 && job.number == 4 && job.hash == hash_of("A4")
+        assert job.raw == std.bytes.of_str("A4")
+        // Not applied yet: nothing changed, and the same block is due again.
+        assert x.store().height() == 3 && next_job(mut x, db)?.height == 4
+        let writes = rows(x.store(), job)?
+        assert x.apply(db, job, move writes)?
+        assert !x.apply(db, job, [])?
+        assert x.current(db) && read(x.store(), "trail")? == "A1A2A3A4"
+        assert x.store().verify()?.height == 4
+    }
+}
+
+test "a branch switch rolls the rows back, also from a stale cursor after a restart" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfhistory")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("ledger")?, lab(8), true)?
+        defer db.close()
+        extend(mut db, 0, ["A1", "A2", "A3", "A4"])?
+        let root = dir.join("history")?
+        assert built(root, db, 8)? == "current"
+        extend(mut db, 2, ["B3", "B4", "B5"])?
+
+        let x = open(root, lab(8), 1)?
+        defer x.close()
+        assert !x.current(db) && x.store().height() == 4
+        let job = next_job(mut x, db)?
+        assert job.height == 3 && job.hash == hash_of("B3")
+        assert read(x.store(), "trail")? == "A1A2" && read(x.store(), "at/A3")? == "<none>"
+        // The ledger database switches again before the rows are applied: nothing is written.
+        extend(mut db, 2, ["C3", "C4", "C5", "C6"])?
+        let writes = rows(x.store(), job)?
+        assert !x.apply(db, job, move writes)?
+        assert x.store().height() == 2
+        assert follow(mut x, db)? == "current"
+        assert read(x.store(), "trail")? == "A1A2C3C4C5C6"
+        assert x.store().verify()?.height == 6
+
+        // The same rows as an index built from the new branch alone.
+        let clean = open(dir.join("clean")?, lab(8), 1)?
+        defer clean.close()
+        assert follow(mut clean, db)? == "current"
+        assert contents(x.store())? == contents(clean.store())?
+
+        // A shorter branch: the index follows the ledger database down.
+        extend(mut db, 3, [])?
+        assert !x.current(db)
+        assert follow(mut x, db)? == "current"
+        assert read(x.store(), "trail")? == "A1A2C3"
+    }
+}
+
+test "a ledger database that is behind makes the index wait; a replaced one rebuilds it" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfhistory")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("ledger")?, lab(2), true)?
+        defer db.close()
+        extend(mut db, 0, ["A1", "A2", "A3", "A4", "A5", "A6"])?
+        let resync = store.open(dir.join("resync")?, lab(2), true)?
+        defer resync.close()
+        let other = store.open(dir.join("other")?, lab(2), true)?
+        defer other.close()
+        extend(mut other, 0, ["A1", "A2", "B3", "B4", "B5"])?
+        let root = dir.join("history")?
+
+        let x = diverged(root, db, mut resync, other)?.rebuild()?
+        defer x.close()
+        assert x.store().height() == 0
+        assert std.sys.Fs.exists("$root/history-v1/CURRENT")?
+        assert follow(mut x, other)? == "current"
+        assert read(x.store(), "trail")? == "A1A2B3B4B5" && read(x.store(), "at/A3")? == "<none>"
+    }
+}
+
+test "only a history directory of this chain is opened, and other formats stay" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfhistory")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let ledger = dir.join("ledger")?
+        let db = store.open(ledger, lab(8), true)?
+        defer db.close()
+        extend(mut db, 0, ["A1", "A2"])?
+
+        // The ledger database is never opened as an index, also not in the place of one.
+        assert refusal(ledger, lab(8), 1).contains("not a history index")
+        let nested = dir.join("nested")?
+        std.sys.Fs.make_dir_all(nested)?
+        store.open("$nested/history-v1", lab(8), true)?.close()
+        assert refusal(nested, lab(8), 1).contains("refused")
+        store.open("$nested/history-v1", lab(8), false)?.close()
+
+        let root = dir.join("history")?
+        assert built(root, db, 8)? == "current"
+        let other_chain = store.Identity { magic: 43, ..lab(8) }
+        assert refusal(root, other_chain, 1).contains("refused")
+
+        // A new row format starts empty, next to the old one.
+        let x = open(root, lab(8), 2)?
+        defer x.close()
+        assert x.store().height() == 0 && std.sys.Fs.exists("$root/history-v1/CURRENT")?
+        assert follow(mut x, db)? == "current"
+    }
+}
+
+priv fn rebuild_refusal(move x: Index) -> str needs { store.Native, std.sys.Fs } {
+    try {
+        x.rebuild()?.close()
+        "rebuilt"
+    } catch {
+        e => "$e"
+    }
+}
+
+test "open and rebuild remove nothing that is not theirs" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfhistory")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("ledger")?, lab(8), true)?
+        defer db.close()
+        extend(mut db, 0, ["A1", "A2"])?
+        let root = dir.join("history")?
+
+        // An unknown directory, and one of an index's name that holds files but no database.
+        std.sys.Fs.make_dir_all("$root/history-discard")?
+        std.sys.Fs.write("$root/history-discard/data", [1])?
+        assert refusal(root, lab(8), 1).contains("history-discard")
+        assert std.sys.Fs.read("$root/history-discard/data")? == [1u8]
+        std.sys.Fs.remove_tree("$root/history-discard")?
+        std.sys.Fs.make_dir_all("$root/history-v7")?
+        std.sys.Fs.write("$root/history-v7/LOG", [2])?
+        assert refusal(root, lab(8), 7).contains("no database")
+        assert std.sys.Fs.read("$root/history-v7/LOG")? == [2u8]
+
+        // A rebuild that finds another file in the index removes nothing.
+        assert built(root, db, 8)? == "current"
+        std.sys.Fs.write("$root/history-v1/notes", [3])?
+        assert rebuild_refusal(open(root, lab(8), 1)?).contains("holds notes")
+        assert std.sys.Fs.read("$root/history-v1/notes")? == [3u8]
+        let x = open(root, lab(8), 1)?
+        defer x.close()
+        assert x.current(db) && read(x.store(), "trail")? == "A1A2"
+    }
+}

@@ -1,0 +1,256 @@
+namespace bfhistory
+
+// The index is a `store.Store` whose blocks stand for those of the ledger database at the same
+// heights and points, without their bytes. Its state holds the rows of the caller. A commit writes
+// the rows of one block and the cursor in one synced write and keeps their undo records for the
+// rollback window, so a branch switch of the ledger database takes the rows back as well. The
+// ledger database is only read.
+//
+// The directory of an index holds `history-v<format>`, one index for each row format. Only
+// [[Index.rebuild]] removes files, and only those of the database that it holds.
+
+/// The index of one row format of one chain. Only [[Index.next]] and [[Index.apply]] write it.
+pub linear struct Index {
+    priv own: store.Store
+    priv root: str
+    priv chain: store.Identity
+    priv format: u32
+}
+
+/// A block of the ledger database that the index has not applied yet.
+pub struct Job {
+    /// Its height in the ledger database; the first block is at height 1.
+    pub height: u64
+    pub slot: u64
+    /// The block number of its header.
+    pub number: u64
+    pub hash: [u8; 32]
+    /// The block exactly as the ledger database stores it.
+    pub raw: Vec<u8>
+    // The index tip that the block extends.
+    priv previous: wire.Point
+}
+
+/// What the index needs to reach the tip of the ledger database.
+pub enum Next {
+    /// The tips are equal: history can be served.
+    Current
+    /// Build the rows of this block and pass them to [[Index.apply]].
+    Block(Job)
+    /// The ledger database is behind the index on the same chain, further than the index can roll
+    /// back. Wait until it catches up.
+    Waiting
+    /// The ledger database left the chain of the index below its rollback window, so it was
+    /// replaced. Call [[Index.rebuild]].
+    Diverged
+}
+
+/// Opens the index of rows of `format` in the directory `root`, creating it when missing. `chain`
+/// is the identity of the ledger database. A `root` with other entries, such as the ledger database
+/// itself, is refused, and so is an index of another chain or a directory with files but no
+/// database. Nothing is removed: the indexes of other formats stay.
+pub fn open(root: str, chain: store.Identity, format: u32) -> Index
+    needs { store.Native, std.sys.Fs } fails { apitypes.Error } {
+    check_root(root)?
+    create(root, chain, format)?
+}
+
+pub fn Index.close(move x: Index) needs { store.Native } {
+    let Index { own, .. } = move x
+    own.close()
+}
+
+/// The committed rows, those of the blocks up to the index tip.
+pub fn Index.store(x: Index) -> view store.Store from { x } { x.own }
+
+/// Whether the index tip is the tip of `parent`, the ledger database. Serve history only then.
+pub fn Index.current(x: Index, parent: store.Store) -> bool {
+    x.own.height() == parent.height() && x.own.tip() == parent.tip()
+}
+
+/// One bounded step towards the tip of `parent`: rolls back, in one write, the rows of blocks
+/// that `parent` abandoned, then gives the next block to index.
+pub fn Index.next(mut x: Index, parent: store.Store) -> Next needs { store.Native } fails { apitypes.Error } {
+    if x.current(parent) { return .Current }
+    let shared = x.shared(parent)?
+    if shared < x.own.height() {
+        if shared < x.own.immutable_height() {
+            return if shared == parent.height() { .Waiting } else { .Diverged }
+        }
+        x.roll_back(shared)?
+    }
+    if shared == parent.height() { return .Current }
+    let height = shared + 1
+    let tip = parent.tip_at_height(height) catch { e => fail source_failed(e) }
+    let .At { slot, hash } = tip.point else { fail .Internal { reason: "history source: no block at height $height" } }
+    let found = parent.block_at(height) catch { e => fail source_failed(e) }
+    let .Some(raw) = found else { fail .Internal { reason: "history source: no block at height $height" } }
+    .Block(Job { height, slot, number: tip.number, hash, raw, previous: x.own.tip().point })
+}
+
+/// Commits `writes`, the rows of `job`, and moves the index past its block, in one synced write.
+/// False, writing nothing, when the index or `parent` moved since [[Index.next]] gave the job: ask
+/// again. After an error, close the index and open it again.
+pub fn Index.apply(mut x: Index, parent: store.Store, job: Job, move writes: Vec<store.Write>) -> bool
+    needs { store.Native } fails { apitypes.Error } {
+    let there = parent.point_at(job.height) catch { e => fail source_failed(e) }
+    if x.own.tip().point != job.previous || there != .Some(.At { slot: job.slot, hash: job.hash }) { return false }
+    let link: [u8; 32] = [0; 32]
+    if job.previous is .At { hash, .. } { link = hash }
+    let block = store.Block {
+        slot: job.slot, number: job.number, hash: job.hash, parent: link, bytes: [], writes,
+    }
+    let _ = x.own.commit(job.previous, job.previous, [block]) catch { e => fail index_failed(e) }
+    true
+}
+
+/// Removes the rows of this index and gives an empty one, which [[Index.next]] then fills from
+/// origin. Only the files of its database go; anything else in its directory refuses the rebuild,
+/// with nothing removed.
+pub fn Index.rebuild(move x: Index) -> Index needs { store.Native, std.sys.Fs } fails { apitypes.Error } {
+    let Index { own, root, chain, format } = move x
+    own.close()
+    destroy(index_path(root, format))?
+    create(root, chain, format)?
+}
+
+/// The height up to which the index and `parent` hold the same blocks. Both chains are hash
+/// linked, so they agree at every height below one where they agree. A switch replaces only recent
+/// blocks: step down in doubling strides, then bisect.
+priv fn Index.shared(x: Index, parent: store.Store) -> u64 needs { store.Native } fails { apitypes.Error } {
+    let high = std.num.min(x.own.height(), parent.height())
+    if x.agrees(parent, high)? { return high }
+    let stride: u64 = 1
+    let low = high.saturating_sub(stride)
+    // Both agree at origin, so this ends.
+    while !x.agrees(parent, low)? {
+        high = low
+        stride = stride.saturating_mul(2)
+        low = high.saturating_sub(stride)
+    }
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        if x.agrees(parent, middle)? { low = middle } else { high = middle }
+    }
+    low
+}
+
+priv fn Index.agrees(x: Index, parent: store.Store, height: u64) -> bool
+    needs { store.Native } fails { apitypes.Error } {
+    let ours = x.own.point_at(height) catch { e => fail index_failed(e) }
+    let theirs = parent.point_at(height) catch { e => fail source_failed(e) }
+    ours == theirs
+}
+
+/// Takes back the rows of the blocks above `height`.
+priv fn Index.roll_back(mut x: Index, height: u64) needs { store.Native } fails { apitypes.Error } {
+    let target = x.own.tip_at_height(height) catch { e => fail index_failed(e) }
+    let base = x.own.tip().point
+    let _ = x.own.commit(base, target.point, []) catch { e => fail index_failed(e) }
+}
+
+/// Refuses a `root` that holds anything but history indexes: it could be the ledger database.
+priv fn check_root(root: str) needs { std.sys.Fs } fails { apitypes.Error } {
+    std.sys.Fs.make_dir_all(root) catch { e => fail directory_failed(e) }
+    let listing = std.sys.Fs.list(root) catch { e => fail directory_failed(e) }
+    for entry in listing {
+        // A new ext4 volume holds lost+found.
+        if entry.name != "lost+found" && !index_name(entry.name) {
+            fail .Internal { reason: "history directory $root holds ${entry.name}, not a history index" }
+        }
+    }
+}
+
+/// Whether `name` is a name of [[index_path]].
+priv fn index_name(name: str) -> bool {
+    if !name.starts_with("history-v") { return false }
+    let format = std.num.parse_u32(name[9..]) catch { std.Malformed | std.Overflow => return false }
+    name == "history-v$format"
+}
+
+priv fn index_path(root: str, format: u32) -> str { "$root/history-v$format" }
+
+priv fn create(root: str, chain: store.Identity, format: u32) -> Index
+    needs { store.Native, std.sys.Fs } fails { apitypes.Error } {
+    let path = index_path(root, format)
+    // Only an empty directory gets a new database: files without one may not be ours.
+    let database = std.sys.Fs.exists("$path/CURRENT") catch { e => fail directory_failed(e) }
+    if !database { require_empty(path)? }
+    let own = store.open(path, identity(chain, format), true) catch { e => fail open_failed(path, e) }
+    Index { own, root: root.clone(), chain: chain.clone(), format }
+}
+
+/// Fails unless `path` is missing or an empty directory.
+priv fn require_empty(path: str) needs { std.sys.Fs } fails { apitypes.Error } {
+    let there = std.sys.Fs.exists(path) catch { e => fail directory_failed(e) }
+    if !there { return }
+    let listing = std.sys.Fs.list(path) catch { e => fail directory_failed(e) }
+    if !listing.is_empty() { fail .Internal { reason: "history index $path holds files but no database" } }
+}
+
+/// Removes the files of the closed database at `path`, none when the directory holds anything
+/// else. The directory stays, and with it a link to another disk.
+priv fn destroy(path: str) needs { std.sys.Fs } fails { apitypes.Error } {
+    let listing = std.sys.Fs.list(path) catch { e => fail directory_failed(e) }
+    for entry in listing {
+        if !(entry.kind is .File && database_file(entry.name)) {
+            fail .Internal { reason: "history index $path holds ${entry.name}, so nothing is removed" }
+        }
+    }
+    // CURRENT goes first: a stop part way leaves files without a database, which [[open]] refuses.
+    remove("$path/CURRENT")?
+    for entry in listing {
+        if entry.name != "CURRENT" { remove("$path/${entry.name}")? }
+    }
+}
+
+priv fn remove(path: str) needs { std.sys.Fs } fails { apitypes.Error } {
+    std.sys.Fs.remove(path) catch { e => fail directory_failed(e) }
+}
+
+/// Whether RocksDB makes files of this name.
+priv fn database_file(name: str) -> bool {
+    if name == "CURRENT" || name == "IDENTITY" || name == "LOCK" || name == "LOG" || name.starts_with("LOG.old.") {
+        return true
+    }
+    // Numbered files: tables, logs and temporary files by suffix, manifests and options by prefix.
+    let stem: view str = name
+    let numbered = false
+    for suffix in [".sst", ".log", ".blob", ".dbtmp"] {
+        if name.ends_with(suffix) {
+            stem = name[..name.len() - suffix.len()]
+            numbered = true
+        }
+    }
+    for prefix in ["MANIFEST-", "OPTIONS-"] {
+        if stem.starts_with(prefix) {
+            stem = stem[prefix.len()..]
+            numbered = true
+        }
+    }
+    if !numbered || stem.is_empty() { return false }
+    for i in 0..stem.len() {
+        if stem.byte(i) < '0' || stem.byte(i) > '9' { return false }
+    }
+    true
+}
+
+/// The identity of an index. A ledger database refuses it, and an index refuses a ledger database.
+priv fn identity(chain: store.Identity, format: u32) -> store.Identity {
+    store.Identity {
+        network: "history/$format/${chain.network}",
+        magic: chain.magic,
+        genesis: chain.genesis.clone(),
+        rollback_window: chain.rollback_window,
+    }
+}
+
+priv fn index_failed(e: store.Error) -> apitypes.Error { .Internal { reason: "history index: ${e.describe()}" } }
+
+priv fn open_failed(path: str, e: store.Error) -> apitypes.Error {
+    .Internal { reason: "history index $path: ${e.describe()}" }
+}
+
+priv fn source_failed(e: store.Error) -> apitypes.Error { .Internal { reason: "history source: ${e.describe()}" } }
+
+priv fn directory_failed(e: std.sys.IoError) -> apitypes.Error { .Internal { reason: "history directory: $e" } }

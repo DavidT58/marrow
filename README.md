@@ -70,6 +70,8 @@ node=.build/bin/marrow
 
 Use `replay "$IMMUTABLE" --network vector-testnet --database-path "$DB"` to prepare a validated relay database. Use the same chain and genesis files at launch. Do not use a `follow`, `load`, `cardano-node` or Dingo database for this. The development store format can change. Keep the original history for a clean replay.
 
+To continue an interrupted import, repeat the same `replay` command with `--resume`. Supply the complete archive from chunk zero and the existing `--database-path`. Marrow checks the original archive bytes and index entries against its recovered history before it adds blocks. It uses only its own immutable local checkpoint. Without one it validates the stored blocks from genesis. `--max-blocks` counts the entire prefix, not only new blocks.
+
 ## Reference lab
 
 `make reference` fetches the pinned reference tools. The lab starts a stock peer in a loopback-only network. For Cardano it can download a small pinned prefix. For Vector or Prime, give it a stopped copy of the chain database.

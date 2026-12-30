@@ -23,6 +23,56 @@ import time
 import relay
 
 
+def resume(args, cmd, work):
+    """A previous import ends inside a chunk. Check its prefix before accepting any new blocks."""
+    source = Path(cmd[2])
+    count = sum(f.stat().st_size // 56 for f in source.glob('*.secondary'))
+    cut = count - 17
+    first_block = json.loads(subprocess.check_output([*cmd, '--max-blocks', '1'], timeout=args.timeout))
+    # No checkpoint exists yet. The stored block must still replay from genesis.
+    assert json.loads(subprocess.check_output([*cmd, '--resume', '--max-blocks', '1'],
+                                              timeout=args.timeout)) == first_block
+    partial = json.loads(subprocess.check_output([*cmd, '--resume', '--max-blocks', str(cut)], timeout=args.timeout))
+    assert partial['height'] == cut
+
+    def refused(argv, code, reason):
+        p = subprocess.run(argv, capture_output=True, timeout=args.timeout)
+        assert p.returncode == code and not p.stdout and reason in p.stderr, p
+
+    refused([*cmd[:-2], '--resume'], 2, b'--database-path')
+    refused([*cmd[:-1], work / 'missing', '--resume'], 1, b'replay stopped')
+    assert not (work / 'missing').exists()
+    refused([*cmd, '--resume', '--max-blocks', str(cut - 1)], 1, b'continues past')
+    # Work on a private copy of the first secondary index only. Never
+    # change a source file. The altered span still fits inside its block.
+    other = work / 'other'
+    other.mkdir()
+    index = '00000.secondary'
+    different = [*cmd[:2], other, *cmd[3:], '--resume']
+    for path in source.glob('00000.*'):
+        if path.name != index:
+            (other / path.name).symlink_to(path.resolve())
+    first = (source / index).read_bytes()
+    (other / index).write_bytes(first)
+    refused(different, 1, b'continues past the source archive')
+    for path in source.iterdir():
+        if not path.name.startswith('00000.'):
+            (other / path.name).symlink_to(path.resolve())
+    (other / index).write_bytes(first[:10] + b'\x00\x01' + first[12:])
+    refused(different, 1, b'does not match its index')
+    (other / index).write_bytes(first[:16] + bytes([first[16] ^ 1]) + first[17:])
+    refused(different, 1, b'differ from the source prefix')
+    # The failed checks must not have appended any of the 17 remaining blocks.
+    assert json.loads(subprocess.check_output([*cmd, '--resume', '--max-blocks', str(cut)],
+                                              timeout=args.timeout)) == partial
+    done = subprocess.run([*cmd, '--resume'], capture_output=True, timeout=args.timeout, check=True)
+    match = re.search(rb'resumed import at height (\d+); local checkpoint (\d+); replayed (\d+) blocks', done.stderr)
+    assert match and int(match[1]) == cut and 0 < int(match[2]) < cut and int(match[2]) + int(match[3]) == cut, done.stderr
+    result = json.loads(done.stdout)
+    assert result['height'] == count
+    return result
+
+
 def exercise(args, work):
     info = json.loads(Path(os.environ['REFERENCE_READY']).read_bytes())
     if (info['host'] != '127.0.0.1' or {n for _, n in socket.if_nameindex()} != {'lo'}
@@ -36,7 +86,7 @@ def exercise(args, work):
     topology.write_text(json.dumps(relay.topology(name, None)))
     cmd = [args.binary, 'replay', immutable, '--network', name, '--database-path', db]
     started = time.monotonic()
-    stored = json.loads(subprocess.check_output(cmd, timeout=args.timeout))
+    stored = resume(args, cmd, work) if args.resume else json.loads(subprocess.check_output(cmd, timeout=args.timeout))
     assert stored['tip'] == {k: tip[k] for k in ('slot', 'block', 'hash')}, stored
     total = stored['height']
     print(f'{name}: validated and stored {total} blocks in {time.monotonic() - started:.2f} s', flush=True)
@@ -81,6 +131,7 @@ def exercise(args, work):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary')
+    parser.add_argument('--resume', action='store_true', help='also check interrupted import and changed source indexes')
     parser.add_argument('--timeout', type=int, default=600)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='marrow-cached-') as temp:

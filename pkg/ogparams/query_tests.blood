@@ -1,0 +1,129 @@
+namespace ogparams
+
+priv fn identity() -> store.Identity {
+    let digest: [u8; 32] = [0x50; 32]
+    store.Identity { network: "ogparams", magic: 1, genesis: [digest], rollback_window: 8 }
+}
+
+// The index records that the queried parameters need, in one block after the tip: the format of
+// the index with the era, and the version 23 `GetCurrentPParams` result.
+priv fn indexed(mut db: store.Store, era: u8, record: [u8]) needs { store.Native } fails { store.Error } {
+    let writes: Vec<store.Write> = [
+        .Put { key: [0x6d], value: [7, era] },
+        .Put { key: [0x70, 1], value: record.to_vec() },
+    ]
+    let height = db.height()
+    let parent: [u8; 32] = [height.to_u8(); 32]
+    let hash: [u8; 32] = [(height + 1).to_u8(); 32]
+    let block = store.Block { slot: height + 1, number: height + 1, hash, parent, bytes: [], writes }
+    let tip = db.tip().point
+    let _ = db.commit(tip, tip, [block])?
+}
+
+priv fn failure(
+    db: store.Store, pin: store.Pin, era: localquery.Era, params: str,
+) -> Option<apitypes.Error> needs { store.Native } {
+    (try query(db, pin, era, METHOD, params)).err()
+}
+
+test "the answer is the parameter record at the pinned height" {
+    provide { std.sys.Host, store.Native } {
+        let conway = stock("vector-testnet-946", 3)?
+        let dir = std.test.TempDir.with_prefix("ogparams")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        indexed(mut db, 6, conway.view_of())?
+        let pin = db.pin(1)?
+        // A later record does not change the answer at the pinned height.
+        let changed = conway.clone()
+        changed[3] = 46
+        indexed(mut db, 6, changed.view_of())?
+        let later = db.pin(2)?
+        let origin = db.pin(0)?
+
+        let expected = parameters(.Conway, conway.view_of())?
+        assert query(db, pin, .Conway, METHOD, "{}")? == .Some(expected.clone())
+        assert query(db, pin, .Conway, METHOD, "{ }")? == .Some(expected.clone())
+        assert query(db, pin, .Conway, METHOD, "null")? == .Some(expected)
+        let newer = query(db, later, .Conway, METHOD, "{}")? ?? ""
+        assert newer.starts_with("{\"minFeeCoefficient\":46,")
+
+        // Methods of others, the one that Ogmios 7 removed among them.
+        assert query(db, pin, .Conway, "queryLedgerState/proposedProtocolParameters", "{}")? == .None
+        assert query(db, pin, .Conway, "queryLedgerState/epoch", "{}")? == .None
+        for params in ["{\"a\":1}", "[]", "{", "true", "{} {}"] {
+            assert failure(db, pin, .Conway, params) is .Some(.Invalid { .. })
+        }
+        assert failure(db, pin, .Byron, "{}") ==
+            .Some(.Rpc { code: 2002, message: "Query unavailable in the current era.", data: "null" })
+        assert failure(db, origin, .Conway, "{}") == .Some(.NotReady)
+        assert failure(db, pin, .Babbage, "{}") is .Some(.Internal { .. })
+
+        indexed(mut db, 6, conway.view_of()[0..conway.len() / 2])?
+        let broken = db.pin(3)?
+        assert failure(db, broken, .Conway, "{}") is .Some(.Internal { .. })
+
+        db.unpin(move pin)
+        db.unpin(move later)
+        db.unpin(move origin)
+        db.unpin(move broken)
+    }
+}
+
+// testdata of `ledgerindex`: the first four stored blocks of the Prime public testnet, whose
+// chain starts in Babbage (`make fetch` for the genesis files).
+priv fn prefix() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("pkg/ledgerindex/testdata/prime-testnet-prefix.blocks")?
+    let d = cbor.Decoder.standard(data)?
+    let chain: Vec<Vec<u8>> = []
+    while d.at() < data.len() {
+        let start = d.at()
+        d.skip(data)?
+        chain.push(data[start..d.at()].to_vec())
+    }
+    chain
+}
+
+priv fn prime() -> ledger.State
+    needs { std.sys.Fs, std.sys.Env, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, headers.NativeFault } {
+    let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let launch = genesis.load(manifest, "$cache/profiles/prime-testnet/configuration.yaml", .Some("prime-testnet"))?
+    ledger.start(launch, manifest.profiles[launch.profile], [9; 16])?
+}
+
+test "a replayed Prime testnet answers as cardano-node does, at the origin and from the index" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let state = prime()?
+        // The parameters of the node after the third block, which no epoch changes from the start.
+        let node = nested(stock("prime-testnet-block3", 2)?.view_of(), 12, 22)?
+        let expected = parameters(.Babbage, node.view_of())?
+        assert origin(state, .Babbage, METHOD, "{}")? == .Some(expected.clone())
+        assert origin(state, .Babbage, "queryLedgerState/epoch", "{}")? == .None
+        let byron = (try origin(state, .Byron, METHOD, "{}")).err()
+        assert byron is .Some(.Rpc { code: 2002, .. })
+        let dir = std.test.TempDir.with_prefix("ogparams")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        for raw in prefix()? {
+            let change = state.apply(raw.view_of())?
+            let writes = ledgerindex.writes(state, change)?
+            let header = change.block.header
+            let block = store.Block {
+                slot: header.slot, number: header.number, hash: change.hash, parent: header.previous ?? [0; 32],
+                bytes: raw.clone(), writes,
+            }
+            let tip = db.tip().point
+            let _ = db.commit(tip, tip, [block])?
+        }
+        let pin = db.pin(db.height())?
+        let answered = query(db, pin, .Babbage, METHOD, "{}")?
+        db.unpin(move pin)
+        assert answered == .Some(expected)
+        // A ledger past its origin is not the origin.
+        assert (try origin(state, .Babbage, METHOD, "{}")).err() is .Some(.Internal { .. })
+    }
+}

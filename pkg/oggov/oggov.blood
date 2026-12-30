@@ -6,7 +6,8 @@ priv const UNAVAILABLE: i64 = 2002
 priv const SET_TAG: u64 = 258
 
 // Era queries of the ledger index: GetConstitution, GetCommitteeMembersState without filters and
-// GetGovState, whose proposals are the live ones with the votes of the point.
+// GetGovState, whose proposals are the live ones with the votes of the point. At a pin, the
+// proposals come from their records instead, a part at a time (proposals.blood).
 priv const CONSTITUTION_QUERY: [u8; 2] = [0x81, 0x17]
 priv const COMMITTEE_QUERY: [u8; 6] = [0x84, 0x18, 0x1b, 0x80, 0x80, 0x80]
 priv const GOV_STATE_QUERY: [u8; 3] = [0x81, 0x18, 0x18]
@@ -25,7 +26,8 @@ priv enum Request {
 /// The JSON result of the Ogmios method `method` at the height of `pin`, whose ledger is in `era`,
 /// or `.None` when another package answers the method. `params` is the `params` member of the
 /// request, `{}` when the request has none. It reads the pinned index only. The store keeps no
-/// records of the origin: use [[origin]] there.
+/// records of the origin: use [[origin]] there. A caller that sends governanceProposals in parts
+/// uses [[proposals]].
 pub fn query(db: store.Store, pin: store.Pin, era: localquery.Era, method: str, params: str) -> Option<str>
     needs { store.Native } fails { apitypes.Error }
 {
@@ -73,10 +75,14 @@ priv fn parse_request(method: str, params: str, era: localquery.Era) -> Option<R
     }
     // The account state is a query from Shelley, the governance queries are from Conway.
     let first: localquery.Era = if request is .Treasury { .Shelley } else { .Conway }
+    available(era, first)?
+    .Some(request)
+}
+
+priv fn available(era: localquery.Era, first: localquery.Era) fails { apitypes.Error } {
     if era.index() < first.index() {
         fail .Rpc { code: UNAVAILABLE, message: "Query unavailable in the current era.", data: "null" }
     }
-    .Some(request)
 }
 
 priv fn at_pin(db: store.Store, pin: store.Pin, era: localquery.Era, move request: Request, mut out: str)
@@ -101,14 +107,8 @@ priv fn at_pin(db: store.Store, pin: store.Pin, era: localquery.Era, move reques
             write_representatives(distribution.view_of(), states.view_of(), delegations.view_of(), mut out)?
         },
         .Proposals { references } => {
-            // An empty list of references names no proposal.
-            if references is .Some(named) && named.is_empty() {
-                out.push("[]")
-            } else {
-                let state = cbor.Encoder.new()
-                let actions = live_actions(db, pin, mut state)?
-                write_proposals(state.view_of(), actions.view_of(), references, mut out)?
-            }
+            let scan = open_proposals(db, pin, references)?
+            while !scan.next(db, pin, mut out)? {}
         },
         .Treasury => {
             let data = answered(db, pin, era, .AccountState, [])?
@@ -141,9 +141,7 @@ priv fn at_origin(state: ledger.State, era: localquery.Era, move request: Reques
         },
         .Proposals { references } => {
             let data = initial(state, era, .Other, GOV_STATE_QUERY)?
-            let (count, start) = list_head(data.view_of())?
-            let actions: Vec<(u64, u64)> = []
-            if !whole_actions(data.view_of(), start, count, mut actions)? { fail corrupt() }
+            let actions = action_states(data.view_of())?
             write_proposals(data.view_of(), actions.view_of(), references, mut out)?
         },
         .Treasury => {
@@ -257,59 +255,6 @@ priv fn delegation_answer(db: store.Store, pin: store.Pin, era: localquery.Era, 
     loop {
         let done = scan.next(db, pin, mut out) catch { e => fail governance_failure(move e) }
         if done { return out.finish() }
-    }
-}
-
-// The positions in `out` of the live GovActionStates of GetGovState,
-// `[[roots, [* state]], ...]`, in submission order. It reads the state up to the end of that list:
-// the stake snapshots after it are not read.
-priv fn live_actions(db: store.Store, pin: store.Pin, mut out: cbor.Encoder) -> Vec<(u64, u64)>
-    needs { store.Native } fails { apitypes.Error, cbor.Error }
-{
-    let scan = ratifyanswers.GovScan.open(GOV_STATE_QUERY) catch { e => fail ratification_failure(move e) }
-    let finished = scan.next(db, pin, mut out) catch { e => fail ratification_failure(move e) }
-    let (count, start) = list_head(out.view_of())?
-    let actions: Vec<(u64, u64)> = []
-    loop {
-        if whole_actions(out.view_of(), start, count, mut actions)? { return actions }
-        if finished { fail corrupt() }
-        finished = scan.next(db, pin, mut out) catch { e => fail ratification_failure(move e) }
-    }
-}
-
-// The length of the proposal list of a GetGovState and the position of its first item. The first
-// part of the answer can end just after the head of the list, and the decoder refuses a list that
-// declares more elements than the input holds. `GovScan` writes `array(n)` for n up to 23 and an
-// indefinite list above that, so the head is one byte.
-priv fn list_head(data: [u8]) -> (Option<u64>, u64) fails { apitypes.Error, cbor.Error } {
-    let d = decoder(data)?
-    record(mut d, data, 7)?
-    record(mut d, data, 2)?
-    d.skip(data)?
-    let at = d.at()
-    if at >= data.len() { fail corrupt() }
-    let head = data[at]
-    if head == 0x9f { return (.None, at + 1) }
-    if head < 0x80 || head > 0x97 { fail corrupt() }
-    (.Some((head & 0x1f).to_u64()), at + 1)
-}
-
-// Adds to `actions` each state that `data` holds whole after them, from `start`. True when the
-// list of `count` states, or of indefinite length, is complete.
-priv fn whole_actions(data: [u8], start: u64, count: Option<u64>, mut actions: Vec<(u64, u64)>) -> bool
-    fails { cbor.Error }
-{
-    loop {
-        if count is .Some(n) && actions.len() == n { return true }
-        let at = if actions.is_empty() { start } else { actions[actions.len() - 1].1 }
-        if at >= data.len() { return false }
-        if count.is_none() && data[at] == 0xff { return true }
-        let rest = data[at..data.len()]
-        let d = decoder(rest)?
-        let skipped = try d.skip(rest)
-        // The rest of this state is in a later part of the answer.
-        if skipped is .Err(_) { return false }
-        actions.push((at, at + d.at()))
     }
 }
 

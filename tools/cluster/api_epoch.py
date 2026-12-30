@@ -3,6 +3,7 @@
 network (ROADMAP A1 and A2).
 
     api_epoch.py --marrow PATH [--mode run|serve] [--slot SECONDS] [--keep DIR] [--samples DIR]
+    api_epoch.py --marrow PATH --large-registry [--mode run|serve]
 
 vote_cycle.py's genesis, keys and transactions on cardano-node 11.2.4, with a governance
 action lifetime of one epoch (epochs of 150 slots). Marrow follows the reference node and
@@ -30,6 +31,8 @@ At one point of each epoch the reference gets no new block, so it and Marrow res
 
 --samples DIR saves Marrow's answers of those points (the compared Blockfrost routes and the
 Ogmios governance queries, as sent) as a capture that tools/apilab/contracts.py checks.
+--large-registry instead adds 16,384 DReps without keys to the genesis registry.
+Compare the full list with stock Ogmios. Check Blockfrost pages and simultaneous readers.
 
 stdout: one JSON report. Exit status: 0 all checks pass; 1 an answer of Marrow differs;
 2 the stock chain did not take the planned shape (also a refused argument); 3 an answer of
@@ -259,6 +262,8 @@ def keep_governance(session, samples):
 class ApiEpoch(vote_cycle.Lifecycle):
     """vote_cycle's network and keys, with Marrow's APIs compared where the chain rests."""
 
+    large_registry = False
+
     def __init__(self, options, run, stock, release, executable, contract):
         super().__init__(options, run, stock, release)
         self.mode, self.executable, self.contract = options.mode, executable, contract
@@ -290,6 +295,9 @@ class ApiEpoch(vote_cycle.Lifecycle):
     def make_chain(self):
         super().make_chain()
         self.edit_genesis("conway", lambda genesis: genesis.update(govActionLifetime=LIFETIME))
+        if self.large_registry:
+            import api_registry
+            self.edit_genesis("conway", api_registry.populate)
 
     def plan(self):
         """vote_cycle's nodes, but the reference reads the producer through a link."""
@@ -313,12 +321,16 @@ class ApiEpoch(vote_cycle.Lifecycle):
                     "--peer-sharing=false"]
         else:
             argv = super().run_argv(binary, name, port, config, topology)
+            if self.large_registry:
+                settings = json.loads(config.read_bytes())
+                settings["TraceOptions"][""]["backends"].append("PrometheusSimple suffix 127.0.0.1 12798")
+                config.write_text(json.dumps(settings, indent=1) + "\n")
         return [*argv, "--ogmios-port", str(api_switch.OGMIOS_PORT),
                 "--blockfrost-port", str(api_switch.BLOCKFROST_PORT)]
 
     def execute(self):
-        self.make_chain()
         self.prepare_marrow()
+        self.make_chain()
         self.plan()
         self.make_keys()
         self.write_manifest()
@@ -329,10 +341,7 @@ class ApiEpoch(vote_cycle.Lifecycle):
                                                   forkproof.Anchor)
         threading.Thread(target=anchors.serve_forever, daemon=True).start()
         self.anchor = self.cli("hash", "anchor-data", "--text", forkproof.ANCHOR.decode()).strip()
-        for node in self.nodes.values():
-            node.start()
-        for name in self.nodes:
-            self.listening(name, self.port(name))
+        self.start_nodes()
         for port in (api_switch.OGMIOS_PORT, api_switch.BLOCKFROST_PORT):
             self.listening("relay", port)
         self.stock_ogmios = clients_flow.Endpoint(
@@ -358,6 +367,9 @@ class ApiEpoch(vote_cycle.Lifecycle):
     # The scenario
 
     def drive(self):
+        if self.large_registry:
+            import api_registry
+            return api_registry.exercise(self)
         self.enter(0)
         self.setup()
         self.done_in(0)
@@ -724,12 +736,13 @@ class ApiEpoch(vote_cycle.Lifecycle):
             return {**body, "drep_id": named(body["drep_id"]), "hex": named(body["hex"])}
 
         def read_dreps(body):
-            return sorted((named(row["drep_id"]), *(row[key] for key in (
+            return [(named(row["drep_id"]), *(row[key] for key in (
                 "amount", "has_script", "retired", "expired", "last_active_epoch")),
                 row["metadata"] and (row["metadata"]["url"], row["metadata"]["hash"]))
-                for row in body)
+                for row in body]
 
-        for drep in dict.fromkeys([self.hash("drep1"), self.hash("drep2"), *certified]):
+        genesis_keys = sorted([self.hash("drep1"), self.hash("drep2")])
+        for drep in dict.fromkeys([*genesis_keys, *certified]):
             full, legacy = identifier("drep", drep), chain.bech32("drep", bytes.fromhex(drep))
             names.update(dict.fromkeys((drep, f"22{drep}", full, legacy), drep))
             key, certificates = f"key:{drep}", certified.get(drep, [])
@@ -767,7 +780,21 @@ class ApiEpoch(vote_cycle.Lifecycle):
                             None))
             route(f"/governance/dreps/{name}/delegators?count=100",
                   sorted(delegators.get(drep, [])), read_delegators)
-        route("/governance/dreps?count=100", sorted(entries), read_dreps)
+        # The genesis credentials come first. The stock setup registers drep3 and
+        # sleeper, then delegates to abstain and noConfidence in certificate order.
+        base = "/governance/dreps"
+        route(f"{base}?count=100", entries, read_dreps)
+        active = [row for row in entries if not row[3] and not row[4]]
+        retired = [row for row in entries if row[3]]
+        route(f"{base}?retired=true", retired, read_dreps)
+        route(f"{base}?expired=true", [row for row in entries if row[4]], read_dreps)
+        route(f"{base}?retired=false&expired=false&order=desc", active[::-1], read_dreps)
+        # The amount sort keeps the first-reference order of ties, even descending.
+        for order in ("asc", "desc"):
+            ranked = sorted(active, key=lambda row: int(row[1]), reverse=order == "desc")
+            query = f"retired=false&expired=false&order_by=amount&order={order}&count=2"
+            for start in range(0, len(ranked) + 2, 2):
+                route(f"{base}?{query}&page={start // 2 + 1}", ranked[start:start + 2], read_dreps)
 
         seated, members = gov["govState"]["committee"], []
         for key, expiry in seated["members"].items():
@@ -873,6 +900,7 @@ def inside(options, run):
         import sample  # noqa: E402  only for --samples
         samples = sample.Observations()
     lab = ApiEpoch(options, run, stock, release, *stock_inputs(fetch=False))
+    lab.large_registry = options.large_registry
     lab.samples = samples
     binary = options.marrow / "bin/marrow" if options.marrow.is_dir() else options.marrow
     header = {"node": f"cardano-node {vote_cycle.RELEASE}", "ogmios": ogmios7.VERSION,
@@ -927,11 +955,15 @@ def parse_args(argv):
                         help="slot length in seconds (default 0.2: epochs of 30 s)")
     parser.add_argument("--keep", type=Path, help="copy launch files, logs, dumps and the report "
                         "to DIR (never keys)")
+    parser.add_argument("--large-registry", action="store_true",
+                        help="check large concurrent governance reads instead of the epoch scenario")
     parser.add_argument("--samples", type=Path, help="save Marrow's answers at the points to DIR: "
                         "every compared Blockfrost route and the Ogmios governance queries, "
                         "for tools/apilab")
     options = parser.parse_args(argv)
     options.marrow = options.marrow.resolve()
+    if options.large_registry and options.samples:
+        parser.error("--samples records only the epoch scenario")
     if options.samples and options.samples.exists() and any(options.samples.iterdir()):
         parser.error("--samples needs a new or empty folder")
     return options

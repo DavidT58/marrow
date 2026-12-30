@@ -1,0 +1,247 @@
+// The acquired ledger state of each Ogmios v7.0.0 WebSocket connection. The Ogmios server
+// (b3a830a1bf2fbfd0ce1fd0fb238aee2d73d7cdbe, `App/Protocol/StateQuery.hs`) drives LocalStateQuery:
+// - `acquireLedgerState` gives up the state that the connection holds and takes the asked point;
+//   after a failure it holds none (MsgReAcquire);
+// - `releaseLedgerState` answers the same whether or not a state is held;
+// - a query without a held state acquires the current tip and releases it after the answer.
+// A held state is a `store.Pin` and the era history at its point, so new blocks and rollbacks do not
+// change it. The store can end a pin (lifetime, bytes), and `idle_ms` ends an unused one. From then
+// on each query of the connection fails with 2003 until it acquires or releases: it never reads
+// another state instead.
+namespace ogview
+
+/// The default of [[Sessions.new]].
+pub const IDLE_MS: u64 = 120_000
+
+priv const ACQUIRE_FAILED: i64 = 2000
+priv const ACQUIRED_GONE: i64 = 2003
+
+priv struct Acquired {
+    pin: store.Pin
+    /// The era history at the pinned point.
+    time: eras.Timeline
+    era: localquery.Era
+}
+
+priv enum Kept {
+    /// Between requests; `used_ms` is the time of the last one.
+    Held { state: Acquired, used_ms: u64 }
+    /// A [[Lease]] has it.
+    Lent
+    /// The state at `point` is gone.
+    Gone { point: wire.Point }
+}
+
+priv struct Session {
+    id: u64
+    /// Tells the acquisitions apart, for [[Sessions.done]].
+    serial: u64
+    kept: Kept
+}
+
+/// The acquisitions of the open WebSocket connections, by `apitypes.Request.id`. One connection has
+/// at most one, and its requests are processed one at a time.
+pub struct Sessions {
+    priv idle_ms: u64
+    priv sessions: Vec<Session>
+    priv issued: u64
+}
+
+/// The ledger state that one query reads, from [[Sessions.lease]]. Give it back with
+/// [[Sessions.done]], also after a failed query and before [[Sessions.close]].
+pub linear struct Lease {
+    priv pin: store.Pin
+    /// `.None` in a temporary lease whose live history was at the pinned point.
+    priv time: Option<eras.Timeline>
+    priv era: localquery.Era
+    /// The connection and serial that a held state goes back to; `.None` for a temporary pin.
+    priv owner: Option<(u64, u64)>
+}
+
+pub fn Sessions.new(idle_ms: u64 = IDLE_MS) -> Sessions { Sessions { idle_ms, sessions: [], issued: 0 } }
+
+/// `acquireLedgerState` and `releaseLedgerState` of `call` on connection `id`: the JSON result, or
+/// `.None` for another method. Only a WebSocket connection (`websocket`) keeps an acquisition: v7
+/// gives each HTTP request a node connection of its own, which ends with the reply. `time` is the
+/// era history of the chain of `db`; its tip is at or past the tip of the store.
+pub fn Sessions.handle(mut s: Sessions, id: u64, websocket: bool, call: apitypes.Call, mut db: store.Store,
+    time: eras.Timeline, now_ms: u64) -> Option<str> needs { store.Native } fails { apitypes.Error }
+{
+    match call.method {
+        "acquireLedgerState" => {
+            let point = point_param(call.params)?
+            s.close(id, mut db)
+            s.hold(id, websocket, mut db, time, point, now_ms)?
+            .Some("{\"acquired\":\"ledgerState\",\"point\":${ogchain.point_json(point)}}")
+        },
+        "releaseLedgerState" => {
+            s.close(id, mut db)
+            .Some("{\"released\":\"ledgerState\"}")
+        },
+        _ => .None,
+    }
+}
+
+/// The state that a query of connection `id` reads: the held one, else a temporary pin of the current
+/// tip. A held state that is gone fails 2003; `.NotReady` when the store has no free snapshot place.
+/// The pin of the origin has no records: a query there answers from the genesis configuration.
+pub fn Sessions.lease(mut s: Sessions, id: u64, mut db: store.Store, time: eras.Timeline, now_ms: u64)
+    -> Lease needs { store.Native } fails { apitypes.Error }
+{
+    let .Some(i) = s.sessions.find_index({ c => c.id == id }) else { return temporary(mut db, time)? }
+    s.lapse(i, mut db, now_ms)
+    match move std.mem.replace(mut s.sessions[i].kept, .Lent) {
+        .Held { state, .. } => {
+            let Acquired { pin, time: history, era } = move state
+            Lease { pin, time: .Some(history), era, owner: .Some((id, s.sessions[i].serial)) }
+        },
+        .Gone { point } => {
+            s.sessions[i].kept = .Gone { point }
+            let height = db.height_of(point) catch { e => fail store_error(e) }
+            let data = if height.is_some() {
+                "\"Acquired point is now too old.\""
+            } else {
+                "\"Acquired point no longer exist.\""
+            }
+            fail .Rpc { code: ACQUIRED_GONE, message: "Cannot perform query from previously acquired point.", data }
+        },
+        .Lent => fail .Internal { reason: "a query of this connection still reads its ledger state" },
+    }
+}
+
+pub fn Lease.pin(l: Lease) -> view store.Pin from { l } { l.pin }
+
+/// The era of the ledger state at the pinned point.
+pub fn Lease.era(l: Lease) -> localquery.Era { l.era }
+
+/// The era history at the pinned point. A held state has its own copy. A temporary lease borrows
+/// `live`, the `time` of [[Sessions.lease]], and fails `.NotReady` once the chain moved: a query
+/// that needs the history in a later turn clones it in the first one.
+pub fn Lease.time(l: Lease, live: eras.Timeline) -> view eras.Timeline from { l, live } fails { apitypes.Error } {
+    if l.time is .Some(time) { return time }
+    if live.tip() != slot_of(l.pin.tip().point) { fail .NotReady }
+    live
+}
+
+/// Ends a lease: a held state stays for the next request, unless the connection released, replaced or
+/// closed it meanwhile; other pins end.
+pub fn Sessions.done(mut s: Sessions, mut db: store.Store, move lease: Lease, now_ms: u64) needs { store.Native } {
+    let Lease { pin, time, era, owner } = move lease
+    let slot: Option<u64> = if owner is .Some((id, serial)) {
+        s.sessions.find_index({ c => c.id == id && c.serial == serial })
+    } else {
+        .None
+    }
+    match (slot, move time) {
+        (.Some(i), .Some(time)) => {
+            s.sessions[i].kept = .Held { state: Acquired { pin, time, era }, used_ms: now_ms }
+        },
+        _ => db.unpin(move pin),
+    }
+}
+
+/// Releases what connection `id` holds: call it when its WebSocket closes.
+pub fn Sessions.close(mut s: Sessions, id: u64, mut db: store.Store) needs { store.Native } {
+    let .Some(i) = s.sessions.find_index({ c => c.id == id }) else { return }
+    let .Some(session) = (try s.sessions.swap_remove(i)).ok() else { return }
+    let Session { kept, .. } = move session
+    if move kept is .Held { state, .. } {
+        let Acquired { pin, .. } = move state
+        db.unpin(move pin)
+    }
+}
+
+/// Ends each held state that was unused for `idle_ms` or that the store ended, and so frees its
+/// snapshot place. A leased state stays. Call it on a timer.
+pub fn Sessions.expire(mut s: Sessions, mut db: store.Store, now_ms: u64) needs { store.Native } {
+    for i in 0..s.sessions.len() { s.lapse(i, mut db, now_ms) }
+}
+
+priv fn Sessions.lapse(mut s: Sessions, i: u64, mut db: store.Store, now_ms: u64) needs { store.Native } {
+    let lapsed = match s.sessions[i].kept {
+        .Held { state, used_ms } => now_ms.saturating_sub(used_ms) >= s.idle_ms || !state.pin.active(db),
+        _ => false,
+    }
+    if !lapsed { return }
+    if std.mem.replace(mut s.sessions[i].kept, .Lent) is .Held { state, .. } {
+        let Acquired { pin, .. } = move state
+        s.sessions[i].kept = .Gone { point: pin.tip().point }
+        db.unpin(move pin)
+    }
+}
+
+// Pins `point` for connection `id`, which holds nothing. The reference refuses a point before the
+// immutable tip or off the chain.
+priv fn Sessions.hold(mut s: Sessions, id: u64, websocket: bool, mut db: store.Store, time: eras.Timeline,
+    point: wire.Point, now_ms: u64) needs { store.Native } fails { apitypes.Error }
+{
+    let found = db.height_of(point) catch { e => fail store_error(e) }
+    let height = if found is .Some(h) && h >= db.immutable_height() {
+        h
+    } else {
+        let anchor = db.point_at(db.immutable_height()) catch { e => fail store_error(e) }
+        let .Some(anchor) = anchor else { fail .Internal { reason: "no immutable point" } }
+        let data = match acquire.failure(point, anchor) {
+            .PointTooOld => "\"Target point is too old.\"",
+            .PointNotOnChain => "\"Target doesn't or no longer exist.\"",
+        }
+        fail .Rpc { code: ACQUIRE_FAILED, message: "Failed to acquire requested point.", data }
+    }
+    if !websocket { return }
+    let history = match history_at(time, point)? { .Some(at) => at, .None => time.clone() }
+    let era = era_of(history)?
+    let pin = db.pin(height) catch { e => fail store_error(e) }
+    s.issued += 1
+    let state = Acquired { pin, time: history, era }
+    s.sessions.push(Session { id, serial: s.issued, kept: .Held { state, used_ms: now_ms } })
+}
+
+priv fn temporary(mut db: store.Store, time: eras.Timeline) -> Lease needs { store.Native } fails { apitypes.Error } {
+    let height = db.height()
+    let history = history_at(time, db.tip().point)?
+    let era = if history is .Some(at) { era_of(at)? } else { era_of(time)? }
+    let pin = db.pin(height) catch { e => fail store_error(e) }
+    Lease { pin, time: move history, era, owner: .None }
+}
+
+// The `point` of `acquireLedgerState` params.
+priv fn point_param(params: str) -> wire.Point fails { apitypes.Error } {
+    let options = std.json.ParseOptions { max_depth: 16, surrogates: .Reject }
+    let doc = try { std.json.Doc.parse_with(params, options)? } catch {
+        std.json.Bad { .. } => fail .Invalid { reason: "params is not JSON" },
+    }
+    let root = doc.root()
+    let .Some(node) = root.get("point") else { fail .Invalid { reason: "field \"point\" not found" } }
+    let .Some(point) = ogchain.point_of(node) else {
+        fail .Invalid { reason: "a point is \"origin\" or has a slot and a 32-byte id in hex" }
+    }
+    point
+}
+
+// The era history at `point`, or `.None` when `time` is already at it.
+priv fn history_at(time: eras.Timeline, point: wire.Point) -> Option<eras.Timeline> fails { apitypes.Error } {
+    let slot = slot_of(point)
+    if time.tip() == slot { return .None }
+    let at = time.clone()
+    at.rollback(slot) catch { _ => fail .Internal { reason: "the era history does not reach the pinned point" } }
+    .Some(at)
+}
+
+priv fn slot_of(point: wire.Point) -> Option<u64> {
+    if point is .At { slot, .. } { .Some(slot) } else { .None }
+}
+
+priv fn era_of(time: eras.Timeline) -> localquery.Era fails { apitypes.Error } {
+    let .Some(era) = localquery.Era.from_index(time.current_era()) else {
+        fail .Internal { reason: "the ledger is in an unknown era" }
+    }
+    era
+}
+
+priv fn store_error(e: store.Error) -> apitypes.Error {
+    match e {
+        // Every snapshot place is taken, or the pin would hold more than the byte bound.
+        .SnapshotLimit => .NotReady,
+        _ => .Internal { reason: e.describe() },
+    }
+}

@@ -11,6 +11,7 @@ Needs unprivileged user namespaces (no root, daemon or Docker) and readelf. Linu
 Python 3.12 stdlib only.
 """
 from contextlib import contextmanager
+from datetime import datetime
 import ctypes
 import fcntl
 import gzip
@@ -34,6 +35,9 @@ import time
 import traceback
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools/state"))
+import n2c
+
 LIBDIR = "usr/lib/x86_64-linux-gnu"
 MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REMOUNT = 1, 2, 4, 8, 32
 MS_NOATIME, MS_NODIRATIME, MS_BIND, MS_REC, MS_PRIVATE, MS_RELATIME = 0x400, 0x800, 0x1000, 0x4000, 0x40000, 0x200000
@@ -576,42 +580,62 @@ def check_binary(mode, work, root, config):
 
 # The launch checks of the two image modes.
 
-def connect(path):
-    with socket.socket(socket.AF_UNIX) as sock:
-        sock.connect(str(path))
+def check_socket(root, path, profile, version):
+    """The network magic alone does not distinguish four of these chains."""
+    pin = profile["genesis"]["shelley"]
+    genesis = (root / "opt/marrow/share/marrow/profiles" / profile["name"] / pin["path"]).read_bytes()
+    assert sha256(genesis) == pin["sha256"], f"{profile['name']}: wrong Shelley genesis"
+    start = datetime.fromisoformat(json.loads(genesis)["systemStart"])
+    seconds = start.hour * 3600 + start.minute * 60 + start.second
+    with n2c.Client(path, profile["network_magic"], timeout=15, version=version) as client:
+        assert n2c.decode(client.query([3])) == [], f"{profile['name']}: expected origin"
+        found = n2c.decode(client.query([1]))
+        assert found == [start.year, start.timetuple().tm_yday, seconds * 10**12], (profile["name"], found)
 
 
-def check_cardano_launch(work, root, config):
-    """Each pinned Apex service as its compose file runs it, then `docker stop`."""
-    for fixture in json.loads((ROOT / "fixtures/operator/apex.json").read_text()):
-        files = work / f"config-{fixture['profile']}"
-        shutil.copytree(root / "opt/marrow/share/marrow/profiles" / fixture["profile"], files)
-        with Container(work, root, config, args=fixture["command"], env=fixture["environment"],
-                       volumes={"/config": files, "/data/db": None, "/ipc": None}) as relay:
-            # The compose health check asks EKG; without EKG, the Prometheus listener.
+def check_cardano_launch(work, root, config, profiles):
+    """Run the Apex compose services and both packaged Cardano configurations."""
+    apex = {f["profile"]: f for f in json.loads((ROOT / "fixtures/operator/apex.json").read_text())}
+    for name, profile in profiles.items():
+        volumes = {"/data/db": None, "/ipc": None}
+        if name.startswith("cardano-"):
+            # Mainnet uses the entrypoint defaults. Preprod overrides both paths.
+            directory = "/opt/cardano/config/preprod"
+            env = [] if name == "cardano-mainnet" else [
+                f"CARDANO_CONFIG={directory}/config.json", f"CARDANO_TOPOLOGY={directory}/topology.json"]
+            args, where, version = ["run"], "12798/metrics", 23
+        else:
+            fixture = apex[name]
+            volumes["/config"] = work / f"config-{name}"
+            shutil.copytree(root / "opt/marrow/share/marrow/profiles" / name, volumes["/config"])
+            args, env = fixture["command"], fixture["environment"]
             where = f"{fixture['ekg']}" if fixture["ekg"] else f"{fixture['prometheus']}/metrics"
+            version = 18 if name.startswith("prime-") else 20
+        with Container(work, root, config, args=args, env=env, volumes=volumes) as relay:
             check = ["/bin/sh", "-c", f"curl -f 127.0.0.1:{where} || exit 1"]
             node_socket = relay.volumes["/ipc"] / "node.socket"
             relay.wait_for(lambda: node_socket.is_socket() and relay.exec(check)[0] == 0, "a healthy relay")
-            connect(node_socket)
+            check_socket(root, node_socket, profile, version)
             status = relay.stop()
             assert status == 0, f"exit {status}:\n{relay.output()}"
-        passed(f"cardano image, {fixture['profile']}: relay healthy on {where}, socket /ipc/node.socket, stop exit 0")
+        passed(f"cardano image, {name}: healthy on {where}, /ipc/node.socket v{version} at origin, stop exit 0")
 
 
-def check_dingo_launch(work, root, config):
-    with Container(work, root, config, env=["CARDANO_NETWORK=vector-testnet"],
-                   volumes={"/data/db": None, "/ipc": None}) as relay:
-        health = ["/bin/sh", "-c", config["Healthcheck"]["Test"][1]]
-        node_socket = relay.volumes["/ipc"] / "dingo.socket"
-        relay.wait_for(lambda: node_socket.is_socket() and relay.exec(health)[0] == 0, "a healthy relay")
-        connect(node_socket)
-        expect(relay.exec(["wget", "-qO/dev/null", "http://127.0.0.1:12798/metrics"]), 0)
-        # Without peers the relay is live and not ready.
-        assert relay.exec(["wget", "-qO/dev/null", "http://127.0.0.1:12799/readyz"])[0] != 0
-        status = relay.stop()
-        assert status == 0, f"exit {status}:\n{relay.output()}"
-    passed("dingo image, vector-testnet: HEALTHCHECK passes, /readyz not, metrics, socket, stop exit 0")
+def check_dingo_launch(work, root, config, profiles):
+    health = ["/bin/sh", "-c", config["Healthcheck"]["Test"][1]]
+    for name, profile in profiles.items():
+        network = name.removeprefix("cardano-")
+        with Container(work, root, config, env=[f"CARDANO_NETWORK={network}"],
+                       volumes={"/data/db": None, "/ipc": None}) as relay:
+            node_socket = relay.volumes["/ipc"] / "dingo.socket"
+            relay.wait_for(lambda: node_socket.is_socket() and relay.exec(health)[0] == 0, "a healthy relay")
+            check_socket(root, node_socket, profile, 23)
+            expect(relay.exec(["wget", "-qO/dev/null", "http://127.0.0.1:12798/metrics"]), 0)
+            # Without peers the relay is live and not ready.
+            assert relay.exec(["wget", "-qO/dev/null", "http://127.0.0.1:12799/readyz"])[0] != 0
+            status = relay.stop()
+            assert status == 0, f"exit {status}:\n{relay.output()}"
+        passed(f"dingo image, {name}: healthy, not ready, metrics, /ipc/dingo.socket v23 at origin, stop exit 0")
 
 
 def check_refusals(work, cardano, dingo):
@@ -655,8 +679,10 @@ def main():
             check_dingo_healthcheck(work, *unpacked["dingo"])
             for mode, (root, config) in unpacked.items():
                 check_binary(mode, work, root, config)
-            check_cardano_launch(work, *unpacked["cardano"])
-            check_dingo_launch(work, *unpacked["dingo"])
+            manifest = json.loads((ROOT / "fixtures/profiles/manifest.json").read_bytes())
+            profiles = {entry["name"]: entry for entry in manifest["profiles"]}
+            check_cardano_launch(work, *unpacked["cardano"], profiles)
+            check_dingo_launch(work, *unpacked["dingo"], profiles)
             check_refusals(work, unpacked["cardano"], unpacked["dingo"])
         except AssertionError as failure:
             print(f"smoke: FAILED: {failure}", file=sys.stderr)

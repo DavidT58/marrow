@@ -559,6 +559,12 @@ def api_mode(lab):
     refused(lab, lab.dingo('vector-testnet', '--storage-mode', 'api'), 2, '--storage-mode')
 
 
+@check('refusal:serve:query-view-lifetime')
+def bad_query_view(lab):
+    launch = lab.dingo('vector-testnet', '--local-state-query-view-max-lifetime=0s')
+    refused(lab, launch, 2, '--local-state-query-view-max-lifetime')
+
+
 @check('refusal:serve:world-writable-socket-mode')
 def open_socket(lab):
     refused(lab, lab.dingo('vector-testnet', '--socket-mode', '0666'), 2, '--socket-mode')
@@ -948,6 +954,26 @@ def idle_and_waiting(lab):
     check_exit(process, launch)
 
 
+@check('admission:serve:expired-origin', stock=True)
+def expired_origin(lab):
+    """At origin there is no block to reopen. The client can still explicitly reacquire."""
+    magic = PROFILES['vector-testnet']['network_magic']
+    launch = lab.dingo('vector-testnet', '--local-state-query-view-max-lifetime', '500ms')
+    process = lab.start(launch)
+    socket_ready(process, launch)
+    with n2c.Client(launch.socket, magic, timeout=5, version=20) as old, \
+            n2c.Client(launch.socket, magic, timeout=5, version=20) as renewed:
+        assert n2c.decode(old.query([3])) == []
+        assert n2c.decode(renewed.query([3])) == []
+        time.sleep(0.8)
+        renewed.send(n2c.STATE_QUERY, [9])
+        assert n2c.decode(renewed.receive(n2c.STATE_QUERY)) == [1]
+        assert n2c.decode(renewed.query([3])) == []
+        old.send(n2c.STATE_QUERY, [3, [3]])
+        assert old.socket.recv(1) == b'', 'the node reopened an expired acquisition without a block'
+    check_exit(process, launch)
+
+
 # Topology formats of the existing launch files.
 
 def dials_root(lab, launch):
@@ -1185,6 +1211,43 @@ def tip_gap(lab):
     assert gap is not None, 'no dingo_tip_gap_slots at the tip of a chain that is days behind the clock'
     expected = time.time() - tip_unix_seconds(info)
     assert abs(gap - expected) < 120, f'gap {gap:.0f}, the clock is {expected:.0f} slots past the tip'
+    check_exit(process, launch)
+
+
+@check('sync:serve:query-view-lifetime', needs='peer')
+def refresh_view(lab):
+    """Each expiry releases the physical pin. Neither the era nor the answers move to the live tip."""
+    info = peer_info()
+    launch, process = syncing(lab, info, database=synced_store(lab, info), peer=False,
+                              env=lab.env(DINGO_LOCAL_STATE_QUERY_VIEW_MAX_LIFETIME='800ms'))
+    socket_ready(process, launch, 120)
+    process.wait_for(lambda: at_tip(launch, info), 'the stored tip')
+    archive = Path(os.environ['REFERENCE_IMMUTABLE'])
+    entries = reference.index_entries(archive, info['chunks'] - 1)
+    _, digest, slot = entries[-3]
+    point = [slot, digest]
+    era = n2c.ERAS.index(info['tip']['era'])
+    queries = [[3], [2], [0, [2, [0]]], [0, [0, [era, [13]]]]]
+
+    def pins():
+        return samples(METRICS_PORT)['marrow_snapshots']
+
+    with n2c.Client(launch.socket, info['magic'], timeout=10, version=20) as view:
+        view.send(n2c.STATE_QUERY, [6, point])
+        assert n2c.decode(view.receive(n2c.STATE_QUERY)) == [1]
+        before = [view.query(item) for item in queries]
+        assert n2c.decode(before[0]) == point and point[0] < info['tip']['slot']
+        assert pins() == 1
+        for _ in range(2):
+            process.wait_for(lambda: pins() == 0, 'release of the expired view', 5)
+            assert [view.query(item) for item in queries] == before
+            assert pins() == 1
+        view.send(n2c.STATE_QUERY, [5])
+        process.wait_for(lambda: pins() == 0, 'release of the reopened view')
+        view.send(n2c.STATE_QUERY, [8])
+        assert n2c.decode(view.receive(n2c.STATE_QUERY)) == [1]
+        assert n2c.decode(view.query([3])) == [info['tip']['slot'], bytes.fromhex(info['tip']['hash'])]
+        assert view.query(queries[-1]) != before[-1]
     check_exit(process, launch)
 
 

@@ -1,6 +1,6 @@
 namespace serve
 
-/// A bad message, a full snapshot table or an expired lease ends one session.
+/// A bad message, a full snapshot table or a lost point ends one session.
 /// A corrupt store or an invariant failure must instead stop the node.
 priv enum QueryError {
     Close
@@ -16,6 +16,8 @@ pub struct Client {
     priv paged: Option<Paged> = .None
     priv detail: Option<Detail> = .None
     priv started_ns: Option<u64> = .None
+    priv view_ns: u64
+    priv expires_ns: u64 = 0
 }
 
 /// LocalStateQuery results completed at the mux, including time waiting for
@@ -63,6 +65,37 @@ priv fn select_height(db: store.Store, target: localquery.Target) -> Result<u64,
     }
 }
 
+// Dingo v0.103.3 releases an expired transaction but remembers its point.
+// Keep the logical pin (including its generation) until Release, ReAcquire
+// or a successful reopen. Finish a response from one view, never two.
+fn Client.expire_view(mut c: Client, mut db: store.Store, now: u64) needs { store.Native } {
+    if c.expires_ns == 0 || now < c.expires_ns || c.paged.is_some() || c.detail.is_some() { return }
+    if c.server.pin() is .Some(pin) { db.release(pin.snapshot()) }
+    c.expires_ns = 0
+}
+
+priv fn Client.refresh(mut c: Client, mut db: store.Store, now: u64, message: [u8])
+    needs { store.Native } fails { QueryError, cbor.Error } {
+    if c.view_ns == 0 { return }
+    c.expire_view(mut db, now)
+    let .Some(old) = c.server.pin() else { return }
+    if c.expires_ns != 0 && old.active(db) { return }
+    // Only inspect the request here after expiry. Release and ReAcquire
+    // must still work when there is no way to reopen the old view.
+    if !(localquery.Request.decode(message)? is .Query { .. }) { return }
+    let point = old.tip().point
+    // Reopening origin or substituting a different block is not legal.
+    if point == .Origin { fail .Close }
+    let .Ok(height) = select_height(db, .SpecificPoint { point })? else { fail .Close }
+    let fresh = db.pin(height) catch { e => fail stop(e) }
+    let tip = fresh.tip()
+    match move c.server.repin(tip, move fresh) {
+        .Ok(stale) => db.unpin(move stale),
+        .Err(unused) => { db.unpin(move unused); fail .Close },
+    }
+    c.expires_ns = std.perf.now_ns().saturating_add(c.view_ns)
+}
+
 priv fn select(mut c: Client, mut db: store.Store, time: eras.Timeline, start: localquery.SystemStart,
     target: localquery.Target, mut out: cbor.Encoder) needs { store.Native } fails { QueryError } {
     let height = match select_height(db, target)? {
@@ -83,6 +116,7 @@ priv fn select(mut c: Client, mut db: store.Store, time: eras.Timeline, start: l
         db.unpin(move unused)
         fail .Close
     }
+    if c.view_ns != 0 { c.expires_ns = std.perf.now_ns().saturating_add(c.view_ns) }
 }
 
 // GetCBOR writes the result of the inner query at the highest supported
@@ -160,8 +194,10 @@ priv fn consume(mut c: Client, mut db: store.Store, time: eras.Timeline, start: 
     needs { store.Native } fails { QueryError, cbor.Error, localquery.Error, acquire.Error } {
     if c.paged.is_some() || c.detail.is_some() { fail QueryError.Close }
     let start_ns = std.perf.now_ns()
+    c.refresh(mut db, start_ns, message)?
     let step = c.server.receive(message, mut out)?
     if step is .Reply | .Config | .Ledger { .. } { c.started_ns = .Some(start_ns) }
+    else { c.expires_ns = 0 }
     match move step {
         .Reply => {},
         .Config => origin.config.answer(c.version, mut out) catch { _ => fail QueryError.Close },

@@ -133,9 +133,7 @@ def tagged(value):
 
 
 def shape(value):
-    """The structure of a decoded CBOR value: texts and byte strings by their type only."""
-    if isinstance(value, bytes):
-        return "bytes"
+    """Compare all fields of a failure, including the bytes needed to replay it, except text."""
     if isinstance(value, str):
         return "text"
     if tagged(value):
@@ -388,16 +386,16 @@ class Exercise(cluster.Cluster):
                 "stock": described(stock), "identical": not relay[0] and relay == stock}
 
     def script_failure(self, tx):
-        """Both refuse `tx` in phase 2: the errors apart from their texts and byte strings."""
+        """Compare the replay data that each node gives for a phase-2 refusal."""
         slot, relay, stock = self.answers(tx)
         outputs = [self.cli_submit(name, tx)[1] for name in ("relay", CONTROL)]
         found = {"slot": slot, "identical_bytes": relay == stock, "relay": described(relay),
                  "stock": described(stock), "cardano_cli": [out[-600:] for out in outputs],
                  "phase2": all("ValidationTagMismatch" in out for out in outputs),
-                 "same_structure": False}
+                 "same_replay_data": False}
         if not relay[0] and not stock[0]:
             decoded = [peers.decode(reason)[0] for _, reason in (relay, stock)]
-            found["same_structure"] = shape(decoded[0]) == shape(decoded[1])
+            found["same_replay_data"] = shape(decoded[0]) == shape(decoded[1])
             found["relay_texts"], found["stock_texts"] = (
                 [text[:900] for text in texts(value)] for value in decoded)
         return found
@@ -1000,8 +998,8 @@ class Exercise(cluster.Cluster):
         left = self.has("relay", [tx.id for tx in refused])[1]
         self.check(
             "M5.22 a script that needs one unit more than declared, in steps or in memory, fails "
-            "phase 2 on both nodes, with errors of the same structure",
-            all(f["same_structure"] and f["phase2"] for f in failures.values()) and not any(left),
+            "phase 2 on both nodes, with identical replay data",
+            all(f["same_replay_data"] and f["phase2"] for f in failures.values()) and not any(left),
             needs={"steps": needs[0], "memory": needs[1]}, failures=failures)
         exact = mint("mint with exactly its units", needs)
         self.accept(exact)

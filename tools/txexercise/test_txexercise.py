@@ -154,12 +154,14 @@ class Sessions(unittest.TestCase):
 
 
 class Shapes(unittest.TestCase):
-    def test_compares_errors_apart_from_their_texts_and_byte_strings(self):
+    def test_compares_the_rule_and_replay_bytes_but_not_the_error_text(self):
         stock = [[1, [True, [[1, "The budget was overspent: ...", b"\x01" * 40]]]]]
-        relay = [[1, [True, [[1, "mint:0 BudgetExhausted", b""]]]]]
-        other_rule = [[2, [True, [[1, "mint:0 BudgetExhausted", b""]]]]]
+        relay = [[1, [True, [[1, "mint:0 BudgetExhausted", b"\x01" * 40]]]]]
+        other_rule = [[2, [True, [[1, "mint:0 BudgetExhausted", b"\x01" * 40]]]]]
+        missing_data = [[1, [True, [[1, "mint:0 BudgetExhausted", b""]]]]]
         self.assertEqual(run.shape(stock), run.shape(relay))
         self.assertNotEqual(run.shape(stock), run.shape(other_rule))
+        self.assertNotEqual(run.shape(stock), run.shape(missing_data))
         self.assertEqual(run.texts(stock), ["The budget was overspent: ..."])
 
 

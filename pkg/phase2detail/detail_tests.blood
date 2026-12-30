@@ -1,0 +1,191 @@
+namespace phase2detail
+
+// The expected bytes are those of stock nodes: fixtures/phase2detail/capture.py submitted
+// ordinary transactions whose scripts need more than they declare to a private producer of
+// cardano-node 10.1.4 (Babbage), 10.5.3 and 11.2.4 (Conway) and recorded each MsgRejectTx
+// reason. Its arguments come from `scriptctx` here, so the data also pins the bytes of the
+// script contexts.
+
+@derive(std.Json)
+priv struct Record {
+    node: str
+    protocol: u32
+    cost_models: Vec<Option<Vec<i64>>>
+    cases: Vec<Case>
+}
+
+@derive(std.Json)
+priv struct Case {
+    name: str
+    tx: str
+    spent: Vec<str>
+    reason: str
+}
+
+priv fn record(node: str) -> Record needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Record>(std.sys.Fs.read_text("fixtures/phase2detail/$node.json")?)?
+}
+
+// The data of each `PlutusFailure`, `[1, message, data]`, of a refusal, in order.
+priv fn stock_data(reason: [u8]) -> Vec<Vec<u8>> fails { cbor.Error } {
+    let limits = cbor.Options { max_bytes: reason.len(), max_items: reason.len(), max_string_bytes: reason.len() }
+    let d = cbor.Decoder.new(reason, limits)?
+    let found: Vec<Vec<u8>> = []
+    loop (array: bool = false, one: bool = false, message: bool = false) {
+        if d.is_empty() { break }
+        let item = d.next(reason)?
+        if message && item is .Bytes { start, len } { found.push(reason[start..start + len].to_vec()) }
+        continue(item is .Array { len: .Some(3) }, array && item is .Unsigned { value: 1 }, one && item is .Text { .. })
+    }
+    found
+}
+
+priv fn view(model: Option<Vec<i64>>) -> Option<[i64]> from { model } {
+    if model is .Some(values) { .Some(values.view_of()) } else { .None }
+}
+
+priv fn failure_order(runs: [purposes.Run]) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..runs.len()]
+    order.sort_by { a, b => failure_rank(runs[b]).cmp(failure_rank(runs[a])) }
+    order
+}
+
+// The data of the failures of the scripts of `case` in the ledger's order.
+priv fn replayed(record: Record, case: Case, layout: Layout) -> Vec<Vec<u8>>
+    needs { headers.Native }
+    fails {
+        Error, std.Malformed, cbor.Error, headers.NativeFault, address.Error, purposes.Refusal, eras.Error,
+        scriptctx.Refusal, scriptdata.Error, scriptgov.Refusal,
+    }
+{
+    let kind: u8 = if record.protocol >= 9 { 7 } else { 6 }
+    let tx = std.enc.hex_decode_vec(case.tx)?
+    let data = tx.view_of()
+    let d = cbor.Decoder.standard(data)?
+    let _ = d.array(data)?
+    let start = d.at()
+    d.skip(data)?
+    let body_bytes = data[start..d.at()]
+    let witness_start = d.at()
+    d.skip(data)?
+    let body = transaction.parse_body(kind, body_bytes)?
+    let w = witnesses.parse(kind, data[witness_start..d.at()])?
+    let raw: Vec<Vec<u8>> = []
+    for item in case.spent { raw.push(std.enc.hex_decode_vec(item)?) }
+    let spent: Vec<outputs.Output> = []
+    for i in 0..raw.len() { spent.push(outputs.parse(kind, raw[i].view_of())?) }
+
+    let needed: Vec<purposes.Requirement> = []
+    for i in 0..spent.len() {
+        if address.parse(kind, spent[i].address)?.payment() is .Script { hash } {
+            needed.push(purposes.Requirement { purpose: purposes.SPEND, index: i.to_u32(), hash, datum: spent[i].datum })
+        }
+    }
+    if body.mint is .Some(span) {
+        let minted = outputs.parse_mint(kind, span.of(body_bytes))?
+        let index: u32 = 0
+        for i in 0..minted.len() {
+            let policy = minted[i].id.policy
+            if i == 0 || minted[i - 1].id.policy != policy {
+                needed.push(purposes.Requirement { purpose: purposes.MINT, index, hash: policy, datum: .None })
+                index += 1
+            }
+        }
+    }
+    let interval = nativescript.Interval { invalid_before: .None, invalid_hereafter: .None }
+    let plan = purposes.plan(w, spent, [], needed, [], interval, kind)?
+    let shape: Vec<eras.Params> = [eras.Params {
+        epoch_length: 432_000, slot_length_ms: 1000, safe_zone: .None, genesis_window: 129_600,
+    }]
+    let timeline = eras.Timeline.new(0, move shape)?
+    let args = scriptctx.arguments(body, body_bytes, integrity.data_hash(body_bytes)?, w, spent, [], plan.runs,
+        record.protocol, timeline)?
+    let models = integrity.CostModels {
+        v1: view(record.cost_models[0]), v2: view(record.cost_models[1]), v3: view(record.cost_models[2]),
+    }
+    let found: Vec<Vec<u8>> = []
+    for i in failure_order(plan.runs) {
+        let pwc = PlutusWithContext.new(plan.runs[i], args[i].clone(), record.protocol, models)?
+        found.push(pwc.debug_data(layout))
+    }
+    found
+}
+
+test "the data of each stock refusal is reproduced byte for byte" {
+    provide { std.sys.Host, headers.Native } {
+        let mismatched: Vec<str> = []
+        let compared: u64 = 0
+        let releases: [(str, Layout); 3] = [("10.1.4", .Node10), ("10.5.3", .Node10), ("11.2.4", .Node11)]
+        for (node, layout) in releases {
+            let stock = record(node)?
+            for case in stock.cases {
+                let reason = std.enc.hex_decode_vec(case.reason)?
+                let expected = stock_data(reason.view_of())?
+                let got = replayed(stock, case, layout)?
+                assert got.len() == expected.len() && expected.len() > 0
+                for i in 0..got.len() {
+                    compared += 1
+                    if got[i] != expected[i] {
+                        let at = std.bytes.common_prefix_len(got[i], expected[i])
+                        mismatched.push("$node ${case.name} failure $i differs at byte $at of ${expected[i].len()}")
+                    }
+                }
+            }
+        }
+        assert mismatched == []
+        assert compared == 29
+    }
+}
+
+priv fn run(language: u8, purpose: u8, index: u32, script: [u8], data: [u8]) -> purposes.Run from { script, data } {
+    let redeemer = witnesses.Redeemer { purpose, index, data, memory: 4_294_967_296, steps: 23 }
+    purposes.Run { purpose, index, hash: [0xab; 28], language, script, datum: .None, redeemer }
+}
+
+priv fn decoded(data: Vec<u8>) -> str fails { std.Malformed } {
+    std.enc.hex_str(std.enc.base64_decode_vec(data.view_of(), .Standard)?.view_of())
+}
+
+test "a V3 context stands alone, the older arguments stand in a list, and node 11 drops the hash" {
+    let script: [u8; 5] = [0x44, 0x01, 0x00, 0x24, 0x99]
+    // A negative value, both sides of the one-byte argument and a value of eight bytes.
+    let costs: [i64; 4] = [-1, 23, 24, 4_611_686_018_427_387_904]
+    let models = integrity.CostModels { v1: .Some(costs), v2: .Some([]), v3: .Some(costs) }
+    let context: Vec<u8> = [0xd8, 0x79, 0x80]
+    let three = PlutusWithContext.new(run(3, 1, 0, script, context), [context.clone()], 11, models)?
+    let hash = "581cabababababababababababababababababababababababababababab"
+    let units = "821b000000010000000017"
+    let values = "84201718181b4000000000000000"
+    assert decoded(three.debug_data(.Node10))? == "860b8202454401002499${hash}d87980${units}${values}"
+    assert decoded(three.debug_data(.Node11))? == "850b8202454401002499d87980${units}${values}"
+    let two = PlutusWithContext.new(
+        run(2, 0, 0, script, context), [context.clone(), context.clone(), context.clone()], 8, models,
+    )?
+    assert decoded(two.debug_data(.Node10))? == "86088201454401002499${hash}83d87980d87980d87980${units}80"
+    let one = PlutusWithContext.new(run(1, 1, 0, script, context), [context.clone(), context.clone()], 7, models)?
+    assert decoded(one.debug_data(.Node11))? == "8507820045440100249982d87980d87980${units}${values}"
+}
+
+test "a run that the ledger does not run has no data" {
+    let script: [u8; 1] = [0x40]
+    let context: Vec<u8> = [0xd8, 0x79, 0x80]
+    let costs: [i64; 1] = [1]
+    let models = integrity.CostModels { v1: .Some(costs), v2: .None, v3: .None }
+    let none = try PlutusWithContext.new(run(2, 1, 0, script, context), [context.clone(), context.clone()], 8, models)
+    assert none is .Err(.CostModel { language: 2 })
+    let unknown = try PlutusWithContext.new(run(4, 1, 0, script, context), [context.clone()], 11, models)
+    assert unknown is .Err(.Language { language: 4 })
+}
+
+test "failures are listed in reverse of the order in which the ledger collects the scripts" {
+    let script: [u8; 1] = [0x40]
+    let data: [u8; 1] = [0]
+    // In the order of `purposes`: two spends, then mint, certify, withdraw, vote and propose.
+    let runs: Vec<purposes.Run> = [
+        run(3, 0, 0, script, data), run(3, 0, 1, script, data), run(3, 1, 0, script, data),
+        run(3, 2, 0, script, data), run(3, 3, 0, script, data), run(3, 4, 0, script, data),
+        run(3, 5, 0, script, data),
+    ]
+    // Collected: spends, withdraw (4), certify (3), mint (2), vote (5), propose (6).
+    assert failure_order(runs) == [6, 5, 2, 3, 4, 1, 0]
+}

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """External Ogmios as the client of a live, changing chain through Marrow (M5).
 
-    clients_flow.py --marrow PATH [--relay marrow|stock] [--ogmios 6.8.0|6.10.0] [--keep DIR]
+    clients_flow.py --marrow PATH [--relay marrow|stock] [--ogmios 6.8.0|6.10.0|6.15.0]
+                    [--keep DIR]
 
 The private network of tools/forkproof: loopback only, disposable keys on a tmpfs, the pinned
 cardano-node 10.5.3, Conway from genesis at protocol 10 and three stock block producers. The
@@ -10,6 +11,12 @@ an unmodified stock control each follow every producer through proxies of their 
 external Ogmios runs on the node socket of both, and once on producer 2 for the other side of a
 partition. The stock CLI builds and signs every transaction; Ogmios submitTransaction sends it.
 `tools/clients/check.py --fetch` gets the Ogmios releases; the run itself is offline.
+
+Ogmios 6.15.0 speaks node-to-client 23 only, so with --ogmios 6.15.0 the stock nodes and the CLI
+are the pinned cardano-node 11.2.4, with the Alonzo and Conway genesis files that its CLI writes
+(node 11 rejects the Apex Conway file) and the Apex Shelley parameters. Each Ogmios is then
+also asked the methods that 6.15.0 adds, with a ledger state dump compared byte for byte, and
+not the one that it drops.
 
 Each step is checked against the control:
 1. Held clients on both Ogmios: a chain follower (findIntersection, then nextBlock all the
@@ -37,6 +44,7 @@ stock chain did not take the shape of the partition: run again), 125 the harness
 import argparse
 import contextlib
 import ctypes
+import hashlib
 import http.client
 import importlib.util
 import json
@@ -60,7 +68,9 @@ sys.path[:0] = [str(HERE), str(TOOLS / "forkproof")]
 import forkproof  # noqa: E402  first: it puts cluster, state, reference and clients on the path
 import check  # noqa: E402  how tools/clients compares Ogmios answers
 import cluster  # noqa: E402
+import genesis11  # noqa: E402  the pinned node 11.2.4 release
 import ogmios  # noqa: E402
+import peers  # noqa: E402
 import reference  # noqa: E402
 
 
@@ -85,8 +95,8 @@ LEDGER = tuple(f"queryLedgerState/{name}" for name in (
     "proposedProtocolParameters", "stakePools", "liveStakeDistribution", "rewardsProvenance",
     "treasuryAndReserves", "constitution", "constitutionalCommittee", "governanceProposals"))
 NETWORK = ("queryNetwork/tip", "queryNetwork/blockHeight", "queryNetwork/startTime")
+DUMP = "queryLedgerState/dump"  # its answer is the file that Ogmios writes
 NOT_COVERED = [
-    "Ogmios 6.15.0: it speaks node-to-client 23 only, so it needs cardano-node 11",
     "Ogmios over HTTP and queryNetwork/genesisConfiguration (tools/clients/check.py has both)",
     "cardano-cli beyond transaction build and query utxo",
     "submission of invalid, conflicting or repeated transactions to the node under test",
@@ -116,11 +126,25 @@ def outputs(rows):
             for row in rows}
 
 
+def summary(summaries, credential):
+    """The reward account summary of `credential`: Ogmios 6.15.0 lists the summaries, 6.8.0 and
+    6.10.0 map them by credential."""
+    if isinstance(summaries, list):
+        return next((entry for entry in summaries if entry["credential"] == credential), None)
+    return summaries.get(credential)
+
+
 def answer(session, method, params=None):
-    """An Ogmios answer, with its unordered lists sorted, or its error."""
+    """An Ogmios answer, with its unordered lists sorted, or its error. A ledger state dump
+    answers with the file that Ogmios writes: its size and SHA-256."""
     reply = session.call(method, params)
     if "error" in reply:
         return {"error": reply["error"]}
+    if method == DUMP:
+        path = Path(params["to"])
+        data = path.read_bytes()
+        path.unlink()
+        return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
     return check.normalize(check.Probe("ogmios", method, []), reply["result"])
 
 
@@ -280,6 +304,14 @@ class Mempool:
 
 class Flow(forkproof.Fork):
     """forkproof's partitionable network, with external Ogmios as its clients."""
+
+    node_release = cluster.NODE_RELEASE
+    not_covered = ["Ogmios 6.15.0 and cardano-node 11.2.4 (--ogmios 6.15.0)", *NOT_COVERED]
+
+    @staticmethod
+    def stock_inputs(run):
+        """The pinned node and CLI, their manifest release and the genesis files by era."""
+        return cluster.pinned_inputs()
 
     def __init__(self, args, run, stock, release, apex, executable):
         super().__init__(args, run, stock, release, apex)
@@ -740,7 +772,7 @@ class Flow(forkproof.Fork):
                          "receiver": {f"{tx['id']}#0"}}
         with self.quiet() as tip:
             found = self.checkpoint("after two transactions", tip)
-        delegations = {name: found[name]["rewardAccountSummaries"].get(self.stake_key)
+        delegations = {name: summary(found[name]["rewardAccountSummaries"], self.stake_key)
                        for name in RELAYS}
         self.results["stake_delegation"] = delegations["relay"]
         self.check("after two transactions: both Ogmios show the delegation that the payment "
@@ -1056,6 +1088,66 @@ class Flow(forkproof.Fork):
             shutil.copyfile(path, target / f"{path.parent.name}-before-restart.log")
 
 
+class Observer23(peers.Observer):
+    """peers.Observer proposes node-to-client 16 to 19; node 11.2.4 offers 23 only."""
+
+    def send(self, protocol, message):
+        if protocol == 0:  # the handshake proposal
+            message = [0, {0x8000 + 23: [self.magic, False]}]
+        super().send(protocol, message)
+
+
+class Flow11(Flow):
+    """Flow on cardano-node 11.2.4, for Ogmios 6.15.0."""
+
+    node_release = genesis11.NODE_RELEASE
+    not_covered = ["protocol version 11: the chain stays at 10",
+                   "DRep registrations and governance actions: the new queries answer for none",
+                   *NOT_COVERED]
+
+    @staticmethod
+    def stock_inputs(run):
+        stock, release, _ = genesis11.pinned_inputs()
+        apex = cluster.pinned_inputs()[2]  # for the Shelley protocol parameters
+        # make_genesis() reads these after create-testnet-data has written them.
+        written = {era: run / f"testnet/{era}-genesis.json" for era in ("alonzo", "conway")}
+        return stock, release, {**apex, **written}
+
+    def manifest(self):
+        document = super().manifest()
+        document["profiles"][0]["reference"]["node"] = self.node_release
+        return document
+
+    def observe(self):
+        for name in self.nodes:
+            self.observers[name] = Observer23(name, str(self.socket(name)), self.args.magic)
+            self.observers[name].start()
+
+    def connect(self, generation):
+        super().connect(generation)
+        accepted = sorted({event for endpoint in self.endpoints.values()
+                           for connection in endpoint.proxy.connections
+                           for event in connection.summary()
+                           if event.startswith("handshake accept")})
+        self.check(f"start {generation + 1}: every Ogmios speaks node-to-client 23 to its node",
+                   accepted == ["handshake accept 23"], accepted)
+
+    def questions(self, network=True):
+        asked = [q for q in super().questions(network)
+                 if q[1] not in ogmios.REMOVED[self.args.ogmios]]
+        return asked + [(method, method, {"to": str(self.run / "dump.cbor")}
+                         if method == DUMP else None)
+                        for method in ogmios.ADDED[self.args.ogmios]]
+
+    def checkpoint(self, label, tip):
+        found = super().checkpoint(label, tip)
+        self.results["checkpoints"][label]["dump_bytes"] = found["control"][DUMP].get("bytes")
+        return found
+
+
+FLOWS = {"6.8.0": Flow, "6.10.0": Flow, "6.15.0": Flow11}  # 6.15.0 needs node 11
+
+
 def cache():
     return Path(os.environ.get("MARROW_CACHE") or Path.home() / ".cache/marrow/m0").resolve()
 
@@ -1072,14 +1164,15 @@ def inside(args, run):
         name="clients-flow", producers=3, relay=args.relay, marrow=args.marrow,
         scenario="clients-flow", k=args.k, f=args.f, epoch=args.epoch,
         conway_epoch=0, magic=args.magic, delay=args.delay, order="minority", depth="k",
-        keep=args.keep, tx=False)
+        keep=args.keep, tx=False, ogmios=args.ogmios)
     executable = ogmios.binary(cache(), args.ogmios, False)
-    flow = Flow(network, run, *cluster.pinned_inputs(), executable)
+    kind = FLOWS[args.ogmios]
+    flow = kind(network, run, *kind.stock_inputs(run), executable)
     header = {
         "relay": args.relay, "ogmios": args.ogmios,
         "ogmios_release_sha256": ogmios.RELEASES[args.ogmios][1],
         "ogmios_sha256": reference.sha256(executable),
-        "node": f"cardano-node {cluster.NODE_RELEASE}", "protocol_version": "10.0",
+        "node": f"cardano-node {kind.node_release}", "protocol_version": "10.0",
         "k": args.k, "f": args.f, "epoch_slots": args.epoch, "magic": args.magic,
         "isolation": forkproof.isolation()}
     report, status = {}, 125
@@ -1114,7 +1207,7 @@ def inside(args, run):
     if args.relay == "marrow" and flow.marrow_bin:
         report["marrow_warnings"] = flow.marrow_warnings()
     report = {"harness": header, **flow.results, "checks": flow.checks, **report,
-              "not_covered": NOT_COVERED, "pass": status == 0}
+              "not_covered": flow.not_covered, "pass": status == 0}
     if args.keep and flow.config.is_dir():
         flow.keep(args.keep.resolve(), report)
     print(json.dumps(report, indent=1, default=str), flush=True)
@@ -1126,7 +1219,7 @@ def parse_args(argv):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--relay", choices=("marrow", "stock"), default="marrow")
     parser.add_argument("--marrow", type=Path, help="marrow binary or release prefix")
-    parser.add_argument("--ogmios", choices=("6.8.0", "6.10.0"), default="6.8.0")
+    parser.add_argument("--ogmios", choices=tuple(FLOWS), default="6.8.0")
     parser.add_argument("--k", type=int, default=10, help="security parameter")
     parser.add_argument("--f", type=float, default=0.5, help="active slots coefficient")
     parser.add_argument("--epoch", type=int, default=200, help="epoch length in slots")
@@ -1147,7 +1240,7 @@ def main(argv):
     args = parse_args(argv)
     if cluster.MOUNT_MARK in os.environ:
         return inside(args, Path(os.environ.pop(cluster.MOUNT_MARK)))
-    cluster.pinned_inputs()  # fetches the inputs once, while there is still a network
+    FLOWS[args.ogmios].stock_inputs(Path())  # fetches them once, while there is a network
     ogmios.binary(cache(), args.ogmios, False)
     mount = tempfile.mkdtemp(prefix="marrow-clientsflow.")
     try:

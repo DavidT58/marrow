@@ -1,18 +1,25 @@
 /// Outbound node-to-node mux connections to designated peers, for one task: the initiator side of
-/// the warm and hot peers. It offers versions 14 and 15 as an initiator only, so a peer starts no
-/// mini-protocol on these connections. The handshake and KeepAlive are internal. The caller runs
-/// ChainSync, BlockFetch, TxSubmission2 and PeerSharing, and gives and gets whole messages as
-/// their CBOR bytes.
+/// the warm and hot peers, and with [[Config.duplex]] also the responder side of the mini-protocols
+/// that such a peer starts on them. It offers versions 14 and 15. The handshake and this side's
+/// KeepAlive are internal. The caller runs ChainSync, BlockFetch, TxSubmission2 and PeerSharing,
+/// serves those of the peer and its KeepAlive, and gives and gets whole messages as their CBOR
+/// bytes.
 ///
-/// One task owns the uplink and loops: [[Uplink.turn]], then its own work, then [[Uplink.send]]
-/// while [[Uplink.admits]] answers `true`. The callback of `turn` gets `.Opened` once the
-/// handshake of a connection is accepted, then `.Message` for each whole message, and exactly one
-/// `.Closed` for each id that [[Uplink.connect]] answered. A connection that closes without
-/// `.Opened` did not connect.
+/// A session is duplex, `data.initiator_only` is `false`, when the dial offered it and the peer
+/// agreed. On other sessions the peer starts no mini-protocol.
+///
+/// One task owns the uplink and loops: [[Uplink.turn]], then its own work, then [[Uplink.send]] and
+/// [[Uplink.respond]] while [[Uplink.admits]] answers `true`. The callback of `turn` gets `.Opened`
+/// once the handshake of a connection is accepted, then `.Message` for each whole reply to this
+/// side, `.Request` for each whole message of the peer's mini-protocols, and exactly one `.Closed`
+/// for each id that [[Uplink.connect]] answered. A connection that closes without `.Opened` did not
+/// connect.
 ///
 /// The handshake and replies are never waited for: connects and handshakes of many peers run at
 /// once, each with its own deadline. A connection holds at most `socket.max_in` input bytes,
-/// `mux.conn_bytes` of unfinished messages, and `socket.out_high` output bytes plus one message.
+/// `mux.conn_bytes` of unfinished messages (see [[Config.duplex]]), and `socket.out_high` output
+/// bytes plus one message. With that much output waiting it is not read until the output drains,
+/// and its reply limits do not count meanwhile.
 namespace uplink
 
 pub const CHAIN_SYNC: u16 = 2
@@ -22,6 +29,9 @@ pub const KEEP_ALIVE: u16 = 8
 pub const PEER_SHARING: u16 = 10
 
 priv const HANDSHAKE: u16 = 0
+/// The mux profile and offer of a dial: initiator-only, or both directions.
+priv const INITIATOR: u64 = 0
+priv const DUPLEX: u64 = 1
 /// Input room above the largest message of a protocol: a largest SDU and the SDU headers.
 priv const SDU_ROOM: u64 = 131_072
 /// A KeepAlive ping that did not fit in the output queue is tried again after this.
@@ -32,6 +42,10 @@ pub struct Config {
     pub magic: u32,
     /// Offer PeerSharing. A connection has it when the peer offers it too (`data.peer_sharing`).
     pub sharing: bool = false,
+    /// Offer duplex dials, so that a peer may start its mini-protocols too (P2P relays); see
+    /// [[Uplink.connect]]. The budget for unfinished input of each connection is then at least what
+    /// both directions can hold at once (about 7 MB), also with a smaller `mux.conn_bytes`.
+    pub duplex: bool = false,
     /// `max_conns` bounds the connections. `max_in` holds at least one whole SDU (65,543 bytes).
     pub socket: transport.Limits = transport.Limits {},
     /// `handshake_ns` bounds connect and handshake together, `stall_ns` an unfinished SDU or
@@ -57,7 +71,8 @@ pub struct Session {
     pub peer: Peer,
     /// The negotiated version, 14 or 15.
     pub version: u16,
-    /// The agreed flags. With `peer_sharing`, this side may send PeerSharing requests.
+    /// The agreed flags. With `peer_sharing`, this side may send PeerSharing requests. Without
+    /// `initiator_only` the session is duplex: the caller also serves the peer's requests.
     pub data: handshake.Data,
 }
 
@@ -86,8 +101,13 @@ pub enum Cause {
 pub enum Notice {
     /// The handshake is accepted: the mini-protocols can start.
     Opened(Session),
-    /// One whole message that the peer sent, as its original CBOR bytes, valid during the call.
+    /// One whole message of a mini-protocol that this side started, as its original CBOR bytes,
+    /// valid during the call.
     Message { session: Session, protocol: u16, bytes: [u8] },
+    /// One whole message of a mini-protocol that the peer started, on a duplex session. A reply
+    /// that the callback appends goes out as the responder; a later one goes with
+    /// [[Uplink.respond]].
+    Request { session: Session, protocol: u16, bytes: [u8] },
     /// The connection is gone. `opened` says whether `.Opened` came before.
     Closed { peer: Peer, opened: bool, cause: Cause },
 }
@@ -107,6 +127,8 @@ priv struct Timers {
     ping_at: Option<u64>,
     /// When the waiting ping went out.
     sent_at: u64,
+    /// When the waiting ping's response is late.
+    pong_by: u64,
     /// The last KeepAlive round trip.
     rtt: Option<u64>,
     /// ChainSync, BlockFetch, TxSubmission2 and PeerSharing, by [[wait_slot]].
@@ -115,25 +137,34 @@ priv struct Timers {
 
 priv struct State {
     peer: Peer,
+    /// The mode of the dial: `INITIATOR` or `DUPLEX`.
+    dial: u64,
     session: Option<Session>,
     /// Set when the uplink ends the connection itself. The first cause stays.
     cause: Option<Cause>,
     timers: Timers,
-    /// The last turn that read input from the connection.
+    /// The last turn that read input from the connection that may answer this side.
     read_turn: u64,
     /// When to drop a finished connection that does not take its last bytes.
     close_by: Option<u64>,
     /// Since when `out_high` bytes or more have waited, or the connection has been closing.
     blocked_since: Option<u64>,
-    /// The reactor reads nothing until the output drains. Sends wait too, so that it can.
-    paused: bool,
+    /// Since when the reactor has read nothing until the output drains. Sends wait too, so that it
+    /// can, and the reply limits do not count.
+    paused_since: Option<u64>,
+}
+
+/// What a dial of one mode proposes and checks the reply against.
+priv struct Dial {
+    offer: handshake.Offer,
+    proposal: Vec<u8>,
 }
 
 /// Everything but the sockets.
 priv struct Core {
     config: Config,
-    offer: handshake.Offer,
-    proposal: Vec<u8>,
+    /// By `INITIATOR` and `DUPLEX`; the mux profile of the same index takes its mini-protocols.
+    dials: Vec<Dial>,
     mux: ingress.Ingress,
     states: Vec<State>,
     /// Connection id to its place in `states`.
@@ -153,23 +184,21 @@ pub fn Uplink.open(move config: Config) -> Uplink
     requires config.socket.max_in >= wire.PREFIX + wire.MAX_PAYLOAD
         && config.keepalive_ns > 0 && config.keepalive_limit_ns > 0
 {
-    let sharing: handshake.Sharing = if config.sharing { .Enabled } else { .Disabled }
-    let offer = handshake.Offer.peer([14, 15], config.magic, true, sharing)?
-    let spec = ingress.Profile {
-        offer: handshake.Offer.peer([14, 15], config.magic, true, sharing)?,
-        protocols: [
-            protocol(CHAIN_SYNC, exchange.SMALL_MESSAGE_LIMIT),
-            protocol(BLOCK_FETCH, exchange.LARGE_MESSAGE_LIMIT),
-            protocol(TX_SUBMISSION, exchange.SMALL_MESSAGE_LIMIT),
-            protocol(KEEP_ALIVE, exchange.SMALL_MESSAGE_LIMIT),
-            protocol(PEER_SHARING, exchange.SMALL_MESSAGE_LIMIT),
-        ],
+    let dials: Vec<Dial> = [dial(config, false)?]
+    let profiles: Vec<ingress.Profile> = [profile(config, false)?]
+    let limits: ingress.Limits = config.mux
+    if config.duplex {
+        dials.push(dial(config, true)?)
+        profiles.push(profile(config, true)?)
+        // Both directions can hold their largest messages at once.
+        let held: u64 = 0
+        for spec in protocols(true) { held += spec.limit }
+        limits.conn_bytes = std.num.max(limits.conn_bytes, held)
     }
     let reactor = transport.Reactor.open(config.socket)?
     let core = Core {
-        proposal: offer.propose(false),
-        offer,
-        mux: ingress.Ingress.new([spec], config.mux),
+        dials,
+        mux: ingress.Ingress.new(move profiles, limits),
         config,
         states: [],
         index: Map.new(),
@@ -178,23 +207,59 @@ pub fn Uplink.open(move config: Config) -> Uplink
     Uplink { reactor, events: [], core }
 }
 
-/// A mini-protocol that this side starts: the peer's SDUs carry the responder bit.
-priv fn protocol(number: u16, message_limit: u64) -> ingress.Protocol {
-    ingress.Protocol { number, ours: true, limit: message_limit + SDU_ROOM }
+priv fn offer(config: Config, duplex: bool) -> handshake.Offer fails { handshake.Error } {
+    let sharing: handshake.Sharing = if config.sharing { .Enabled } else { .Disabled }
+    handshake.Offer.peer([14, 15], config.magic, !duplex, sharing)?
+}
+
+priv fn dial(config: Config, duplex: bool) -> Dial fails { handshake.Error } {
+    let proposed = offer(config, duplex)?
+    Dial { proposal: proposed.propose(false), offer: proposed }
+}
+
+priv fn profile(config: Config, duplex: bool) -> ingress.Profile fails { handshake.Error } {
+    ingress.Profile { offer: offer(config, duplex)?, protocols: protocols(duplex) }
+}
+
+/// The mini-protocols of a dial: those that this side starts, and with `duplex` also the peer's.
+priv fn protocols(duplex: bool) -> Vec<ingress.Protocol> {
+    let list: Vec<ingress.Protocol> = [
+        protocol(CHAIN_SYNC, true, exchange.SMALL_MESSAGE_LIMIT),
+        protocol(BLOCK_FETCH, true, exchange.LARGE_MESSAGE_LIMIT),
+        protocol(TX_SUBMISSION, true, exchange.SMALL_MESSAGE_LIMIT),
+        protocol(KEEP_ALIVE, true, exchange.SMALL_MESSAGE_LIMIT),
+        protocol(PEER_SHARING, true, exchange.SMALL_MESSAGE_LIMIT),
+    ]
+    if duplex {
+        // Of the peer's requests only MsgReplyTxs is large: it holds whole transactions.
+        list.push(protocol(CHAIN_SYNC, false, exchange.SMALL_MESSAGE_LIMIT))
+        list.push(protocol(BLOCK_FETCH, false, exchange.SMALL_MESSAGE_LIMIT))
+        list.push(protocol(TX_SUBMISSION, false, exchange.LARGE_MESSAGE_LIMIT))
+        list.push(protocol(KEEP_ALIVE, false, exchange.SMALL_MESSAGE_LIMIT))
+        list.push(protocol(PEER_SHARING, false, exchange.SMALL_MESSAGE_LIMIT))
+    }
+    list
+}
+
+/// `ours` as in [[ingress.Protocol]].
+priv fn protocol(number: u16, ours: bool, message_limit: u64) -> ingress.Protocol {
+    ingress.Protocol { number, ours, limit: message_limit + SDU_ROOM }
 }
 
 /// Starts a connection to `address` and answers its id, or `.None` at `socket.max_conns`. Later
-/// turns connect and shake hands; the callback reports `.Opened` or `.Closed`.
-pub fn Uplink.connect(mut u: Uplink, address: std.sys.SocketAddr) -> Option<u64>
+/// turns connect and shake hands; the callback reports `.Opened` or `.Closed`. An uplink with
+/// [[Config.duplex]] offers a duplex session, unless `initiator_only`.
+pub fn Uplink.connect(mut u: Uplink, address: std.sys.SocketAddr, initiator_only: bool = false) -> Option<u64>
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
 {
     if u.core.states.len() >= u.core.config.socket.max_conns { return .None }
+    let mode: u64 = if u.core.config.duplex && !initiator_only { DUPLEX } else { INITIATOR }
     let fd: std.os.Fd = start(address)?
     let id: u64 = u.reactor.adopt(move fd)?
     let now: u64 = std.perf.now_ns()
-    u.core.add(Peer { id, address }, now)
+    u.core.add(Peer { id, address }, mode, now)
     // The proposal goes out when the connect completes. A failed connect closes the connection.
-    let proposal: [u8] = u.core.proposal.view_of()
+    let proposal: [u8] = u.core.dials[mode].proposal.view_of()
     let _ = u.reactor.send_with(id) { mut tx => ingress.segments(mut tx, now, HANDSHAKE, true, proposal) ?? () }?
     .Some(id)
 }
@@ -218,8 +283,8 @@ priv fn start(address: std.sys.SocketAddr) -> std.os.Fd from {}
 /// wakes the uplink, the task scope is cancelled, `timeout_ns` passes or a deadline is due. Then
 /// connects, reads, writes and closes, and reports to `on`. `.Some(0)` does not wait.
 ///
-/// A reply that `on` appends for a message goes out on its mini-protocol; the uplink frames it.
-/// `.Reject` closes the connection.
+/// A reply that `on` appends goes out on the mini-protocol of the message, for a `.Request` as its
+/// responder; the uplink frames it. `.Reject` closes the connection.
 pub fn Uplink.turn(
     mut u: Uplink, timeout_ns: Option<u64>, on: (Notice, mut std.bytes.Bytes) -> ingress.Verdict,
 ) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
@@ -236,36 +301,49 @@ pub fn Uplink.turn(
 }
 
 /// Frames `message` into SDUs on `protocol` (chain sync, block fetch, tx submission, or peer
-/// sharing when agreed) and queues them for later turns. With `within_ns`, also awaits the reply
-/// as [[Uplink.expect]] does. `false`, and nothing queued, unless `id` [[Uplink.admits]] the
-/// message.
+/// sharing when agreed) that this side started and queues them for later turns. With `within_ns`,
+/// also awaits the reply as [[Uplink.expect]] does. `false`, and nothing queued, unless `id`
+/// [[Uplink.admits]] the message.
 pub fn Uplink.send(mut u: Uplink, id: u64, protocol: u16, message: [u8], within_ns: Option<u64> = .None)
     -> bool needs { std.sys.Poll } fails { std.sys.IoError }
 {
     if message.is_empty() || !u.admits(id) || !u.core.runs(id, protocol) { return false }
     let now: u64 = std.perf.now_ns()
-    if !u.frame(id, protocol, message, now)? { return false }
+    if !u.frame(id, protocol, true, message, now)? { return false }
     if within_ns is .Some(_) { u.core.arm(id, protocol, within_ns, now) }
     true
 }
 
-/// Awaits a reply on `protocol` within `within_ns` from now. Each whole message of the protocol
-/// restarts that limit, so a stream or a pipeline stays open while it makes progress. `.None`
-/// ends the wait. A passed limit closes the connection with `.Timeout { protocol }`. `false`
-/// unless `id` is open and `protocol` is one that the caller runs on it.
+/// Frames `message` into SDUs as the responder of the peer's mini-protocol `protocol` (chain sync,
+/// block fetch, tx submission, keep alive, or peer sharing when agreed) on a duplex session, and
+/// queues them for later turns: for a reply that the callback of [[Uplink.turn]] did not give.
+/// `false`, and nothing queued, unless `id` [[Uplink.admits]] the message. It leaves the reply
+/// limits of this side as they are.
+pub fn Uplink.respond(mut u: Uplink, id: u64, protocol: u16, message: [u8]) -> bool
+    needs { std.sys.Poll } fails { std.sys.IoError }
+{
+    if message.is_empty() || !u.admits(id) || !u.core.serves(id, protocol) { return false }
+    u.frame(id, protocol, false, message, std.perf.now_ns())?
+}
+
+/// Awaits a reply on `protocol` within `within_ns` from now. Each whole `.Message` of the protocol
+/// restarts that limit, so a stream or a pipeline stays open while it makes progress; the peer's
+/// requests do not. `.None` ends the wait. A passed limit closes the connection with
+/// `.Timeout { protocol }`. `false` unless `id` is open and `protocol` is one that the caller runs
+/// on it.
 pub fn Uplink.expect(mut u: Uplink, id: u64, protocol: u16, within_ns: Option<u64>) -> bool {
     if !u.core.runs(id, protocol) { return false }
     u.core.arm(id, protocol, within_ns, std.perf.now_ns())
     true
 }
 
-/// Whether [[Uplink.send]] queues output for `id` now: it is open, the uplink does not end it,
-/// fewer than `out_high` bytes wait and its input is not paused.
+/// Whether [[Uplink.send]] and [[Uplink.respond]] queue output for `id` now: it is open, the uplink
+/// does not end it, fewer than `out_high` bytes wait and its input is not paused.
 pub fn Uplink.admits(u: Uplink, id: u64) -> bool {
     let .Some(i) = u.core.index.lookup(id) else { return false }
     u.core.states[i].session is .Some(_)
         && u.core.states[i].cause is .None
-        && !u.core.states[i].paused
+        && u.core.states[i].paused_since is .None
         && u.reactor.admits(id)
 }
 
@@ -302,7 +380,7 @@ pub fn Uplink.finish(mut u: Uplink, id: u64) -> bool
     if u.core.states[i].timers.keepalive == .Idle {
         let e = cbor.Encoder.new()
         exchange.KeepAlive.Request.Done.put(mut e)
-        let _ = u.frame(id, KEEP_ALIVE, e.view_of(), now)?
+        let _ = u.frame(id, KEEP_ALIVE, true, e.view_of(), now)?
     }
     if !u.reactor.finish(id, mut u.events) { return false }
     u.core.mark(id, .Local)
@@ -347,12 +425,13 @@ pub fn Uplink.shutdown(move u: Uplink, deadline_ns: u64, on: (Notice, mut std.by
     drain
 }
 
-/// Frames `message` into the output of `id`. `false` when the reactor does not admit it.
-priv fn Uplink.frame(mut u: Uplink, id: u64, protocol: u16, message: [u8], now: u64) -> bool
+/// Frames `message` into the output of `id`, `ours` as in [[ingress.Protocol]]. `false` when the
+/// reactor does not admit it.
+priv fn Uplink.frame(mut u: Uplink, id: u64, protocol: u16, ours: bool, message: [u8], now: u64) -> bool
     needs { std.sys.Poll } fails { std.sys.IoError }
 {
     // `protocol` is below 0x8000 and no chunk is empty, so framing cannot fail.
-    u.reactor.send_with(id) { mut tx => ingress.segments(mut tx, now, protocol, true, message) ?? () }?
+    u.reactor.send_with(id) { mut tx => ingress.segments(mut tx, now, protocol, ours, message) ?? () }?
 }
 
 /// Queues the KeepAlive pings that are due.
@@ -365,11 +444,12 @@ priv fn Uplink.ping(mut u: Uplink, now: u64) needs { std.sys.Poll } fails { std.
         let cookie: u16 = u.core.states[i].timers.cookie
         e.clear()
         exchange.KeepAlive.Request.Ping { cookie }.put(mut e)
-        if u.frame(id, KEEP_ALIVE, e.view_of(), now)? {
+        if u.frame(id, KEEP_ALIVE, true, e.view_of(), now)? {
             u.core.states[i].timers.keepalive = .Waiting { cookie }
             u.core.states[i].timers.cookie = (cookie.to_u32() + 1).to_u16()
             u.core.states[i].timers.ping_at = .None
             u.core.states[i].timers.sent_at = now
+            u.core.states[i].timers.pong_by = now.saturating_add(u.core.config.keepalive_limit_ns)
         } else {
             u.core.states[i].timers.ping_at = .Some(now.saturating_add(RETRY_NS))
         }
@@ -404,12 +484,12 @@ priv fn Core.overdue(c: Core, i: u64, now: u64) -> Option<Cause> {
     let state = c.states[i]
     if state.close_by is .Some(at) && at <= now { return .Some(.Local) }
     if state.blocked_since is .Some(t) && t.saturating_add(c.config.mux.stall_ns) <= now { return .Some(.Stalled) }
-    // An ending connection reads nothing more. A reply can wait in input that this turn did not
-    // read yet, for example after a long pause of the caller: judge it once a turn finds nothing
-    // more to read.
-    if state.cause is .Some(_) || state.read_turn == c.turns { return .None }
+    // An ending connection reads nothing more, and a paused one nothing until its output drains:
+    // its reply limits wait. A reply can wait in input that this turn did not read yet, for example
+    // after a long pause of the caller: judge it once a turn finds nothing more to read.
+    if state.cause is .Some(_) || state.paused_since is .Some(_) || state.read_turn == c.turns { return .None }
     let timers = state.timers
-    if timers.keepalive is .Waiting { .. } && timers.sent_at.saturating_add(c.config.keepalive_limit_ns) <= now {
+    if timers.keepalive is .Waiting { .. } && timers.pong_by <= now {
         return .Some(.Timeout { protocol: KEEP_ALIVE })
     }
     for slot in 0..4u64 {
@@ -429,9 +509,9 @@ priv fn Core.wait(c: Core, timeout_ns: Option<u64>, now: u64) -> Option<u64> {
         if state.cause is .Some(_) || state.session is .None { continue }
         let timers = state.timers
         next = sooner(next, timers.ping_at)
-        if timers.keepalive is .Waiting { .. } {
-            next = sooner(next, .Some(timers.sent_at.saturating_add(c.config.keepalive_limit_ns)))
-        }
+        // The reply limits of a paused connection wait for its output.
+        if state.paused_since is .Some(_) { continue }
+        if timers.keepalive is .Waiting { .. } { next = sooner(next, .Some(timers.pong_by)) }
         for wait in timers.waits {
             if wait is .Some(w) { next = sooner(next, .Some(w.at)) }
         }
@@ -487,9 +567,12 @@ priv fn Core.input(
     on: (Notice, mut std.bytes.Bytes) -> ingress.Verdict,
 ) -> transport.Step {
     let .Some(i) = c.index.lookup(id) else { return .Reject }
-    c.states[i].read_turn = c.turns
     let .Some(session) = c.states[i].session else { return c.answered(i, input, on) }
-    let (step, cause) = deliver(mut c.mux, mut c.states[i].timers, session, c.config.keepalive_ns, input, mut out, on)
+    let (step, cause, request) = deliver(
+        mut c.mux, mut c.states[i].timers, session, c.config.keepalive_ns, input, mut out, on,
+    )
+    // Input that only held a request of the peer cannot hold a reply to this side.
+    if !request { c.states[i].read_turn = c.turns }
     if cause is .Some(reason) { c.mark(id, reason) }
     step
 }
@@ -510,7 +593,7 @@ priv fn Core.answered(
         return .Reject
     }
     let end: u64 = wire.PREFIX + header.length
-    let .Some((version, data)) = accepted(c.offer, input[wire.PREFIX..end]) else {
+    let .Some((version, data)) = accepted(c.dials[c.states[i].dial].offer, input[wire.PREFIX..end]) else {
         c.mark(id, .Declined)
         return .Reject
     }
@@ -541,7 +624,8 @@ priv fn accepted(offer: handshake.Offer, reply: [u8]) -> Option<(u16, handshake.
 }
 
 /// The `on_input` handler of an open connection. Separate parameters: the callback of the mux
-/// changes `timers` while the mux is in use.
+/// changes `timers` while the mux is in use. The last value of the result: the input held a request
+/// of the peer.
 priv fn deliver(
     mut mux: ingress.Ingress,
     mut timers: Timers,
@@ -550,27 +634,32 @@ priv fn deliver(
     input: [u8],
     mut out: std.bytes.Bytes,
     on: (Notice, mut std.bytes.Bytes) -> ingress.Verdict,
-) -> (transport.Step, Option<Cause>) {
+) -> (transport.Step, Option<Cause>, bool) {
     let cause: Option<Cause> = .None
+    let request: bool = false
     let now: u64 = std.perf.now_ns()
     let step: transport.Step = mux.input(session.peer.id, input, mut out, now) { message, mut reply =>
         let number: u16 = message.protocol
-        if number == KEEP_ALIVE {
+        // A peer that agreed to an initiator-only session starts no mini-protocol on it.
+        if !message.ours && session.data.initiator_only || number == PEER_SHARING && !session.data.peer_sharing {
+            cause = .Some(.Fault(.Disabled { protocol: number, ours: message.ours }))
+            .Reject
+        } else if !message.ours {
+            request = true
+            on(.Request { session, protocol: number, bytes: message.bytes }, mut reply)
+        } else if number == KEEP_ALIVE {
             if timers.pong(message.bytes, now, interval) {
                 .Continue
             } else {
                 cause = .Some(.KeepAlive)
                 .Reject
             }
-        } else if number == PEER_SHARING && !session.data.peer_sharing {
-            cause = .Some(.Fault(.Disabled { protocol: number, ours: true }))
-            .Reject
         } else {
             timers.restart(number, now)
             on(.Message { session, protocol: number, bytes: message.bytes }, mut reply)
         }
     }
-    (step, cause)
+    (step, cause, request)
 }
 
 /// Takes a KeepAlive response. `false` when it does not answer the waiting ping.
@@ -590,6 +679,16 @@ priv fn Timers.restart(mut t: Timers, number: u16, now: u64) {
     }
 }
 
+/// Moves the limits of what waits by `ns`, the time in which no reply could be read.
+priv fn Timers.hold(mut t: Timers, ns: u64) {
+    t.pong_by = t.pong_by.saturating_add(ns)
+    for slot in 0..4u64 {
+        if t.waits[slot] is .Some(wait) {
+            t.waits[slot] = .Some(Wait { within: wait.within, at: wait.at.saturating_add(ns) })
+        }
+    }
+}
+
 priv fn wait_slot(number: u16) -> Option<u64> {
     if number == CHAIN_SYNC { return .Some(0) }
     if number == BLOCK_FETCH { return .Some(1) }
@@ -602,12 +701,13 @@ priv fn wait_protocol(slot: u64) -> u16 {
     [CHAIN_SYNC, BLOCK_FETCH, TX_SUBMISSION, PEER_SHARING][slot]
 }
 
-priv fn Core.add(mut c: Core, peer: Peer, now: u64) {
+priv fn Core.add(mut c: Core, peer: Peer, mode: u64, now: u64) {
     // The reactor never reuses an id, so the mux does not know it yet.
-    let _ = c.mux.open(peer.id, 0, now)
+    let _ = c.mux.open(peer.id, mode, now)
     c.index.insert(peer.id, c.states.len())
     c.states.push(State {
         peer,
+        dial: mode,
         session: .None,
         cause: .None,
         timers: Timers {
@@ -615,13 +715,14 @@ priv fn Core.add(mut c: Core, peer: Peer, now: u64) {
             cookie: (peer.id & 0xffff).to_u16(),
             ping_at: .None,
             sent_at: 0,
+            pong_by: 0,
             rtt: .None,
             waits: [.None; 4],
         },
         read_turn: 0,
         close_by: .None,
         blocked_since: .None,
-        paused: false,
+        paused_since: .None,
     })
 }
 
@@ -631,6 +732,13 @@ priv fn Core.runs(c: Core, id: u64, number: u16) -> bool {
     let .Some(session) = c.states[i].session else { return false }
     number == CHAIN_SYNC || number == BLOCK_FETCH || number == TX_SUBMISSION
         || number == PEER_SHARING && session.data.peer_sharing
+}
+
+/// Whether the caller may answer the peer's `number` on the open connection `id`.
+priv fn Core.serves(c: Core, id: u64, number: u16) -> bool {
+    let .Some(i) = c.index.lookup(id) else { return false }
+    let .Some(session) = c.states[i].session else { return false }
+    !session.data.initiator_only && (number == KEEP_ALIVE || c.runs(id, number))
 }
 
 priv fn Core.arm(mut c: Core, id: u64, number: u16, within_ns: Option<u64>, now: u64) {
@@ -677,9 +785,14 @@ priv fn Core.mark(mut c: Core, id: u64, cause: Cause) {
 }
 
 priv fn Core.pause(mut c: Core, id: u64, paused: bool, event: transport.Event) {
+    let now: u64 = std.perf.now_ns()
     // The mux starts or stops its stall clock.
-    let _ = c.mux.event(event, std.perf.now_ns())
-    if c.index.lookup(id) is .Some(i) {
-        c.states[i].paused = paused
+    let _ = c.mux.event(event, now)
+    let .Some(i) = c.index.lookup(id) else { return }
+    if paused {
+        c.states[i].paused_since = .Some(now)
+    } else if c.states[i].paused_since is .Some(since) {
+        c.states[i].timers.hold(now.saturating_sub(since))
+        c.states[i].paused_since = .None
     }
 }

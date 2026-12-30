@@ -9,6 +9,14 @@ priv const MS: u64 = 1_000_000
 priv fn tx_done() -> Vec<u8> { b"\x81\x04" }
 /// A message that makes the recording callback answer `.Reject`.
 priv fn poison() -> Vec<u8> { b"\x81\x09" }
+/// MsgProposeVersions of 14 and 15 for `MAGIC` without peer sharing, initiator-only or duplex.
+priv fn proposal(initiator_only: bool) -> Vec<u8> {
+    if initiator_only {
+        b"\x82\x00\xa2\x0e\x84\x1a\x2d\x96\x4a\x09\xf5\x00\xf4\x0f\x84\x1a\x2d\x96\x4a\x09\xf5\x00\xf4"
+    } else {
+        b"\x82\x00\xa2\x0e\x84\x1a\x2d\x96\x4a\x09\xf4\x00\xf4\x0f\x84\x1a\x2d\x96\x4a\x09\xf4\x00\xf4"
+    }
+}
 
 priv struct Sdu {
     conn: u64,
@@ -26,6 +34,8 @@ priv linear struct Fake {
     handled: u64,
     magic: u32,
     sharing: handshake.Sharing,
+    /// The mode that the answers to proposals allow: `true` declines duplex.
+    initiator_only: bool,
     /// Proposals wait for [[Fake.shake]] while this is set.
     hold: bool,
     /// Pings get their response while this is set.
@@ -39,7 +49,7 @@ priv fn Fake.open() -> Fake needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fail
     let port = reactor.listen_tcp(std.sys.SocketAddr.localhost(0))?
     Fake {
         reactor, port, events: [], accepted: [], got: [], handled: 0,
-        magic: MAGIC, sharing: .Disabled, hold: false, pong: true,
+        magic: MAGIC, sharing: .Disabled, initiator_only: false, hold: false, pong: true,
     }
 }
 
@@ -98,7 +108,7 @@ priv fn collect(mut reactor: transport.Reactor, mut events: Vec<transport.Event>
 priv fn Fake.shake(mut fake: Fake, i: u64, after: [u8] = [])
     needs { std.sys.Poll } fails { std.sys.IoError, cbor.Error, handshake.Error }
 {
-    let offer = handshake.Offer.peer([14, 15], fake.magic, false, fake.sharing)?
+    let offer = handshake.Offer.peer([14, 15], fake.magic, fake.initiator_only, fake.sharing)?
     let response = offer.respond(fake.got[i].payload)?
     let conn: u64 = fake.got[i].conn
     let bytes = sdu(0, true, response.message.view_of())?
@@ -109,6 +119,12 @@ priv fn Fake.shake(mut fake: Fake, i: u64, after: [u8] = [])
 /// Sends `payload` as one SDU of a responder.
 priv fn Fake.send(mut fake: Fake, conn: u64, protocol: u16, payload: [u8]) needs { std.sys.Poll } fails { std.sys.IoError, cbor.Error } {
     let bytes = sdu(protocol, true, payload)?
+    assert fake.reactor.send(conn, bytes.view_of())?
+}
+
+/// Sends `payload` as one SDU of an initiator: the peer's own mini-protocols.
+priv fn Fake.ask(mut fake: Fake, conn: u64, protocol: u16, payload: [u8]) needs { std.sys.Poll } fails { std.sys.IoError, cbor.Error } {
+    let bytes = sdu(protocol, false, payload)?
     assert fake.reactor.send(conn, bytes.view_of())?
 }
 
@@ -131,6 +147,7 @@ priv fn received(got: Vec<Sdu>, conn: u64, protocol: u16) -> Vec<Vec<u8>> {
 priv enum Note {
     Opened { id: u64, version: u16, sharing: bool },
     Message { id: u64, protocol: u16, bytes: Vec<u8> },
+    Request { id: u64, protocol: u16, bytes: Vec<u8> },
     Closed { id: u64, opened: bool, cause: Cause },
 }
 
@@ -141,6 +158,16 @@ priv fn record(notice: Notice, mut reply: std.bytes.Bytes, mut notes: Vec<Note>)
             notes.push(.Message { id: session.peer.id, protocol, bytes: bytes.to_vec() })
             if bytes == poison().view_of() { return .Reject }
             if protocol == TX_SUBMISSION { reply.push_bytes(tx_done()) }
+        },
+        .Request { session, protocol, bytes } => {
+            notes.push(.Request { id: session.peer.id, protocol, bytes: bytes.to_vec() })
+            if bytes == poison().view_of() { return .Reject }
+            // As a responder does at once: a ping gets its response.
+            if protocol == KEEP_ALIVE && (try exchange.KeepAlive.Request.decode(bytes)) is .Ok(.Ping { cookie }) {
+                let e = cbor.Encoder.new()
+                exchange.KeepAlive.Reply.Response { cookie }.put(mut e)
+                reply.push_bytes(e.view_of())
+            }
         },
         .Closed { peer, opened, cause } => notes.push(.Closed { id: peer.id, opened, cause }),
     }
@@ -200,6 +227,14 @@ priv fn messages(notes: Vec<Note>, id: u64, protocol: u16) -> Vec<Vec<u8>> {
     found
 }
 
+priv fn requests(notes: Vec<Note>, id: u64, protocol: u16) -> Vec<Vec<u8>> {
+    let found: Vec<Vec<u8>> = []
+    for note in notes {
+        if note is .Request { id: of, protocol: on, bytes } && of == id && on == protocol { found.push(bytes.clone()) }
+    }
+    found
+}
+
 /// Turns both sides until `u` closes `id`, and answers whether it was open and why.
 priv fn closing(mut fake: Fake, mut u: Uplink, mut notes: Vec<Note>, id: u64) -> (bool, Cause)
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, cbor.Error, handshake.Error }
@@ -214,11 +249,11 @@ priv fn closing(mut fake: Fake, mut u: Uplink, mut notes: Vec<Note>, id: u64) ->
 
 /// Connects to `fake`, turns until the handshake is done, and answers the uplink's and the
 /// fake's ids of the connection.
-priv fn connect(mut fake: Fake, mut u: Uplink, mut notes: Vec<Note>) -> (u64, u64)
+priv fn connect(mut fake: Fake, mut u: Uplink, mut notes: Vec<Note>, initiator_only: bool = false) -> (u64, u64)
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, cbor.Error, handshake.Error }
 {
     let before: u64 = fake.accepted.len()
-    let .Some(id) = u.connect(fake.address())? else { fail std.sys.io_of(0, "uplink full") }
+    let .Some(id) = u.connect(fake.address(), initiator_only)? else { fail std.sys.io_of(0, "uplink full") }
     let deadline: u64 = std.perf.now_ns() + 10_000 * MS
     while !opened(notes, id) {
         assert std.perf.now_ns() < deadline
@@ -622,5 +657,227 @@ test "a peer close, drop_conn, finish and shutdown close each connection once" {
         let drain = u.shutdown(1_000 * MS) { notice, mut reply => record(notice, mut reply, mut notes) }
         assert drain.forced == 0 && drain.cleanup_failures == 0
         assert cause_of(notes, left) == .Some((true, .Socket(.Shutdown)))
+    }
+}
+
+/// The payloads that `conn` sent on `protocol` as initiator or responder, joined.
+priv fn sent(got: Vec<Sdu>, conn: u64, protocol: u16, responder: bool) -> Vec<u8> {
+    let joined: Vec<u8> = []
+    for s in got {
+        if s.conn == conn && s.protocol == protocol && s.responder == responder { joined.append_copy(s.payload) }
+    }
+    joined
+}
+
+@timeout(ms: 30000)
+test "each dial offers its mode, and only an agreed duplex session takes the peer's requests" {
+    provide { std.sys.Host } {
+        let fake = Fake.open()?
+        defer fake.close()
+        let u = Uplink.open(Config { magic: MAGIC, duplex: true })?
+        defer quiet(move u)
+        let notes: Vec<Note> = []
+        let (duplex, duplex_conn) = connect(mut fake, mut u, mut notes)?
+        let (client, client_conn) = connect(mut fake, mut u, mut notes, true)?
+        fake.initiator_only = true
+        let (declined, declined_conn) = connect(mut fake, mut u, mut notes)?
+        assert received(fake.got, duplex_conn, 0)[0] == proposal(false)
+        assert received(fake.got, client_conn, 0)[0] == proposal(true)
+        assert received(fake.got, declined_conn, 0)[0] == proposal(false)
+        assert u.session(duplex) is .Some(s) && !s.data.initiator_only && !s.data.peer_sharing
+        assert u.session(client) is .Some(s) && s.data.initiator_only
+        assert u.session(declined) is .Some(s) && s.data.initiator_only
+        assert !u.respond(client, CHAIN_SYNC, b"\x81\x01")? && !u.respond(declined, KEEP_ALIVE, b"\x82\x01\x00")?
+        // Neither the handshake nor PeerSharing, which was not agreed, has a responder here.
+        assert !u.respond(duplex, 0, b"\x81\x00")? && !u.respond(duplex, PEER_SHARING, b"\x82\x01\x80")?
+        assert !u.respond(duplex, CHAIN_SYNC, [])? && !u.respond(duplex + 1_000, CHAIN_SYNC, b"\x81\x01")?
+
+        fake.ask(client_conn, CHAIN_SYNC, b"\x81\x00")?
+        let (_, cause) = closing(mut fake, mut u, mut notes, client)?
+        assert cause == .Fault(.Disabled { protocol: CHAIN_SYNC, ours: false })
+        fake.ask(declined_conn, KEEP_ALIVE, b"\x82\x00\x07")?
+        let (_, cause) = closing(mut fake, mut u, mut notes, declined)?
+        assert cause == .Fault(.Disabled { protocol: KEEP_ALIVE, ours: false })
+        fake.ask(duplex_conn, PEER_SHARING, b"\x82\x00\x05")?
+        let (_, cause) = closing(mut fake, mut u, mut notes, duplex)?
+        assert cause == .Fault(.Disabled { protocol: PEER_SHARING, ours: false })
+        for note in notes { assert !(note is .Request { .. }) }
+
+        // Without `duplex` no dial offers it.
+        let plain = Uplink.open(config())?
+        defer quiet(move plain)
+        let of_plain: Vec<Note> = []
+        let (_, plain_conn) = connect(mut fake, mut plain, mut of_plain)?
+        assert received(fake.got, plain_conn, 0)[0] == proposal(true)
+    }
+}
+
+@timeout(ms: 30000)
+test "both directions at once: split, interleaved and large messages arrive as their own kind" {
+    provide { std.sys.Host } {
+        let fake = Fake.open()?
+        defer fake.close()
+        fake.sharing = .Enabled
+        let u = Uplink.open(Config { magic: MAGIC, duplex: true, sharing: true })?
+        defer quiet(move u)
+        let notes: Vec<Note> = []
+        let (id, conn) = connect(mut fake, mut u, mut notes)?
+        assert u.send(id, CHAIN_SYNC, b"\x81\x00", .Some(10_000 * MS))?
+        assert u.send(id, BLOCK_FETCH, b"\x81\x00", .Some(10_000 * MS))?
+
+        // A block and the peer's transaction reply at once: more than the default 4 MiB budget.
+        let block: Vec<u8> = long_message(2_400_000, 3)
+        let txs: Vec<u8> = long_message(2_400_000, 4)
+        let sync_reply: Vec<u8> = long_message(900, 5)
+        let sync_request: Vec<u8> = long_message(800, 6)
+        let stream = std.bytes.Bytes.new()
+        wire.frame(mut stream, 0, CHAIN_SYNC, true, sync_reply[..400])?
+        wire.frame(mut stream, 0, CHAIN_SYNC, false, sync_request[..300])?
+        let at: u64 = 0
+        while at < block.len() || at < txs.len() {
+            let end: u64 = at + 65_535
+            if at < block.len() { wire.frame(mut stream, 0, BLOCK_FETCH, true, block[at..std.num.min(end, block.len())])? }
+            if at < txs.len() { wire.frame(mut stream, 0, TX_SUBMISSION, false, txs[at..std.num.min(end, txs.len())])? }
+            at = end
+        }
+        wire.frame(mut stream, 0, KEEP_ALIVE, false, b"\x82\x00\x19\x12\x34")?
+        wire.frame(mut stream, 0, CHAIN_SYNC, true, sync_reply[400..])?
+        wire.frame(mut stream, 0, PEER_SHARING, false, b"\x82\x00\x05")?
+        wire.frame(mut stream, 0, CHAIN_SYNC, false, sync_request[300..])?
+
+        // The first ping's response goes out whole before the chunks; the next is 10 s later.
+        while u.rtt(id) is .None { step(mut fake, mut u, mut notes)? }
+        // Splits prefixes and payloads at changing places.
+        let sent_to: u64 = 0
+        let size: u64 = 1
+        let deadline: u64 = std.perf.now_ns() + 20_000 * MS
+        while requests(notes, id, CHAIN_SYNC).is_empty() {
+            assert std.perf.now_ns() < deadline && cause_of(notes, id) is .None
+            let end: u64 = std.num.min(sent_to + size, stream.len())
+            if sent_to < end && fake.reactor.send(conn, stream.view_of()[sent_to..end])? {
+                sent_to = end
+                size = (size * 7) % 100_003 + 1
+            }
+            step(mut fake, mut u, mut notes)?
+        }
+        assert messages(notes, id, BLOCK_FETCH).len() == 1 && messages(notes, id, BLOCK_FETCH)[0] == block
+        assert requests(notes, id, TX_SUBMISSION).len() == 1 && requests(notes, id, TX_SUBMISSION)[0] == txs
+        assert messages(notes, id, CHAIN_SYNC).len() == 1 && messages(notes, id, CHAIN_SYNC)[0] == sync_reply
+        assert requests(notes, id, CHAIN_SYNC).len() == 1 && requests(notes, id, CHAIN_SYNC)[0] == sync_request
+        assert requests(notes, id, KEEP_ALIVE).len() == 1 && requests(notes, id, PEER_SHARING).len() == 1
+        assert messages(notes, id, TX_SUBMISSION).is_empty() && messages(notes, id, PEER_SHARING).is_empty()
+
+        // Later responses go out as the responder's, next to this side's own messages.
+        let served: Vec<u8> = long_message(300_000, 7)
+        assert u.respond(id, BLOCK_FETCH, served)?
+        while sent(fake.got, conn, BLOCK_FETCH, true).len() < served.len() { step(mut fake, mut u, mut notes)? }
+        assert u.respond(id, CHAIN_SYNC, b"\x81\x01")? && u.respond(id, TX_SUBMISSION, b"\x82\x02\x80")?
+        assert u.respond(id, PEER_SHARING, b"\x82\x01\x80")? && u.send(id, CHAIN_SYNC, b"\x81\x00")?
+        while sent(fake.got, conn, PEER_SHARING, true).is_empty() || sent(fake.got, conn, CHAIN_SYNC, false).len() < 4 {
+            assert std.perf.now_ns() < deadline
+            step(mut fake, mut u, mut notes)?
+        }
+        assert sent(fake.got, conn, BLOCK_FETCH, true) == served
+        assert sent(fake.got, conn, BLOCK_FETCH, false).view_of() == b"\x81\x00"
+        assert sent(fake.got, conn, CHAIN_SYNC, false).view_of() == b"\x81\x00\x81\x00"
+        assert sent(fake.got, conn, CHAIN_SYNC, true).view_of() == b"\x81\x01"
+        assert sent(fake.got, conn, TX_SUBMISSION, true).view_of() == b"\x82\x02\x80"
+        // The callback's answer to the peer's ping, as the responder's.
+        assert sent(fake.got, conn, KEEP_ALIVE, true).view_of() == b"\x82\x01\x19\x12\x34"
+        assert sent(fake.got, conn, PEER_SHARING, false).is_empty() && u.session(id) is .Some(_)
+    }
+}
+
+@timeout(ms: 30000)
+test "the peer's requests neither restart nor put off the limits of this side" {
+    provide { std.sys.Host } {
+        let fake = Fake.open()?
+        defer fake.close()
+        let u = Uplink.open(Config { magic: MAGIC, duplex: true })?
+        defer quiet(move u)
+        let notes: Vec<Note> = []
+        let (id, conn) = connect(mut fake, mut u, mut notes)?
+        assert u.send(id, CHAIN_SYNC, b"\x81\x00", .Some(200 * MS))?
+        let started: u64 = std.perf.now_ns()
+        // Each turn of the uplink reads a request, also one of the protocol that this side awaits.
+        while cause_of(notes, id) is .None {
+            assert std.perf.now_ns() - started < 5_000 * MS
+            fake.ask(conn, CHAIN_SYNC, b"\x81\x00")?
+            step(mut fake, mut u, mut notes)?
+        }
+        assert cause_of(notes, id) == .Some((true, .Timeout { protocol: CHAIN_SYNC }))
+        let took: u64 = std.perf.now_ns() - started
+        assert took >= 200 * MS && took < 2_000 * MS && requests(notes, id, CHAIN_SYNC).len() > 10
+    }
+}
+
+@timeout(ms: 30000)
+test "responses that fill the output pause reading, and the reply limits wait for it" {
+    provide { std.sys.Host } {
+        let fake = Fake.open()?
+        defer fake.close()
+        let u = Uplink.open(Config { magic: MAGIC, duplex: true, mux: ingress.Limits { stall_ns: 5_000 * MS } })?
+        defer quiet(move u)
+        let notes: Vec<Note> = []
+        let (id, conn) = connect(mut fake, mut u, mut notes)?
+        assert u.send(id, CHAIN_SYNC, b"\x81\x00", .Some(300 * MS))?
+        while sent(fake.got, conn, CHAIN_SYNC, false).is_empty() { step(mut fake, mut u, mut notes)? }
+        // The reply is on its way before the response is queued, and waits unread.
+        fake.send(conn, CHAIN_SYNC, b"\x81\x01")?
+        fake.turn()?
+        // More than the kernel buffers take while the peer reads nothing.
+        let big: Vec<u8> = long_message(16_000_000, 6)
+        assert u.respond(id, BLOCK_FETCH, big)? && !u.admits(id) && !u.respond(id, BLOCK_FETCH, big)?
+        let held: u64 = std.perf.now_ns() + 600 * MS
+        while std.perf.now_ns() < held { turn(mut u, mut notes)? }
+        assert cause_of(notes, id) is .None && messages(notes, id, CHAIN_SYNC).is_empty()
+        // The peer reads again: the reply arrives in time, and its limit runs on.
+        let deadline: u64 = std.perf.now_ns() + 10_000 * MS
+        while messages(notes, id, CHAIN_SYNC).is_empty() {
+            assert cause_of(notes, id) is .None && std.perf.now_ns() < deadline
+            step(mut fake, mut u, mut notes)?
+        }
+        let (was_open, cause) = closing(mut fake, mut u, mut notes, id)?
+        assert was_open && cause == .Timeout { protocol: CHAIN_SYNC }
+        while sent(fake.got, conn, BLOCK_FETCH, true).len() < big.len() {
+            assert std.perf.now_ns() < deadline
+            fake.turn()?
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a duplex session that ends mid request, refuses one or stalls on one closes once" {
+    provide { std.sys.Host } {
+        let fake = Fake.open()?
+        defer fake.close()
+        let u = Uplink.open(Config { magic: MAGIC, duplex: true, mux: ingress.Limits { stall_ns: 400 * MS } })?
+        errdefer quiet(move u)
+        let notes: Vec<Note> = []
+        let (left, left_conn) = connect(mut fake, mut u, mut notes)?
+        let (refused, refused_conn) = connect(mut fake, mut u, mut notes)?
+        let (stalled, stalled_conn) = connect(mut fake, mut u, mut notes)?
+        let (kept, _) = connect(mut fake, mut u, mut notes)?
+
+        // Half of a transaction reply, then the peer closes.
+        fake.ask(left_conn, TX_SUBMISSION, long_message(100, 5)[..40])?
+        let ignored: Vec<transport.Event> = []
+        assert fake.reactor.finish(left_conn, mut ignored)
+        let (was_open, cause) = closing(mut fake, mut u, mut notes, left)?
+        assert was_open && (cause == .Socket(.Eof) || cause == .Socket(.Failed))
+        assert !u.admits(left) && !u.respond(left, TX_SUBMISSION, b"\x81\x04")?
+
+        fake.ask(refused_conn, CHAIN_SYNC, poison())?
+        let (_, cause) = closing(mut fake, mut u, mut notes, refused)?
+        assert cause == .Fault(.Caller { protocol: CHAIN_SYNC })
+
+        fake.ask(stalled_conn, TX_SUBMISSION, long_message(100, 5)[..40])?
+        let started: u64 = std.perf.now_ns()
+        let (_, cause) = closing(mut fake, mut u, mut notes, stalled)?
+        assert cause == .Stalled && std.perf.now_ns() - started >= 300 * MS
+        for id in [left, stalled] { assert requests(notes, id, TX_SUBMISSION).is_empty() }
+
+        let drain = u.shutdown(1_000 * MS) { notice, mut reply => record(notice, mut reply, mut notes) }
+        assert drain.forced == 0 && cause_of(notes, kept) == .Some((true, .Socket(.Shutdown)))
     }
 }

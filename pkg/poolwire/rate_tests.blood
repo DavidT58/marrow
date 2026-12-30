@@ -1,0 +1,154 @@
+// The limit on a peer's offers, with the clock of the test, as Dingo 0.103.3 keeps it.
+namespace poolwire
+
+priv const MS: u64 = 1_000_000
+
+priv fn reply_bytes(reply: txwire.Reply) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    reply.put(mut e)
+    e.finish()
+}
+
+// MsgReplyTxIds of `count` ids that no pool has, each announced with `size` bytes.
+priv fn offer(first: u64, count: u64, size: u32 = 100) -> Vec<u8> {
+    let ids: Vec<txwire.Announced> = []
+    for n in first..first + count {
+        let hash: [u8; 32] = [n.to_u8(); 32]
+        ids.push(txwire.Announced { id: txwire.TxId { era: .Conway, kind: 0, hash }, size })
+    }
+    reply_bytes(.TxIds { ids })
+}
+
+// MsgReplyTxIds that names the golden transaction `count` times.
+priv fn golden_offer(count: u64) -> Vec<u8>
+    needs { headers.Native } fails { cbor.Error, headers.NativeFault, std.Malformed }
+{
+    let bytes = unhex(GOLDEN_TX)?
+    let .Some(id) = txwire.Tx.parse(bytes.view_of())?.id()? else { assert false; return [] }
+    let ids: Vec<txwire.Announced> = []
+    for _ in 0..count { ids.push(txwire.Announced { id, size: 19 }) }
+    reply_bytes(.TxIds { ids })
+}
+
+// The requests of the session at `now_ns`, or `-`.
+priv fn asks(mut session: Inbound, intake: Intake, pool: mempool.Pool, now_ns: u64) -> str fails { cbor.Error } {
+    let out = cbor.Encoder.new()
+    let wrote = session.poll_at(pool, intake, now_ns, mut out)
+    assert wrote == !out.is_empty()
+    if !wrote { return "-" }
+    let said: Vec<str> = []
+    for message in messages(out.view_of())? {
+        said.push(match txwire.Request.decode(message.view_of())? {
+            .TxIds { req, .. } => "ids $req",
+            .Txs { ids } => "txs ${ids.len()}",
+        })
+    }
+    std.text.join(said, " + ")
+}
+
+// The peer sends `message`; what the session asks for then.
+priv fn hears(mut session: Inbound, mut intake: Intake, pool: mempool.Pool, message: Vec<u8>, now_ns: u64) -> str
+    needs { headers.Native } fails { cbor.Error, txwire.Error, headers.NativeFault }
+{
+    session.receive(mut intake, message.view_of())?
+    asks(mut session, intake, pool, now_ns)?
+}
+
+test "a burst of twice the rate passes, and a refused offer is tried again as Dingo does" {
+    provide { headers.Native } {
+        let pool = new_pool(WIDE)
+        let intake = Intake.new()
+        let session = Inbound.limited(1, 5)
+        let t = 1_000 * MS
+        assert hears(mut session, mut intake, pool, unhex("8106")?, t)? == "ids 10"
+        assert hears(mut session, mut intake, pool, offer(0, 10), t)? == "txs 10"
+        // The peer sends none of them; they are acknowledged.
+        assert hears(mut session, mut intake, pool, unhex("82039fff")?, t)? == "ids 10"
+        assert hears(mut session, mut intake, pool, offer(10, 10), t)? == "-"
+        assert session.resumes_at() == .Some(t + 150 * MS)
+        // A call before the time neither pays nor moves it.
+        assert asks(mut session, intake, pool, t + 149 * MS)? == "-"
+        assert !session.resume(t + 149 * MS) && session.resumes_at() == .Some(t + 150 * MS)
+        // 150, 300, 600 and 1200 ms: the bucket holds 0.75, 2.25 and 5.25 of the 10 tokens.
+        for (now, next) in [(150u64, 450u64), (450, 1_050), (1_050, 2_250)] {
+            assert !session.resume(t + now * MS)
+            assert session.resumes_at() == .Some(t + next * MS)
+        }
+        assert session.resume(t + 2_250 * MS) && session.resumes_at() is .None
+        assert asks(mut session, intake, pool, t + 2_250 * MS)? == "txs 10"
+    }
+}
+
+test "the bucket holds no more than twice the rate, and without a limit there is none" {
+    provide { headers.Native } {
+        let pool = new_pool(WIDE)
+        let intake = Intake.new()
+        // Dingo's default rate after an idle hour: 200 ids at once, then 100 per second.
+        let session = Inbound.limited(1, 100)
+        let free = Inbound.new(2)
+        let hour = 3_600_000 * MS
+        assert hears(mut session, mut intake, pool, unhex("8106")?, hour)? == "ids 10"
+        assert hears(mut free, mut intake, pool, unhex("8106")?, hour)? == "ids 10"
+        for _ in 0..20u64 {
+            assert hears(mut session, mut intake, pool, offer(0, 10), hour)? == "txs 10"
+            assert hears(mut session, mut intake, pool, unhex("82039fff")?, hour)? == "ids 10"
+        }
+        assert hears(mut session, mut intake, pool, offer(0, 10), hour)? == "-"
+        assert session.resume(hour + 150 * MS)
+        for _ in 0..21u64 {
+            assert hears(mut free, mut intake, pool, offer(0, 10), hour)? == "txs 10"
+            assert hears(mut free, mut intake, pool, unhex("82039fff")?, hour)? == "ids 10"
+        }
+        assert free.resumes_at() is .None
+    }
+}
+
+test "a request asks for no more ids than the burst, and a known id costs as much as a new one" {
+    provide { headers.Native } {
+        let pool = new_pool(WIDE)
+        let intake = Intake.new()
+        for (rate, first) in [(1u64, "ids 2"), (4, "ids 8"), (5, "ids 10"), (0, "ids 10")] {
+            let session = Inbound.limited(1, rate)
+            assert hears(mut session, mut intake, pool, unhex("8106")?, 0)? == first
+        }
+        submit_local(mut intake, mut pool, ledger()?, GOLDEN_TX)?
+        let session = Inbound.limited(2, 1)
+        assert hears(mut session, mut intake, pool, unhex("8106")?, 0)? == "ids 2"
+        // Nothing to fetch, but the two ids are paid for.
+        assert hears(mut session, mut intake, pool, golden_offer(2)?, 0)? == "ids 2"
+        assert hears(mut session, mut intake, pool, golden_offer(1)?, 0)? == "-"
+        assert session.resumes_at() == .Some(150 * MS)
+    }
+}
+
+test "a limited session has one id request at a time, so that only one offer can wait" {
+    provide { headers.Native } {
+        let pool = new_pool(WIDE)
+        let intake = Intake.new()
+        // The two transactions together exceed the bytes in flight, so they are fetched in turn.
+        let limited = Inbound.limited(1, 1)
+        let free = Inbound.new(2)
+        assert hears(mut limited, mut intake, pool, unhex("8106")?, 0)? == "ids 2"
+        assert hears(mut limited, mut intake, pool, offer(0, 2, 250_000), 0)? == "txs 1 + ids 2"
+        assert hears(mut limited, mut intake, pool, unhex("82039fff")?, 0)? == "txs 1"
+        assert hears(mut free, mut intake, pool, unhex("8106")?, 0)? == "ids 10"
+        assert hears(mut free, mut intake, pool, offer(0, 2, 250_000), 0)? == "txs 1 + ids 8"
+        assert hears(mut free, mut intake, pool, unhex("82039fff")?, 0)? == "txs 1 + ids 1"
+    }
+}
+
+test "a session that the peer starts again keeps the bucket" {
+    provide { headers.Native } {
+        let pool = new_pool(WIDE)
+        let intake = Intake.new()
+        let session = Inbound.limited(1, 5)
+        assert hears(mut session, mut intake, pool, unhex("8106")?, 0)? == "ids 10"
+        assert hears(mut session, mut intake, pool, offer(0, 10), 0)? == "txs 10"
+        assert hears(mut session, mut intake, pool, unhex("82039fff")?, 0)? == "ids 10"
+        assert hears(mut session, mut intake, pool, unhex("8104")?, 0)? == "-" && session.is_done()
+        session.restart(mut intake)
+        assert hears(mut session, mut intake, pool, unhex("8106")?, 0)? == "ids 10"
+        assert hears(mut session, mut intake, pool, offer(10, 1), 0)? == "-"
+        assert session.resumes_at() == .Some(150 * MS)
+    }
+}

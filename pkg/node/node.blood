@@ -2,6 +2,8 @@ namespace node
 
 pub struct Error { pub reason: str }
 
+priv const OUTGOING_SLOTS: u64 = 256
+
 /// One owner publishes the selected branch. Peers and clients have their own
 /// bounded queues. Neither healthy nor slow sessions own the ledger writer.
 priv struct Node {
@@ -36,11 +38,20 @@ priv fn timeout(now: u64, deadline: Option<u64>, maximum: u64) -> u64 {
     if deadline is .Some(at) { std.num.min(maximum, at.saturating_sub(now)) } else { maximum }
 }
 
+priv fn incoming(mut front: serve.Server, mut inbound: hub.Hub, mut links: uplink.Uplink, mut db: store.Store,
+    mut pool: mempool.Pool, time: eras.Timeline, network: discovery.Manager)
+    needs { headers.Native, store.Native, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Error, std.sys.IoError } {
+    front.turn(mut inbound, mut links, mut db, mut pool, time, 0, |ip| network.local_host(ip)) catch {
+        serve.Error { reason } => fail Error { reason },
+        _ => ?,
+    }
+}
+
 priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut inbound: hub.Hub,
     mut links: uplink.Uplink, mut dns: resolver.Resolver, mut metrics: monitor.Server, source: str, dialect: topology.Dialect,
     launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16])
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio,
-        store.Native, headers.Native, plutus.Native, lifecycle.Native, std.tasks.Tasks }
+        store.Native, headers.Native, plutus.Native, std.os.Libc, lifecycle.Native, std.tasks.Tasks }
     fails { Error, std.sys.IoError, headers.NativeFault } {
     let wait_ms: u64 = 0
     loop {
@@ -60,7 +71,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
         }
         connect(mut n, mut dns, mut links, now)?
         let delay = timeout(now.mono_ms, n.network.wakeup(), wait_ms)
-        links.turn(.Some(delay * 1_000_000)) { event, mut reply => notice(mut n, event, mut reply) }?
+        links.turn(.Some(delay * 1_000_000)) { event, mut reply => notice(mut n, mut db, event, mut reply) }?
         if n.failure.take() is .Some(reason) { fail Error { reason } }
         let stamp = clock()
         let step = n.sync.step(stamp, n.ledger, n.history) catch {
@@ -81,10 +92,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
         if move step.trial is .Some(trial) { choose(mut n, mut links, mut db, move trial)? }
         let after = clock()
         n.network.chain(after.mono_ms, n.sync.timeline().tip(), young(n, after), n.bulk)
-        n.front.turn(mut inbound, mut db, mut n.pool, n.sync.timeline(), 0) catch {
-            serve.Error { reason } => fail Error { reason },
-            _ => ?,
-        }
+        incoming(mut n.front, mut inbound, mut links, mut db, mut n.pool, n.sync.timeline(), n.network)?
         let inspecting = n.front.inspections(mut inbound, db, n.history, n.ledger, launch, profile, seed) catch {
             serve.Error { reason } => fail Error { reason },
             _ => ?,
@@ -93,7 +101,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
             admit.Error { reason } => fail Error { reason },
             _ => ?,
         }
-        let outputs = n.front.flush(mut inbound, mut db, mut n.pool) catch {
+        let outputs = n.front.flush(mut inbound, mut links, mut db, mut n.pool) catch {
             serve.Error { reason } => fail Error { reason },
             _ => ?,
         }
@@ -169,10 +177,11 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
         modern_clients: settings.entry is .Dingo | .DingoImage,
         local_version: state.local_version(), sharing: network.shares(), sharing_seed: std.bytes.load_u64_be(seed, 8),
     }
-    let front = serve.Server.new(incoming, profile, launch, state) catch {
+    let front = serve.Server.new(settings, incoming, profile, launch, state) catch {
         serve.Error { reason } => fail Error { reason },
     }
-    let db = store.open(settings.database_path, identity, true, store.SnapshotLimits { count: serve.INBOUND_SLOTS }) catch {
+    let snapshots = serve.inbound_slots(settings.admission) + OUTGOING_SLOTS
+    let db = store.open(settings.database_path, identity, true, store.SnapshotLimits { count: snapshots }) catch {
         e => fail Error { reason: e.describe() },
     }
     defer db.close()
@@ -239,11 +248,16 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     }
     defer dns.close() ?? ()
     let links = uplink.Uplink.open(uplink.Config { magic: p.network_magic, sharing: n.network.shares(),
-        socket: transport.Limits { max_conns: 256 } }) catch {
+        duplex: settings.relay.is_some() && dialect != .Legacy, socket: transport.Limits { max_conns: OUTGOING_SLOTS } }) catch {
         std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
         e => fail Error { reason: "outbound handshake: $e" },
     }
-    defer { let _ = links.shutdown(1_000_000_000) { _, _ => .Continue } }
+    defer {
+        let _ = links.shutdown(1_000_000_000) { event, _ =>
+            if event is .Closed { peer, opened: true, .. } { n.front.close_reverse(mut db, mut n.pool, peer.id) }
+            .Continue
+        }
+    }
     let inbound = serve.listen_all(settings, incoming) catch { serve.Error { reason } => fail Error { reason }, _ => ? }
     defer { let _ = n.front.shutdown(move inbound, mut db, mut n.pool, 1_000_000_000) }
     report(n.log, .Info, "${profile.name} relay listening at validated height ${db.height()}")

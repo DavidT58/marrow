@@ -105,6 +105,7 @@ test "a relay configuration from dingo.yaml gives typed settings and names what 
             assert expect_note(s, "databaseWorkers") && expect_note(s, "plugins.storage.blob.config")
             assert !expect_note(s, "cache.hotUtxoEntries") && !expect_note(s, "plugins.api.utxorpc.config.port")
             assert s.notes.len() == 2
+            assert s.admission == Admission { peers: 100, peers_per_ip: 5, offers_per_second: 100 }
         }
     }
 }
@@ -124,6 +125,7 @@ test "each supported network has a pinned relay configuration" {
                 assert s.health == .Some(Health {
                     listen: Listen { hosts: ["0.0.0.0", "::"], port: 12799 }, ready_gap_slots: 1000 })
                 assert s.notes.is_empty()
+                assert s.admission == Admission { peers: 100, peers_per_ip: 5, offers_per_second: 100 }
             }
         }
     }
@@ -258,4 +260,88 @@ test "targets that Dingo or Marrow cannot take refuse the launch; a cardano-node
         node.apply_node_file("/c.yaml", "TargetNumberOfKnownPeers: 7\n")?
         assert node == parsed
     }
+}
+
+test "dingo.yaml, variables and flags set the admission limits, in that order of precedence" {
+    let file = r#"maxInboundConns: 40
+maxConnectionsPerIP: 3
+maxNtCConns: 8
+maxNtCConnectionsPerIP: 2
+maxTrustedLocalNtCConns: 16
+txSubmissionMaxPerSecond: 50
+trustedNtCIdleTimeout: 1h30m
+"#
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.write_text("/dingo.yaml", file)?
+        let s = settings_of(.Dingo, ["serve", "-n", "vector-mainnet", "--config", "/dingo.yaml"])?
+        assert s.admission == Admission { peers: 40, peers_per_ip: 3, clients: 8, clients_per_ip: 2,
+            trusted_clients: 16, offers_per_second: 50, trusted_idle_ns: 5_400_000_000_000 }
+        // Working settings give no note; the other one is Dingo's default UTxO RPC port.
+        for n in s.notes { assert n.name == "plugins.api.utxorpc.config.port" }
+    }
+    let env = env_of(["CARDANO_NETWORK=vector-mainnet", "CARDANO_DINGO_MAX_INBOUND_CONNS=41", "DINGO_MAX_NTC_CONNS=9",
+        "DINGO_TX_SUBMISSION_MAX_PER_SECOND=0", "DINGO_TRUSTED_NTC_IDLE_TIMEOUT=1.5s"])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env) } {
+        std.sys.write_text("/dingo.yaml", file)?
+        let s = settings_of(.Dingo, ["serve", "--config", "/dingo.yaml"])?
+        assert s.admission == Admission { peers: 41, peers_per_ip: 3, clients: 9, clients_per_ip: 2,
+            trusted_clients: 16, offers_per_second: 0, trusted_idle_ns: 1_500_000_000 }
+        let flags = settings_of(.Dingo, ["serve", "--config", "/dingo.yaml", "--max-inbound-conns=42",
+            "--max-connections-per-ip", "4", "--max-ntc-conns", "10", "--max-ntc-connections-per-ip=6",
+            "--max-trusted-local-ntc-conns", "1", "--tx-submission-max-per-second", "200",
+            "--trusted-ntc-idle-timeout", "250ms"])?
+        assert flags.admission == Admission { peers: 42, peers_per_ip: 4, clients: 10, clients_per_ip: 6,
+            trusted_clients: 1, offers_per_second: 200, trusted_idle_ns: 250_000_000 }
+    }
+}
+
+test "a limit of 0 keeps Dingo's node-to-node limits, and turns off the other ones" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let s = settings_of(.Dingo, ["serve", "-n", "vector-mainnet", "--max-inbound-conns", "0",
+            "--max-connections-per-ip=0", "--max-ntc-conns=0", "--tx-submission-max-per-second=0",
+            "--trusted-ntc-idle-timeout=-0s"])?
+        assert s.admission == Admission { peers: 100, peers_per_ip: 5 }
+    }
+}
+
+/// Whether a problem refuses the value of `name` from `origin`.
+priv fn bad_value(problems: Vec<Problem>, origin: Origin, name: str) -> bool {
+    for p in problems {
+        if p.cause == .Value && p.origin == origin && p.name == name { return true }
+    }
+    false
+}
+
+test "negative and too large admission limits are refused where they are stated" {
+    let env = env_of(["CARDANO_NETWORK=vector-mainnet", "DINGO_MAX_NTC_CONNS=-1",
+        "CARDANO_DINGO_MAX_CONNECTIONS_PER_IP=9223372036854775808"])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env) } {
+        std.sys.write_text("/dingo.yaml",
+            "maxTrustedLocalNtCConns: -1\nmaxNtCConnectionsPerIP: 18446744073709551616\ntrustedNtCIdleTimeout: -1ns\n")?
+        let problems = refused(.Dingo, ["serve", "--config", "/dingo.yaml", "--max-inbound-conns", "-1",
+            "--tx-submission-max-per-second=-1"])
+        assert bad_value(problems, .Env, "DINGO_MAX_NTC_CONNS")
+        assert bad_value(problems, .Env, "CARDANO_DINGO_MAX_CONNECTIONS_PER_IP")
+        assert bad_value(problems, .Yaml, "maxTrustedLocalNtCConns")
+        assert bad_value(problems, .Yaml, "maxNtCConnectionsPerIP")
+        assert bad_value(problems, .Yaml, "trustedNtCIdleTimeout")
+        assert bad_value(problems, .Flag, "--max-inbound-conns")
+        assert bad_value(problems, .Flag, "--tx-submission-max-per-second")
+        assert problems.len() == 7
+    }
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        // One nanosecond more than the longest Go duration, and a number without a unit.
+        std.sys.write_text("/dingo.yaml", "trustedNtCIdleTimeout: 30\n")?
+        assert bad_value(refused(.Dingo, ["serve", "-n", "vector-mainnet", "--config", "/dingo.yaml"]), .Yaml,
+            "trustedNtCIdleTimeout")
+        assert bad_value(refused(.Dingo, ["serve", "-n", "vector-mainnet", "--trusted-ntc-idle-timeout",
+            "2562047h47m16.854775808s"]), .Flag, "--trusted-ntc-idle-timeout")
+    }
+}
+
+test "a duration has the nanoseconds that Go reads" {
+    assert go_duration_ns("1h2m3.5s") == .Some(3_723_500_000_000)
+    assert go_duration_ns("-.5µs") == .Some(500)
+    assert go_duration_ns("2562047h47m16.854775807s") == .Some(9_223_372_036_854_775_807)
+    assert go_duration_ns("2562048h") == .None
 }

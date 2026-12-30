@@ -34,6 +34,8 @@ priv struct Origin {
 pub struct Server {
     pub responder: respond.Responder
     priv clients: Vec<Client>
+    priv admission: Admission
+    priv two_way: Vec<u64> = []
     pub queries: Queries = Queries {}
     priv next_reader: u64 = 0
     priv reader: Option<Reader> = .None
@@ -44,7 +46,7 @@ pub struct Server {
     priv output: cbor.Encoder
 }
 
-pub fn Server.new(config: Config, profile: profiles.Profile, launch: genesis.Launch, state: ledger.State)
+pub fn Server.new(settings: operator.Settings, config: Config, profile: profiles.Profile, launch: genesis.Launch, state: ledger.State)
     -> Server fails { Error } {
     let compact = genesisanswer.read(launch.files.shelley.bytes.view_of()) catch { e => fail Error { reason: "genesis answer: $e" } }
     let full = configanswer.read(profile, launch) catch { e => fail Error { reason: "ledger configuration: $e" } }
@@ -63,7 +65,9 @@ pub fn Server.new(config: Config, profile: profiles.Profile, launch: genesis.Lau
     let genesis = Origin { compact, config: full, ledger: initial, local_version: config.local_version,
         max_major: config.max_major, genesis_accounts: accounts }
     Server {
-        responder: respond.Responder.new(respond.Config { epoch_slots: config.epoch_slots, sharing_seed: config.sharing_seed }),
+        responder: respond.Responder.new(respond.Config { epoch_slots: config.epoch_slots,
+            sharing_seed: config.sharing_seed, offers_per_second: settings.admission.offers_per_second }),
+        admission: Admission.new(settings),
         clients: [], genesis, start: localquery.SystemStart.from_unix_ms(config.system_start_s * 1000),
         fault: .None, live: 0, output: cbor.Encoder.new(),
     }
@@ -76,13 +80,19 @@ pub fn Server.inbound(s: Server) -> u64 { s.live.saturating_sub(s.clients.len())
 
 priv const PEER: u64 = 0
 priv const CLIENT: u64 = 1
-priv const PEER_SLOTS: u64 = 64
-priv const CLIENT_SLOTS: u64 = 64
+// Each listener has room for the default relay workload. Higher configured
+// counts need more slots. The global transport ceiling is 2^24 sockets.
+priv fn slots(limit: u64) -> u64 {
+    std.num.min(16_777_216u64, std.num.max(64u64, limit))
+}
 
-/// A peer can hold one range snapshot. A local client can hold one ledger
-/// acquisition. Allow for IPv4, IPv6 and the Unix socket. The store still
-/// limits total pinned bytes and time independently of this count.
-pub const INBOUND_SLOTS: u64 = 2 * PEER_SLOTS + 3 * CLIENT_SLOTS
+/// Allow for IPv4, IPv6 and the Unix socket. Each connection can hold one
+/// snapshot. The store still bounds time and bytes independently.
+pub fn inbound_slots(limits: operator.Admission) -> u64 {
+    let count = 2 * slots(limits.peers) + 2 * slots(std.num.max(limits.clients, limits.trusted_clients))
+        + slots(limits.trusted_clients)
+    std.num.min(16_777_216u64, count)
+}
 
 priv fn protocol(n: u16, size: u64) -> ingress.Protocol {
     // Allow one more SDU for the bytes across a message boundary.
@@ -128,15 +138,19 @@ pub fn listen_all(settings: operator.Settings, config: Config) -> hub.Hub
     fails { Error, std.sys.IoError } {
     let offers = profiles(config) catch { e => fail Error { reason: "handshake configuration: $e" } }
     let connections = hub.Hub.open(move offers, hub.Limits {
-        socket: transport.Limits { max_conns: INBOUND_SLOTS },
+        socket: transport.Limits { max_conns: inbound_slots(settings.admission) },
         mux: ingress.Limits { conn_bytes: localquery.REQUEST_LIMIT + 1_048_576 },
     })?
     errdefer { let _ = connections.shutdown(0) { _, _ => .Continue } }
-    if settings.relay is .Some(spec) { listen(mut connections, spec, PEER, PEER_SLOTS)? }
-    if settings.private is .Some(spec) { listen(mut connections, spec, CLIENT, CLIENT_SLOTS)? }
+    let limits = settings.admission
+    if settings.relay is .Some(spec) { listen(mut connections, spec, PEER, slots(limits.peers))? }
+    if settings.private is .Some(spec) {
+        let limit = if loopback(settings.private) { limits.trusted_clients } else { limits.clients }
+        listen(mut connections, spec, CLIENT, slots(limit))?
+    }
     if settings.socket is .Some(socket) {
         let mode = lifecycle.prepare_socket(socket, settings.make_socket_dir)?
-        connections.listen_unix(socket.path, mode, CLIENT, CLIENT_SLOTS) catch {
+        connections.listen_unix(socket.path, mode, CLIENT, slots(limits.trusted_clients)) catch {
             transport.ClaimError { path, why } => fail Error { reason: "socket $path: ${why.text()}" },
             _ => ?,
         }
@@ -151,22 +165,27 @@ priv fn opened(mut s: Server, session: hub.Session) -> ingress.Verdict {
     s.live += 1
     if kind == .Local {
         let .Ok(version) = try localquery.Version.new(session.version) else { return .Reject }
-        s.clients.push(Client { id, version, server: acquire.Server.new(version, acquire.Limits {}) })
-    }
+        s.clients.push(Client { id, trusted: trusted_client(s.admission, session.conn), version,
+            server: acquire.Server.new(version, acquire.Limits {}) })
+    } else if !session.data.initiator_only { s.two_way.push(id) }
     .Continue
 }
 
-priv fn closed(mut s: Server, mut db: store.Store, mut pool: mempool.Pool, id: u64) needs { store.Native } {
+priv fn closed(mut s: Server, mut db: store.Store, mut pool: mempool.Pool, conn: hub.Conn) needs { store.Native } {
+    free_slot(mut s.admission, conn)
+    let id = conn.id
+    s.forget_duplex(id)
     if s.reader is .Some(reader) && reader.client == id { s.reader = .None }
     release(mut s.clients, mut db, id)
     if s.responder.close(id, mut db, mut pool) { s.live -= 1 }
 }
 
 priv fn deliver(mut s: Server, mut db: store.Store, mut pool: mempool.Pool, time: eras.Timeline,
-    notice: hub.Notice, mut reply: std.bytes.Bytes) -> ingress.Verdict needs { headers.Native, store.Native } {
+    notice: hub.Notice, mut reply: std.bytes.Bytes, root: (std.sys.IpAddr) -> bool) -> ingress.Verdict
+    needs { headers.Native, store.Native } {
     match notice {
-        .Closed { conn, .. } => closed(mut s, mut db, mut pool, conn.id),
-        .Accepted(_) => {},
+        .Closed { conn, .. } => closed(mut s, mut db, mut pool, conn),
+        .Accepted(conn) => if !reserve(mut s.admission, conn, root) { return .Reject },
         .Opened(session) => return opened(mut s, session),
         .Message { session, protocol, ours, bytes } => {
             if ours || s.fault.is_some() { return .Reject }
@@ -177,48 +196,45 @@ priv fn deliver(mut s: Server, mut db: store.Store, mut pool: mempool.Pool, time
                     QueryError.Stop { detail } => { s.fault = .Some(detail); return .Reject },
                 }
             } else {
-                s.responder.receive(id, protocol, bytes, std.perf.now_ns()) catch {
-                    headers.NativeFault { call, code } => {
-                        s.fault = .Some("native call $call failed: $code")
-                        return .Reject
-                    },
-                    respond.Error { .. } => return .Reject,
-                }
+                return s.receive(id, protocol, bytes)
             }
         },
     }
     .Continue
 }
 
-pub fn Server.turn(mut s: Server, mut h: hub.Hub, mut db: store.Store, mut pool: mempool.Pool,
-    time: eras.Timeline, wait_ns: u64)
-    needs { headers.Native, store.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, Error } {
+pub fn Server.turn(mut s: Server, mut h: hub.Hub, mut links: uplink.Uplink, mut db: store.Store, mut pool: mempool.Pool,
+    time: eras.Timeline, wait_ns: u64, root: (std.sys.IpAddr) -> bool)
+    needs { headers.Native, store.Native, std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError, Error } {
     let delay = if s.responder.deadline() is .Some(at) {
         std.num.min(wait_ns, at.saturating_sub(std.perf.now_ns()))
     } else { wait_ns }
-    h.turn(.Some(delay)) { notice, mut reply => deliver(mut s, mut db, mut pool, time, notice, mut reply) }?
+    h.turn(.Some(delay)) { notice, mut reply => deliver(mut s, mut db, mut pool, time, notice, mut reply, root) }?
     if move s.fault.take() is .Some(reason) { fail Error { reason } }
-    for conn in s.responder.expired(std.perf.now_ns(), mut db, mut pool) {
-        s.live -= 1
-        let _ = h.drop_conn(conn)
+    let now = std.perf.now_ns()
+    s.expire_idle(mut h, now)
+    for conn in s.responder.expired(now, mut db, mut pool) {
+        if conn & REVERSE == 0 { s.live -= 1 }
+        s.forget_duplex(conn)
+        disconnect(mut h, mut links, conn)
     }
 }
 
 /// Limit a turn even with a local reader that drains faster than the writer.
 /// True means there is more work and the next turn must not sleep.
-pub fn Server.flush(mut s: Server, mut h: hub.Hub, mut db: store.Store, mut pool: mempool.Pool) -> bool
+pub fn Server.flush(mut s: Server, mut h: hub.Hub, mut links: uplink.Uplink, mut db: store.Store, mut pool: mempool.Pool) -> bool
     needs { headers.Native, store.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, Error } {
     let bytes: u64 = 0
     let active = flush_pages(mut s, mut h, db)?
     for _ in 0..256 {
         s.output.clear()
-        let channel = s.responder.next_output(mut db, mut pool, mut s.output, std.perf.now_ns(), |id| h.admits(id)) catch {
-            respond.Error { conn, .. } => { let _ = h.drop_conn(conn); continue },
+        let channel = s.responder.next_output(mut db, mut pool, mut s.output, std.perf.now_ns(), |id| admits(h, links, id)) catch {
+            respond.Error { conn, .. } => { disconnect(mut h, mut links, conn); continue },
             headers.NativeFault { call, code } => fail Error { reason: "native call $call failed: $code" },
             e => fail Error { reason: e.describe() },
         }
         let .Some(ch) = channel else { return active }
-        if !h.send(ch.conn, ch.protocol, false, s.output.view_of())? { let _ = h.drop_conn(ch.conn) }
+        if !send(mut h, mut links, ch.conn, ch.protocol, s.output.view_of())? { disconnect(mut h, mut links, ch.conn) }
         bytes += s.output.len()
         if bytes >= 4_194_304 { return true }
     }
@@ -228,7 +244,7 @@ pub fn Server.flush(mut s: Server, mut h: hub.Hub, mut db: store.Store, mut pool
 pub fn Server.shutdown(mut s: Server, move h: hub.Hub, mut db: store.Store, mut pool: mempool.Pool, timeout_ns: u64)
     -> transport.Drain needs { store.Native, std.sys.Net, std.sys.Poll, std.sys.Fs } {
     h.shutdown(timeout_ns) { notice, _ =>
-        if notice is .Closed { conn, .. } { closed(mut s, mut db, mut pool, conn.id) }
+        if notice is .Closed { conn, .. } { closed(mut s, mut db, mut pool, conn) }
         .Continue
     }
 }

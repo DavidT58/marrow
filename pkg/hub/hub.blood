@@ -4,7 +4,8 @@
 /// One task owns the hub and loops: [[Hub.turn]], then its own work, then [[Hub.send]] while
 /// [[Hub.admits]] answers `true`. The callback of `turn` gets for each connection `.Accepted`,
 /// then `.Opened` once its handshake is accepted, then `.Message` for each whole message, and
-/// exactly one `.Closed`. [[Hub.shutdown]] reports the connections that are left.
+/// exactly one `.Closed`. [[Hub.shutdown]] reports the connections that are left. Each notice of a
+/// TCP connection names its peer in [[Conn]], from `.Accepted` on.
 ///
 /// A connection holds at most `socket.max_in` input bytes, `mux.conn_bytes` of unfinished
 /// messages, and `socket.out_high` output bytes plus one reply or message. One that does not read
@@ -29,6 +30,9 @@ pub struct Conn {
     pub listener: u64,
     /// The index of its profile in [[Hub.open]].
     pub profile: u64,
+    /// The peer of a TCP connection, as the kernel named it at the accept. `.None` only for a
+    /// connection of a Unix listener.
+    pub address: Option<std.sys.SocketAddr> = .None,
 }
 
 /// A connection whose handshake is accepted.
@@ -72,6 +76,8 @@ priv struct Listener {
     profile: u64,
     max_conns: u64,
     live: u64,
+    /// Its connections have no address. Those of a TCP listener always have one.
+    unix: bool,
 }
 
 priv struct State {
@@ -126,13 +132,14 @@ pub fn Hub.open(move profiles: Vec<ingress.Profile>, limits: Limits) -> Hub
 }
 
 /// Listens on `addr` (port `0` picks a free one) for `profile` and answers the bound port. More than
-/// `max_conns` connections of this listener at once are closed at the accept, without notices.
+/// `max_conns` connections of this listener at once are closed at the accept, without notices. So is
+/// a connection whose peer the kernel cannot name, for example one that was reset before its accept.
 pub fn Hub.listen_tcp(mut h: Hub, addr: std.sys.SocketAddr, profile: u64, max_conns: u64) -> u16
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
     requires profile < h.core.protocols.len() && max_conns > 0
 {
     let port: u16 = h.reactor.listen_tcp(addr)?
-    h.core.listeners.push(Listener { profile, max_conns, live: 0 })
+    h.core.listeners.push(Listener { profile, max_conns, live: 0, unix: false })
     port
 }
 
@@ -144,7 +151,7 @@ pub fn Hub.listen_unix(mut h: Hub, path: str, mode: u32, profile: u64, max_conns
     requires profile < h.core.protocols.len() && max_conns > 0
 {
     h.reactor.listen_unix(path, mode)?
-    h.core.listeners.push(Listener { profile, max_conns, live: 0 })
+    h.core.listeners.push(Listener { profile, max_conns, live: 0, unix: true })
 }
 
 /// Reports what is not reported yet, then waits until something is ready, a [[transport.Control]]
@@ -155,7 +162,7 @@ pub fn Hub.listen_unix(mut h: Hub, path: str, mode: u32, profile: u64, max_conns
 /// that `on` appends for a message goes out on its mini-protocol; the hub frames it. `.Reject`
 /// closes the connection.
 pub fn Hub.turn(mut h: Hub, timeout_ns: Option<u64>, on: (Notice, mut std.bytes.Bytes) -> ingress.Verdict)
-    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError }
 {
     // Notices of drops and finishes since the last turn must not wait for the sockets.
     let told: bool = h.report(on)
@@ -200,6 +207,18 @@ pub fn Hub.session(h: Hub, id: u64) -> Option<Session> {
         return .None
     }
     h.core.states[i].session
+}
+
+/// Output bytes of `id` that its socket has not taken yet. `0` when it is gone.
+pub fn Hub.pending(h: Hub, id: u64) -> u64 {
+    h.reactor.pending(id)
+}
+
+/// When the hub read the latest whole SDU of `id`, on the clock of `std.perf.now_ns`. `0` before
+/// the first one, and for an unknown `id`. Part of an SDU does not count, and the SDUs that wait
+/// while the output of `id` drains count only when they are read.
+pub fn Hub.last_segment_ns(h: Hub, id: u64) -> u64 {
+    h.core.mux.last_segment(id)
 }
 
 /// Closes `id` now and discards its output. The next turn reports `.Closed`.
@@ -280,7 +299,7 @@ priv fn serve(
 /// Handles the events of the reactor, which may add more, and closes declined connections. `true`
 /// when `on` got a notice.
 priv fn Hub.report(mut h: Hub, on: (Notice, mut std.bytes.Bytes) -> ingress.Verdict) -> bool
-    needs { std.sys.Net, std.sys.Poll }
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc }
 {
     let told: bool = false
     let at: u64 = 0
@@ -314,7 +333,7 @@ priv fn Hub.report(mut h: Hub, on: (Notice, mut std.bytes.Bytes) -> ingress.Verd
 
 /// The reactor reads an accepted connection from the next turn on, so `.Accepted` comes first.
 priv fn Hub.accept(mut h: Hub, id: u64, on: (Notice, mut std.bytes.Bytes) -> ingress.Verdict) -> bool
-    needs { std.sys.Net, std.sys.Poll }
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc }
 {
     let .Some(listener) = h.reactor.listener(id) else {
         return false
@@ -325,7 +344,19 @@ priv fn Hub.accept(mut h: Hub, id: u64, on: (Notice, mut std.bytes.Bytes) -> ing
         let _ = h.reactor.drop_conn(id, mut h.events)
         return false
     }
-    let conn = Conn { id, listener, profile: spec.profile }
+    // Without an address a TCP peer would pass for a local client, so one that the kernel cannot
+    // name ends here, unreported.
+    let address: Option<std.sys.SocketAddr> = if spec.unix {
+        .None
+    } else {
+        let named: Result<std.sys.SocketAddr, std.os.Errno> = try h.reactor.peer(id)
+        let .Ok(found) = named else {
+            let _ = h.reactor.drop_conn(id, mut h.events)
+            return false
+        }
+        .Some(found)
+    }
+    let conn = Conn { id, listener, profile: spec.profile, address }
     h.core.add(conn, std.perf.now_ns())
     let unused = std.bytes.Bytes.new()
     if on(.Accepted(conn), mut unused) == .Reject {

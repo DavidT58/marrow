@@ -1,0 +1,110 @@
+namespace serve
+
+// Dingo v0.103.3 connmanager/listener.go, ntc_admission.go and
+// ip_rate_limit.go. Reserve before the handshake. Release on Closed, including
+// a lost handshake. A limit of zero adds no limit to the transport's own bound.
+@derive(Copy, Eq, Hash)
+priv enum Source { V4(u32), V6(u64) }
+
+priv fn source(ip: std.sys.IpAddr) -> Source {
+    match ip {
+        .V4(v4) => .V4(v4.bits()),
+        .V6(v6) => .V6(std.bytes.load_u64_be(v6.octets(), 0)),
+    }
+}
+
+// Trust belongs to the listener. A connection from localhost to a wildcard
+// bind still consumes an ordinary client slot. Unix sockets are separate.
+priv fn loopback(spec: Option<operator.Listen>) -> bool {
+    let .Some(tcp) = spec else { return false }
+    if tcp.hosts.len() != 1 { return false }
+    let .Ok(host) = try std.sys.IpAddr.parse(tcp.hosts[0]) else { return false }
+    match sharing.canonical_ip(host) {
+        .V4(ip) => ip.bits() >> 24 == 127,
+        .V6(ip) => {
+            let b = ip.octets()
+            std.bytes.load_u64_be(b, 0) == 0 && std.bytes.load_u64_be(b, 8) == 1
+        },
+    }
+}
+
+priv struct Quota {
+    limit: u64
+    per_ip: u64
+    reserved: Map<u64, Option<Source>> = Map.new()
+    counts: Map<Source, u64> = Map.new()
+}
+
+priv fn Quota.take(mut q: Quota, id: u64, ip: Option<Source>) -> bool {
+    if q.limit == 0 && ip.is_none() { return true }
+    if q.limit != 0 && q.reserved.len() >= q.limit { return false }
+    if ip is .Some(key) {
+        let count = q.counts.lookup(key) ?? 0
+        if count >= q.per_ip { return false }
+        q.counts.insert(key, count + 1)
+    }
+    q.reserved.insert(id, ip)
+    true
+}
+
+priv fn Quota.free(mut q: Quota, id: u64) {
+    let .Some(.Some(key)) = q.reserved.remove(id) else { return }
+    let .Some(count) = q.counts.lookup(key) else { assert false; return }
+    if count == 1 { let _ = q.counts.remove(key) } else { q.counts.insert(key, count - 1) }
+}
+
+priv struct Admission {
+    peers: Quota
+    clients: Quota
+    trusted: Quota
+    local_tcp: bool
+    idle_ns: u64
+}
+
+fn Admission.new(settings: operator.Settings) -> Admission {
+    let limits = settings.admission
+    Admission {
+        peers: Quota { limit: limits.peers, per_ip: limits.peers_per_ip },
+        clients: Quota { limit: limits.clients, per_ip: limits.clients_per_ip },
+        trusted: Quota { limit: limits.trusted_clients, per_ip: 0 },
+        local_tcp: loopback(settings.private), idle_ns: limits.trusted_idle_ns,
+    }
+}
+
+priv fn trusted_client(a: Admission, conn: hub.Conn) -> bool {
+    conn.profile == CLIENT && (conn.address.is_none() || a.local_tcp)
+}
+
+priv fn reserve(mut a: Admission, conn: hub.Conn, root: (std.sys.IpAddr) -> bool) -> bool {
+    if trusted_client(a, conn) { return a.trusted.take(conn.id, .None) }
+    let .Some(endpoint) = conn.address else { return false }
+    if conn.profile == PEER {
+        if a.peers.per_ip == 0 { return a.peers.take(conn.id, .None) }
+        let ip = sharing.host(endpoint)
+        return a.peers.take(conn.id, if root(ip) { .None } else { .Some(source(ip)) })
+    }
+    a.clients.take(conn.id, if a.clients.per_ip == 0 { .None } else { .Some(source(sharing.host(endpoint))) })
+}
+
+priv fn free_slot(mut a: Admission, conn: hub.Conn) {
+    if conn.profile == PEER { a.peers.free(conn.id) }
+    else if trusted_client(a, conn) { a.trusted.free(conn.id) }
+    else { a.clients.free(conn.id) }
+}
+
+/// A subscription can be silent for hours while the server owes a reply.
+/// Begin a new idle interval only once that reply has left the output queue.
+fn Server.expire_idle(mut s: Server, mut h: hub.Hub, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let limit = s.admission.idle_ns
+    if limit == 0 { return }
+    for c in mut s.clients {
+        if !c.trusted { continue }
+        if c.paged.is_some() || c.detail.is_some() || s.responder.pending_local(c.id) || h.pending(c.id) != 0 {
+            c.idle_since = .None
+            continue
+        }
+        let since = std.num.max(c.idle_since ?? now, h.last_segment_ns(c.id))
+        c.idle_since = .Some(since)
+        if now.saturating_sub(since) >= limit { let _ = h.drop_conn(c.id) }
+    }
+}

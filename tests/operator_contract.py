@@ -30,6 +30,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -827,6 +828,124 @@ def idle_clients(lab, mode):
 
 check('probes:run:idle-clients', 'run', stock=True)(idle_clients)
 check('probes:serve:idle-clients', 'serve', stock=True)(idle_clients)
+
+
+@contextlib.contextmanager
+def held_connection(target, *, source='127.0.0.1', refused=False):
+    """Offer one valid version. A full listener closes the new socket before accepting it."""
+    peer = target == RELAY_PORT
+    magic = PROFILES['vector-testnet']['network_magic']
+    version = 14 if peer else 0x8000 + 20
+    data = [magic, True, 0, False] if peer else [magic, False]
+    family = socket.AF_INET if isinstance(target, int) else socket.AF_UNIX
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.settimeout(4)
+        if family == socket.AF_INET:
+            sock.bind((source, 0))
+            sock.connect(('127.0.0.1', target))
+        else:
+            sock.connect(str(target))
+        try:
+            proposal = n2c.encode([0, {version: data}])
+            sock.sendall(struct.pack('>IHH', 0, 0, len(proposal)) + proposal)
+            first = sock.recv(8, socket.MSG_WAITALL)
+        except (BrokenPipeError, ConnectionResetError):
+            first = b''
+        if refused:
+            assert not first, f'accepted one too many connections on {target}'
+        else:
+            if not first:
+                raise ConnectionRefusedError(f'no slot on {target}')
+            assert len(first) == 8 and first[4:6] == b'\x80\x00', first
+            data = sock.recv(int.from_bytes(first[6:8]), socket.MSG_WAITALL)
+            assert n2c.decode(data)[:2] == [1, version], data
+        yield sock
+
+
+def new_slot(target):
+    with held_connection(target):
+        return True
+
+
+@check('admission:serve:separate-client-limits', stock=True)
+def separate_client_limits(lab):
+    launch = lab.dingo('vector-testnet', '--private-port', '3002', '--private-bind-addr', '0.0.0.0',
+                       '--max-ntc-conns', '2', '--max-ntc-connections-per-ip', '1',
+                       '--max-trusted-local-ntc-conns', '1')
+    process = lab.start(launch)
+    socket_ready(process, launch)
+    process.wait_for(lambda: 3002 in bindings(), 'the private listener')
+    # Binding to all interfaces makes TCP remote, even with a loopback source.
+    with held_connection(launch.socket):
+        with held_connection(3002):
+            with held_connection(3002, refused=True), held_connection(launch.socket, refused=True):
+                with held_connection(3002, source='127.0.0.2'):
+                    with held_connection(3002, source='127.0.0.3', refused=True):
+                        assert status(HEALTH_PORT, '/health') == 200
+        process.wait_for(lambda: new_slot(3002), 'a released TCP slot')
+    process.wait_for(lambda: new_slot(launch.socket), 'a released Unix socket slot')
+    check_exit(process, launch)
+
+
+@check('admission:serve:shared-trusted-slots', stock=True)
+def shared_trusted_slots(lab):
+    launch = lab.dingo('vector-testnet', '--private-port', '3002', '--max-trusted-local-ntc-conns', '2')
+    process = lab.start(launch)
+    socket_ready(process, launch)
+    process.wait_for(lambda: 3002 in bindings(), 'the private listener')
+    with held_connection(launch.socket), held_connection(3002):
+        with held_connection(launch.socket, refused=True), held_connection(3002, refused=True):
+            assert process.alive()
+    process.wait_for(lambda: new_slot(3002), 'a released loopback slot')
+    check_exit(process, launch)
+
+
+def peer_limits(lab, exempt):
+    topology = lab.topology('vector-testnet', 'p2p', 3999 if exempt else None)
+    launch = lab.dingo('vector-testnet', '--max-connections-per-ip', '1', '--max-inbound-conns', '2',
+                       topology=topology, peer_sharing=False)
+    process = lab.start(launch)
+    socket_ready(process, launch)
+    process.wait_for(lambda: RELAY_PORT in bindings(), 'the peer listener')
+    with held_connection(RELAY_PORT):
+        if not exempt:
+            with held_connection(RELAY_PORT, refused=True):
+                assert process.alive()
+        with held_connection(RELAY_PORT, source='127.0.0.1' if exempt else '127.0.0.2'):
+            with held_connection(RELAY_PORT, source='127.0.0.3', refused=True):
+                with held_connection(launch.socket):
+                    assert status(HEALTH_PORT, '/health') == 200
+    process.wait_for(lambda: new_slot(RELAY_PORT), 'a released peer slot')
+    check_exit(process, launch)
+
+
+check('admission:serve:peer-limits', False, stock=True)(peer_limits)
+check('admission:serve:local-root-exemption', True, stock=True)(peer_limits)
+
+
+@check('admission:serve:idle-and-waiting', stock=True)
+def idle_and_waiting(lab):
+    """An acquired state is idle. A pending ChainSync request is not."""
+    magic = PROFILES['vector-testnet']['network_magic']
+    launch = lab.dingo('vector-testnet', '--trusted-ntc-idle-timeout', '750ms')
+    process = lab.start(launch)
+    socket_ready(process, launch)
+    with n2c.Client(launch.socket, magic, timeout=4, version=20) as waiter, \
+            n2c.Client(launch.socket, magic, timeout=4, version=20) as idle:
+        waiter.received[5] = bytearray()
+        waiter.send(5, [4, [[]]])
+        assert n2c.decode(waiter.receive(5))[:2] == [5, []]
+        waiter.send(5, [0])
+        assert n2c.decode(waiter.receive(5))[0] == 3
+        waiter.send(5, [0])
+        assert n2c.decode(waiter.receive(5)) == [1]
+        assert n2c.decode(idle.query([3])) == []
+        # The closed socket proves that the timer has fired on this node.
+        started = time.monotonic()
+        assert idle.socket.recv(1) == b''
+        assert time.monotonic() - started >= 0.55
+        assert n2c.decode(waiter.query([3])) == []
+    check_exit(process, launch)
 
 
 # Topology formats of the existing launch files.

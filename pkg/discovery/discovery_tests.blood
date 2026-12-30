@@ -18,6 +18,8 @@ priv linear struct Remote {
     /// Handshake proposals are refused and counted while this is set.
     refusing: bool,
     refused: u64,
+    /// The listener of each accepted proposal and whether it offered initiator-only.
+    modes: Vec<(u64, bool)>,
 }
 
 priv fn Remote.open(listeners: u64) -> Remote needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
@@ -26,7 +28,7 @@ priv fn Remote.open(listeners: u64) -> Remote needs { std.sys.Net, std.sys.Poll,
     errdefer { let _ = reactor.shutdown(0, mut events) }
     let ports: Vec<u16> = []
     for _ in 0..listeners { ports.push(reactor.listen_tcp(std.sys.SocketAddr.localhost(0))?) }
-    Remote { reactor, ports, conns: [], events: [], gossip: [], silent: false, refusing: false, refused: 0 }
+    Remote { reactor, ports, conns: [], events: [], gossip: [], silent: false, refusing: false, refused: 0, modes: [] }
 }
 
 priv fn Remote.close(move peer: Remote) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
@@ -65,7 +67,11 @@ priv fn Remote.turn(mut p: Remote) needs { std.sys.Net, std.sys.Poll } fails { s
             let _ = p.reactor.drop_conn(conn, mut p.events)
         } else if protocol == 0 {
             let offer = handshake.Offer.peer([14, 15], MAGIC, false, .Enabled)?
-            p.send(conn, 0, offer.respond(payload)?.message.view_of())?
+            let response = offer.respond(payload)?
+            if response.outcome is .Accepted { data, .. } && p.reactor.listener(conn) is .Some(listener) {
+                p.modes.push((listener, data.initiator_only))
+            }
+            p.send(conn, 0, response.message.view_of())?
         } else if protocol == uplink.KEEP_ALIVE {
             if (try exchange.KeepAlive.Request.decode(payload)) is .Ok(.Ping { cookie }) {
                 let e = cbor.Encoder.new()
@@ -162,6 +168,8 @@ priv fn deliver(mut m: Manager, mut replies: u64, now: u64, notice: uplink.Notic
             if !m.received(now, session.peer.id, bytes) { return .Reject }
             replies += 1
         },
+        // This side offers no duplex session that would have any, but for the proposals.
+        .Request { .. } => return .Reject,
     }
     .Continue
 }
@@ -227,9 +235,9 @@ priv fn open_resolver(server: std.sys.SocketAddr) -> resolver.Resolver
     })?
 }
 
-priv fn open_uplink(shares: bool, magic: u32 = MAGIC) -> uplink.Uplink
+priv fn open_uplink(shares: bool, magic: u32 = MAGIC, duplex: bool = false) -> uplink.Uplink
     needs { std.sys.Poll } fails { std.sys.IoError, handshake.Error } {
-    uplink.Uplink.open(uplink.Config { magic, sharing: shares })?
+    uplink.Uplink.open(uplink.Config { magic, sharing: shares, duplex })?
 }
 
 priv fn close_resolver(move dns: resolver.Resolver) needs { std.sys.Net, std.sys.Poll } {
@@ -434,6 +442,47 @@ test "a peer that refuses the handshake is dialed again only after its backoff" 
         steps(mut r, mut dns, mut links, mut peer, mut names, 500)?
         assert peer.refused == 2
         for e in r.log { assert !is_active(e) && status_of(e) is .None }
+    }
+}
+
+/// A local group on each port of the scripted peer, the second initiator-only; `hot` of each.
+priv fn two_groups(first: u16, second: u16, hot: u64) -> str {
+    """
+    {"localRoots": [
+        {"accessPoints": [{"address": "relay.lab", "port": $first}], "valency": $hot, "warmValency": 1},
+        {"accessPoints": [{"address": "relay.lab", "port": $second}], "valency": $hot, "warmValency": 1,
+            "diffusionMode": "InitiatorOnly"}],
+     "publicRoots": [], "useLedgerAfterSlot": -1}
+    """
+}
+
+test "an InitiatorOnly root is dialed initiator-only, other roots duplex, also when redialed" {
+    provide { std.sys.Host } {
+        let peer = Remote.open(2)?
+        defer Remote.close(move peer)
+        let names = Names.open()?
+        defer Names.close(move names)
+        let dns = open_resolver(names.address)?
+        defer close_resolver(move dns)
+        let r = run(two_groups(peer.ports[0], peer.ports[1], 1))?
+        let links = open_uplink(r.m.shares(), MAGIC, true)?
+        defer close_uplink(move links)
+
+        let limit = millis() + 5_000
+        while r.log.count(is_active) < 2 {
+            assert millis() < limit
+            step(mut r, mut dns, mut links, mut peer, mut names)?
+        }
+        assert peer.modes.len() == 2
+        for (listener, initiator_only) in peer.modes { assert initiator_only == (listener == 1) }
+
+        // Demoted to warm, both get a new connection.
+        r.m.reconfigure(r.now(), parsed(two_groups(peer.ports[0], peer.ports[1], 0))?)?
+        while peer.modes.len() < 4 {
+            assert millis() < limit + 5_000
+            step(mut r, mut dns, mut links, mut peer, mut names)?
+        }
+        for (listener, initiator_only) in peer.modes { assert initiator_only == (listener == 1) }
     }
 }
 

@@ -1,17 +1,111 @@
 // The side of TxSubmission2 that takes a peer's transactions, over `txwire.Inbound`. What the peer
 // sends waits in the intake, and the session asks for more only once the ledger judged all of it, as
 // the reference waits for its mempool.
+//
+// A limit on the offers follows Dingo 0.103.3 (`txSubmissionMaxPerSecond`, in its
+// `ouroboros/txsubmission_rate_limiter.go` and `txsubmission.go`). Each id of a MsgReplyTxIds
+// costs a token, whether the pool knows it or not; the transactions cost nothing. The bucket of a
+// connection holds twice the rate and starts full, and an id request asks for no more than that. An
+// offer that the bucket cannot pay stays, and nothing is asked for until it can: the payment is
+// tried again after 150 ms, twice as long after each further refusal, and at most 5 s.
 namespace poolwire
+
+priv const NANO: u64 = 1_000_000_000
+priv const FIRST_WAIT_NS: u64 = 150_000_000
+priv const LONGEST_WAIT_NS: u64 = 5_000_000_000
+// A higher rate counts as this one, which no peer reaches: its bucket still fits a u64.
+priv const MAX_RATE: u64 = 1_000_000_000
 
 /// One inbound TxSubmission2 session.
 pub struct Inbound {
     priv state: txwire.Inbound
     priv submitter: u64
+    priv limit: Limit
+}
+
+// The offers of one connection. Tokens are billionths of an id, so that each nanosecond adds `rate`
+// of them.
+@derive(Copy)
+priv struct Limit {
+    /// Ids per second; zero is no limit.
+    rate: u64
+    tokens: u64
+    /// When `tokens` was counted last.
+    at: u64
+    /// The ids of the offer that waits to be paid.
+    owed: u64
+    /// An id request is unanswered. A limited session has one at a time.
+    asked: bool
+    /// How often in a row the bucket refused the waiting offer.
+    refused: u64
+    /// Not before this time is the next payment tried.
+    retry: Option<u64>
+}
+
+priv fn Limit.new(per_second: u64) -> Limit {
+    let rate = std.num.min(per_second, MAX_RATE)
+    Limit { rate, tokens: 2 * rate * NANO, at: 0, owed: 0, asked: false, refused: 0, retry: .None }
+}
+
+// The ids of one request: an offer above the burst could never be paid.
+priv fn Limit.most(limit: Limit) -> u16 {
+    if limit.rate == 0 { return txwire.MAX_UNACKNOWLEDGED }
+    std.num.min(2 * limit.rate, txwire.MAX_UNACKNOWLEDGED.to_u64()).to_u16()
+}
+
+// Pays the waiting offer, unless a refused payment still waits for its next time. Returns whether
+// nothing waits any more.
+priv fn Limit.pay(mut limit: Limit, now_ns: u64) -> bool {
+    if limit.owed == 0 { return true }
+    if limit.retry is .Some(at) && now_ns < at { return false }
+    if now_ns > limit.at {
+        let full = 2 * limit.rate * NANO
+        let elapsed = now_ns - limit.at
+        limit.tokens = if elapsed > (full - limit.tokens) / limit.rate { full }
+            else { limit.tokens + elapsed * limit.rate }
+        limit.at = now_ns
+    }
+    let price = limit.owed * NANO
+    if limit.tokens >= price {
+        limit.tokens -= price
+        limit.owed = 0
+        limit.refused = 0
+        limit.retry = .None
+        return true
+    }
+    limit.refused += 1
+    limit.retry = .Some(now_ns + wait_after(limit.refused))
+    false
+}
+
+// Dingo's `txsubmissionBackoffDuration`.
+priv fn wait_after(refused: u64) -> u64 {
+    let wait = FIRST_WAIT_NS
+    for _ in 1..refused {
+        if wait >= LONGEST_WAIT_NS / 2 { return LONGEST_WAIT_NS }
+        wait *= 2
+    }
+    wait
 }
 
 /// A session of the submitter `submitter`, an id that no other session of the intake has.
-pub fn Inbound.new(submitter: u64) -> Inbound {
-    Inbound { state: txwire.Inbound.new(txwire.MAX_UNACKNOWLEDGED), submitter }
+pub fn Inbound.new(submitter: u64) -> Inbound { Inbound.limited(submitter, 0) }
+
+/// As [[Inbound.new]], but the peer may offer `per_second` transaction ids per second, with a burst
+/// of twice that; zero is no limit. Drive a limited session with [[Inbound.poll_at]].
+pub fn Inbound.limited(submitter: u64, per_second: u64) -> Inbound {
+    Inbound { state: txwire.Inbound.new(txwire.MAX_UNACKNOWLEDGED), submitter, limit: Limit.new(per_second) }
+}
+
+/// Starts again a session that the peer ended with MsgDone: its transactions leave the line. The
+/// bucket of the limit stays, because it is the connection's.
+pub fn Inbound.restart(mut session: Inbound, mut intake: Intake) {
+    cancel(mut intake, session.submitter)
+    session.state = txwire.Inbound.new(txwire.MAX_UNACKNOWLEDGED)
+    session.limit.owed = 0
+    session.limit.asked = false
+    session.limit.refused = 0
+    session.limit.retry = .None
 }
 
 /// The peer sent MsgDone.
@@ -24,14 +118,19 @@ pub fn Inbound.reply_limit(session: Inbound) -> u64 { session.state.reply_limit(
 pub fn Inbound.reply_timeout(session: Inbound) -> Option<u64> { session.state.reply_timeout() }
 
 /// Takes one complete message of the peer: its transactions wait in `intake`. Then call
-/// [[Inbound.poll]].
+/// [[Inbound.poll]], or [[Inbound.poll_at]] for a limited session.
 pub fn Inbound.receive(mut session: Inbound, mut intake: Intake, message: [u8])
     needs { headers.Native } fails { cbor.Error, txwire.Error, headers.NativeFault }
 {
     try {
         let reply = txwire.Reply.decode(message)?
+        let offered: Option<u64> = if reply is .TxIds { ids } { .Some(ids.len()) } else { .None }
         for received in session.state.reply(reply)? {
             submit(mut intake, session.submitter, false, received.tx, .Some(received.id))
+        }
+        if offered is .Some(count) && session.limit.rate > 0 {
+            session.limit.asked = false
+            session.limit.owed = count
         }
     } catch {
         e => {
@@ -42,16 +141,37 @@ pub fn Inbound.receive(mut session: Inbound, mut intake: Intake, message: [u8])
 }
 
 /// Appends the requests that are due: for the transactions that `pool` does not know, then for more
-/// ids, which also acknowledges the judged ones. Returns whether it wrote.
+/// ids, which also acknowledges the judged ones. Returns whether it wrote. While an offer waits to
+/// be paid, it asks for nothing: [[Inbound.poll_at]] pays it.
 pub fn Inbound.poll(mut session: Inbound, pool: mempool.Pool, intake: Intake, mut out: cbor.Encoder) -> bool {
-    if intake.pending(session.submitter) > 0 { return false }
+    if intake.pending(session.submitter) > 0 || session.limit.owed > 0 { return false }
     let before = out.len()
     if session.state.request_txs(txwire.TX_BYTES_IN_FLIGHT, { id => !pool.knows(id) }) is .Some(request) {
         request.put(mut out)
     }
-    if session.state.request_ids(txwire.MAX_UNACKNOWLEDGED) is .Some(request) { request.put(mut out) }
+    // One id request at a time under a limit, as in Dingo, so that only one offer waits for tokens.
+    if !session.limit.asked && session.state.request_ids(session.limit.most()) is .Some(request) {
+        request.put(mut out)
+        session.limit.asked = session.limit.rate > 0
+    }
     out.len() != before
 }
+
+/// [[Inbound.poll]] at `now_ns`. First, once the ledger judged what came before, it pays the offer
+/// that waits, unless a refused payment still waits for its time ([[Inbound.resumes_at]]).
+pub fn Inbound.poll_at(
+    mut session: Inbound, pool: mempool.Pool, intake: Intake, now_ns: u64, mut out: cbor.Encoder,
+) -> bool {
+    if intake.pending(session.submitter) > 0 || !session.limit.pay(now_ns) { return false }
+    session.poll(pool, intake, mut out)
+}
+
+/// After the bucket refused the waiting offer: the time of the next [[Inbound.resume]].
+pub fn Inbound.resumes_at(session: Inbound) -> Option<u64> { session.limit.retry }
+
+/// Tries at `now_ns` to pay the waiting offer. Returns whether nothing waits, so that
+/// [[Inbound.poll_at]] can ask again.
+pub fn Inbound.resume(mut session: Inbound, now_ns: u64) -> bool { session.limit.pay(now_ns) }
 
 /// Ends the session: its transactions leave the line. Call it on every exit.
 pub fn Inbound.close(move session: Inbound, mut intake: Intake) { cancel(mut intake, session.submitter) }

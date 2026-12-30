@@ -15,6 +15,7 @@ priv const MAX_BYTES: u64 = 4096
 pub linear struct Guard {
     priv dir: str
     priv lock: std.os.Fd
+    priv file: str
     priv limits: Limits
     priv state: State
     priv poisoned: bool = false
@@ -35,11 +36,12 @@ pub fn Guard.create(dir: str, binding: Binding, holder: [u8; 16], floor: u64) ne
     }
     let lock = lock_directory(dir)?
     defer std.sys.close_quiet(move lock)
-    let present = std.sys.Fs.exists(journal_path(dir)) catch {
+    let file = journal_path(dir, lock)?
+    let present = std.sys.Fs.exists(file) catch {
         std.sys.IoError { kind, .. } => fail io_failure(kind),
     }
     if present { fail .Exists }
-    write(dir, State { binding, holder, floor })?
+    write(dir, lock, file, State { binding, holder, floor })?
 }
 
 /// Opens and locks the journal of `binding` for the producer instance `holder`.
@@ -48,7 +50,8 @@ pub fn Guard.open(dir: str, binding: Binding, holder: [u8; 16], limits: Limits) 
 {
     let lock = lock_directory(dir)?
     errdefer std.sys.close_quiet(move lock)
-    let data = std.sys.Fs.read_regular_bounded(journal_path(dir), MAX_BYTES) catch {
+    let file = journal_path(dir, lock)?
+    let data = std.sys.Fs.read_regular_bounded(file, MAX_BYTES) catch {
         std.sys.IoError { kind, .. } => match kind {
             .NotFound => fail .Missing,
             .Invalid => fail .Corrupt { reason: "not a journal file" },
@@ -58,8 +61,8 @@ pub fn Guard.open(dir: str, binding: Binding, holder: [u8; 16], limits: Limits) 
     let state = decode(data.view_of(), binding, holder)?
     // A process that failed during a write can leave a file that is visible but not yet
     // durable. Writing it again makes it durable before any decision rests on it.
-    write(dir, state)?
-    Guard { dir: dir.clone(), lock: move lock, limits, state }
+    write(dir, lock, file, state)?
+    Guard { dir: dir.clone(), file, lock, limits, state }
 }
 
 /// Records ownership evidence, ours or another holder's, so that a loss of ownership is durable.
@@ -104,7 +107,7 @@ priv fn Guard.usable(mut g: Guard) needs { std.sys.Fs } fails { Error } {
 /// guard refuses everything until a new one reads the journal.
 priv fn Guard.save(mut g: Guard) needs { std.sys.Fs } fails { Error } {
     if !g.state.changed { return }
-    write(g.dir, g.state) catch {
+    write(g.dir, g.lock, g.file, g.state) catch {
         e => {
             g.poisoned = true
             fail e
@@ -138,17 +141,29 @@ priv fn same_directory(dir: str, lock: std.os.Fd) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn journal_path(dir: str) -> str { "$dir/journal" }
+// On Linux, resolve the file, staging sibling, rename and directory sync
+// through the open descriptor. If the directory moves, none of these
+// operations can touch the journal of the new owner at the original path.
+// Virtual filesystems have no kernel descriptors and use their own names.
+priv fn journal_path(dir: str, lock: std.os.Fd) -> str needs { std.sys.Fs } fails { Error } {
+    if std.sys.Fs.native_fd(lock).is_none() { return "$dir/journal" }
+    if !std.sys.Fs.allow_native_child_mutations(lock) { fail .Poisoned }
+    let root = "/proc/self/fd/${lock.borrow().raw_fd()}"
+    if !same_directory(root, lock) { fail .Io { reason: "cannot resolve the locked journal directory" } }
+    "$root/journal"
+}
 
 priv fn io_failure(kind: std.sys.IoKind) -> Error { .Io { reason: kind.message() } }
 
 /// Replaces the journal: a new file, flushed, renamed over the old one, and the directory
 /// flushed.
-priv fn write(dir: str, s: State) needs { std.sys.Fs } fails { Error } {
+priv fn write(dir: str, lock: std.os.Fd, file: str, s: State) needs { std.sys.Fs } fails { Error } {
     let image = encode(s)
-    std.sys.Fs.write_durable(journal_path(dir), image.view_of(), .Stable) catch {
+    std.sys.Fs.write_durable(file, image.view_of(), .Stable) catch {
         std.sys.IoError { kind, .. } => fail io_failure(kind),
     }
+    // A durable intent in a displaced directory cannot authorize a reply.
+    if !same_directory(dir, lock) { fail .Poisoned }
 }
 
 /// Magic, version, binding, holder, floor, intent, grant and the other holders' runs, then the

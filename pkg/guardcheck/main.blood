@@ -1,0 +1,167 @@
+namespace guardcheck
+
+// `tests/forge_journal.py` drives the journal through these commands, one process each:
+//   guardcheck create DIR WHO FLOOR
+//   guardcheck session DIR WHO [OP]...
+// WHO and GRANTEE are `us` or `them`. A session opens the journal once, runs its operations in
+// order and keeps the lock until it exits. An OP is
+//   observe:GENERATION:GRANTEE:FROM:UNTIL
+//   reserve:SLOT:DIGEST:PARENT:GENERATION:GRANTEE:FROM:UNTIL
+//   held
+//   pause      (prints `paused` and waits for one line on stdin)
+// DIGEST and PARENT are the byte that fills the 32-byte digest and parent hash. The candidate for
+// a slot follows a tip in the slot before it, and is asked 100 ms into its slot. Each operation
+// prints one line, `ok ...` or `err ... ERROR`. Exit: 0 done, 2 usage, 3 the journal did not
+// open, 5 I/O failure.
+
+priv const USAGE: str = "usage: guardcheck create DIR WHO FLOOR | session DIR WHO [OP]..."
+
+/// Slots last one second from here.
+priv const START_MS: u64 = 1_000_000
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try { command(std.os.args())? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("guardcheck: $kind")
+            5
+        },
+        std.Malformed | std.Overflow => usage(),
+        e => {
+            std.sys.Stdio.eprintln("guardcheck: $e")
+            5
+        },
+    }
+}
+
+priv fn command(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, eras.Error } {
+    if args.len() < 3 { return usage() }
+    let dir = args[1].clone()
+    let holder = who(args[2])?
+    if args[0] == "create" && args.len() == 4 {
+        let floor = std.num.parse_u64(args[3])?
+        match (try forgeguard.Guard.create(dir, binding(), holder, floor)) {
+            .Ok(_) => say("ok create")?,
+            .Err(e) => say("err create $e")?,
+        }
+        return 0
+    }
+    if args[0] != "session" { return usage() }
+    let time = timeline()?
+    let g = match (try forgeguard.Guard.open(dir, binding(), holder, limits())) {
+        .Ok(g) => g,
+        .Err(e) => {
+            say("err open $e")?
+            return 3
+        },
+    }
+    defer forgeguard.Guard.close(move g)
+    say("ok open ${state(g)}")?
+    for i in 3..args.len() {
+        step(mut g, std.text.split(args[i], ":"), time)?
+    }
+    0
+}
+
+priv fn step(mut g: forgeguard.Guard, op: Vec<str>, time: eras.Timeline)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if op[0] == "pause" && op.len() == 1 {
+        pause()?
+    } else if op[0] == "held" && op.len() == 1 {
+        say("ok held ${state(g)}")?
+    } else if op[0] == "observe" && op.len() == 5 {
+        let grant = grant_of(op, 1)?
+        match (try forgeguard.Guard.observe(mut g, grant)) {
+            .Ok(_) => say("ok observe ${state(g)}")?,
+            .Err(e) => say("err observe $e")?,
+        }
+    } else if op[0] == "reserve" && op.len() == 8 {
+        let slot = std.num.parse_u64(op[1])?
+        let digest: [u8; 32] = [byte_of(op[2])?; 32]
+        let tip = wire.Tip {
+            point: .At { slot: slot - 1, hash: [byte_of(op[3])?; 32] },
+            number: slot - 1,
+        }
+        let request = forgeguard.Request {
+            candidate: forgeguard.Candidate {
+                binding: binding(), era: 1, slot, number: slot, parent: tip.point, digest,
+            },
+            receipt: forgeguard.Receipt { digest, parent: tip.point, slot, era: 1, valid: true },
+            grant: grant_of(op, 4)?,
+            clock: forgeguard.Clock { unix_ms: START_MS + slot * 1000 + 100, error_ms: 0 },
+        }
+        match (try forgeguard.Guard.reserve(mut g, request, tip, time)) {
+            .Ok(held) => say("ok reserve ${describe(held)} floor=${g.floor()}")?,
+            .Err(e) => say("err reserve $e")?,
+        }
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+}
+
+priv fn state(g: forgeguard.Guard) -> str {
+    let held = match g.held() {
+        .Some(h) => describe(h),
+        .None => "held=none",
+    }
+    "floor=${g.floor()} $held"
+}
+
+priv fn describe(r: forgeguard.Reservation) -> str {
+    "slot=${r.slot} digest=${r.digest[0]} parent=${r.parent_hash[0]} generation=${r.generation}"
+}
+
+/// GENERATION, GRANTEE, FROM and UNTIL, from `op[at]` on.
+priv fn grant_of(op: Vec<str>, at: u64) -> forgeguard.Grant fails { std.Malformed, std.Overflow } {
+    forgeguard.Grant {
+        binding: binding(),
+        holder: who(op[at + 1])?,
+        generation: std.num.parse_u64(op[at])?,
+        from: std.num.parse_u64(op[at + 2])?,
+        until: std.num.parse_u64(op[at + 3])?,
+    }
+}
+
+priv fn who(name: str) -> [u8; 16] fails { std.Malformed } {
+    if name == "us" { return [1; 16] }
+    if name == "them" { return [2; 16] }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn byte_of(text: str) -> u8 fails { std.Malformed, std.Overflow } {
+    let value = std.num.parse_u64(text)?
+    if value > 255 { fail std.Malformed { at: 0 } }
+    value.to_u8()
+}
+
+priv fn binding() -> forgeguard.Binding {
+    forgeguard.Binding { chain: forgeguard.Chain { magic: 42, genesis: [7; 32] }, pool: [3; 28] }
+}
+
+/// Two eras of 100 slots. The second starts at epoch 0, so every slot is in it: era 1.
+priv fn timeline() -> eras.Timeline fails { eras.Error } {
+    let params = eras.Params { epoch_length: 100, slot_length_ms: 1000, safe_zone: .None, genesis_window: 10 }
+    let t = eras.Timeline.new(START_MS, [params, params])?
+    t.confirm(1, 0, .None)?
+    t
+}
+
+priv fn limits() -> forgeguard.Limits { forgeguard.Limits { deadline_ms: 500, max_error_ms: 50 } }
+
+priv fn pause() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("paused")?
+    let byte = std.bytes.Bytes.with_capacity(1)
+    while std.sys.Stdio.read_in_max(mut byte, 1)? != 0 {
+        if byte.view_of()[0] == '\n' { return }
+        byte.clear()
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}

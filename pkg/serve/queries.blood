@@ -7,12 +7,27 @@ priv enum QueryError {
     Stop { detail: str }
 }
 
+// Origin has no block and all of its answers come from the immutable
+// genesis data. It needs the protocol lease but no RocksDB snapshot.
+priv enum QueryPin { Genesis, Stored(store.Pin) }
+
+priv fn QueryPin.tip(pin: QueryPin) -> wire.Tip {
+    match pin {
+        .Genesis => wire.Tip { point: .Origin, number: 0 },
+        .Stored(block) => block.tip(),
+    }
+}
+
+priv fn unpin(mut db: store.Store, move pin: QueryPin) needs { store.Native } {
+    if move pin is .Stored(block) { db.unpin(move block) }
+}
+
 pub struct Client {
     priv id: u64
     priv trusted: bool
     priv idle_since: Option<u64> = .None
     priv version: localquery.Version
-    priv server: acquire.Server<store.Pin>
+    priv server: acquire.Server<QueryPin>
     priv paged: Option<Paged> = .None
     priv detail: Option<Detail> = .None
     priv started_ns: Option<u64> = .None
@@ -70,7 +85,7 @@ priv fn select_height(db: store.Store, target: localquery.Target) -> Result<u64,
 // or a successful reopen. Finish a response from one view, never two.
 fn Client.expire_view(mut c: Client, mut db: store.Store, now: u64) needs { store.Native } {
     if c.expires_ns == 0 || now < c.expires_ns || c.paged.is_some() || c.detail.is_some() { return }
-    if c.server.pin() is .Some(pin) { db.release(pin.snapshot()) }
+    if c.server.pin() is .Some(.Stored(block)) { db.release(block.snapshot()) }
     c.expires_ns = 0
 }
 
@@ -79,7 +94,7 @@ priv fn Client.refresh(mut c: Client, mut db: store.Store, now: u64, message: [u
     if c.view_ns == 0 { return }
     c.expire_view(mut db, now)
     let .Some(old) = c.server.pin() else { return }
-    if c.expires_ns != 0 && old.active(db) { return }
+    if c.expires_ns != 0 && (old is .Genesis || old is .Stored(block) && block.active(db)) { return }
     // Only inspect the request here after expiry. Release and ReAcquire
     // must still work when there is no way to reopen the old view.
     if !(localquery.Request.decode(message)? is .Query { .. }) { return }
@@ -89,9 +104,9 @@ priv fn Client.refresh(mut c: Client, mut db: store.Store, now: u64, message: [u
     let .Ok(height) = select_height(db, .SpecificPoint { point })? else { fail .Close }
     let fresh = db.pin(height) catch { e => fail stop(e) }
     let tip = fresh.tip()
-    match move c.server.repin(tip, move fresh) {
-        .Ok(stale) => db.unpin(move stale),
-        .Err(unused) => { db.unpin(move unused); fail .Close },
+    match move c.server.repin(tip, QueryPin.Stored(move fresh)) {
+        .Ok(stale) => unpin(mut db, move stale),
+        .Err(unused) => { unpin(mut db, move unused); fail .Close },
     }
     c.expires_ns = std.perf.now_ns().saturating_add(c.view_ns)
 }
@@ -105,15 +120,17 @@ priv fn select(mut c: Client, mut db: store.Store, time: eras.Timeline, start: l
             return
         },
     }
-    let pin = db.pin(height) catch { e => fail stop(e) }
+    let pin: QueryPin = if height == 0 { .Genesis } else {
+        .Stored(db.pin(height) catch { e => fail stop(e) })
+    }
     let view = acquire.view_at(time, pin.tip(), start) catch {
         _ => {
-            db.unpin(move pin)
+            unpin(mut db, move pin)
             fail QueryError.Stop { detail: "the pinned tip is outside the committed history" }
         },
     }
     if move c.server.acquired(move view, move pin, mut out) is .Some(unused) {
-        db.unpin(move unused)
+        unpin(mut db, move unused)
         fail .Close
     }
     if c.view_ns != 0 { c.expires_ns = std.perf.now_ns().saturating_add(c.view_ns) }
@@ -121,11 +138,11 @@ priv fn select(mut c: Client, mut db: store.Store, time: eras.Timeline, start: l
 
 // GetCBOR writes the result of the inner query at the highest supported
 // version, as a byte string. Bound recursive wrappers independently of CBOR.
-priv fn answer(db: store.Store, pin: store.Pin, origin: Origin, request: acquire.LedgerRequest,
+priv fn answer(db: store.Store, pin: QueryPin, origin: Origin, request: acquire.LedgerRequest,
     version: localquery.Version, depth: u64, mut out: cbor.Encoder)
     -> Option<Deferred> needs { store.Native } fails { QueryError, cbor.Error, localquery.Error, acquire.Error } {
-    if pin.tip().point != .Origin && request.era != .Byron {
-        let stream = ledgerindex.map_scan(db, pin, request, version) catch { e => fail index_error(e) }
+    if pin is .Stored(block) && request.era != .Byron {
+        let stream = ledgerindex.map_scan(db, block, request, version) catch { e => fail index_error(e) }
         if move stream is .Some(scan) { return .Some(.Map(Paged { scan, wrappers: depth })) }
     }
     if request.query is .Other && request.era != .Byron {
@@ -178,13 +195,13 @@ priv fn answer(db: store.Store, pin: store.Pin, origin: Origin, request: acquire
             return .None
         }
     }
-    if pin.tip().point is .Origin {
+    if pin is .Stored(block) {
+        ledgerindex.answer(db, block, request, version, mut out) catch { e => fail index_error(e) }
+    } else {
         match origin.ledger {
             .Byron(initial) => initial.answer(request, mut out) catch { _ => fail QueryError.Close },
             .Shelley(state) => ledgerindex.answer_genesis(state, request, version, mut out) catch { e => fail index_error(e) },
         }
-    } else {
-        ledgerindex.answer(db, pin, request, version, mut out) catch { e => fail index_error(e) }
     }
     .None
 }
@@ -201,10 +218,10 @@ priv fn consume(mut c: Client, mut db: store.Store, time: eras.Timeline, start: 
     match move step {
         .Reply => {},
         .Config => origin.config.answer(c.version, mut out) catch { _ => fail QueryError.Close },
-        .Release { pin } => db.unpin(move pin),
+        .Release { pin } => unpin(mut db, move pin),
         .Done => c.server = acquire.Server.new(c.version, acquire.Limits {}),
         .Select { target, released } => {
-            if move released is .Some(pin) { db.unpin(move pin) }
+            if move released is .Some(pin) { unpin(mut db, move pin) }
             select(mut c, mut db, time, start, target, mut out)?
         },
         .Ledger { request } => {
@@ -246,7 +263,7 @@ priv fn release(mut clients: Vec<Client>, mut db: store.Store, id: u64) needs { 
     for i in 0..clients.len() {
         if clients[i].id != id { continue }
         let .Some(c) = (try clients.swap_remove(i)).ok() else { return }
-        if move c.server.close() is .Some(pin) { db.unpin(move pin) }
+        if move c.server.close() is .Some(pin) { unpin(mut db, move pin) }
         return
     }
 }

@@ -235,8 +235,14 @@ def exercise(args, work):
         # The client holds the origin while the first block and the tip arrive.
         with n2c.Client(sock, magic, version=version) as pinned:
             assert point(pinned) == []
+            if args.mode == 'serve':
+                assert sync_metrics()['snapshots'] == 0, 'origin must not retain a database view'
             if name != 'prime-testnet':
                 updates = pinned.query([0, [0, [0, 0]]])
+            else:
+                # Prime testnet starts in Babbage. The whole-state query must
+                # still use genesis after the first blocks have arrived.
+                epoch = pinned.query([0, [0, [n2c.ERAS.index('Babbage'), [12]]]])
             upstream.write_text(json.dumps(topology(name, info['port'])))
             started = time.monotonic()
             relay.send_signal(signal.SIGHUP)
@@ -245,6 +251,8 @@ def exercise(args, work):
             assert point(pinned) == []
             if name != 'prime-testnet':
                 assert pinned.query([0, [0, [0, 0]]]) == updates
+            else:
+                assert pinned.query([0, [0, [n2c.ERAS.index('Babbage'), [12]]]]) == epoch
             pinned.send(n2c.STATE_QUERY, [9])
             assert n2c.decode(pinned.receive(n2c.STATE_QUERY)) == [1] and point(pinned) == wanted
         check_blocks(info, RELAY_PORT)

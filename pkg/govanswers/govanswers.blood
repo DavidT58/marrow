@@ -15,11 +15,18 @@ pub enum Error {
 }
 
 priv const CONSTITUTION: u8 = 0x90
-priv const DREPS: u8 = 0x91
+// One record per registered DRep, `0x91, rank, hash`: `[expiry, anchor list, deposit]`, the
+// expiry without the dormant epochs that the ledger has yet to add.
+priv const DREP: u8 = 0x91
 priv const COMMITTEE: u8 = 0x92
 // One record per delegating account, `0x93, key or script, hash`: its DRep.
 priv const DELEGATEE: u8 = 0x93
 priv const PROPOSALS: u8 = 0x94
+// `[epoch, dormant epochs]`, which the DRep expiries count.
+priv const DORMANCY: u8 = 0x95
+// One empty record per member of a DRep's reverse delegation set: `0x96`, then `rank, hash` of the
+// DRep and of the delegator. Their byte order is the order of the answers.
+priv const DELEGATOR: u8 = 0x96
 priv const END: u8 = 0x98
 
 // The kinds of the credential in a delegation record.
@@ -36,61 +43,132 @@ pub fn handles(tag: u64) -> bool {
 /// Appends the records that the block which `s` applied last changes: call it right after that
 /// block. The first block writes every record. Before Conway there are none.
 ///
-/// The constitution and the proposals of the boundary's snapshot change only at a boundary, the
-/// DReps and the committee only when the block says so. The snapshot holds every vote of every
-/// proposal, so an equal rewrite would copy all of them into the log and undo record of the block.
+/// Each DRep and each member of a delegator set has a record of its own, and a block writes only
+/// those whose values it changes. The constitution and the proposals of the boundary's snapshot
+/// change only at a boundary, the committee only when the block says so. The snapshot holds every
+/// vote of every proposal, so an equal rewrite would copy all of them into the log and undo record
+/// of the block.
 pub fn writes(s: ledger.State, change: ledger.Change, mut out: Vec<store.Write>) fails { Error } {
     if !conway(s) { return }
     let first = s.height == 1
     let boundary = first || change.epoch_changed()
     if boundary { out.push(.Put { key: [CONSTITUTION], value: constitution_record(s) }) }
-    if first || change.dreps_changed() { out.push(.Put { key: [DREPS], value: dreps_record(s) }) }
+    if first {
+        full_writes(s.voters, s.stake, s.account.epoch(), mut out)
+    } else {
+        // Both count in the expiry of each DRep.
+        let recount: Option<u64> = if boundary || change.dormancy_changed() { .Some(s.account.epoch()) } else { .None }
+        voting_writes(s.voters, s.stake, recount, change.dreps(), change.delegations(), mut out)
+    }
     if first || change.committee_changed() {
         out.push(.Put { key: [COMMITTEE], value: committee_record(s)? })
     }
     if boundary { out.push(.Put { key: [PROPOSALS], value: proposals_record(s)? }) }
-    let credentials = if first { s.stake.credentials() } else { change.accounts() }
-    for credential in credentials {
-        if delegatee(s, credential) is .Some(value) {
-            out.push(.Put { key: delegatee_key(credential), value })
-        } else if !first {
-            out.push(.Delete { key: delegatee_key(credential) })
+}
+
+// Every DRep, delegatee, delegator and dormancy record of a state at `epoch`, as the first block
+// writes them.
+priv fn full_writes(voting: voters.State, accounts: staking.State, epoch: u64, mut out: Vec<store.Write>) {
+    for (key, value) in move voting_records(voting, accounts, epoch) { out.push(.Put { key, value }) }
+    for (credential, _) in voting.dreps() {
+        for delegator in accounts.drep_delegators(credential) {
+            out.push(.Put { key: delegator_key(credential, delegator), value: [] })
+        }
+    }
+}
+
+// The DRep, delegatee and delegator records whose values a block changed, and the dormancy record
+// when `recount` gives the epoch after a change of the epoch or of the dormant epochs. `dreps` and
+// `delegations` hold what the records were before the block.
+priv fn voting_writes(
+    voting: voters.State, accounts: staking.State, recount: Option<u64>,
+    dreps: std.BTreeMap<address.Credential, Option<voters.Drep>>, delegations: staking.Delegations,
+    mut out: Vec<store.Write>,
+) {
+    if recount is .Some(epoch) {
+        out.push(.Put { key: [DORMANCY], value: dormancy_record(epoch, voting.dormant_epochs()) })
+    }
+    dreps.for_each { credential, before =>
+        let now = voting.drep(credential)
+        if now != before {
+            let key = drep_key(credential)
+            out.push(if now is .Some(drep) { .Put { key, value: drep_record(drep) } } else { .Delete { key } })
+        }
+    }
+    delegations.accounts.for_each { credential, before =>
+        let now = delegated_to(accounts, credential)
+        if now != before {
+            let key = delegatee_key(credential)
+            out.push(if now is .Some(drep) { .Put { key, value: drep_value(drep) } } else { .Delete { key } })
+        }
+    }
+    delegations.members.for_each { member, held =>
+        let holds = accounts.is_delegator(member.drep, member.delegator)
+        if holds != held {
+            let key = delegator_key(member.drep, member.delegator)
+            out.push(if holds { .Put { key, value: [] } } else { .Delete { key } })
         }
     }
 }
 
 /// Checks every record of the store against `s`, at its tip: none is missing, changed or extra.
 pub fn verify(db: store.Store, s: ledger.State) needs { store.Native } fails { Error } {
-    let expected: Vec<(Vec<u8>, Vec<u8>)> = []
-    if s.height > 0 && conway(s) {
-        expected = records(s)?
-        for credential in s.stake.credentials() {
-            if delegatee(s, credential) is .Some(value) { expected.push((delegatee_key(credential), value)) }
-        }
-        expected.sort_by { a, b => std.bytes.cmp(a.0.view_of(), b.0.view_of()) }
+    if s.height == 0 || !conway(s) { return check_records(db, [], voters.State.new(), s.stake)? }
+    let head = voting_records(s.voters, s.stake, s.account.epoch())
+    head.push(([CONSTITUTION], constitution_record(s)))
+    head.push(([COMMITTEE], committee_record(s)?))
+    head.push(([PROPOSALS], proposals_record(s)?))
+    check_records(db, head, s.voters, s.stake)?
+}
+
+// Fails unless the governance records of the store are exactly those of `head` and then the
+// delegator records of the DReps of `voting`, which sort last.
+priv fn check_records(
+    db: store.Store, move head: Vec<(Vec<u8>, Vec<u8>)>, voting: voters.State, accounts: staking.State,
+) needs { store.Native } fails { Error } {
+    head.sort_by { a, b => std.bytes.cmp(a.0.view_of(), b.0.view_of()) }
+    let records = Records { from: [CONSTITUTION], page: [], at: 0, last: false }
+    for (key, value) in head { records.expect(db, key.view_of(), value.view_of())? }
+    let dreps: Vec<address.Credential> = []
+    for (credential, _) in voting.dreps() { dreps.push(credential) }
+    // One set at a time: the sets hold all delegators.
+    for credential in sorted(dreps.view_of()) {
+        let delegators = accounts.drep_delegators(credential)
+        delegators.sort_by { a, b => order(a, b) }
+        for delegator in delegators { records.expect(db, delegator_key(credential, delegator).view_of(), [])? }
     }
-    let from: Vec<u8> = [CONSTITUTION]
-    let at: u64 = 0
-    let done = false
-    while !done {
-        let page = try { db.state_scan(from.view_of(), PAGE)? } catch { error => fail Error.Store { error } }
-        done = page.len() < PAGE
-        for entry in page {
-            if entry.key[0] >= END {
-                done = true
-                break
-            }
-            if at == expected.len() || entry.key != expected[at].0 || entry.value != expected[at].1 {
-                fail .Corrupt { reason: "a governance record differs from the ledger" }
-            }
-            at += 1
-        }
-        if !done {
-            from = page[page.len() - 1].key.clone()
-            from.push(0)
+    if records.more(db)? { fail .Corrupt { reason: "a governance record differs from the ledger" } }
+}
+
+// The governance records of the store in key order, read a page at a time.
+priv struct Records {
+    from: Vec<u8>
+    page: Vec<store.Entry>
+    at: u64
+    last: bool
+}
+
+// Whether a record is left. It reads the next page when this one is done.
+priv fn Records.more(mut r: Records, db: store.Store) -> bool needs { store.Native } fails { Error } {
+    if r.at == r.page.len() && !r.last {
+        r.page = try { db.state_scan(r.from.view_of(), PAGE, .None, .Before(END))? } catch { error => fail Error.Store { error } }
+        r.at = 0
+        r.last = r.page.len() < PAGE
+        if !r.page.is_empty() {
+            r.from = r.page[r.page.len() - 1].key.clone()
+            r.from.push(0)
         }
     }
-    if at != expected.len() { fail .Corrupt { reason: "a governance record is missing" } }
+    r.at < r.page.len()
+}
+
+priv fn Records.expect(mut r: Records, db: store.Store, key: [u8], value: [u8])
+    needs { store.Native } fails { Error } {
+    if !r.more(db)? { fail .Corrupt { reason: "a governance record is missing" } }
+    if !std.bytes.eq(r.page[r.at].key.view_of(), key) || !std.bytes.eq(r.page[r.at].value.view_of(), value) {
+        fail .Corrupt { reason: "a governance record differs from the ledger" }
+    }
+    r.at += 1
 }
 
 /// Writes the result of the Conway query `request` at the height that `pin` holds: one item. On a
@@ -123,7 +201,11 @@ pub fn answer(
             write_delegatees(found.view_of(), mut result)
         },
         .Constitution => respond(query, required(db, pin, CONSTITUTION)?.view_of(), mut result)?,
-        .Dreps { .. } | .DrepDelegations { .. } => respond(query, required(db, pin, DREPS)?.view_of(), mut result)?,
+        .Dreps { credentials } => {
+            let (epoch, dormant) = stored_dormancy(db, pin)?
+            write_dreps(stored_dreps(db, pin, credentials.view_of())?.view_of(), epoch, dormant, mut result)?
+        },
+        .DrepDelegations { dreps } => write_delegations(stored_delegations(db, pin, dreps)?, mut result),
         .Committee { .. } => respond(query, required(db, pin, COMMITTEE)?.view_of(), mut result)?,
         .Proposals { .. } => respond(query, required(db, pin, PROPOSALS)?.view_of(), mut result)?,
     }
@@ -145,12 +227,15 @@ pub fn answer_genesis(
             wanted.sort_by { a, b => order(a, b) }
             let found: Vec<(address.Credential, Vec<u8>)> = []
             for credential in wanted {
-                if delegatee(s, credential) is .Some(value) { found.push((credential, value)) }
+                if delegated_to(s.stake, credential) is .Some(drep) { found.push((credential, drep_value(drep))) }
             }
             write_delegatees(found.view_of(), mut result)
         },
         .Constitution => respond(query, constitution_record(s).view_of(), mut result)?,
-        .Dreps { .. } => respond(query, dreps_record(s).view_of(), mut result)?,
+        .Dreps { credentials } => {
+            let found = state_dreps(s.stake, s.voters, credentials.view_of())
+            write_dreps(found.view_of(), s.account.epoch(), s.voters.dormant_epochs(), mut result)?
+        },
         .Committee { .. } => respond(query, committee_record(s)?.view_of(), mut result)?,
         .Proposals { .. } => respond(query, proposals_record(s)?.view_of(), mut result)?,
         .DrepDelegations { dreps } => write_delegations(state_delegations(s.stake, s.voters, dreps), mut result),
@@ -160,13 +245,15 @@ pub fn answer_genesis(
 
 priv fn conway(s: ledger.State) -> bool { localquery.Era.from_index(s.time.current_era()) == .Some(.Conway) }
 
-priv fn records(s: ledger.State) -> Vec<(Vec<u8>, Vec<u8>)> fails { Error } {
-    [
-        ([CONSTITUTION], constitution_record(s)),
-        ([DREPS], dreps_record(s)),
-        ([COMMITTEE], committee_record(s)?),
-        ([PROPOSALS], proposals_record(s)?),
-    ]
+// The DRep, delegatee and dormancy records of a state at `epoch`. Its delegator records sort after
+// them.
+priv fn voting_records(voting: voters.State, accounts: staking.State, epoch: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = [([DORMANCY], dormancy_record(epoch, voting.dormant_epochs()))]
+    for (credential, drep) in voting.dreps() { out.push((drep_key(credential), drep_record(drep))) }
+    for credential in accounts.credentials() {
+        if delegated_to(accounts, credential) is .Some(drep) { out.push((delegatee_key(credential), drep_value(drep))) }
+    }
+    out
 }
 
 priv fn stored(db: store.Store, pin: store.Pin, key: Vec<u8>) -> Option<Vec<u8>> needs { store.Native } fails { Error } {
@@ -195,12 +282,171 @@ pub fn pool_vote(db: store.Store, pin: store.Pin, reward: address.Credential)
     govstate.vote_of(.Some(delegated(value.view_of())?))
 }
 
-priv fn delegatee(s: ledger.State, credential: address.Credential) -> Option<Vec<u8>> {
-    let .Some(account) = s.stake.account(credential) else { return .None }
-    let .Some(drep) = account.drep else { return .None }
+priv fn delegated_to(accounts: staking.State, credential: address.Credential) -> Option<certificates.DRep> {
+    if accounts.account(credential) is .Some(account) { account.drep } else { .None }
+}
+
+priv fn drep_value(drep: certificates.DRep) -> Vec<u8> {
     let out = cbor.Encoder.new()
     write_drep(drep, mut out)
-    .Some(out.finish())
+    out.finish()
+}
+
+priv fn drep_record(drep: voters.Drep) -> Vec<u8> {
+    let out = cbor.Encoder.new()
+    out.array(3)
+    out.u64(drep.expiry)
+    write_anchor_list(drep.anchor, mut out)
+    out.u64(drep.deposit)
+    out.finish()
+}
+
+priv fn dormancy_record(epoch: u64, dormant: u64) -> Vec<u8> {
+    let out = cbor.Encoder.new()
+    out.array(2)
+    out.u64(epoch)
+    out.u64(dormant)
+    out.finish()
+}
+
+// `rank, hash`: the byte order of these is the reference's order of credentials.
+priv fn push_ranked(credential: address.Credential, mut key: Vec<u8>) {
+    let (kind, hash) = rank(credential)
+    key.push(kind)
+    key.push_bytes(hash)
+}
+
+// The credential that [[push_ranked]] wrote as `bytes`.
+priv fn ranked(bytes: [u8]) -> address.Credential fails { Error } {
+    if bytes.len() != 29 || bytes[0] > 1 { fail .Corrupt { reason: "a bad DRep record key" } }
+    let hash: [u8; 28] = [0; 28]
+    let _ = std.slice.copy_bytes(mut hash, bytes[1..])
+    if bytes[0] == 0 { .Script { hash } } else { .Key { hash } }
+}
+
+priv fn drep_key(credential: address.Credential) -> Vec<u8> {
+    let key: Vec<u8> = [DREP]
+    push_ranked(credential, mut key)
+    key
+}
+
+priv fn delegator_key(drep: address.Credential, delegator: address.Credential) -> Vec<u8> {
+    let key: Vec<u8> = [DELEGATOR]
+    push_ranked(drep, mut key)
+    push_ranked(delegator, mut key)
+    key
+}
+
+// All records with this prefix, including the exact key when present.
+priv fn under(db: store.Store, pin: store.Pin, prefix: [u8]) -> Vec<store.Entry>
+    needs { store.Native } fails { Error } {
+    let out: Vec<store.Entry> = []
+    let from = prefix.to_vec()
+    loop {
+        let page = try { pin.scan(db, from.view_of(), PAGE, .Prefix(prefix.len()))? } catch { error => fail Error.Store { error } }
+        let full = page.len() == PAGE
+        for entry in move page { out.push(entry) }
+        if !full { return out }
+        from = out[out.len() - 1].key.clone()
+        from.push(0)
+    }
+}
+
+priv fn stored_dormancy(db: store.Store, pin: store.Pin) -> (u64, u64) needs { store.Native } fails { Error } {
+    let record = required(db, pin, DORMANCY)?
+    let view = record.view_of()
+    try {
+        let d = cbor.Decoder.standard(view)?
+        if d.array(view)? != .Some(2) { fail .Corrupt { reason: "a bad dormancy record" } }
+        let epoch = d.u64(view)?
+        let dormant = d.u64(view)?
+        d.expect_end()?
+        (epoch, dormant)
+    } catch {
+        cbor.Error { .. } => fail .Corrupt { reason: "a governance record does not decode" },
+        e => fail e,
+    }
+}
+
+// The registered DReps that `wanted` names, all of them when it is empty, from their records in
+// the order of the answer. `wanted` is in that order, without repeats.
+priv fn stored_dreps(db: store.Store, pin: store.Pin, wanted: [address.Credential]) -> Vec<Listed>
+    needs { store.Native } fails { Error } {
+    let found: Vec<Listed> = []
+    if wanted.is_empty() {
+        let records = under(db, pin, [DREP])?
+        for entry in mut records {
+            let credential = ranked(entry.key.view_of()[1..])?
+            found.push(Listed { credential, record: std.mem.take(mut entry.value), delegators: [] })
+        }
+        fill_delegators(db, pin, mut found)?
+    } else {
+        for credential in wanted {
+            if stored(db, pin, drep_key(credential))? is .Some(record) {
+                found.push(Listed { credential, record, delegators: stored_delegators(db, pin, credential)? })
+            }
+        }
+    }
+    found
+}
+
+// Fills the delegator sets of `dreps`, every registered DRep in key order, in one pass over the
+// member records, which have the same order.
+priv fn fill_delegators(db: store.Store, pin: store.Pin, mut dreps: Vec<Listed>)
+    needs { store.Native } fails { Error } {
+    let from: Vec<u8> = [DELEGATOR]
+    let at: u64 = 0
+    loop {
+        let page = try { pin.scan(db, from.view_of(), PAGE, .Prefix(1))? } catch { error => fail Error.Store { error } }
+        for entry in page {
+            if entry.key.len() != 59 { fail .Corrupt { reason: "a bad DRep delegator key" } }
+            let drep = ranked(entry.key.view_of()[1..30])?
+            while at < dreps.len() && order(dreps[at].credential, drep) is .Less { at += 1 }
+            if at < dreps.len() && dreps[at].credential == drep {
+                dreps[at].delegators.push(ranked(entry.key.view_of()[30..])?)
+            }
+        }
+        if page.len() < PAGE { return }
+        from = page[page.len() - 1].key.clone()
+        from.push(0)
+    }
+}
+
+// The reverse delegation set of `drep`, from its records, in the order of the answers.
+priv fn stored_delegators(db: store.Store, pin: store.Pin, drep: address.Credential) -> Vec<address.Credential>
+    needs { store.Native } fails { Error } {
+    let prefix: Vec<u8> = [DELEGATOR]
+    push_ranked(drep, mut prefix)
+    let out: Vec<address.Credential> = []
+    for entry in under(db, pin, prefix.view_of())? { out.push(ranked(entry.key.view_of()[30..])?) }
+    out
+}
+
+// The delegator sets of the registered DReps of `wanted`, all of them credential DReps.
+priv fn stored_delegations(db: store.Store, pin: store.Pin, wanted: std.BTreeSet<certificates.DRep>)
+    -> std.BTreeMap<certificates.DRep, Vec<address.Credential>> needs { store.Native } fails { Error } {
+    let found = std.BTreeMap.new<certificates.DRep, Vec<address.Credential>>()
+    for drep in wanted.to_vec_cloned() {
+        let .Some(credential) = drep_credential(drep) else { continue }
+        if stored(db, pin, drep_key(credential))? is .Some(_) {
+            found.insert(drep, stored_delegators(db, pin, credential)?)
+        }
+    }
+    found
+}
+
+// The same DReps as [[stored_dreps]], from a ledger state itself.
+priv fn state_dreps(accounts: staking.State, voting: voters.State, wanted: [address.Credential]) -> Vec<Listed> {
+    let found: Vec<Listed> = []
+    for (credential, drep) in voting.dreps() {
+        if wanted.is_empty() || std.slice.any(wanted, { c => c == credential }) {
+            let delegators = accounts.drep_delegators(credential)
+            delegators.sort_by { a, b => order(a, b) }
+            found.push(Listed { credential, record: drep_record(drep), delegators })
+        }
+    }
+    found.sort_by { a, b => order(a.credential, b.credential) }
+    found
 }
 
 priv fn write_delegatees(found: [(address.Credential, Vec<u8>)], mut out: cbor.Encoder) {
@@ -247,38 +493,6 @@ priv fn write_delegations(found: std.BTreeMap<certificates.DRep, Vec<address.Cre
 priv fn constitution_record(s: ledger.State) -> Vec<u8> {
     let out = cbor.Encoder.new()
     write_constitution(s.gov.constitution(), mut out)
-    out.finish()
-}
-
-// `[[credential, state], ...]` in the reference's order. The expiry counts the dormant epochs that
-// the ledger has not yet added (`updateDormantDRepExpiry` in the query).
-priv fn dreps_record(s: ledger.State) -> Vec<u8> {
-    let epoch = s.account.epoch()
-    let dormant = s.voters.dormant_epochs()
-    let dreps = s.voters.dreps()
-    dreps.sort_by { a, b => order(a.0, b.0) }
-    let pairs: Vec<(Vec<u8>, Vec<u8>)> = []
-    for (credential, drep) in dreps {
-        let shifted = drep.expiry.wrapping_add(dormant)
-        let expiry = if shifted >= epoch { shifted } else { drep.expiry }
-        let state = cbor.Encoder.new()
-        write_drep_state(expiry, drep.anchor, drep.deposit, s.stake.drep_delegators(credential).view_of(), mut state)
-        let key = cbor.Encoder.new()
-        write_credential(credential, mut key)
-        pairs.push((key.finish(), state.finish()))
-    }
-    pair_record(pairs.view_of())
-}
-
-// `[[key, value], ...]`, each as a byte string.
-priv fn pair_record(pairs: [(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-    let out = cbor.Encoder.new()
-    out.array(pairs.len())
-    for i in 0..pairs.len() {
-        out.array(2)
-        out.bytes(pairs[i].0.view_of())
-        out.bytes(pairs[i].1.view_of())
-    }
     out.finish()
 }
 

@@ -1,0 +1,479 @@
+// The records that a block writes after the first one, from the records of changes that its
+// certificates, votes and boundary step leave, as `writes` writes them. After each block the store
+// must hold what restart verification expects, and answer as the ledger itself would.
+namespace govanswers
+
+priv fn env_at(epoch: u64, major: u64) -> staking.Env {
+    staking.Env {
+        epoch, slot: 1000, next_epoch_slot: 2000, stability_window: 300, era: staking.CONWAY,
+        protocol_major: major, protocol_minor: 0, network: .Testnet, key_deposit: 2, pool_deposit: 500,
+        drep_deposit: 5, min_pool_cost: 0, e_max: 18, reserves: 0, treasury: 0,
+    }
+}
+
+priv fn applied(mut accounts: staking.State, mut voting: voters.State, certificate: certificates.Certificate,
+    env: staking.Env, mut undo: voters.Undo) fails { voters.Error, staking.Error } {
+    let context = voters.Context { drep_activity: 20, members: [], proposed: [] }
+    voting.certificate(mut accounts, certificate, 0, 0, env, context, mut undo)?
+}
+
+// A transaction without certificates: its proposals end the dormancy, its DRep votes renew.
+priv fn balloted(mut accounts: staking.State, mut voting: voters.State, proposes: bool,
+    voters_of: [address.Credential], env: staking.Env, mut undo: voters.Undo)
+    fails { voters.Error, staking.Error } {
+    let context = voters.Context { drep_activity: 20, members: [], proposed: [] }
+    let _ = voting.apply(mut accounts, [], [], proposes, voters_of, 0, env, context, mut undo)?
+}
+
+priv fn registration(credential: address.Credential) -> certificates.Certificate {
+    .DrepRegistration { credential, deposit: 5, anchor: .None }
+}
+
+// What the block with these records of changes writes: `step` holds those of the boundary step and
+// `txs` those of the transactions; `epoch` is the one that the block ends in.
+priv fn block_writes(
+    voting: voters.State, accounts: staking.State, epoch: u64, new_epoch: bool, step: staking.Undo,
+    txs: voters.Undo,
+) -> Vec<store.Write> {
+    let delegations = staking.Delegations.new()
+    step.collect_delegations(mut delegations)
+    txs.collect_delegations(mut delegations)
+    let recount: Option<u64> = if new_epoch || txs.dormancy_changed() { .Some(epoch) } else { .None }
+    let out: Vec<store.Write> = []
+    voting_writes(voting, accounts, recount, txs.dreps(), delegations, mut out)
+    out
+}
+
+// `+key value` or `-key` in hex, in order.
+priv fn rendered(writes: [store.Write]) -> Vec<str> {
+    let out: Vec<str> = []
+    for write in writes {
+        match write {
+            .Put { key, value } => out.push("+${std.enc.hex_str(key.view_of())} ${std.enc.hex_str(value.view_of())}"),
+            .Delete { key } => out.push("-${std.enc.hex_str(key.view_of())}"),
+        }
+    }
+    ordered(out)
+}
+
+priv fn ordered(move lines: Vec<str>) -> Vec<str> {
+    lines.sort_by { a, b => std.Ord.cmp(a, b) }
+    lines
+}
+
+// The bytes of the keys and values that `writes` carries.
+priv fn carried(writes: [store.Write]) -> u64 {
+    let total: u64 = 0
+    for write in writes {
+        match write {
+            .Put { key, value } => total += key.len() + value.len(),
+            .Delete { key } => total += key.len(),
+        }
+    }
+    total
+}
+
+// Kind and hash of `credential` in hex, `script` and `key` giving the kinds.
+priv fn kinded(credential: address.Credential, script: u8, key: u8) -> str {
+    match credential {
+        .Script { hash } => "${std.enc.hex_str([script])}${std.enc.hex_str(hash)}",
+        .Key { hash } => "${std.enc.hex_str([key])}${std.enc.hex_str(hash)}",
+    }
+}
+
+priv fn drep_hex(drep: address.Credential) -> str { "91${kinded(drep, 0, 1)}" }
+
+priv fn member_hex(drep: address.Credential, delegator: address.Credential) -> str {
+    "96${kinded(drep, 0, 1)}${kinded(delegator, 0, 1)}"
+}
+
+priv fn delegatee_hex(account: address.Credential) -> str { "93${kinded(account, 1, 0)}" }
+
+// The DRep `[0, key hash]` or `[1, script hash]` of a delegatee record.
+priv fn chosen_hex(drep: address.Credential) -> str {
+    match drep {
+        .Key { hash } => "8200581c${std.enc.hex_str(hash)}",
+        .Script { hash } => "8201581c${std.enc.hex_str(hash)}",
+    }
+}
+
+priv fn writes_identity() -> store.Identity {
+    let digest: [u8; 32] = [0x91; 32]
+    store.Identity { network: "govanswers/writes", magic: 1, genesis: [digest], rollback_window: 16 }
+}
+
+priv fn snapshot(db: store.Store) -> Vec<str> needs { store.Native } fails { store.Error } {
+    let out: Vec<str> = []
+    for entry in db.state_scan([CONSTITUTION], 1_000_000)? {
+        out.push("${std.enc.hex_str(entry.key.view_of())} ${std.enc.hex_str(entry.value.view_of())}")
+    }
+    out
+}
+
+// Restart verification of the records of the DReps and delegations.
+priv fn verified(db: store.Store, voting: voters.State, accounts: staking.State, epoch: u64)
+    needs { store.Native } fails { Error } {
+    check_records(db, voting_records(voting, accounts, epoch), voting, accounts)?
+}
+
+// The GetDRepState answer from the ledger itself: the form that the records before this one kept
+// whole, each state with the delegator set that the ledger holds.
+priv fn reference_dreps(voting: voters.State, accounts: staking.State, epoch: u64, wanted: [address.Credential])
+    -> Vec<u8> {
+    let found: Vec<(address.Credential, voters.Drep)> = []
+    for (credential, drep) in move voting.dreps() {
+        if wanted.is_empty() || std.slice.any(wanted, { c => c == credential }) { found.push((credential, drep)) }
+    }
+    found.sort_by { a, b => order(a.0, b.0) }
+    let out = cbor.Encoder.new()
+    open_map(found.len(), mut out)
+    for (credential, drep) in found {
+        write_credential(credential, mut out)
+        let shifted = drep.expiry.wrapping_add(voting.dormant_epochs())
+        let expiry = if shifted >= epoch { shifted } else { drep.expiry }
+        write_drep_state(expiry, drep.anchor, drep.deposit, accounts.drep_delegators(credential).view_of(), mut out)
+    }
+    close(found.len(), mut out)
+    out.finish()
+}
+
+priv fn dreps_query(credentials: [address.Credential]) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(25)
+    e.tag(SET_TAG)
+    e.array(credentials.len())
+    for i in 0..credentials.len() { write_credential(credentials[i], mut e) }
+    e.finish()
+}
+
+// The tag 25 answers of the tip, whole and filtered, are those of the ledger, from the records and
+// from the ledger state as at the origin.
+priv fn answered_as_ledger(mut db: store.Store, voting: voters.State, accounts: staking.State, epoch: u64,
+    filter: [address.Credential]) needs { store.Native } fails { Error, store.Error, localquery.Error } {
+    let pin = db.pin(db.height())?
+    let all = dreps_query([])
+    assert answered(db, pin, all.view_of())? == reference_dreps(voting, accounts, epoch, [])
+    let some = dreps_query(filter)
+    assert answered(db, pin, some.view_of())? == reference_dreps(voting, accounts, epoch, filter)
+    let origin = cbor.Encoder.new()
+    write_dreps(state_dreps(accounts, voting, filter).view_of(), epoch, voting.dormant_epochs(), mut origin)?
+    assert origin.finish() == reference_dreps(voting, accounts, epoch, filter)
+    db.unpin(move pin)
+}
+
+test "a block writes only the records that it changes, and a rollback restores them" {
+    provide { std.sys.Host, store.Native } {
+        let accounts = staking.State.new([7; 16])
+        let voting = voters.State.new()
+        let k1 = numbered(KEY, 1)
+        let s2 = numbered(SCRIPT, 2)
+        let k3 = numbered(KEY, 3)
+        let a1 = numbered(KEY, 101)
+        let a2 = numbered(SCRIPT, 102)
+        let a3 = numbered(KEY, 103)
+        let a4 = numbered(KEY, 104)
+        let setup = voters.Undo.new()
+        for credential in [k1, s2, k3] {
+            applied(mut accounts, mut voting, registration(credential), env_at(10, 10), mut setup)?
+        }
+        for (account, drep) in [(a1, credential_drep(k1)), (a2, credential_drep(k1)), (a3, credential_drep(s2)),
+            (a4, .AlwaysAbstain)] {
+            applied(mut accounts, mut voting, voting_for(account, drep, .Some(2)), env_at(10, 10), mut setup)?
+        }
+        // An unregistered DRep, a repeated one and a registered one in any order.
+        let filter: [address.Credential; 4] = [k3, a1, k1, k3]
+
+        let dir = std.test.TempDir.with_prefix("writes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, writes_identity(), true)?
+        defer db.close()
+        let first: Vec<store.Write> = []
+        full_writes(voting, accounts, 10, mut first)
+        block_after(mut db, 0, 1, move first)?
+        verified(db, voting, accounts, 10)?
+        answered_as_ledger(mut db, voting, accounts, 10, filter)?
+        let initial = snapshot(db)?
+        let original = db.pin(1)?
+        let all = dreps_query([])
+        let before = answered(db, original, all.view_of())?
+
+        // a1 moves from k1 to s2: its delegatee record and one member of each set.
+        let moved = voters.Undo.new()
+        applied(mut accounts, mut voting, voting_for(a1, credential_drep(s2), .None), env_at(10, 10), mut moved)?
+        let writes = block_writes(voting, accounts, 10, false, staking.Undo.new(), moved)
+        assert rendered(writes.view_of()) == ordered([
+            "+${delegatee_hex(a1)} ${chosen_hex(s2)}",
+            "-${member_hex(k1, a1)}",
+            "+${member_hex(s2, a1)} ",
+        ])
+        assert carried(writes.view_of()) == 62 + 59 + 59
+        block_after(mut db, 1, 2, move writes)?
+        verified(db, voting, accounts, 10)?
+        answered_as_ledger(mut db, voting, accounts, 10, filter)?
+
+        // Rewards at a boundary change accounts, but no delegation: only the new epoch.
+        let rewards = staking.Undo.new()
+        assert accounts.credit(a1, 100, mut rewards)?
+        assert accounts.credit(a4, 100, mut rewards)?
+        let writes = block_writes(voting, accounts, 11, true, rewards, voters.Undo.new())
+        assert rendered(writes.view_of()) == ["+95 820b00"]
+        block_after(mut db, 2, 3, move writes)?
+        verified(db, voting, accounts, 11)?
+
+        // A vote renews one DRep: its record only, the expiry 11 + 20.
+        let vote = voters.Undo.new()
+        balloted(mut accounts, mut voting, false, [k3], env_at(11, 10), mut vote)?
+        let writes = block_writes(voting, accounts, 11, false, staking.Undo.new(), vote)
+        assert rendered(writes.view_of()) == ["+${drep_hex(k3)} 83181f8005"]
+        assert carried(writes.view_of()) == 30 + 5
+        block_after(mut db, 3, 4, move writes)?
+        verified(db, voting, accounts, 11)?
+        answered_as_ledger(mut db, voting, accounts, 11, filter)?
+
+        // The same vote and delegation again change nothing.
+        let repeated = voters.Undo.new()
+        balloted(mut accounts, mut voting, false, [k3], env_at(11, 10), mut repeated)?
+        applied(mut accounts, mut voting, voting_for(a1, credential_drep(s2), .None), env_at(11, 10), mut repeated)?
+        let writes = block_writes(voting, accounts, 11, false, staking.Undo.new(), repeated)
+        assert writes.is_empty()
+
+        // A deregistration deletes the DRep, its set and the delegations of its delegators.
+        let removed = voters.Undo.new()
+        applied(mut accounts, mut voting, .DrepDeregistration { credential: s2, refund: 5 }, env_at(11, 10), mut removed)?
+        let writes = block_writes(voting, accounts, 11, false, staking.Undo.new(), removed)
+        assert rendered(writes.view_of()) == ordered([
+            "-${drep_hex(s2)}",
+            "-${member_hex(s2, a1)}",
+            "-${member_hex(s2, a3)}",
+            "-${delegatee_hex(a1)}",
+            "-${delegatee_hex(a3)}",
+        ])
+        block_after(mut db, 4, 5, move writes)?
+        verified(db, voting, accounts, 11)?
+        answered_as_ledger(mut db, voting, accounts, 11, filter)?
+
+        // A DRep that registers and leaves in one block leaves nothing.
+        let brief = voters.Undo.new()
+        let k5 = numbered(KEY, 5)
+        applied(mut accounts, mut voting, registration(k5), env_at(11, 10), mut brief)?
+        applied(mut accounts, mut voting, .DrepDeregistration { credential: k5, refund: 5 }, env_at(11, 10), mut brief)?
+        let writes = block_writes(voting, accounts, 11, false, staking.Undo.new(), brief)
+        assert writes.is_empty()
+
+        // The pin still answers for the first block, and a rollback to it restores each record.
+        assert answered(db, original, all.view_of())? == before
+        db.unpin(move original)
+        let tip = db.tip().point
+        let _ = db.commit(tip, db.point_at(1)? ?? .Origin, [])?
+        voting.revert(mut accounts, move brief)
+        voting.revert(mut accounts, move removed)
+        voting.revert(mut accounts, move repeated)
+        voting.revert(mut accounts, move vote)
+        accounts.revert(move rewards)
+        voting.revert(mut accounts, move moved)
+        assert snapshot(db)? == initial
+        verified(db, voting, accounts, 10)?
+        answered_as_ledger(mut db, voting, accounts, 10, filter)?
+    }
+}
+
+test "protocol 9 sets keep stale members until the version 10 migration" {
+    provide { std.sys.Host, store.Native } {
+        let accounts = staking.State.new([7; 16])
+        let voting = voters.State.new()
+        let k1 = numbered(KEY, 1)
+        let s2 = numbered(SCRIPT, 2)
+        let k5 = numbered(KEY, 5)
+        let a1 = numbered(KEY, 101)
+        let a2 = numbered(KEY, 102)
+        let a3 = numbered(SCRIPT, 103)
+        let a4 = numbered(KEY, 104)
+        let a6 = numbered(SCRIPT, 106)
+        let setup = voters.Undo.new()
+        for credential in [k1, s2, k5] {
+            applied(mut accounts, mut voting, registration(credential), env_at(10, 9), mut setup)?
+        }
+        // a1 and a4 move on to s2, but stay in the set of their first DRep. k9 is not registered.
+        for (account, drep) in [(a1, credential_drep(k1)), (a2, key_drep(9)), (a3, .AlwaysAbstain),
+            (a4, credential_drep(k5))] {
+            applied(mut accounts, mut voting, voting_for(account, drep, .Some(2)), env_at(10, 9), mut setup)?
+        }
+        for account in [a1, a4] {
+            applied(mut accounts, mut voting, voting_for(account, credential_drep(s2), .None), env_at(10, 9), mut setup)?
+        }
+        let dir = std.test.TempDir.with_prefix("writes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, writes_identity(), true)?
+        defer db.close()
+        let first: Vec<store.Write> = []
+        full_writes(voting, accounts, 10, mut first)
+        block_after(mut db, 0, 1, move first)?
+        verified(db, voting, accounts, 10)?
+
+        // a1 is in the set of s2 already; a new account joins k1.
+        let joined = voters.Undo.new()
+        applied(mut accounts, mut voting, voting_for(a1, credential_drep(s2), .None), env_at(10, 9), mut joined)?
+        applied(mut accounts, mut voting, voting_for(a6, credential_drep(k1), .Some(2)), env_at(10, 9), mut joined)?
+        let writes = block_writes(voting, accounts, 10, false, staking.Undo.new(), joined)
+        assert rendered(writes.view_of()) == ordered([
+            "+${delegatee_hex(a6)} ${chosen_hex(k1)}",
+            "+${member_hex(k1, a6)} ",
+        ])
+        block_after(mut db, 1, 2, move writes)?
+        verified(db, voting, accounts, 10)?
+
+        // Deregistering k5 takes the delegation of its stale member a4, which stays in s2.
+        let removed = voters.Undo.new()
+        applied(mut accounts, mut voting, .DrepDeregistration { credential: k5, refund: 5 }, env_at(10, 9), mut removed)?
+        let writes = block_writes(voting, accounts, 10, false, staking.Undo.new(), removed)
+        assert rendered(writes.view_of()) == ordered([
+            "-${drep_hex(k5)}",
+            "-${member_hex(k5, a4)}",
+            "-${delegatee_hex(a4)}",
+        ])
+        block_after(mut db, 2, 3, move writes)?
+        verified(db, voting, accounts, 10)?
+        answered_as_ledger(mut db, voting, accounts, 10, [s2, k5])?
+        let pin = db.pin(3)?
+        let sets = delegations_query([credential_drep(k1), credential_drep(s2)])
+        let stale = answered(db, pin, sets.view_of())?
+        assert decoded(stale.view_of())? == [(credential_drep(k1), [a6, a1]), (credential_drep(s2), [a1, a4])]
+        db.unpin(move pin)
+
+        // The migration rebuilds the sets from the delegations and drops the ones to k9. Members
+        // that stay are not written again.
+        let migration = staking.Undo.new()
+        accounts.hard_fork(10, mut migration)?
+        let writes = block_writes(voting, accounts, 11, true, migration, voters.Undo.new())
+        assert rendered(writes.view_of()) == ordered([
+            "+95 820b00",
+            "-${delegatee_hex(a2)}",
+            "-${member_hex(k1, a1)}",
+            "-${member_hex(s2, a4)}",
+        ])
+        block_after(mut db, 3, 4, move writes)?
+        verified(db, voting, accounts, 11)?
+        answered_as_ledger(mut db, voting, accounts, 11, [s2, k5])?
+        let pin = db.pin(4)?
+        let rebuilt = answered(db, pin, sets.view_of())?
+        assert decoded(rebuilt.view_of())? == [(credential_drep(k1), [a6]), (credential_drep(s2), [a1])]
+        db.unpin(move pin)
+    }
+}
+
+test "dormant epochs rewrite the dormancy record, not the DReps" {
+    provide { std.sys.Host, store.Native } {
+        let accounts = staking.State.new([7; 16])
+        let voting = voters.State.new()
+        let k1 = numbered(KEY, 1)
+        let k3 = numbered(KEY, 3)
+        let setup = voters.Undo.new()
+        // Expiries 20 and 30.
+        applied(mut accounts, mut voting, registration(k3), env_at(0, 10), mut setup)?
+        applied(mut accounts, mut voting, registration(k1), env_at(10, 10), mut setup)?
+        let dir = std.test.TempDir.with_prefix("writes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, writes_identity(), true)?
+        defer db.close()
+        let first: Vec<store.Write> = []
+        full_writes(voting, accounts, 10, mut first)
+        block_after(mut db, 0, 1, move first)?
+
+        let height: u64 = 1
+        for (epoch, dormant) in [(11u64, "+95 820b01"), (25, "+95 82181902")] {
+            let step = voters.Undo.new()
+            voting.boundary(true, [], mut step)
+            let writes = block_writes(voting, accounts, epoch, true, staking.Undo.new(), step)
+            assert rendered(writes.view_of()) == [dormant.clone()]
+            block_after(mut db, height, (height + 1).to_u8(), move writes)?
+            height += 1
+            verified(db, voting, accounts, epoch)?
+            answered_as_ledger(mut db, voting, accounts, epoch, [k3])?
+        }
+        let pin = db.pin(height)?
+        let all = dreps_query([])
+        let dormant = answered(db, pin, all.view_of())?
+        db.unpin(move pin)
+
+        // A proposal ends the dormancy: the ledger adds it to each DRep still active, k1, and the
+        // answers stay the same. The expired k3 keeps its record.
+        let proposed = voters.Undo.new()
+        balloted(mut accounts, mut voting, true, [], env_at(25, 10), mut proposed)?
+        let writes = block_writes(voting, accounts, 25, false, staking.Undo.new(), proposed)
+        assert rendered(writes.view_of()) == ordered(["+95 82181900", "+${drep_hex(k1)} 8318208005"])
+        block_after(mut db, height, (height + 1).to_u8(), move writes)?
+        verified(db, voting, accounts, 25)?
+        let pin = db.pin(height + 1)?
+        assert answered(db, pin, all.view_of())? == dormant
+        db.unpin(move pin)
+    }
+}
+
+test "ordinary changes among ten thousand delegators write the same few records" {
+    provide { std.sys.Host, store.Native } {
+        let accounts = staking.State.new([7; 16])
+        let voting = voters.State.new()
+        let setup = voters.Undo.new()
+        let dreps: Vec<address.Credential> = []
+        for n in 0u64..500 {
+            let credential = numbered(if n % 5 == 4 { SCRIPT } else { KEY }, n)
+            applied(mut accounts, mut voting, registration(credential), env_at(10, 10), mut setup)?
+            dreps.push(credential)
+        }
+        // Three tenths delegate to the first DRep, a tenth abstains, the rest spread over the others.
+        for n in 0u64..10_000 {
+            let account = numbered(if n % 4 == 3 { SCRIPT } else { KEY }, 1000 + n)
+            let drep: certificates.DRep = if n % 10 < 3 {
+                credential_drep(dreps[0])
+            } else if n % 10 == 3 {
+                .AlwaysAbstain
+            } else {
+                credential_drep(dreps[1 + n % 499])
+            }
+            applied(mut accounts, mut voting, voting_for(account, drep, .Some(2)), env_at(10, 10), mut setup)?
+        }
+        let popular = dreps[0]
+        let account = numbered(KEY, 1000)
+
+        let dir = std.test.TempDir.with_prefix("writes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, writes_identity(), true)?
+        defer db.close()
+        let first: Vec<store.Write> = []
+        full_writes(voting, accounts, 10, mut first)
+        // Dormancy, DReps, delegations and members.
+        assert first.len() == 1 + 500 + 10_000 + 9_000
+        block_after(mut db, 0, 1, move first)?
+
+        let moved = voters.Undo.new()
+        applied(mut accounts, mut voting, voting_for(account, credential_drep(dreps[1]), .None), env_at(10, 10),
+            mut moved)?
+        let writes = block_writes(voting, accounts, 10, false, staking.Undo.new(), moved)
+        assert writes.len() == 3 && carried(writes.view_of()) == 62 + 59 + 59
+        block_after(mut db, 1, 2, move writes)?
+
+        let vote = voters.Undo.new()
+        balloted(mut accounts, mut voting, false, [popular], env_at(11, 10), mut vote)?
+        let writes = block_writes(voting, accounts, 11, false, staking.Undo.new(), vote)
+        assert writes.len() == 1 && carried(writes.view_of()) == 30 + 5
+        block_after(mut db, 2, 3, move writes)?
+
+        let rewards = staking.Undo.new()
+        for credential in accounts.credentials() { assert accounts.credit(credential, 1, mut rewards)? }
+        let writes = block_writes(voting, accounts, 11, true, rewards, voters.Undo.new())
+        assert writes.len() == 1 && carried(writes.view_of()) == 4
+        block_after(mut db, 3, 4, move writes)?
+
+        // The largest DRep leaves: one record of the DRep, then a member and a delegation for each
+        // of its 2999 delegators.
+        let removed = voters.Undo.new()
+        applied(mut accounts, mut voting, .DrepDeregistration { credential: popular, refund: 5 }, env_at(11, 10),
+            mut removed)?
+        let writes = block_writes(voting, accounts, 11, false, staking.Undo.new(), removed)
+        assert writes.len() == 1 + 2 * 2999 && carried(writes.view_of()) == 30 + 2999 * (59 + 30)
+        block_after(mut db, 4, 5, move writes)?
+        verified(db, voting, accounts, 11)?
+        answered_as_ledger(mut db, voting, accounts, 11, [popular, dreps[1], dreps[4]])?
+    }
+}

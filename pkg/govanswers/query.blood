@@ -1,10 +1,11 @@
-// Decoding a query `[tag, arguments...]` and writing its result from a record. Query sets may
-// carry tag 258 or not; their members are compared by their encoding.
+// Decoding a query `[tag, arguments...]` and writing its result from records. Query sets may carry
+// tag 258 or not; their members are compared by their encoding.
 namespace govanswers
 
 priv enum Query {
     Constitution
-    Dreps { credentials: Vec<Vec<u8>> }
+    // The DReps that the query names, in the order of the answer, without repeats.
+    Dreps { credentials: Vec<address.Credential> }
     Committee { cold: Vec<Vec<u8>>, hot: Vec<Vec<u8>>, statuses: Vec<Vec<u8>> }
     Delegatees { credentials: Vec<address.Credential> }
     Proposals { ids: Vec<Vec<u8>> }
@@ -42,17 +43,18 @@ priv fn parse_query(raw: [u8]) -> Query fails { Error, cbor.Error } {
     if parts.len() != arguments + 1 { fail .Query { reason: "a query with other arguments" } }
     match tag {
         23 => .Constitution,
-        25 => .Dreps { credentials: members(raw[parts[1].0..parts[1].1], .Credential)? },
+        25 => {
+            let named = credentials(raw[parts[1].0..parts[1].1])?
+            named.sort_by { a, b => order(a, b) }
+            named.dedup()
+            .Dreps { credentials: named }
+        },
         27 => .Committee {
             cold: members(raw[parts[1].0..parts[1].1], .Credential)?,
             hot: members(raw[parts[2].0..parts[2].1], .Credential)?,
             statuses: members(raw[parts[3].0..parts[3].1], .Status)?,
         },
-        28 => {
-            let out: Vec<address.Credential> = []
-            for item in members(raw[parts[1].0..parts[1].1], .Credential)? { out.push(credential_of(item.view_of())?) }
-            .Delegatees { credentials: out }
-        },
+        28 => .Delegatees { credentials: credentials(raw[parts[1].0..parts[1].1])? },
         39 => {
             let dreps = std.BTreeSet.new<certificates.DRep>()
             for item in members(raw[parts[1].0..parts[1].1], .DRep)? {
@@ -98,6 +100,12 @@ priv fn members(item: [u8], kind: Member) -> Vec<Vec<u8>> fails { Error, cbor.Er
         }
         out.push(move member)
     }
+    out
+}
+
+priv fn credentials(item: [u8]) -> Vec<address.Credential> fails { Error, cbor.Error } {
+    let out: Vec<address.Credential> = []
+    for member in members(item, .Credential)? { out.push(credential_of(member.view_of())?) }
     out
 }
 
@@ -149,24 +157,6 @@ priv fn respond(query: Query, record: [u8], mut out: cbor.Encoder) fails { Error
 priv fn respond_items(query: Query, record: [u8], mut out: cbor.Encoder) fails { cbor.Error, Error } {
     match query {
         .Constitution => out.raw(record),
-        .Dreps { credentials } => {
-            let found: Vec<(u64, u64)> = []
-            for (from, to) in record_items(record)? {
-                let entry = record[from..to]
-                let fields = record_items(entry)?
-                let key = bytes_of(entry[fields[0].0..fields[0].1])?
-                if wanted(credentials.view_of(), key) { found.push((from, to)) }
-            }
-            let n = found.len()
-            open_map(n, mut out)
-            for (from, to) in found {
-                let entry = record[from..to]
-                let fields = record_items(entry)?
-                out.raw(bytes_of(entry[fields[0].0..fields[0].1])?)
-                out.raw(bytes_of(entry[fields[1].0..fields[1].1])?)
-            }
-            close(n, mut out)
-        },
         .Committee { cold, hot, statuses } => {
             let top = record_items(record)?
             if top.len() != 3 { fail .Corrupt { reason: "a committee record" } }
@@ -213,30 +203,42 @@ priv fn respond_items(query: Query, record: [u8], mut out: cbor.Encoder) fails {
             }
             close(n, mut out)
         },
-        .Delegatees { .. } => fail .Corrupt { reason: "delegatees have their own records" },
-        .DrepDelegations { dreps } => {
-            // Credential DReps only: the registered ones with their delegator sets, also empty.
-            // The record has script hashes first; the result, in DRep order, key hashes first.
-            let found = std.BTreeMap.new<certificates.DRep, (u64, u64)>()
-            for (from, to) in record_items(record)? {
-                let entry = record[from..to]
-                let fields = record_items(entry)?
-                // A credential and a credential DRep have one encoding.
-                let drep = drep_of(bytes_of(entry[fields[0].0..fields[0].1])?)?
-                if dreps.contains(drep) { found.insert(drep, (from, to)) }
-            }
-            open_map(found.len(), mut out)
-            for (drep, span) in found.entries_cloned() {
-                let entry = record[span.0..span.1]
-                let fields = record_items(entry)?
-                let state = bytes_of(entry[fields[1].0..fields[1].1])?
-                // `[expiry, anchor, deposit, delegators]`.
-                let parts = record_items(state)?
-                if parts.len() != 4 { fail .Corrupt { reason: "a DRep state record" } }
-                write_drep(drep, mut out)
-                out.raw(state[parts[3].0..parts[3].1])
-            }
-            close(found.len(), mut out)
-        },
+        .Delegatees { .. } | .Dreps { .. } | .DrepDelegations { .. } =>
+            fail .Corrupt { reason: "no single record answers this query" },
     }
+}
+
+// A registered DRep: its record and its reverse delegation set, in the order of the answers.
+priv struct Listed {
+    credential: address.Credential
+    record: Vec<u8>
+    delegators: Vec<address.Credential>
+}
+
+// `{credential => [expiry, anchor, deposit, delegators]}` of `found`, in its order. A record's
+// expiry does not count the dormant epochs that the ledger has yet to add; the answer does, as the
+// reference's query does (`updateDormantDRepExpiry`).
+priv fn write_dreps(found: [Listed], epoch: u64, dormant: u64, mut out: cbor.Encoder) fails { Error } {
+    open_map(found.len(), mut out)
+    for i in 0..found.len() {
+        write_credential(found[i].credential, mut out)
+        let record = found[i].record.view_of()
+        try {
+            let parts = record_items(record)?
+            if parts.len() != 3 { fail .Corrupt { reason: "a bad DRep record" } }
+            let first = record[parts[0].0..parts[0].1]
+            let d = cbor.Decoder.standard(first)?
+            let expiry = d.u64(first)?
+            let shifted = expiry.wrapping_add(dormant)
+            out.array(4)
+            out.u64(if shifted >= epoch { shifted } else { expiry })
+            // The anchor and the deposit are as the answer has them.
+            out.raw(record[parts[1].0..parts[2].1])
+        } catch {
+            cbor.Error { .. } => fail .Corrupt { reason: "a governance record does not decode" },
+            e => fail e,
+        }
+        write_ordered_set(found[i].delegators.view_of(), mut out)
+    }
+    close(found.len(), mut out)
 }

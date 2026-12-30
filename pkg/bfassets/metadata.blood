@@ -1,0 +1,586 @@
+// On-chain asset metadata: the CIP-25 entry of the mint metadata and the CIP-68 datum of a
+// reference NFT, converted and judged as Blockfrost does it (blockfrost/openapi v0.1.93
+// `getOnchainMetadata` and `validateCIP68Metadata`, blockfrost-utils `cip68.ts`). No off-chain
+// source.
+namespace bfassets
+
+// Metadata nests without limit; an asset description needs a few levels.
+priv const MAX_DEPTH: u64 = 128
+priv const SAFE_INTEGER: u64 = 9_007_199_254_740_991
+
+// CIP-67 asset name labels: the label number and its CRC-8.
+const REFERENCE_LABEL: [u8; 4] = [0x00, 0x06, 0x43, 0xb0] // 100
+const NFT_LABEL: [u8; 4] = [0x00, 0x0d, 0xe1, 0x40] // 222
+const FT_LABEL: [u8; 4] = [0x00, 0x14, 0xdf, 0x10] // 333
+const RFT_LABEL: [u8; 4] = [0x00, 0x1b, 0xc2, 0x80] // 444
+
+fn is_reference(name: [u8]) -> bool { name.len() >= 4 && std.bytes.eq(name[..4], REFERENCE_LABEL) }
+
+/// What a JSON value is, as far as the CIP-25 and CIP-68 schemas ask.
+@derive(Copy)
+priv struct Shape {
+    text: bool = false
+    number: bool = false
+    object: bool = false
+    /// An array of strings.
+    texts: bool = false
+    /// An array of files.
+    files: bool = false
+    /// An object that passes the file schema.
+    file: bool = false
+    /// An object that passes the CIP-25 schema.
+    cip25: bool = false
+    /// False for the values that JavaScript takes as false.
+    truthy: bool = true
+}
+
+priv struct Node {
+    json: str
+    shape: Shape
+}
+
+priv struct Field {
+    key: str
+    node: Node
+}
+
+priv fn string_node(value: str) -> Node {
+    Node { json: std.json.encode(value), shape: Shape { text: true, truthy: !value.is_empty() } }
+}
+
+priv fn number_node(value: str) -> Node {
+    Node { json: value.clone(), shape: Shape { number: true, truthy: value != "0" } }
+}
+
+priv fn array_node(items: Vec<Node>) -> Node {
+    let texts = true
+    let files = true
+    let parts: Vec<str> = []
+    for i in 0..items.len() {
+        texts = texts && items[i].shape.text
+        files = files && items[i].shape.file
+        parts.push(items[i].json.clone())
+    }
+    Node { json: "[${std.text.join(parts, ",")}]", shape: Shape { texts, files } }
+}
+
+priv fn object_node(fields: Vec<Field>) -> Node {
+    let parts: Vec<str> = []
+    for i in 0..fields.len() { parts.push("${std.json.encode(fields[i].key)}:${fields[i].node.json}") }
+    let list = fields.view_of()
+    let file = is_text(shape_of(list, "mediaType")) && string_or_strings(shape_of(list, "src")) &&
+        optional_text(shape_of(list, "name"))
+    let cip25 = is_text(shape_of(list, "name")) && string_or_strings(shape_of(list, "image")) &&
+        (shape_of(list, "description") is .None || string_or_strings(shape_of(list, "description"))) &&
+        optional_text(shape_of(list, "mediaType")) && optional_files(shape_of(list, "files"))
+    Node { json: "{${std.text.join(parts, ",")}}", shape: Shape { object: true, file, cip25 } }
+}
+
+priv fn shape_of(fields: [Field], key: str) -> Option<Shape> {
+    for i in 0..fields.len() { if fields[i].key == key { return .Some(fields[i].node.shape) } }
+    .None
+}
+
+priv fn is_text(found: Option<Shape>) -> bool { found is .Some(shape) && shape.text }
+
+priv fn string_or_strings(found: Option<Shape>) -> bool { found is .Some(shape) && (shape.text || shape.texts) }
+
+priv fn optional_text(found: Option<Shape>) -> bool { found is .None || is_text(found) }
+
+priv fn optional_number(found: Option<Shape>) -> bool {
+    match found {
+        .Some(shape) => shape.number,
+        .None => true,
+    }
+}
+
+priv fn optional_files(found: Option<Shape>) -> bool {
+    match found {
+        .Some(shape) => shape.files,
+        .None => true,
+    }
+}
+
+/// Adds `key`, or replaces its value at its first place: of a repeated key the last value stays.
+priv fn set_field(mut fields: Vec<Field>, mut index: std.BTreeMap<str, u64>, move key: str, move value: Node) {
+    if index.get_cloned(key) is .Some(at) {
+        fields[at].node = move value
+        return
+    }
+    index.insert(key.clone(), fields.len())
+    fields.push(Field { key: move key, node: move value })
+}
+
+priv fn decoder(data: [u8]) -> cbor.Decoder fails { cbor.Error } {
+    // Every item and level takes a byte, so the length bounds both.
+    cbor.Decoder.new(data, cbor.Options {
+        max_bytes: data.len(), max_depth: data.len(), max_items: data.len(), max_string_bytes: data.len(),
+    })?
+}
+
+// Whether an array or map of `length` entries, `read` of them done, has another. It consumes the
+// break of an indefinite one.
+priv fn more(mut d: cbor.Decoder, data: [u8], length: Option<u64>, read: u64) -> bool fails { cbor.Error } {
+    if length is .Some(count) { return read < count }
+    if !(d.peek_kind(data)? is .Break) { return true }
+    d.break_code(data)?
+    false
+}
+
+// The chunks of an indefinite byte or text string, after its head.
+priv fn chunks(mut d: cbor.Decoder, data: [u8]) -> Vec<u8> fails { cbor.Error } {
+    let out: Vec<u8> = []
+    loop {
+        let at = d.at()
+        match d.next(data)? {
+            .Break => break,
+            .Bytes { start, len } => out.push_bytes(data[start..start + len]),
+            .Text { start, len } => out.push_bytes(data[start..start + len]),
+            _ => fail wire.invalid(at),
+        }
+    }
+    out
+}
+
+// The decimal text of -1 - n.
+priv fn negative(n: u64) -> str { if n == std.u64.MAX { "-18446744073709551616" } else { "-${n + 1}" } }
+
+// A map key as db-sync writes it in JSON: a string as it is, an integer in decimal, bytes as "0x"
+// hex, and a list or map as its own JSON.
+priv fn key_text(mut d: cbor.Decoder, data: [u8], depth: u64) -> str fails { cbor.Error } {
+    let kind = d.peek_kind(data)?
+    if kind is .Array || kind is .Map {
+        let nested = metadatum(mut d, data, depth)?
+        return nested.json.clone()
+    }
+    let at = d.at()
+    match d.next(data)? {
+        .Unsigned { value } => "$value",
+        .Negative { value } => negative(value),
+        .Bytes { start, len } => "0x${std.enc.hex_str(data[start..start + len])}",
+        .BytesIndef => {
+            let joined = chunks(mut d, data)?
+            "0x${std.enc.hex_str(joined.view_of())}"
+        },
+        .Text { start, len } => std.text.from_utf8_lossy(data[start..start + len]),
+        .TextIndef => {
+            let joined = chunks(mut d, data)?
+            std.text.from_utf8_lossy(joined.view_of())
+        },
+        _ => fail wire.invalid(at),
+    }
+}
+
+// One metadatum as JSON, by the "no schema" mapping of db-sync.
+priv fn metadatum(mut d: cbor.Decoder, data: [u8], depth: u64) -> Node fails { cbor.Error } {
+    if depth > MAX_DEPTH { fail cbor.Error { at: d.at(), fault: .DepthLimit { max: MAX_DEPTH } } }
+    let kind = d.peek_kind(data)?
+    if kind is .Array {
+        let length = d.array(data)?
+        let items: Vec<Node> = []
+        while more(mut d, data, length, items.len())? { items.push(metadatum(mut d, data, depth + 1)?) }
+        return array_node(items)
+    }
+    if kind is .Map {
+        let length = d.map(data)?
+        let fields: Vec<Field> = []
+        let index = std.BTreeMap.new<str, u64>()
+        let read: u64 = 0
+        while more(mut d, data, length, read)? {
+            let key = key_text(mut d, data, depth + 1)?
+            let value = metadatum(mut d, data, depth + 1)?
+            set_field(mut fields, mut index, move key, move value)
+            read += 1
+        }
+        return object_node(fields)
+    }
+    let value = key_text(mut d, data, depth)?
+    if kind is .Unsigned || kind is .Negative { number_node(value) } else { string_node(value) }
+}
+
+priv fn node_of(data: [u8]) -> Node fails { cbor.Error } {
+    let d = decoder(data)?
+    metadatum(mut d, data, 1)?
+}
+
+/// An entry of a metadata map, its value still CBOR.
+priv struct Pair {
+    key: str
+    /// Whether the key is a byte string; then `key` is its "0x" hex.
+    bytes: bool
+    value: Vec<u8>
+}
+
+priv fn pairs(data: [u8]) -> Option<Vec<Pair>> fails { cbor.Error } {
+    let d = decoder(data)?
+    if !(d.peek_kind(data)? is .Map) { return .None }
+    let length = d.map(data)?
+    let out: Vec<Pair> = []
+    while more(mut d, data, length, out.len())? {
+        let bytes = d.peek_kind(data)? is .Bytes
+        let key = key_text(mut d, data, 1)?
+        let start = d.at()
+        d.skip(data)?
+        out.push(Pair { key: move key, bytes, value: data[start..d.at()].to_vec() })
+    }
+    .Some(out)
+}
+
+/// The value of the last entry with this key: the one that a JSON reader keeps.
+priv fn last(list: [Pair], key: str) -> Option<Vec<u8>> {
+    let found: Option<u64> = .None
+    for i in 0..list.len() { if list[i].key == key { found = .Some(i) } }
+    match found {
+        .Some(at) => .Some(list[at].value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn child(list: [Pair], key: str) -> Option<Vec<Pair>> fails { cbor.Error } {
+    let .Some(value) = last(list, key) else { return .None }
+    pairs(value.view_of())?
+}
+
+/// Whether JavaScript takes the value as true.
+priv fn truthy(data: [u8]) -> bool fails { cbor.Error } {
+    let d = decoder(data)?
+    match d.next(data)? {
+        .Unsigned { value } => value != 0,
+        .Text { len, .. } => len != 0,
+        .TextIndef => !chunks(mut d, data)?.is_empty(),
+        _ => true,
+    }
+}
+
+priv fn truthy_value(list: [Pair], key: str) -> Option<Vec<u8>> fails { cbor.Error } {
+    let .Some(value) = last(list, key) else { return .None }
+    if truthy(value.view_of())? { .Some(value) } else { .None }
+}
+
+// Number(text) of JavaScript, for 1 and 2 only; 0 for every other value.
+priv fn js_version(text: str) -> u8 {
+    let t = std.text.trim(text)
+    let hex = t.len() > 2 && (t.starts_with("0x") || t.starts_with("0X"))
+    let at: u64 = if hex { 2 } else if t.starts_with("+") { 1 } else { 0 }
+    while at < t.len() && t.byte(at) == '0' { at += 1 }
+    if at == t.len() { return 0 }
+    let digit = t.byte(at)
+    if digit != '1' && digit != '2' { return 0 }
+    at += 1
+    if !hex && at < t.len() && t.byte(at) == '.' {
+        at += 1
+        while at < t.len() && t.byte(at) == '0' { at += 1 }
+    }
+    if at != t.len() { return 0 }
+    digit - '0'
+}
+
+// The "version" of label 721 (`getOnchainMetadataVersion`): 1 when it is absent or false.
+priv fn version(root: [Pair]) -> u8 fails { cbor.Error } {
+    let .Some(data) = last(root, "version") else { return 1 }
+    if !truthy(data.view_of())? { return 1 }
+    let d = decoder(data.view_of())?
+    match d.peek_kind(data.view_of())? {
+        .Unsigned | .Text | .Bytes => js_version(key_text(mut d, data.view_of(), 1)?),
+        _ => 0,
+    }
+}
+
+/// Whether the asset stands under its policy and name written as byte strings
+/// (`findAssetInMetadataCBOR`).
+priv fn keyed_by_bytes(root: [Pair], policy_key: str, name_key: str) -> bool fails { cbor.Error } {
+    for i in 0..root.len() {
+        if !root[i].bytes || root[i].key != policy_key { continue }
+        let .Some(assets) = pairs(root[i].value.view_of())? else { continue }
+        for j in 0..assets.len() {
+            if assets[j].bytes && assets[j].key == name_key { return truthy(assets[j].value.view_of())? }
+        }
+    }
+    false
+}
+
+/// The entry of an asset in the value of label 721, by `getOnchainMetadata`: the standard (1 or 2,
+/// or 0 when the entry fails the schema) and the entry's JSON, empty when the entry is not an
+/// object. `.None`: the value has no entry for the asset.
+fn cip25(metadata: [u8], policy: [u8], name: [u8]) -> Option<(u8, str)> fails { cbor.Error } {
+    let .Some(root) = pairs(metadata)? else { return .None }
+    let standard = version(root.view_of())?
+    let policy_hex = std.enc.hex_str(policy)
+    let found: Option<Vec<u8>> = .None
+    let exact = false
+    if standard == 1 {
+        let .Some(assets) = child(root.view_of(), policy_hex)? else { return .None }
+        // The asset name as text, or its hex when the name was not written as text.
+        found = last(assets.view_of(), std.text.from_utf8_lossy(name))
+        if found is .None { found = truthy_value(assets.view_of(), std.enc.hex_str(name))? }
+        exact = found.is_some()
+    } else if standard == 2 {
+        let policy_key = "0x${policy_hex}"
+        let name_key = "0x${std.enc.hex_str(name)}"
+        if keyed_by_bytes(root.view_of(), policy_key, name_key)? {
+            let .Some(assets) = child(root.view_of(), policy_key)? else { return .None }
+            found = truthy_value(assets.view_of(), name_key)?
+            exact = found.is_some()
+        }
+        if !exact {
+            // A version 2 entry with the text keys of version 1 is shown, but is not valid.
+            let .Some(assets) = child(root.view_of(), policy_hex)? else { return .None }
+            found = truthy_value(assets.view_of(), std.text.from_utf8_lossy(name))?
+        }
+    }
+    let .Some(data) = found else { return .None }
+    let entry = node_of(data.view_of())?
+    let accepted: u8 = if exact && entry.shape.cip25 { standard } else { 0 }
+    let json: str = if entry.shape.object { entry.json.clone() } else { "" }
+    .Some((accepted, json))
+}
+
+struct Cip68 {
+    version: u64
+    json: str
+    /// The CBOR hex of the third datum field.
+    extra: Option<str>
+    decimals: Option<u64>
+}
+
+/// The CIP-68 metadata of a 222, 333 or 444 token, from the datum of its reference NFT.
+fn cip68(history: store.Store, policy: [u8], name: [u8]) -> Option<Cip68>
+    needs { store.Native } fails { apitypes.Error }
+{
+    if name.len() < 4 { return .None }
+    let label = name[..4]
+    let standard: u64 = if std.bytes.eq(label, NFT_LABEL) {
+        222
+    } else if std.bytes.eq(label, FT_LABEL) {
+        333
+    } else if std.bytes.eq(label, RFT_LABEL) {
+        444
+    } else {
+        return .None
+    }
+    let reference = Vec.with_capacity<u8>(name.len())
+    reference.push_bytes(REFERENCE_LABEL)
+    reference.push_bytes(name[4..])
+    let key = asset_key(policy, reference.view_of())
+    let .Some(datum) = get(history, DATUMS, key.view_of())? else { return .None }
+    // A datum that is not CIP-68 metadata gives none, as in Blockfrost.
+    try { datum_metadata(datum.view_of(), standard)? } catch { cbor.Error { .. } => .None }
+}
+
+/// The datum is a constructor of `[metadata, version, extra...]`. The fields that the standard
+/// names become text or numbers; all others stay CBOR hex.
+priv fn datum_metadata(data: [u8], standard: u64) -> Option<Cip68> fails { cbor.Error } {
+    let d = decoder(data)?
+    // Tags 121 to 127 and 1280 to 1400 hold the fields, tag 102 `[index, fields]`.
+    let .Tag { tag } = d.next(data)? else { return .None }
+    if tag == 102 {
+        let _ = d.array(data)?
+        let _ = d.u64(data)?
+    } else if !(tag >= 121 && tag <= 127) && !(tag >= 1280 && tag <= 1400) {
+        return .None
+    }
+    let length = d.array(data)?
+    let parts: Vec<Vec<u8>> = []
+    while parts.len() < 3 && more(mut d, data, length, parts.len())? {
+        let start = d.at()
+        d.skip(data)?
+        parts.push(data[start..d.at()].to_vec())
+    }
+    if parts.len() < 2 { return .None }
+    let counter = decoder(parts[1].view_of())?
+    let .Unsigned { value } = counter.next(parts[1].view_of())? else { return .None }
+    if value < 1 || value > 3 { return .None }
+    let extra: Option<str> = if parts.len() == 3 { .Some(std.enc.hex_str(parts[2].view_of())) } else { .None }
+    let .Some(fields) = datum_fields(parts[0].view_of(), standard)? else { return .None }
+    if !cip68_valid(fields.view_of(), standard) { return .None }
+    let decimals: Option<u64> = if standard == 222 { .None } else { field_number(fields.view_of(), "decimals") }
+    let metadata = object_node(fields)
+    .Some(Cip68 { version: value, json: metadata.json.clone(), extra, decimals })
+}
+
+/// The fields of the metadata map. Of a repeated key the first value stays, as the serialization
+/// library of Blockfrost gives it.
+priv fn datum_fields(data: [u8], standard: u64) -> Option<Vec<Field>> fails { cbor.Error } {
+    let d = decoder(data)?
+    if !(d.peek_kind(data)? is .Map) { return .None }
+    let length = d.map(data)?
+    let fields: Vec<Field> = []
+    let index = std.BTreeMap.new<str, u64>()
+    let seen = std.BTreeMap.new<Vec<u8>, bool>()
+    let read: u64 = 0
+    while more(mut d, data, length, read)? {
+        let key_start = d.at()
+        d.skip(data)?
+        let key = data[key_start..d.at()]
+        let value_start = d.at()
+        d.skip(data)?
+        let value = data[value_start..d.at()]
+        read += 1
+        if seen.contains(key.to_vec()) { continue }
+        seen.insert(key.to_vec(), true)
+        let name = datum_key(key)?
+        let node = match scheme(standard, name) {
+            .Some(kind) => match convert(value, kind)? {
+                .Some(found) => found,
+                .None => string_node(std.enc.hex_str(value)),
+            },
+            .None => string_node(std.enc.hex_str(value)),
+        }
+        set_field(mut fields, mut index, move name, move node)
+    }
+    .Some(fields)
+}
+
+@derive(Copy, Eq)
+priv enum Scheme {
+    Number
+    Bytes
+    Files
+}
+
+// The fields that Blockfrost converts for each standard (`METADATA_SCHEME_MAP`).
+priv fn scheme(standard: u64, key: str) -> Option<Scheme> {
+    let fungible = standard == 333
+    match key {
+        "name" | "description" => .Some(.Bytes),
+        "ticker" | "url" | "logo" if fungible => .Some(.Bytes),
+        "decimals" if standard != 222 => .Some(.Number),
+        "image" | "mediaType" if !fungible => .Some(.Bytes),
+        "files" if !fungible => .Some(.Files),
+        _ => .None,
+    }
+}
+
+priv fn utf8_or_hex(data: [u8]) -> str { std.bytes.to_str(data) ?? std.enc.hex_str(data) }
+
+// A datum map key as Blockfrost writes it.
+priv fn datum_key(data: [u8]) -> str fails { cbor.Error } {
+    let d = decoder(data)?
+    match d.next(data)? {
+        .Bytes { start, len } => utf8_or_hex(data[start..start + len]),
+        .BytesIndef => {
+            let joined = chunks(mut d, data)?
+            utf8_or_hex(joined.view_of())
+        },
+        .Unsigned { value } => "$value",
+        .Negative { value } => negative(value),
+        _ => std.enc.hex_str(data),
+    }
+}
+
+/// `convertDatumValue`: `.None` keeps the CBOR hex.
+priv fn convert(data: [u8], kind: Scheme) -> Option<Node> fails { cbor.Error } {
+    let d = decoder(data)?
+    match d.next(data)? {
+        .Unsigned { value } => if kind == .Number && value <= SAFE_INTEGER {
+            .Some(number_node("$value"))
+        } else {
+            .None
+        },
+        .Negative { value } => if kind == .Number && value < SAFE_INTEGER {
+            .Some(number_node(negative(value)))
+        } else {
+            .None
+        },
+        .Bytes { start, len } => if kind == .Bytes {
+            .Some(string_node(utf8_or_hex(data[start..start + len])))
+        } else {
+            .None
+        },
+        .BytesIndef => if kind == .Bytes {
+            let joined = chunks(mut d, data)?
+            .Some(string_node(utf8_or_hex(joined.view_of())))
+        } else {
+            .None
+        },
+        .Array { len } => convert_list(mut d, data, len, kind)?,
+        // Only an empty map converts: no field schema allows the keys of another.
+        .Map { len } => if more(mut d, data, len, 0)? { .None } else { .Some(object_node([])) },
+        _ => .None,
+    }
+}
+
+/// A byte string given as a list of chunks, or the list of `files`. A chunk list with any other item
+/// fails the whole datum, as it does in Blockfrost.
+priv fn convert_list(mut d: cbor.Decoder, data: [u8], length: Option<u64>, kind: Scheme) -> Option<Node>
+    fails { cbor.Error }
+{
+    let read: u64 = 0
+    if kind == .Bytes {
+        let out: Vec<u8> = []
+        while more(mut d, data, length, read)? {
+            let at = d.at()
+            match d.next(data)? {
+                .Bytes { start, len } => out.push_bytes(data[start..start + len]),
+                .BytesIndef => {
+                    let joined = chunks(mut d, data)?
+                    out.push_bytes(joined.view_of())
+                },
+                _ => fail wire.invalid(at),
+            }
+            read += 1
+        }
+        return .Some(string_node(utf8_or_hex(out.view_of())))
+    }
+    let items: Vec<Node> = []
+    while more(mut d, data, length, read)? {
+        if kind == .Number { return .None }
+        let start = d.at()
+        d.skip(data)?
+        let .Some(item) = file_item(data[start..d.at()])? else { return .None }
+        items.push(item)
+        read += 1
+    }
+    .Some(array_node(items))
+}
+
+/// An entry of `files`: a map of name, mediaType and src only.
+priv fn file_item(data: [u8]) -> Option<Node> fails { cbor.Error } {
+    let d = decoder(data)?
+    match d.next(data)? {
+        .Array { len } => if more(mut d, data, len, 0)? { .None } else { .Some(array_node([])) },
+        .Map { len } => {
+            let fields: Vec<Field> = []
+            let index = std.BTreeMap.new<str, u64>()
+            let read: u64 = 0
+            while more(mut d, data, len, read)? {
+                let key_start = d.at()
+                d.skip(data)?
+                let name = datum_key(data[key_start..d.at()])?
+                let value_start = d.at()
+                d.skip(data)?
+                if name != "name" && name != "mediaType" && name != "src" { return .None }
+                let .Some(value) = convert(data[value_start..d.at()], .Bytes)? else { return .None }
+                set_field(mut fields, mut index, move name, move value)
+                read += 1
+            }
+            .Some(object_node(fields))
+        },
+        _ => .None,
+    }
+}
+
+/// The JSON schema of the standard (`asset_onchain_metadata_cip68_*`).
+priv fn cip68_valid(fields: [Field], standard: u64) -> bool {
+    if standard == 333 {
+        is_text(shape_of(fields, "name")) && is_text(shape_of(fields, "description")) &&
+            optional_text(shape_of(fields, "logo")) && optional_text(shape_of(fields, "ticker")) &&
+            optional_number(shape_of(fields, "decimals"))
+    } else {
+        is_text(shape_of(fields, "name")) && is_text(shape_of(fields, "image")) &&
+            optional_text(shape_of(fields, "description")) && optional_text(shape_of(fields, "mediaType")) &&
+            optional_files(shape_of(fields, "files")) &&
+            (standard == 222 || optional_number(shape_of(fields, "decimals")))
+    }
+}
+
+priv fn field_number(fields: [Field], key: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].key == key && fields[i].node.shape.number {
+            // A negative number does not parse.
+            let n = std.num.parse_u64(fields[i].node.json) ?? std.u64.MAX
+            return if n <= SAFE_INTEGER { .Some(n) } else { .None }
+        }
+    }
+    .None
+}

@@ -67,9 +67,6 @@ CHANGE_EPOCH = 1
 RESTART_EPOCH, LAST_EPOCH = 4, 5
 MOVED = 2_000_000_000_000  # lovelace, a tenth of the delegated supply
 LINK_PORT, FEED_PORT = 4100, 4101  # proxies: targets to reference, reference to producer
-# genesis11 puts slot 0 10 s after it writes the genesis; what follows takes longer on a loaded
-# host, and a chain without a block in its first 3 k / f slots never starts.
-LEAD = 30
 PORTS = {"run": genesis11.TARGET_PORT, "serve": genesis11.TARGET_PORT + 5,
          "stock": genesis11.TARGET_PORT}
 # What the CLI computes a schedule from; the first one names the pools and their stake.
@@ -129,7 +126,6 @@ class Lab(genesis11.Lab):
     def setup(self):
         if self.args.marrow:
             self.prepare_marrow()  # before the genesis: the chain's clock runs from there
-        genesis11.LEAD = LEAD
         self.generate("cli", {**SCALE, "slotLength": self.slot}, None)
         self.ids = {f"pool{i}": self.cli(
             "conway", "stake-pool", "id", "--cold-verification-key-file",

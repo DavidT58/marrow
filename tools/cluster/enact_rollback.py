@@ -120,9 +120,9 @@ class Rollback(votes.Lifecycle):
         self.nodes["relay"] = cluster.Node("relay", self.run / "relay", argv, self.marrow_env)
 
     def execute(self):
-        self.make_chain()
         if self.args.marrow:
             self.prepare_marrow()
+        self.make_chain()
         self.plan()
         self.make_keys()
         if self.args.marrow:
@@ -134,10 +134,7 @@ class Rollback(votes.Lifecycle):
                                                  forkproof.Anchor)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.anchor = self.cli("hash", "anchor-data", "--text", forkproof.ANCHOR.decode()).strip()
-        for node in self.nodes.values():
-            node.start()
-        for name in self.nodes:
-            self.listening(name, PORTS[name])
+        self.start_nodes()
         self.drive()
 
     def send(self, signed, name):

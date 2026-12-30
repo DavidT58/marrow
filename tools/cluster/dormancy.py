@@ -29,7 +29,6 @@ exit status are vote_cycle.py's.
 """
 import signal
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -177,10 +176,10 @@ class Dormancy(vote_cycle.Lifecycle):
         if entry["through"] == "relay":
             labels.append(entry["label"])
 
-    def relay_ready(self, epoch):
+    def wait_for_relay(self, epoch):
         """Wait until the reference asks the target for transactions, but not past `epoch`."""
         def ready():
-            if time.monotonic() - self.proxy.opened[-1] >= vote_cycle.RELAY_AGE:
+            if self.relay_ready():
                 return True
             tip = self.tip("reference")
             return tip and tip[0] and tip[0][0] >= epoch * EPOCH_SLOTS + 100
@@ -399,7 +398,7 @@ class Dormancy(vote_cycle.Lifecycle):
         self.enter(15)
         self.look("old-key-ignored", **office, boundaries=lambda s: {
             "the vote of a replaced hot key does not count": unratified(s) and epoch(s) == 15})
-        self.relay_ready(15)
+        self.wait_for_relay(15)
         self.vote("votes-pc2-15", [("pc2", "cc5", "yes")], through="relay")
         self.via_target("the target admits a vote in the last voting epoch")
         self.done_in(15)

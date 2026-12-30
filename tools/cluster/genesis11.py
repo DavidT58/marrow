@@ -73,9 +73,6 @@ CREATE = ("--pools", POOLS, "--stake-delegators", 3, "--utxo-keys", 2, "--commit
 SCALE = {"epochLength": 100, "securityParam": 5, "activeSlotsCoeff": 0.5, "slotLength": 0.2}
 CASES = {"cli": ("cli", None), "cli-epoch": ("cli", SCALE),
          "pinned": ("pinned", None), "pinned-epoch": ("pinned", SCALE)}
-# Allow time for the CLI, public genesis hashes and process startup on shared hosts.
-# On short slots a producer that starts six seconds after slot 0 can miss the chain.
-LEAD = 30
 EPOCH = 2  # an epoch case stops in this epoch
 
 # (category, name, cardano-cli conway query arguments)
@@ -215,6 +212,8 @@ class Lab(cluster.Cluster):
     """One case: its genesis and the nodes of its phases. The target takes the position and
     the name of cluster.py's relay."""
 
+    lead_seconds = 30
+
     def manifest(self):
         document = super().manifest()
         document["profiles"][0]["reference"]["node"] = NODE_RELEASE
@@ -242,7 +241,7 @@ class Lab(cluster.Cluster):
                            staking={"pools": {}, "stake": {}})
             (self.run / "spec-shelley.json").write_text(json.dumps(shelley))
             spec = ("--spec-shelley", self.run / "spec-shelley.json")
-        self.start = int(time.time()) + LEAD
+        self.start = int(time.time()) + self.lead_seconds
         self.create(out, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.start)), *spec)
         self.config.mkdir()
         self.genesis = {}

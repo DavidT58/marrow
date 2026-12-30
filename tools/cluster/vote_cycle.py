@@ -13,6 +13,8 @@ epochs of 150 slots (k = 5, f = 0.5).
 One producer with every pool forges, a stock node follows it (the reference), and the target
 follows the reference only, through a proxy: Marrow (--marrow, a binary or a release prefix) or
 a second stock node, the control. The stock cardano-cli builds every transaction.
+For each transaction submitted through the target, check its announcement, request and body
+at both hops of TxSubmission2, as well as inclusion on the reference chain.
 
 Epochs (a vote counts from the next boundary, ratification applies one boundary later):
   0  DReps (one registered here, one that never votes), vote delegations, also to
@@ -63,7 +65,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent / part)
-                for part in ("cluster", "reference", "state", "clients", "forkproof")]
+                for part in ("cluster", "reference", "state", "clients", "forkproof", "txexercise")]
 import cluster  # noqa: E402  the stock nodes, namespaces and signals
 import genesis11  # noqa: E402  the CLI's genesis files and the full comparisons
 import matrix  # noqa: E402  node-to-client sessions that hold a point
@@ -73,6 +75,7 @@ import reference  # noqa: E402
 import gov_compare  # noqa: E402  the governance answers, field by field
 import probes  # noqa: E402  tools/forkproof: differences of epoch documents
 import forkproof  # noqa: E402  the anchor server and the isolation report
+import tap  # noqa: E402  TxSubmission2, each direction of a duplex connection separately
 import epoch  # noqa: E402  tools/state/epoch.py, imported by probes
 import utxo  # noqa: E402
 
@@ -89,7 +92,7 @@ SETTLE = 5  # slots into an epoch before its actions
 # Two stability windows (3k/f slots each) before the end of an epoch the next parameters are
 # definite; from this slot of the epoch on.
 SOLID = EPOCH_SLOTS - 50
-RELAY_AGE = 70  # seconds: a node asks a new peer for transactions only after about 60 s
+RELAY_AGE = 70  # seconds: after this deadline require the relay path even if no pull was seen
 WITHDRAWAL = 1_000_000_000
 VOTERS = {"voter1": 3 * 10**12, "voter2": 5 * 10**11, "voter3": 5 * 10**11}  # their funds
 
@@ -140,6 +143,23 @@ def conway_rules(genesis):
 class Lifecycle(genesis11.Lab):
     """genesis11's lab: the reference, and the target in the relay's position and name."""
 
+    # Creating the scenario accounts on a shared host took up to 42 s.
+    # A producer six seconds late on 200 ms slots can miss the chain.
+    lead_seconds = 60
+
+    def start_nodes(self):
+        """Start the relay only after its private upstream accepts connections."""
+        upstreams = [name for name in self.nodes if name != "relay"]
+        for name in upstreams:
+            self.nodes[name].start()
+        # Stock listeners wait for slot zero. A proxy only waits five seconds
+        # for its upstream, so an early dial can leave the relay in backoff.
+        time.sleep(max(0, self.start - time.time()))
+        for name in upstreams:
+            self.listening(name, self.port(name))
+        self.nodes["relay"].start()
+        self.listening("relay", self.port("relay"))
+
     def __init__(self, args, run, stock, release):
         network = argparse.Namespace(marrow=args.marrow, blocks=0, magic=MAGIC,
                                      producers=genesis11.POOLS, conway_epoch=0, k=None, epoch=None)
@@ -151,6 +171,7 @@ class Lifecycle(genesis11.Lab):
         self.ids = {}  # proposal name: action id
         self.stem = {}  # key name: path of the key files without .vkey and .skey
         self.deposits, self.proxy = {}, None
+        self.hops = {}
 
     def log(self, message):
         slot = max(0, (time.time() - self.start) / self.slot)
@@ -193,8 +214,11 @@ class Lifecycle(genesis11.Lab):
         self.nodes = {}
         self.stock_node("producer", genesis11.PRODUCER_PORT, [],
                         ["--bulk-credentials-file", self.bulk])
-        self.stock_node("reference", genesis11.REFERENCE_PORT, [genesis11.PRODUCER_PORT])
-        self.proxy = peers.Link(PROXY_PORT, genesis11.REFERENCE_PORT, 0.005)
+        upstream = tap.Tap(0, genesis11.PRODUCER_PORT, "reference to producer")
+        downstream = tap.Tap(0, genesis11.REFERENCE_PORT, "target to reference")
+        self.hops = {"target": downstream, "reference": upstream}
+        self.stock_node("reference", genesis11.REFERENCE_PORT, [upstream.server.getsockname()[1]])
+        self.proxy = peers.Link(PROXY_PORT, downstream.server.getsockname()[1], 0.005)
         if not self.args.marrow:
             self.stock_node("relay", genesis11.TARGET_PORT, [PROXY_PORT])
             return
@@ -395,19 +419,47 @@ class Lifecycle(genesis11.Lab):
             "conway", "query", "utxo", "--tx-in", f"{txid}#0", "--output-json",
             "--socket-path", self.socket("reference"), "--testnet-magic", MAGIC)), 20))
 
+    def relay_ready(self):
+        """No pull from before a restart is evidence about the new connection."""
+        if not self.proxy.opened:
+            return False
+        since = self.proxy.opened[-1]
+        if time.monotonic() - since >= RELAY_AGE:
+            return True
+        return any(at >= since for at, _ in self.hops["target"].of(tap.REQUEST_IDS, False))
+
+    def forwarded(self, txid, opened):
+        """Which peer asked, and how far a transaction got before any direct submission."""
+        def seen(records):
+            return any(ident == txid for _, ident in records)
+
+        return {name: {
+            "asked_for_inventory": any(at >= (opened if name == "target" else 0)
+                                       for at, _ in link.of(tap.REQUEST_IDS, False)),
+            "announced": seen(link.announced()),
+            "requested": seen(link.requested()),
+            "delivered": seen(link.delivered()),
+            "decoded": not link.failures,
+        } for name, link in self.hops.items()}
+
     def submit(self, label, signed, txid, through):
         """Through the target, it must admit the transaction and pass it on upstream."""
-        if through == "relay" and (not self.proxy.opened
-                                   or time.monotonic() - self.proxy.opened[-1] < RELAY_AGE):
-            through = "producer"  # the reference would not ask the target for it yet
+        if through == "relay" and not self.relay_ready():
+            through = "producer"  # the reference has not started pulling after a restart
         self.transactions.append({"label": label, "id": txid, "through": through,
                                   "epoch": self.epoch_now()})
         self.log(f"submit {label} {txid[:16]} through the {through}")
+        opened = self.proxy.opened[-1] if through == "relay" else None
         refused = self.send(signed, through)
         if through == "relay":
             if self.check(f"{label}: the target admits the transaction", not refused, refused):
+                included = self.arrives(txid)
+                hops = self.forwarded(txid, opened)
+                evidence = {"forwarding": hops, "included": included}
+                self.transactions[-1].update(evidence)
+                delivered = len(hops) == 2 and all(all(hop.values()) for hop in hops.values())
                 if self.check(f"{label}: the target passes the transaction on",
-                              self.arrives(txid)):
+                              included and delivered, evidence):
                     return
             refused = self.send(signed, "producer")  # refused if the target's copy got there
         if not self.arrives(txid):
@@ -789,9 +841,9 @@ class Lifecycle(genesis11.Lab):
         self.point("recovered", at=list(self.tip("relay")[0]), **expected)
 
     def execute(self):
-        self.make_chain()
         if self.args.marrow:
             self.prepare_marrow()
+        self.make_chain()
         self.plan()
         self.make_keys()
         if self.args.marrow:
@@ -803,10 +855,7 @@ class Lifecycle(genesis11.Lab):
                                                  forkproof.Anchor)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.anchor = self.cli("hash", "anchor-data", "--text", forkproof.ANCHOR.decode()).strip()
-        for node in self.nodes.values():
-            node.start()
-        for name in self.nodes:
-            self.listening(name, self.port(name))
+        self.start_nodes()
         self.drive()
         counts = [set(point["measured"]) for point in self.points.values()]
         parts = set().union(*counts, *(point["empty"] for point in self.points.values()))

@@ -184,6 +184,40 @@ class Inputs:
                 if address[0] >> 4 <= 3:  # a base address with a stake credential
                     self.add_stake(0xf0 if address[0] & 0x20 else 0xe0, address[29:57])
 
+    def spent_redeemers(self):
+        """Spending pointers that name consumed inputs of the selected transaction.
+
+        On a collateral-only transaction the ledger did not consume the spending inputs.
+        Redeemer indices refer to the ascending input set, not its order on the wire.
+        """
+        if not self.transaction:
+            return set()
+        raw = self.transaction[1]
+        parts = minicbor.items(raw, 0)
+        if len(parts) != 4 or minicbor.value(raw, parts[2][0]) is not True:
+            return set()
+
+        def field(at, key):
+            fields = minicbor.items(raw, at)
+            return next((v[0] for k, v in zip(fields[::2], fields[1::2])
+                         if minicbor.value(raw, k[0]) == key), None)
+
+        at = field(parts[1][0], 5)
+        if at is None:
+            return set()
+        entries = minicbor.items(raw, at)
+        if raw[at] >> 5 == 5:  # Conway map: keys are [purpose, index]
+            entries = entries[::2]
+        inputs = sorted(set(map(tuple, minicbor.value(raw, field(parts[0][0], 0)))))
+        spent = set()
+        for start, _ in entries:
+            purpose, index = minicbor.items(raw, start)[:2]
+            if minicbor.value(raw, purpose[0]) == 0:
+                i = minicbor.value(raw, index[0])
+                if i < len(inputs) and inputs[i] not in self.unspent:
+                    spent.add(i)
+        return spent
+
     def unspent_outputs(self, limit):
         """Unspent outputs, newest first: (transaction id, index, address)."""
         return [(tx, index, self.unspent[tx, index])

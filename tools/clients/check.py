@@ -111,6 +111,26 @@ def point(slot_hash):
     return {"slot": slot_hash[0], "id": slot_hash[1].hex()}
 
 
+def spent_evaluation(answers, expected):
+    """A consumed input leaves its spending redeemer with no script to run."""
+    match answers:
+        case [{"error": {"code": 3010, "data": list(failures)}}]:
+            pass
+        case _:
+            return "expected a script evaluation failure"
+    seen = set()
+    for failure in failures:
+        match failure:
+            case {"validator": {"purpose": "spend", "index": index} as pointer,
+                  "error": {"code": 3110, "data": {"extraneousRedeemers": [listed]}}} \
+                    if type(index) is int and listed == pointer and index not in seen:
+                seen.add(index)
+            case _:
+                return "the failure does not identify a distinct extraneous spending redeemer"
+    if seen != expected:
+        return "the reported spending redeemers differ from the consumed inputs"
+
+
 def ogmios_probes(version, inputs, tip, dump=False):
     outputs = inputs.unspent_outputs(3)
     references = [{"transaction": {"id": t.hex()}, "index": i} for t, i, _ in outputs]
@@ -214,9 +234,12 @@ def ogmios_probes(version, inputs, tip, dump=False):
     if inputs.transaction:
         # selectEra in Ogmios 6 starts at Babbage. NodeTipTooOld (3003)
         # is a valid reply at an Alonzo tip, not a failed evaluation.
+        spent = inputs.spent_redeemers() if tip["era"] in ("Babbage", "Conway") else set()
         probes.append(Probe("ogmios", "evaluateTransaction of a spent transaction", [
             ("evaluateTransaction", {"transaction": {"cbor": inputs.transaction[1].hex()}})],
-            since="babbage", unavailable=(3003,) if tip["era"] == "Alonzo" else (3000, 3003)))
+            since="babbage", unavailable=(3003,) if tip["era"] == "Alonzo" else (3000, 3003),
+            errors=(3010,) if spent else (),
+            verify=(lambda answers: spent_evaluation(answers, spent)) if spent else None))
     if dump and not dump_gap(version, tip["era"]):
         # 6.15.0 writes the dump to a file of its server and replies null.
         probes.append(one(DUMP, {"to": None} if version == "6.15.0" else None, limit=DUMP_LIMIT))

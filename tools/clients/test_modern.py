@@ -139,6 +139,32 @@ class Inputs(unittest.TestCase):
         inputs.shelley_block(cbor([0, [payment, refund], [{}, {}], {}, [1]]), 7, (0, 0))
         self.assertEqual(inputs.unspent_outputs(3), [(returned, 1, address), (original, 0, address)])
 
+    def test_spent_eval_needs_the_actual_missing_spending_pointer(self):
+        a, b = (bytes([i]) * 32 for i in (1, 2))
+        body = {0: [[b, 0], [a, 0]], 1: []}
+        pointer = {"purpose": "spend", "index": 1}
+        error = {"code": 3110, "data": {"extraneousRedeemers": [pointer]}}
+        failure = {"validator": pointer, "error": error}
+        inputs = modern.chain.Inputs({"network_id": "Testnet"}, "Conway")
+        inputs.points = [(slot, bytes(32)) for slot in range(8)]
+        inputs.unspent[a, 0] = b"\x60" + bytes(28)
+        tip = {"slot": 7, "hash": "00" * 32, "era": "Conway"}
+        for redeemers in ([[0, 1, 0, [1, 1]]], {(0, 1): [0, [1, 1]]}):
+            inputs.transaction = bytes(32), cbor([body, {5: redeemers}, True, {}])
+            probe, = (p for p in modern.check.ogmios_probes("6.8.0", inputs, tip)
+                      if p.name.startswith("evaluateTransaction"))
+            self.assertEqual(probe.errors, (3010,))
+            self.assertIsNone(probe.verify([{"error": {"code": 3010, "data": [failure]}}]))
+            wrong = {"purpose": "spend", "index": 0}
+            for cases in ([], [failure, failure], [dict(failure, error={"code": 3012})],
+                          [dict(failure, validator=wrong)], [dict(failure, error={
+                              "code": 3110, "data": {"extraneousRedeemers": [wrong]}})]):
+                self.assertTrue(probe.verify([{"error": {"code": 3010, "data": cases}}]))
+            inputs.transaction = bytes(32), cbor([body, {5: redeemers}, False, {}])
+            self.assertFalse(inputs.spent_redeemers())
+        inputs.transaction = bytes(32), cbor([body, {5: [[0, 0, 0, [1, 1]]]}, True, {}])
+        self.assertFalse(inputs.spent_redeemers())
+
 
 class Dispatch(unittest.TestCase):
     """Converter.answer: which stock questions give each version 23 answer."""

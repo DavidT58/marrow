@@ -59,6 +59,8 @@ Use the `marrow_` metrics on the configured Prometheus listener to check sync:
 - If `marrow_tip_gap_slots` increases, check `marrow_sync_peers`, `marrow_sync_idle_milliseconds` and the rate of `marrow_sync_departures_total`. An idle relay at the tip is normal. If `marrow_tip_ahead_slots` is positive, check the local clock.
 - `marrow_max_validation_seconds`, `marrow_max_commit_seconds` and `marrow_deepest_rollback_blocks` are the highest values since startup. Times are per batch, not per block.
 
+For an example, scrape each relay as a separate instance of the `marrow` job. Load the [Prometheus rules](fixtures/operator/prometheus.rules.yaml) in the monitoring server, not in the node configuration. Adjust the delays and disk limits for your network and volume. Use `promtool test rules tests/relay_alerts.yaml` to check the examples. If a fatal write error stops the relay, the service alert detects the outage. Check the node log for the cause.
+
 With `serve`, `--shutdown-timeout`, `CARDANO_SHUTDOWN_TIMEOUT` or `shutdownTimeout` sets the total wait for pending network output. Each listener can wait up to one second. The database closes after the listeners. Allow time for that close when you set the supervisor's stop deadline.
 
 For a supervised `run`, pass the read end of an inherited pipe as `--shutdown-ipc FD`. Close the write end to request a clean stop. To stop after sync, use either `--shutdown-on-slot-synced SLOT` or `--shutdown-on-block-synced BLOCK`. The first validated, committed tip at or above the limit triggers the stop. A batch can pass the limit. Origin does not count as block zero.

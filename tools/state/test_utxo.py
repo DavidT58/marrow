@@ -194,6 +194,19 @@ class Answers(unittest.TestCase):
             with self.assertRaises(utxo.Bad):
                 utxo.json_script(output, False)
 
+    def test_exact_scientific_asset_quantity(self):
+        key = "aa" * 32 + "#0"
+        output = {"address": self.ADDRESS, "value": {"lovelace": 5, self.POLICY: {"": "AMOUNT"}}}
+
+        def with_amount(text):
+            return utxo.from_json(json.dumps({key: output}).replace('"AMOUNT"', text))
+
+        rows = with_amount("1.8446744073709551615e19")
+        self.assertEqual(rows[0][4], f"{self.POLICY}.={2**64 - 1}")
+        for invalid in ("1.8446744073709551616e19", "1.01e1", "1e100000", "-1e1"):
+            with self.assertRaises(utxo.Bad):
+                with_amount(invalid)
+
     def test_refuses_what_it_cannot_keep_exactly(self):
         txid = "11" * 32
         good = query_answer([((txid, 0), self.output(1))])

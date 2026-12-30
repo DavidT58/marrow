@@ -42,6 +42,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "txseq"
@@ -385,6 +386,11 @@ def object_of(item):
 
 
 def amount_of(item, least=0):
+    # Aeson can write a large integer in scientific notation. Never pass
+    # through binary floating point: the low digits are part of the value.
+    if isinstance(item, Decimal) and item.is_finite() and item.as_tuple().exponent >= 0:
+        if least <= item < 2**64:
+            return int(item)
     if type(item) is not int or not least <= item < 2**64:
         raise Bad(f"{item!r} is not an amount")
     return item
@@ -438,7 +444,7 @@ def json_script(output, wrapped_plutus):
 def from_json(data, *, wrapped_plutus=False):
     """The rows of a `query utxo --output-json` answer; see [[json_script]] for None."""
     rows = []
-    for key, output in object_of(json.loads(data, object_pairs_hook=unique_keys)).items():
+    for key, output in object_of(json.loads(data, parse_float=Decimal, object_pairs_hook=unique_keys)).items():
         match = re.fullmatch(r"([0-9a-f]{64})#(0|[1-9][0-9]{0,4})", key)
         if not match or int(match[2]) > 0xFFFF:
             raise Bad(f"{key!r} is not txid#index")

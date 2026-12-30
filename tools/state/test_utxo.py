@@ -139,6 +139,40 @@ class Answers(unittest.TestCase):
         self.assertEqual([row[1] for row in rows], [2, 10])
         self.assertEqual(rows[0][4], f"{self.POLICY}.=1,{self.POLICY}.62=2")
         self.assertEqual(utxo.from_json(json.dumps(document)), rows)
+        text = json.dumps(document, indent=2)
+        for size in (1, 7, 64, 257):
+            pairs = utxo.json_outputs(io.StringIO(text), chunk_size=size)
+            self.assertEqual(list(pairs), list(document.items()))
+        utxo.check_json(io.StringIO(text), rows)
+
+    def test_cross_check_keeps_unmatched_keys_and_refuses_duplicate_outputs(self):
+        a, b, c = (letter * 64 for letter in "abc")
+        rows = utxo.from_cbor(query_answer([((a, 0), self.output(5)), ((c, 0), self.output(7))]))
+        output = {"address": self.ADDRESS, "value": {"lovelace": 5}}
+        document = {f"{c}#0": output, f"{b}#0": output}
+        with self.assertRaises(utxo.Bad) as failure:
+            utxo.check_json(io.StringIO(json.dumps(document)), rows)
+        self.assertIn("'different': 1, 'only in A': 1, 'only in B': 1", str(failure.exception))
+        self.assertIn(f"first (('{a}', 0", str(failure.exception))
+        for txid in (a, b):
+            entry = f'"{txid}#0": {json.dumps(output)}'
+            with self.assertRaisesRegex(utxo.Bad, "twice"):
+                utxo.check_json(io.StringIO("{" + entry + "," + entry + "}"), rows)
+
+    def test_cross_check_refuses_incomplete_documents_and_does_not_infer_plutus_bytes(self):
+        key = "ab" * 32
+        output = {"address": self.ADDRESS, "value": {"lovelace": 5},
+                  "referenceScript": {"script": {"type": "all", "scripts": []}}}
+        text = json.dumps({f"{key}#0": output})
+        row = (key, 0, utxo.address_bytes(self.ADDRESS).hex(), 5, "-", "-")
+        native = [(*row, "0:" + "ab" * 28)]
+        utxo.check_json(io.StringIO(text), native)
+        with self.assertRaisesRegex(utxo.Bad, "differ"):
+            utxo.check_json(io.StringIO(text), [(*row, "1:" + "ab" * 28)])
+        for bad in (text[:-1], text[:-2], text[:-1] + ",}", text + "{}",
+                    text.replace('"lovelace": 5', '"lovelace": 5, "lovelace": 5')):
+            with self.assertRaises(utxo.Bad):
+                utxo.check_json(io.StringIO(bad), native)
 
     def test_json_datum_and_script_evidence(self):
         """A real inline datum and Plutus V2 script, as CBOR and as cardano-cli writes them."""

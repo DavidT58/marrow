@@ -33,8 +33,10 @@ to normalize a saved JSON answer from that release.
 
 import argparse
 import binascii
+import bisect
 import collections
 import hashlib
+import heapq
 import itertools
 import json
 import os
@@ -133,19 +135,23 @@ class Cbor:
 
 def items(data, major):
     """The items of the array (major 4) or the keys and values of the map (5) that `data` is."""
+    return list(iter_items(data, major))
+
+
+def iter_items(data, major):
     reader = Cbor(data)
     found, count = reader.head()
     if found != major:
         raise Bad(f"CBOR major type {found}, expected {major}")
     if count is not None and major == 5:
         count *= 2
-    parts = []
-    while len(parts) < count if count is not None else not reader.brk():
-        parts.append(reader.raw())
+    seen = 0
+    while seen < count if count is not None else not reader.brk():
+        yield reader.raw()
+        seen += 1
     reader.end()
-    if major == 5 and len(parts) % 2:
+    if major == 5 and seen % 2:
         raise Bad("a CBOR map with a key and no value")
-    return parts
 
 
 def array(data, *lengths):
@@ -156,8 +162,9 @@ def array(data, *lengths):
 
 
 def entries(data):
-    parts = items(data, 5)
-    return zip(parts[::2], parts[1::2])
+    # The whole ledger is one map. Do not build three lists of every key and value.
+    parts = iter_items(data, 5)
+    return zip(parts, parts, strict=True)
 
 
 def fields(data):
@@ -313,15 +320,16 @@ def block_transactions(data):
 
 # Address strings
 
+# Each five-bit group selects the same combination of the five BIP-173 generators.
+POLYMOD = (0,)
+for generator in (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3):
+    POLYMOD += tuple(previous ^ generator for previous in POLYMOD)
+
+
 def polymod(values):
     check = 1
     for value_ in values:
-        top = check >> 25
-        check = (check & 0x1FFFFFF) << 5 ^ value_
-        for bit, generator in enumerate((0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD,
-                                         0x2A1462B3)):
-            if top >> bit & 1:
-                check ^= generator
+        check = (check & 0x1FFFFFF) << 5 ^ value_ ^ POLYMOD[check >> 25]
     return check
 
 
@@ -329,7 +337,7 @@ def bech32(text):
     """Prefix and bytes of a bech32 string (BIP-173 without its length limit)."""
     prefix, _, tail = text.rpartition("1")
     values = [BECH32.find(c) for c in tail]
-    if not prefix or len(values) < 6 or -1 in values:
+    if not prefix or not prefix.isascii() or len(values) < 6 or -1 in values:
         raise Bad(f"not bech32: {text}")
     expanded = [ord(c) >> 5 for c in prefix] + [0] + [ord(c) & 31 for c in prefix]
     if polymod(expanded + values) != 1:
@@ -444,8 +452,12 @@ def json_script(output, wrapped_plutus):
 
 def from_json(data, *, wrapped_plutus=False):
     """The rows of a `query utxo --output-json` answer; see [[json_script]] for None."""
-    rows = []
-    for key, output in object_of(json.loads(data, parse_float=Decimal, object_pairs_hook=unique_keys)).items():
+    document = json.loads(data, parse_float=Decimal, object_pairs_hook=unique_keys)
+    return ordered(list(json_rows(object_of(document).items(), wrapped_plutus)))
+
+
+def json_rows(pairs, wrapped_plutus):
+    for key, output in pairs:
         match = re.fullmatch(r"([0-9a-f]{64})#(0|[1-9][0-9]{0,4})", key)
         if not match or int(match[2]) > 0xFFFF:
             raise Bad(f"{key!r} is not txid#index")
@@ -460,9 +472,87 @@ def from_json(data, *, wrapped_plutus=False):
                 if len(asset[1]) > 32:
                     raise Bad(f"{key}: an asset name of {len(asset[1])} bytes")
                 quantities[asset] = amount_of(quantity, 1)
-        rows.append((match[1], int(match[2]), address_bytes(output["address"]).hex(), coin,
-                     assets_column(quantities), json_datum(output), json_script(output, wrapped_plutus)))
-    return ordered(rows)
+        yield (match[1], int(match[2]), address_bytes(output["address"]).hex(), coin,
+               assets_column(quantities), json_datum(output), json_script(output, wrapped_plutus))
+
+
+def json_outputs(stream, chunk_size=1 << 18):
+    """Iterate the outer object of a CLI answer. Let the JSON decoder parse each complete
+    key and output, including escapes, nested objects, duplicate fields and exact decimals."""
+    decoder = json.JSONDecoder(parse_float=Decimal, object_pairs_hook=unique_keys)
+    whitespace = re.compile(r"[ \t\r\n]*")
+    data, at = "", 0
+
+    def more():
+        nonlocal data, at
+        part = stream.read(chunk_size)
+        if not part:
+            return False
+        data, at = data[at:] + part, 0
+        return True
+
+    def peek():
+        nonlocal at
+        while True:
+            at = whitespace.match(data, at).end()
+            if at < len(data):
+                return data[at]
+            if not more():
+                return ""
+
+    def take(char):
+        nonlocal at
+        if peek() != char:
+            raise Bad(f"expected {char!r} in the JSON output map")
+        at += 1
+
+    def item(start):
+        nonlocal at
+        if peek() != start:
+            raise Bad(f"expected an item starting with {start!r} in the JSON output map")
+        while True:
+            try:
+                value, at = decoder.raw_decode(data, at)
+                return value
+            except json.JSONDecodeError as error:
+                if not more():
+                    raise Bad(f"invalid JSON output: {error}") from error
+
+    take("{")
+    if peek() != "}":
+        while True:
+            key = item('"')
+            take(":")
+            yield key, item("{")
+            if peek() == "}":
+                break
+            take(",")
+    take("}")
+    if peek():
+        raise Bad("trailing data after the JSON output map")
+
+
+def check_json(stream, rows, wrapped_plutus=False):
+    """The CBOR rows are sorted. JSON may come in any order, including #10 before #2.
+    Keep only a reference per matching output, and retain differences for the report."""
+    shown, extra = [None] * len(rows), []
+    for row in json_rows(json_outputs(stream), wrapped_plutus):
+        key = row[:2]
+        at = bisect.bisect_left(rows, key)
+        if at == len(rows) or rows[at][:2] != key:
+            extra.append(row)
+            continue
+        if shown[at] is not None:
+            raise Bad(f"{key[0]}#{key[1]} appears twice")
+        expected = rows[at]
+        # Only a native reference script can lose its original bytes in the CLI JSON.
+        if row[6] is None and expected[6].startswith("0:"):
+            row = (*row[:6], expected[6])
+        shown[at] = expected if row == expected else row
+    if extra or shown != rows:
+        actual = heapq.merge(filter(None, shown), ordered(extra), key=lambda row: row[:2])
+        counts, _, first = compare(rows, actual)
+        raise Bad(f"the CBOR (A) and JSON (B) answers differ: {counts}, first {first}")
 
 
 # Canonical files
@@ -781,16 +871,12 @@ def dump_command(args):
     query = node_query(args)
     tip = lab_tip(query)
     with tempfile.TemporaryDirectory(prefix="utxo.") as scratch:
-        path = Path(scratch, "answer")
-
-        def answer(form):
-            query("utxo", "--whole-utxo", f"--output-{form}", "--out-file", str(path))
-            return path.read_bytes()
-
-        document = answer("json")
+        document, binary = Path(scratch, "answer.json"), Path(scratch, "answer.cbor")
+        query("utxo", "--whole-utxo", "--output-json", "--out-file", str(document))
         wrapped = False
         try:
-            rows = from_cbor(answer("cbor-bin"))
+            query("utxo", "--whole-utxo", "--output-cbor-bin", "--out-file", str(binary))
+            rows = from_cbor(binary.read_bytes())
         except Bad as error:
             if "--output-cbor-bin" not in str(error):  # cardano-cli 10.1 has no CBOR output
                 raise
@@ -800,15 +886,10 @@ def dump_command(args):
             with n2c.Client(socket, magic, args.timeout, version=18) as node:
                 rows = from_cbor(node.current_cbor(tip["era"], [7]))  # GetUTxOWhole
             wrapped = True
-        shown = from_json(document, wrapped_plutus=wrapped)
+        with document.open(encoding="utf-8") as stream:
+            check_json(stream, rows, wrapped)
     if lab_tip(query)["hash"] != tip["hash"]:
         raise Bad("the tip moved during the queries")
-    # Only the hash of a native reference script can be missing from the JSON.
-    scripts = {row[:2]: row[6] for row in rows if row[6].startswith("0:")}
-    shown = [(*row[:6], row[6] or scripts.get(row[:2])) for row in shown]
-    if rows != shown:
-        counts, _, first = compare(rows, shown)
-        raise Bad(f"the CBOR (A) and JSON (B) answers differ: {counts}, first {first}")
 
     headers = {"network": network} if network else {}
     headers |= {"point": f"{tip['slot']} {tip['hash']}", "era": tip["era"]}

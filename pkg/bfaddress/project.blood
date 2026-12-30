@@ -1,0 +1,273 @@
+// What one block does to the address history: for the address, the payment credential and the
+// stake credential of each output, the transactions, the unspent outputs and the sums. The blocks
+// come in chain order from the first one, after [[seed]], so every output that a block spends is
+// in the history.
+//
+// A base address names its stake credential. Before Conway a pointer address counts for the
+// credential whose registration it names, as db-sync records it: `insertStakeAddressRefIfMissing`
+// looks the registration up for every era before Conway and keeps the link on the output. The
+// link is made when the output is made, from the registrations that the ledger still holds, and
+// stays: a credential that deregistered before gets no new outputs.
+namespace bfaddress
+
+/// Adds `block` to the address history: what each transaction spends and makes, the collateral
+/// path of a failed script included. `accounts` is the stake state of the ledger after the block,
+/// which resolves the pointer addresses of outputs before Conway. Call it for every block in
+/// chain order.
+pub fn project(
+    history: store.Store, block: bfrows.Block, _raw: [u8], accounts: staking.State, mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    for position in 0..block.effects.len() {
+        let effect = block.effects[position]
+        let at = Place {
+            height: block.height, order: position, tx: position, number: block.number, slot: block.slot,
+            block: block.hash,
+        }
+        apply(history, mut batch, at, effect.id, effect.spent.view_of(), effect.created.view_of(),
+            { pointer => accounts.pointer_holder(pointer) })?
+    }
+}
+
+/// Adds the outputs that the chain starts with, as `bfproject.genesis` returns them: one
+/// transaction of index 0 for each, at block number 0 and slot 0, under `genesis`, the hash that
+/// names the genesis block. Call it once, into the batch of the first block.
+pub fn seed(history: store.Store, coins: [bfrows.Coin], genesis: [u8; 32], mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    for order in 0..coins.len() {
+        let at = Place { height: 0, order, tx: 0, number: 0, slot: 0, block: genesis }
+        // No certificate precedes the genesis outputs, so their pointers name none.
+        apply(history, mut batch, at, coins[order].id, [], coins[order..order + 1], { _ => .None })?
+    }
+}
+
+/// Takes away the outputs that an era translation removes without a transaction: the zero outputs
+/// that Shelley drops and the AVVM outputs that Allegra returns to the reserves, as
+/// `bfproject` gives them. The sums count them as sent, and no transaction is recorded. Call it for
+/// the block that starts the era, after [[seed]] and before [[project]].
+pub fn retire(history: store.Store, coins: [bfrows.Coin], mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    let touched: Vec<Vec<u8>> = []
+    let uses: Vec<Use> = []
+    for coin in coins { spend(history, mut batch, coin, mut touched, mut uses)? }
+}
+
+/// Where a transaction is: the store height and its position there, which order the outputs, and
+/// what the API reports.
+priv struct Place {
+    height: u64
+    order: u64
+    tx: u64
+    number: u64
+    slot: u64
+    block: [u8; 32]
+}
+
+/// The subjects of one output and what it holds.
+priv struct Owner {
+    /// The address and, for a Shelley address, its payment credential. These list their outputs
+    /// per unit too.
+    holders: Vec<Vec<u8>>
+    /// The stake credential that the output counts for.
+    stake: Option<Vec<u8>>
+    /// The pointer of a pointer address, which can name a stake credential.
+    pointer: Option<address.Pointer>
+    network: address.Network
+    /// The address as the ledger keeps it.
+    address: Vec<u8>
+    value: outputs.Value
+}
+
+/// An output of a stake credential that a transaction spends or makes. `at` orders them: the
+/// place of the output in the chain.
+priv struct Use {
+    at: Vec<u8>
+    stake: Vec<u8>
+    address: Vec<u8>
+}
+
+priv fn apply(
+    history: store.Store, mut batch: bfrows.Batch, at: Place, id: [u8; 32], spent: [bfrows.Coin],
+    created: [bfrows.Coin], holder: address.Pointer -> Option<address.Credential>,
+) needs { store.Native } fails { apitypes.Error } {
+    let touched: Vec<Vec<u8>> = []
+    let uses: Vec<Use> = []
+    for coin in spent { spend(history, mut batch, coin, mut touched, mut uses)? }
+    for coin in created {
+        let owner = owner_of(coin)?
+        let linked: Option<address.Credential> = if coin.kind < blocks.CONWAY && owner.pointer is .Some(pointer) {
+            holder(pointer)
+        } else {
+            .None
+        }
+        create(history, mut batch, at, coin, mut owner, linked, mut touched, mut uses)?
+    }
+    touched.sort()
+    touched.dedup()
+    for subject in touched { record(history, mut batch, subject.view_of(), at, id, [], true)? }
+    // A transaction lists each address of a stake credential once, in the order of the oldest
+    // output that it spends or makes there, as db-sync orders them.
+    uses.sort_by { a, b => std.bytes.cmp(a.at, b.at) }
+    let stakes = std.BTreeSet.new<Vec<u8>>()
+    let listed = std.BTreeSet.new<Vec<u8>>()
+    for item in uses {
+        let pair = item.stake.clone()
+        pair.push_bytes(item.address.view_of())
+        if listed.insert(move pair) {
+            let first = stakes.insert(item.stake.clone())
+            record(history, mut batch, item.stake.view_of(), at, id, item.address.view_of(), first)?
+        }
+    }
+}
+
+priv fn spend(
+    history: store.Store, mut batch: bfrows.Batch, coin: bfrows.Coin, mut touched: Vec<Vec<u8>>,
+    mut uses: Vec<Use>,
+) needs { store.Native } fails { apitypes.Error } {
+    let live = bfrows.key(LIVE, bfrows.outref(coin.id, coin.index).view_of())
+    let .Some(data) = batch.get(history, live.view_of())? else {
+        fail internal("address history misses the spent output ${std.enc.hex_32(coin.id)}#${coin.index}")
+    }
+    let spot = spot_from(data.view_of())?
+    batch.remove(move live)
+    let owner = owner_of(coin)?
+    // An output that counts through its pointer keeps the link that it was made with.
+    if spot.stake.is_some() { owner.stake = move spot.stake }
+    let held = units(owner.value)
+    for subject in owner.holders {
+        batch.remove(bfrows.item(UTXO, subject.view_of(), spot.height, spot.tx, coin.index))
+        let _ = count(history, mut batch, subject.view_of(), owner.value, true)?
+        for unit in held {
+            let part = unit_subject(subject.view_of(), unit.view_of())
+            batch.remove(bfrows.item(UNIT_UTXO, part.view_of(), spot.height, spot.tx, coin.index))
+        }
+        touched.push(subject.clone())
+    }
+    if owner.stake is .Some(stake) {
+        batch.remove(bfrows.item(UTXO, stake.view_of(), spot.height, spot.tx, coin.index))
+        let _ = count(history, mut batch, stake.view_of(), owner.value, true)?
+        uses.push(Use {
+            at: bfrows.location(spot.height, spot.tx, coin.index), stake: stake.clone(),
+            address: owner.address.clone(),
+        })
+    }
+}
+
+/// `linked` is the credential that the pointer of the output counts for.
+priv fn create(
+    history: store.Store, mut batch: bfrows.Batch, at: Place, coin: bfrows.Coin, mut owner: Owner,
+    linked: Option<address.Credential>, mut touched: Vec<Vec<u8>>, mut uses: Vec<Use>,
+) needs { store.Native } fails { apitypes.Error } {
+    let spot = Spot { height: at.height, tx: at.order }
+    if linked is .Some(credential) {
+        owner.stake = .Some(credential_subject(BY_STAKE, credential))
+        spot.stake = owner.stake.clone()
+        // A pointer names one certificate, so the address counts for one credential.
+        let reward = address.RewardAddress { network: owner.network, credential }.bytes()
+        batch.put(bfrows.key(POINTED, owner.holders[0].view_of()), reward.to_vec())
+    }
+    batch.put(bfrows.key(LIVE, bfrows.outref(coin.id, coin.index).view_of()), spot_record(spot))
+    // As db-sync lists them: one address of each payment credential of a stake credential.
+    if owner.stake is .Some(stake) {
+        let listed = pair_key(STAKE_PAYMENT, stake.view_of(), owner.holders[1].view_of())
+        if batch.get(history, listed.view_of())? is .None {
+            batch.put(move listed, [])
+            let key = bfrows.item(STAKE_ADDRESS, stake.view_of(), at.height, at.order, coin.index)
+            batch.put(move key, owner.address.clone())
+        }
+    }
+    let row = row_record(Row { id: coin.id, block: at.block })
+    let held = units(owner.value)
+    for subject in owner.holders {
+        batch.put(bfrows.item(UTXO, subject.view_of(), at.height, at.order, coin.index), row.clone())
+        let first = count(history, mut batch, subject.view_of(), owner.value, false)?
+        if subject[0] == BY_ADDRESS {
+            for unit in first { batch.put(bfrows.key(UNIT, unit.view_of()), []) }
+        }
+        for unit in held {
+            let part = unit_subject(subject.view_of(), unit.view_of())
+            batch.put(bfrows.item(UNIT_UTXO, part.view_of(), at.height, at.order, coin.index), row.clone())
+        }
+        touched.push(subject.clone())
+    }
+    if owner.stake is .Some(stake) {
+        batch.put(bfrows.item(UTXO, stake.view_of(), at.height, at.order, coin.index), row.clone())
+        let _ = count(history, mut batch, stake.view_of(), owner.value, false)?
+        uses.push(Use {
+            at: bfrows.location(at.height, at.order, coin.index), stake: stake.clone(),
+            address: owner.address.clone(),
+        })
+    }
+}
+
+priv fn owner_of(coin: bfrows.Coin) -> Owner fails { apitypes.Error } {
+    let output = outputs.parse(coin.kind, coin.raw.view_of()) catch {
+        cbor.Error { at, fault } => fail internal("history output: $fault at byte $at"),
+    }
+    let bytes = address.ledger_bytes(coin.kind, output.address) catch { e => fail internal("history address: $e") }
+    let parsed = address.parse(coin.kind, output.address) catch { e => fail internal("history address: $e") }
+    let holders: Vec<Vec<u8>> = [address_subject(bytes.view_of())]
+    let stake: Option<Vec<u8>> = .None
+    let pointer: Option<address.Pointer> = .None
+    if parsed is .Shelley { payment, stake: reference, .. } {
+        holders.push(credential_subject(BY_PAYMENT, payment))
+        match reference {
+            .Base(credential) => stake = .Some(credential_subject(BY_STAKE, credential)),
+            .Pointer(named) => pointer = .Some(named),
+            .Null => {}
+        }
+    }
+    Owner { holders, stake, pointer, network: parsed.network(), address: bytes, value: output.value }
+}
+
+/// The units that an output holds: its assets, or the empty unit for lovelace alone.
+priv fn units(value: outputs.Value) -> Vec<Vec<u8>> {
+    if value.assets.is_empty() { return [[]] }
+    let out = Vec.with_capacity<Vec<u8>>(value.assets.len())
+    for asset in value.assets { out.push(asset_unit(asset.id)) }
+    out
+}
+
+/// Adds an output to the sums of `subject`: to what it has sent when the output is spent, to what
+/// it has received otherwise. It gives the assets that the subject receives for the first time.
+priv fn count(history: store.Store, mut batch: bfrows.Batch, subject: [u8], value: outputs.Value, spent: bool)
+    -> Vec<Vec<u8>> needs { store.Native } fails { apitypes.Error } {
+    let _ = add(history, mut batch, subject, [], value.coin, spent)?
+    let first: Vec<Vec<u8>> = []
+    for asset in value.assets {
+        let unit = asset_unit(asset.id)
+        if add(history, mut batch, subject, unit.view_of(), asset.quantity, spent)? { first.push(move unit) }
+    }
+    first
+}
+
+priv fn add(history: store.Store, mut batch: bfrows.Batch, subject: [u8], unit: [u8], quantity: u64, spent: bool)
+    -> bool needs { store.Native } fails { apitypes.Error } {
+    let key = pair_key(TOTAL, subject, unit)
+    let total: Total = .{}
+    if batch.get(history, key.view_of())? is .Some(data) { total = total_from(data.view_of())? }
+    let first = is_zero(total.received)
+    if spent { total.sent = plus(total.sent, quantity) } else { total.received = plus(total.received, quantity) }
+    let .Some(balance) = difference(total.received, total.sent) else {
+        fail internal("address history sends more than it received")
+    }
+    batch.put(move key, total_record(total))
+    let held = pair_key(BALANCE, subject, unit)
+    if is_zero(balance) { batch.remove(move held) } else { batch.put(move held, wide_record(balance)) }
+    first
+}
+
+/// Appends one transaction to the history of `subject`. `holder` is the address of a stake
+/// credential's record.
+priv fn record(
+    history: store.Store, mut batch: bfrows.Batch, subject: [u8], at: Place, id: [u8; 32], holder: [u8],
+    counted: bool,
+) needs { store.Native } fails { apitypes.Error } {
+    let key = bfrows.key(SUBJECT, subject)
+    let counter: Counter = .{}
+    if batch.get(history, key.view_of())? is .Some(data) { counter = counter_from(data.view_of())? }
+    let activity = Activity { number: at.number, tx: at.tx, slot: at.slot, id, address: holder.to_vec() }
+    batch.put(activity_key(subject, counter.entries), activity_record(activity))
+    counter.entries += 1
+    if counted { counter.txs += 1 }
+    batch.put(move key, counter_record(counter))
+}

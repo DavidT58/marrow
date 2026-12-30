@@ -1,0 +1,405 @@
+// The `/addresses` routes of Blockfrost v0.1.93, answered from the address history alone. Their
+// statuses and orders are those of blockfrost-backend-ryo: an address that never held an output is
+// 404, and the lists are oldest first unless the page is descending.
+namespace bfaddress
+
+// The assets of one answer. An address that holds, or has ever held, more is too large to answer.
+priv const MAX_UNITS: u64 = 100_000
+
+@derive(Copy)
+priv enum Route {
+    Summary
+    Extended
+    Total
+    Transactions
+    Txs
+    Utxos
+    UtxosOf
+}
+
+/// The address or payment credential that a path names.
+priv struct Target {
+    subject: Vec<u8>
+    /// The text that answers give as `address`.
+    shown: str
+    byron: bool
+    script: bool
+    /// The address has a pointer: its stake credential comes from the history.
+    pointer: bool
+    stake: Option<str>
+}
+
+/// What a subject holds of one unit; the empty unit is lovelace.
+priv struct Amount {
+    unit: Vec<u8>
+    quantity: Wide
+}
+
+/// Answers `/addresses/...` and gives `.None` for other paths. `path` has no query; `query` is the
+/// raw query string, which only `from` and `to` need; `network` is the network id, 0 or 1; `page`
+/// is checked already.
+pub fn query(
+    history: store.Store, time: eras.Timeline, network: u8, path: str, query: str, page: apitypes.Page,
+) -> Option<str> needs { store.Native, headers.Native } fails { apitypes.Error } {
+    if !path.starts_with("/addresses/") { return .None }
+    // "", "addresses", the address and what follows it.
+    let parts = path.split("/")
+    let .Some(route) = route_of(parts) else { return .None }
+    let target = target_of(parts[2], network)?
+    // The unit is checked before the address is looked for.
+    let unit: Vec<u8> = []
+    if route is .UtxosOf { unit = unit_of(parts[4])? }
+    let .Some(counter) = counter_of(history, target.subject.view_of())? else { fail .Missing }
+    // db-sync gives the stake address that the address's outputs count for.
+    if target.pointer {
+        let key = bfrows.key(POINTED, target.subject.view_of())
+        if bfrows.get(history, key.view_of())? is .Some(reward) { target.stake = .Some(apiaddr.encode(reward.view_of())?) }
+    }
+    let subject = target.subject.view_of()
+    let body = match route {
+        .Summary => summary(history, target)?,
+        .Extended => extended(history, target)?,
+        .Total => address_total(history, target, counter)?,
+        .Transactions => {
+            let (from, to) = bfroute.ranges(query)?
+            let (low, high) = window(history, subject, counter.entries, from, to)?
+            transactions(history, time, subject, low, high, page)?
+        }
+        .Txs => hashes(history, subject, counter.entries, page)?,
+        .Utxos => utxos(history, bfrows.key(UTXO, subject).view_of(), page)?,
+        .UtxosOf => {
+            if !unit.is_empty() && bfrows.get(history, bfrows.key(UNIT, unit.view_of()).view_of())? is .None {
+                fail .Missing
+            }
+            let part = unit_subject(subject, unit.view_of())
+            utxos(history, bfrows.key(UNIT_UTXO, part.view_of()).view_of(), page)?
+        }
+    }
+    .Some(body)
+}
+
+// The route of the segments of a path under `/addresses/`.
+priv fn route_of(parts: Vec<str>) -> Option<Route> {
+    if parts[2].is_empty() { return .None }
+    if parts.len() == 3 { return .Some(.Summary) }
+    if parts.len() == 5 && parts[3] == "utxos" && !parts[4].is_empty() { return .Some(.UtxosOf) }
+    if parts.len() != 4 { return .None }
+    let tail = parts[3]
+    if tail == "extended" {
+        .Some(.Extended)
+    } else if tail == "total" {
+        .Some(.Total)
+    } else if tail == "transactions" {
+        .Some(.Transactions)
+    } else if tail == "txs" {
+        .Some(.Txs)
+    } else if tail == "utxos" {
+        .Some(.Utxos)
+    } else {
+        .None
+    }
+}
+
+priv fn bad_address() -> apitypes.Error {
+    .Invalid { reason: "Invalid address for this network or malformed address format." }
+}
+
+// A Shelley or Byron address of this network, or a payment credential as `addr_vkh1…` or
+// `script1…`. The stake address of a base address comes with it.
+priv fn target_of(text: str, network: u8) -> Target fails { apitypes.Error } {
+    let script = text.starts_with("script1")
+    if script || text.starts_with("addr_vkh1") {
+        let prefix = if script { "script" } else { "addr_vkh" }
+        let hash = apiaddr.unbech32(prefix, text) catch { _ => fail bad_address() }
+        if hash.len() != 28 { fail bad_address() }
+        let subject = Vec.with_capacity<u8>(30)
+        subject.push(BY_PAYMENT)
+        subject.push(if script { 1 } else { 0 })
+        subject.push_bytes(hash.view_of())
+        let shown = apiaddr.bech32(prefix, hash.view_of())
+        return Target { subject, shown, byron: false, script, pointer: false, stake: .None }
+    }
+    let bytes = apiaddr.decode(text) catch { _ => fail bad_address() }
+    let parsed = address.parse(blocks.CONWAY, bytes.view_of()) catch { _ => fail bad_address() }
+    let byron = parsed is .Byron(_)
+    let holds_script = parsed.payment() is .Script(_)
+    let stake: Option<str> = .None
+    let pointer = false
+    if parsed is .Shelley { network: net, stake: reference, .. } {
+        if net.id() != network { fail bad_address() }
+        match reference {
+            .Base(credential) => {
+                let reward = address.RewardAddress { network: net, credential }.bytes()
+                stake = .Some(apiaddr.encode(reward)?)
+            }
+            .Pointer(_) => pointer = true,
+            .Null => {}
+        }
+    }
+    let shown = apiaddr.encode(bytes.view_of())?
+    Target { subject: address_subject(bytes.view_of()), shown, byron, script: holds_script, pointer, stake }
+}
+
+// `lovelace`, which stands for outputs without assets, or the hex of a policy and an asset name.
+priv fn unit_of(text: str) -> Vec<u8> fails { apitypes.Error } {
+    if text == "lovelace" { return [] }
+    let hex = text.len() >= 56 && text.len() <= 120
+    for i in 0..text.len() {
+        if std.enc.hex_nibble(text.byte(i)) is .None { hex = false }
+    }
+    if !hex { fail .Invalid { reason: "Invalid or malformed asset format." } }
+    if text.len() % 2 != 0 || !std.enc.is_lower_hex(text) { fail .Missing }
+    std.enc.hex_decode_vec(text) catch { std.Malformed { .. } => fail .Missing }
+}
+
+priv fn counter_of(history: store.Store, subject: [u8]) -> Option<Counter>
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(data) = bfrows.get(history, bfrows.key(SUBJECT, subject).view_of())? else { return .None }
+    .Some(counter_from(data.view_of())?)
+}
+
+// --- amounts -------------------------------------------------------------------------------
+
+// The records of `table` for `subject`, with the unit of each.
+priv fn unit_records(history: store.Store, table: u8, subject: [u8]) -> Vec<store.Entry>
+    needs { store.Native } fails { apitypes.Error } {
+    let prefix = bfrows.key(table, subject)
+    // At most one record of lovelace and MAX_UNITS of assets.
+    let rows = scan(history, prefix.view_of(), prefix.len(), MAX_UNITS + 2)?
+    if rows.len() > MAX_UNITS + 1 { fail .TooLarge }
+    let out = Vec.with_capacity<store.Entry>(rows.len())
+    for row in move rows {
+        let unit = row.key[prefix.len()..].to_vec()
+        out.push(store.Entry { key: unit, value: row.value })
+    }
+    out
+}
+
+/// What `subject` holds now: lovelace first, even zero, then its assets by policy and name.
+priv fn holdings(history: store.Store, subject: [u8]) -> Vec<Amount>
+    needs { store.Native } fails { apitypes.Error } {
+    let out: Vec<Amount> = [Amount { unit: [], quantity: .{} }]
+    for row in move unit_records(history, BALANCE, subject)? {
+        let quantity = wide_from(row.value.view_of())?
+        if row.key.is_empty() { out[0].quantity = quantity } else { out.push(Amount { unit: row.key, quantity }) }
+    }
+    out
+}
+
+/// What `subject` has received and sent: lovelace first in each, then the assets it has received,
+/// and of those the assets that it has sent.
+priv fn sums(history: store.Store, subject: [u8]) -> (Vec<Amount>, Vec<Amount>)
+    needs { store.Native } fails { apitypes.Error } {
+    let received: Vec<Amount> = [Amount { unit: [], quantity: .{} }]
+    let sent: Vec<Amount> = [Amount { unit: [], quantity: .{} }]
+    for row in unit_records(history, TOTAL, subject)? {
+        let total = total_from(row.value.view_of())?
+        if row.key.is_empty() {
+            received[0].quantity = total.received
+            sent[0].quantity = total.sent
+        } else {
+            received.push(Amount { unit: row.key.clone(), quantity: total.received })
+            if !is_zero(total.sent) { sent.push(Amount { unit: row.key.clone(), quantity: total.sent }) }
+        }
+    }
+    (received, sent)
+}
+
+priv fn unit_name(unit: [u8]) -> str {
+    if unit.is_empty() { "lovelace" } else { std.enc.hex_str(unit) }
+}
+
+priv fn push_amounts(mut out: str, amounts: [Amount]) {
+    out.push("[")
+    for i in 0..amounts.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"unit\":\"${unit_name(amounts[i].unit.view_of())}\",\"quantity\":\"${decimal(amounts[i].quantity)}\"}")
+    }
+    out.push("]")
+}
+
+priv fn quoted(value: Option<str>) -> str {
+    match value {
+        .Some(text) => "\"$text\"",
+        .None => "null",
+    }
+}
+
+// --- the address routes --------------------------------------------------------------------
+
+priv fn summary(history: store.Store, target: Target) -> str needs { store.Native } fails { apitypes.Error } {
+    let amounts = holdings(history, target.subject.view_of())?
+    let out = "{\"address\":\"${target.shown}\",\"amount\":"
+    push_amounts(mut out, amounts.view_of())
+    finish_address(mut out, target)
+    out
+}
+
+priv fn finish_address(mut out: str, target: Target) {
+    let kind = if target.byron { "byron" } else { "shelley" }
+    out.push(",\"stake_address\":${quoted(target.stake)},\"type\":\"$kind\",\"script\":${target.script}}")
+}
+
+priv fn extended(history: store.Store, target: Target) -> str
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let amounts = holdings(history, target.subject.view_of())?
+    let out = "{\"address\":\"${target.shown}\",\"amount\":["
+    for i in 0..amounts.len() {
+        let unit = amounts[i].unit.view_of()
+        let decimals: Option<u64> = .Some(6)
+        let described = false
+        if !unit.is_empty() {
+            if unit.len() < 28 { fail corrupt() }
+            let policy: [u8; 28] = [0; 28]
+            let _ = std.slice.copy_bytes(mut policy, unit[..28])
+            let (scale, metadata) = bfassets.onchain(history, policy, unit[28..])?
+            decimals = scale
+            described = metadata
+        }
+        if i > 0 { out.push(",") }
+        let places = if decimals is .Some(n) { "$n" } else { "null" }
+        out.push("{\"unit\":\"${unit_name(unit)}\",\"quantity\":\"${decimal(amounts[i].quantity)}\",\"decimals\":$places,\"has_nft_onchain_metadata\":$described}")
+    }
+    out.push("]")
+    finish_address(mut out, target)
+    out
+}
+
+priv fn address_total(history: store.Store, target: Target, counter: Counter) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let (received, sent) = sums(history, target.subject.view_of())?
+    let out = "{\"address\":\"${target.shown}\",\"received_sum\":"
+    push_amounts(mut out, received.view_of())
+    out.push(",\"sent_sum\":")
+    push_amounts(mut out, sent.view_of())
+    out.push(",\"tx_count\":${counter.txs}}")
+    out
+}
+
+// --- unspent outputs -----------------------------------------------------------------------
+
+priv fn utxos(history: store.Store, prefix: [u8], page: apitypes.Page) -> str
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let out = "["
+    let rows = bfrows.page(history, prefix, page)?
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        push_utxo(history, rows[i], mut out)?
+    }
+    out.push("]")
+    out
+}
+
+priv fn push_utxo(history: store.Store, row: store.Entry, mut out: str)
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let index = bfrows.locate(row.key.view_of())?.index
+    let link = row_from(row.value.view_of())?
+    let coin = coin_of(history, link.id, index)?
+    out.push(bfcoin.utxo(coin, link.block)?)
+}
+
+priv fn coin_of(history: store.Store, id: [u8; 32], index: u64) -> bfrows.Coin
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(coin) = bfrows.output(history, id, index)? else {
+        fail internal("address history names the missing output ${std.enc.hex_32(id)}#$index")
+    }
+    coin
+}
+
+
+// --- transactions --------------------------------------------------------------------------
+
+priv fn activity_at(history: store.Store, subject: [u8], sequence: u64) -> Activity
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(data) = bfrows.get(history, activity_key(subject, sequence).view_of())? else { fail corrupt() }
+    activity_from(data.view_of())?
+}
+
+/// How many of the `entries` records of `subject` come before transaction `index` of block number
+/// `block`, or up to and with it when `through`.
+priv fn boundary(history: store.Store, subject: [u8], entries: u64, block: u64, index: u64, through: bool)
+    -> u64 needs { store.Native } fails { apitypes.Error } {
+    loop (low: u64 = 0, high: u64 = entries) {
+        if low >= high { break low }
+        let middle = low + (high - low) / 2
+        let activity = activity_at(history, subject, middle)?
+        let before = activity.number < block || (activity.number == block
+            && (activity.tx < index || (through && activity.tx == index)))
+        if before { continue(middle + 1, high) }
+        continue(low, middle)
+    }
+}
+
+/// The records from `from` through `to`, as the range of their numbers.
+priv fn window(
+    history: store.Store, subject: [u8], entries: u64, from: Option<bfroute.Position>,
+    to: Option<bfroute.Position>,
+) -> (u64, u64) needs { store.Native } fails { apitypes.Error } {
+    let low: u64 = 0
+    let high = entries
+    if from is .Some(first) { low = boundary(history, subject, entries, first.block, first.index ?? 0, false)? }
+    if to is .Some(last) {
+        high = boundary(history, subject, entries, last.block, last.index ?? std.u64.MAX, true)?
+    }
+    (low, std.num.max(low, high))
+}
+
+priv fn offset_of(page: apitypes.Page) -> u64 fails { apitypes.Error } {
+    if page.number == 0 || page.count == 0 || page.number - 1 > std.u64.MAX / page.count {
+        fail .Invalid { reason: "invalid page" }
+    }
+    (page.number - 1) * page.count
+}
+
+/// One page of the records `[low, high)` of `subject`, in the order of the page.
+priv fn activities(history: store.Store, subject: [u8], low: u64, high: u64, page: apitypes.Page)
+    -> Vec<Activity> needs { store.Native } fails { apitypes.Error } {
+    let offset = offset_of(page)?
+    let out: Vec<Activity> = []
+    if offset >= high - low { return out }
+    let count = std.num.min(page.count, high - low - offset)
+    let first = if page.descending { high - offset - count } else { low + offset }
+    let from = activity_key(subject, first)
+    let rows = scan(history, from.view_of(), from.len() - 8, count)?
+    if rows.len() != count { fail corrupt() }
+    for i in 0..count {
+        let row = if page.descending { count - 1 - i } else { i }
+        out.push(activity_from(rows[row].value.view_of())?)
+    }
+    out
+}
+
+// The fields of one transaction of a list, without the braces.
+priv fn push_activity(time: eras.Timeline, activity: Activity, mut out: str) fails { apitypes.Error } {
+    let milliseconds = time.time_of(activity.slot) catch {
+        e => fail internal("time of slot ${activity.slot}: $e")
+    }
+    out.push("\"tx_hash\":\"${std.enc.hex_32(activity.id)}\",\"tx_index\":${activity.tx},\"block_height\":${activity.number},\"block_time\":${milliseconds / 1000}")
+}
+
+priv fn transactions(
+    history: store.Store, time: eras.Timeline, subject: [u8], low: u64, high: u64, page: apitypes.Page,
+) -> str needs { store.Native } fails { apitypes.Error } {
+    let out = "["
+    let list = activities(history, subject, low, high, page)?
+    for i in 0..list.len() {
+        if i > 0 { out.push(",") }
+        out.push("{")
+        push_activity(time, list[i], mut out)?
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn hashes(history: store.Store, subject: [u8], entries: u64, page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let out = "["
+    let list = activities(history, subject, 0, entries, page)?
+    for i in 0..list.len() {
+        if i > 0 { out.push(",") }
+        out.push("\"${std.enc.hex_32(list[i].id)}\"")
+    }
+    out.push("]")
+    out
+}

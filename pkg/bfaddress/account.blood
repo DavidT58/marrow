@@ -1,0 +1,160 @@
+// What `/accounts` reads from the address history. `cred` is a stake credential: the tag 0 for a
+// key or 1 for a script, then the 28 bytes of its hash. It counts the outputs of its base
+// addresses and, as db-sync does, those of pointer addresses that named its registration before
+// Conway. The orders are those of blockfrost-backend-ryo.
+namespace bfaddress
+
+// An account with more unspent outputs is too large for a list of its assets.
+priv const MAX_UTXOS: u64 = 100_000
+
+/// What the addresses of a stake credential have received and sent, as JSON arrays of amounts,
+/// and their transactions.
+pub struct Totals {
+    pub received_sum: str
+    pub sent_sum: str
+    pub tx_count: u64
+}
+
+/// Where the current holding of one asset is made and last added to, and its sum.
+priv struct Holding {
+    unit: Vec<u8>
+    oldest: Vec<u8>
+    newest: Vec<u8>
+    quantity: Wide
+}
+
+/// Whether an output has ever counted for `cred`.
+pub fn seen(history: store.Store, cred: [u8; 29]) -> bool needs { store.Native } fails { apitypes.Error } {
+    counter_of(history, stake_subject(cred).view_of())? is .Some(_)
+}
+
+/// The lovelace of the unspent outputs that count for `cred`, without rewards.
+pub fn controlled(history: store.Store, cred: [u8; 29]) -> u64 needs { store.Native } fails { apitypes.Error } {
+    let subject = stake_subject(cred)
+    let key = pair_key(BALANCE, subject.view_of(), [])
+    let .Some(data) = bfrows.get(history, key.view_of())? else { return 0 }
+    let balance = wide_from(data.view_of())?
+    if balance.hi != 0 { fail internal("address history holds more lovelace than exists") }
+    balance.lo
+}
+
+/// One page of the addresses of `cred`, in the order of their first output: `[{"address":…}]`.
+/// As blockfrost-backend-ryo, it gives one address of each payment credential.
+pub fn account_addresses(history: store.Store, cred: [u8; 29], page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let subject = stake_subject(cred)
+    let rows = bfrows.page(history, bfrows.key(STAKE_ADDRESS, subject.view_of()).view_of(), page)?
+    let out = "["
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        let text = apiaddr.encode(rows[i].value.view_of())?
+        out.push("{\"address\":\"$text\"}")
+    }
+    out.push("]")
+    out
+}
+
+/// One page of the assets that the addresses of `cred` hold now, without lovelace:
+/// `[{"unit":…,"quantity":…}]`, by the oldest output that holds each, or by the newest first for a
+/// descending page, then by unit.
+pub fn account_assets(history: store.Store, cred: [u8; 29], page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let offset = offset_of(page)?
+    let assets = unspent_assets(history, stake_subject(cred).view_of())?
+    if page.descending {
+        assets.sort_by { a, b => by_place(b.newest, a.newest, a.unit, b.unit) }
+    } else {
+        assets.sort_by { a, b => by_place(a.oldest, b.oldest, a.unit, b.unit) }
+    }
+    let out = "["
+    if offset < assets.len() {
+        let end = offset + std.num.min(page.count, assets.len() - offset)
+        for i in offset..end {
+            if i > offset { out.push(",") }
+            out.push("{\"unit\":\"${unit_name(assets[i].unit.view_of())}\",\"quantity\":\"${decimal(assets[i].quantity)}\"}")
+        }
+    }
+    out.push("]")
+    out
+}
+
+/// The sums and the transaction count of the addresses of `cred`.
+pub fn account_totals(history: store.Store, cred: [u8; 29]) -> Totals
+    needs { store.Native } fails { apitypes.Error } {
+    let subject = stake_subject(cred)
+    let counter: Counter = .{}
+    if counter_of(history, subject.view_of())? is .Some(found) { counter = found }
+    let (received, sent) = sums(history, subject.view_of())?
+    let received_sum = ""
+    push_amounts(mut received_sum, received.view_of())
+    let sent_sum = ""
+    push_amounts(mut sent_sum, sent.view_of())
+    Totals { received_sum, sent_sum, tx_count: counter.txs }
+}
+
+/// One page of the unspent outputs of the addresses of `cred`, oldest first, as
+/// [[bfcoin.utxo]] writes them.
+pub fn account_utxos(history: store.Store, cred: [u8; 29], page: apitypes.Page) -> str
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    utxos(history, bfrows.key(UTXO, stake_subject(cred).view_of()).view_of(), page)?
+}
+
+/// One page of the transactions of the addresses of `cred`, one row for each address that a
+/// transaction spends from or pays, between `from` and `to` of the raw query `query`:
+/// `[{"address":…,"tx_hash":…,"tx_index":…,"block_height":…,"block_time":…}]`.
+pub fn account_transactions(
+    history: store.Store, time: eras.Timeline, cred: [u8; 29], query: str, page: apitypes.Page,
+) -> str needs { store.Native } fails { apitypes.Error } {
+    let subject = stake_subject(cred)
+    let entries: u64 = 0
+    if counter_of(history, subject.view_of())? is .Some(counter) { entries = counter.entries }
+    let (from, to) = bfroute.ranges(query)?
+    let (low, high) = window(history, subject.view_of(), entries, from, to)?
+    let list = activities(history, subject.view_of(), low, high, page)?
+    let out = "["
+    for i in 0..list.len() {
+        if i > 0 { out.push(",") }
+        let text = apiaddr.encode(list[i].address.view_of())?
+        out.push("{\"address\":\"$text\",")
+        push_activity(time, list[i], mut out)?
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+// The assets of the unspent outputs of `subject`. The outputs come in chain order.
+priv fn unspent_assets(history: store.Store, subject: [u8]) -> Vec<Holding>
+    needs { store.Native } fails { apitypes.Error } {
+    let prefix = bfrows.key(UTXO, subject)
+    let rows = scan(history, prefix.view_of(), prefix.len(), MAX_UTXOS + 1)?
+    if rows.len() > MAX_UTXOS { fail .TooLarge }
+    let held = std.BTreeMap.new<Vec<u8>, Holding>()
+    for row in rows {
+        let index = bfrows.locate(row.key.view_of())?.index
+        let coin = coin_of(history, row_from(row.value.view_of())?.id, index)?
+        let output = outputs.parse(coin.kind, coin.raw.view_of()) catch {
+            cbor.Error { at, fault } => fail internal("history output: $fault at byte $at"),
+        }
+        let place: view [u8] = row.key[prefix.len()..]
+        for asset in output.value.assets {
+            let unit = asset_unit(asset.id)
+            let holding = if held.remove(unit) is .Some(found) {
+                found
+            } else {
+                Holding { unit: unit.clone(), oldest: place.to_vec(), newest: [], quantity: .{} }
+            }
+            holding.newest = place.to_vec()
+            holding.quantity = plus(holding.quantity, asset.quantity)
+            held.insert(move unit, move holding)
+        }
+    }
+    let out = Vec.with_capacity<Holding>(held.len())
+    while held.pop_first() is .Some((_, holding)) { out.push(move holding) }
+    out
+}
+
+priv fn by_place(a: Vec<u8>, b: Vec<u8>, left: Vec<u8>, right: Vec<u8>) -> std.Ordering {
+    let order = std.bytes.cmp(a, b)
+    if order is .Equal { std.bytes.cmp(left, right) } else { order }
+}

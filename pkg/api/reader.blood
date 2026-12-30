@@ -1,8 +1,15 @@
 namespace api
 
-// Only one historical ledger copy or streamed whole-set scan at once. The
-// transport holds the next bytes, never a queue of fully materialised sets.
-linear struct Reader {
+// Keep a bounded set of independent output cursors. A historical rewards
+// query also needs a copy of the ledger, so admit only one of those.
+const READERS: u64 = 4
+
+linear struct Readers {
+    slots: Vec<Reader>
+    next: u64 = 0
+}
+
+priv linear struct Reader {
     id: Option<u64>
     lease: Option<ogview.Lease>
     work: Option<Read>
@@ -38,7 +45,63 @@ priv enum Answer {
     Busy
 }
 
-fn Reader.new() -> Reader { Reader { id: .None, lease: .None, work: .None } }
+fn Readers.new() -> Readers { Readers { slots: Vec.new_linear<Reader>() } }
+
+fn Readers.contains(r: Readers, id: u64) -> bool {
+    for i in 0..r.slots.len_linear() {
+        if r.slots[i].id == .Some(id) { return true }
+    }
+    false
+}
+
+fn Readers.available(r: Readers, inspection: bool) -> bool {
+    let room = r.slots.len_linear() < READERS
+    for i in 0..r.slots.len_linear() {
+        if inspection && r.slots[i].work is .Some(.Rewards { .. }) { return false }
+        if r.slots[i].id.is_none() { room = true }
+    }
+    room
+}
+
+fn Readers.close(move r: Readers, mut views: ogview.Sessions, mut db: store.Store) needs { store.Native } {
+    let Readers { slots, .. } = move r
+    Vec.drain_with<Reader>(move slots) { move item => item.close(mut views, mut db) }
+}
+
+fn Readers.disconnect(mut r: Readers, id: u64, mut views: ogview.Sessions, mut db: store.Store, now: u64)
+    needs { store.Native } {
+    for i in 0..r.slots.len_linear() {
+        if r.slots[i].id == .Some(id) {
+            r.slots[i].clear(mut views, mut db, now)
+            return
+        }
+    }
+}
+
+// One page per turn in total. Never wait on a socket that cannot take it.
+fn Readers.more(mut r: Readers, mut views: ogview.Sessions, mut db: store.Store, mut io: apisocket.Server,
+    active_slots: updates.Ratio, now: u64, mut warning: Option<str>) -> bool
+    needs { std.sys.Net, std.sys.Poll, store.Native, headers.Native, plutus.Native } {
+    let n = r.slots.len_linear()
+    for _ in 0..n {
+        let i = r.next
+        r.next = (i + 1) % n
+        if r.slots[i].more(mut views, mut db, mut io, active_slots, now, mut warning) { return true }
+    }
+    false
+}
+
+priv fn Readers.start(mut r: Readers, move item: Reader, mut views: ogview.Sessions, mut db: store.Store)
+    needs { store.Native } {
+    for i in 0..r.slots.len_linear() {
+        if r.slots[i].id.is_none() {
+            let old = std.mem.replace(mut r.slots[i], move item)
+            old.close(mut views, mut db)
+            return
+        }
+    }
+    r.slots.push_linear(move item)
+}
 
 priv fn give_back(move lease: Option<ogview.Lease>, mut views: ogview.Sessions, mut db: store.Store,
     now: u64) needs { store.Native } {
@@ -112,7 +175,7 @@ priv fn continue_read(move work: Read, pin: store.Pin, db: store.Store, mut io: 
     }
 }
 
-priv fn ledger_answer(mut r: Reader, mut views: ogview.Sessions, id: u64, websocket: bool, call: apitypes.Call,
+priv fn ledger_answer(mut r: Readers, mut views: ogview.Sessions, id: u64, websocket: bool, call: apitypes.Call,
     mut db: store.Store, live: ledger.State, history: chainstore.History, time: eras.Timeline,
     network: ognetwork.Network, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16], now: u64)
     -> Outcome needs { store.Native, headers.Native } fails { apitypes.Error } {
@@ -122,16 +185,15 @@ priv fn ledger_answer(mut r: Reader, mut views: ogview.Sessions, id: u64, websoc
     }
     let lease = views.lease(id, mut db, time, now)?
     errdefer views.done(mut db, move lease, now)
-    let result = resolve(call, lease, db, live, history, time, network, launch, profile, seed, r.id.is_none())?
+    let inspection = call.method == "queryLedgerState/rewardsProvenance"
+    let result = resolve(call, lease, db, live, history, time, network, launch, profile, seed, r.available(inspection))?
     match move result {
         .Deferred { work } => {
-            give_back(std.mem.replace(mut r.lease, .Some(lease)), mut views, mut db, now)
-            r.id = .Some(id)
-            r.work = .Some(move work)
+            r.start(Reader { id: .Some(id), lease: .Some(lease), work: .Some(move work) }, mut views, mut db)
             .Started
         },
         .Json { value } => { views.done(mut db, move lease, now); .Json { value } },
-        .Busy => { views.done(mut db, move lease, now); .Wait { reason: .Reader } },
+        .Busy => { views.done(mut db, move lease, now); .Wait { reason: .Reader { inspection } } },
     }
 }
 

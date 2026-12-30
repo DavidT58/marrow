@@ -2,7 +2,7 @@
 """A large point-bound UTxO answer, partly sent to a slow reader, while its branch loses.
 
     python3 tests/stream_while_fork.py MARROW [--mode run|serve] [--funds N] [--depth D]
-                                       [--keep DIR]
+                                       [--api] [--keep DIR]
 
 MARROW is a binary or a release prefix with bin/marrow. The network is that of
 tools/forkproof in its namespaces and tmpfs: three stock producers, Marrow and a stock control
@@ -24,6 +24,15 @@ at L; after it, that session cannot re-acquire L and reads W. The two answers di
 the two transactions, also in outputs past what Marrow had produced when it switched, so a
 reply with bytes of the winner would differ.
 
+With --api, Marrow also serves Ogmios, and a WebSocket client of it holds L as well. It takes
+the first fragment of the same set before the competing branch grows, then one fragment every
+8 s. At the switch, what this client has, what Marrow's socket still has to deliver and what
+Marrow can hold before its socket bound how much of that answer Marrow had made. While both
+answers are open, a new Ogmios session cannot acquire L and reads outputs of the two
+transactions at W. The slow client then gets the control's set at L, cannot acquire L again,
+and reads the control's set at W. The two JSON sets differ by the two transactions also past
+what Marrow had made.
+
 stdout: forkproof's JSON report. --keep gets it with configurations and logs, never keys, in
 DIR/D-minority-boundary. Exit status: 0 all checks pass, 1 a check fails, 2 inconclusive (the
 stock chain did not take the shape that the scenario needs), 125 the harness fails.
@@ -39,11 +48,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 import stream_while_sync as stream  # the funded genesis, the slow reader and stock replies
 
 sys.path.append(str(stream.relay.ROOT / 'tools/forkproof'))
 import forkproof  # noqa: E402  the partitioned stock network
+import ogmios  # noqa: E402  the built-in Ogmios sessions raise its ClientError
 
 cluster, governance, n2c, probes = stream.cluster, stream.governance, stream.n2c, forkproof.probes
 
@@ -60,6 +71,12 @@ DOWN = 'the stock reader behind Marrow switched and read the stock bytes of the 
 EXACT = 'the slow reader got exactly the stock bytes of the losing state'
 AFTER = 'the slow session could not re-acquire the abandoned point and then read the winner'
 DIFFER = 'the winning state differs past what Marrow had produced when it switched'
+API_OPEN = 'Ogmios sent the first fragment of the losing set to a slow client'
+API_NEW = 'a new Ogmios session was refused the abandoned point and read the winner meanwhile'
+API_SWITCHED = 'Marrow replaced the losing blocks while the Ogmios answer was partly made'
+API_EXACT = 'the slow Ogmios client got the stock losing set and still held its point'
+API_AFTER = 'the slow Ogmios client could not acquire the abandoned point again and read the winner'
+API_DIFFER = 'the Ogmios sets differ past what Marrow had made when it switched'
 
 
 def facts(point, number, reply):
@@ -75,9 +92,10 @@ def includes(chain, tx):
 class StreamFork(forkproof.Fork, stream.HeldReply):
     """The fork network of forkproof with the funded genesis and sessions of HeldReply."""
 
-    def __init__(self, args, run, stock, release, apex, *, mode, funds):
-        args.mode, args.funds = mode, funds  # HeldReply reads them
+    def __init__(self, args, run, stock, release, apex, *, mode, funds, api):
+        args.mode, args.funds, args.api = mode, funds, api  # HeldReply reads them
         super().__init__(args, run, stock, release, apex)
+        self.ogmios = None  # the slow Ogmios reply of --api
 
     def prepare_marrow(self):
         super().prepare_marrow()
@@ -85,12 +103,19 @@ class StreamFork(forkproof.Fork, stream.HeldReply):
             self.marrow_env['BLOOD_THREADS'] = threads
 
     def run_argv(self, binary, name, port, config, topology):
-        if name != 'relay' or self.args.mode == 'run':
+        if name != 'relay':
             return super().run_argv(binary, name, port, config, topology)
-        return [binary, 'serve', '--cardano-config', config, '--bind-addr', '127.0.0.1',
-                '--data-dir', self.run / name / 'db', '--peer-sharing=false',
-                '--storage-mode', 'core', '--topology', topology,
-                '--socket-path', self.socket(name), '--port', str(port)]
+        if self.args.mode == 'run':
+            argv = super().run_argv(binary, name, port, config, topology)
+        else:
+            argv = [binary, 'serve', '--cardano-config', config, '--bind-addr', '127.0.0.1',
+                    '--data-dir', self.run / name / 'db', '--peer-sharing=false',
+                    '--storage-mode', 'core', '--topology', topology,
+                    '--socket-path', self.socket(name), '--port', str(port)]
+        if self.args.api:
+            import builtin_api
+            argv += ['--ogmios-port', str(builtin_api.OGMIOS_PORT)]
+        return argv
 
     def wait(self, ready, limit):
         """As Cluster.wait; an open slow reply takes its next bite meanwhile."""
@@ -103,13 +128,16 @@ class StreamFork(forkproof.Fork, stream.HeldReply):
         if self.slow:
             with self.decides(EXACT):
                 self.slow.keep()
+        if self.ogmios:
+            with self.decides(API_EXACT):
+                self.ogmios.keep()
 
     @contextlib.contextmanager
     def decides(self, check):
         """What Marrow sends here decides `check`: wrong bytes or a lost session fail it."""
         try:
             yield
-        except (AssertionError, OSError, n2c.Bad) as error:
+        except (AssertionError, OSError, ValueError, n2c.Bad, ogmios.ClientError) as error:
             self.results['failure'] = f'{type(error).__name__}: {error}'
             self.check(check, False, self.results['failure'])
             raise forkproof.Stopped(check) from error
@@ -141,6 +169,7 @@ class StreamFork(forkproof.Fork, stream.HeldReply):
 
     def drive(self):
         txs, spent, made = self.transactions()
+        removed, added = spent['won'] - spent['lost'], spent['lost'] - spent['won']  # at W
         evidence = self.results['stream'] = self.evidence
         evidence['transactions'] = {side: tx.id for side, tx in txs.items()}
         followers = ('control', 'relay', 'reader')
@@ -169,7 +198,7 @@ class StreamFork(forkproof.Fork, stream.HeldReply):
         self.require(LOSING, self.settle(followers) and self.agreed(followers, limit=30),
                      tips(followers))
 
-        with self.session('relay') as slow:
+        with self.session('relay') as slow, contextlib.ExitStack() as stack:
             slow.socket.settimeout(60)  # a stall of Marrow ends the run well within its limit
             with self.decides(LOSING):
                 stream.acquire(slow, [8])
@@ -181,6 +210,12 @@ class StreamFork(forkproof.Fork, stream.HeldReply):
             with self.decides(EXACT):
                 slow.send(n2c.STATE_QUERY, [3, stream.WHOLE])
                 self.slow = stream.Held(slow, old)
+            if self.args.api:
+                import api_stream
+                with self.decides(API_OPEN):
+                    self.ogmios = api_stream.Slow(stack, lost)
+                evidence['ogmios'] = {'bytes_taken_first': len(self.ogmios.data)}
+                self.check(API_OPEN, True)
 
             def won_branch():
                 chain, losing = self.chain(self.far[0]), self.chain('control')
@@ -209,14 +244,19 @@ class StreamFork(forkproof.Fork, stream.HeldReply):
             winner = probes.point_of(far[-1])
 
             marks = {name: len(self.observers[name].rollbacks) for name in followers}
+            healed = time.monotonic()
             self.heal()
             self.shape('the control switches to the competing branch',
                        self.agreed(['control'], far[-1]['hash'], limit=60), tips(followers))
             switched = self.agreed(['relay'], far[-1]['hash'], limit=60)
+            evidence['switch_s'] = round(time.monotonic() - healed, 3)
             queued = self.slow.unread()
             produced = self.slow.at + queued + stream.BUFFERS  # no more existed at the switch
             held = evidence['held'] = {'bytes_taken': self.slow.at, 'bytes_in_socket': queued,
                                        'produced_at_most': produced}
+            if self.ogmios:
+                with self.decides(API_SWITCHED):
+                    at_switch = evidence['ogmios']['at_switch'] = self.ogmios.produced()
             self.agreed(['reader'], far[-1]['hash'], limit=30)  # DOWN decides
             rolled = held['rollbacks'] = {name: self.observers[name].rollbacks[marks[name]:]
                                           for name in followers}
@@ -253,6 +293,15 @@ class StreamFork(forkproof.Fork, stream.HeldReply):
                 gone = self.refusal('reader', lost)
             self.require(DOWN, rolled['reader'][:1] == [depth] and gone == refusal,
                          {'rollbacks': rolled['reader'], 'abandoned': gone})
+            if self.ogmios:
+                self.feed()
+                # An output that each transaction made and one that only the other spent.
+                refs = [min(made['won']), min(added), min(made['lost']), min(removed)]
+                with self.session('control', winner) as stock:
+                    found = stock.result(governance.CONWAY, [15, frozenset(refs)])  # GetUTxOByTxIn
+                with self.decides(API_NEW):
+                    self.ogmios.beside(api_stream.point_json(head[0]), refs, found)
+                self.check(API_NEW, True)
 
             with self.decides(EXACT):
                 governance.compare(slow, old, self.slow.at)
@@ -267,24 +316,45 @@ class StreamFork(forkproof.Fork, stream.HeldReply):
                 assert stream.place(slow) == head, 'not the winning tip'
                 governance.same_reply(slow, stream.WHOLE, new)
             self.check(AFTER, True)
+            if self.ogmios:
+                # Read all first: to compare the sets takes long, and a held state lapses unused.
+                with self.decides(API_EXACT):
+                    held_rows = self.ogmios.rest()
+                with self.decides(API_AFTER):
+                    rows = self.ogmios.abandoned(api_stream.point_json(head[0]))
+                with self.decides(API_EXACT):
+                    api_stream.check_rows('slow WebSocket', held_rows, old)
+                self.check(API_EXACT, True)
+                with self.decides(API_AFTER):
+                    evidence['ogmios']['outputs_at_winner'] = api_stream.check_rows('after the switch', rows, new)
+                self.check(API_AFTER, True)
+                size = evidence['ogmios']['bytes'] = len(self.ogmios.data)
+                evidence['ogmios']['fragments'] = self.ogmios.fragments
+                self.check(API_SWITCHED, switched and rolled['relay'][:1] == [depth]
+                           and at_switch['produced_at_most'] < size, evidence['ogmios'])
 
         before, after = stream.outputs(old), stream.outputs(new)
-        removed, added = spent['won'] - spent['lost'], spent['lost'] - spent['won']
         self.shape('the two states differ by exactly the two transactions',
                    before.keys() - after.keys() == made['lost'] | removed
                    and after.keys() - before.keys() == made['won'] | added)
         ordered = list(before)
         assert ordered == sorted(ordered), 'the stock answer is not in ledger order'
 
-        def offset(ref):
-            """Where `ref` is in the old answer, or the entry that would follow it."""
-            at = bisect.bisect_left(ordered, ref)
-            return old.find(ordered[at][0]) if at < len(ordered) else len(old)
+        def past(answer, produced, marker):
+            """The changes past the first `produced` bytes of `answer`, the old set: an output
+            is where `marker` finds it, or the entry that would follow it."""
+            def offset(ref):
+                at = bisect.bisect_left(ordered, ref)
+                return answer.find(marker(ordered[at])) if at < len(ordered) else len(answer)
+            return {'removed by the winner': sum(offset(ref) >= produced for ref in removed),
+                    'only in the winner': sum(offset(ref) >= produced for ref in added)}
 
-        late = evidence['differences_past_produced'] = {
-            'removed by the winner': sum(offset(ref) >= produced for ref in removed),
-            'only in the winner': sum(offset(ref) >= produced for ref in added)}
+        late = evidence['differences_past_produced'] = past(old, produced, lambda ref: ref[0])
         self.require(DIFFER, all(late.values()), late)
+        if self.ogmios:
+            late = evidence['ogmios']['differences_past_produced'] = past(
+                self.ogmios.data, at_switch['produced_at_most'], lambda ref: ref[0].hex().encode())
+            self.require(API_DIFFER, all(late.values()), late)
 
 
 def main(argv):
@@ -294,6 +364,7 @@ def main(argv):
     parser.add_argument('--mode', choices=('run', 'serve'), default='run')
     parser.add_argument('--funds', type=int, default=30_000, help='genesis outputs (30000)')
     parser.add_argument('--depth', type=int, default=2, help='losing blocks, at least (2)')
+    parser.add_argument('--api', action='store_true', help='hold the same state on the built-in Ogmios too')
     parser.add_argument('--keep', type=Path, help='keep the report, configurations and logs in '
                         'DIR (never keys)')
     args = parser.parse_args(argv)
@@ -305,7 +376,7 @@ def main(argv):
                                      str(EPOCH), '--depth', str(args.depth),
                                      *(['--keep', str(args.keep)] if args.keep else [])])
     if cluster.MOUNT_MARK in os.environ:
-        kind = functools.partial(StreamFork, mode=args.mode, funds=args.funds)
+        kind = functools.partial(StreamFork, mode=args.mode, funds=args.funds, api=args.api)
         return forkproof.inside(scenario, Path(os.environ.pop(cluster.MOUNT_MARK)), kind)
     cluster.pinned_inputs()  # fetches the inputs once, while there is still a network
     if subprocess.run([*cluster.UNSHARE, 'true']).returncode:

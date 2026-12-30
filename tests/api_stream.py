@@ -1,16 +1,30 @@
-"""The optional Ogmios reader of tests/stream_while_sync.py --api.
+"""The optional Ogmios reader of tests/stream_while_sync.py and tests/stream_while_fork.py --api.
 
 Read a complete UTxO set with a small TCP receive window across a change to that
-set. The expected values come from the two answers on the stock producer's socket.
+set. The expected values come from the stock node's answers on its socket.
 """
+import fcntl
 import http.client
+import io
 import json
+from pathlib import Path
 import socket
+import sys
+import termios
 import time
 
 import builtin_api as api
 
 METHOD = 'queryLedgerState/utxo'
+# What Ogmios 7.0.0 says of MsgFailure AcquireFailurePointNotOnChain.
+NOT_ON_CHAIN = "Target doesn't or no longer exist."
+# At least what Marrow holds of a stream before its socket: the 1 MiB gate, one page of 512
+# outputs past it, and a gathered part.
+QUEUED = 3 << 19
+
+
+def point_json(point):
+    return {'slot': point[0], 'id': point[1].hex()}
 
 
 def expected(reply):
@@ -27,11 +41,26 @@ def check_rows(label, rows, reply):
     return len(rows)
 
 
+def refused(session, point):
+    """`session` cannot acquire `point`, which is not on the chain."""
+    error = session.error('acquireLedgerState', 2000, {'point': point})
+    assert error.get('data') == NOT_ON_CHAIN, error
+
+
+def unacknowledged(port, peer):
+    """The bytes that the loopback TCP socket from `port` to `peer` still has to deliver."""
+    for line in Path('/proc/net/tcp').read_text().splitlines()[1:]:
+        local, remote, state, queues = line.split()[1:5]
+        if state == '01' and (int(local[-4:], 16), int(remote[-4:], 16)) == (port, peer):
+            return int(queues[:8], 16)
+    raise AssertionError(f'no connection from port {port} to {peer}')
+
+
 class Slow:
     def __init__(self, stack, point):
         self.session = stack.enter_context(api.Session())
         self.session.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65_536)
-        self.point = {'slot': point[0], 'id': point[1].hex()}
+        self.point = point_json(point)
         held = self.session.result('acquireLedgerState', {'point': self.point})
         assert held == {'acquired': 'ledgerState', 'point': self.point}, held
         self.session.frame(1, json.dumps(api.request(METHOD, 'held')).encode())
@@ -61,6 +90,43 @@ class Slow:
         if not self.complete and time.monotonic() - self.taken >= 8:
             self.take()
 
+    def produced(self):
+        """How much of the open answer Marrow can have made by now, at most: what this client
+        took or has buffered, what Marrow's socket has to deliver, and what Marrow holds."""
+        client = self.session.socket
+        # Marrow's side first: bytes move from there to this client meanwhile.
+        undelivered = unacknowledged(api.OGMIOS_PORT, client.getsockname()[1])
+        unread = int.from_bytes(fcntl.ioctl(client.fileno(), termios.FIONREAD, bytes(4)), sys.byteorder)
+        return {'bytes_taken': len(self.data), 'bytes_undelivered': undelivered,
+                'bytes_in_socket': unread,
+                'produced_at_most': len(self.data) + io.DEFAULT_BUFFER_SIZE + unread + undelivered + QUEUED}
+
+    def rest(self):
+        """The rows of the held answer; the connection still holds the point after it."""
+        while not self.complete:
+            self.take()
+        rows = api.result_of('slow WebSocket', json.loads(self.data), METHOD, 'held')
+        assert self.session.result('queryLedgerState/tip') == self.point
+        return rows
+
+    def beside(self, tip, refs, found):
+        """While the answer is open, another connection cannot acquire the held point, and it
+        gets those of `refs` that are there at `tip` at once. `found` is the stock node's
+        GetUTxOByTxIn result for `refs` at `tip`."""
+        refs = [{'transaction': {'id': tx.hex()}, 'index': index} for tx, index in refs]
+        with api.Session() as other:
+            refused(other, self.point)
+            assert other.result('queryLedgerState/tip') == tip
+            rows = other.result(METHOD, {'outputReferences': refs})
+            assert rows == api.ogmios_utxo(api.decode_utxo(found)), rows
+
+    def abandoned(self, tip):
+        """Once the held point left the chain and the answer is read: the connection cannot
+        acquire it again. Returns the whole set that it reads then, at `tip`."""
+        refused(self.session, self.point)
+        assert self.session.result('queryLedgerState/tip') == tip
+        return self.session.result(METHOD)
+
     def verify(self, before, after, newly_created):
         assert not self.complete, 'the read was not held across commits'
         taken = len(self.data)
@@ -69,22 +135,23 @@ class Slow:
         ref = {'transaction': {'id': newly_created}, 'index': 0}
         rows = api.http_result(METHOD, {'outputReferences': [ref]})
         assert len(rows) == 1 and rows[0]['transaction'] == ref['transaction'] and rows[0]['index'] == 0
-        while not self.complete:
-            self.take()
-        reply = api.result_of('slow WebSocket', json.loads(self.data), METHOD, 'held')
-        assert self.session.result('queryLedgerState/tip') == self.point
-        assert self.session.result('releaseLedgerState') == {'released': 'ledgerState'}
-        assert self.session.result('queryLedgerState/tip') != self.point
-        count = check_rows('slow WebSocket', reply, before)
         conn = http.client.HTTPConnection('127.0.0.1', api.OGMIOS_PORT, timeout=60)
         try:
             conn.request('POST', '/', json.dumps(api.request(METHOD, 'fresh')), {'Content-Type': 'application/json'})
             response = conn.getresponse()
             assert response.status == 200 and response.chunked, (response.status, response.getheaders())
             current = api.result_of('fresh HTTP', json.loads(response.read()), METHOD, 'fresh')
-            fresh = check_rows('fresh HTTP', current, after)
-            assert count != fresh
         finally:
             conn.close()
+        # A small answer alone would not prove that another scan can progress.
+        # The old answer must still exceed all buffers after the new one ends.
+        pending = self.produced()
+        held = self.rest()
+        assert self.session.result('releaseLedgerState') == {'released': 'ledgerState'}
+        assert self.session.result('queryLedgerState/tip') != self.point
+        count = check_rows('slow WebSocket', held, before)
+        assert pending['produced_at_most'] < len(self.data), pending
+        fresh = check_rows('fresh HTTP', current, after)
+        assert count != fresh
         return {'taken_before_drain': taken, 'bytes': len(self.data), 'fragments': self.fragments,
-                'held_outputs': count, 'current_outputs': fresh}
+                'held_outputs': count, 'current_outputs': fresh, 'at_http_completion': pending}

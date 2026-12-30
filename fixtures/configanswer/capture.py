@@ -14,6 +14,10 @@ The lab serves Dingo on the Vector networks only. The Dingo captures of the othe
 with a private copy of reference.py that also allowed them in DINGO_NETWORKS, passed Dingo's
 network name `preprod` or `mainnet` for Cardano and, because cardano-cli 11 has no `ping`,
 skipped the lab's node-to-node tip comparison with cardano-cli.
+
+The `prime-*-11.2.4` captures ran with a private copy of reference.py that named node 11.2.4
+for the Prime networks and gave it an empty P2P topology. Node 11.2.4 reads their launch files; it
+refuses the Vector ones, whose Conway genesis has no PlutusV3 cost model of 251 values.
 """
 import hashlib
 import json

@@ -732,7 +732,27 @@ def selected(args, group, name, tag=None):
     return tag not in args.skip_tag
 
 
-def handshakes(args, stock, magic):
+def handshake_bytes(versions, version, magic):
+    """Exact accept, refusal or query-table bytes for a specified server offer."""
+    table = proposal(sorted(versions), magic)[1]
+    if version is None:
+        return n2c.encode([3, table])
+    key = 0x8000 | version
+    if key in table:
+        return n2c.encode([1, key, table[key]])
+    return n2c.encode([2, [0, list(table)]])
+
+
+def serve_verdict(found, versions, version, magic):
+    """Check both tables. A different offer is not a byte match with stock."""
+    for side, offered in (("reference", set(versions)), ("target", set(versions) | {23})):
+        reply = handshake_bytes(offered, version, magic).hex()
+        if found[side] != {"status": "ok", "reply": reply}:
+            return "differ"
+    return "match" if found["target"] == found["reference"] else "serve-offer"
+
+
+def handshakes(args, stock, magic, release):
     """The handshake results and the versions that each side accepts."""
     offers = [(f"v{v}", v, proposal([v], magic)) for v in OFFERS]
     offers.append(("query", None, proposal(OFFERS, magic, True)))
@@ -749,7 +769,8 @@ def handshakes(args, stock, magic):
                         versions[side].append(version)
             except (OSError, utxo.Bad) as error:
                 found[side] = {"status": "failed", "reply": str(error)}
-        found["verdict"] = reply_verdict(found)
+        found["verdict"] = (serve_verdict(found, release.versions, version, magic)
+                            if args.serve else reply_verdict(found))
         if selected(args, "handshake", name):
             results.append(found)
     return results, versions
@@ -815,7 +836,8 @@ def run(args, document):
         offer = proposal(range(16, 24), magic, True)
         wait_until(deadline, "the target does not answer",
                    lambda: Session(args.socket, offer, args.timeout).socket.close())
-    found, versions = handshakes(args, stock, magic)
+    document["target_mode"] = "serve" if args.serve else "run"
+    found, versions = handshakes(args, stock, magic, release)
     results += found
     document["versions"] = versions
     probed = [v for v in versions["reference"] if v in release.versions
@@ -897,7 +919,7 @@ def ranges(numbers):
     return ",".join(f"{a}" if a == b else f"{a}-{b}" for a, b in spans)
 
 
-GOOD = ("match", "supported", "boundary-same", "as-expected")
+GOOD = ("match", "supported", "boundary-same", "as-expected", "serve-offer")
 
 
 def describe(entry):
@@ -1001,6 +1023,8 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--socket", help="node-to-client socket of the target")
+    parser.add_argument("--serve", action="store_true",
+                        help="verify the extended Dingo-mode offer: pinned versions plus 23")
     parser.add_argument("--reference", help="reference socket (default REFERENCE_SOCKET)")
     parser.add_argument("--magic", type=int, help="default REFERENCE_MAGIC")
     parser.add_argument("--release", choices=sorted(RELEASES),
@@ -1023,6 +1047,8 @@ def main(argv):
     parser.add_argument("--json", help="write every result there, - for standard output")
     parser.add_argument("--show", type=int, default=40, help="differences in the summary")
     args = parser.parse_args(argv)
+    if args.serve and not args.socket:
+        parser.error("--serve requires --socket")
     document = {"schema": "marrow-lsq-matrix/1", "results": []}
     status = 0
     try:

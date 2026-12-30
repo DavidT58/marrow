@@ -1,6 +1,8 @@
 // `DebugNewEpochState` and its parts as cardano-node 11.2 writes them: the encoders of
 // cardano-ledger 8af7a3a9 in `LedgerState/Types.hs`. The node keeps the UTxO outside the ledger
 // state, so its map is empty. From protocol 9 (Conway) on, sets have tag 258 and rationals tag 30.
+// Dingo mode writes this form also for the ledger of an older release, with the values of that
+// ledger.
 namespace epochcodec
 
 // From this local version on the node has the ledger that this encodes.
@@ -14,7 +16,8 @@ pub enum Error {
     Era { era: u64 }
     /// The node answers no query with this tag here.
     Query { tag: u64 }
-    /// An account without the certificate pointer that the node keeps before Conway.
+    /// An account without the certificate pointer that the node keeps before Conway, and that no
+    /// registration of the genesis explains.
     Pointer
     Ledger { reason: str }
 }
@@ -31,15 +34,18 @@ pub fn Error.describe(e: Error) -> str {
 
 /// Writes the result of the ledger query `tag` at the state `s` in the form of local version
 /// `version`: 8 `DebugEpochState`, 12 `DebugNewEpochState`, and before Conway 24 `GetGovState`,
-/// each one item. On a failure `out` gets nothing.
-pub fn query(s: ledger.State, version: localquery.Version, tag: u64, mut out: cbor.Encoder) fails { Error } {
+/// each one item. `genesis` is the [[genesis_accounts]] of the chain, which the ledger of node 10.1.4
+/// needs. On a failure `out` gets nothing.
+pub fn query(
+    s: ledger.State, version: localquery.Version, tag: u64, mut out: cbor.Encoder, genesis: [[u8; 28]] = [],
+) fails { Error } {
     let e = cbor.Encoder.new()
     match tag {
         8 => {
             let era = checked(s, version)?
-            epoch_state(s, era, version, mut e)?
+            epoch_state(s, era, version, genesis, mut e)?
         },
-        12 => encode(s, version, mut e)?,
+        12 => encode(s, version, mut e, genesis)?,
         24 => {
             let era = checked(s, version)?
             // Conway's GetGovState is an answer of the governance queries.
@@ -52,8 +58,10 @@ pub fn query(s: ledger.State, version: localquery.Version, tag: u64, mut out: cb
 }
 
 /// Writes the result of `DebugNewEpochState` at the state `s` in the form of local version
-/// `version`: one item. On a failure `out` gets nothing.
-pub fn encode(s: ledger.State, version: localquery.Version, mut out: cbor.Encoder) fails { Error } {
+/// `version`: one item. `genesis` is that of [[query]]. On a failure `out` gets nothing.
+pub fn encode(
+    s: ledger.State, version: localquery.Version, mut out: cbor.Encoder, genesis: [[u8; 28]] = [],
+) fails { Error } {
     let era = checked(s, version)?
     let conway = era is .Conway
     let e = cbor.Encoder.new()
@@ -62,12 +70,36 @@ pub fn encode(s: ledger.State, version: localquery.Version, mut out: cbor.Encode
     e.u64(s.account.epoch())
     blocks_made(s.account.previous_blocks(), mut e)
     blocks_made(s.account.current_blocks(), mut e)
-    epoch_state(s, era, version, mut e)?
+    epoch_state(s, era, version, genesis, mut e)?
     reward_update(s, conway, mut e)?
     pool_distribution(s.account.leader_snapshot(), conway, mut e)
     // The stashed AVVM addresses: a UTxO set in Shelley, `()` later.
     if era is .Shelley { vouchers(s, mut e)? } else { e.null() }
     out.raw(e.view_of())
+}
+
+/// The stake keys of `staking` in the Shelley genesis file `shelley`, ascending. Node 11 registers
+/// them in this order and gives the i-th the certificate pointer (0, 0, i); node 10.1.4 gives
+/// none. A chain has them from its start, so read them once. `shelley` is the genesis that
+/// `ledger.start` took.
+pub fn genesis_accounts(shelley: [u8]) -> Vec<[u8; 28]> fails { Error } {
+    let doc = try { std.json.Doc.parse_bytes(shelley)? } catch {
+        std.json.Bad { .. } => fail Error.Ledger { reason: "the Shelley genesis" },
+    }
+    let keys: Vec<[u8; 28]> = []
+    if doc.root().get("staking") is .Some(section) && !section.is_null() && section.get("stake") is .Some(stake) {
+        let fields = stake.fields()
+        while fields.next(stake) is .Some(entry) {
+            let text = entry.key_str()
+            let key: [u8; 28] = [0; 28]
+            if text.len() != 56 || (try std.enc.hex_decode(text, mut key)).is_err() {
+                fail .Ledger { reason: "a stake key of the Shelley genesis" }
+            }
+            keys.push(key)
+        }
+    }
+    keys.sort_by { a, b => std.bytes.cmp(a, b) }
+    keys
 }
 
 priv fn checked(s: ledger.State, version: localquery.Version) -> localquery.Era fails { Error } {
@@ -84,8 +116,9 @@ priv fn checked(s: ledger.State, version: localquery.Version) -> localquery.Era 
     }
 }
 
-priv fn epoch_state(s: ledger.State, era: localquery.Era, version: localquery.Version, mut out: cbor.Encoder)
-    fails { Error } {
+priv fn epoch_state(
+    s: ledger.State, era: localquery.Era, version: localquery.Version, genesis: [[u8; 28]], mut out: cbor.Encoder,
+) fails { Error } {
     let conway = era is .Conway
     out.array(4)
     let pots = s.account.pots()
@@ -103,11 +136,41 @@ priv fn epoch_state(s: ledger.State, era: localquery.Era, version: localquery.Ve
     } else {
         out.array(2)
         pool_state(s.stake, accounts, false, mut out)
-        delegation_state(s.stake, accounts, mut out)?
+        delegation_state(s.stake, accounts, genesis, mut out)?
     }
     utxo_state(s, era, version, mut out)?
     snapshots(s, conway, mut out)
     non_myopic(s.account.nonmyopic(), mut out)
+}
+
+// The pulser of a pending reward update, counted in the stakers of the go snapshot that have stake,
+// which node 11 lists. The pulser of node 10.1.4 also counts those without.
+priv fn staked_pulse(s: ledger.State, slot_in_epoch: u64) -> Option<epochs.Pulse> {
+    // The highest local version of node 10.1.4.
+    let legacy = s.local_version() == 18
+    let .Some(pulse) = s.account.reward_pulse_at(slot_in_epoch, legacy) else { return .None }
+    if !legacy { return .Some(pulse) }
+    let go = s.account.reward_go()
+    .Some(epochs.Pulse {
+        size: pulse.size, before: staked_among(go, pulse.before), done: staked_among(go, pulse.done),
+    })
+}
+
+// How many of the first `count` accounts of the go snapshot, in the order of credentials, have
+// stake. Both lists of the snapshot have that order, and `count` is at most their length.
+priv fn staked_among(go: staking.Snapshot, count: u64) -> u64 {
+    let staked: u64 = 0
+    let idle: u64 = 0
+    while staked + idle < count {
+        if idle == go.idle.len() || (staked < go.stakers.len()
+            && std.Ord.cmp(go.stakers[staked].credential, go.idle[idle].credential) is .Less)
+        {
+            staked += 1
+        } else {
+            idle += 1
+        }
+    }
+    staked
 }
 
 // The stashed AVVM addresses of Shelley: the unspent vouchers of the Byron chain, which no

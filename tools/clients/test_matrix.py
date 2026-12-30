@@ -18,6 +18,20 @@ def sent(release, version, era):
 
 
 class Questions(unittest.TestCase):
+    def test_extended_serve_offer_requires_every_legacy_version_and_the_right_magic(self):
+        versions = matrix.RELEASES["10.1.4"].versions
+        def replies(version, offered, magic=3311):
+            return {side: {"status": "ok", "reply": matrix.handshake_bytes(vs, version, net).hex()}
+                    for side, vs, net in (("reference", versions, 3311), ("target", offered, magic))}
+        expected = {*versions, 23}
+        for version in (None, 19, 23):
+            self.assertEqual(matrix.serve_verdict(replies(version, expected), versions, version, 3311), "serve-offer")
+            for wrong in (versions, expected - {13}, expected | {22}):
+                if version != 23 or 23 not in wrong:
+                    self.assertEqual(matrix.serve_verdict(replies(version, wrong), versions, version, 3311), "differ")
+        self.assertEqual(matrix.serve_verdict(replies(23, expected, 42), versions, 23, 3311), "differ")
+        self.assertEqual(matrix.serve_verdict(replies(18, expected), versions, 18, 3311), "match")
+
     def test_encodings_of_the_consensus_golden_queries(self):
         # golden/cardano/QueryVersion2/CardanoNodeToClientVersion14 of ouroboros-consensus
         # 358305b09f8f: the block query of the top-level [0, query].

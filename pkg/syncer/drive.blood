@@ -1,0 +1,236 @@
+namespace syncer
+
+/// Only local faults escape the coordinator. A peer that violates a protocol or
+/// submits an invalid candidate loses its own connection, not the selection.
+@derive(Eq, Show)
+pub enum Error {
+    History
+    Policy { error: selector.Error }
+    Forecast { error: ledger.Error }
+}
+
+pub struct Coordinator {
+    priv choice: selector.Selector
+    priv views: forecast.Forecast
+    priv chain: forecast.Chain
+    priv peers: Vec<Remote>
+    priv index: Map<u64, u64>
+    priv k: u64
+    priv epoch_slots: u64
+}
+
+/// The writer must return the trial with the number actually committed. The
+/// first `count` headers are then the new selected chain above `batch.base`.
+pub struct Trial {
+    pub peer: u64
+    pub batch: pipeline.Batch
+    priv headers: Vec<density.Header>
+}
+
+pub struct Step {
+    pub close: Vec<u64>
+    pub trial: Option<Trial>
+    pub mode: density.Mode
+    pub fetch: selector.Fetch
+    pub deadline_ms: Option<u64>
+}
+
+/// The ledger retires views at a boundary. Keep them for forks above the
+/// immutable point. The Byron delegation journal must be unwound newest first.
+priv fn refresh(mut state: ledger.State, history: chainstore.History, count: u64, mut views: forecast.Forecast)
+    fails { Error } {
+    let .Some(floor) = history.fork_height(history.immutable()) else { fail .History }
+    let delegation = state.byron_delegation()
+    for i in 0..std.num.min(count, state.height - floor) {
+        let .Some(change) = history.change(state.height - i) else { fail .History }
+        change.seed_past(mut delegation, mut views) catch { error => fail Error.Forecast { error } }
+    }
+    state.forecast(mut views) catch { error => fail Error.Forecast { error } }
+}
+
+pub fn Coordinator.new(move config: selector.Config, now: density.Now, mut state: ledger.State,
+    history: chainstore.History) -> Coordinator fails { Error } {
+    let k = config.chain.k
+    let epoch_slots = config.chain.byron_epoch_slots
+    let selection = fragment(state, history, epoch_slots)?
+    let choice = selector.Selector.new(move config, now, move selection, false) catch {
+        error => fail Error.Policy { error },
+    }
+    let views = forecast.Forecast { time: state.time.clone() }
+    let height = state.height
+    refresh(mut state, history, height, mut views)?
+    Coordinator { choice, views, chain: state.chain(), peers: [], index: Map.new(), k, epoch_slots }
+}
+
+pub fn Coordinator.status(mut c: Coordinator, status: selector.Status) { c.choice.status(status) }
+
+pub fn Coordinator.connect(mut c: Coordinator, now: density.Now, id: u64) fails { Error } {
+    c.choice.connect(now, id) catch { error => fail Error.Policy { error } }
+    let limits = pipeline.Config { k: c.k, epoch_slots: c.epoch_slots }
+    let pipe = pipeline.Pipeline.new(move limits, intersection_points(c.choice.selection()))
+    c.index.insert(id, c.peers.len())
+    c.peers.push(Remote { id, pipe })
+}
+
+pub fn Coordinator.close(mut c: Coordinator, id: u64) {
+    let _ = c.choice.drop(id)
+    let .Some(i) = c.index.remove(id) else { return }
+    let _ = c.peers.swap_remove(i) catch { std.NotFound {} => assert false }
+    if i < c.peers.len() { c.index.insert(c.peers[i].id, i) }
+}
+
+/// Advertised heights are used for observations, never to validate progress.
+pub fn Coordinator.observed(c: Coordinator) -> wire.Tip {
+    let best = c.choice.selection().tip()
+    for p in c.peers {
+        let tip = p.pipe.peer_tip()
+        if tip.number > best.number || (best.point == .Origin && tip.point != .Origin) { best = tip }
+    }
+    best
+}
+
+pub fn Coordinator.timeline(c: Coordinator) -> view eras.Timeline from { c } { c.views.time }
+
+/// A remote fault belongs to this session, never to the ledger writer.
+pub fn Coordinator.refusal(mut c: Coordinator, id: u64) -> Option<str> {
+    let .Some(i) = c.index.lookup(id) else { return .None }
+    c.peers[i].reason.take()
+}
+
+priv fn invalid(mut p: Remote, error: pipeline.Error) -> bool {
+    p.failed = true
+    p.reason = .Some("$error")
+    false
+}
+
+/// `false` means close this peer. A failed native call is a local fault.
+pub fn Coordinator.sync(mut c: Coordinator, id: u64, now: density.Now, state: ledger.State,
+    history: chainstore.History, bytes: [u8]) -> bool needs { headers.Native } fails { Error, headers.NativeFault } {
+    let .Some(i) = c.index.lookup(id) else { return false }
+    if c.peers[i].failed { return false }
+    let .Ok(reply) = try exchange.ChainSync.Reply.decode(bytes) else { return false }
+    let event = c.peers[i].pipe.receive_sync(now.mono_ms, reply) catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        e => return invalid(mut c.peers[i], e),
+    }
+    let payload: [u8] = match reply { .RollForward { header, .. } => header, _ => [] }
+    header_message(mut c.peers[i], mut c.choice, c.chain, c.views, now, state, history, event, payload) catch {
+        Error.Policy { error: .Backlog } => return false,
+        _ => ?,
+    }
+    !c.peers[i].failed
+}
+
+pub fn Coordinator.fetch(mut c: Coordinator, id: u64, now: u64, bytes: [u8]) -> bool
+    needs { headers.Native } fails { headers.NativeFault } {
+    let .Some(i) = c.index.lookup(id) else { return false }
+    if c.peers[i].failed { return false }
+    let event = c.peers[i].pipe.receive_fetch(now, bytes) catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        e => return invalid(mut c.peers[i], e),
+    }
+    // This is a live range on the peer's own branch. Reconnect from an
+    // intersection rather than sit forever in AwaitReply at a withheld tip.
+    !(event is .Refused { .. })
+}
+
+/// Fill the pipeline while also leaving room on the same mux for a body and
+/// transaction requests. The caller sends each resulting buffer in one turn.
+pub fn Coordinator.requests(mut c: Coordinator, id: u64, now: u64, stream: pipeline.Stream, mut out: cbor.Encoder)
+    -> bool fails { pipeline.Error } {
+    let .Some(i) = c.index.lookup(id) else { return false }
+    if c.peers[i].failed { return false }
+    match stream {
+        .ChainSync => {
+            if c.peers[i].paused || !c.peers[i].backlog.is_empty() { return false }
+            while c.peers[i].pipe.next_sync(now, mut out)? {}
+        },
+        .BlockFetch => {
+            while c.peers[i].pipe.next_fetch(now, mut out)? {}
+        },
+    }
+    !out.is_empty()
+}
+
+/// Reconsider a previously received prefix after a clock, ledger or network
+/// change. Bodies from a newer, not yet authorized fork cannot win by length.
+priv fn ready(choice: selector.Selector, peers: [Remote], index: Map<u64, u64>) -> Option<selector.Eligible> {
+    choice.ready { peer, connected, base =>
+        if connected && index.lookup(peer) is .Some(i) && !peers[i].failed {
+            peers[i].pipe.ready(base)
+        } else { 0u64 }
+    }
+}
+
+pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.State, history: chainstore.History) -> Step
+    needs { headers.Native } fails { Error, headers.NativeFault } {
+    let close: Vec<u64> = []
+    for p in mut c.peers {
+        if p.dirty && !p.failed { resume(mut p, mut c.choice, c.chain, c.views, now, state, history)? }
+        if p.failed || p.pipe.expired(now.mono_ms).is_some() {
+            let _ = c.choice.drop(p.id)
+            p.failed = true
+            close.push(p.id)
+        }
+        p.paused = false
+    }
+    let decision = c.choice.evaluate(now, c.views.time) catch { error => fail Error.Policy { error } }
+    for d in decision.disconnects {
+        if c.index.lookup(d.peer) is .Some(i) { c.peers[i].failed = true }
+        close.push(d.peer)
+    }
+    for hold in decision.holds {
+        if c.index.lookup(hold.peer) is .Some(i) { c.peers[i].paused = true }
+    }
+    for id in decision.cold_gaps {
+        if c.index.lookup(id) is .Some(i) && c.peers[i].branch.is_some() { reset(mut c.peers[i], c.choice) }
+    }
+    let out = Step { close, trial: .None, mode: decision.mode, fetch: decision.fetch, deadline_ms: decision.deadline_ms }
+    let .Some(candidate) = ready(c.choice, c.peers, c.index) else { return out }
+    let .Some(i) = c.index.lookup(candidate.peer) else { fail Error.History }
+    if c.peers[i].pipe.endpoint(candidate.count) != .Some(candidate.to) {
+        // ChainSync rolled back behind an earlier, future-dated message.
+        return out
+    }
+    let headers = c.choice.prefix(candidate) catch { error => fail Error.Policy { error } }
+    let .Some(batch) = c.peers[i].pipe.take_batch(candidate.count) else { fail Error.History }
+    if batch.base != candidate.fork || batch.blocks.len() != headers.len() { fail Error.History }
+    out.trial = .Some(Trial { peer: candidate.peer, batch, headers })
+    out
+}
+
+/// The durable writer reports an adopted prefix. Call before handling any new
+/// peer messages. Refresh every pipeline, including ones with requests in flight.
+pub fn Coordinator.complete(mut c: Coordinator, now: density.Now, mut state: ledger.State, history: chainstore.History,
+    move trial: Trial, count: u64) fails { Error } {
+    let Trial { peer, batch, headers } = move trial
+    let .Some(i) = c.index.lookup(peer) else { fail .History }
+    if count > headers.len() { fail .History }
+    let change = c.peers[i].pipe.commit(move batch, count)
+    if count == 0 { return }
+    let .Some(applied) = change else { fail .History }
+    headers.truncate(count)
+    let switched = c.choice.selection().tip().point != applied.fork.point
+    c.choice.adopt(now, applied.fork.point, move headers) catch { error => fail Error.Policy { error } }
+    if c.choice.selection().tip() != state.point() { fail .History }
+    if switched { c.views = forecast.Forecast { time: state.time.clone() } }
+    let recent = if switched { state.height } else { count }
+    refresh(mut state, history, recent, mut c.views)?
+    let immutable = c.choice.selection().point(0)
+    for p in mut c.peers {
+        if p.id != peer { p.pipe.follow(applied) }
+        if p.branch.is_none() { continue }
+        let .Some(base) = p.pipe.base() else { reset(mut p, c.choice); continue }
+        let .Some(branch) = p.branch.take() else { fail .History }
+        if (try branch.set_base(base)).is_err() {
+            reset(mut p, c.choice)
+            continue
+        }
+        if (try branch.prune(immutable)).is_err() {
+            reset(mut p, c.choice)
+            continue
+        }
+        p.branch = .Some(branch)
+        p.dirty = !p.backlog.is_empty()
+    }
+}

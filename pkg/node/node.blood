@@ -1,0 +1,178 @@
+namespace node
+
+pub struct Error { pub reason: str }
+
+/// One owner publishes the selected branch. Peers and clients have their own
+/// bounded queues. Neither healthy nor slow sessions own the ledger writer.
+priv struct Node {
+    ledger: ledger.State
+    history: chainstore.History
+    sync: syncer.Coordinator
+    network: discovery.Manager
+    front: serve.Server
+    pool: mempool.Pool
+    active: Vec<Active> = []
+    output: cbor.Encoder = cbor.Encoder.new()
+    epoch_slots: u64
+    genesis_mode: bool
+    trust: selector.Topology
+    release: rejection.Release
+    override_bytes: Option<u64>
+    pool_epoch: u64
+    log: operator.Log
+    failure: Option<str> = .None
+    failures: u64 = 0
+    bad_headers: u64 = 0
+    rejected: u64 = 0
+    rollbacks: u64 = 0
+    processed: u64 = 0
+    delay_ms: Option<u64> = .None
+}
+
+priv fn timeout(now: u64, deadline: Option<u64>, maximum: u64) -> u64 {
+    if deadline is .Some(at) { std.num.min(maximum, at.saturating_sub(now)) } else { maximum }
+}
+
+priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut inbound: hub.Hub,
+    mut links: uplink.Uplink, mut dns: resolver.Resolver, mut metrics: monitor.Server, source: str, dialect: topology.Dialect,
+    launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16])
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio,
+        store.Native, headers.Native, plutus.Native, lifecycle.Native, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, headers.NativeFault } {
+    let wait_ms: u64 = 0
+    loop {
+        let now = clock()
+        match guard.poll()? {
+            .Some(.Stop { .. }) => break,
+            .Some(.Reload) => {
+                try {
+                    reload(mut n, now, source, dialect)?
+                    report(n.log, .Info, "reloaded topology")
+                } catch {
+                    Error { reason } => report(n.log, .Warn, "topology unchanged: $reason"),
+                    std.sys.IoError { path, kind } => report(n.log, .Warn, "topology unchanged: $path: $kind"),
+                }
+            },
+            .None => {},
+        }
+        connect(mut n, mut dns, mut links, now)?
+        let delay = timeout(now.mono_ms, n.network.wakeup(), wait_ms)
+        links.turn(.Some(delay * 1_000_000)) { event, mut reply => notice(mut n, event, mut reply) }?
+        if n.failure.take() is .Some(reason) { fail Error { reason } }
+        let stamp = clock()
+        let step = n.sync.step(stamp, n.ledger, n.history) catch {
+            headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+            e => fail Error { reason: "selection failed: $e" },
+        }
+        for id in step.close { drop(mut n, mut links, id) }
+        let bulk = step.fetch != .Deadline
+        let next = step.deadline_ms
+        let mutating = step.trial.is_some()
+        if move step.trial is .Some(trial) { choose(mut n, mut links, mut db, move trial)? }
+        let after = clock()
+        n.network.chain(after.mono_ms, n.sync.timeline().tip(), young(n, after), bulk)
+        n.front.turn(mut inbound, mut db, mut n.pool, n.sync.timeline(), 0) catch {
+            serve.Error { reason } => fail Error { reason },
+            _ => ?,
+        }
+        let inspecting = n.front.inspections(mut inbound, db, n.history, n.ledger, launch, profile, seed) catch {
+            serve.Error { reason } => fail Error { reason },
+            _ => ?,
+        }
+        let more = admit.process(mut n.ledger, mut n.pool, mut n.front.responder, n.release) catch {
+            admit.Error { reason } => fail Error { reason },
+            _ => ?,
+        }
+        let outputs = n.front.flush(mut inbound, mut db, mut n.pool) catch {
+            serve.Error { reason } => fail Error { reason },
+            _ => ?,
+        }
+        dispatch(mut n, mut links, after.mono_ms)?
+        let end = clock()
+        metrics.turn(health(n, end)?, monitor.Now { unix_ms: end.unix_ms, mono_ms: end.mono_ms })?
+        // Either socket family can have work. Never sleep after a selection:
+        // another ready candidate need not produce another network event.
+        let maximum: u64 = if more || outputs || mutating || inspecting { 0 }
+            else if n.front.live() > 0 { 1 } else { 10 }
+        wait_ms = timeout(end.mono_ms, next, maximum)
+        continue
+    }
+}
+
+/// The launcher has already verified the profile and configuration. Never open
+/// a listener until a fresh ledger replay agrees with the stored chain and index.
+pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: profiles.Profile,
+    launch: genesis.Launch, source: str, dialect: topology.Dialect, identity: store.Identity,
+    move state: ledger.State, version: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Clock, std.sys.Signals, std.sys.Stdio,
+        std.sys.Random, store.Native, headers.Native, plutus.Native, std.os.Libc, lifecycle.Native, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, headers.NativeFault } {
+    let started = clock()
+    let seed = std.sys.Random.bytes(32) catch { std.os.Errno { code } => fail std.sys.io_of(code, "entropy") }
+    let pool_seed: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut pool_seed, seed.view_of()[16..])
+    let p = launch.parameters
+    let genesis_mode = launch.consensus_mode is .Some(name) && name == "GenesisMode"
+    let roots = read_roots(source, dialect, p.network_magic, genesis_mode)?
+    let network = manager(settings, roots, genesis_mode, std.bytes.load_u64_be(seed, 0))?
+    let trust = selection_policy(roots.topology, network.shares())
+    let config = selector.Config.reference(if genesis_mode { .Genesis } else { .Praos }, p.security_param, p.byron.per_epoch)
+    config.topology = trust
+    config.chain.caught_up_jitter_ms = std.bytes.load_u64_be(seed, 8) % 300_001
+    let incoming = serve.Config {
+        magic: p.network_magic, system_start_s: p.system_start, epoch_slots: p.byron.per_epoch,
+        max_major: state.node.max_major,
+        local_version: state.local_version(), sharing: network.shares(), sharing_seed: std.bytes.load_u64_be(seed, 8),
+    }
+    let origin: Option<ledger.State> = if state.time.current_era() == 0 { .None } else {
+        .Some(ledger.start(launch, profile, pool_seed) catch {
+            headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+            e => fail Error { reason: "initial state: $e" },
+        })
+    }
+    let front = serve.Server.new(incoming, launch.files.shelley.bytes.view_of(), move origin) catch {
+        serve.Error { reason } => fail Error { reason },
+    }
+    let db = store.open(settings.database_path, identity, true) catch { e => fail Error { reason: e.describe() } }
+    defer db.close()
+    if settings.validate_db { let _ = db.verify() catch { e => fail Error { reason: e.describe() } } }
+    if db.height() > 0 { report(settings.log, .Info, "validating ${db.height()} stored blocks from genesis") }
+    let history = chainstore.History.recover(db, mut state, p.security_param) catch { e => fail Error { reason: e.describe() } }
+    if guard.poll()? is .Some(.Stop { .. }) { return }
+    let sync = syncer.Coordinator.new(move config, clock(), mut state, history) catch { e => fail Error { reason: "cannot open the volatile header window: $e" } }
+    let pool = mempool.Pool.new(mempool.Base.from_tip(state.point().point), admit.capacity(state, settings.mempool_bytes), pool_seed)
+    let pool_epoch = state.account.epoch()
+    network.set_ledger_pools(state.account.leader_snapshot())
+    let n = Node {
+        ledger: state, history, sync, network, front, pool, epoch_slots: p.byron.per_epoch,
+        genesis_mode, trust, release: admit.release(profile.reference.node), override_bytes: settings.mempool_bytes,
+        pool_epoch, log: settings.log,
+    }
+    let dns = resolver.Resolver.open(resolver.Config { source: resolver.Source.system(), families: families(settings), timing: resolver.TIMING }) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "resolver"),
+        _ => ?,
+    }
+    defer dns.close() ?? ()
+    let links = uplink.Uplink.open(uplink.Config { magic: p.network_magic, sharing: n.network.shares(),
+        socket: transport.Limits { max_conns: 256 } }) catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        e => fail Error { reason: "outbound handshake: $e" },
+    }
+    defer { let _ = links.shutdown(1_000_000_000) { _, _ => .Continue } }
+    let inbound = serve.listen_all(settings, incoming) catch { serve.Error { reason } => fail Error { reason }, _ => ? }
+    defer { let _ = n.front.shutdown(move inbound, mut db, mut n.pool, 1_000_000_000) }
+    let info = monitor.Info {
+        release: profile.reference.node.clone(), network: profile.name.clone(), version: version.clone(),
+        revision: "", p2p: profile.peers == "p2p", started_unix_ms: started.unix_ms,
+        system_start_unix_ms: .Some(p.system_start * 1000),
+    }
+    let metrics = monitor.Server.open(settings, info) catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        e => fail Error { reason: "monitor: $e" },
+    }
+    defer { let _ = metrics.shutdown(1_000_000_000) }
+    report(n.log, .Info, "${profile.name} relay listening at validated height ${db.height()}")
+    errdefer guard.request_stop()
+    work(mut n, mut guard, mut db, mut inbound, mut links, mut dns, mut metrics, source, dialect, launch, profile, pool_seed)?
+    report(n.log, .Info, "stopping at validated height ${db.height()}")
+}

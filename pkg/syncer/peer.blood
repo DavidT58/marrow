@@ -1,0 +1,116 @@
+namespace syncer
+
+// Only messages after a deferred header need a copy. Do not ask the peer for
+// more headers until the ordered backlog is processed. Bodies can still arrive.
+priv enum Waiting {
+    Header { kind: consensus.Kind, bytes: Vec<u8> }
+    Back { point: wire.Point }
+    Await
+}
+
+priv struct Remote {
+    id: u64
+    pipe: pipeline.Pipeline
+    branch: Option<forecast.Branch> = .None
+    backlog: std.VecDeque<Waiting> = std.VecDeque.new()
+    paused: bool = false
+    dirty: bool = false
+    failed: bool = false
+    reason: Option<str> = .None
+}
+
+priv fn reset(mut p: Remote, choice: selector.Selector) {
+    p.pipe.intersect(intersection_points(choice.selection()))
+    p.branch = .None
+    p.backlog = std.VecDeque.new()
+    p.paused = false
+    p.dirty = false
+}
+
+priv fn forward(mut p: Remote, mut choice: selector.Selector, chain: forecast.Chain, views: forecast.Forecast,
+    now: density.Now, kind: consensus.Kind, raw: [u8]) -> bool needs { headers.Native } fails { Error, headers.NativeFault } {
+    let .Some(branch) = p.branch.take() else { fail Error.History }
+    let result = branch.extend(chain, views, kind, raw)?
+    p.branch = .Some(branch)
+    match move result {
+        .Accepted { header } => {
+            let drop = choice.roll_forward(now, views.time, p.id, move header) catch { e => fail Error.Policy { error: e } }
+            if drop.is_some() { p.failed = true }
+            true
+        },
+        .Refused { reason } => {
+            p.failed = true
+            p.reason = .Some("invalid header: $reason")
+            true
+        },
+        .Deferred { slot, .. } => {
+            let drop = choice.beyond_forecast(now, p.id, slot) catch { e => fail Error.Policy { error: e } }
+            if drop.is_some() { p.failed = true }
+            false
+        },
+    }
+}
+
+priv fn backward(mut p: Remote, mut choice: selector.Selector, now: density.Now, time: eras.Timeline,
+    state: ledger.State, history: chainstore.History, point: wire.Point) fails { Error } {
+    let drop = choice.roll_backward(now, time, p.id, point) catch { e => fail Error.Policy { error: e } }
+    if drop.is_some() { p.failed = true; return }
+    let .Some(branch) = p.branch.take() else { fail .History }
+    if (try branch.rollback(point)).is_err() {
+        if history.fork_height(point).is_none() { p.failed = true; return }
+        p.branch = .Some(branch_at(state, history, point)?)
+    } else { p.branch = .Some(branch) }
+}
+
+priv fn waiting(mut p: Remote, mut choice: selector.Selector, now: density.Now, time: eras.Timeline) fails { Error } {
+    let drop = choice.await_reply(now, time, p.id) catch { e => fail Error.Policy { error: e } }
+    if drop.is_some() { p.failed = true }
+}
+
+priv fn header_message(mut p: Remote, mut choice: selector.Selector, chain: forecast.Chain, views: forecast.Forecast,
+    now: density.Now, state: ledger.State, history: chainstore.History, event: pipeline.SyncEvent, payload: [u8])
+    needs { headers.Native } fails { Error, headers.NativeFault } {
+    match event {
+        .Intersected { point, .. } => {
+            if choice.selection().position(point).is_none() { reset(mut p, choice); return }
+            let drop = choice.intersect(now, p.id, point) catch { e => fail Error.Policy { error: e } }
+            if drop.is_some() { p.failed = true; return }
+            p.branch = .Some(branch_at(state, history, point)?)
+            p.backlog = std.VecDeque.new()
+        },
+        .Header { link, start, end, .. } => {
+            let header = payload[start..end]
+            if !p.backlog.is_empty() || !forward(mut p, mut choice, chain, views, now, link.kind, header)? {
+                p.backlog.push_back(.Header { kind: link.kind, bytes: header.to_vec() })
+            }
+        },
+        .RolledBack { point, .. } => {
+            if !p.backlog.is_empty() { p.backlog.push_back(.Back { point }) }
+            else { backward(mut p, mut choice, now, views.time, state, history, point)? }
+        },
+        .Awaiting => {
+            if !p.backlog.is_empty() { p.backlog.push_back(.Await) }
+            else { waiting(mut p, mut choice, now, views.time)? }
+        },
+        .Stale => {},
+    }
+}
+
+priv fn resume(mut p: Remote, mut choice: selector.Selector, chain: forecast.Chain, views: forecast.Forecast,
+    now: density.Now, state: ledger.State, history: chainstore.History)
+    needs { headers.Native } fails { Error, headers.NativeFault } {
+    p.dirty = false
+    while !p.failed && !p.backlog.is_empty() {
+        let .Some(item) = p.backlog.pop_front() else { break }
+        match item {
+            .Header { kind, bytes } => {
+                if !forward(mut p, mut choice, chain, views, now, kind, bytes)? {
+                    p.backlog.push_front(move item)
+                    break
+                }
+            },
+            .Await => waiting(mut p, mut choice, now, views.time)?,
+            .Back { point } => backward(mut p, mut choice, now, views.time, state, history, point)?,
+        }
+    }
+}

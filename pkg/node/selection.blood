@@ -1,0 +1,75 @@
+namespace node
+
+priv fn attempt(mut n: Node, mut db: store.Store, base: wire.Point, blocks: [Vec<u8>]) -> chainstore.Outcome
+    needs { store.Native, headers.Native, plutus.Native, std.tasks.Tasks } fails { Error } {
+    let before = n.history.head()
+    n.history.adopt(mut db, mut n.ledger, before, base, blocks) catch {
+        e => fail Error { reason: e.describe() },
+    }
+}
+
+/// A bad body does not implicate another peer that announced the same header.
+/// Keep a preferred valid prefix, then reconsider all other branches, even if
+/// there are no more incoming messages.
+priv fn choose(mut n: Node, mut links: uplink.Uplink, mut db: store.Store, move trial: syncer.Trial)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, store.Native, headers.Native,
+        plutus.Native, std.tasks.Tasks } fails { Error, headers.NativeFault } {
+    let peer = trial.peer
+    let base = trial.batch.base
+    let slots = n.epoch_slots
+    let lost = admit.orphaned(db, n.history, n.pool, base, slots) catch {
+        admit.Error { reason } => fail Error { reason },
+        _ => ?,
+    }
+    let discard = false
+    let outcome = attempt(mut n, mut db, base, trial.batch.blocks)?
+    if outcome is .Invalid { index, rule, detail } {
+        n.rejected += 1
+        discard = true
+        report(n.log, .Warn, "block refused at batch offset $index: $rule: $detail")
+        if index != 0 { outcome = attempt(mut n, mut db, base, trial.batch.blocks.view_of()[..index])? }
+    }
+    let count = if outcome is .Adopted { applied, rolled_back } {
+        if rolled_back != 0 { n.rollbacks += 1 }
+        applied
+    } else { 0u64 }
+    let now = clock()
+    if count > 0 {
+        let result = admit.rebase(mut n.pool, n.ledger, trial.batch.blocks.view_of()[..count], lost, n.override_bytes, slots) catch {
+            admit.Error { reason } => fail Error { reason },
+            _ => ?,
+        }
+        n.processed += result.removed
+        if n.ledger.account.epoch() != n.pool_epoch || outcome is .Adopted { rolled_back, .. } && rolled_back > 0 {
+            n.network.set_ledger_pools(n.ledger.account.leader_snapshot())
+            n.pool_epoch = n.ledger.account.epoch()
+        }
+        for active in mut n.active {
+            if active.id == peer {
+                active.score += count
+                n.network.score(now.mono_ms, peer, active.score)
+            }
+        }
+    } else {
+        // The writer undid its private overlay even when it kept the old branch.
+        n.ledger.clear_pending() catch { e => fail Error { reason: "pending ledger: $e" } }
+        let _ = n.pool.restart()
+    }
+    n.sync.complete(now, mut n.ledger, n.history, move trial, count) catch {
+        e => fail Error { reason: "chain selection: $e" },
+    }
+    if count > 0 {
+        n.front.responder.chain_changed(db) catch { e => fail Error { reason: e.describe() } }
+        if n.ledger.tip is .Some(last) {
+            let at = n.sync.timeline().time_of(last.slot) catch { e => fail Error { reason: "committed slot: $e" } }
+            n.delay_ms = .Some(now.unix_ms.saturating_sub(at))
+        }
+        if n.ledger.height == count || n.ledger.height / 10000 != (n.ledger.height - count) / 10000 || count == 1 && young(n, now) {
+            if n.ledger.tip is .Some(tip) {
+                report(n.log, .Info, "committed block ${tip.number} at slot ${tip.slot}, ${std.enc.hex_32(tip.hash)}")
+            }
+        }
+    }
+    n.front.responder.pool_changed()
+    if discard { drop(mut n, mut links, peer) }
+}

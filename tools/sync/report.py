@@ -201,7 +201,8 @@ def render(report):
         f"{limits['source_cpus']}, memory {limits['memory_bytes'] >> 30} GiB without swap, "
         f"data on {limits['filesystem']}, {limits.get('link', 'loopback')} unshaped",
         "work by era: " + ", ".join(
-            f"{era} {entry['blocks']} blocks {entry['transactions']} transactions"
+            f"{era} {entry['blocks']} blocks {entry['transactions']} transactions "
+            f"{entry['redeemers']} redeemers {entry['collateral_transactions']} collateral transactions"
             for era, entry in report["work"].items()),
         "",
         f"{'node':<13} {'ok/runs':>7} {'ready s median [min-max]':>27} {'tip s':>8} "

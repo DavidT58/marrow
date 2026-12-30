@@ -33,20 +33,54 @@ ERAS = ("Byron", "Byron", "Shelley", "Allegra", "Mary", "Alonzo", "Babbage", "Co
 RUN_BYTES = 32 << 20
 
 
-def transactions(block, at):
-    """The transaction count in a stored block, starting just after its checked header."""
+def _count(block, at):
+    """Number of array items or map entries. Read the contents only for indefinite forms."""
+    kind, count, start = minicbor.head(block, at)
+    if count is not None:
+        return count
+    count = 0
+    while block[start] != 0xFF:
+        start = minicbor.skip(block, start)
+        if kind == 5:
+            start = minicbor.skip(block, start)
+        count += 1
+    return count
+
+
+def _measure_body(block, at, entry):
+    """Count the inputs to validation in a stock-validated block, not evaluator calls."""
     era = block[1]
     if era == 0:  # Byron epoch boundary block
-        return 0
+        return
     if era == 1:  # a Byron body is [tx payload, ssc, delegation, update]
         _, _, at = minicbor.head(block, at)
-    _, count, at = minicbor.head(block, at)
-    if count is None:
-        count = 0
-        while block[at] != 0xFF:
+    count = _count(block, at)
+    entry["transactions"] += count
+    if not count or era < 5:  # No phase two before Alonzo.
+        return
+
+    # One map of witness fields per body. Field 5 is a list of redeemers
+    # or, in Conway, a map from purpose and index to data and budget.
+    _, sets, at = minicbor.head(block, minicbor.skip(block, at))
+    if sets is not None and sets != count:
+        raise reference.Failure("body and witness counts differ")
+    for _ in range(count):
+        _, fields, at = minicbor.head(block, at)
+        seen = 0
+        while block[at] != 0xFF if fields is None else seen < fields:
+            _, key, at = minicbor.head(block, at)
+            if key == 5:
+                entry["redeemers"] += _count(block, at)
             at = minicbor.skip(block, at)
-            count += 1
-    return count
+            seen += 1
+        if fields is None:
+            at += 1
+    if sets is None:
+        if block[at] != 0xFF:
+            raise reference.Failure("more witness sets than transaction bodies")
+        at += 1
+    # Skip the auxiliary data map to reach the array of invalid transaction indices.
+    entry["collateral_transactions"] += _count(block, minicbor.skip(block, at))
 
 
 def range_digest(blocks):
@@ -93,10 +127,10 @@ def _inspect_chunk(immutable, chunk, files, eras, headers):
         headers.update(digest)
         era = ERAS[block[1]]
         if era not in eras:
-            eras[era] = {"blocks": 0, "transactions": 0, "bytes": 0}
+            eras[era] = {"blocks": 0, "transactions": 0, "redeemers": 0, "collateral_transactions": 0, "bytes": 0}
         entry = eras[era]
         entry["blocks"] += 1
-        entry["transactions"] += transactions(block, offset + size)
+        _measure_body(block, offset + size, entry)
         entry["bytes"] += len(block)
         if i < sample or i >= len(entries) - sample:
             point = reference.block_slot(chunk, i, slot), digest
@@ -105,7 +139,7 @@ def _inspect_chunk(immutable, chunk, files, eras, headers):
 
 
 def commitment(immutable, chunks):
-    """The prefix, ready for JSON: "work", blocks, transactions and bytes by era; "digest",
+    """The prefix, ready for JSON: "work", input counts and bytes by era; "digest",
     SHA-256 of its files; "block", its end block; and "proof" for check_commitment: the number
     of blocks, SHA-256 over all header hashes in chain order and, for each range that
     reference.compare_blocks fetches, [first point, last point, blocks, range_digest], a point

@@ -40,7 +40,7 @@ def synthetic(sizes):
         for _ in range(size):
             number += 1
             header = n2c.encode([number, b"header"])
-            body = [[b"tx"] * (number % 3), [], {}, []]
+            body = [[b"tx"] * (number % 3), [{}] * (number % 3), {}, []]
             block = n2c.encode([7, [[number, b"header"], *body]])
             chunk.append((1000 + number, hashlib.blake2b(header, digest_size=32).digest(),
                           header, block))
@@ -324,9 +324,27 @@ class Commitment(unittest.TestCase):
                 files.update((self.immutable / f"{number:05}.{suffix}").read_bytes())
         work = {"blocks": len(self.chain),  # block n has n % 3 transactions
                 "transactions": sum(n % 3 for n in range(1, len(self.chain) + 1)),
+                "redeemers": 0, "collateral_transactions": 0,
                 "bytes": sum(len(block) for *_, block in self.chain)}
         self.assertEqual([self.commitment[key] for key in ("work", "digest", "block")],
                          [{"Conway": work}, files.hexdigest(), self.chain[-1][3].hex()])
+
+    def test_work_counts_planned_redeemers_even_when_collateral_is_spent(self):
+        # Indefinite outer segments. The auxiliary data is not an extra witness.
+        bodies = b"\x9f\xa0\xa0\xff"
+        witnesses = b"\x9f\xa0\xbf\x00\x80\x05"
+        tail = b"\xff\xff" + n2c.encode({0: {5: [1, 2, 3]}}) + b"\x9f\x01\xff"
+        for era, redeemers in (
+                (5, n2c.encode([[0, 0, 1, [30, 80]], [1, 0, 2, [10, 90]]])),
+                (6, b"\x9f\x84\x00\x00\x01\x82\x01\x02\x84\x01\x00\x01\x82\x01\x02\xff"),
+                (7, b"\xbf\x82\x00\x00\x82\x01\x82\x01\x02\x82\x01\x00\x82\x01\x82\x01\x02\xff")):
+            with self.subTest(era=era):
+                header = n2c.encode([5, b"header"])
+                block = bytes((0x82, era, 0x85)) + header + bodies + witnesses + redeemers + tail
+                chunk = [(1001, hashlib.blake2b(header, digest_size=32).digest(), header, block)]
+                work = probe.commitment(store(self.folder / f"era-{era}", [chunk]), 1)["work"]
+                self.assertEqual(work[probe.ERAS[era]], {"blocks": 1, "transactions": 2, "redeemers": 2,
+                                                        "collateral_transactions": 1, "bytes": len(block)})
 
     def test_rejects_an_index_with_the_right_slot_but_the_wrong_header_extent(self):
         folder = store(self.folder / "short-header", self.chunks[:1])

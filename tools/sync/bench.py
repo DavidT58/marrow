@@ -650,8 +650,8 @@ def notes(lab):
                  if lab.remote else "source and candidates share one host and disk; unshaped loopback")
     out = [placement,
            f"source: {lab.info['node']}; the profile publishes node {plan['published_node']}",
-           "work is counted from the frozen prefix: every node reached its tip; the nodes "
-           "expose no comparable validation counters",
+           "work counts the frozen inputs, not node-internal operations. A failed transaction "
+           "can stop at its first failing redeemer",
            "durability is a SIGKILL and a restart, not a power loss"]
     if plan["available_chunks"] is not None:
         out.append(f"the prefix is {plan['chunks']} of {plan['available_chunks']} source "

@@ -123,7 +123,9 @@ def sync_report(network):
             "source": {"node": f"cardano-node {release}", "tip": {**point["tip"], "era": point["era"]},
                        "utxo": utxo, "sample_blocks": 1,
                        "host": dict(HOSTS["source"])},
-            "work": {point["era"]: {"blocks": point["height"], "transactions": point["transactions"]}},
+            "work": {point["era"]: {"blocks": point["height"], "transactions": point["transactions"],
+                                    "redeemers": point["script_runs"],
+                                    "collateral_transactions": point["collateral_transactions"]}},
             "host": dict(HOSTS["bench"]),
             "limits": {"candidate_cpus": [0], "source_cpus": [1], "harness_cpus": [1], "link": "wireguard",
                        "memory_bytes": 16 << 30, "filesystem": "ext4"},
@@ -412,6 +414,9 @@ class Eligibility(unittest.TestCase):
             (lambda d: d["source"].update(node="cardano-node 10.5.2"), "fail", "the source is not"),
             (lambda d: d["work"].clear(), "fail", "blocks measured"),
             (lambda d: d["work"]["Conway"].update(transactions=0), "fail", "transactions measured"),
+            (lambda d: d["work"]["Conway"].update(redeemers=0), "fail", "redeemers measured"),
+            (lambda d: d["work"]["Conway"].update(collateral_transactions=1), "fail", "collateral_transactions measured"),
+            (lambda d: d["work"]["Conway"].pop("redeemers"), "unproven", "no complete count of redeemers"),
             (lambda d: d.pop("limits"), "fail", "unreadable"),
         ]
         for change, verdict, reason in cases:

@@ -302,6 +302,14 @@ def check_point(findings, document, point, release):
     transactions = sum(era["transactions"] for era in document["work"].values())
     findings.require(transactions == point["transactions"],
                      f"{transactions} transactions measured, not the {point['transactions']} of the release point")
+    # Replay records the number of planned script purposes, even when
+    # evaluation stops at the first failure. The archive gives it independently.
+    for field, pin in (("redeemers", "script_runs"), ("collateral_transactions", "collateral_transactions")):
+        if any(field not in era for era in document["work"].values()):
+            findings.missing.append(f"no complete count of {field} by era")
+            continue
+        count = sum(era[field] for era in document["work"].values())
+        findings.require(count == point[pin], f"{count} {field} measured, not the {point[pin]} of the release point")
     if utxo := source.get("utxo"):
         findings.require((utxo["outputs"], utxo["rows_blake2b256"])
                          == (point["outputs"], point["utxo_blake2b256"]),

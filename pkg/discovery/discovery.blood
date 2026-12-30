@@ -1,16 +1,32 @@
-/// One task owns a `Manager` with its resolver and uplink. Each loop: [[Manager.poll]], do its
-/// events, [[Uplink.turn]] with a timeout up to [[Manager.wakeup]], and pass the `.Opened`,
-/// `.Closed` and PeerSharing messages of the turn back to the manager.
+/// One task owns a `Manager` with its resolver, uplink and hub. Each loop: [[Manager.poll]], do its
+/// events, [[Uplink.turn]] with a timeout up to [[Manager.wakeup]] and [[hub.Hub.turn]], then pass
+/// back to the manager the `.Opened`, `.Closed` and PeerSharing messages of the uplink, and of the
+/// hub [[Manager.inbound_opened]] for each duplex peer session, [[Manager.inbound_closed]] for each
+/// close and the PeerSharing and KeepAlive responses to this side.
 ///
 /// `.Active` asks the caller to run the hot protocols on a session; the peer counts as hot from
 /// then on, and a caller that cannot start them drops the connection. After `.Stopped` the caller
 /// ends its protocols on the connection before the next poll, which closes it. A peer demoted to
 /// warm then gets a new connection, so no state of an ended protocol remains.
+///
+/// A duplex incoming connection takes the place of a dial when `peers` connects its exact address,
+/// so a local root behind a firewall connects only this way. Nothing goes out on it before that.
+/// Its id has [[INCOMING]]; [[send]], [[admits]] and [[drop_conn]] take it and uplink ids alike.
 namespace discovery
+
+/// The flag in the id of a connection of the hub, whose ids would else collide with those of the
+/// uplink.
+pub const INCOMING: u64 = 1u64 << 63
 
 /// While a name is in resolution, the manager is polled this often: the resolver's sockets are
 /// not in the uplink's poller.
 priv const RESOLVE_STEP: u64 = 20
+/// The uplink's KeepAlive defaults, for the incoming connections that the manager takes: from a
+/// response to the next ping, the longest wait for a response, and after how long a ping that did
+/// not fit in the output queue goes again.
+priv const KEEP_ALIVE_MS: u64 = 10_000
+priv const KEEP_ALIVE_LIMIT_MS: u64 = 60_000
+priv const KEEP_ALIVE_RETRY_MS: u64 = 100
 
 /// What the caller does or reads.
 @derive(Copy, Eq)
@@ -64,6 +80,25 @@ priv struct Link {
     /// The amount and time of the PeerSharing request without a reply.
     asked: Option<(u8, u64)> = .None
     reported: Option<selector.Status> = .None
+    /// The KeepAlive of an incoming connection; the uplink runs its own.
+    ping: Ping = Ping {}
+}
+
+@derive(Copy)
+priv struct Ping {
+    state: exchange.KeepAlive = .Idle
+    cookie: u16 = 0
+    /// When the next ping is due (`.Idle`) or its response is late (`.Waiting`).
+    at: u64 = 0
+    /// The response was late at the last poll.
+    late: bool = false
+}
+
+/// When the next KeepAlive step of an incoming connection in use is due.
+priv fn Link.ping_at(link: Link) -> Option<u64> {
+    let .Some(id) = link.id else { return .None }
+    if id & INCOMING == 0 || link.close != .No || link.ping.state == .Done { return .None }
+    .Some(link.ping.at)
 }
 
 pub struct Manager {
@@ -71,6 +106,8 @@ pub struct Manager {
     /// Whether ledger relays by SRV record are dialed (node 11.x).
     priv srv: bool
     priv links: Vec<Link> = []
+    /// The duplex incoming connections that are open, whether a link uses them or not.
+    priv inbound: Vec<uplink.Session> = []
     priv events: Vec<Event> = []
     /// Connections to close at the next poll, after the caller's turn.
     priv finishing: Vec<u64> = []
@@ -97,6 +134,12 @@ pub fn Manager.new(move config: peers.Config, file: topology.Topology) -> Manage
 pub fn Manager.shares(m: Manager) -> bool { m.peers.shares() }
 
 pub fn Manager.counts(m: Manager) -> peers.Counts { m.peers.counts() }
+
+/// The links on a connection of the hub, warm ones included. Each is an incoming connection too:
+/// count it once.
+pub fn Manager.promoted_inbound(m: Manager) -> u64 {
+    m.links.count({ l => l.open && l.id is .Some(id) && id & INCOMING != 0 })
+}
 
 pub fn Manager.local_host(m: Manager, host: std.sys.IpAddr) -> bool { m.peers.local_host(host) }
 
@@ -167,13 +210,41 @@ pub fn Manager.opened(mut m: Manager, now: u64, session: uplink.Session) {
     let _ = m.promote(i, now)
 }
 
+/// The handshake of an incoming peer connection is done: call this once, with [[INCOMING]] in
+/// `session.peer.id` and the peer's address. An initiator-only session does not count.
+pub fn Manager.inbound_opened(mut m: Manager, now: u64, session: uplink.Session)
+    requires session.peer.id & INCOMING != 0
+{
+    if session.data.initiator_only { return }
+    m.inbound.push(session)
+    m.peers.handle(now, .InboundOpened { address: session.peer.address, peer_sharing: session.data.peer_sharing })
+    m.dirty = true
+}
+
+/// A connection of the hub ended; `id` has [[INCOMING]]. An unknown one changes nothing.
+pub fn Manager.inbound_closed(mut m: Manager, now: u64, id: u64) {
+    if m.inbound.find_index({ s => s.peer.id == id }) is .Some(i) {
+        let address = m.inbound[i].peer.address
+        let _ = m.inbound.try_remove(i)
+        // Another connection of the address keeps it an inbound peer.
+        if m.inbound.find_index({ s => s.peer.address == address }) is .None {
+            m.peers.handle(now, .InboundClosed { address })
+        }
+    }
+    m.ended(now, id, true)
+}
+
 /// A connection ended; `opened` says whether its handshake was accepted.
 pub fn Manager.closed(mut m: Manager, now: u64, peer: uplink.Peer, opened: bool) {
-    let .Some(i) = m.index(peer.id) else { return }
+    m.ended(now, peer.id, opened)
+}
+
+priv fn Manager.ended(mut m: Manager, now: u64, id: u64, opened: bool) {
+    let .Some(i) = m.index(id) else { return }
     let link = m.links[i]
     m.dirty = true
     // The caller has not started anything on it yet.
-    m.events.retain({ e => !(e is .Active { peer: started } && started.id == peer.id) })
+    m.events.retain({ e => !(e is .Active { peer: started } && started.id == id) })
     if link.reported is .Some(last) && last.warmth != .Cold {
         let cold = last
         cold.warmth = .Cold
@@ -210,8 +281,22 @@ pub fn Manager.received(mut m: Manager, now: u64, id: u64, message: [u8]) -> boo
     true
 }
 
-/// Reads the resolver, closes what the caller's turn ended, and takes the decisions of `peers`.
-pub fn Manager.poll(mut m: Manager, mut dns: resolver.Resolver, mut links: uplink.Uplink, now: u64) -> Vec<Event>
+/// A KeepAlive response on an incoming connection. `false`: it answers no ping that waits or has
+/// another cookie, and the caller drops the connection.
+pub fn Manager.pong(mut m: Manager, now: u64, id: u64, bytes: [u8]) -> bool {
+    let .Some(i) = m.index(id) else { return false }
+    let .Ok(reply) = try exchange.KeepAlive.Reply.decode(bytes) else { return false }
+    let .Ok(state) = try m.links[i].ping.state.reply(reply) else { return false }
+    m.links[i].ping.state = state
+    m.links[i].ping.at = now + KEEP_ALIVE_MS
+    m.links[i].ping.late = false
+    true
+}
+
+/// Reads the resolver, closes what the caller's turn ended, takes the decisions of `peers` and
+/// pings the incoming connections.
+pub fn Manager.poll(mut m: Manager, mut dns: resolver.Resolver, mut links: uplink.Uplink, mut h: hub.Hub, now: u64)
+    -> Vec<Event>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
     fails { Error }
 {
@@ -227,7 +312,7 @@ pub fn Manager.poll(mut m: Manager, mut dns: resolver.Resolver, mut links: uplin
         }
     }
     for id in std.mem.take(mut m.finishing) {
-        if m.index(id) is .Some(i) && m.links[i].close != .No { m.close(mut links, i) }
+        if m.index(id) is .Some(i) && m.links[i].close != .No { m.close(mut links, mut h, i) }
     }
     // The protocol's time limit for a reply.
     for i in 0..m.links.len() {
@@ -235,22 +320,24 @@ pub fn Manager.poll(mut m: Manager, mut dns: resolver.Resolver, mut links: uplin
             && m.links[i].id is .Some(id)
         {
             m.links[i].asked = .None
-            let _ = links.drop_conn(id)
+            let _ = drop_conn(mut links, mut h, id)
         }
     }
     m.redial(mut links, now)
-    if m.dirty || m.timer is .Some(at) && at <= now { m.decide(mut dns, mut links, now) }
+    if m.dirty || m.timer is .Some(at) && at <= now { m.decide(mut dns, mut links, mut h, now) }
+    m.keep_alive(mut links, mut h, now)
     m.dns_at = if m.lookups > 0 { dns.wakeup() } else { .None }
     std.mem.take(mut m.events)
 }
 
-/// When to poll again if nothing arrives on the uplink first.
+/// When to poll again if nothing arrives on the uplink or the hub first.
 pub fn Manager.wakeup(m: Manager) -> Option<u64> {
     if m.dirty || !m.events.is_empty() || !m.finishing.is_empty() { return .Some(m.now) }
     let next = m.timer
     for link in m.links {
         if link.id is .None { return .Some(m.now) }
         if link.asked is .Some(request) { next = sooner(next, request.1 + sharing.REPLY_TIMEOUT_MILLIS) }
+        if link.ping_at() is .Some(at) { next = sooner(next, at) }
     }
     if m.lookups > 0 { next = sooner(next, std.num.min(m.dns_at ?? m.now, m.now + RESOLVE_STEP)) }
     next
@@ -268,15 +355,36 @@ priv fn Manager.find(m: Manager, address: std.sys.SocketAddr) -> Option<u64> {
     m.links.find_index({ l => l.address == address })
 }
 
+/// The duplex incoming connection of `address` that no link uses.
+priv fn Manager.idle(m: Manager, address: std.sys.SocketAddr) -> Option<uplink.Session> {
+    for session in m.inbound {
+        if session.peer.address == address && m.index(session.peer.id) is .None { return .Some(session) }
+    }
+    .None
+}
+
+/// A new connection to `address` for a link: the idle duplex incoming one unless `initiator_only`,
+/// else a dial. A local root behind a firewall is never dialed. Answers its id, and for an incoming
+/// one its session, which is still to be [[Manager.opened]].
+priv fn Manager.reach(m: Manager, mut links: uplink.Uplink, address: std.sys.SocketAddr, initiator_only: bool)
+    -> Option<(u64, Option<uplink.Session>)>
+    needs { std.sys.Net, std.sys.Poll }
+{
+    if !initiator_only && m.idle(address) is .Some(session) { return .Some((session.peer.id, .Some(session))) }
+    if m.peers.behind_firewall(address) { return .None }
+    let .Ok(.Some(id)) = try links.connect(address, initiator_only) else { return .None }
+    .Some((id, .None))
+}
+
 /// Asks `peers` until it has nothing more to do, then reports the changes.
-priv fn Manager.decide(mut m: Manager, mut dns: resolver.Resolver, mut links: uplink.Uplink, now: u64)
+priv fn Manager.decide(mut m: Manager, mut dns: resolver.Resolver, mut links: uplink.Uplink, mut h: hub.Hub, now: u64)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
 {
     m.dirty = true
     for _ in 0..4 {
         let again = false
         for action in m.peers.poll(now) {
-            if m.act(mut dns, mut links, action, now) { again = true }
+            if m.act(mut dns, mut links, mut h, action, now) { again = true }
         }
         if !again {
             m.dirty = false
@@ -288,8 +396,10 @@ priv fn Manager.decide(mut m: Manager, mut dns: resolver.Resolver, mut links: up
 }
 
 /// Does one action. `true` when it gave `peers` a result at once, so that it may act again.
-priv fn Manager.act(mut m: Manager, mut dns: resolver.Resolver, mut links: uplink.Uplink, action: peers.Action, now: u64)
-    -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+priv fn Manager.act(
+    mut m: Manager, mut dns: resolver.Resolver, mut links: uplink.Uplink, mut h: hub.Hub, action: peers.Action,
+    now: u64,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
 {
     match action {
         .Resolve { id, query } => {
@@ -298,13 +408,14 @@ priv fn Manager.act(mut m: Manager, mut dns: resolver.Resolver, mut links: uplin
             false
         },
         .Connect { address, initiator_only, .. } => {
-            if (try links.connect(address, initiator_only)) is .Ok(.Some(id)) {
-                m.links.push(Link { address, id: .Some(id), initiator_only })
-                false
-            } else {
+            let .Some((id, incoming)) = m.reach(mut links, address, initiator_only) else {
                 m.peers.handle(now, .ConnectFailed { address })
-                true
+                return true
             }
+            m.links.push(Link { address, id: .Some(id), initiator_only })
+            let .Some(session) = incoming else { return false }
+            m.opened(now, session)
+            true
         },
         .Activate { address, .. } => {
             if m.find(address) is .Some(i) {
@@ -327,9 +438,9 @@ priv fn Manager.act(mut m: Manager, mut dns: resolver.Resolver, mut links: uplin
             m.peers.handle(now, .Deactivated { address })
             true
         },
-        .Disconnect { address } => m.disconnect(mut links, address, now),
+        .Disconnect { address } => m.disconnect(mut links, mut h, address, now),
         .RequestPeers { address, amount } => {
-            if m.find(address) is .Some(i) && m.ask(mut links, i, amount, now) {
+            if m.find(address) is .Some(i) && m.ask(mut links, mut h, i, amount, now) {
                 false
             } else {
                 m.peers.handle(now, .ShareFailed { address })
@@ -356,7 +467,9 @@ priv fn Manager.close_later(mut m: Manager, i: u64, why: Close) {
     if m.links[i].id is .Some(id) && !m.finishing.contains(id) { m.finishing.push(id) }
 }
 
-priv fn Manager.disconnect(mut m: Manager, mut links: uplink.Uplink, address: std.sys.SocketAddr, now: u64) -> bool
+priv fn Manager.disconnect(
+    mut m: Manager, mut links: uplink.Uplink, mut h: hub.Hub, address: std.sys.SocketAddr, now: u64,
+) -> bool
     needs { std.sys.Net, std.sys.Poll }
 {
     let .Some(i) = m.find(address) else {
@@ -373,28 +486,43 @@ priv fn Manager.disconnect(mut m: Manager, mut links: uplink.Uplink, address: st
     // A connection that waits for the caller's turn closes at the next poll.
     let waiting = m.links[i].close != .No
     m.links[i].close = .Drop
-    if !waiting { m.close(mut links, i) }
+    if !waiting { m.close(mut links, mut h, i) }
     false
 }
 
 /// Closes the connection of link `i` in order. A later turn reports it.
-priv fn Manager.close(mut m: Manager, mut links: uplink.Uplink, i: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Manager.close(mut m: Manager, mut links: uplink.Uplink, mut h: hub.Hub, i: u64)
+    needs { std.sys.Net, std.sys.Poll }
+{
     let .Some(id) = m.links[i].id else { return }
     // A PeerSharing responder that waits for a request is told that there is none.
     if m.links[i].open && m.links[i].sharing && m.links[i].asked is .None {
         let state: sharing.State = .Idle
         if (try sharing.send(mut state, .Done)) is .Ok(done)
-            && (try links.send(id, uplink.PEER_SHARING, done.view_of())) is .Err(_)
+            && (try send(mut links, mut h, id, uplink.PEER_SHARING, done.view_of())) is .Err(_)
         {
-            let _ = links.drop_conn(id)
+            let _ = drop_conn(mut links, mut h, id)
             return
         }
     }
-    if (try links.finish(id)) is .Err(_) { let _ = links.drop_conn(id) }
+    if id & INCOMING == 0 {
+        if (try links.finish(id)) is .Err(_) { let _ = links.drop_conn(id) }
+        return
+    }
+    // As `uplink.Uplink.finish`: MsgDone of KeepAlive, unless a ping waits.
+    if m.links[i].ping.state == .Idle {
+        let e = cbor.Encoder.new()
+        exchange.KeepAlive.Request.Done.put(mut e)
+        if (try send(mut links, mut h, id, uplink.KEEP_ALIVE, e.view_of())) is .Err(_) {
+            let _ = drop_conn(mut links, mut h, id)
+            return
+        }
+    }
+    let _ = h.finish(id ^ INCOMING)
 }
 
 /// Sends a PeerSharing request on link `i`.
-priv fn Manager.ask(mut m: Manager, mut links: uplink.Uplink, i: u64, amount: u8, now: u64) -> bool
+priv fn Manager.ask(mut m: Manager, mut links: uplink.Uplink, mut h: hub.Hub, i: u64, amount: u8, now: u64) -> bool
     needs { std.sys.Poll }
 {
     let link = m.links[i]
@@ -402,7 +530,7 @@ priv fn Manager.ask(mut m: Manager, mut links: uplink.Uplink, i: u64, amount: u8
     if !link.open || !link.sharing || link.asked is .Some(_) || link.close != .No { return false }
     let state: sharing.State = .Idle
     let .Ok(request) = try sharing.send(mut state, .Request { amount }) else { return false }
-    if !((try links.send(id, uplink.PEER_SHARING, request.view_of())) is .Ok(true)) { return false }
+    if !((try send(mut links, mut h, id, uplink.PEER_SHARING, request.view_of())) is .Ok(true)) { return false }
     m.links[i].asked = .Some((amount, now))
     true
 }
@@ -413,14 +541,49 @@ priv fn Manager.redial(mut m: Manager, mut links: uplink.Uplink, now: u64) needs
         if i >= m.links.len() { break }
         if m.links[i].id is .Some(_) { continue(i + 1) }
         let address = m.links[i].address
-        if (try links.connect(address, m.links[i].initiator_only)) is .Ok(.Some(id)) {
+        if m.reach(mut links, address, m.links[i].initiator_only) is .Some((id, incoming)) {
             m.links[i].id = .Some(id)
+            if incoming is .Some(session) { m.opened(now, session) }
             continue(i + 1)
         }
         let _ = m.links.try_remove(i)
-        m.peers.handle(now, .Lost { address, error: true })
+        // A root behind a firewall is to connect again: no connect of this side failed.
+        let firewalled = m.peers.behind_firewall(address)
+        m.peers.handle(now, .Lost { address, error: !firewalled })
         m.dirty = true
         continue(i)
+    }
+}
+
+/// Sends the due KeepAlive pings of the incoming connections and drops those whose response is late.
+priv fn Manager.keep_alive(mut m: Manager, mut links: uplink.Uplink, mut h: hub.Hub, now: u64)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    for i in 0..m.links.len() {
+        let .Some(at) = m.links[i].ping_at() else { continue }
+        let .Some(id) = m.links[i].id else { continue }
+        if at > now { continue }
+        // While its output is full, a connection is not read and its response waits too.
+        if !admits(links, h, id) {
+            m.links[i].ping.at = now + KEEP_ALIVE_RETRY_MS
+            m.links[i].ping.late = false
+        } else if m.links[i].ping.state == .Idle {
+            let cookie = m.links[i].ping.cookie
+            let e = cbor.Encoder.new()
+            exchange.KeepAlive.Request.Ping { cookie }.put(mut e)
+            if (try send(mut links, mut h, id, uplink.KEEP_ALIVE, e.view_of())) is .Ok(true) {
+                let next: u16 = (cookie.to_u32() + 1).to_u16()
+                m.links[i].ping = Ping { state: .Waiting { cookie }, cookie: next, at: now + KEEP_ALIVE_LIMIT_MS }
+            } else {
+                m.links[i].ping.at = now + KEEP_ALIVE_RETRY_MS
+            }
+        } else if m.links[i].ping.late {
+            // The caller's turn after the last poll read no response either.
+            m.links[i].ping.state = .Done
+            let _ = drop_conn(mut links, mut h, id)
+        } else {
+            m.links[i].ping.late = true
+        }
     }
 }
 
@@ -453,4 +616,23 @@ priv fn Manager.report(mut m: Manager) {
         std.mem.swap(mut m.scratch, mut m.shared)
         m.events.push(.SharingChanged)
     }
+}
+
+/// Queues a whole message of a protocol that this side started on the connection `id`, of the
+/// uplink or, with [[INCOMING]], of the hub. `false`, and nothing queued, unless it admits it.
+pub fn send(mut links: uplink.Uplink, mut h: hub.Hub, id: u64, protocol: u16, bytes: [u8])
+    -> bool needs { std.sys.Poll } fails { std.sys.IoError }
+{
+    if id & INCOMING == 0 { return links.send(id, protocol, bytes)? }
+    h.send(id ^ INCOMING, protocol, true, bytes)?
+}
+
+/// Whether [[send]] queues output on `id` now.
+pub fn admits(links: uplink.Uplink, h: hub.Hub, id: u64) -> bool {
+    if id & INCOMING == 0 { links.admits(id) } else { h.admits(id ^ INCOMING) }
+}
+
+/// Closes `id` now and discards its output; a later turn of its side reports the close.
+pub fn drop_conn(mut links: uplink.Uplink, mut h: hub.Hub, id: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if id & INCOMING == 0 { links.drop_conn(id) } else { h.drop_conn(id ^ INCOMING) }
 }

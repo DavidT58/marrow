@@ -155,8 +155,8 @@ class Lab:
         assert answer[0] == 1, f'the stock node refused the handshake: {answer}'
         self.version = answer[1]
         sharing = offers[self.version][2]
-        if self.duplex and self.sharing:
-            assert sharing == 1, 'the target did not offer PeerSharing, which its configuration turns on'
+        if self.duplex:
+            assert sharing == int(self.sharing), f'PeerSharing flag {sharing}, configured {self.sharing}'
         self.shared = self.duplex and sharing == 1
         self.to_target(1, 0, [1, self.version, [self.magic, not self.duplex, sharing, False]])
         self.select.register(self.target.sock, selectors.EVENT_READ, self.from_target)
@@ -347,7 +347,9 @@ def exercise(args, work):
     if name.startswith('cardano-'):
         raise RuntimeError('cardano profiles need the lab clock of tests/relay.py, which this test does not set up')
     legacy = name.startswith('vector-')
-    duplex = not (legacy or args.initiator_only)
+    if legacy and args.root_initiator_only:
+        raise RuntimeError('the legacy topology has no per-root diffusion mode')
+    duplex = not (legacy or args.initiator_only or args.root_initiator_only)
     wanted = [tip['slot'], bytes.fromhex(tip['hash'])]
     version = 20 if legacy else 18
     chain = []
@@ -359,7 +361,10 @@ def exercise(args, work):
 
     config = configure(work, args.initiator_only, args.sharing)
     topology, sock = work / 'topology.json', work / 'node.socket'
-    topology.write_text(json.dumps(relay.topology(name, LAB_PORT)))
+    roots = relay.topology(name, LAB_PORT)
+    if args.root_initiator_only:
+        roots['localRoots'][0]['diffusionMode'] = 'InitiatorOnly'
+    topology.write_text(json.dumps(roots))
     label = 'stock cardano-node' if args.stock else f'marrow {args.mode}'
     lab = Lab(LAB_PORT, info['port'], magic, duplex, args.sharing, args.timeout)
     checked = 0.0
@@ -403,6 +408,8 @@ if __name__ == '__main__':
     parser.add_argument('--mode', choices=['run', 'serve'], default='run')
     parser.add_argument('--initiator-only', action='store_true',
                         help='negative check: DiffusionMode InitiatorOnly must give an initiator-only offer')
+    parser.add_argument('--root-initiator-only', action='store_true',
+                        help='restrict the local root, but not the node, to InitiatorOnly')
     parser.add_argument('--no-peer-sharing', dest='sharing', action='store_false')
     parser.add_argument('--timeout', type=int, default=60, help='seconds for each reply or step')
     args = parser.parse_args()

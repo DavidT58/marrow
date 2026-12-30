@@ -38,13 +38,38 @@ priv fn timeout(now: u64, deadline: Option<u64>, maximum: u64) -> u64 {
     if deadline is .Some(at) { std.num.min(maximum, at.saturating_sub(now)) } else { maximum }
 }
 
-priv fn incoming(mut front: serve.Server, mut inbound: hub.Hub, mut links: uplink.Uplink, mut db: store.Store,
-    mut pool: mempool.Pool, time: eras.Timeline, network: discovery.Manager)
-    needs { headers.Native, store.Native, std.sys.Net, std.sys.Poll, std.os.Libc } fails { Error, std.sys.IoError } {
-    front.turn(mut inbound, mut links, mut db, mut pool, time, 0, |ip| network.local_host(ip)) catch {
-        serve.Error { reason } => fail Error { reason },
-        _ => ?,
+priv fn responder(mut front: serve.Server, mut db: store.Store, mut pool: mempool.Pool, time: eras.Timeline,
+    network: discovery.Manager, event: hub.Notice, mut reply: std.bytes.Bytes) -> ingress.Verdict
+    needs { headers.Native, store.Native } {
+    front.deliver(mut db, mut pool, time, event, mut reply, |ip| network.local_host(ip))
+}
+
+// A peer can have two protocol roles but has one socket. Its remote port
+// is part of its identity: never promote an arbitrary peer on a root's IP.
+priv fn incoming(mut n: Node, mut db: store.Store, event: hub.Notice, mut reply: std.bytes.Bytes) -> ingress.Verdict
+    needs { headers.Native, store.Native, std.sys.Clock, std.sys.Stdio } {
+    if event is .Message { session, protocol, ours: true, bytes } {
+        if session.conn.profile != serve.PEER || session.data.initiator_only { return .Reject }
+        let id = session.conn.id | discovery.INCOMING
+        let now = clock()
+        if protocol == uplink.KEEP_ALIVE {
+            return if n.network.pong(now.mono_ms, id, bytes) { .Continue } else { .Reject }
+        }
+        return response(mut n, now, id, protocol, bytes, mut reply)
     }
+    let verdict = responder(mut n.front, mut db, mut n.pool, n.sync.timeline(), n.network, event, mut reply)
+    if verdict == .Reject { return .Reject }
+    if event is .Opened(session) && session.conn.profile == serve.PEER && !session.data.initiator_only {
+        let .Some(address) = session.conn.address else { return .Reject }
+        let peer = uplink.Peer { id: session.conn.id | discovery.INCOMING, address }
+        n.network.inbound_opened(clock().mono_ms, uplink.Session { peer, version: session.version, data: session.data })
+    }
+    if event is .Closed { conn, .. } && conn.profile == serve.PEER {
+        let id = conn.id | discovery.INCOMING
+        forget(mut n, id)
+        n.network.inbound_closed(clock().mono_ms, id)
+    }
+    verdict
 }
 
 priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut inbound: hub.Hub,
@@ -69,10 +94,14 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
             },
             .None => {},
         }
-        connect(mut n, mut dns, mut links, now)?
+        connect(mut n, mut dns, mut links, mut inbound, now)?
         let delay = timeout(now.mono_ms, n.network.wakeup(), wait_ms)
         links.turn(.Some(delay * 1_000_000)) { event, mut reply => notice(mut n, mut db, event, mut reply) }?
+        inbound.turn(.Some(0)) { event, mut reply => incoming(mut n, mut db, event, mut reply) }?
         if n.failure.take() is .Some(reason) { fail Error { reason } }
+        n.front.expire(mut inbound, mut links, mut db, mut n.pool) catch {
+            serve.Error { reason } => fail Error { reason },
+        }
         let stamp = clock()
         let step = n.sync.step(stamp, n.ledger, n.history) catch {
             headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
@@ -83,16 +112,15 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
                 n.bad_headers += 1
                 report(n.log, .Warn, "peer $id: $reason")
             }
-            drop(mut n, mut links, id)
+            drop(mut n, mut links, mut inbound, id)
         }
         n.bulk = step.fetch != .Deadline
         n.availability = step.availability
         let next = step.deadline_ms
         let mutating = step.trial.is_some()
-        if move step.trial is .Some(trial) { choose(mut n, mut links, mut db, move trial)? }
+        if move step.trial is .Some(trial) { choose(mut n, mut links, mut inbound, mut db, move trial)? }
         let after = clock()
         n.network.chain(after.mono_ms, n.sync.timeline().tip(), young(n, after), n.bulk)
-        incoming(mut n.front, mut inbound, mut links, mut db, mut n.pool, n.sync.timeline(), n.network)?
         let inspecting = n.front.inspections(mut inbound, db, n.history, n.ledger, launch, profile, seed) catch {
             serve.Error { reason } => fail Error { reason },
             _ => ?,
@@ -105,7 +133,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
             serve.Error { reason } => fail Error { reason },
             _ => ?,
         }
-        dispatch(mut n, mut links, after.mono_ms)?
+        dispatch(mut n, mut links, mut inbound, after.mono_ms)?
         let writing = n.history.write_part(mut db) catch { e => fail Error { reason: e.describe() } }
         let end = clock()
         let state = if metrics.has_clients() {

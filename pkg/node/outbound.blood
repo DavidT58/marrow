@@ -13,14 +13,14 @@ priv fn forget(mut n: Node, id: u64) {
     n.sync.close(id)
 }
 
-priv fn drop(mut n: Node, mut links: uplink.Uplink, id: u64) needs { std.sys.Poll, std.sys.Net } {
+priv fn drop(mut n: Node, mut links: uplink.Uplink, mut h: hub.Hub, id: u64) needs { std.sys.Poll, std.sys.Net } {
     forget(mut n, id)
-    let _ = links.drop_conn(id)
+    let _ = discovery.drop_conn(mut links, mut h, id)
 }
 
-priv fn connect(mut n: Node, mut dns: resolver.Resolver, mut links: uplink.Uplink, now: density.Now)
+priv fn connect(mut n: Node, mut dns: resolver.Resolver, mut links: uplink.Uplink, mut h: hub.Hub, now: density.Now)
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { Error, std.sys.IoError } {
-    let events = n.network.poll(mut dns, mut links, now.mono_ms) catch { e => fail Error { reason: e.describe() } }
+    let events = n.network.poll(mut dns, mut links, mut h, now.mono_ms) catch { e => fail Error { reason: e.describe() } }
     for event in events {
         match event {
             .Active { peer } => {
@@ -29,15 +29,15 @@ priv fn connect(mut n: Node, mut dns: resolver.Resolver, mut links: uplink.Uplin
                 n.output.clear()
                 let size: poolwire.InventorySize = if n.release == .Node11_2 { .Item } else { .Measure }
                 let inventory = poolwire.Outbound.start(size, mut n.output) catch { e => fail Error { reason: "TxSubmission2 init: $e" } }
-                if links.send(id, uplink.TX_SUBMISSION, n.output.view_of())? {
+                if discovery.send(mut links, mut h, id, uplink.TX_SUBMISSION, n.output.view_of())? {
                     n.active.push(Active { id, inventory })
-                } else { drop(mut n, mut links, id) }
+                } else { drop(mut n, mut links, mut h, id) }
             },
             .Stopped { id } => {
-                if n.active.find_index({ peer => peer.id == id }) is .Some(i) && links.admits(id) {
+                if n.active.find_index({ peer => peer.id == id }) is .Some(i) && discovery.admits(links, h, id) {
                     n.output.clear()
                     if n.active[i].inventory.finish(mut n.output) ?? false {
-                        let _ = links.send(id, uplink.TX_SUBMISSION, n.output.view_of())?
+                        let _ = discovery.send(mut links, mut h, id, uplink.TX_SUBMISSION, n.output.view_of())?
                     }
                 }
                 forget(mut n, id)
@@ -78,56 +78,60 @@ priv fn notice(mut n: Node, mut db: store.Store, event: uplink.Notice, mut reply
             n.network.opened(now.mono_ms, session)
         },
         .Request { session, protocol, bytes } => return n.front.reverse_request(session.peer.id, protocol, bytes),
-        .Message { session, protocol, bytes } => {
-            if n.failure.is_some() { return .Reject }
-            let accepted = receive(mut n, now, session.peer.id, protocol, bytes, mut reply) catch {
-                headers.NativeFault { call, code } => {
-                    n.failure = .Some("native operation $call failed with code $code")
-                    return .Reject
-                },
-                error => {
-                    n.failure = .Some("candidate state: $error")
-                    return .Reject
-                },
-            }
-            if !accepted {
-                if protocol == uplink.CHAIN_SYNC { n.bad_headers += 1 }
-                if n.sync.refusal(session.peer.id) is .Some(reason) {
-                    report(n.log, .Warn, "peer ${session.peer.id}, protocol $protocol: $reason")
-                }
-                return .Reject
-            }
-        },
+        .Message { session, protocol, bytes } => return response(mut n, now, session.peer.id, protocol, bytes, mut reply),
     }
     .Continue
 }
 
-priv fn send(mut n: Node, mut links: uplink.Uplink, i: u64, now: u64) -> bool
+priv fn response(mut n: Node, now: density.Now, id: u64, protocol: u16, bytes: [u8], mut reply: std.bytes.Bytes)
+    -> ingress.Verdict needs { std.sys.Stdio, headers.Native } {
+    if n.failure.is_some() { return .Reject }
+    let accepted = receive(mut n, now, id, protocol, bytes, mut reply) catch {
+        headers.NativeFault { call, code } => {
+            n.failure = .Some("native operation $call failed with code $code")
+            return .Reject
+        },
+        error => {
+            n.failure = .Some("candidate state: $error")
+            return .Reject
+        },
+    }
+    if !accepted {
+        if protocol == uplink.CHAIN_SYNC { n.bad_headers += 1 }
+        if n.sync.refusal(id) is .Some(reason) {
+            report(n.log, .Warn, "peer $id, protocol $protocol: $reason")
+        }
+        return .Reject
+    }
+    .Continue
+}
+
+priv fn send(mut n: Node, mut links: uplink.Uplink, mut h: hub.Hub, i: u64, now: u64) -> bool
     needs { std.sys.Poll } fails { std.sys.IoError } {
     let id = n.active[i].id
-    if !links.admits(id) { return true }
+    if !discovery.admits(links, h, id) { return true }
     if n.active[i].inventory.waiting() {
         n.output.clear()
         let result: Option<bool> = try n.active[i].inventory.poll(n.pool, mut n.output)
         let .Some(has) = result else { return false }
-        if has && !links.send(id, uplink.TX_SUBMISSION, n.output.view_of())? { return false }
+        if has && !discovery.send(mut links, mut h, id, uplink.TX_SUBMISSION, n.output.view_of())? { return false }
     }
     for stream in [pipeline.Stream.BlockFetch, .ChainSync] {
-        if !links.admits(id) { break }
+        if !discovery.admits(links, h, id) { break }
         n.output.clear()
         let .Ok(has) = try n.sync.requests(id, now, stream, mut n.output) else { return false }
         if !has { continue }
         let number = if stream == .BlockFetch { uplink.BLOCK_FETCH } else { uplink.CHAIN_SYNC }
-        if !links.send(id, number, n.output.view_of())? { return false }
+        if !discovery.send(mut links, mut h, id, number, n.output.view_of())? { return false }
     }
     true
 }
 
-priv fn dispatch(mut n: Node, mut links: uplink.Uplink, now: u64) needs { std.sys.Net, std.sys.Poll }
+priv fn dispatch(mut n: Node, mut links: uplink.Uplink, mut h: hub.Hub, now: u64) needs { std.sys.Net, std.sys.Poll }
     fails { std.sys.IoError } {
     let i: u64 = 0
     while i < n.active.len() {
         let id = n.active[i].id
-        if send(mut n, mut links, i, now)? { i += 1 } else { drop(mut n, mut links, id) }
+        if send(mut n, mut links, mut h, i, now)? { i += 1 } else { drop(mut n, mut links, mut h, id) }
     }
 }

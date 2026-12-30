@@ -126,6 +126,32 @@ def check_http(port, path, status):
         conn.close()
 
 
+def sync_metrics():
+    metrics = check_http(12798, '/metrics', 200).decode()
+    return {line.split('{')[0].removeprefix('marrow_'): float(line.rsplit(' ', 1)[1])
+            for line in metrics.splitlines() if line.startswith('marrow_')}
+
+
+def recovery_health(relay, sock, blocks):
+    """Use a prefix long enough to complete requests during startup."""
+    deadline = time.monotonic() + 10
+    while True:
+        check_running(relay)
+        try:
+            live = json.loads(check_http(12799, '/health', 200))
+            break
+        except ConnectionRefusedError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+    assert live['live'] and not live['ready'] and live['reason'] == 'node_starting', live
+    assert json.loads(check_http(12799, '/readyz', 503))['reason'] == 'node_starting'
+    sync = sync_metrics()
+    assert 'validated_slot' not in sync and not sock.exists(), sync
+    assert 0 <= sync['recovery_height'] <= sync['recovery_target'] == blocks, sync
+    print(f'restart: live but not ready during replay of {blocks} stored blocks', flush=True)
+
+
 def check_blocks(info, port):
     tip = info['tip']
     with reference.Client(port, info['magic']) as peer:
@@ -222,9 +248,7 @@ def exercise(args, work):
         if args.mode == 'serve':
             check_http(12799, '/health', 200)
             check_http(12799, '/readyz', 200 if env else 503)
-            metrics = check_http(12798, '/metrics', 200).decode()
-            sync = {line.split('{')[0].removeprefix('marrow_'): float(line.rsplit(' ', 1)[1])
-                    for line in metrics.splitlines() if line.startswith('marrow_')}
+            sync = sync_metrics()
             assert sync['validated_slot'] == sync['downloaded_slot'] == tip['slot'], sync
             assert sync['committed_blocks_total'] >= tip['block'], sync
             assert 0 < sync['commit_batches_total'] <= sync['committed_blocks_total'], sync
@@ -279,7 +303,13 @@ def exercise(args, work):
     # service reads from it without using a live peer as a source of answers.
     upstream.write_text(json.dumps(topology(name, None)))
     with running(node, work, 'restart', env=env) as relay:
+        if args.recovery_health:
+            recovery_health(relay, sock, sync['committed_blocks_total'])
         wait_tip(relay, sock, magic, version, wanted, args.timeout)
+        if args.recovery_health:
+            after = sync_metrics()
+            assert after['validated_slot'] == tip['slot'] and after['committed_blocks_total'] == 0, after
+            assert 'recovery_height' not in after and 'recovery_target' not in after
         check_blocks(info, RELAY_PORT)
     assert not sock.exists()
     print(f'{name}: {args.mode} passed pinned read, topology reload, cold restart, SIGTERM and SIGINT')
@@ -292,7 +322,12 @@ if __name__ == '__main__':
     parser.add_argument('--timeout', type=int, default=120)
     parser.add_argument('--downstream', action='store_true')
     parser.add_argument('--clients', action='store_true')
+    parser.add_argument('--recovery-health', action='store_true',
+                        help='check startup HTTP probes in serve mode on a long prefix')
     parser.add_argument('--matrix', help='compare raw queries by negotiated version and write a JSON report')
     parser.add_argument('--only', help='client probe name regex for a focused run')
+    args = parser.parse_args()
+    if args.recovery_health and args.mode != 'serve':
+        parser.error('--recovery-health requires --mode serve')
     with tempfile.TemporaryDirectory(prefix='marrow-relay-') as directory:
-        exercise(parser.parse_args(), Path(directory))
+        exercise(args, Path(directory))

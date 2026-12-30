@@ -99,16 +99,32 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
     }
 }
 
-// The same signal watcher owns startup and service. Do not turn a watcher
-// failure into a successful stop, or release a partial history to a client.
-priv fn keep_starting(mut guard: lifecycle.Guard, mut fault: Option<std.sys.IoError>) -> bool
-    needs { std.sys.Signals, lifecycle.Native } {
-    let stopping = guard.stopping() catch { e => { fault = .Some(move e); return false } }
-    !stopping
+// The supervisor serves health requests during a long restart. Never expose
+// a provisional tip before both the ledger and its indexes agree.
+priv struct Starting {
+    target: u64
+    next_ns: u64 = 0
+    fault: Option<std.sys.IoError> = .None
 }
 
-/// The launcher has already verified the profile and configuration. Never open
-/// a listener until a fresh ledger replay agrees with the stored chain and index.
+priv fn startup_turn(mut boot: Starting, mut guard: lifecycle.Guard, mut metrics: monitor.Server, height: u64) -> bool
+    needs { std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, lifecycle.Native } {
+    let ns = std.perf.now_ns()
+    if ns < boot.next_ns { return true }
+    boot.next_ns = ns + 2_000_000
+    try {
+        if guard.stopping()? { return false }
+        let now = clock()
+        let progress = monitor.State { recovery_height: .Some(height), recovery_target: .Some(boot.target) }
+        metrics.turn(progress, monitor.Now { unix_ms: now.unix_ms, mono_ms: now.mono_ms })?
+        true
+    } catch {
+        e => { boot.fault = .Some(move e); false },
+    }
+}
+
+/// The launcher has already verified the profile and configuration. Open
+/// peer and client listeners only after the full stored history passes.
 pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: profiles.Profile,
     launch: genesis.Launch, source: str, dialect: topology.Dialect, identity: store.Identity,
     move state: ledger.State, version: str)
@@ -137,22 +153,35 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     }
     let db = store.open(settings.database_path, identity, true) catch { e => fail Error { reason: e.describe() } }
     defer db.close()
-    let fault: Option<std.sys.IoError> = .None
+    let info = monitor.Info {
+        release: profile.reference.node.clone(), network: profile.name.clone(), version: version.clone(),
+        revision: "", p2p: profile.peers == "p2p", started_unix_ms: started.unix_ms,
+        system_start_unix_ms: .Some(p.system_start * 1000),
+    }
+    let metrics = monitor.Server.open(settings, info) catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        e => fail Error { reason: "monitor: $e" },
+    }
+    defer { let _ = metrics.shutdown(1_000_000_000) }
+    let boot = Starting { target: db.height() }
     if settings.validate_db {
-        let _ = db.verify_while({ _ => keep_starting(mut guard, mut fault) }) catch {
-            store.Error.Interrupted => { if fault is .Some(io) { fail io }; return },
+        let _ = db.verify_while({ _ => startup_turn(mut boot, mut guard, mut metrics, 0) }) catch {
+            store.Error.Interrupted => { if boot.fault is .Some(io) { fail io }; return },
             e => fail Error { reason: e.describe() },
         }
     }
     if db.height() > 0 { report(settings.log, .Info, "validating ${db.height()} stored blocks from genesis") }
     let replay = chainstore.Recovery.new(state, p.security_param) catch { e => fail Error { reason: e.describe() } }
     loop {
-        if guard.stopping()? { return }
+        if !startup_turn(mut boot, mut guard, mut metrics, state.height) {
+            if boot.fault is .Some(io) { fail io }
+            return
+        }
         let complete = replay.advance(db, mut state) catch { e => fail Error { reason: e.describe() } }
         if complete { break }
     }
-    let history = replay.finish(db, state, { _ => keep_starting(mut guard, mut fault) }) catch {
-        chainstore.Error.Store { error: .Interrupted } => { if fault is .Some(io) { fail io }; return },
+    let history = replay.finish(db, state, { height => startup_turn(mut boot, mut guard, mut metrics, height) }) catch {
+        chainstore.Error.Store { error: .Interrupted } => { if boot.fault is .Some(io) { fail io }; return },
         e => fail Error { reason: e.describe() },
     }
     if guard.stopping()? { return }
@@ -178,16 +207,6 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     defer { let _ = links.shutdown(1_000_000_000) { _, _ => .Continue } }
     let inbound = serve.listen_all(settings, incoming) catch { serve.Error { reason } => fail Error { reason }, _ => ? }
     defer { let _ = n.front.shutdown(move inbound, mut db, mut n.pool, 1_000_000_000) }
-    let info = monitor.Info {
-        release: profile.reference.node.clone(), network: profile.name.clone(), version: version.clone(),
-        revision: "", p2p: profile.peers == "p2p", started_unix_ms: started.unix_ms,
-        system_start_unix_ms: .Some(p.system_start * 1000),
-    }
-    let metrics = monitor.Server.open(settings, info) catch {
-        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
-        e => fail Error { reason: "monitor: $e" },
-    }
-    defer { let _ = metrics.shutdown(1_000_000_000) }
     report(n.log, .Info, "${profile.name} relay listening at validated height ${db.height()}")
     errdefer guard.request_stop()
     work(mut n, mut guard, mut db, mut inbound, mut links, mut dns, mut metrics, source, dialect, launch, profile, pool_seed)?

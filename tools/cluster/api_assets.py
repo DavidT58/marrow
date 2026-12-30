@@ -191,6 +191,7 @@ class Assets(api_payments.Payments):
                                     "blockfrost", "openapi.json")
         self.spec = contracts.Blockfrost(json.loads(document))
         self.answered, self.nonconforming = 0, []
+        self.asset_cases = {}
         self.ledger, self.spent, self.txs, self.known = {}, {}, [], set()
 
     def drive(self):
@@ -198,6 +199,18 @@ class Assets(api_payments.Payments):
         self.prepare_data()
         self.warm_up()
         self.apis_ready()
+        # Use actual mint and address facts for cases a quiet archive may lack.
+        unit = self.units[0]
+        values = {"asset": unit, "policy_id": unit[:56], "address": self.actors["alice"],
+                  "unused_address": self.nobody}
+        for case in contracts.build_cases(contracts.load_pins(), self.spec, values)["cases"]:
+            if case["api"] != "blockfrost":
+                continue
+            if (case["entry"].startswith("GET /assets/") or
+                    case["entry"] == "GET /addresses/{address}/utxos/{asset}"):
+                step, = case["steps"]
+                path = step["path"] + ("?" + step["query"] if step["query"] else "")
+                self.asset_cases[path] = case
         self.lock_outputs()
         self.prove("locked")
         self.spend_outputs()
@@ -473,10 +486,17 @@ class Assets(api_payments.Payments):
         duplicates = []
         sample = {"path": f"/api/v0{path}", "status": status, "content_type": kind,
                   "body_text": data.decode(errors="replace")}
+        case = self.asset_cases.pop(path, None)
         if self.samples is not None:
-            self.samples.record({"api": "blockfrost", "method": "GET", **sample,
-                                 "expect": {"status": expected_status}})
-        problems = contracts.check_blockfrost(self.spec, sample, None, duplicates)[2]
+            if case:
+                self.samples.cases.append(case)
+                sample["case"] = case["id"]
+            else:
+                sample["expect"] = {"status": expected_status}
+            self.samples.record({"api": "blockfrost", "method": "GET", **sample})
+        _, _, problems, facts = contracts.check_blockfrost(self.spec, sample, None, duplicates)
+        if case:
+            problems += contracts.expectation_problems(case["steps"][0]["expect"], facts)
         self.answered += 1
         if problems or duplicates:
             self.nonconforming.append({
@@ -512,6 +532,10 @@ class Assets(api_payments.Payments):
             self.prove_txs(phase)
             if phase == "spent":
                 self.prove_errors()
+                # Existing value checks already exercised some cases. Send only the
+                # remaining variants, including bad limits, ordering and empty pages.
+                for path, case in list(self.asset_cases.items()):
+                    self.fetch(path, case["steps"][0]["expect"]["status"])
 
     def prove_scripts(self, phase):
         rows = [{"script_hash": self.scripts[name].hash}  # by first appearance on the chain

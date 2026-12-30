@@ -1,7 +1,8 @@
 """The real clients of a Dingo socket on each node: cardano-cli 11.2.4 (the only release that
 reads Dingo's era history) and 10.5.3, and the external Ogmios releases, each through the
 tracing proxy of tools/clients. The probes are those of tools/clients/check.py, plus a
-submission of an invalid transaction. Stored results hold digests and redacted messages."""
+submission of an invalid transaction; a read-only run drops that submission, the evaluation and
+every request that a node must refuse. Stored results hold digests and redacted messages."""
 import hashlib
 import json
 import os
@@ -39,13 +40,56 @@ def answer(result):
     return compare.Answer(result["status"], (text,))
 
 
-def row(client, name, results):
+def read_only_probes(probes):
+    """The Ogmios probes of a read-only run: no evaluation or submission, and none that a working
+    node must refuse."""
+    return [probe for probe in probes if not probe.errors and not any(
+        method in ("evaluateTransaction", "submitTransaction") for method, _ in probe.steps)]
+
+
+def support(negotiation, broken):
+    """{node: "ok", "refused" or "cannot-start"} of one client, from its handshakes."""
+    return {node: "refused" if offers and all(o.endswith("refused") for o in offers)
+            else "cannot-start" if node in broken else "ok"
+            for node, offers in negotiation.items()}
+
+
+def capacity_only(probe, results, capacity):
+    """Whether only the mempool capacity differs from stock, and Marrow reports Dingo's (the
+    bytes of `capacity`, from the wire probes; Dingo need not serve this client)."""
+    if (probe.name not in ("query tx-mempool info", "mempool")
+            or capacity.get("marrow") != capacity.get("dingo")
+            or any(results[node]["status"] != "ok" for node in ("stock", "marrow"))):
+        return False
+    stock, marrow = results["stock"]["value"], results["marrow"]["value"]
+    expected = check.expected_for_target(probe, stock, capacity.get("dingo"))
+    return (check.difference(expected, marrow) is None
+            and check.difference(stock, marrow) is not None)
+
+
+def reasons(probe, results, supported, negotiation, era, capacity):
+    """The compare.REASONS tags of a probe that is not alike."""
+    why = []
+    if supported["stock"] == "refused" and negotiation["marrow"] == ["propose [23], accept 23"]:
+        why.append("v23-extra")
+    elif any(state != "ok" for state in supported.values()):
+        why.append("unsupported-client")
+    if check.ERAS.index(probe.since) > era:
+        why.append("unavailable-era")
+    if capacity_only(probe, results, capacity):
+        why.append("capacity")
+    return why
+
+
+def row(client, name, results, why=()):
     """One probe on every node; `results` are check.py results."""
     answers = {node: answer(result) for node, result in results.items()}
     found = {"client": client, "probe": name, "class": compare.classify(answers)}
-    if found["class"] in ("same", "all-refuse"):
+    if found["class"] in compare.ALIKE:
         found["reply"] = shown(next(iter(results.values())))
         return found
+    if why:
+        found["why"] = list(why)
     found.update({node: shown(result) for node, result in results.items()})
     pairs = {}
     for a, b in compare.PAIRS:
@@ -78,11 +122,11 @@ def stop_reason(log):
     return check.short((wanted or lines or ["no log"])[-1], 300)
 
 
-def run_ogmios(release, root, run, sockets, config, inputs, tip, submit, rows, negotiation, port):
+def run_ogmios(release, root, run, sockets, config, tip, probes, negotiation, port):
+    """[(probe, {node: result})] and the nodes on which this Ogmios cannot start."""
     client = f"ogmios-{release}"
     executable = ogmios.binary(root, release, False)
-    probes = check.ogmios_probes(release, inputs, tip) + [submit]
-    targets, broken = {}, {}
+    targets, broken, found = {}, {}, []
     try:
         for index, node in enumerate(compare.NODES):
             targets[node] = check.Target(f"{client}-{node}", run, sockets[node], executable,
@@ -94,18 +138,19 @@ def run_ogmios(release, root, run, sockets, config, inputs, tip, submit, rows, n
                 broken[node] = {"status": "failed", "value": None,
                                 "message": f"{check.short(str(error), 80)}; log: {why}"}
         for probe in probes:
-            results = {node: broken.get(node) or targets[node].run(probe)
-                       for node in compare.NODES}
-            rows.append(row(client, probe.name, results))
+            found.append((probe, {node: broken.get(node) or targets[node].run(probe)
+                                  for node in compare.NODES}))
         for node, target in targets.items():
             negotiation.setdefault(client, {})[node] = versions_of(target.proxy.since(0))
     finally:
         for target in targets.values():
             target.close()
+    return found, broken
 
 
-def run_cli(label, cli, network, run, sockets, inputs, start, rows, negotiation):
-    """The cardano-cli probes of check.py and a submission of `unknown-input.tx` in `run`."""
+def run_cli(label, cli, network, run, sockets, inputs, start, negotiation, read_only):
+    """The cardano-cli version and [(probe, {node: result})] of the probes of check.py and, unless
+    `read_only`, of a submission of `unknown-input.tx` in `run`."""
     version = subprocess.run([cli, "--version"], capture_output=True, text=True,
                              check=True).stdout.split()[1]
     commands = {(): check.cli_commands(cli, []), ("conway",): check.cli_commands(cli, ["conway"])}
@@ -114,28 +159,30 @@ def run_cli(label, cli, network, run, sockets, inputs, start, rows, negotiation)
         group = ("conway",) if probe.steps[0] == "conway" else ()
         if probe.steps[len(group) + 1] in commands[group]:
             probes.append(probe._replace(client=label))
-    probes.append(check.Probe(label, "transaction submit of an unknown input",
-                              ["latest", "transaction", "submit", "--tx-file",
-                               "unknown-input.tx"]))
+    if not read_only:
+        probes.append(check.Probe(label, "transaction submit of an unknown input",
+                                  ["latest", "transaction", "submit", "--tx-file",
+                                   "unknown-input.tx"]))
     proxies = {node: check.n2c.Proxy(run / f"{label}-{node}.sock", sockets[node])
                for node in compare.NODES}
+    found = []
     try:
         for probe in probes:
             results = {}
             for node, proxy in proxies.items():
                 status, value, message = check.run_cli(probe, cli, network, proxy.path)
                 results[node] = {"status": status, "value": value, "message": message}
-            rows.append(row(label, probe.name, results))
+            found.append((probe, results))
         for node, proxy in proxies.items():
             negotiation.setdefault(label, {})[node] = versions_of(proxy.since(0))
     finally:
         for proxy in proxies.values():
             proxy.close()
-    return version
+    return version, found
 
 
-def run(facts, sockets, clis, era):
-    """{"clients": rows, "negotiation": ..., "client_versions": ...}."""
+def run(facts, sockets, clis, era, read_only=False):
+    """{"clients": rows, "negotiation": ..., "client_support": ..., "client_versions": ...}."""
     env = os.environ
     root = Path(env.get("MARROW_CACHE") or Path.home() / ".cache/marrow/m0").resolve()
     manifest = json.loads(reference.MANIFEST.read_bytes())
@@ -147,31 +194,42 @@ def run(facts, sockets, clis, era):
     start = datetime.fromisoformat(genesis["systemStart"].replace("Z", "+00:00"))
     network = (["--mainnet"] if profile["network_id"] == "Mainnet"
                else ["--testnet-magic", str(facts["magic"])])
-    network_id = 1 if profile["network_id"] == "Mainnet" else 0
-    tx = compare.transaction(era, network_id, facts["tip"]["slot"] + 10_000)
     tip = facts["tip"]
-    rows, negotiation = [], {}
+    rows, negotiation, supported, cli_versions = [], {}, {}, {}
     releases = list(dict.fromkeys([ogmios.OF_NETWORK[facts["network"]], NEWEST_OGMIOS]))
+
+    def add(client, found, broken=()):
+        supported[client] = support(negotiation[client], broken)
+        rows.extend(row(client, probe.name, results,
+                        reasons(probe, results, supported[client], negotiation[client], era,
+                                facts["mempool_capacity"]))
+                    for probe, results in found)
+
     run_dir = Path(tempfile.mkdtemp(prefix="dingowire-clients."))
     back = os.getcwd()
     try:
-        submit = check.Probe("ogmios", "submitTransaction of an unknown input", [
-            ("submitTransaction", {"transaction": {"cbor": tx.hex()}})], since="shelley")
+        if not read_only:
+            network_id = 1 if profile["network_id"] == "Mainnet" else 0
+            tx = compare.transaction(era, network_id, tip["slot"] + 10_000)
+            submit = check.Probe("ogmios", "submitTransaction of an unknown input", [
+                ("submitTransaction", {"transaction": {"cbor": tx.hex()}})], since="shelley")
+            envelope = {"type": f"Witnessed Tx {wire.n2c.ERAS[era]}Era", "description": "",
+                        "cborHex": tx.hex()}
+            (run_dir / "unknown-input.tx").write_text(json.dumps(envelope))
         for index, release in enumerate(releases):
-            run_ogmios(release, root, run_dir, sockets, config, inputs, tip, submit, rows,
-                       negotiation, 1410 + 10 * index)
-        envelope = {"type": f"Witnessed Tx {wire.n2c.ERAS[era]}Era", "description": "",
-                    "cborHex": tx.hex()}
-        (run_dir / "unknown-input.tx").write_text(json.dumps(envelope))
+            probes = check.ogmios_probes(release, inputs, tip)
+            probes = read_only_probes(probes) if read_only else probes + [submit]
+            add(f"ogmios-{release}", *run_ogmios(release, root, run_dir, sockets, config, tip,
+                                                  probes, negotiation, 1410 + 10 * index))
         os.chdir(run_dir)  # a relative file name: the errors then compare across runs
-        cli_versions = {}
         for label, cli in clis.items():
-            cli_versions[label] = run_cli(label, cli, network, run_dir, sockets, inputs, start,
-                                          rows, negotiation)
+            cli_versions[label], found = run_cli(label, cli, network, run_dir, sockets, inputs,
+                                                 start, negotiation, read_only)
+            add(label, found)
     finally:
         os.chdir(back)
         shutil.rmtree(run_dir, ignore_errors=True)
-    return {"clients": rows, "negotiation": negotiation,
+    return {"clients": rows, "negotiation": negotiation, "client_support": supported,
             "client_versions": {**cli_versions, **{f"ogmios-{r}": r for r in releases}}}
 
 
@@ -191,6 +249,8 @@ def report(rows):
             statuses = {}
             for item in found:
                 text = " ".join(f"{node}={item[node]['status']}" for node in compare.NODES)
+                if why := item.get("why"):
+                    text += f"; {', '.join(why)}"
                 statuses.setdefault(text, []).append(item["probe"])
             for text, probes in statuses.items():
                 lines.append(f"  {kind} ({text}): " + "; ".join(probes))

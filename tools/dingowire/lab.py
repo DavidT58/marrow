@@ -3,14 +3,15 @@
 compare their node-to-client sockets.
 
     python3 tools/reference/reference.py --network NAME [--source DIR] [--chunks N] -- \\
-        python3 tools/dingowire/lab.py --marrow BIN [--json FILE] [--no-clients]
+        python3 tools/dingowire/lab.py --marrow BIN [--read-only] [--json FILE] [--no-clients]
     ... python3 tools/dingowire/lab.py --marrow BIN -- COMMAND [ARG]...
 
 The results in fixtures/dingowire come from these references:
     --network vector-testnet --source DIR --chunks 3 --profile-release
     --network prime-testnet --source DIR --chunks 1
     --network cardano-preprod
-Fetch the inputs first: `reference.py --fetch` and `tools/clients/check.py --fetch`.
+Fetch the inputs first: `reference.py --fetch` and `tools/clients/check.py --fetch`. The "current"
+matrix of mapping.json comes from `--read-only --json` results through current.py.
 
 The stock cardano-node of the reference is the control. This starts Dingo (`dingo load` of the
 same prefix) and Marrow (`marrow replay` of it, then `serve`) beside it, in the same private
@@ -19,8 +20,10 @@ that instead of the probes, with DINGOWIRE_STOCK, DINGOWIRE_DINGO and DINGOWIRE_
 sockets), DINGOWIRE_FACTS and DINGOWIRE_CLIS. Exit status: 0 all replies alike, 1 some differ,
 2 the run failed.
 
-Nothing leaves the private network. Submitted transactions are invalid on purpose: no key of
-this chain exists here."""
+--read-only sends only what a pinned client sends and nothing that a node must refuse
+(compare.py). Without it, the run also submits transactions that are invalid on purpose (no key
+of this chain exists here) and sends requests that must fail. Nothing leaves the private
+network."""
 import argparse
 import hashlib
 import json
@@ -204,6 +207,8 @@ def main(argv):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--marrow", required=True, help="the Marrow executable")
     parser.add_argument("--json", type=Path, help="write the normalized results there")
+    parser.add_argument("--read-only", action="store_true",
+                        help="only what a pinned client sends: no submissions, no refused requests")
     parser.add_argument("--no-clients", action="store_true",
                         help="only the wire probes, no cardano-cli or Ogmios")
     parser.add_argument("--timeout", type=float, default=300, help="seconds to start a node")

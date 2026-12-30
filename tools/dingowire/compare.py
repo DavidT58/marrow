@@ -6,6 +6,14 @@ ChainSync. Replies are compared byte for byte; a refusal, a closed connection or
 never counts as a match. The stored results hold digests and CBOR shapes or values with long
 byte strings cut, and the first difference of replies that differ.
 
+The read-only mode sends only what a pinned client sends: the versions of the stock release and
+23, acquisitions at the tip, the queries of the current era, the monitor's requests after an
+acquisition and ChainSync from points of the chain. No submission, restart, unknown or old
+point, or request for another era.
+
+A row that is not alike may carry tags that say why by design or by the lab (REASONS); it stays
+a difference.
+
 Classes of one probe at one version (S stock, D Dingo, M Marrow):
     same, all-refuse         S, D and M reply alike (all-refuse: with no answer)
     dingo-differs            S = M, D differs       marrow-differs   S = D, M differs
@@ -36,6 +44,15 @@ TIMEOUT = 5  # seconds for one reply on the tiny frozen chain
 IDLE = 2  # seconds of silence that end a result already begun
 AWAIT = 2  # seconds that a second mempool acquisition may wait on an unchanged mempool
 POOL = ThreadPoolExecutor(3)
+ALIKE = ("same", "all-refuse")
+REASONS = {
+    "v23-extra": "Marrow offers version 23; the stock release of this network does not",
+    "capacity": "only the mempool capacity differs from stock, and Marrow reports Dingo's",
+    "lab-immutable-tip": "the stock node holds the whole prefix as immutable, so its "
+                         "immutable tip is the reference tip",
+    "unavailable-era": "the question needs a later era than the tip's",
+    "unsupported-client": "a node refuses the client, or the client cannot start on it",
+}
 
 
 def each(nodes, ask):
@@ -54,6 +71,12 @@ def release_of(version):
     if version <= 15:
         return "10.1.4"
     return "10.5.3" if version <= 20 else "11.2.4" if version == 23 else "after-20"
+
+
+def read_only_versions(release):
+    """The versions of a read-only run: those of the stock release, and 23, which the newest
+    pinned clients offer alone. No version that only Dingo accepts."""
+    return sorted(set(matrix.RELEASES[release].versions) | {23})
 
 
 class Answer(NamedTuple):
@@ -271,6 +294,22 @@ class Results:
     def __init__(self):
         self.rows = {}
         self.answered = {}  # {(group, name): {node: versions that answered}}
+        self.stock_versions, self.era = (), 0  # known after the handshakes and the first query
+
+    def reasons(self, group, name, version, answers):
+        """The REASONS tags of a probe whose answers are not alike."""
+        if group == "handshake":
+            extra = negotiated(answers.get("marrow")) == 23 != negotiated(answers.get("stock"))
+            return ["v23-extra"] if extra else []
+        why = ["v23-extra"] if version == 23 and 23 not in self.stock_versions else []
+        if group == "monitor" and capacity_only(answers):
+            why.append("capacity")
+        if (group == "acquire" and name == "immutable" and set(answers) == set(NODES)
+                and answers["dingo"].key() == answers["marrow"].key()):
+            why.append("lab-immutable-tip")
+        if name.startswith("GetEraStart/") and matrix.ERAS.index(name[12:]) > self.era:
+            why.append("unavailable-era")
+        return why
 
     def add(self, group, name, version, answers, describe=None):
         answers = {node: answer for node, answer in answers.items() if answer is not None}
@@ -282,9 +321,11 @@ class Results:
         row = {"group": group, "name": name, "class": classify(answers)}
         pairs = {f"{a}/{b}": verdict(a, answers[a], b, answers[b]) for a, b in PAIRS
                  if a in answers and b in answers}
-        same = row["class"] in ("same", "all-refuse")
+        same = row["class"] in ALIKE
         if not same:
             row["pairs"] = pairs
+            if why := self.reasons(group, name, version, answers):
+                row["why"] = why
         shown = {node: summary(answer, describe) for node, answer in answers.items()}
         if same:
             row["reply"] = next(iter(shown.values()))
@@ -302,15 +343,18 @@ class Results:
                 for row, versions in self.rows.values()]
 
     def working(self, accepted):
-        """{node: {protocol: the versions on which its basic exchange is answered}}."""
+        """{node: {protocol: the versions on which its basic exchange is answered}}, of the
+        protocols that were probed."""
         probes = {"chain-sync": ("chainsync", "origin"), "state-query": ("hfc", "GetCurrentEra"),
                   "tx-submission": ("submit", "unknown-input"), "tx-monitor": ("monitor", "sizes"),
                   "tx-monitor-measures": ("monitor", "measures")}
+        probed = {(row["group"], row["name"]) for row, _ in self.rows.values()}
         table = {}
         for node in NODES:
             found = {"accepted": matrix.ranges(accepted[node])}
             for protocol, key in probes.items():
-                found[protocol] = matrix.ranges(self.answered.get(key, {}).get(node, []))
+                if key in probed:
+                    found[protocol] = matrix.ranges(self.answered.get(key, {}).get(node, []))
             table[node] = found
         return table
 
@@ -335,20 +379,31 @@ def handshake_answer(path, offer):
     return Answer(reply.status, (reply.data,) if reply.data else ())
 
 
-def handshakes(sockets, magic, results):
-    """Returns the versions that each node accepts, proposed one at a time."""
+def negotiated(answer):
+    """The version that a handshake answer accepts, or None."""
+    if answer is None or not answer.parts:
+        return None
+    return wire.accepted(wire.Reply(answer.status, answer.parts[0]))
+
+
+def handshakes(sockets, magic, results, versions=None):
+    """Returns the versions that each node accepts, proposed one at a time. With `versions`
+    (read-only), only those, alone and all together; without, 9-25, unknown versions, a query
+    and a wrong magic."""
     accepted = {node: [] for node in NODES}
-    offers = [(f"v{v}", v, wire.proposal([v], magic)) for v in range(9, 26)]
-    offers += [("all-9-25", None, wire.proposal(range(9, 26), magic)),
-               ("query-9-25", None, wire.proposal(range(9, 26), magic, True)),
-               ("unknown-only", None, wire.proposal([30, 31], magic)),
-               ("wrong-magic", None, wire.proposal(range(9, 26), 2))]
+    offers = [(f"v{v}", v, wire.proposal([v], magic)) for v in versions or range(9, 26)]
+    if versions:
+        offers.append(("all-together", None, wire.proposal(versions, magic)))
+    else:
+        offers += [("all-9-25", None, wire.proposal(range(9, 26), magic)),
+                   ("query-9-25", None, wire.proposal(range(9, 26), magic, True)),
+                   ("unknown-only", None, wire.proposal([30, 31], magic)),
+                   ("wrong-magic", None, wire.proposal(range(9, 26), 2))]
     for name, version, offer in offers:
         answers = each(NODES, lambda node: handshake_answer(sockets[node], offer))
         results.add("handshake", name, None, answers, decoded_handshake)
         for node, answer in answers.items():
-            if version and answer.status == "ok" and \
-                    wire.accepted(wire.Reply("ok", answer.parts[0])) == version:
+            if version and negotiated(answer) == version:
                 accepted[node].append(version)
     return accepted
 
@@ -430,6 +485,18 @@ def acquisitions(version, point, previous, older):
                      [3, [0, [2, [0]]]]]
 
 
+def read_only_acquisitions(version, point):
+    """The acquisitions of a client at the tip: by point, at the volatile or immutable tip, and
+    again while a state is held. No unknown or old point."""
+    ask = [3, [3] if version >= 10 else [1]]  # GetChainPoint, or GetSystemStart
+    yield "point", [[0, point], ask]
+    yield "volatile", [[8], ask]
+    if version >= 16:
+        yield "immutable", [[10], ask]
+    immutable = [[11]] if version >= 16 else []
+    yield "reacquire", [[0, point], [9], *immutable, [6, point], [5], [8], ask]
+
+
 def acquire_answer(path, magic, version, messages):
     """As matrix.exchange: a query goes only to a held state; MsgRelease has no reply."""
     connection = wire.connect(path, magic, version, TIMEOUT)
@@ -466,7 +533,8 @@ def decoded_acquisition(answer):
     return found
 
 
-def state_queries(sockets, magic, accepted, facts, results, point, previous, older):
+def state_queries(sockets, magic, accepted, facts, results, point, previous, older,
+                  read_only=False):
     newest = max(accepted["stock"])
 
     def open_session():
@@ -475,16 +543,20 @@ def state_queries(sockets, magic, accepted, facts, results, point, previous, old
     with open_session() as stock:
         era = n2c.decode(stock.query([0, [2, [1]]]))
     facts["era"] = matrix.ERAS[era]
+    results.era = era
     chain = matrix.chain_values(open_session, era)
     for version in sorted(set().union(*map(set, accepted.values()))):
         release = matrix.RELEASES[release_of(version)]
         offered = [node for node in NODES if version in accepted[node]]
-        for name, messages in acquisitions(version, point, previous, older):
+        for name, messages in (read_only_acquisitions(version, point) if read_only
+                               else acquisitions(version, point, previous, older)):
             answers = each(offered, lambda node: acquire_answer(sockets[node], magic, version,
                                                                 messages))
             results.add("acquire", name, version, answers, decoded_acquisition)
         links = {node: Link(sockets[node], magic, version, point) for node in offered}
-        for probe in matrix.probes(release, version, era, chain, True):
+        for probe in matrix.probes(release, version, era, chain, not read_only):
+            if read_only and probe.group == "mismatch":  # a question for another era
+                continue
             results.add(probe.group, probe.name, version,
                         each(offered, lambda node: links[node].query(probe.query)))
         for link in links.values():
@@ -498,17 +570,46 @@ def message(item):
     return n2c.encode(item)
 
 
-def monitor_probes(era):
-    """(name, [(message, expects a reply)]) of the mempool monitor."""
+def monitor_probes(era, version=None):
+    """(name, [(message, expects a reply)]) of the mempool monitor. With `version`, only what a
+    client sends at that version: the monitor exists from 12 and its measures from 20, the stock
+    node closes on this has-tx at 12, and no request comes before an acquisition."""
+    if version is not None and version < 12:
+        return
     acquire = (message([1]), True)
     none = bytes(32)
     yield "sizes", [acquire, (message([9]), True)]
-    yield "measures", [acquire, (message([11]), True)]
+    if version is None or version >= 20:
+        yield "measures", [acquire, (message([11]), True)]
     yield "next-tx", [acquire, (message([5]), True)]
-    yield "has-tx/current-era", [acquire, (message([7, [era, none]]), True)]
-    yield "has-tx/next-era", [acquire, (message([7, [era + 1, none]]), True)]
+    if version is None or version >= 13:
+        yield "has-tx/current-era", [acquire, (message([7, [era, none]]), True)]
+    if version is None:
+        yield "has-tx/next-era", [acquire, (message([7, [era + 1, none]]), True)]
     yield "release-acquire", [acquire, (message([3]), False), acquire, (message([9]), True)]
-    yield "sizes-before-acquire", [(message([9]), True)]
+    if version is None:
+        yield "sizes-before-acquire", [(message([9]), True)]
+
+
+def without_capacity(part):
+    """A monitor reply with its mempool capacity blanked."""
+    item = n2c.decode(part)
+    if item[0] == 10:  # MsgReplyGetSizes [capacity, size, number of transactions]
+        item[1][0] = None
+    elif item[0] == 12:  # MsgReplyGetMeasures number {name: [size, capacity]}
+        item[2]["transaction_bytes"][1] = None
+    return item
+
+
+def capacity_only(answers):
+    """Whether only the mempool capacity differs from stock and Marrow reports Dingo's: both
+    launch from Dingo's configuration, the stock node takes it from the ledger."""
+    if set(answers) != set(NODES) or any(a.status != "ok" or not a.complete
+                                         for a in answers.values()):
+        return False
+    stock, dingo, marrow = ([n2c.decode(part) for part in answers[node].parts] for node in NODES)
+    blank = [[without_capacity(part) for part in answers[node].parts] for node in NODES]
+    return dingo == marrow and stock != marrow and blank[0] == blank[2]
 
 
 def transaction(era, network_id, ttl, inputs=1):
@@ -550,13 +651,19 @@ def decoded_monitor(answer):
     return [render(tree(part), 160) for part in answer.parts]
 
 
-def mempool(sockets, magic, accepted, results, era, network_id, tip):
+def mempool(sockets, magic, accepted, results, era, network_id, tip, read_only=False):
+    """Adds the monitor and, in full mode, submission and restart rows; returns the mempool
+    capacity in bytes that each node reports."""
+    capacity = {}
     for version in sorted(set().union(*map(set, accepted.values()))):
         offered = [node for node in NODES if version in accepted[node]]
-        for name, messages in monitor_probes(era):
+        for name, messages in monitor_probes(era, version if read_only else None):
             answers = each(offered, lambda node: session(sockets[node], magic, version,
                                                          wire.TX_MONITOR, messages))
             results.add("monitor", name, version, answers, decoded_monitor)
+            if name == "sizes":
+                capacity.update({node: n2c.decode(a.parts[-1])[1][0]
+                                 for node, a in answers.items() if a and a.status == "ok"})
 
         def awaiting(node):  # MsgAwaitAcquire
             answer = session(sockets[node], magic, version, wire.TX_MONITOR,
@@ -565,8 +672,11 @@ def mempool(sockets, magic, accepted, results, era, network_id, tip):
                 return Answer("waits", answer.parts)  # as an empty, unchanged mempool does
             return answer
 
-        results.add("monitor", "await-unchanged", version, each(offered, awaiting),
-                    decoded_monitor)
+        if not read_only or version >= 12:
+            results.add("monitor", "await-unchanged", version, each(offered, awaiting),
+                        decoded_monitor)
+        if read_only:
+            continue
         for name, messages in submission_probes(era, network_id, tip):
             answers = each(offered, lambda node: session(sockets[node], magic, version,
                                                          wire.TX_SUBMISSION, messages))
@@ -575,6 +685,7 @@ def mempool(sockets, magic, accepted, results, era, network_id, tip):
             answers = each(offered, lambda node: session(sockets[node], magic, version,
                                                          protocol, messages))
             results.add("restart", name, version, answers)
+    return capacity
 
 
 def restart_probes(era, network_id, tip):
@@ -591,8 +702,9 @@ def restart_probes(era, network_id, tip):
 
 # ChainSync.
 
-def chain_probes(points, era_starts):
-    """(name, the points of MsgFindIntersect, the number of MsgRequestNext)."""
+def chain_probes(points, era_starts, read_only=False):
+    """(name, the points of MsgFindIntersect, the number of MsgRequestNext); read-only without
+    points that are not on the chain."""
     def at(index):
         return [points[index][0], points[index][1]]
 
@@ -600,8 +712,9 @@ def chain_probes(points, era_starts):
     yield "origin", [[]], 3
     yield "tip", [at(-1)], 2
     yield "tip-minus-3", [at(-4)], 4
-    yield "not-on-chain", [unknown], 0
-    yield "not-on-chain-then-tip-minus-100", [unknown, at(-101)], 2
+    if not read_only:
+        yield "not-on-chain", [unknown], 0
+        yield "not-on-chain-then-tip-minus-100", [unknown, at(-101)], 2
     for name, slot, header_hash in era_starts:
         index = points.index((slot, header_hash))
         if index:  # across the boundary into this era
@@ -619,10 +732,10 @@ def decoded_chain(answer):
     return found
 
 
-def chain_sync(sockets, magic, accepted, results, points, era_starts):
+def chain_sync(sockets, magic, accepted, results, points, era_starts, read_only=False):
     for version in sorted(set().union(*map(set, accepted.values()))):
         offered = [node for node in NODES if version in accepted[node]]
-        for name, intersect, count in chain_probes(points, era_starts):
+        for name, intersect, count in chain_probes(points, era_starts, read_only):
             messages = [(message([4, intersect]), True)]
             messages += [(message([0]), "until-await")] * count
             answers = each(offered, lambda node: session(sockets[node], magic, version,
@@ -641,7 +754,7 @@ def prefix(immutable, chunks):
     return points, starts
 
 
-def wire_probes(sockets, facts):
+def wire_probes(sockets, facts, read_only=False):
     """(the result rows, the accepted versions of each node, the era at the tip)."""
     immutable = Path(os.environ["REFERENCE_IMMUTABLE"])
     magic, chunks = facts["magic"], facts["chunks"]
@@ -652,13 +765,17 @@ def wire_probes(sockets, facts):
     if len(points) > 100:
         older.append(("tip-minus-100", list(points[-101])))
     results = Results()
-    accepted = handshakes(sockets, magic, results)
+    versions = read_only_versions(os.environ["REFERENCE_NODE_RELEASE"]) if read_only else None
+    accepted = handshakes(sockets, magic, results, versions)
+    results.stock_versions = accepted["stock"]
     facts["versions"] = {node: matrix.ranges(accepted[node]) for node in NODES}
     previous = matrix.previous_point(os.environ)
-    era = state_queries(sockets, magic, accepted, facts, results, point, previous, older)
+    era = state_queries(sockets, magic, accepted, facts, results, point, previous, older,
+                        read_only)
     network_id = 1 if facts["network_id"] == "Mainnet" else 0
-    mempool(sockets, magic, accepted, results, era, network_id, point[0])
-    chain_sync(sockets, magic, accepted, results, points, starts)
+    facts["mempool_capacity"] = mempool(sockets, magic, accepted, results, era, network_id,
+                                        point[0], read_only)
+    chain_sync(sockets, magic, accepted, results, points, starts, read_only)
     facts["working"] = results.working(accepted)
     return results.list(), accepted, era
 
@@ -674,11 +791,12 @@ def report(rows):
                                               in sorted(classes.items())))
     by_probe = {}
     for row in rows:
-        if row["class"] not in ("same", "all-refuse", "dingo-only-version"):
-            key = row["group"], row["name"], row["class"]
+        if row["class"] not in (*ALIKE, "dingo-only-version"):
+            key = row["group"], row["name"], row["class"], ", ".join(row.get("why", ()))
             by_probe.setdefault(key, []).append(row.get("versions", ""))
-    for (group, name, kind), versions in by_probe.items():
-        lines.append(f"  {group}/{name} [{','.join(filter(None, versions))}]: {kind}")
+    for (group, name, kind, why), versions in by_probe.items():
+        lines.append(f"  {group}/{name} [{','.join(filter(None, versions))}]: {kind}"
+                     + (f" ({why})" if why else ""))
     return lines
 
 
@@ -686,8 +804,11 @@ def report(rows):
 CAVEATS = [
     "The stock node holds the whole prefix as immutable, so it acquires only the tip. A running "
     "node keeps the last k blocks volatile, as Dingo and Marrow do here.",
-    "Submitted transactions spend outputs that do not exist: no transaction is ever accepted.",
 ]
+SUBMITTED = ("Submitted transactions spend outputs that do not exist: no transaction is ever "
+             "accepted.")
+READ_ONLY = ("Read-only: the versions of the stock release and 23; no submission, evaluation, "
+             "restart, unknown or old point, or request for another era.")
 
 
 def layout(document):
@@ -705,14 +826,15 @@ def run(args, facts, sockets, clis, check):
     profile = next(p for p in json.loads(reference.MANIFEST.read_bytes())["profiles"]
                    if p["name"] == facts["network"])
     facts["network_id"] = profile["network_id"]
-    rows, accepted, era = wire_probes(sockets, facts)
+    rows, accepted, era = wire_probes(sockets, facts, args.read_only)
     check()
     document = {"schema": "marrow-dingowire/1",
-                "captured": datetime.now(timezone.utc).strftime("%Y-%m-%d"), **facts,
-                "caveats": CAVEATS, "wire": rows}
+                "captured": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                "mode": "read-only" if args.read_only else "full", **facts,
+                "caveats": CAVEATS + [READ_ONLY if args.read_only else SUBMITTED], "wire": rows}
     if not args.no_clients:
         import clients
-        document.update(clients.run(facts, sockets, clis, era))
+        document.update(clients.run(facts, sockets, clis, era, args.read_only))
         check()
     lines = report(rows)
     if "clients" in document:
@@ -721,6 +843,5 @@ def run(args, facts, sockets, clis, check):
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(layout(document))
-    alike = ("same", "all-refuse")
     every = rows + document.get("clients", [])
-    return 0 if every and all(row["class"] in alike for row in every) else 1
+    return 0 if every and all(row["class"] in ALIKE for row in every) else 1

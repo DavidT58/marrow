@@ -22,6 +22,9 @@ skipped and listed.
 DIR gets samples.jsonl (written after each answer), cases.json and run.json (skipped and failed
 requests). Exit status: 0 every request got an answer, 1 some failed, 2 usage or input error.
 Judge with: contracts.py check DIR/samples.jsonl --cases DIR/cases.json
+
+A lab scenario that talks to the server itself records its exchanges with `Observations`, which
+sends nothing. The saved folder has no cases; coverage.py grades it like a run of this driver.
 """
 import argparse
 import base64
@@ -319,6 +322,7 @@ def refusal(ogmios, blockfrost, api, step):
 
 class Run:
     def __init__(self, folder):
+        self.folder = folder
         self.samples = open(folder / "samples.jsonl", "x")
         self.count, self.skipped, self.failed = 0, [], []
 
@@ -332,6 +336,40 @@ class Run:
 
     def fail(self, plan_id, reason):
         self.failed.append({"id": plan_id, "reason": reason})
+
+    def close(self):
+        self.samples.close()
+        contracts.emit({"schema": RUN_SCHEMA, "samples": self.count, "skipped": self.skipped,
+                        "failed": self.failed}, self.folder / "run.json")
+
+
+class Observations:
+    """The exchanges that a lab scenario saw, each distinct one once, errors included. A record
+    is a sample of `contracts.py check`; other fields are kept too, but never request headers."""
+
+    def __init__(self):
+        self.lines = {}  # the JSON of each record when it was recorded, in first-seen order
+
+    def record(self, record):
+        if "headers" in record:
+            raise contracts.Failure("an observation has no headers: they can hold keys")
+        self.lines[json.dumps(record, sort_keys=True)] = None
+
+    def save(self, folder):
+        """Write the observations as a capture folder; never over one, never an empty one."""
+        if not self.lines:
+            raise contracts.Failure("no observation to save")
+        sources = contracts.load_pins()["sources"]
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in ("samples.jsonl", "cases.json", "run.json"):
+            if (folder / name).exists():
+                raise FileExistsError(f"{folder / name} exists")
+        run = Run(folder)
+        for line in self.lines:
+            run.sample(json.loads(line))
+        contracts.emit({"schema": contracts.CASES_SCHEMA, "sources": sources, "cases": [],
+                        "unfilled": {}}, folder / "cases.json")
+        run.close()
 
 
 def capture(run, ogmios, blockfrost, ports, plan, limit, seconds):
@@ -451,9 +489,7 @@ def main(argv=None):
             capture(run, ogmios, blockfrost, ports, (plan_id, transport, steps, is_case),
                     args.max_mib << 20, args.timeout)
     finally:
-        run.samples.close()
-        contracts.emit({"schema": RUN_SCHEMA, "samples": run.count, "skipped": run.skipped,
-                        "failed": run.failed}, folder / "run.json")
+        run.close()
         print(f"sample: {run.count} samples, {len(run.skipped)} skipped, "
               f"{len(run.failed)} failed, in {folder}", file=sys.stderr)
     return 1 if run.failed else 0

@@ -1,6 +1,7 @@
 """Each candidate's configuration and command line, its process in its own cgroup scope and
 CPU set, and the resources it used."""
 
+import hashlib
 import json
 import os
 import re
@@ -44,6 +45,18 @@ os.write(pipe, str(time.monotonic_ns()).encode())
 os.close(pipe)
 os.execve(sys.argv[5], sys.argv[5:], env)
 """
+
+
+def machine():
+    """Distinguish reboots from two machines without storing either raw identifier."""
+    def tag(domain, path):
+        value = Path(path).read_bytes().strip()
+        if not value:
+            raise OSError(f"no identity in {path}")
+        return hashlib.sha256(domain + value).hexdigest()
+
+    return {"id": tag(b"marrow-host:", "/etc/machine-id"),
+            "boot_id": tag(b"marrow-boot:", "/proc/sys/kernel/random/boot_id")}
 
 
 def lone_peer(text):

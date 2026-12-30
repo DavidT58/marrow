@@ -197,7 +197,7 @@ def host():
                 Path("/proc/cpuinfo").read_text().splitlines()
                 if line.startswith("model name")), platform.machine())
     memory = int(nodes.fields("/proc/meminfo")["MemTotal"]) * 1024
-    return {"kernel": platform.release(), "cpu": cpu, "cpus": os.cpu_count(),
+    return {**nodes.machine(), "kernel": platform.release(), "cpu": cpu, "cpus": os.cpu_count(),
             "memory_bytes": memory}
 
 
@@ -237,6 +237,11 @@ def prepare(args):
             text=True, timeout=60, check=True, env={"PATH": os.defpath, **env})
         specs[kind] = {"binary": str(binary), "sha256": reference.sha256(binary),
                        "version": version.stdout.strip(), "env": env}
+        if kind == "marrow":
+            libraries = binary.parent.parent / "lib"
+            specs[kind]["libraries"] = {
+                path.name: reference.sha256(path) for path in sorted(libraries.glob("*")) if path.is_file()
+            }
     if files is None:
         _, files, _ = reference.inputs(root, manifest, "cardano-node", profile, args.source,
                                        served, profile_release=True, tools_only=True)

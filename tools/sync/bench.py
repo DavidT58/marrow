@@ -92,6 +92,7 @@ import report  # noqa: E402
 
 SOURCE_PORT, NODE_PORT = 24600, 24700
 POLL = 0.1  # seconds between checks of a candidate
+PROGRESS_SECONDS = 300
 SETTLE = 60  # seconds that a restarted node may stand below the tip without progress
 QUERY_WINDOW = 30  # seconds after the tip for the node to serve and answer it
 # Chunks past the end block in a GenesisMode lab: 151,200 slots, more than the header
@@ -425,7 +426,11 @@ class Lab:
 
     def reached(self, point, block):
         """Whether a node's tip is at the end block, or past it behind a longer source."""
-        return point == self.tip or (self.headroom and block >= self.end["block"])
+        if point is None:
+            return False
+        if block == self.end["block"]:
+            return point == self.tip
+        return self.headroom and block > self.end["block"] and point[0] > self.end["slot"]
 
     def start(self, argv, env, run, sequence, phase):
         name = f"marrow-sync-{os.getpid()}-{sequence}-{phase}"
@@ -450,33 +455,41 @@ def sync(lab, process, run, record):
     watcher = probe.Watcher(run / "node.socket", lab.magic, lab.version)
     samples, step = [], 1.0
     last, changed, longest = 0, 0.0, 0.0
+    reported, previous = 0.0, 0
 
     def at_tip():
-        nonlocal last, changed, longest, step
+        nonlocal last, changed, longest, step, reported, previous
         sample = watcher.sample()
         now = process.elapsed()
         if sample:
             times.setdefault("n2c_s", now)
             point, block = sample
+            reached = lab.reached(point, block)
             if block > last:
                 longest = max(longest, now - changed)
                 last, changed = block, now
-            if not samples or now - samples[-1][0] >= step:
+            if reached or not samples or now - samples[-1][0] >= step:
                 samples.append([now, point[0] if point else None, block])
                 if len(samples) > 1000:  # keep the report small on long syncs
                     del samples[1::2]
                     step *= 2
-            if lab.reached(point, block):
+            if reached:
                 return now
+            if now - reported >= PROGRESS_SECONDS:
+                rate = (block - previous) / (now - reported)
+                say(f"{record['node']} after {now:.0f} s: block {block} of {lab.end['block']}, "
+                    f"{rate:.1f} blocks/s since the last sample, {now - changed:.1f} s since progress")
+                reported, previous = now, block
         if now - changed > lab.plan["stall"]:
-            raise reference.Failure(f"stalled at block {last} of {lab.blocks}")
+            raise reference.Failure(f"stalled at block {last} of {lab.end['block']}")
         return None
 
     try:
         times["tip_s"] = until(lab, process, at_tip, "synced tip")
     finally:
         watcher.close()
-        record["progress"], record["longest_stall_s"] = samples, round(longest, 3)
+        record["progress"] = samples
+        record["longest_stall_s"] = round(max(longest, process.elapsed() - changed), 3)
 
     def fetched():
         try:
@@ -606,10 +619,12 @@ def run_once(lab, node, sequence):
         processes.append(process)
         sync(lab, process, run, record)
         record["resources"] = stop_and_measure(lab, process, run, before)
+        say(f"{node} reached a readable and fetchable tip in {record['times']['ready_s']:.2f} s; restarting")
         argv, env = nodes.configure(run, plan, node, None)
         process = lab.start(argv, env, run, sequence, "recovery")
         processes.append(process)
         record["times"]["recovered_s"] = recover(lab, process, run)
+        say(f"{node} recovered in {record['times']['recovered_s']:.2f} s; checking state and block samples")
         verify(lab, node, run, record)
         process.check()
         record["stop"] = dict(zip(("status", "seconds"), process.stop()))

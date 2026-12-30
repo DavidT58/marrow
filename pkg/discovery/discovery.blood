@@ -13,9 +13,9 @@
 /// A duplex incoming connection takes the place of a dial when `peers` connects its exact address,
 /// so a local root behind a firewall connects only this way. Nothing goes out on it before that.
 /// Its id has [[INCOMING]]; [[send]], [[admits]] and [[drop_conn]] take it and uplink ids alike.
-/// The peer uses it too, so it stays open when the peer goes cold: it gets MsgDone of KeepAlive and
-/// PeerSharing once no reply is due, and closes after 97 s without input. An uplink connection of
-/// a cold peer closes.
+/// A cold peer keeps an incoming connection, or a dial on which the peer started protocols of
+/// its own. It gets MsgDone of KeepAlive and PeerSharing once no reply is due. The connection can
+/// be used again, and closes after 97 s without input.
 namespace discovery
 
 /// The flag in the id of a connection of the hub, whose ids would else collide with those of the
@@ -72,7 +72,7 @@ priv enum Close {
     No
     /// The peer goes cold.
     Drop
-    /// The peer goes cold, and its incoming connection stays for the peer's own use.
+    /// The peer goes cold, and the connection stays for the peer's own use.
     Release
 }
 
@@ -105,11 +105,11 @@ priv struct Ping {
     late: bool = false
 }
 
-/// An incoming connection that the manager gave up and keeps for the peer.
+/// A connection that the manager gave up and keeps for the peer.
 @derive(Copy)
 priv struct Released {
     id: u64
-    /// The hub's read time of its latest SDU, and since when it is the latest one.
+    /// The latest SDU's read time, and since when it is the latest one.
     segment: u64
     since: u64
 }
@@ -129,7 +129,7 @@ pub struct Manager {
     priv links: Vec<Link> = []
     /// The duplex incoming connections that are open, whether a link uses them or not.
     priv inbound: Vec<uplink.Session> = []
-    /// Those of them that the manager gave up.
+    /// Duplex connections with no local initiator, including dials that still serve the peer.
     priv released: Vec<Released> = []
     priv events: Vec<Event> = []
     /// Connections to close at the next poll, after the caller's turn.
@@ -162,6 +162,11 @@ pub fn Manager.counts(m: Manager) -> peers.Counts { m.peers.counts() }
 /// count it once.
 pub fn Manager.promoted_inbound(m: Manager) -> u64 {
     m.links.count({ l => l.open && l.id & INCOMING != 0 })
+}
+
+/// Dials still serving a peer but no longer in the governor's established set.
+pub fn Manager.released_outbound(m: Manager) -> u64 {
+    m.released.count({ link => link.id & INCOMING == 0 })
 }
 
 pub fn Manager.local_host(m: Manager, host: std.sys.IpAddr) -> bool { m.peers.local_host(host) }
@@ -259,6 +264,7 @@ pub fn Manager.inbound_closed(mut m: Manager, now: u64, id: u64) {
 
 /// A connection of the uplink ended.
 pub fn Manager.closed(mut m: Manager, now: u64, peer: uplink.Peer) {
+    m.released.retain({ r => r.id != peer.id })
     m.ended(now, peer.id)
 }
 
@@ -371,7 +377,7 @@ pub fn Manager.poll(mut m: Manager, mut dns: resolver.Resolver, mut links: uplin
         }
         continue(i + 1)
     }
-    m.expire_released(mut h, now)
+    m.expire_released(mut links, mut h, now)
     if m.dirty || m.timer is .Some(at) && at <= now { m.decide(mut dns, mut links, mut h, now) }
     m.keep_alive(mut links, mut h, now)
     m.dns_at = if m.lookups > 0 { dns.wakeup() } else { .None }
@@ -412,16 +418,37 @@ priv fn Manager.idle(m: Manager, address: std.sys.SocketAddr) -> Option<uplink.S
     .None
 }
 
-/// A new connection to `address` for a link: the idle duplex incoming one unless `initiator_only`,
-/// else a dial. A local root behind a firewall is never dialed. Answers its id, and for an incoming
-/// one its session, which is still to be [[Manager.opened]].
+/// A link can take over a duplex connection of the exact address, unless `initiator_only`.
+/// A firewalled root requires an incoming connection. Pass an existing session to [[Manager.opened]]
+/// just as if the dial had finished.
 priv fn Manager.reach(m: Manager, mut links: uplink.Uplink, address: std.sys.SocketAddr, initiator_only: bool)
     -> Option<(u64, Option<uplink.Session>)>
     needs { std.sys.Net, std.sys.Poll }
 {
     if !initiator_only && m.idle(address) is .Some(session) { return .Some((session.peer.id, .Some(session))) }
     if m.peers.behind_firewall(address) { return .None }
-    let .Ok(.Some(id)) = try links.connect(address, initiator_only) else { return .None }
+    if !initiator_only {
+        for r in m.released {
+            if r.id & INCOMING != 0 { continue }
+            if links.session(r.id) is .Some(s) && s.peer.address == address {
+                if !links.resume_pings(r.id) { return .None }
+                return .Some((r.id, .Some(s)))
+            }
+        }
+    }
+    let .Ok(dial) = try links.connect(address, initiator_only) else { return .None }
+    let .Some(id) = dial else {
+        // At the connection limit, make a slot for the next attempt. A
+        // released connection must not indefinitely displace a wanted peer.
+        let oldest: Option<Released> = .None
+        for r in m.released {
+            if r.id & INCOMING == 0 && (oldest.is_none() || oldest is .Some(prev) && r.since < prev.since) {
+                oldest = .Some(r)
+            }
+        }
+        if oldest is .Some(r) { let _ = links.drop_conn(r.id) }
+        return .None
+    }
     .Some((id, .None))
 }
 
@@ -511,7 +538,9 @@ priv fn Manager.disconnect(
     }
     // A connection that waits for the next poll closes there.
     let waiting = m.links[i].close == .Drop
-    if !waiting && m.links[i].open && !m.links[i].active && m.links[i].id & INCOMING != 0 {
+    let id = m.links[i].id
+    if !waiting && m.links[i].open && !m.links[i].active &&
+        (id & INCOMING != 0 || links.reverse_activity(id).is_some()) {
         // The connection stays for the peer. This side's protocols end first.
         m.links[i].close = .Release
         return m.release(mut links, mut h, i, now)
@@ -544,7 +573,7 @@ priv fn Manager.end_client(mut m: Manager, mut links: uplink.Uplink, mut h: hub.
     if id & INCOMING != 0 && m.links[i].ping.state == .Idle {
         let e = cbor.Encoder.new()
         exchange.KeepAlive.Request.Done.put(mut e)
-        if (try send(mut links, mut h, id, uplink.KEEP_ALIVE, e.view_of())) is .Err(_) {
+        if !((try send(mut links, mut h, id, uplink.KEEP_ALIVE, e.view_of())) is .Ok(true)) {
             let _ = drop_conn(mut links, mut h, id)
             return false
         }
@@ -553,7 +582,7 @@ priv fn Manager.end_client(mut m: Manager, mut links: uplink.Uplink, mut h: hub.
     if m.links[i].open && m.links[i].sharing && m.links[i].asked is .None {
         let state: sharing.State = .Idle
         if (try sharing.send(mut state, .Done)) is .Ok(done)
-            && (try send(mut links, mut h, id, uplink.PEER_SHARING, done.view_of())) is .Err(_)
+            && !((try send(mut links, mut h, id, uplink.PEER_SHARING, done.view_of())) is .Ok(true))
         {
             let _ = drop_conn(mut links, mut h, id)
             return false
@@ -562,7 +591,7 @@ priv fn Manager.end_client(mut m: Manager, mut links: uplink.Uplink, mut h: hub.
     true
 }
 
-/// Ends this side's part on the hub connection of link `i`, whose peer goes cold, and keeps the
+/// Ends this side's part on the connection of link `i`, whose peer goes cold, and keeps the
 /// connection, once nothing is due: no hot protocol and no reply to this side. A KeepAlive server
 /// would end a connection that stays silent without MsgDone, so it waits until that goes out.
 /// `true` when it did.
@@ -574,28 +603,50 @@ priv fn Manager.release(mut m: Manager, mut links: uplink.Uplink, mut h: hub.Hub
     if link.quiesce_by is .Some(_) || link.asked is .Some(_) || link.ping.state != .Idle || !admits(links, h, id) {
         return false
     }
+    let segment: u64 = 0
+    if id & INCOMING != 0 {
+        segment = h.last_segment_ns(id ^ INCOMING)
+    } else {
+        let .Some(activity) = links.reverse_activity(id) else { return false }
+        segment = activity.0
+        match try links.end_pings(id) {
+            .Ok(true) => {},
+            .Ok(false) => return false,
+            .Err(_) => { let _ = links.drop_conn(id); return false },
+        }
+    }
     if !m.end_client(mut links, mut h, i) { return false }
     m.cooled(i)
     let _ = m.links.try_remove(i)
-    m.released.push(Released { id, segment: h.last_segment_ns(id ^ INCOMING), since: now })
+    m.released.push(Released { id, segment, since: now })
     m.peers.handle(now, .Closed { address: link.address })
     true
 }
 
 /// Closes the released connections that the peer does not use any more.
-priv fn Manager.expire_released(mut m: Manager, mut h: hub.Hub, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Manager.expire_released(mut m: Manager, mut links: uplink.Uplink, mut h: hub.Hub, now: u64)
+    needs { std.sys.Net, std.sys.Poll } {
     loop (i: u64 = 0) {
         if i >= m.released.len() { break }
         let r = m.released[i]
-        let conn = r.id ^ INCOMING
-        let segment = h.last_segment_ns(conn)
+        let (segment, pending) = if r.id & INCOMING != 0 {
+            (h.last_segment_ns(r.id ^ INCOMING), h.pending(r.id ^ INCOMING) != 0)
+        } else {
+            // A closing link will deliver its final notification on the next turn.
+            let .Some(activity) = links.reverse_activity(r.id) else { continue(i + 1) }
+            activity
+        }
         // While output waits, the input of the peer can wait unread.
-        if segment != r.segment || h.pending(conn) != 0 {
+        if segment != r.segment || pending {
             m.released[i] = Released { id: r.id, segment, since: now }
         } else if now >= r.since + RELEASED_IDLE_MS {
-            let _ = h.finish(conn)
-            // It is no candidate any more; the hub reports the close later.
-            m.inbound_closed(now, r.id)
+            if r.id & INCOMING != 0 {
+                let _ = h.finish(r.id ^ INCOMING)
+                m.inbound_closed(now, r.id)
+            } else {
+                if (try links.finish(r.id)) is .Err(_) { let _ = links.drop_conn(r.id) }
+                let _ = m.released.try_remove(i)
+            }
             continue(i)
         }
         continue(i + 1)

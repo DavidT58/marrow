@@ -221,19 +221,26 @@ class Lab:
             assert len(only) == len(offers), f'the target offered duplex in versions {sorted(set(offers) - set(only))}'
         common = sorted(version for version in offers if version in (14, 15))
         assert common, f'the target offered neither version 14 nor 15: {sorted(offers)}'
-        # The stock node gets a normal client: initiator only, no peer sharing.
-        self.stock = Stream('the stock node', socket.create_connection(('127.0.0.1', self.upstream), self.timeout))
-        self.stock.sock.sendall(frame(0, 0, [0, {v: [self.magic, True, 0, False] for v in common}]))
-        answer, _ = self.stock.handshake(1)
-        assert answer[0] == 1, f'the stock node refused the handshake: {answer}'
-        self.version = answer[1]
+        self.version = self.dial_stock(common)
         sharing = offers[self.version][2]
         if self.duplex:
             assert sharing == int(self.sharing), f'PeerSharing flag {sharing}, configured {self.sharing}'
         self.shared = self.duplex and sharing == 1
         self.to_target(1, 0, [1, self.version, [self.magic, not self.duplex, sharing, False]])
         self.select.register(self.target.sock, selectors.EVENT_READ, self.from_target)
+
+    def dial_stock(self, versions):
+        """The connection to the stock node, a normal client: initiator only, no peer sharing.
+        Returns the version that they agree."""
+        self.stock = Stream('the stock node', socket.create_connection(('127.0.0.1', self.upstream), self.timeout))
+        self.stock.sock.sendall(frame(0, 0, [0, {v: [self.magic, True, 0, False] for v in versions}]))
+        answer, _ = self.stock.handshake(1)
+        assert answer[0] == 1, f'the stock node refused the handshake: {answer}'
         self.select.register(self.stock.sock, selectors.EVENT_READ, self.from_stock)
+        return answer[1]
+
+    def to_stock(self, sdu):
+        self.stock.sock.sendall(sdu)
 
     def from_target(self):
         for mode, protocol, sdu in self.target.read():
@@ -254,7 +261,7 @@ class Lab:
                     # The stock node agreed no sharing with us: the lab peer answers.
                     self.to_target(1, PEER_SHARING, [1, []])
             if protocol != PEER_SHARING:
-                self.stock.sock.sendall(sdu)
+                self.to_stock(sdu)
 
     def from_stock(self):
         for mode, protocol, sdu in self.stock.read():
@@ -263,12 +270,15 @@ class Lab:
                 for message in self.stock.messages(mode, protocol, sdu):
                     if message[0] == 1 and message[1] in self.pings:
                         self.answered.append(self.pings[message[1]])
-            waits = protocol == BLOCK_FETCH or (protocol == CHAIN_SYNC and self.hold_headers is not None
-                                               and self.headers >= self.hold_headers)
-            if self.held is not None and waits:
+            if self.held is not None and self.waits(protocol):
                 self.held.append((protocol, sdu))
             else:
                 self.deliver(protocol, sdu)
+
+    def waits(self, protocol):
+        """Whether stock replies of `protocol` wait until release()."""
+        return protocol == BLOCK_FETCH or (protocol == CHAIN_SYNC and self.hold_headers is not None
+                                           and self.headers >= self.hold_headers)
 
     def deliver(self, protocol, sdu):
         if protocol != CHAIN_SYNC or not self.drop_await:
@@ -333,10 +343,29 @@ def address(entry):
             and 0 < entry[-1] < 1 << 16)
 
 
-def set_hot(topology, roots, hot):
-    """Write `roots` with `hot` as the hot valency of the lab peer."""
-    roots['localRoots'][0]['hotValency'] = hot
+def set_valency(topology, roots, hot, warm=1):
+    """Write `roots` with these valencies of the lab peer."""
+    roots['localRoots'][0].update(hotValency=hot, warmValency=warm)
     topology.write_text(json.dumps(roots))
+
+
+def demote(lab, process, topology, roots, ended, done_timeout, warm=1):
+    """The lab peer's hot valency goes to 0, and its warm valency to `warm`, while stock replies
+    wait here; they go on HOLD seconds after the SIGHUP. Waits for MsgDone of the `ended`
+    protocols of the target. Returns the replies that were due, the requests of the target until
+    their replies went on, and the seconds from then."""
+    due = lab.sessions.due
+    lab.pump(lambda: lab.headers >= HEADERS and due[CHAIN_SYNC] and due[BLOCK_FETCH],
+             'forward ChainSync and BlockFetch requests without their replies', process)
+    set_valency(topology, roots, 0, warm)
+    process.send_signal(signal.SIGHUP)
+    lab.quiet(HOLD, process)
+    waiting, sent = collections.Counter(due), collections.Counter(lab.requests)
+    lab.release()
+    started = time.monotonic()
+    lab.pump(lambda: lab.sessions.ended >= ended, f'MsgDone of {", ".join(NAMES[p] for p in sorted(ended))}',
+             process, done_timeout)
+    return waiting, sent, time.monotonic() - started
 
 
 def demote_and_promote(lab, process, topology, roots, done_timeout, stays_warm):
@@ -344,19 +373,9 @@ def demote_and_promote(lab, process, topology, roots, done_timeout, stays_warm):
     protocols only with their replies, keeps the connection with KeepAlive and the reverse
     direction and, with hot valency 1 again, starts its hot protocols anew on it. `stays_warm`:
     no other peers target makes the demoted root hot again before that."""
-    due = lab.sessions.due
-    lab.pump(lambda: lab.headers >= HEADERS and due[CHAIN_SYNC] and due[BLOCK_FETCH],
-             'forward ChainSync and BlockFetch requests without their replies', process)
-    set_hot(topology, roots, 0)
-    process.send_signal(signal.SIGHUP)
-    lab.quiet(HOLD, process)
+    due, sent, drained = demote(lab, process, topology, roots, set(DONE), done_timeout)
     ranges, requests = due[BLOCK_FETCH], due[CHAIN_SYNC]
-    intersects, inits = lab.requests[CHAIN_SYNC, 4], lab.requests[TX_SUBMISSION, 6]
-    lab.release()
-    started = time.monotonic()
-    lab.pump(lambda: lab.sessions.ended == set(DONE), 'MsgDone of ChainSync, BlockFetch and TxSubmission2',
-             process, done_timeout)
-    drained = time.monotonic() - started
+    intersects, inits = sent[CHAIN_SYNC, 4], sent[TX_SUBMISSION, 6]
 
     hot = lambda: sorted((key, count) for key, count in lab.requests.items() if key[0] in DONE)
     before, pings = hot(), len(lab.answered)
@@ -371,13 +390,23 @@ def demote_and_promote(lab, process, topology, roots, done_timeout, stays_warm):
         assert hot() == before, 'the target started a hot protocol of the demoted peer again'
         assert len(lab.answered) > pings, 'the target stopped its KeepAlive to the demoted peer'
 
-    set_hot(topology, roots, 1)
+    set_valency(topology, roots, 1)
     process.send_signal(signal.SIGHUP)
     lab.pump(lambda: lab.requests[CHAIN_SYNC, 4] > intersects and lab.requests[TX_SUBMISSION, 6] > inits,
              'new ChainSync and TxSubmission2 sessions on the same connection', process)
     print(f'demoted with {ranges} BlockFetch ranges and {requests} ChainSync requests due, ended the hot '
           f'protocols {drained:.2f} s after their replies, kept the connection with KeepAlive'
           f'{" and the reverse direction" if lab.duplex else ""}, and started them anew on it', flush=True)
+
+
+def fetch(lab, process, part):
+    """A reverse BlockFetch of `part` of the stock chain: the target sends the stock bytes."""
+    lab.ask(BLOCK_FETCH, [0, list(part[0][0]), list(part[-1][0])])
+    assert (message := lab.reply(BLOCK_FETCH, process)) == [2], message  # MsgStartBatch
+    for (slot, _), block in part:
+        assert lab.reply(BLOCK_FETCH, process) == [4, ('tag', 24, block)], \
+            f'reverse BlockFetch differs at slot {slot}'
+    assert (message := lab.reply(BLOCK_FETCH, process)) == [5], message  # MsgBatchDone
 
 
 def reverse_direction(lab, process, chain, info, tx_timeout, demote):
@@ -412,12 +441,7 @@ def reverse_direction(lab, process, chain, info, tx_timeout, demote):
     assert message[2] == [[tip['slot'], bytes.fromhex(tip['hash'])], tip['block']], message[2]
 
     for part in (chain[:SAMPLE], chain[-SAMPLE:]):
-        lab.ask(BLOCK_FETCH, [0, list(part[0][0]), list(part[-1][0])])
-        assert (message := lab.reply(BLOCK_FETCH, process)) == [2], message  # MsgStartBatch
-        for (slot, _), block in part:
-            assert lab.reply(BLOCK_FETCH, process) == [4, ('tag', 24, block)], \
-                f'reverse BlockFetch differs at slot {slot}'
-        assert (message := lab.reply(BLOCK_FETCH, process)) == [5], message  # MsgBatchDone
+        fetch(lab, process, part)
 
     shared = None
     if lab.shared:

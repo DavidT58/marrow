@@ -150,15 +150,19 @@ test "echoes split and coalesced frames on TCP and Unix and gives back every des
         let unix = dial_unix(path)?
         defer std.sys.Net.close_quiet(move unix)
 
-        // One frame in three pieces, each read by the reactor before the next one is sent.
+        // One frame in three pieces, each read by the reactor before the next one is sent. A half
+        // read counts as soon as it is read, and nothing goes back before the frame is whole.
         let whole = frame(300, 1)
         for from_to in [(0u64, 1u64), (1u64, 9u64), (9u64, whole.len())] {
             let seen: u64 = r.stats.split_frames
             std.sys.Net.send(tcp, whole.view_of()[from_to.0..from_to.1])?
             let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
-            while from_to.1 < whole.len() && r.stats.split_frames == seen {
+            while from_to.1 < whole.len() && (r.stats.split_frames == seen || r.stats().received_bytes < from_to.1) {
                 assert std.perf.now_ns() < deadline
                 echo_turn(mut r, mut events)?
+            }
+            if from_to.1 < whole.len() {
+                assert r.stats().received_bytes == from_to.1 && r.stats().sent_bytes == 0
             }
         }
         let got: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -169,6 +173,7 @@ test "echoes split and coalesced frames on TCP and Unix and gives back every des
             let _ = pull(tcp, mut got)?
         }
         assert got.view_of().eq(whole.view_of())
+        assert r.stats().received_bytes == whole.len() && r.stats().sent_bytes == whole.len()
 
         // Many frames in one write, on both socket kinds.
         let batch: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -180,8 +185,12 @@ test "echoes split and coalesced frames on TCP and Unix and gives back every des
         std.sys.Net.shutdown_write(tcp)?
         std.sys.Net.shutdown_write(unix)?
         until_closed(mut r, .Eof, 2, mut events)?
+        // Closed connections stay in the totals, and the drain reports them.
+        let total: u64 = whole.len() + 2 * batch.len()
+        assert r.stats().received_bytes == total && r.stats().sent_bytes == total
         let drain: Drain = r.shutdown(1_000_000_000, mut events)
         assert drain.drained == 0 && drain.forced == 0
+        assert drain.stats.received_bytes == total && drain.stats.sent_bytes == total
         // Both clients are still open.
         assert (open_fds() ?? 0) == before + 2
     }
@@ -217,7 +226,12 @@ test "a peer that does not read is paused, another goes on, shutdown forces it a
         let ids: Vec<u64> = accepted(events)
         assert ids.len() == 2
         assert r.stats.pauses > 0
-        echoed(mut r, fast, frame(100, 3), mut events)?
+        let hello = frame(100, 3)
+        echoed(mut r, fast, hello, mut events)?
+        // Part of the slow peer's echo waits, so less went out than came in.
+        let paused: Stats = r.stats()
+        let waiting: u64 = r.pending(ids[0])
+        assert waiting > 0 && paused.sent_bytes < paused.received_bytes
 
         events.clear()
         let drain: Drain = r.shutdown(200_000_000, mut events)
@@ -225,6 +239,12 @@ test "a peer that does not read is paused, another goes on, shutdown forces it a
         assert drain.elapsed_ns >= 200_000_000 && drain.elapsed_ns < 1_000_000_000
         assert drain.stats.peak_in <= 131_072
         assert drain.stats.peak_out <= 32_768 + HEADER + 60_000
+        // The drain reads nothing and leaves output behind. Sent is what the peers can read.
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        while (pull(slow, mut got) ?? false) {}
+        assert drain.stats.received_bytes == paused.received_bytes
+        assert drain.stats.sent_bytes == got.len() + hello.len()
+        assert drain.stats.sent_bytes < paused.sent_bytes + waiting
         for e in events {
             if e is .Closed { conn, why } {
                 assert why == if conn == ids[0] { .Deadline } else { .Shutdown }
@@ -314,6 +334,9 @@ test "an adopted outbound connection sends, receives and drops" {
         assert client.drop_conn(id, mut events)
         assert !client.send(id, message.view_of())?
         until_closed(mut server, .Eof, 1, mut events)?
+        // Each end counts what it read and what its socket took, also after the close.
+        assert client.stats().sent_bytes == message.len() && client.stats().received_bytes == message.len()
+        assert server.stats().received_bytes == message.len() && server.stats().sent_bytes == message.len()
     }
 }
 
@@ -512,6 +535,10 @@ test "the control queue is bounded and a peer that does not read is dropped, not
         let got: std.bytes.Bytes = std.bytes.Bytes.new()
         while (pull(reader, mut got) ?? false) {}
         assert got.view_of().eq(b"bye")
+        // Dropped and discarded output is not sent: the totals are what the two peers can read.
+        let kept: std.bytes.Bytes = std.bytes.Bytes.new()
+        while (pull(silent, mut kept) ?? false) {}
+        assert drain.stats.sent_bytes == kept.len() + got.len() && drain.stats.received_bytes == 0
     }
 }
 
@@ -600,6 +627,8 @@ test "finish sends what is queued, reads nothing more and closes" {
         let _ = offer(client, frame(4, 2), 0)?
         assert r.finish(ids[0], mut events)
         assert !r.finish(ids[0], mut events) && !r.admits(ids[0])
+        // Queued output is not sent, and input that is never read is not received.
+        assert r.stats().sent_bytes == 0 && r.stats().received_bytes == 0
         assert r.listener(ids[0]) == .Some(0)
         let calls: u64 = 0
         let got: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -610,6 +639,8 @@ test "finish sends what is queued, reads nothing more and closes" {
                 calls += 1
                 .Took(input.len())
             }?
+            // The socket takes the reply in parts: what it did not take still waits.
+            assert r.stats().sent_bytes + r.pending(ids[0]) == reply.len()
             // The unread input makes the close a reset, which arrives after the data.
             open = match (try pull(client, mut got)) {
                 .Ok(more) => more,
@@ -618,6 +649,7 @@ test "finish sends what is queued, reads nothing more and closes" {
         }
         assert calls == 0 && got.view_of().eq(reply.view_of())
         assert closed_with(events, .Dropped) == 2 && r.listener(ids[0]) == .None
+        assert r.stats().short_writes > 0 && r.stats().sent_bytes == reply.len() && r.stats().received_bytes == 0
         let _ = r.shutdown(0, mut events)
     }
 }
@@ -710,6 +742,8 @@ test "adopt takes a socket that is still connecting; a refused connect closes it
             }?
         }
         assert echoed.view_of().eq(b"ping")
+        // Both ends are in this reactor, so each byte counts once in each direction.
+        assert r.stats().sent_bytes == 8 && r.stats().received_bytes == 8
 
         // A port that nobody listens on once the block ends.
         let closed_port: u16 = {
@@ -724,6 +758,8 @@ test "adopt takes a socket that is still connecting; a refused connect closes it
             echo_turn(mut r, mut events)?
         }
         assert r.pending(refused) == 0 && !r.admits(refused)
+        // Output that a failed connection never took is not sent.
+        assert r.stats().sent_bytes == 8
         let _ = r.shutdown(0, mut events)
     }
 }

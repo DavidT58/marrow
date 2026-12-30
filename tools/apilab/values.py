@@ -24,8 +24,8 @@ found. The new folder DIR gets:
     ogmios.manifest.json, blockfrost.manifest.json
                                              the drafts, frozen (paired.py --manifest)
     ogmios-probes.draft.json, ogmios-probes.manifest.json
-                                             queryLedgerState/nonces and liveStakeDistribution,
-                                             outside the load of the drafts above (--probe)
+                                             nonces, liveStakeDistribution and rewardsProvenance,
+                                             separate from the speed tests (--probe)
     expected/*.json                          expected answers of the large reads
     sources.json                             the source of each expected value, and what is left
                                              out and why
@@ -47,6 +47,9 @@ are checked against the set snapshot, the VRF keys against the blocks of the epo
 from the node's chain-dependent state; the lab nonce and lastEpochLastAncestor are also checked
 against the blocks. The three other nonces fold the VRF outputs of whole epochs, which a window of
 blocks cannot rebuild.
+rewardsProvenance uses the go snapshot and the previous parameters. It uses the maximum supply
+of this chain. Ogmios v7.0.0 hard-codes Cardano's supply, which is wrong on Apex. The snapshot
+only has hashes of pool parameters. Omit this check if the current parameters do not match them.
 
 Both steps of one prefix, in one lab:
 
@@ -75,7 +78,7 @@ from decimal import Decimal
 
 sys.dont_write_bytecode = True  # leave the shared worktree unchanged
 TOOLS = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(TOOLS / "state"), str(TOOLS / "reference")]
+sys.path[:0] = [str(TOOLS / "state"), str(TOOLS / "reference"), str(TOOLS.parent)]
 import contracts  # noqa: E402  its fetch and SHA-256 check serve NAME_PINS
 import epoch  # noqa: E402  it imports tools/state/n2c before workload adds tools/clients
 import n2c  # noqa: E402
@@ -83,6 +86,7 @@ import reference  # noqa: E402
 import utxo  # noqa: E402
 import workload  # noqa: E402
 from utxo import Bad  # noqa: E402
+from fixtures.rewards import oracle as rewards  # noqa: E402
 
 SCHEMA = "marrow-api-values/1"
 STATE_FILES = ("point.json", "tip.json", "protocol-parameters.json", "utxo.cbor", "epoch.json",
@@ -1265,14 +1269,91 @@ def stake_probe(draft, facts, blocks, leave):
               {"method": "queryLedgerState/liveStakeDistribution"}, answer, ignore=open_pools)
 
 
+def reward_provenance(document, genesis):
+    """Ogmios Data/Ledger/Rewards.hs, with the supply of the observed network.
+
+    A pool that retired or changed its parameters after the go snapshot can
+    make the per-pool calculation indeterminate. Never use its new margin.
+    """
+    def ratio(value):
+        return f"{value.numerator}/{value.denominator}"
+
+    old = document["parameters"]["previous"]
+    reserves, fees = (document["pots"][key] for key in ("reserves", "feeSnapshot"))
+    blocks = document["blocks"]["previous"]
+    total = genesis["maxLovelaceSupply"] - reserves
+    made = sum(blocks.values())
+    d = Fraction(old.get("d", 0))
+    expected = int((1 - d) * Fraction(str(genesis["activeSlotsCoeff"])) * genesis["epochLength"])
+    efficiency = Fraction(1) if d >= Fraction(4, 5) else Fraction(made, expected)
+    incentives = int(min(1, efficiency) * Fraction(old["rho"]) * reserves)
+    pot = incentives + fees
+    if pot < 0:
+        raise Bad("the reward pot is negative")
+    tax = int(Fraction(old["tau"]) * pot)
+    update = document["rewardUpdate"]
+    if isinstance(update, dict) and (update["treasury"], update["pot"], update["fees"]) != (
+            tax, pot - tax, fees):
+        raise Bad("the fee snapshot and the reward pots disagree with the stock reward update")
+
+    go, rows = document["snapshots"]["go"], document["rows"]["go"]
+    if epoch.digest(rows) != go["digest"]:
+        raise Bad("the go snapshot does not match its stake rows")
+    members = collections.defaultdict(dict)
+    for line in rows:
+        credential, amount, pool = line.split()
+        members[pool][credential] = int(amount)
+    active = max(1, go["stake"])
+    pools = {}
+    for pool in blocks.keys() & go["pools"].keys():
+        params = document["pools"].get(pool)
+        if params is None:
+            return None
+        stakers = members[pool]
+        owners = [key for key in params["owners"] if f"key:{key}" in stakers]
+        snapshot = go["pools"][pool]
+        if epoch.digest([epoch.params_line(params | {"owners": owners})]) != snapshot["params"]:
+            return None
+        stake = sum(stakers.values())
+        if stake != snapshot["stake"]:
+            raise Bad(f"{pool}: the go snapshot and its pool total disagree")
+        owned = sum(stakers[f"key:{key}"] for key in owners)
+        share = Fraction(stake, total)
+        maximum = (rewards.max_pool(Fraction(old["a0"]), old["nOpt"], pot - tax, share,
+                                    Fraction(params["pledge"], total))
+                   if owned >= params["pledge"] else 0)
+        performance = rewards.apparent_performance(d, Fraction(stake, active), blocks[pool], made)
+        reward = int(performance * maximum)
+        leader = rewards.leader_reward(reward, params["cost"], Fraction(params["margin"]),
+                                       Fraction(owned, total), share)
+        # The ledger orders script credentials before key credentials.
+        delegators = []
+        for credential in sorted(stakers, key=lambda c: (c.startswith("key:"), c)):
+            kind, digest = credential.split(":")
+            delegators.append({"from": "script" if kind == "script" else "verificationKey",
+                               "credential": digest, "stake": lovelace(stakers[credential])})
+        pools[epoch.bech32_encode("pool", bytes.fromhex(pool))] = {
+            "relativeStake": ratio(share), "blocksMade": blocks[pool], "delegators": delegators,
+            "totalRewards": lovelace(reward), "leaderReward": lovelace(leader)}
+    return {"totalStake": lovelace(total), "activeStake": lovelace(active), "fees": lovelace(fees),
+            "incentives": lovelace(incentives), "treasuryTax": lovelace(tax),
+            "totalRewards": lovelace(pot), "efficiency": ratio(efficiency), "stakePools": pools}
+
+
 def ogmios_probes(facts, leave):
-    """queryLedgerState/nonces and liveStakeDistribution in a draft of their own, so that the load
-    of the other drafts stays as it was. Stock Ogmios 7.0.0 cannot serve them from a node 10.5.3,
-    which has no GetPoolDistr2 and writes a PraosState of 7 fields, not of 8."""
+    """Independent checks of queries that the v7 executable can refuse on node 10."""
     draft = Draft("ogmios", "ogmios-probes")
     first = facts.chain.first_slot(facts.chain.epoch(facts.tip.slot))
     nonce_probe(draft, facts, next((block for block in facts.window if block.slot < first), None))
     stake_probe(draft, facts, [block for block in facts.window if block.slot >= first], leave)
+    if facts.era in PARAMETER_ERAS:
+        reward = reward_provenance(facts.state.document, facts.state.shelley)
+        if reward is None:
+            leave("ogmios rewards-provenance", "a pool of the go snapshot changed or retired")
+        else:
+            draft.add("large", "rewards-provenance", "epoch.json previous parameters, go stake "
+                      "rows, pool commitments and previous block counts; genesis supply and clock",
+                      {"method": "queryLedgerState/rewardsProvenance"}, reward)
     return draft
 
 

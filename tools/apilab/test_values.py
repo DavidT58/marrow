@@ -295,6 +295,7 @@ class Lab:
             for pool, share in zip(self.pools, ("3/4", "1/4"))}}
         document["nonces"] = {"epoch": "11" * 32, "candidate": "22" * 32, "evolving": "33" * 32,
                               "lab": self.hashes[-2], "lastEpochBlock": self.hashes[98]}
+        document["rewardUpdate"] = None  # the synthetic clock differs from preprod's
         self.document = document
         self.state = self.record(folder, tip)
 
@@ -579,9 +580,36 @@ class Files(Built):
         out = self.folder / "seeded"
         result = build(self.changed_epoch("seeded", seeded), self.lab.immutable, out)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(list(read(out / "ogmios-probes.draft.json")["requests"]), ["nonces"])
+        requests = read(out / "ogmios-probes.draft.json")["requests"]
+        self.assertIn("nonces", requests)
+        self.assertNotIn("live-stake-distribution", requests)
         self.assertIn("ogmios live-stake-distribution",
                       [entry["item"] for entry in read(out / "sources.json")["left_out"]])
+
+    def test_reward_provenance_uses_the_network_supply_and_only_the_go_pool(self):
+        pool, key, script = "ab" * 28, "12" * 28, "ef" * 28
+        genesis = {"maxLovelaceSupply": 3000, "activeSlotsCoeff": 0.25, "epochLength": 100}
+        params = {"owners": [key], "pledge": 400, "cost": 8, "margin": "1/2", "vrf": "11" * 32,
+                  "rewardAccount": f"testnet:key:{key}"}
+        go, rows = epoch.snapshot({f"key:{key}": 400, f"script:{script}": 600},
+                                  {f"key:{key}": pool, f"script:{script}": pool}, {pool: params})
+        document = {"pots": {"reserves": 1000, "feeSnapshot": -5}, "blocks": {"previous": {pool: 25}},
+                    "parameters": {"previous": {"rho": "1/10", "tau": "1/5", "a0": "0/1", "nOpt": 1}},
+                    "pools": {pool: params}, "snapshots": {"go": go}, "rows": {"go": rows},
+                    "rewardUpdate": {"treasury": 19, "pot": 76, "fees": -5}}
+        found = values.reward_provenance(document, genesis)
+        ada = values.lovelace
+        self.assertEqual((found["totalStake"], found["incentives"], found["totalRewards"]),
+                         (ada(2000), ada(100), ada(95)))
+        self.assertEqual(found["stakePools"][epoch.bech32_encode("pool", bytes.fromhex(pool))], {
+            "relativeStake": "1/2", "blocksMade": 25, "totalRewards": ada(38), "leaderReward": ada(29),
+            "delegators": [{"from": "script", "credential": script, "stake": ada(600)},
+                           {"from": "verificationKey", "credential": key, "stake": ada(400)}]})
+        params["margin"] = "1/1"
+        self.assertIsNone(values.reward_provenance(document, genesis))
+        document["rewardUpdate"]["pot"] += 1
+        with self.assertRaisesRegex(utxo.Bad, "stock reward update"):
+            values.reward_provenance(document, genesis)
 
     def test_refuses_stake_and_nonces_that_the_chain_does_not_have(self):
         def lab_nonce(document):

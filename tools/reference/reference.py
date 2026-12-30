@@ -4,8 +4,11 @@ of the network (10.5.3 for Vector, 10.1.4 for Prime, 11.2.4 for Cardano), or Din
 0.103.3 with --node dingo (Vector only).
 
     reference.py --network NAME [--source DIR] [--node NODE] [--chunks N] [--port P]
-                 [--keep] -- COMMAND [ARG]...
+                 [--profile-release] [--keep] -- COMMAND [ARG]...
     reference.py --fetch
+
+With --profile-release use the exact release in the network's launch files.
+For Vector testnet this selects 10.4.1 instead of the shared 10.5.3 control.
 
 NAME is vector-mainnet, vector-testnet, prime-mainnet, prime-testnet, cardano-mainnet or
 cardano-preprod. The peer serves the first N chunks of the closed ImmutableDB at --source
@@ -18,6 +21,7 @@ serves the last block of the prefix over node-to-client and node-to-node, with:
 
     REFERENCE_HOST REFERENCE_PORT      node-to-node listener (TCP on 127.0.0.1)
     REFERENCE_SOCKET REFERENCE_CLI     node-to-client socket and a cardano-cli for it
+    REFERENCE_NODE_RELEASE             cardano-node version of the selected stock tools
     REFERENCE_IMMUTABLE                a disposable copy of the stock ImmutableDB prefix
     REFERENCE_CONFIG                   the node configuration (genesis files next to it)
     REFERENCE_PROFILE REFERENCE_MAGIC  network name and magic
@@ -306,7 +310,7 @@ def public_prefix(root, name, chunks, stage):
     return folder.parent
 
 
-def inputs(root, manifest, node, profile, source, chunks, stage=False):
+def inputs(root, manifest, node, profile, source, chunks, stage=False, profile_release=False):
     """Fetch and verify the node, the CLIs and the network files. This needs the network.
 
     "node" is the peer, "cli" the CLI for its socket (REFERENCE_CLI), "stock_cli" the CLI
@@ -317,7 +321,7 @@ def inputs(root, manifest, node, profile, source, chunks, stage=False):
     (root / "reference").mkdir(parents=True, exist_ok=True)
     with open(root / "reference/lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        version = NODE_RELEASES[name]
+        version = profile["reference"]["node"] if profile_release else NODE_RELEASES[name]
         pin = release(manifest, version)
         members = ["./bin/cardano-node", "./bin/cardano-cli"]
         if name in CARDANO_NETWORKS:
@@ -334,6 +338,7 @@ def inputs(root, manifest, node, profile, source, chunks, stage=False):
                      "analyser": stock / "db-analyser"}
         tools["stock_cli"] = stock / "cardano-cli"
         tools["release"] = pin["sha256"]
+        tools["node_version"] = version
         files = profile_files(root, profile)
     if source is None and name in CARDANO_NETWORKS:
         source = public_prefix(root, name, chunks, stage)
@@ -715,7 +720,7 @@ class CardanoNode(Peer):
     def __init__(self, root, *args):
         super().__init__(*args)
         self.root = root
-        self.name = f"cardano-node {NODE_RELEASES[self.profile['name']]}"
+        self.name = f"cardano-node {self.tools['node_version']}"
         self.immutable = self.run / "db" / "immutable"
         self.validate = self.profile["name"] in CARDANO_NETWORKS
         self.snapshot = (root / "reference/snapshots" /
@@ -976,6 +981,7 @@ def serve(args, root, profile, tools, files):
         env.update({
             "REFERENCE_HOST": "127.0.0.1", "REFERENCE_PORT": str(args.port),
             "REFERENCE_SOCKET": str(peer.socket), "REFERENCE_CLI": str(peer.cli),
+            "REFERENCE_NODE_RELEASE": tools["node_version"],
             "REFERENCE_IMMUTABLE": str(peer.immutable),
             "REFERENCE_CONFIG": str(peer.config),
             "REFERENCE_PROFILE": args.network, "REFERENCE_MAGIC": str(peer.magic),
@@ -1015,6 +1021,8 @@ def parse_args(argv):
                         help="fetch and verify all pinned inputs, then exit; with "
                              "--network cardano-* --chunks N: stage and validate N chunks")
     parser.add_argument("--node", choices=sorted(PEERS), default="cardano-node")
+    parser.add_argument("--profile-release", action="store_true",
+                        help="use the node release in the profile instead of the shared lab release")
     parser.add_argument("--network", choices=sorted(NODE_RELEASES))
     parser.add_argument("--source", type=Path,
                         help="closed ImmutableDB, or a database directory with immutable/ "
@@ -1029,6 +1037,8 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.command[:1] == ["--"]:
         args.command = args.command[1:]
+    if args.profile_release and (args.node != "cardano-node" or args.fetch):
+        parser.error("--profile-release requires a cardano-node run")
     if args.fetch and args.chunks is not None:
         if args.network not in CARDANO_NETWORKS:
             parser.error("--fetch --chunks stages a cardano-* prefix: give --network")
@@ -1066,7 +1076,7 @@ def main(argv):
             log(f"inputs verified in {root}")
             return 0
         tools, files, source = inputs(root, manifest, args.node, profiles[args.network],
-                                      args.source, args.chunks)
+                                      args.source, args.chunks, profile_release=args.profile_release)
         if os.environ.get(NETNS_MARK) != "1":
             if subprocess.run([*UNSHARE, "true"]).returncode:
                 raise Failure("cannot make a private user and network namespace")

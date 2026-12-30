@@ -801,7 +801,7 @@ def run(args, document):
     stock = args.reference or env.get("REFERENCE_SOCKET")
     magic = args.magic if args.magic is not None else env.get("REFERENCE_MAGIC")
     network = env.get("REFERENCE_PROFILE")
-    release_name = args.release or reference.NODE_RELEASES.get(network)
+    release_name = args.release or env.get("REFERENCE_NODE_RELEASE") or reference.NODE_RELEASES.get(network)
     if not stock or magic is None or not release_name:
         raise Failure("run it through tools/reference/reference.py, or give --reference, "
                       "--magic and --release")

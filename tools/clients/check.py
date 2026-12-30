@@ -457,7 +457,8 @@ def check(args, root, manifest):
     version = args.ogmios or ogmios.OF_NETWORK[network_name]
     executable = ogmios.binary(root, version, False)
     clis = {"cli": env["REFERENCE_CLI"]}
-    fixture = fixture_cli(root, manifest, network_name)
+    node = env.get("REFERENCE_NODE_RELEASE", reference.NODE_RELEASES[network_name])
+    fixture = None if node == profile["reference"]["node"] else fixture_cli(root, manifest, network_name)
     if fixture:
         clis["fixture-cli"] = str(fixture)
     versions = {name: subprocess.run([path, "--version"], capture_output=True, text=True,
@@ -510,7 +511,6 @@ def check(args, root, manifest):
             except ogmios.ClientError as error:
                 broken = {"status": "failed", "value": None, "message": short(str(error)),
                           "trace": other.proxy.since(0)}
-        node = reference.NODE_RELEASES[network_name]
         print(f"# {network_name}: tip slot {tip['slot']} block {tip['block']} ({tip['era']}), "
               f"ogmios {version}, " + ", ".join(f"cardano-cli {v} ({k})" for k, v in
                                                 versions.items()))

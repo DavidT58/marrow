@@ -23,6 +23,14 @@ A program is installed as a symlink with the stock name, `cardano-node` or `ding
 binary or to BUNDLE/bin/marrow. Only that link differs between the old and the new service.
 Defaults: K is N-2 chunks and R is K-1 chunks.
 
+On Cardano, both programs use the same single trusted root without peer sharing.
+The loopback proxy holds the final historical AwaitReply until all requested bodies
+arrive. It changes no points, block data, shutdown checks or validation rules.
+The default uses the unmodified relay YAML. With --dingo-single-peer the
+historical lab configures Dingo for a trusted root instead of Genesis bootstrap.
+This is not evidence for a public bootstrap or for the unmodified Dingo settings.
+Marrow always uses the consensus policy of its profile.
+
 BUNDLE is a release bundle of tools/release/bundle.py: its directory (bin/marrow, lib/,
 share/marrow) or its .tar.gz. The script refuses to run outside the loopback namespace of
 reference.py. All data is copied below a new directory in /tmp that is removed at the end. No
@@ -51,8 +59,6 @@ import reference  # noqa: E402
 import relay  # noqa: E402  the chain point wait and the exact answer comparison
 import smoke  # noqa: E402  the bundle check against SHA256SUMS
 
-# The client version of the Vector checks in tests/relay.py, offered by both stock programs.
-N2C_VERSION = 20
 # Blocks of one BlockFetch range. Dingo 0.103.3 answers MsgNoBlocks for a whole chunk.
 RANGE_BLOCKS = 500
 CHAIN_QUERIES = [('system start', [1]), ('block number', [2]), ('chain point', [3]),
@@ -107,10 +113,20 @@ class Rehearsal:
         self.profile = contract.PROFILES[self.name]
         self.immutable = Path(os.environ['REFERENCE_IMMUTABLE'])
         self.old_chunks, self.replay_chunks = args.old_chunks, args.replay_chunks
-        self.port = contract.APEX[self.name]['port']
+        self.version = contract.n2c_version(self.name)
+        self.apex = contract.APEX.get(self.name)
+        self.port = self.apex['port'] if self.apex else contract.PEER_RELAY_PORT
+        self.metrics = (self.apex['prometheus'] if self.apex and self.mode == 'run'
+                        else contract.METRICS_PORT)
+        self.link = None
+        self.listeners = {info['port']}
         self.seconds = report['seconds']
 
         self.config = lab.files(self.name, 'config')
+        if self.name in reference.CARDANO_NETWORKS:
+            config = json.loads(self.config.read_bytes())
+            config['Configuration'].setdefault('Network', {})['PeerSharing'] = False
+            self.config.write_text(json.dumps(config))
         self.topology = self.config.parent / 'topology.json'
         self.volume = lab.dir / 'data/db'
         self.parked = lab.dir / 'volumes'
@@ -124,6 +140,13 @@ class Rehearsal:
         self.dingo_config = self.config.parent / 'dingo.yaml'
         if self.mode == 'serve':
             shutil.copyfile(ROOT / f'fixtures/operator/relay-{self.name}.yaml', self.dingo_config)
+            if args.dingo_single_peer:
+                with self.dingo_config.open('a') as config:
+                    config.write('\nvalidateHistorical: true\nstrictUtxoValidation: true\n'
+                                 'intersectTip: false\nmithril:\n  enabled: false\n'
+                                 'genesisBootstrap:\n  enabled: false\n')
+            self.report['dingo_single_peer'] = args.dingo_single_peer
+            self.report['dingo_yaml_sha256'] = reference.sha256(self.dingo_config)
 
         program = 'cardano-node' if self.mode == 'run' else 'dingo'
         # The network's stock release, and Dingo with cardano-cli 11.2.4, the only CLI release
@@ -185,6 +208,12 @@ class Rehearsal:
 
     def set_peers(self, port):
         """The operator's topology file: no peer, or the one upstream at `port`."""
+        if port is not None and self.name in reference.CARDANO_NETWORKS:
+            if self.link is None:
+                self.link = relay.peers.Link(0, port, 0)
+            self.link.rule = lambda p, data: p == relay.peers.REMOTE_CHAIN_SYNC and data == b'\x81\x01'
+            port = self.link.server.getsockname()[1]
+            self.listeners.add(port)
         if self.mode == 'run':
             value = relay.topology(self.name, port)
         else:
@@ -203,7 +232,9 @@ class Rehearsal:
     def wait_tip(self, process, wanted):
         """Wait until the socket reports the chain point `wanted`."""
         try:
-            relay.wait_tip(process.child, self.socket, self.magic, N2C_VERSION, wanted, self.args.timeout)
+            relay.wait_tip(process.child, self.socket, self.magic, self.version, wanted, self.args.timeout)
+            if self.link:
+                self.link.deliver()
         except BaseException:
             print(process.context(), file=sys.stderr)
             raise
@@ -225,11 +256,11 @@ class Rehearsal:
             assert (self.volume / 'clean').is_file(), f'no clean shutdown, exit {code}:\n{process.context()}'
         else:
             assert code == 0, f'exit {code}:\n{process.context()}'
-        assert set(contract.bindings()) <= {self.info['port']}, contract.bindings()
+        assert set(contract.bindings()) <= self.listeners, contract.bindings()
 
     def answers(self, path=None):
         """name -> reply bytes of the chain and ledger queries at the node's tip."""
-        with n2c.Client(path or self.socket, self.magic, version=N2C_VERSION, timeout=120) as client:
+        with n2c.Client(path or self.socket, self.magic, version=self.version, timeout=120) as client:
             era = n2c.decode(client.query([0, [2, [1]]]))
             queries = [*CHAIN_QUERIES, ERA_HISTORY]
             if era:
@@ -261,8 +292,8 @@ class Rehearsal:
     def probes(self):
         """The monitoring checks of the launch fixture."""
         if self.mode == 'run':
-            apex = contract.APEX[self.name]
-            checks = {apex['prometheus']: '/metrics', **({apex['ekg']: '/'} if apex['ekg'] else {})}
+            checks = {port: '/' if port == contract.EKG_PORT else '/metrics'
+                      for port in contract.NODE_PORTS[self.name]}
         else:
             checks = {contract.HEALTH_PORT: '/health', contract.METRICS_PORT: '/metrics'}
         for port, path in checks.items():
@@ -371,7 +402,7 @@ class Rehearsal:
         self.timed('new: start and revalidate the replayed blocks', lambda: process.wait_for(
             lambda: not refused_connection(self.socket), 'the socket', self.args.timeout))
         self.timed('new: fetch to the tip', lambda: self.wait_tip(process, self.tip))
-        metrics = contract.APEX[self.name]['prometheus'] if self.mode == 'run' else contract.METRICS_PORT
+        metrics = self.metrics
         fetched = blocks[2] - blocks[0]
         process.wait_for(lambda: contract.samples(metrics).get('marrow_committed_blocks_total') == fetched,
                          f'{fetched} blocks committed from the upstream', 30)
@@ -384,11 +415,12 @@ class Rehearsal:
         if self.mode == 'run':
             assert clients == old, (clients, old)
         else:
-            # Dingo also offers 21 and 22. Neither pinned Vector client uses them.
-            # Both CLI releases must read the same chain point after the switch.
-            assert clients['versions'] == [16, 17, 18, 19, 20, 23], clients
+            # Only negotiate versions used by the pinned clients. They must
+            # all read the same chain point after the change.
+            native = range(16, self.version + 1) if self.version < 23 else ()
+            assert clients['versions'] == [*native, 23], clients
             assert set(clients['tip read by']) == set(self.clis), clients
-        self.timed('new: exact ledger answers', lambda: relay.compare_local(self.socket, self.info, N2C_VERSION))
+        self.timed('new: exact ledger answers', lambda: relay.compare_local(self.socket, self.info, self.version))
         self.new_answers = self.answers()
         count = self.timed('new: served block bytes', self.served_blocks)
         assert count == blocks[2], (count, blocks)
@@ -415,7 +447,7 @@ class Rehearsal:
         answers = self.answers()
         if self.mode == 'run':
             self.timed('rollback: exact ledger answers',
-                       lambda: relay.compare_local(self.socket, self.info, N2C_VERSION))
+                       lambda: relay.compare_local(self.socket, self.info, self.version))
             assert answers == self.new_answers, 'Marrow and the old program answer differently'
         else:
             self.compare_dingo(answers)
@@ -428,9 +460,16 @@ class Rehearsal:
         """The chain and ledger values of the rolled-back Dingo are the upstream's. Replies that
         Dingo itself encodes differently from cardano-node are listed, not required."""
         upstream = self.answers(self.info['socket'])
-        required = [name for name, _ in CHAIN_QUERIES + LEDGER_QUERIES]
+        required = [name for name, _ in CHAIN_QUERIES + LEDGER_QUERIES if name in upstream]
         for name in required:
-            assert n2c.decode(answers[name]) == n2c.decode(upstream[name]), f'{name}: Dingo differs'
+            actual, expected = n2c.decode(answers[name]), n2c.decode(upstream[name])
+            # The v23 protocol version is a pair. Dingo still sends the two
+            # numbers separately. Do not flatten any other field or list.
+            if name == 'protocol parameters' and self.version == 23 and self.info['tip']['era'] != 'Conway':
+                if len(actual[0]) == len(expected[0]) + 1:
+                    offset = 12 if self.info['tip']['era'] == 'Babbage' else 14
+                    actual[0][offset:offset + 2] = [actual[0][offset:offset + 2]]
+            assert actual == expected, f'{name}: Dingo differs'
 
         def differences(other):
             """Each reply of other bytes: 'encoding' if it decodes to the same value."""
@@ -448,13 +487,23 @@ def rehearse(args, report):
     info = json.loads(Path(os.environ['REFERENCE_READY']).read_text())
     if info['host'] != '127.0.0.1' or {name for _, name in socket.if_nameindex()} != {'lo'}:
         raise RuntimeError('run the rehearsal through tools/reference/reference.py in its isolated network')
-    if not (info['profile'].startswith('vector-') and info['node'].startswith('cardano-node')):
-        raise RuntimeError('the upstream must be the stock cardano-node of a Vector profile')
+    if info['node'] != 'cardano-node ' + contract.PROFILES[info['profile']]['reference']['node']:
+        raise RuntimeError('use the profile release of cardano-node as the upstream')
     chunks = info['chunks']
+    # The reference discards trailing empty chunks on a sparse history.
+    # Never claim a network catch-up for two copies of the same tip.
+    immutable = Path(os.environ['REFERENCE_IMMUTABLE'])
+    while chunks and not (immutable / f'{chunks-1:05}.secondary').exists():
+        chunks -= 1
+    if not chunks or chunk_tip(immutable, chunks) != [info['tip']['slot'], bytes.fromhex(info['tip']['hash'])]:
+        raise RuntimeError('the immutable history does not end at the reference tip')
+    info['chunks'] = chunks
     args.old_chunks = args.old_chunks or chunks - 2
     args.replay_chunks = args.replay_chunks or args.old_chunks - 1
     if not 1 <= args.replay_chunks <= args.old_chunks < chunks:
         raise RuntimeError(f'need 1 <= replay ({args.replay_chunks}) <= old ({args.old_chunks}) < {chunks}')
+    if chunk_tip(immutable, args.old_chunks) == chunk_tip(immutable, chunks):
+        raise RuntimeError('the upstream needs at least one block after the old tip')
     report.update({'profile': info['profile'], 'mode': args.mode, 'upstream': info['node'],
                    'chunks': {'upstream': chunks, 'old': args.old_chunks, 'replayed': args.replay_chunks},
                    'upstream_tip': {key: info['tip'][key] for key in ('slot', 'hash', 'block', 'era')},
@@ -477,11 +526,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('bundle', type=Path, help='release bundle directory or .tar.gz')
     parser.add_argument('--mode', choices=['run', 'serve'], default='run')
+    parser.add_argument('--dingo-single-peer', action='store_true',
+                        help='use the one-peer Dingo lab configuration on both sides of the change')
     parser.add_argument('--old-chunks', type=int, help='chunks of the old volume (default: N-2)')
     parser.add_argument('--replay-chunks', type=int, help='chunks replayed by Marrow (default: old-1)')
     parser.add_argument('--report', type=Path, help='write the result as JSON')
     parser.add_argument('--timeout', type=float, default=600, help='seconds for each start, load or replay')
     args = parser.parse_args()
+    if args.dingo_single_peer and args.mode != 'serve':
+        parser.error('--dingo-single-peer needs --mode serve')
     report = {}
     rehearse(args, report)
     if args.report:

@@ -1,0 +1,291 @@
+// The rules follow cardano-ledger 8af7a3a915a28ddfb091948dadc90b5609376a07: `getScriptsProvided`
+// (from Babbage, the witness scripts and the reference scripts of the spending and reference
+// inputs), `babbageMissingScripts`, `validateFailedBabbageScripts`, `hasExactSetOfRedeemers` and
+// `plutusLanguagesUsed`. Shelley to Alonzo have no reference scripts and refuse an unneeded witness
+// script, so these rules give their verdicts too.
+namespace purposes
+
+/// The purposes of a script, numbered as [[witnesses.Redeemer]] numbers them.
+pub const SPEND: u8 = 0
+pub const MINT: u8 = 1
+pub const CERTIFICATE: u8 = 2
+pub const WITHDRAWAL: u8 = 3
+pub const VOTE: u8 = 4
+pub const PROPOSAL: u8 = 5
+
+/// One script that the transaction needs for one item of its body. The caller derives them from
+/// the body, the spent outputs and the certificate state.
+@derive(Copy)
+pub struct Requirement {
+    /// [[SPEND]] to [[PROPOSAL]].
+    pub purpose: u8
+    /// The position of the item in the ledger order of its purpose, as a redeemer names it. Of
+    /// equal certificates before Conway, the position of the first.
+    pub index: u32
+    pub hash: [u8; 28]
+    /// The datum of the spent output of a spend; `.None` for any other purpose.
+    pub datum: outputs.Datum
+}
+
+/// One Plutus script to run.
+@derive(Copy)
+pub struct Run {
+    pub purpose: u8
+    pub index: u32
+    pub hash: [u8; 28]
+    /// 1 to 3 for Plutus V1 to V3.
+    pub language: u8
+    /// The serialized program, as the witness set or the reference script holds it.
+    pub script: [u8]
+    /// The datum of a spend: the inline one, else the witness datum with the hash of the output.
+    /// `.None` for other purposes, where a Plutus V3 spend has none, and where the witness datum is
+    /// missing, which [[integrity.check_datums]] refuses.
+    pub datum: Option<[u8]>
+    pub redeemer: witnesses.Redeemer
+}
+
+/// The Plutus work of a transaction whose native scripts hold.
+pub struct Plan {
+    /// One for each pointer, in the order of the requirements.
+    pub runs: Vec<Run>
+    /// The languages of the needed Plutus scripts, for [[integrity.check_script_data_hash]] and
+    /// the cost models.
+    pub languages: integrity.Languages
+}
+
+/// Why the ledger refuses the scripts of a transaction.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// `MissingScriptWitnessesUTXOW`: neither a witness nor a reference script has this hash.
+    MissingScript { hash: [u8; 28] }
+    /// `ExtraneousScriptWitnessesUTXOW`: a witness script that nothing needs, or that a reference
+    /// script provides already.
+    ExtraScript { hash: [u8; 28] }
+    /// `ScriptWitnessNotValidatingUTXOW`: a needed native script does not hold.
+    NativeScript { hash: [u8; 28] }
+    /// `MissingRedeemers`: a needed Plutus script has no redeemer for this pointer.
+    MissingRedeemer { purpose: u8, index: u32 }
+    /// `ExtraRedeemers`: no needed Plutus script stands at this pointer.
+    ExtraRedeemer { purpose: u8, index: u32 }
+}
+
+// Where the bytes of a script stand: a position in the witness set or in the outputs.
+@derive(Copy)
+priv enum Source {
+    Native(u64)
+    Plutus(u64)
+    Spent(u64)
+    Referenced(u64)
+}
+
+// A script that the witness set or an output provides. Equal hashes are equal scripts.
+@derive(Copy)
+priv struct Provided {
+    priv hash: [u8; 28]
+    priv language: u8
+    priv source: Source
+    priv witness: bool
+    priv reference: bool
+}
+
+/// Checks the scripts of a transaction of `kind` (2 Shelley to 7 Conway) with the witness set `w`.
+/// `spent` are the outputs of its spending inputs and `referenced` those of its reference inputs.
+/// `signers` are the verification-key hashes of its witnesses, whose signatures the caller has
+/// verified, and `interval` its validity interval.
+///
+/// Every needed hash must be provided, every witness script needed and not already a reference
+/// script, every needed native script must hold, and the redeemers must be exactly those of the
+/// needed Plutus scripts.
+pub fn plan(
+    w: witnesses.Witnesses,
+    spent: [outputs.Output],
+    referenced: [outputs.Output],
+    needed: [Requirement],
+    signers: [[u8; 28]],
+    interval: nativescript.Interval,
+    kind: u8,
+) -> Plan from { w, spent, referenced, needed }
+    needs { headers.Native }
+    fails { Refusal, cbor.Error, headers.NativeFault }
+{
+    let scripts = provided(w, spent, referenced, needed.len() > 0)?
+    let hashes = [needed[i].hash for i in 0..needed.len()]
+    hashes.sort_by { a, b => std.bytes.cmp(a, b) }
+    hashes.dedup()
+
+    let signed = nativescript.Signers.new(signers)
+    for hash in hashes {
+        let .Some(at) = find(scripts, hash) else { continue }
+        if scripts[at].language != 0 { continue }
+        let script = bytes_of(scripts[at].source, w, spent, referenced)
+        if !nativescript.evaluate(kind, script, signed, interval)? {
+            fail Refusal.NativeScript { hash }
+        }
+    }
+    for script in scripts {
+        if script.witness && (script.reference || !has_hash(hashes, script.hash)) {
+            fail Refusal.ExtraScript { hash: script.hash }
+        }
+    }
+    for hash in hashes {
+        if find(scripts, hash).is_none() { fail Refusal.MissingScript { hash } }
+    }
+
+    // The redeemers stand in the order of their pointers, without repeats.
+    let used = Vec.filled<bool>(w.redeemers.len(), false)
+    let found = Plan { runs: [], languages: integrity.Languages {} }
+    let data: Vec<Datum> = []
+    for i in 0..needed.len() {
+        let need = needed[i]
+        let .Some(at) = find(scripts, need.hash) else { continue }
+        let language = scripts[at].language
+        if language == 0 { continue }
+        let .Some(redeemer_at) = redeemer(w, need.purpose, need.index) else {
+            fail Refusal.MissingRedeemer { purpose: need.purpose, index: need.index }
+        }
+        // Equal certificates before Conway share the pointer of the first: one run.
+        if used[redeemer_at] { continue }
+        used[redeemer_at] = true
+        let datum: Option<[u8]> = if need.purpose != SPEND {
+            .None
+        } else {
+            match need.datum {
+                .None => .None,
+                .Inline { data: inline } => .Some(inline),
+                .Hash { hash } => {
+                    if data.is_empty() { data = witness_data(w)? }
+                    if witness_datum(data, hash) is .Some(position) { .Some(w.data[position]) } else { .None }
+                },
+            }
+        }
+        found.languages.add(language)
+        found.runs.push(Run {
+            purpose: need.purpose,
+            index: need.index,
+            hash: need.hash,
+            language,
+            script: bytes_of(scripts[at].source, w, spent, referenced),
+            datum,
+            redeemer: w.redeemers[redeemer_at],
+        })
+    }
+    for i in 0..used.len() {
+        if !used[i] {
+            fail Refusal.ExtraRedeemer { purpose: w.redeemers[i].purpose, index: w.redeemers[i].index }
+        }
+    }
+    found
+}
+
+// The provided scripts, sorted by hash, without repeats. Reference scripts count only if the
+// transaction needs any script, so that one without needs hashes none of them.
+priv fn provided(
+    w: witnesses.Witnesses, spent: [outputs.Output], referenced: [outputs.Output], needs_any: bool,
+) -> Vec<Provided>
+    needs { headers.Native }
+    fails { headers.NativeFault }
+{
+    let found: Vec<Provided> = []
+    for i in 0..w.native_scripts.len() {
+        found.push(provide_script(0, w.native_scripts[i], .Native(i), true)?)
+    }
+    for i in 0..w.plutus_scripts.len() {
+        let script = w.plutus_scripts[i]
+        found.push(provide_script(script.language, script.bytes, .Plutus(i), true)?)
+    }
+    if needs_any {
+        for i in 0..spent.len() {
+            if spent[i].script is .Some(script) {
+                found.push(provide_script(script.language, script.bytes, .Spent(i), false)?)
+            }
+        }
+        for i in 0..referenced.len() {
+            if referenced[i].script is .Some(script) {
+                found.push(provide_script(script.language, script.bytes, .Referenced(i), false)?)
+            }
+        }
+    }
+    found.sort_by { a, b => std.bytes.cmp(a.hash, b.hash) }
+    let kept: u64 = 0
+    for i in 0..found.len() {
+        let script = found[i]
+        if kept > 0 && found[kept - 1].hash == script.hash {
+            found[kept - 1].witness = found[kept - 1].witness || script.witness
+            found[kept - 1].reference = found[kept - 1].reference || script.reference
+        } else {
+            found[kept] = script
+            kept += 1
+        }
+    }
+    found.truncate(kept)
+    found
+}
+
+// A witness script, or else a reference script.
+priv fn provide_script(language: u8, bytes: [u8], source: Source, witness: bool) -> Provided
+    needs { headers.Native }
+    fails { headers.NativeFault }
+{
+    let hash = integrity.script_hash(language, bytes)?
+    Provided { hash, language, source, witness, reference: !witness }
+}
+
+priv fn bytes_of(
+    source: Source, w: witnesses.Witnesses, spent: [outputs.Output], referenced: [outputs.Output],
+) -> [u8] from { w, spent, referenced } {
+    match source {
+        .Native(i) => w.native_scripts[i],
+        .Plutus(i) => w.plutus_scripts[i].bytes,
+        .Spent(i) => reference_bytes(spent[i]),
+        .Referenced(i) => reference_bytes(referenced[i]),
+    }
+}
+
+// The script bytes of an output that [[provided]] read a reference script from.
+priv fn reference_bytes(output: outputs.Output) -> [u8] from { output } {
+    match output.script {
+        .Some(script) => script.bytes,
+        .None => output.address[0..0],
+    }
+}
+
+// Whether the sorted `hashes` has `hash`.
+priv fn has_hash(hashes: Vec<[u8; 28]>, hash: [u8; 28]) -> bool {
+    (try hashes.view_of().binary_search_by { h => std.bytes.cmp(h, hash) }).is_ok()
+}
+
+// The position in the sorted `scripts` of the one with `hash`.
+priv fn find(scripts: Vec<Provided>, hash: [u8; 28]) -> Option<u64> {
+    (try scripts.view_of().binary_search_by { s => std.bytes.cmp(s.hash, hash) }).ok()
+}
+
+// The position of the redeemer with this pointer.
+priv fn redeemer(w: witnesses.Witnesses, purpose: u8, index: u32) -> Option<u64> {
+    (try w.redeemers.view_of().binary_search_by { r =>
+        std.Ord.cmp((r.purpose.to_u64() << 32) | r.index.to_u64(), (purpose.to_u64() << 32) | index.to_u64())
+    }).ok()
+}
+
+// A witness datum with its hash. It holds a position, so that a lookup borrows nothing from the list.
+@derive(Copy)
+priv struct Datum {
+    priv hash: [u8; 32]
+    priv at: u64
+}
+
+// The witness data, sorted by hash.
+priv fn witness_data(w: witnesses.Witnesses) -> Vec<Datum>
+    needs { headers.Native }
+    fails { headers.NativeFault }
+{
+    let data = Vec.with_capacity<Datum>(w.data.len())
+    for i in 0..w.data.len() { data.push(Datum { hash: integrity.data_hash(w.data[i])?, at: i }) }
+    data.sort_by { a, b => std.bytes.cmp(a.hash, b.hash) }
+    data
+}
+
+// The position in the witness data of the datum with `hash`.
+priv fn witness_datum(data: Vec<Datum>, hash: [u8; 32]) -> Option<u64> {
+    let found = (try data.view_of().binary_search_by { d => std.bytes.cmp(d.hash, hash) }).ok()?
+    .Some(data[found].at)
+}

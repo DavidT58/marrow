@@ -1,0 +1,202 @@
+namespace stream
+
+/// Default limit of unanswered messages of a node-to-client peer. The reference node sets none.
+pub const LOCAL_WINDOW: u64 = 65_536
+
+/// The most intersection points that can wait behind unanswered requests, about 200 KiB.
+priv const QUEUED_POINTS: u64 = 4_096
+
+/// What a RollForward carries.
+@derive(Copy)
+pub enum Content {
+    /// Node-to-node (mini-protocol 2): the header in its era envelope. `epoch_slots` is the Byron
+    /// epoch length of the network.
+    Headers { epoch_slots: u64 }
+    /// Node-to-client (mini-protocol 5): the whole block as stored.
+    Blocks
+}
+
+/// The server side of one ChainSync instance. It follows the reference node's follower: a new
+/// peer is first told to roll back to origin, FindIntersect makes the next reply a rollback to
+/// the point found, and a branch switch below the client's position rolls it back to the last
+/// block both branches share before any block of the new branch.
+pub struct ChainSyncServer {
+    priv content: Content
+    priv state: exchange.ChainSync
+    priv window: u64
+    /// The points of a FindIntersect that has no reply yet.
+    priv find: Vec<wire.Point>
+    priv cursor: Cursor
+    /// Client messages that wait for the replies before them. The reference node reads one
+    /// message at a time, so a client may pipeline any of them behind RequestNext.
+    priv later: Backlog
+    /// The client sent Done, so nothing may follow it.
+    priv ended: bool
+}
+
+/// A queue of client messages: `older` holds the next ones newest first, `newer` the later ones
+/// oldest first.
+priv struct Backlog {
+    older: Vec<exchange.ChainSync.Request>
+    newer: Vec<exchange.ChainSync.Request>
+    /// Intersection points in the queue.
+    points: u64
+}
+
+priv fn Backlog.len(q: Backlog) -> u64 { q.older.len() + q.newer.len() }
+
+priv fn Backlog.pop(mut q: Backlog) -> Option<exchange.ChainSync.Request> {
+    if q.older.is_empty() {
+        std.mem.swap(mut q.older, mut q.newer)
+        q.older.reverse()
+    }
+    q.older.try_pop()
+}
+
+pub fn ChainSyncServer.new(content: Content, window: u64) -> ChainSyncServer {
+    ChainSyncServer {
+        content, state: exchange.ChainSync.with_window(window), window, find: [], cursor: Cursor.origin(),
+        later: Backlog { older: [], newer: [], points: 0 }, ended: false,
+    }
+}
+
+/// A node-to-node server, sending headers.
+pub fn ChainSyncServer.headers(epoch_slots: u64, window: u64 = exchange.CHAINSYNC_WINDOW) -> ChainSyncServer {
+    ChainSyncServer.new(.Headers { epoch_slots }, window)
+}
+
+/// A node-to-client server, sending blocks.
+pub fn ChainSyncServer.blocks(window: u64 = LOCAL_WINDOW) -> ChainSyncServer {
+    ChainSyncServer.new(.Blocks, window)
+}
+
+/// Takes one complete client message. At most `window` messages can wait for a reply; on a
+/// failure, close the session.
+pub fn ChainSyncServer.request(mut c: ChainSyncServer, message: [u8]) fails { cbor.Error, exchange.Error } {
+    let request = exchange.ChainSync.Request.decode(message)?
+    if c.ended { fail exchange.Error.Unexpected }
+    if c.state.pending() + c.later.len() >= c.window { fail exchange.Error.Window }
+    if request is .FindIntersect { points } { c.later.points += points.len() }
+    c.ended = request is .Done
+    c.later.newer.push(request)
+    c.admit()?
+    if c.later.points > QUEUED_POINTS { fail exchange.Error.Window }
+}
+
+/// Starts the waiting messages that the protocol state takes now.
+priv fn ChainSyncServer.admit(mut c: ChainSyncServer) fails { exchange.Error } {
+    while c.later.pop() is .Some(request) {
+        let phase = c.state.phase()
+        let ready = if request is .RequestNext { phase != .Intersect } else { phase == .Idle }
+        if !ready {
+            c.later.older.push(request)
+            break
+        }
+        c.state = c.state.request(request)?
+        match move request {
+            .FindIntersect { points } => {
+                c.later.points -= points.len()
+                c.find = points
+            },
+            .RequestNext | .Done => {},
+        }
+    }
+}
+
+/// Appends the next server message to `out`. Returns false when there is nothing to send: no
+/// request is waiting, the client waits at the head after AwaitReply, or the client is done.
+/// Each call reads the store at one point. `w` must be the window of `s`, and the same one for
+/// every call.
+pub fn ChainSyncServer.next(
+    mut c: ChainSyncServer, mut w: ChainWindow, s: store.Store, mut out: cbor.Encoder,
+) -> bool
+    needs { store.Native } fails { Error, store.Error, cbor.Error, exchange.Error }
+{
+    c.admit()?
+    match c.state.phase() {
+        .Idle | .Done => false,
+        .Intersect => {
+            c.intersect(mut w, s, mut out)?
+            true
+        },
+        .CanAwait | .MustReply => c.advance(mut w, s, mut out)?,
+    }
+}
+
+/// The client has AwaitReply: call [[ChainSyncServer.next]] again after the chain changes.
+pub fn ChainSyncServer.awaiting(c: ChainSyncServer) -> bool { c.state.phase() == .MustReply }
+
+/// The client sent Done; the instance takes no more messages.
+pub fn ChainSyncServer.is_done(c: ChainSyncServer) -> bool { c.state.phase() == .Done }
+
+priv fn ChainSyncServer.send(mut c: ChainSyncServer, reply: exchange.ChainSync.Reply, mut out: cbor.Encoder)
+    fails { exchange.Error }
+{
+    c.state = c.state.reply(reply)?
+    reply.put(mut out)
+}
+
+priv fn ChainSyncServer.intersect(
+    mut c: ChainSyncServer, mut w: ChainWindow, s: store.Store, mut out: cbor.Encoder,
+) needs { store.Native } fails { Error, store.Error, exchange.Error } {
+    w.refresh(s)?
+    let tip = s.tip()
+    for point in std.mem.replace(mut c.find, []) {
+        if s.height_of(point)? is .Some(height) {
+            c.send(.IntersectFound { point, tip }, mut out)?
+            c.cursor.move_to(height, point, w, s)
+            c.cursor.rollback = true
+            return
+        }
+    }
+    c.send(.IntersectNotFound { tip }, mut out)?
+}
+
+/// Answers the oldest RequestNext.
+priv fn ChainSyncServer.advance(
+    mut c: ChainSyncServer, mut w: ChainWindow, s: store.Store, mut out: cbor.Encoder,
+) -> bool needs { store.Native } fails { Error, store.Error, cbor.Error, exchange.Error } {
+    w.refresh(s)?
+    c.cursor.follow(w, s)?
+    if c.cursor.rollback {
+        c.send(.RollBackward { point: c.cursor.point, tip: s.tip() }, mut out)?
+        c.cursor.rollback = false
+        return true
+    }
+    if c.cursor.height < s.height() {
+        c.forward(w, s, mut out)?
+        return true
+    }
+    if c.state.phase() == .MustReply { return false }
+    c.send(.AwaitReply, mut out)?
+    true
+}
+
+/// Sends the block after the cursor.
+priv fn ChainSyncServer.forward(mut c: ChainSyncServer, w: ChainWindow, s: store.Store, mut out: cbor.Encoder)
+    needs { store.Native } fails { Error, store.Error, cbor.Error, exchange.Error }
+{
+    let height = c.cursor.height + 1
+    let .Some(block) = s.block_at(height)? else { fail .Diverged }
+    let .Some(point) = s.point_at(height)? else { fail .Diverged }
+    let header: Option<blocks.Block> = match c.content {
+        .Headers { epoch_slots } => .Some(blocks.inspect(block, epoch_slots)?),
+        .Blocks => .None,
+    }
+    let tip = s.tip()
+    // Written here: `ChainSync.Reply.put` takes the header field already encoded, which would
+    // copy the whole block once more for node-to-client.
+    out.array(3)
+    out.u64(2)
+    let start = out.len()
+    if header is .Some(info) {
+        blocks.put_chain_sync(mut out, block, info)
+    } else {
+        out.tag(cbor.TAG_ENCODED_CBOR)
+        out.bytes(block)
+    }
+    let end = out.len()
+    wire.put_tip(mut out, tip)
+    c.state = c.state.reply(.RollForward { header: out.view_of()[start..end], tip })?
+    c.cursor.move_to(height, point, w, s)
+}

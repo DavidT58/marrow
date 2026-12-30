@@ -1,0 +1,173 @@
+namespace stream
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A BlockFetch range from or to origin, or whose first block is after its last one. The
+    /// reference node closes the connection for both.
+    InvalidRange
+    /// BlockFetch cannot finish a batch: its branch was replaced and no pin holds it. The
+    /// reference node closes the connection when it no longer has a block of an old fork.
+    BranchGone
+    /// The store no longer holds a chain that the window saw at its immutable height: the window
+    /// belongs to another store.
+    Diverged
+}
+
+/// Branch switches remembered for lagging cursors. A cursor older than them rolls back to a
+/// height that was immutable when it last looked, which is on every later chain.
+priv const MAX_FORKS: u64 = 64
+
+/// The height that a switch kept: every block above it was replaced.
+@derive(Copy)
+priv struct Fork {
+    version: u64
+    height: u64
+}
+
+/// The recent part of one store's chain as last seen, shared by every ChainSync cursor of that
+/// store. It gives a cursor whose block left the chain the point to roll back to. It holds one
+/// point for each height above the immutable height, at most about two rollback windows, and a
+/// few records of recent switches. A new block costs it a constant number of reads. Make one for
+/// each open store.
+pub struct ChainWindow {
+    /// Height of `points[0]`, at most the immutable height at the last sync.
+    priv low: u64
+    priv points: Vec<wire.Point>
+    priv tip: wire.Tip
+    /// Counts the observed head changes.
+    priv version: u64
+    /// The version at the last [[ChainWindow.sync]].
+    priv reported: u64
+    /// Switches in order with strictly increasing heights, so the first one after a version has
+    /// the lowest height of all switches after it.
+    priv forks: Vec<Fork>
+    /// Switches up to this version were dropped from `forks`.
+    priv forgotten: u64
+}
+
+pub fn ChainWindow.new() -> ChainWindow {
+    ChainWindow {
+        low: 0, points: [], tip: wire.Tip { point: .Origin, number: 0 },
+        version: 0, reported: 0, forks: [], forgotten: 0,
+    }
+}
+
+/// Returns whether the store's head changed since the last call, even if a cursor saw the change
+/// first: then give the awaiting peers more messages.
+pub fn ChainWindow.sync(mut w: ChainWindow, s: store.Store) -> bool
+    needs { store.Native } fails { Error, store.Error }
+{
+    w.refresh(s)?
+    let changed = w.version != w.reported
+    w.reported = w.version
+    changed
+}
+
+/// Reads the store's head and, when it changed, the new part of its chain.
+fn ChainWindow.refresh(mut w: ChainWindow, s: store.Store)
+    needs { store.Native } fails { Error, store.Error }
+{
+    let tip = s.tip()
+    let height = s.height()
+    if !w.points.is_empty() && tip == w.tip && height == w.top() { return }
+    let immutable = s.immutable_height()
+    w.version += 1
+    if !w.points.is_empty() {
+        let kept = w.common(s, height)?
+        if kept < w.top() { w.record(kept) }
+        w.points.truncate(kept - w.low + 1)
+    }
+    // No switch reaches below the immutable height. Drop that part when it is half of the
+    // points, so that a new block does not move the whole window.
+    if w.points.is_empty() || immutable > w.top() {
+        w.points.clear()
+        w.low = immutable
+    } else if immutable - w.low >= w.points.len() / 2 {
+        w.points.drop_front(immutable - w.low)
+        w.low = immutable
+    }
+    for at in w.low + w.points.len()..=height {
+        let .Some(point) = s.point_at(at)? else { fail .Diverged }
+        w.points.push(point)
+    }
+    w.tip = tip
+}
+
+priv fn ChainWindow.top(w: ChainWindow) -> u64 { w.low + w.points.len() - 1 }
+
+/// The highest height at which the window and the store hold the same block.
+priv fn ChainWindow.common(w: ChainWindow, s: store.Store, height: u64) -> u64
+    needs { store.Native } fails { Error, store.Error }
+{
+    let at = std.num.min(w.top(), height)
+    loop {
+        if at < w.low { fail .Diverged }
+        if s.point_at(at)? == .Some(w.points[at - w.low]) { break at }
+        if at == w.low { fail .Diverged }
+        at -= 1
+        continue
+    }
+}
+
+priv fn ChainWindow.record(mut w: ChainWindow, height: u64) {
+    while !w.forks.is_empty() && w.forks[w.forks.len() - 1].height >= height {
+        w.forks.truncate(w.forks.len() - 1)
+    }
+    w.forks.push(Fork { version: w.version, height })
+    if w.forks.len() > MAX_FORKS {
+        w.forgotten = w.forks[0].version
+        w.forks.drop_front(1)
+    }
+}
+
+/// The lowest height kept by the switches after `version`, if all of them are remembered.
+priv fn ChainWindow.kept_since(w: ChainWindow, version: u64) -> Option<u64> {
+    if version < w.forgotten { return .None }
+    for fork in w.forks {
+        if fork.version > version { return .Some(fork.height) }
+    }
+    .None
+}
+
+/// A client's position on the chain: the last block sent, or the target of a rollback still to
+/// send. It costs no memory per block and one read per head change. Bare, so that both files of
+/// the package can use it.
+struct Cursor {
+    height: u64
+    point: wire.Point
+    /// The next reply is RollBackward to `point`.
+    rollback: bool
+    /// Window version at the last check that `point` is on the chain.
+    seen: u64
+    /// At most the immutable height at that check, so on every later chain.
+    safe: u64
+}
+
+/// A new client is told first to roll back to origin.
+fn Cursor.origin() -> Cursor {
+    Cursor { height: 0, point: .Origin, rollback: true, seen: 0, safe: 0 }
+}
+
+/// Sets the position to the block `point` at `height` of the chain of `w` and `s`.
+fn Cursor.move_to(mut c: Cursor, height: u64, point: wire.Point, w: ChainWindow, s: store.Store) {
+    c.height = height
+    c.point = point
+    c.seen = w.version
+    c.safe = std.num.min(height, s.immutable_height())
+}
+
+/// Moves a cursor whose block left the chain back to the last block both chains hold.
+fn Cursor.follow(mut c: Cursor, w: ChainWindow, s: store.Store)
+    needs { store.Native } fails { Error, store.Error }
+{
+    if c.seen == w.version { return }
+    let (at, block) = (c.height, c.point)
+    if s.point_at(at)? == .Some(block) {
+        c.move_to(at, block, w, s)
+        return
+    }
+    let height = w.kept_since(c.seen) ?? c.safe
+    let .Some(point) = s.point_at(height)? else { fail .Diverged }
+    c.move_to(height, point, w, s)
+    c.rollback = true
+}

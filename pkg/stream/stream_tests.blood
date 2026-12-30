@@ -1,0 +1,904 @@
+namespace stream
+
+// testdata/ holds consecutive blocks of the public Vector testnet chain as its immutable database
+// stores them, each as [header hash of the database's secondary index, block]:
+// - vector-testnet-origin.cbor: the first five blocks: the boundary block and the block at slot 0,
+//   then slots 2, 4 and 5.
+// - vector-testnet-shelley.cbor: slots 43197 to 43216: the last three Byron and the first five
+//   Shelley blocks.
+// - vector-testnet-*.headers.cbor: the header field that cardano-node 10.5.3 sends over
+//   node-to-node ChainSync for each of these blocks, from its database.
+// A replacement branch is made of real block bytes under made-up hashes. The golden bytes are
+// written by the reference encoder: IntersectMBO/ouroboros-consensus at
+// 88ae3dbc203891130b77247d9efd0f5606da1533, ouroboros-consensus-cardano/golden/cardano.
+
+priv const EPOCH_SLOTS: u64 = 21_600
+priv const NEXT: [u8; 2] = [0x81, 0x00]
+priv const DONE: [u8; 2] = [0x81, 0x07]
+priv const FETCH_DONE: [u8; 2] = [0x81, 0x01]
+
+priv struct Sample {
+    hash: [u8; 32]
+    bytes: Vec<u8>
+}
+
+priv fn samples(name: str) -> Vec<Sample> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("pkg/stream/testdata/vector-testnet-$name.cbor")?
+    let d = cbor.Decoder.standard(data)?
+    let .Some(count) = d.array(data)? else { fail wire.invalid(0) }
+    let out: Vec<Sample> = []
+    for _ in 0..count {
+        let _ = d.array(data)?
+        let hash = wire.digest(d.bytes_slice(data)?)?
+        out.push(Sample { hash, bytes: wire.raw(mut d, data)?.to_vec() })
+    }
+    out
+}
+
+priv fn lab(window: u64) -> store.Identity {
+    let genesis: [u8; 32] = [0x5A; 32]
+    store.Identity { network: "stream-lab", magic: 764_824_073, genesis: [genesis], rollback_window: window }
+}
+
+priv fn record(sample: Sample) -> store.Block fails { cbor.Error } {
+    let header = blocks.inspect(sample.bytes, EPOCH_SLOTS)?.header
+    let parent: [u8; 32] = if header.previous is .Some(hash) { hash } else { [0; 32] }
+    store.Block {
+        slot: header.slot, number: header.number, hash: sample.hash, parent,
+        bytes: sample.bytes.clone(), writes: [],
+    }
+}
+
+priv fn append(mut db: store.Store, chain: [Sample]) needs { store.Native } fails { store.Error, cbor.Error } {
+    let batch: Vec<store.Block> = []
+    for sample in chain { batch.push(record(sample)?) }
+    let tip = db.tip().point
+    let _ = db.commit(tip, tip, batch)?
+}
+
+/// Replaces every block above height `keep` with one block for each of `with`, holding its real
+/// bytes under a made-up hash that starts with `tag`. Block numbers stay one per height.
+priv fn fork(mut db: store.Store, tag: u8, keep: u64, with: [Sample]) -> wire.Tip
+    needs { store.Native } fails { store.Error, cbor.Error }
+{
+    let .Some(base) = db.point_at(keep)? else { fail wire.invalid(keep) }
+    let .At { slot, hash } = base else { fail wire.invalid(keep) }
+    let tip = db.tip()
+    let number = tip.number + keep - db.height()
+    let previous = hash
+    let batch: Vec<store.Block> = []
+    for i in 0..with.len() {
+        let next: [u8; 32] = [0; 32]
+        next[0] = tag
+        next[1] = i.to_u8()
+        batch.push(store.Block {
+            slot: slot + 1 + i, number: number + 1 + i, hash: next, parent: previous,
+            bytes: with[i].bytes.clone(), writes: [],
+        })
+        previous = next
+    }
+    db.commit(tip.point, base, batch)?
+}
+
+priv fn point_of(sample: Sample) -> wire.Point fails { cbor.Error } {
+    .At { slot: blocks.inspect(sample.bytes, EPOCH_SLOTS)?.header.slot, hash: sample.hash }
+}
+
+priv fn label(point: wire.Point) -> str {
+    match point {
+        .Origin => "origin",
+        .At { slot, hash } => "$slot:${std.enc.hex_str(hash[0..3])}",
+    }
+}
+
+/// The slot in a RollForward header field: a node-to-node header or a node-to-client block.
+priv fn field_slot(field: [u8]) -> u64 fails { cbor.Error } {
+    if field[0] == 0xd8 {
+        let d = cbor.Decoder.standard(field)?
+        let block = wire.embedded(mut d, field)?
+        return blocks.inspect(block, EPOCH_SLOTS)?.header.slot
+    }
+    blocks.from_chain_sync(field, EPOCH_SLOTS)?.header.slot
+}
+
+priv fn say(message: [u8]) -> str fails { cbor.Error } {
+    match exchange.ChainSync.Reply.decode(message)? {
+        .AwaitReply => "await",
+        .RollForward { header, .. } => "forward ${field_slot(header)?}",
+        .RollBackward { point, .. } => "back ${label(point)}",
+        .IntersectFound { point, .. } => "found ${label(point)}",
+        .IntersectNotFound { .. } => "not found",
+    }
+}
+
+priv fn message(mut c: ChainSyncServer, mut w: ChainWindow, db: store.Store) -> Option<Vec<u8>>
+    needs { store.Native } fails { Error, store.Error, cbor.Error, exchange.Error }
+{
+    let out = cbor.Encoder.new()
+    if !c.next(mut w, db, mut out)? { return .None }
+    .Some(out.finish())
+}
+
+priv fn heard(mut c: ChainSyncServer, mut w: ChainWindow, db: store.Store) -> Vec<str>
+    needs { store.Native } fails { Error, store.Error, cbor.Error, exchange.Error }
+{
+    let out: Vec<str> = []
+    while message(mut c, mut w, db)? is .Some(bytes) { out.push(say(bytes)?) }
+    out
+}
+
+/// Sends `count` RequestNext messages and returns every answer.
+priv fn ask(mut c: ChainSyncServer, mut w: ChainWindow, db: store.Store, count: u64) -> Vec<str>
+    needs { store.Native } fails { Error, store.Error, cbor.Error, exchange.Error }
+{
+    for _ in 0..count { c.request(NEXT)? }
+    heard(mut c, mut w, db)?
+}
+
+priv fn find(move points: Vec<wire.Point>) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    let request: exchange.ChainSync.Request = .FindIntersect { points }
+    request.put(mut e)
+    e.finish()
+}
+
+priv fn refusal(mut c: ChainSyncServer, message: [u8]) -> str {
+    try {
+        c.request(message)?
+        "accepted"
+    } catch {
+        cbor.Error { .. } => "cbor",
+        exchange.Error.Window => "window",
+        exchange.Error.Unexpected => "unexpected",
+        exchange.Error.Cookie => "cookie",
+    }
+}
+
+priv fn range(first: wire.Point, last: wire.Point) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    let request: exchange.BlockFetch.Request = .RequestRange { first, last }
+    request.put(mut e)
+    e.finish()
+}
+
+priv fn fetched(message: [u8]) -> str fails { cbor.Error } {
+    match exchange.BlockFetch.Reply.decode(message)? {
+        .StartBatch => "start",
+        .NoBlocks => "no blocks",
+        .BatchDone => "done",
+        .Block { block } => "block ${blocks.inspect(block, EPOCH_SLOTS)?.header.slot}",
+    }
+}
+
+/// At most `limit` messages of the fetch server.
+priv fn pull(mut f: BlockFetchServer, mut db: store.Store, limit: u64) -> Vec<str>
+    needs { store.Native } fails { Error, store.Error, exchange.Error, cbor.Error }
+{
+    let out: Vec<str> = []
+    let e = cbor.Encoder.new()
+    while out.len() < limit {
+        e.clear()
+        if !f.next(mut db, mut e)? { break }
+        out.push(fetched(e.view_of())?)
+    }
+    out
+}
+
+priv fn fetch_refusal(mut f: BlockFetchServer, message: [u8]) -> str {
+    try {
+        f.request(message)?
+        "accepted"
+    } catch {
+        cbor.Error { .. } => "cbor",
+        Error.InvalidRange => "range",
+        Error.BranchGone => "gone",
+        Error.Diverged => "diverged",
+        exchange.Error.Window => "window",
+        exchange.Error.Unexpected => "unexpected",
+        exchange.Error.Cookie => "cookie",
+    }
+}
+
+/// The outcome of the next fetch: the messages, or how it failed.
+priv fn attempt(mut f: BlockFetchServer, mut db: store.Store) -> str
+    needs { store.Native } fails { Error, store.Error, exchange.Error, cbor.Error }
+{
+    try {
+        std.text.join(pull(mut f, mut db, 100)?, ", ")
+    } catch {
+        Error.InvalidRange => "range",
+        Error.BranchGone => "gone",
+        _ => ?,
+    }
+}
+
+test "the test chains are real linked chains" {
+    provide { std.sys.Host } {
+        for name in ["origin", "shelley"] {
+            let chain = samples(name)?
+            for i in 1..chain.len() {
+                assert blocks.inspect(chain[i].bytes, EPOCH_SLOTS)?.header.previous == .Some(chain[i - 1].hash)
+            }
+        }
+    }
+}
+
+test "a new peer hears a rollback to origin, then each header, then AwaitReply" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true)?
+        defer db.close()
+        let chain = samples("origin")?
+        append(mut db, chain)?
+        let w = ChainWindow.new()
+        let c = ChainSyncServer.headers(EPOCH_SLOTS)
+        for _ in 0..8u64 { c.request(NEXT)? }
+        assert say(message(mut c, mut w, db)? ?? [])? == "back origin"
+        for sample in chain {
+            let bytes = message(mut c, mut w, db)? ?? []
+            let reply = exchange.ChainSync.Reply.decode(bytes)?
+            assert reply is .RollForward { .. }
+            if reply is .RollForward { header, tip } {
+                assert tip == db.tip()
+                let sent = blocks.from_chain_sync(header, EPOCH_SLOTS)?
+                let stored = blocks.inspect(sample.bytes, EPOCH_SLOTS)?
+                assert sent.header == stored.header
+                assert std.bytes.eq(header[sent.start..sent.end], sample.bytes[stored.start..stored.end])
+            }
+        }
+        assert heard(mut c, mut w, db)? == ["await"]
+        assert c.awaiting()
+        assert message(mut c, mut w, db)? is .None
+    }
+}
+
+test "an awaiting peer gets new blocks after commits and waits again" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true)?
+        defer db.close()
+        let chain = samples("shelley")?
+        append(mut db, chain.view_of()[0..6])?
+        let w = ChainWindow.new()
+        let c = ChainSyncServer.headers(EPOCH_SLOTS)
+        assert ask(mut c, mut w, db, 9)? == [
+            "back origin", "forward 43197", "forward 43198", "forward 43199", "forward 43200",
+            "forward 43204", "forward 43208", "await",
+        ]
+        // The first call reports the head that the peer already read.
+        assert w.sync(db)?
+        assert !w.sync(db)?
+        append(mut db, chain.view_of()[6..7])?
+        assert w.sync(db)?
+        assert heard(mut c, mut w, db)? == ["forward 43212", "await"]
+        append(mut db, chain.view_of()[7..8])?
+        assert heard(mut c, mut w, db)? == ["forward 43216"]
+        assert !c.awaiting()
+        assert message(mut c, mut w, db)? is .None
+        // The peer saw that commit first; the caller still learns of it.
+        assert w.sync(db)?
+        assert !w.sync(db)?
+    }
+}
+
+test "FindIntersect takes the first point on the chain and rolls back to it" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true)?
+        defer db.close()
+        let chain = samples("origin")?
+        append(mut db, chain)?
+        let w = ChainWindow.new()
+        // The boundary block and the next block share slot 0; only the hash tells them apart.
+        let boundary = point_of(chain[0])?
+        let first = point_of(chain[1])?
+        let second = point_of(chain[2])?
+        let unknown: wire.Point = .At { slot: 2, hash: [9; 32] }
+        let wrong_slot: wire.Point = .At { slot: 3, hash: chain[2].hash }
+
+        let c = ChainSyncServer.headers(EPOCH_SLOTS)
+        c.request(find([unknown, wrong_slot, second, first]))?
+        assert heard(mut c, mut w, db)? == ["found ${label(second)}"]
+        assert ask(mut c, mut w, db, 3)? == ["back ${label(second)}", "forward 4", "forward 5"]
+        // A second intersection moves an idle peer back.
+        c.request(find([boundary]))?
+        assert heard(mut c, mut w, db)? == ["found ${label(boundary)}"]
+        assert ask(mut c, mut w, db, 3)? == ["back ${label(boundary)}", "forward 0", "forward 2"]
+        c.request(find([first]))?
+        assert heard(mut c, mut w, db)? == ["found ${label(first)}"]
+        assert ask(mut c, mut w, db, 2)? == ["back ${label(first)}", "forward 2"]
+        // No point found leaves the position.
+        c.request(find([unknown]))?
+        assert heard(mut c, mut w, db)? == ["not found"]
+        c.request(find([]))?
+        assert heard(mut c, mut w, db)? == ["not found"]
+        assert ask(mut c, mut w, db, 1)? == ["forward 4"]
+        c.request(find([.Origin]))?
+        assert heard(mut c, mut w, db)? == ["found origin"]
+        assert ask(mut c, mut w, db, 2)? == ["back origin", "forward 0"]
+    }
+}
+
+test "a switch rolls back only the peers past the fork, before any new block" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true)?
+        defer db.close()
+        let chain = samples("shelley")?
+        let other = samples("origin")?
+        append(mut db, chain)?
+        let w = ChainWindow.new()
+        let ahead = ChainSyncServer.headers(EPOCH_SLOTS)
+        let behind = ChainSyncServer.blocks()
+        assert ask(mut ahead, mut w, db, 16)?.len() == 10
+        assert ask(mut behind, mut w, db, 2)? == ["back origin", "forward 43197"]
+        let kept = point_of(chain[4])?
+        let tip = fork(mut db, 0xB0, 5, other.view_of()[1..5])?
+        let first = message(mut ahead, mut w, db)? ?? []
+        let reply = exchange.ChainSync.Reply.decode(first)?
+        assert reply is .RollBackward { .. }
+        if reply is .RollBackward { point, tip: seen } {
+            assert point == kept
+            assert seen == tip
+        }
+        assert heard(mut ahead, mut w, db)? == ["forward 0", "forward 2", "forward 4", "forward 5", "await"]
+        assert ask(mut behind, mut w, db, 9)? == [
+            "forward 43198", "forward 43199", "forward 43200", "forward 43204",
+            "forward 0", "forward 2", "forward 4", "forward 5", "await",
+        ]
+    }
+}
+
+test "a lagging peer rolls back to the lowest of several switches" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true)?
+        defer db.close()
+        let chain = samples("shelley")?
+        let other = samples("origin")?
+        append(mut db, chain)?
+        let w = ChainWindow.new()
+        let c = ChainSyncServer.headers(EPOCH_SLOTS)
+        assert ask(mut c, mut w, db, 30)?.len() == 10
+        let _ = fork(mut db, 0xB0, 6, other.view_of()[1..3])?
+        assert w.sync(db)?
+        let _ = fork(mut db, 0xC0, 4, other.view_of()[1..4])?
+        assert w.sync(db)?
+        let _ = fork(mut db, 0xD0, 6, other.view_of()[1..2])?
+        assert w.sync(db)?
+        assert heard(mut c, mut w, db)? == [
+            "back ${label(point_of(chain[3])?)}", "forward 0", "forward 2", "forward 0", "await",
+        ]
+        // Two switches that no one saw between them: roll back to the common block.
+        let _ = fork(mut db, 0xE0, 4, other.view_of()[1..3])?
+        let _ = fork(mut db, 0xF0, 5, other.view_of()[3..5])?
+        assert heard(mut c, mut w, db)? == [
+            "back ${label(point_of(chain[3])?)}", "forward 0", "forward 4", "forward 5", "await",
+        ]
+        // A rollback still to send moves back when its target leaves the chain.
+        let idle = ChainSyncServer.headers(EPOCH_SLOTS)
+        let top = db.tip().point
+        idle.request(find([top]))?
+        assert heard(mut idle, mut w, db)? == ["found ${label(top)}"]
+        let _ = fork(mut db, 0xA0, 3, other.view_of()[1..2])?
+        assert ask(mut idle, mut w, db, 2)? == ["back ${label(point_of(chain[2])?)}", "forward 0"]
+    }
+}
+
+test "a switch back to the same blocks needs no rollback for a peer that stayed on them" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true)?
+        defer db.close()
+        let chain = samples("shelley")?
+        let other = samples("origin")?
+        append(mut db, chain)?
+        let w = ChainWindow.new()
+        let stayed = ChainSyncServer.headers(EPOCH_SLOTS)
+        assert ask(mut stayed, mut w, db, 30)?.len() == 10
+        let _ = fork(mut db, 0xB0, 5, other.view_of()[1..3])?
+        let moved = ChainSyncServer.headers(EPOCH_SLOTS)
+        assert ask(mut moved, mut w, db, 30)?.len() == 9
+        let batch: Vec<store.Block> = []
+        for sample in chain.view_of()[5..8] { batch.push(record(sample)?) }
+        let tip = db.tip().point
+        let _ = db.commit(tip, point_of(chain[4])?, batch)?
+        assert heard(mut stayed, mut w, db)? == []
+        assert heard(mut moved, mut w, db)? == [
+            "back ${label(point_of(chain[4])?)}", "forward 43208", "forward 43212", "forward 43216", "await",
+        ]
+        let _ = fork(mut db, 0xC0, 8, other.view_of()[1..2])?
+        assert heard(mut stayed, mut w, db)? == ["forward 0", "await"]
+    }
+}
+
+test "a rollback without a replacement rolls peers back and then they wait" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true)?
+        defer db.close()
+        let chain = samples("shelley")?
+        append(mut db, chain)?
+        let w = ChainWindow.new()
+        let c = ChainSyncServer.blocks()
+        assert ask(mut c, mut w, db, 12)?.len() == 10
+        let target = point_of(chain[2])?
+        let tip = db.commit(db.tip().point, target, [])?
+        assert heard(mut c, mut w, db)? == ["back ${label(target)}", "await"]
+        assert tip == db.tip() && tip.point == target
+        // Peers that start now stream only what is left.
+        let late = ChainSyncServer.blocks()
+        assert ask(mut late, mut w, db, 5)? == ["back origin", "forward 43197", "forward 43198", "forward 43199", "await"]
+    }
+}
+
+test "past the remembered switches a peer rolls back to a block that no switch can reach" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true)?
+        defer db.close()
+        let chain = samples("shelley")?
+        let other = samples("origin")?
+        append(mut db, chain.view_of()[0..3])?
+        let w = ChainWindow.new()
+        let first = ChainSyncServer.headers(EPOCH_SLOTS)
+        let second = ChainSyncServer.headers(EPOCH_SLOTS)
+        assert ask(mut first, mut w, db, 10)?.len() == 5
+        assert ask(mut second, mut w, db, 10)?.len() == 5
+        // Each switch keeps one block more than the one before, so each one is remembered.
+        for tag in 0..64u64 {
+            let _ = fork(mut db, tag.to_u8(), db.height() - 1, other.view_of()[1..3])?
+            assert w.sync(db)?
+        }
+        assert heard(mut first, mut w, db)?.get_cloned(0) == .Some("back ${label(point_of(chain[1])?)}")
+        let _ = fork(mut db, 0xFF, db.height() - 1, other.view_of()[1..3])?
+        assert w.sync(db)?
+        // The first switch, the one that decided the rollback point, is forgotten.
+        assert heard(mut second, mut w, db)?.get_cloned(0) == .Some("back origin")
+    }
+}
+
+test "a peer far behind follows the immutable part and still rolls back exactly" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2), true)?
+        defer db.close()
+        let chain = samples("shelley")?
+        let other = samples("origin")?
+        append(mut db, chain)?
+        let w = ChainWindow.new()
+        let c = ChainSyncServer.headers(EPOCH_SLOTS)
+        assert ask(mut c, mut w, db, 30)?.len() == 10
+        // Twenty more blocks, far past the old window, seen at once.
+        for tag in 0..20u64 { let _ = fork(mut db, 0x10 + tag.to_u8(), db.height(), other.view_of()[1..2])? }
+        let events = heard(mut c, mut w, db)?
+        assert events.len() == 21 && events[20] == "await"
+        assert events[19] == "forward 0"
+        let slow = ChainSyncServer.headers(EPOCH_SLOTS)
+        assert ask(mut slow, mut w, db, 3)? == ["back origin", "forward 43197", "forward 43198"]
+        // A switch, then growth far past it before the window looks again.
+        let kept = db.point_at(db.height() - 1)? ?? .Origin
+        let _ = fork(mut db, 0xB0, db.height() - 1, other.view_of()[2..3])?
+        for tag in 0..5u64 { let _ = fork(mut db, 0xC0 + tag.to_u8(), db.height(), other.view_of()[1..2])? }
+        assert ask(mut c, mut w, db, 10)? == [
+            "back ${label(kept)}", "forward 2", "forward 0", "forward 0", "forward 0", "forward 0", "forward 0",
+            "await",
+        ]
+        assert ask(mut slow, mut w, db, 1)? == ["forward 43199"]
+    }
+}
+
+test "a window refuses a store that lacks its immutable blocks" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let one = store.open(dir.join("one")?, lab(1), true)?
+        defer one.close()
+        let two = store.open(dir.join("two")?, lab(1), true)?
+        defer two.close()
+        append(mut one, samples("shelley")?.view_of()[0..3])?
+        append(mut two, samples("origin")?.view_of()[0..3])?
+        let w = ChainWindow.new()
+        assert w.sync(one)?
+        let result = try {
+            w.sync(two)?
+            "synced"
+        } catch {
+            Error.Diverged => "diverged",
+            _ => ?,
+        }
+        assert result == "diverged"
+    }
+}
+
+test "requests past the pipeline window, out of turn or after Done are refused" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true)?
+        defer db.close()
+        let w = ChainWindow.new()
+        let c = ChainSyncServer.headers(EPOCH_SLOTS, 2)
+        assert refusal(mut c, NEXT) == "accepted"
+        assert refusal(mut c, NEXT) == "accepted"
+        assert refusal(mut c, NEXT) == "window"
+        assert refusal(mut c, find([.Origin])) == "window"
+        assert refusal(mut c, b"\x81\x01") == "cbor"
+        // An empty store holds only origin.
+        assert heard(mut c, mut w, db)? == ["back origin", "await"]
+        append(mut db, samples("origin")?.view_of()[0..1])?
+        assert heard(mut c, mut w, db)? == ["forward 0"]
+        let d = ChainSyncServer.blocks()
+        assert refusal(mut d, DONE) == "accepted"
+        assert d.is_done()
+        assert message(mut d, mut w, db)? is .None
+        assert refusal(mut d, NEXT) == "unexpected"
+        let many = ChainSyncServer.blocks()
+        assert refusal(mut many, NEXT) == "accepted"
+        let points = Vec.filled(3_000, wire.Point.Origin)
+        assert refusal(mut many, find(points.clone())) == "accepted"
+        assert refusal(mut many, find(points)) == "window"
+    }
+}
+
+test "messages pipelined behind requests are answered in order, as the reference reads them" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true)?
+        defer db.close()
+        let chain = samples("origin")?
+        append(mut db, chain)?
+        let w = ChainWindow.new()
+        let c = ChainSyncServer.headers(EPOCH_SLOTS)
+        let third = point_of(chain[2])?
+        for message in [NEXT, NEXT] { c.request(message)? }
+        c.request(find([third]))?
+        for message in [NEXT, NEXT] { c.request(message)? }
+        c.request(DONE)?
+        assert refusal(mut c, NEXT) == "unexpected"
+        assert heard(mut c, mut w, db)? == ["back origin", "forward 0", "found ${label(third)}", "back ${label(third)}", "forward 4"]
+        assert c.is_done()
+
+        let f = BlockFetchServer.new()
+        f.request(range(third, third))?
+        f.request(FETCH_DONE)?
+        assert fetch_refusal(mut f, range(third, third)) == "unexpected"
+        assert !f.is_done()
+        assert pull(mut f, mut db, 100)? == ["start", "block 2", "done"]
+        assert f.is_done()
+        f.close(mut db)
+    }
+}
+
+test "node-to-node headers are the bytes that cardano-node sends for its stored chain" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for name in ["origin", "shelley"] {
+            let db = store.open(dir.join(name)?, lab(2160), true)?
+            defer db.close()
+            append(mut db, samples(name)?)?
+            let data = std.sys.Fs.read("pkg/stream/testdata/vector-testnet-$name.headers.cbor")?
+            let d = cbor.Decoder.standard(data)?
+            let .Some(count) = d.array(data)? else { fail wire.invalid(0) }
+            let w = ChainWindow.new()
+            let c = ChainSyncServer.headers(EPOCH_SLOTS)
+            c.request(NEXT)?
+            let _ = message(mut c, mut w, db)?
+            for _ in 0..count {
+                c.request(NEXT)?
+                let e = cbor.Encoder.new()
+                e.array(3)
+                e.u64(2)
+                e.raw(wire.raw(mut d, data)?)
+                wire.put_tip(mut e, db.tip())
+                assert message(mut c, mut w, db)? == .Some(e.finish())
+            }
+        }
+    }
+}
+
+test "headers and blocks have the reference's bytes" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // CardanoNodeToNodeVersion2/Block_Byron_EBB and the node-to-client Block_Byron_EBB are
+        // these same bytes.
+        let wrapped: Vec<u8> = []
+        let _ = wrapped.push_hex_decoded("d8185857820083851a034fa0315820791f4256e14c67b9035c3b80a0826adf719d3636c18eef16c98b84b833723d515820afc0da64183bf2664f3d4eec7238d524ba607faeeab24fc100eb861dba69971b8200810081a09fff81a0")?
+        for name in ["golden-byron-ebb", "golden-byron-main", "golden-shelley"] {
+            let data = std.sys.Fs.read("fixtures/blocks/$name.block")?
+            let info = blocks.inspect(data, EPOCH_SLOTS)?
+            let db = store.open(dir.join(name)?, lab(2160), true)?
+            defer db.close()
+            let hash: [u8; 32] = [7; 32]
+            let parent: [u8; 32] = [0; 32]
+            let point: wire.Point = .At { slot: info.header.slot, hash }
+            let block = store.Block {
+                slot: info.header.slot, number: info.header.number, hash, parent,
+                bytes: data.clone(), writes: [],
+            }
+            let _ = db.commit(.Origin, .Origin, [block])?
+            let tip = cbor.Encoder.new()
+            wire.put_tip(mut tip, db.tip())
+            let w = ChainWindow.new()
+
+            // The golden Byron headers are live ones; the stored ones are checked above.
+            if name == "golden-shelley" {
+                let node = ChainSyncServer.headers(EPOCH_SLOTS)
+                node.request(NEXT)?
+                node.request(NEXT)?
+                let _ = message(mut node, mut w, db)?
+                let expected: Vec<u8> = b"\x83\x02"
+                expected.push_bytes(std.sys.Fs.read("fixtures/blocks/$name.header")?)
+                expected.push_bytes(tip.view_of())
+                assert message(mut node, mut w, db)? == .Some(expected)
+            }
+
+            let local = ChainSyncServer.blocks()
+            local.request(NEXT)?
+            local.request(NEXT)?
+            let _ = message(mut local, mut w, db)?
+            let e = cbor.Encoder.new()
+            e.tag(cbor.TAG_ENCODED_CBOR)
+            e.bytes(data)
+            if name == "golden-byron-ebb" { assert std.bytes.eq(e.view_of(), wrapped) }
+            let expected: Vec<u8> = b"\x83\x02"
+            expected.push_bytes(e.view_of())
+            expected.push_bytes(tip.view_of())
+            assert message(mut local, mut w, db)? == .Some(expected)
+
+            let fetch = BlockFetchServer.new()
+            fetch.request(range(point, point))?
+            let out = cbor.Encoder.new()
+            assert fetch.next(mut db, mut out)?
+            assert std.bytes.eq(out.view_of(), b"\x81\x02")
+            out.clear()
+            assert fetch.next(mut db, mut out)?
+            let expected: Vec<u8> = b"\x82\x04"
+            expected.push_bytes(e.view_of())
+            assert std.bytes.eq(out.view_of(), expected)
+            out.clear()
+            assert fetch.next(mut db, mut out)?
+            assert std.bytes.eq(out.view_of(), b"\x81\x05")
+            assert !fetch.next(mut db, mut out)?
+        }
+    }
+}
+
+test "ranges stream every block between their ends, one message per call, in request order" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true)?
+        defer db.close()
+        let chain = samples("shelley")?
+        append(mut db, chain)?
+        let f = BlockFetchServer.new()
+        f.request(range(point_of(chain[1])?, point_of(chain[5])?))?
+        f.request(range(point_of(chain[0])?, point_of(chain[0])?))?
+        assert pull(mut f, mut db, 100)? == [
+            "start", "block 43198", "block 43199", "block 43200", "block 43204", "block 43208", "done",
+            "start", "block 43197", "done",
+        ]
+        f.request(range(point_of(chain[7])?, point_of(chain[7])?))?
+        let out = cbor.Encoder.new()
+        assert f.next(mut db, mut out)?
+        out.clear()
+        assert f.next(mut db, mut out)?
+        let reply = exchange.BlockFetch.Reply.decode(out.view_of())?
+        assert reply is .Block { .. }
+        if reply is .Block { block } { assert std.bytes.eq(block, chain[7].bytes) }
+        assert pull(mut f, mut db, 100)? == ["done"]
+        assert fetch_refusal(mut f, FETCH_DONE) == "accepted"
+        assert f.is_done()
+        assert pull(mut f, mut db, 100)? == []
+        f.close(mut db)
+    }
+}
+
+test "a range that is not on the chain gets NoBlocks and the next range is served" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true)?
+        defer db.close()
+        let chain = samples("origin")?
+        append(mut db, chain)?
+        let boundary = point_of(chain[0])?
+        let first = point_of(chain[1])?
+        let unknown: wire.Point = .At { slot: 4, hash: [7; 32] }
+        let f = BlockFetchServer.new()
+        f.request(range(unknown, point_of(chain[4])?))?
+        f.request(range(boundary, unknown))?
+        f.request(range(boundary, first))?
+        assert pull(mut f, mut db, 100)? == ["no blocks", "no blocks", "start", "block 0", "block 0", "done"]
+        f.close(mut db)
+    }
+}
+
+test "origin and reversed ranges end the session" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true)?
+        defer db.close()
+        let chain = samples("shelley")?
+        let low = point_of(chain[0])?
+        let high = point_of(chain[1])?
+        let f = BlockFetchServer.new(1)
+        assert fetch_refusal(mut f, range(.Origin, high)) == "range"
+        assert fetch_refusal(mut f, range(low, .Origin)) == "range"
+        assert fetch_refusal(mut f, range(high, low)) == "range"
+        assert fetch_refusal(mut f, b"\x82\x00\x80") == "cbor"
+        assert fetch_refusal(mut f, range(low, high)) == "accepted"
+        assert fetch_refusal(mut f, range(low, high)) == "window"
+        f.close(mut db)
+        // The boundary block and the next block share slot 0: only the chain orders them.
+        let origin = samples("origin")?
+        append(mut db, origin)?
+        let g = BlockFetchServer.new()
+        g.request(range(point_of(origin[1])?, point_of(origin[0])?))?
+        assert attempt(mut g, mut db)? == "range"
+        g.close(mut db)
+    }
+}
+
+test "a pinned batch completes on its branch through a switch; later ranges see the new one" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true)?
+        defer db.close()
+        let chain = samples("shelley")?
+        let other = samples("origin")?
+        append(mut db, chain)?
+        let old = BlockFetchServer.new()
+        let third = point_of(chain[2])?
+        let last = point_of(chain[7])?
+        old.request(range(third, last))?
+        assert pull(mut old, mut db, 3)? == ["start", "block 43199", "block 43200"]
+        let tip = fork(mut db, 0xB0, 4, other.view_of()[1..3])?
+        assert pull(mut old, mut db, 100)? == ["block 43204", "block 43208", "block 43212", "block 43216", "done"]
+        let new = BlockFetchServer.new()
+        new.request(range(third, last))?
+        new.request(range(third, tip.point))?
+        assert pull(mut new, mut db, 100)? == ["no blocks", "start", "block 43199", "block 43200", "block 0", "block 2", "done"]
+        old.close(mut db)
+        new.close(mut db)
+    }
+}
+
+test "without a pin a batch on a replaced branch ends the session" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true, .{ count: 0 })?
+        defer db.close()
+        let chain = samples("shelley")?
+        let other = samples("origin")?
+        append(mut db, chain)?
+        let f = BlockFetchServer.new()
+        f.request(range(point_of(chain[2])?, point_of(chain[7])?))?
+        assert pull(mut f, mut db, 3)? == ["start", "block 43199", "block 43200"]
+        let tip = fork(mut db, 0xB0, 4, other.view_of()[1..3])?
+        assert attempt(mut f, mut db)? == "gone"
+        f.close(mut db)
+        // A switch above the range end changes nothing for the range.
+        let g = BlockFetchServer.new()
+        let below = db.point_at(4)? ?? .Origin
+        g.request(range(point_of(chain[0])?, below))?
+        g.request(range(point_of(chain[0])?, tip.point))?
+        assert pull(mut g, mut db, 2)? == ["start", "block 43197"]
+        let _ = fork(mut db, 0xC0, 5, other.view_of()[3..4])?
+        assert pull(mut g, mut db, 100)? == ["block 43198", "block 43199", "block 43200", "done", "no blocks"]
+        g.close(mut db)
+    }
+}
+
+test "finished, ended and closed batches release their pin" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2160), true, .{ count: 1 })?
+        defer db.close()
+        let chain = samples("shelley")?
+        append(mut db, chain)?
+        let third = point_of(chain[2])?
+        let last = point_of(chain[7])?
+        let a = BlockFetchServer.new()
+        a.request(range(third, last))?
+        assert pull(mut a, mut db, 2)? == ["start", "block 43199"]
+        assert (try db.snapshot()) is .Err(.SnapshotLimit)
+        // Over the limit a second batch goes on without a pin.
+        let b = BlockFetchServer.new()
+        b.request(range(third, last))?
+        assert pull(mut b, mut db, 100)?.len() == 8
+        assert pull(mut a, mut db, 100)?.len() == 6
+        let free = db.snapshot()?
+        db.release(free)
+        a.request(range(third, last))?
+        assert pull(mut a, mut db, 2)? == ["start", "block 43199"]
+        assert (try db.snapshot()) is .Err(.SnapshotLimit)
+        a.close(mut db)
+        let free = db.snapshot()?
+        db.release(free)
+        b.close(mut db)
+    }
+}
+
+test "immutable ranges take no pin" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2), true, .{ count: 1 })?
+        defer db.close()
+        let chain = samples("shelley")?
+        append(mut db, chain)?
+        assert db.immutable_height() == 6
+        let f = BlockFetchServer.new()
+        f.request(range(point_of(chain[0])?, point_of(chain[5])?))?
+        assert pull(mut f, mut db, 2)? == ["start", "block 43197"]
+        let free = db.snapshot()?
+        db.release(free)
+        assert pull(mut f, mut db, 100)?.len() == 6
+        f.close(mut db)
+    }
+}
+
+test "an expired pin goes on only while the chain is unchanged" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // Any later commit expires a snapshot.
+        let db = store.open(dir.join("db")?, lab(2160), true, .{ bytes: 0 })?
+        defer db.close()
+        let chain = samples("shelley")?
+        let other = samples("origin")?
+        append(mut db, chain.view_of()[0..6])?
+        let third = point_of(chain[2])?
+        let sixth = point_of(chain[5])?
+        let extended = BlockFetchServer.new()
+        extended.request(range(third, sixth))?
+        assert pull(mut extended, mut db, 2)? == ["start", "block 43199"]
+        append(mut db, chain.view_of()[6..7])?
+        assert pull(mut extended, mut db, 100)? == ["block 43200", "block 43204", "block 43208", "done"]
+        let switched = BlockFetchServer.new()
+        switched.request(range(third, sixth))?
+        assert pull(mut switched, mut db, 2)? == ["start", "block 43199"]
+        let _ = fork(mut db, 0xB0, 4, other.view_of()[1..3])?
+        assert attempt(mut switched, mut db)? == "gone"
+        extended.close(mut db)
+        switched.close(mut db)
+    }
+}
+
+test "a batch never takes blocks of a new branch, even once they are immutable" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, lab(2), true, .{ count: 0 })?
+        defer db.close()
+        let chain = samples("shelley")?
+        let other = samples("origin")?
+        append(mut db, chain)?
+        let f = BlockFetchServer.new()
+        f.request(range(point_of(chain[2])?, point_of(chain[7])?))?
+        assert pull(mut f, mut db, 2)? == ["start", "block 43199"]
+        // Replace heights 7 and 8, then grow until the new height 8 is immutable.
+        let _ = fork(mut db, 0xB0, 6, other.view_of()[1..5])?
+        assert db.immutable_height() == 8
+        assert attempt(mut f, mut db)? == "gone"
+        f.close(mut db)
+    }
+}

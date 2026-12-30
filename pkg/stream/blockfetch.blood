@@ -1,0 +1,152 @@
+namespace stream
+
+/// An inclusive range as the client asked for it.
+priv struct Range {
+    first: wire.Point
+    last: wire.Point
+}
+
+/// The server side of one BlockFetch instance. It sends the oldest requested range first, one
+/// message per call, reading one block at a time. A range comes from a single branch: a batch
+/// that reaches above the immutable height pins the store (`Store.snapshot`), so it completes on
+/// the branch it started on. Without a pin (the store's limit, or an expired snapshot), a switch
+/// below the range end fails the batch with `Error.BranchGone`.
+///
+/// Call [[BlockFetchServer.close]] when the session ends, so that no pin is left behind.
+pub struct BlockFetchServer {
+    priv state: exchange.BlockFetch
+    /// Unfinished ranges, the one being sent first.
+    priv ranges: Vec<Range>
+    /// While streaming: the height of the next block and of the range's last block.
+    priv height: u64
+    priv end: u64
+    /// The range was immutable when the batch started, so no switch can touch it.
+    priv settled: bool
+    /// Keeps the blocks of the range's branch readable through a switch.
+    priv pin: Option<store.Snapshot>
+    /// The client sent Done: finish the ranges before it, as the reference node does.
+    priv ended: bool
+}
+
+pub fn BlockFetchServer.new(window: u64 = exchange.BLOCKFETCH_WINDOW) -> BlockFetchServer {
+    BlockFetchServer {
+        state: exchange.BlockFetch.with_window(window), ranges: [], height: 0, end: 0, settled: false,
+        pin: .None, ended: false,
+    }
+}
+
+/// Takes one complete client message. It queues at most `window` ranges; on a failure, close
+/// the session.
+pub fn BlockFetchServer.request(mut c: BlockFetchServer, message: [u8])
+    fails { Error, cbor.Error, exchange.Error }
+{
+    let request = exchange.BlockFetch.Request.decode(message)?
+    if c.ended { fail exchange.Error.Unexpected }
+    if request is .RequestRange { first, last } {
+        let .At { slot: from, .. } = first else { fail .InvalidRange }
+        let .At { slot: to, .. } = last else { fail .InvalidRange }
+        if from > to { fail .InvalidRange }
+        c.state = c.state.request(request)?
+        c.ranges.push(Range { first, last })
+    } else {
+        c.ended = true
+        c.end_if_idle()?
+    }
+}
+
+/// Appends the next server message to `out`. Returns false when there is nothing to send: no
+/// range is waiting, or the client is done. On a failure, close the session.
+pub fn BlockFetchServer.next(mut c: BlockFetchServer, mut s: store.Store, mut out: cbor.Encoder) -> bool
+    needs { store.Native } fails { Error, store.Error, exchange.Error }
+{
+    match c.state.phase() {
+        .Idle | .Done => return false,
+        .Busy => c.start(mut s, mut out)?,
+        .Streaming => c.stream(mut s, mut out)?,
+    }
+    c.end_if_idle()?
+    true
+}
+
+/// The client sent Done; the instance takes no more messages.
+pub fn BlockFetchServer.is_done(c: BlockFetchServer) -> bool { c.state.phase() == .Done }
+
+/// Releases the pin of an unfinished batch.
+pub fn BlockFetchServer.close(move c: BlockFetchServer, mut s: store.Store) needs { store.Native } {
+    if c.pin is .Some(pin) { s.release(pin) }
+}
+
+priv fn BlockFetchServer.end_if_idle(mut c: BlockFetchServer) fails { exchange.Error } {
+    if c.ended && c.state.phase() == .Idle { c.state = c.state.request(.Done)? }
+}
+
+priv fn BlockFetchServer.send(mut c: BlockFetchServer, reply: exchange.BlockFetch.Reply, mut out: cbor.Encoder)
+    fails { exchange.Error }
+{
+    c.state = c.state.reply(reply)?
+    reply.put(mut out)
+}
+
+/// Answers the oldest range: StartBatch when it is on the current chain, else NoBlocks.
+priv fn BlockFetchServer.start(mut c: BlockFetchServer, mut s: store.Store, mut out: cbor.Encoder)
+    needs { store.Native } fails { Error, store.Error, exchange.Error }
+{
+    let first = s.height_of(c.ranges[0].first)?
+    let last = s.height_of(c.ranges[0].last)?
+    if first is .Some(from) && last is .Some(to) {
+        // Only an epoch boundary block and the block after it share a slot. Asked in the wrong
+        // order, the reference node closes the connection.
+        if from > to { fail .InvalidRange }
+        c.send(.StartBatch, mut out)?
+        c.height = from
+        c.end = to
+        c.settled = to <= s.immutable_height()
+        if !c.settled { c.pin = try_pin(mut s)? }
+    } else {
+        c.send(.NoBlocks, mut out)?
+        c.ranges.drop_front(1)
+    }
+}
+
+/// Sends the next block of the batch, or BatchDone.
+priv fn BlockFetchServer.stream(mut c: BlockFetchServer, mut s: store.Store, mut out: cbor.Encoder)
+    needs { store.Native } fails { Error, store.Error, exchange.Error }
+{
+    if c.height <= c.end {
+        let .Some(block) = c.read(s)? else { fail .BranchGone }
+        c.send(.Block { block: block.view_of() }, mut out)?
+        c.height += 1
+        return
+    }
+    c.send(.BatchDone, mut out)?
+    if c.pin is .Some(pin) { s.release(pin) }
+    c.pin = .None
+    c.ranges.drop_front(1)
+}
+
+/// The next block on the range's branch, or `.None` when that branch is gone.
+priv fn BlockFetchServer.read(mut c: BlockFetchServer, s: store.Store) -> Option<Vec<u8>>
+    needs { store.Native } fails { store.Error }
+{
+    if c.pin is .Some(pin) {
+        try {
+            return s.block_at(c.height, .Some(pin))?
+        } catch {
+            // Expired after much later writing: go on without it, on an unchanged chain only.
+            store.Error.SnapshotGone => c.pin = .None,
+            _ => ?,
+        }
+    }
+    // While the range end is on the chain, so is every block before it. A switched range must
+    // not continue on the new branch, even after that branch becomes immutable.
+    if !c.settled && s.point_at(c.end)? != .Some(c.ranges[0].last) { return .None }
+    s.block_at(c.height)?
+}
+
+priv fn try_pin(mut s: store.Store) -> Option<store.Snapshot> needs { store.Native } fails { store.Error } {
+    match try s.snapshot() {
+        .Ok(pin) => .Some(pin),
+        .Err(.SnapshotLimit) => .None,
+        .Err(error) => fail error,
+    }
+}

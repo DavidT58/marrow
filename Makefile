@@ -5,16 +5,21 @@ export PYTHONDONTWRITEBYTECODE := 1
 export CC := clang
 
 # Only fetch and the optional reference capture use external services.
-.PHONY: fetch build m0 m1 check reference
+.PHONY: fetch build m0 m1 check reference bundle
 fetch:
 	bash scripts/toolchain.sh
 	source "$$MARROW_CACHE/env"; blood pkg fetch
 	source "$$MARROW_CACHE/env"; bash scripts/headers.sh fetch
 	source "$$MARROW_CACHE/env"; bash scripts/plutus.sh fetch
 	source "$$MARROW_CACHE/env"; bash scripts/profiles.sh fetch
+	source "$$MARROW_CACHE/env"; python3 tools/release/bundle.py fetch
 
 build m0 m1 check:
 	tools/isolate/isolate.py offline -- bash scripts/build.sh $@
+
+bundle: build
+	tools/isolate/isolate.py offline -- bash -c 'source "$$MARROW_CACHE/env"; exec python3 tools/release/bundle.py build'
+	python3 tools/release/smoke.py .build/bundle/*.tar.gz
 
 reference:
 	source "$$MARROW_CACHE/env"; bash scripts/profiles.sh reference

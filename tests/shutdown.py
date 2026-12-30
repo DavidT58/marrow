@@ -192,11 +192,9 @@ class Node:
         while True:
             self.check()
             try:
-                page = relay.check_http(12798, '/metrics', 200).decode()
+                metrics = relay.sync_metrics()
             except OSError:
-                page = ''
-            # The legacy answer has no labels, which relay.sync_metrics needs.
-            metrics = dict(re.findall(r'^marrow_(recovery_height|recovery_target|validated_slot) (\S+)$', page, re.M))
+                metrics = {}
             height = int(metrics.get('recovery_height', 0))
             if 0 < height < total / 2:
                 assert int(metrics['recovery_target']) == total, metrics

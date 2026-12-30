@@ -127,9 +127,13 @@ def check_http(port, path, status):
 
 
 def sync_metrics():
-    metrics = check_http(12798, '/metrics', 200).decode()
-    return {line.split('{')[0].removeprefix('marrow_'): float(line.rsplit(' ', 1)[1])
-            for line in metrics.splitlines() if line.startswith('marrow_')}
+    """Both tracing modes use these names. Only serve adds a network label."""
+    result = {}
+    for line in check_http(12798, '/metrics', 200).decode().splitlines():
+        if line.startswith('marrow_'):
+            key, value = line.rsplit(' ', 1)
+            result[key.partition('{')[0].removeprefix('marrow_')] = float(value)
+    return result
 
 
 def recovery_health(relay, sock, blocks):

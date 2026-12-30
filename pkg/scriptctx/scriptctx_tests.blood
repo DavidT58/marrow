@@ -1,0 +1,649 @@
+namespace scriptctx
+
+// Public reference vectors in fixtures/scriptctx (fetch.py): the TxInfo goldens of cardano-ledger
+// 526942ec and the full contexts of aiken and amaru.
+
+// ---- reference vectors ----
+
+// One output of the UTxO of a vector, by the raw input that spends it.
+priv struct Entry {
+    input: Vec<u8>
+    output: Vec<u8>
+}
+
+priv fn more(mut d: cbor.Decoder, data: [u8], length: Option<u64>, read: u64) -> bool fails { cbor.Error } {
+    if length is .Some(count) { return read < count }
+    if !(d.peek_kind(data)? is .Break) { return true }
+    d.break_code(data)?
+    false
+}
+
+priv fn raw_item(mut d: cbor.Decoder, data: [u8]) -> [u8] from { data } fails { cbor.Error } {
+    let start = d.at()
+    d.skip(data)?
+    data[start..d.at()]
+}
+
+priv fn open(data: [u8]) -> cbor.Decoder fails { cbor.Error } {
+    cbor.Decoder.new(data, cbor.Options { max_bytes: data.len(), max_items: data.len(), max_depth: data.len() })?
+}
+
+// The entries of a UTxO map: the raw input and the raw output of each.
+priv fn utxo_entries(map: [u8]) -> Vec<Entry> fails { cbor.Error } {
+    let d = open(map)?
+    let length = d.map(map)?
+    let entries: Vec<Entry> = []
+    while more(mut d, map, length, entries.len())? {
+        let input = raw_item(mut d, map)?.to_vec()
+        let output = raw_item(mut d, map)?.to_vec()
+        entries.push(Entry { input, output })
+    }
+    entries
+}
+
+// The position in `entries` of the output that `input` spends.
+priv fn resolve(entries: Vec<Entry>, input: transaction.Input) -> Option<u64> {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.bytes(input.id)
+    e.u64(input.index.to_u64())
+    for i in 0..entries.len() {
+        if std.bytes.eq(entries[i].input.view_of(), e.view_of()) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn timeline(system_start_ms: u64) -> eras.Timeline fails { eras.Error } {
+    let shape: Vec<eras.Params> = [eras.Params {
+        epoch_length: 432_000, slot_length_ms: 1000, safe_zone: .None, genesis_window: 129_600,
+    }]
+    eras.Timeline.new(system_start_ms, move shape)?
+}
+
+priv fn body_hash(data: [u8]) -> [u8; 32] needs { headers.Native } fails { headers.NativeFault } {
+    integrity.data_hash(data)?
+}
+
+// The outputs of `inputs` from `entries`; the vectors resolve every input.
+priv fn resolved(kind: u8, entries: Vec<Entry>, inputs: [transaction.Input]) -> Vec<outputs.Output> from { entries }
+    fails { cbor.Error }
+{
+    let found = Vec.with_capacity<outputs.Output>(inputs.len())
+    for input in inputs {
+        let .Some(at) = resolve(entries, input) else { fail wire.invalid(0) }
+        found.push(outputs.parse(kind, entries[at].output.view_of())?)
+    }
+    found
+}
+
+test "the ledger translation goldens give the same TxInfo" {
+    provide { std.sys.Host, headers.Native } {
+        let file = std.sys.Fs.read("fixtures/scriptctx/ledger.cbor")?
+        let data = file.view_of()
+        let d = open(data)?
+        let records = d.array(data)?
+        let history = timeline(1_684_445_839_000_000)?
+        let index: u64 = 0
+        let mismatched: Vec<u64> = []
+        while more(mut d, data, records, index)? {
+            let _ = d.array(data)?
+            let kind = d.u64(data)?.to_u8()
+            let major = d.u64(data)?.to_u32()
+            let language = d.u64(data)?.to_u8()
+            let entries = utxo_entries(raw_item(mut d, data)?)?
+            let tx = raw_item(mut d, data)?
+            let expected = raw_item(mut d, data)?
+            let t = open(tx)?
+            let _ = t.array(tx)?
+            let body_bytes = raw_item(mut t, tx)?
+            let witness_bytes = raw_item(mut t, tx)?
+            let body = transaction.parse_body(kind, body_bytes)?
+            let w = witnesses.parse(kind, witness_bytes)?
+            let spent = resolved(kind, entries, body.inputs)?
+            let referenced = resolved(kind, entries, body.reference_inputs)?
+            let got = tx_info(body, body_bytes, body_hash(body_bytes)?, w, spent, referenced, language, major, history)?
+            if !std.bytes.eq(got.view_of(), expected) { mismatched.push(index) }
+            index += 1
+        }
+        assert index > 0
+        assert mismatched == []
+    }
+}
+
+// The datum of the spend that `output` locks: its inline datum or the witness datum with its hash.
+priv fn spending_datum(output: outputs.Output, w: witnesses.Witnesses) -> Option<Vec<u8>>
+    needs { headers.Native }
+    fails { headers.NativeFault }
+{
+    match output.datum {
+        .None => .None,
+        .Inline { data } => .Some(data.to_vec()),
+        .Hash { hash } => {
+            for datum in w.data {
+                if integrity.data_hash(datum)? == hash { return .Some(datum.to_vec()) }
+            }
+            .None
+        },
+    }
+}
+
+// The context that `arguments` gives for each redeemer of a full-context vector: one of them is the
+// expected one.
+priv fn contexts(
+    kind: u8, major: u32, language: u8, start: u64, tx: [u8], utxo: [u8],
+) -> Vec<Vec<u8>>
+    needs { headers.Native }
+    fails { Refusal, scriptdata.Error, scriptgov.Refusal, cbor.Error, headers.NativeFault, eras.Error }
+{
+    let t = open(tx)?
+    let _ = t.array(tx)?
+    let body_bytes = raw_item(mut t, tx)?
+    let witness_bytes = raw_item(mut t, tx)?
+    let body = transaction.parse_body(kind, body_bytes)?
+    let w = witnesses.parse(kind, witness_bytes)?
+    let entries = utxo_entries(utxo)?
+    let spent = resolved(kind, entries, body.inputs)?
+    let referenced = resolved(kind, entries, body.reference_inputs)?
+    let history = timeline(start)?
+    let found: Vec<Vec<u8>> = []
+    for i in 0..w.redeemers.len() {
+        let redeemer = w.redeemers[i]
+        let datum: Option<Vec<u8>> = if redeemer.purpose == purposes.SPEND {
+            spending_datum(spent[redeemer.index.to_u64()], w)?
+        } else {
+            .None
+        }
+        let run = purposes.Run {
+            purpose: redeemer.purpose,
+            index: redeemer.index,
+            hash: [0; 28],
+            language,
+            script: body_bytes[0..0],
+            datum: if datum is .Some(bytes) { .Some(bytes.view_of()) } else { .None },
+            redeemer,
+        }
+        let runs: [purposes.Run; 1] = [run]
+        let args = arguments(
+            body, body_bytes, body_hash(body_bytes)?, w, spent, referenced, runs, major, history)?
+        let expected_count: u64 = if language == 3 { 1 } else if datum.is_some() { 3 } else { 2 }
+        assert args.len() == 1 && args[0].len() == expected_count
+        found.push(args[0][expected_count - 1].clone())
+    }
+    found
+}
+
+test "the full contexts of aiken and amaru" {
+    provide { std.sys.Host, headers.Native } {
+        let file = std.sys.Fs.read("fixtures/scriptctx/contexts.cbor")?
+        let data = file.view_of()
+        let d = open(data)?
+        let records = d.array(data)?
+        let index: u64 = 0
+        let mismatched: Vec<str> = []
+        while more(mut d, data, records, index)? {
+            let _ = d.array(data)?
+            let name = std.text.from_utf8_slice(d.str_slice(data)?)?
+            let kind = d.u64(data)?.to_u8()
+            let major = d.u64(data)?.to_u32()
+            let language = d.u64(data)?.to_u8()
+            let start = d.u64(data)?
+            let tx = raw_item(mut d, data)?
+            let utxo = raw_item(mut d, data)?
+            let expected = raw_item(mut d, data)?
+            let found = contexts(kind, major, language, start, tx, utxo)?
+            let matched = false
+            for context in found {
+                if std.bytes.eq(context.view_of(), expected) { matched = true }
+            }
+            if !matched { mismatched.push(name) }
+            index += 1
+        }
+        assert index == 14
+        assert mismatched == []
+    }
+}
+
+// ---- the era, language and field gates ----
+
+priv const KEY_ADDRESS: u8 = 0x61
+priv const SCRIPT_ADDRESS: u8 = 0x71
+// The CRC32 of a mainnet Byron address is right; its hashes are public test data.
+priv const BYRON: str = "82d818582183581c4bf3c2ee56bfef278d65f7388c46efa12a1069698e474f77adf0cf6aa0001ab4aad9a5"
+
+priv fn enterprise(header: u8, hash: u8) -> Vec<u8> {
+    let out = Vec.filled<u8>(29, hash)
+    out[0] = header
+    out
+}
+
+priv fn put_input(mut e: cbor.Encoder, seed: u8) {
+    let id: [u8; 32] = [seed; 32]
+    e.array(2)
+    e.bytes(id)
+    e.u64(0)
+}
+
+// The array form `[address, coin]`, which every era reads.
+priv fn coin_output(address: [u8]) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.bytes(address)
+    e.u64(2_000_000)
+    e.finish()
+}
+
+// The map form of Babbage and Conway with an inline datum, a Plutus V2 reference script or both;
+// an empty one is absent.
+priv fn map_output(address: [u8], datum: [u8], script: [u8]) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    let extra: u64 = (if datum.is_empty() { 0 } else { 1 }) + (if script.is_empty() { 0 } else { 1 })
+    e.map(2 + extra)
+    e.u64(0)
+    e.bytes(address)
+    e.u64(1)
+    e.u64(2_000_000)
+    if !datum.is_empty() {
+        e.u64(2)
+        e.array(2)
+        e.u64(1)
+        e.tag(24)
+        e.bytes(datum)
+    }
+    if !script.is_empty() {
+        let inner = cbor.Encoder.new()
+        inner.array(2)
+        inner.u64(2)
+        inner.bytes(script)
+        e.u64(3)
+        e.tag(24)
+        e.bytes(inner.view_of())
+    }
+    e.finish()
+}
+
+// A body that spends the inputs of `spends`, with one output, a fee and `count` more fields, whose
+// keys and values are `extra`.
+priv fn body_of(spends: [u8], count: u64, extra: [u8]) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.map(3 + count)
+    e.u64(0)
+    e.array(spends.len())
+    for seed in spends { put_input(mut e, seed) }
+    e.u64(1)
+    e.array(1)
+    e.raw(coin_output(enterprise(KEY_ADDRESS, 0x33).view_of()).view_of())
+    e.u64(2)
+    e.u64(170_000)
+    e.raw(extra)
+    e.finish()
+}
+
+// Field `key` with the inputs of `seeds`, such as the reference inputs (18).
+priv fn input_field(key: u64, seeds: [u8]) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.u64(key)
+    e.array(seeds.len())
+    for seed in seeds { put_input(mut e, seed) }
+    e.finish()
+}
+
+priv fn uint_field(key: u64, value: u64) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.u64(key)
+    e.u64(value)
+    e.finish()
+}
+
+// A vote of the DRep key 0x44.. on one action (field 19).
+priv fn vote_field() -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.u64(19)
+    e.map(1)
+    e.array(2)
+    e.u64(2)
+    let hash: [u8; 28] = [0x44; 28]
+    e.bytes(hash)
+    e.map(1)
+    put_input(mut e, 0x55)
+    e.array(2)
+    e.u64(1)
+    e.null()
+    e.finish()
+}
+
+// Field 5: a withdrawal of the script 0x22.. and one of the key 0x11...
+priv fn withdrawal_field() -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.u64(5)
+    e.map(2)
+    e.bytes(enterprise(0xf1, 0x22).view_of())
+    e.u64(1)
+    e.bytes(enterprise(0xe1, 0x11).view_of())
+    e.u64(2)
+    e.finish()
+}
+
+// The witness set with one redeemer of `purpose` and `index`, or none for purpose 255.
+priv fn redeemer_set(purpose: u8, index: u64) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    if purpose == 255 {
+        e.map(0)
+        return e.finish()
+    }
+    e.map(1)
+    e.u64(5)
+    e.array(1)
+    e.array(4)
+    e.u64(purpose.to_u64())
+    e.u64(index)
+    e.u64(42)
+    e.array(2)
+    e.u64(1)
+    e.u64(1)
+    e.finish()
+}
+
+priv fn horizon_history() -> eras.Timeline fails { eras.Error } {
+    let shape: Vec<eras.Params> = [eras.Params {
+        epoch_length: 100, slot_length_ms: 1000, safe_zone: .Some(100), genesis_window: 100,
+    }]
+    eras.Timeline.new(1_000_000, move shape)?
+}
+
+// The TxInfo of `body` with the outputs that its inputs and reference inputs spend.
+priv fn build(
+    kind: u8, major: u32, language: u8, body: [u8], witness: [u8],
+    spent: [Vec<u8>], referenced: [Vec<u8>], history: eras.Timeline,
+) -> Vec<u8>
+    needs { headers.Native }
+    fails { Refusal, scriptdata.Error, scriptgov.Refusal, cbor.Error, headers.NativeFault }
+{
+    let parsed = transaction.parse_body(kind, body)?
+    let w = witnesses.parse(kind, witness)?
+    let spends = Vec.with_capacity<outputs.Output>(spent.len())
+    for i in 0..spent.len() { spends.push(outputs.parse(kind, spent[i].view_of())?) }
+    let references = Vec.with_capacity<outputs.Output>(referenced.len())
+    for i in 0..referenced.len() { references.push(outputs.parse(kind, referenced[i].view_of())?) }
+    let id: [u8; 32] = [0x99; 32]
+    tx_info(parsed, body, id, w, spends, references, language, major, history)?
+}
+
+// What [[build]] gives: "built" or the name of the refusal.
+priv fn outcome(
+    kind: u8, major: u32, language: u8, body: [u8], witness: [u8],
+    spent: [Vec<u8>], referenced: [Vec<u8>], history: eras.Timeline,
+) -> str
+    needs { headers.Native }
+    fails { scriptdata.Error, scriptgov.Refusal, cbor.Error, headers.NativeFault }
+{
+    let _ = build(kind, major, language, body, witness, spent, referenced, history) catch {
+        Refusal.Era { .. } => return "era",
+        Refusal.Language { .. } => return "language",
+        Refusal.Time { .. } => return "time",
+        Refusal.Pointer { .. } => return "pointer",
+        Refusal.ReferenceInputs => return "reference inputs",
+        Refusal.InputOverlap => return "overlap",
+        scriptdata.Error.ByronAddress => return "byron",
+        scriptdata.Error.InlineDatum => return "inline datum",
+        scriptdata.Error.ReferenceScript => return "reference script",
+        scriptgov.Refusal.VotingProceduresNotSupported => return "votes",
+        scriptgov.Refusal.TreasuryDonationNotSupported => return "donation",
+        scriptgov.Refusal.CurrentTreasuryNotSupported => return "treasury",
+        _ => ?,
+    }
+    "built"
+}
+
+priv fn contains(data: [u8], part: [u8]) -> bool {
+    if part.len() > data.len() { return false }
+    for at in 0..=data.len() - part.len() {
+        if std.bytes.eq(data[at..at + part.len()], part) { return true }
+    }
+    false
+}
+
+priv fn hex(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(text)? }
+
+// The outcome of a transaction that spends one output at a key address.
+priv fn key_spend(kind: u8, major: u32, language: u8) -> str
+    needs { headers.Native }
+    fails { scriptdata.Error, scriptgov.Refusal, cbor.Error, headers.NativeFault, eras.Error }
+{
+    let body = body_of([0xaa], 0, b"")
+    let none = redeemer_set(255, 0)
+    let spent = [coin_output(enterprise(KEY_ADDRESS, 1).view_of())]
+    outcome(kind, major, language, body.view_of(), none.view_of(), spent, [], timeline(1_000_000)?)?
+}
+
+test "the era and the language bound the context" {
+    provide { headers.Native } {
+        assert key_spend(5, 5, 1)? == "built"
+        assert key_spend(5, 6, 1)? == "built"
+        assert key_spend(6, 8, 2)? == "built"
+        assert key_spend(7, 9, 3)? == "built"
+        assert key_spend(7, 11, 3)? == "built"
+        // The protocol version of another era.
+        assert key_spend(5, 4, 1)? == "era"
+        assert key_spend(5, 7, 1)? == "era"
+        assert key_spend(6, 9, 2)? == "era"
+        assert key_spend(7, 8, 3)? == "era"
+        assert key_spend(7, 12, 3)? == "era"
+        // A language that the era lacks.
+        assert key_spend(5, 6, 2)? == "language"
+        assert key_spend(6, 8, 3)? == "language"
+        assert key_spend(7, 10, 0)? == "language"
+        assert key_spend(7, 10, 4)? == "language"
+    }
+}
+
+// The outcome of a transaction that spends `output` alone.
+priv fn spend_of(kind: u8, major: u32, language: u8, output: Vec<u8>) -> str
+    needs { headers.Native }
+    fails { scriptdata.Error, scriptgov.Refusal, cbor.Error, headers.NativeFault, eras.Error }
+{
+    let body = body_of([0xaa], 0, b"")
+    let none = redeemer_set(255, 0)
+    outcome(kind, major, language, body.view_of(), none.view_of(), [output.clone()], [], timeline(1_000_000)?)?
+}
+
+test "each era shows its inputs and outputs or refuses them" {
+    provide { headers.Native } {
+        let history = timeline(1_000_000)?
+        let none = redeemer_set(255, 0)
+        let key = enterprise(KEY_ADDRESS, 1)
+        let byron = hex(BYRON)?
+        let plain = coin_output(key.view_of())
+        let datum = hex("d87980")?
+        let script = hex("4e4d01000033222220051200120011")?
+        let inline = map_output(key.view_of(), datum.view_of(), b"")
+        let referring = map_output(key.view_of(), b"", script.view_of())
+        // Byron addresses: Alonzo leaves them out, later eras refuse them.
+        assert spend_of(6, 8, 2, coin_output(byron.view_of()))? == "byron"
+        assert spend_of(7, 10, 3, coin_output(byron.view_of()))? == "byron"
+        // Inline datums need V2 and reference scripts refuse V1 in Babbage only.
+        assert spend_of(6, 8, 1, inline)? == "inline datum"
+        assert spend_of(7, 10, 1, inline)? == "inline datum"
+        assert spend_of(6, 8, 2, inline)? == "built"
+        assert spend_of(6, 8, 1, referring)? == "reference script"
+        assert spend_of(7, 10, 1, referring)? == "built"
+        assert spend_of(6, 8, 2, referring)? == "built"
+
+        let two = body_of([0xaa, 0xbb], 0, b"")
+        let mixed = [plain.clone(), coin_output(byron.view_of())]
+        let info = build(5, 6, 1, two.view_of(), none.view_of(), mixed, [], history)?
+        let shelley_id: [u8; 32] = [0xaa; 32]
+        let byron_id: [u8; 32] = [0xbb; 32]
+        assert contains(info.view_of(), shelley_id) && !contains(info.view_of(), byron_id)
+    }
+}
+
+test "reference inputs, governance fields and input overlap gate the legacy and V3 contexts" {
+    provide { headers.Native } {
+        let history = timeline(1_000_000)?
+        let none = redeemer_set(255, 0)
+        let key = enterprise(KEY_ADDRESS, 1)
+        let plain = coin_output(key.view_of())
+        let datum = hex("d87980")?
+        let inline = map_output(key.view_of(), datum.view_of(), b"")
+        let reference = input_field(18, [0xcc])
+        let body = body_of([0xaa], 1, reference.view_of())
+        let spent = [plain.clone()]
+        assert outcome(6, 8, 1, body.view_of(), none.view_of(), spent, [plain.clone()], history)? == "reference inputs"
+        assert outcome(6, 8, 2, body.view_of(), none.view_of(), spent, [plain.clone()], history)? == "built"
+        assert outcome(7, 10, 1, body.view_of(), none.view_of(), spent, [plain.clone()], history)? == "built"
+        assert outcome(7, 10, 1, body.view_of(), none.view_of(), spent, [inline.clone()], history)? == "inline datum"
+
+        let fields: [(Vec<u8>, str); 3] = [
+            (vote_field(), "votes"),
+            (uint_field(21, 7), "treasury"),
+            (uint_field(22, 7), "donation"),
+        ]
+        for (field, refusal) in fields {
+            let governed = body_of([0xaa], 1, field.view_of())
+            for language in [1u8, 2] {
+                assert outcome(7, 10, language, governed.view_of(), none.view_of(), spent, [], history)? == refusal
+            }
+            assert outcome(7, 10, 3, governed.view_of(), none.view_of(), spent, [], history)? == "built"
+        }
+
+        let shared = input_field(18, [0xaa])
+        let overlapping = body_of([0xaa], 1, shared.view_of())
+        assert outcome(7, 11, 3, overlapping.view_of(), none.view_of(), spent, [plain.clone()], history)? == "overlap"
+        assert outcome(7, 10, 3, overlapping.view_of(), none.view_of(), spent, [plain.clone()], history)? == "built"
+        assert outcome(7, 11, 2, overlapping.view_of(), none.view_of(), spent, [plain.clone()], history)? == "built"
+
+        // A redeemer for a mint that the body does not have.
+        let dangling = redeemer_set(1, 0)
+        let unminted = body_of([0xaa], 0, b"")
+        assert outcome(7, 10, 2, unminted.view_of(), dangling.view_of(), spent, [], history)? == "pointer"
+        assert outcome(7, 10, 1, unminted.view_of(), dangling.view_of(), spent, [], history)? == "built"
+    }
+}
+
+test "the validity range closes a lone upper bound only before Conway" {
+    provide { headers.Native } {
+        let history = timeline(1_000_000)?
+        let none = redeemer_set(255, 0)
+        let spent = [coin_output(enterprise(KEY_ADDRESS, 1).view_of())]
+        let from = uint_field(8, 3)
+        let to = uint_field(3, 5)
+        let bounds = from.clone()
+        bounds.push_bytes(to.view_of())
+        let both = body_of([0xaa], 2, bounds.view_of())
+        let lower = body_of([0xaa], 1, from.view_of())
+        let upper = body_of([0xaa], 1, to.view_of())
+        let always = body_of([0xaa], 0, b"")
+        let cases: [(u8, u32, Vec<u8>, str); 8] = [
+            (5, 6, always.clone(), "d8799fd8799fd87980d87a80ffd8799fd87b80d87a80ffff"),
+            (5, 6, lower.clone(), "d8799fd8799fd87a9f1a000f4df8ffd87a80ffd8799fd87b80d87a80ffff"),
+            (5, 6, upper.clone(), "d8799fd8799fd87980d87a80ffd8799fd87a9f1a000f55c8ffd87a80ffff"),
+            (5, 6, both.clone(), "d8799fd8799fd87a9f1a000f4df8ffd87a80ffd8799fd87a9f1a000f55c8ffd87980ffff"),
+            (7, 10, always.clone(), "d8799fd8799fd87980d87a80ffd8799fd87b80d87a80ffff"),
+            (7, 10, lower.clone(), "d8799fd8799fd87a9f1a000f4df8ffd87a80ffd8799fd87b80d87a80ffff"),
+            (7, 10, upper.clone(), "d8799fd8799fd87980d87a80ffd8799fd87a9f1a000f55c8ffd87980ffff"),
+            (7, 10, both.clone(), "d8799fd8799fd87a9f1a000f4df8ffd87a80ffd8799fd87a9f1a000f55c8ffd87980ffff"),
+        ]
+        for (kind, major, body, range) in cases {
+            let info = build(kind, major, 1, body.view_of(), none.view_of(), spent, [], history)?
+            assert contains(info.view_of(), hex(range)?.view_of())
+        }
+
+        // A bound past the horizon refuses the context, but only of a transaction with scripts.
+        let late = body_of([0xaa], 1, uint_field(3, 150).view_of())
+        assert outcome(7, 10, 3, late.view_of(), none.view_of(), spent, [], horizon_history()?)? == "time"
+        let parsed = transaction.parse_body(7, late.view_of())?
+        let w = witnesses.parse(7, none.view_of())?
+        let outs = [outputs.parse(7, spent[0].view_of())?]
+        let id: [u8; 32] = [0x99; 32]
+        assert arguments(parsed, late.view_of(), id, w, outs, [], [], 10, horizon_history()?)?.is_empty()
+    }
+}
+
+test "withdrawals follow the Plutus credential order before V3 and the ledger order in V3" {
+    provide { headers.Native } {
+        let history = timeline(1_000_000)?
+        let none = redeemer_set(255, 0)
+        let spent = [coin_output(enterprise(KEY_ADDRESS, 1).view_of())]
+        let body = body_of([0xaa], 1, withdrawal_field().view_of())
+        let key = "581c11111111111111111111111111111111111111111111111111111111"
+        let script = "581c22222222222222222222222222222222222222222222222222222222"
+        let key_cred = "d8799f${key}ff"
+        let script_cred = "d87a9f${script}ff"
+        let v1 = "9fd8799fd8799f${key_cred}ff02ffd8799fd8799f${script_cred}ff01ffff"
+        let v2 = "a2d8799f${key_cred}ff02d8799f${script_cred}ff01"
+        let v3 = "a2${script_cred}01${key_cred}02"
+        for (language, expected) in [(1u8, v1), (2, v2), (3, v3)] {
+            let info = build(7, 10, language, body.view_of(), none.view_of(), spent, [], history)?
+            assert contains(info.view_of(), hex(expected)?.view_of())
+        }
+    }
+}
+
+// The runs of the spend of input 0 and of the mint of `policy`, with the two redeemers of `w`.
+priv fn runs_of(language: u8, datum: [u8], policy: [u8; 28], w: witnesses.Witnesses) -> Vec<purposes.Run>
+    from { datum, w }
+{
+    [
+        purposes.Run {
+            purpose: purposes.SPEND, index: 0, hash: [0; 28], language, script: b"",
+            datum: .Some(datum), redeemer: w.redeemers[0],
+        },
+        purposes.Run {
+            purpose: purposes.MINT, index: 0, hash: policy, language, script: b"",
+            datum: .None, redeemer: w.redeemers[1],
+        },
+    ]
+}
+
+test "the arguments hold datum, redeemer and purpose before V3 and one context in V3" {
+    provide { headers.Native } {
+        let history = timeline(1_000_000)?
+        let datum = hex("9f01ff")?
+        let locked = map_output(enterprise(SCRIPT_ADDRESS, 0x77).view_of(), datum.view_of(), b"")
+        let spent = [locked]
+        // Mint one asset of policy 0x88...
+        let mint = cbor.Encoder.new()
+        mint.u64(9)
+        mint.map(1)
+        let policy: [u8; 28] = [0x88; 28]
+        mint.bytes(policy)
+        mint.map(1)
+        mint.bytes(b"m")
+        mint.u64(1)
+        let body = body_of([0xaa], 1, mint.view_of())
+        // Redeemers 42 for the spend and the mint.
+        let set = cbor.Encoder.new()
+        set.map(1)
+        set.u64(5)
+        set.array(2)
+        for purpose in [0u64, 1] {
+            set.array(4)
+            set.u64(purpose)
+            set.u64(0)
+            set.u64(42)
+            set.array(2)
+            set.u64(1)
+            set.u64(1)
+        }
+        let parsed = transaction.parse_body(7, body.view_of())?
+        let w = witnesses.parse(7, set.view_of())?
+        let outs = [outputs.parse(7, spent[0].view_of())?]
+        let id: [u8; 32] = [0x99; 32]
+        let txid = "5820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let v2 = arguments(parsed, body.view_of(), id, w, outs, [], runs_of(2, datum.view_of(), policy, w), 10, history)?
+        assert v2.len() == 2 && v2[0].len() == 3 && v2[1].len() == 2
+        assert std.bytes.eq(v2[0][0].view_of(), datum.view_of())
+        assert std.bytes.eq(v2[0][1].view_of(), hex("182a")?.view_of())
+        // `Spending (TxOutRef (TxId id) 0)` and `Minting policy` end the contexts.
+        let spending = hex("d87a9fd8799fd8799f${txid}ff00ffffff")?
+        let minting = hex("d8799f581c88888888888888888888888888888888888888888888888888888888ffff")?
+        assert v2[0][2].view_of()[v2[0][2].len() - spending.len()..v2[0][2].len()] == spending.view_of()
+        assert v2[1][1].view_of()[v2[1][1].len() - minting.len()..v2[1][1].len()] == minting.view_of()
+
+        let v3 = arguments(parsed, body.view_of(), id, w, outs, [], runs_of(3, datum.view_of(), policy, w), 10, history)?
+        assert v3.len() == 2 && v3[0].len() == 1 && v3[1].len() == 1
+        // Redeemer and `SpendingScript (TxOutRef id 0) (Just datum)`.
+        let info = hex("182ad87a9fd8799f${txid}00ffd8799f9f01ffffffff")?
+        assert v3[0][0].view_of()[v3[0][0].len() - info.len()..v3[0][0].len()] == info.view_of()
+    }
+}

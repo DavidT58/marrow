@@ -1,0 +1,200 @@
+// What the ledger did to the UTxO set at one stored block, and where to find its parts. The
+// ledger accepted the block before the store kept it, so this reads the bytes and resolves the
+// spends; it checks no signature and no ledger rule.
+namespace bfproject
+
+/// The table of the outputs that a hard fork removed: an output reference to the store height of
+/// the block that crossed the fork. Such an output keeps its record and has no spending one.
+pub const REMOVED: u8 = 9
+
+/// Stages the outputs that the chain starts with and returns them in input order: the outputs
+/// that `origin` builds from the Byron and Shelley genesis files, so after the translations of a
+/// chain that starts after Byron. Call it once, into the batch of the first block.
+pub fn genesis(byron: [u8], shelley: [u8], network: origin.Network, mut batch: bfrows.Batch) -> Vec<bfrows.Coin>
+    needs { headers.Native } fails { apitypes.Error } {
+    let initial = try { origin.initial_utxo(byron, shelley, network)? } catch {
+        headers.NativeFault { call, code } => fail native(call, code),
+        e => fail internal("genesis outputs: $e"),
+    }
+    let coins = Vec.with_capacity<bfrows.Coin>(initial.outputs.len())
+    for output in initial.outputs {
+        let coin = bootstrap(output.input.id, output.input.index.to_u64(), output.address.view_of(), output.lovelace)
+        put_output(mut batch, coin)
+        coins.push(move coin)
+    }
+    coins
+}
+
+/// Stages the records of the stored block `[kind, block]` at `height`, the first block at height
+/// 1, and returns what it did. `time` must hold the era of the block's slot, and `epoch_slots` is
+/// the Byron epoch length. Project the blocks in order: the outputs that the block spends must
+/// be in `history` or in `batch`. After a failure drop the batch, which can hold a part of
+/// the block.
+pub fn project(
+    history: store.Store, raw: [u8], height: u64, time: eras.Timeline, epoch_slots: u64, mut batch: bfrows.Batch,
+) -> bfrows.Block needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let info = blocks.inspect(raw, epoch_slots) catch {
+        cbor.Error { at, fault } => fail internal("stored block: $fault at byte $at"),
+    }
+    let header = info.header
+    let at = time.epoch_of(header.slot) catch { e => fail internal("epoch of slot ${header.slot}: $e") }
+    let hash = headers.header_hash(header.kind, raw[info.start..info.end]) catch {
+        headers.NativeFault { call, code } => fail native(call, code),
+    }
+    let block = bfrows.Block {
+        height, slot: header.slot, number: header.number, hash, epoch: at.epoch, epoch_slot: at.slot_in_epoch,
+        kind: header.kind, pool: .None, effects: [],
+    }
+    if header.kind == blocks.BYRON_MAIN {
+        byron(history, raw, mut block, mut batch)?
+    } else if header.kind >= blocks.SHELLEY {
+        shelley(history, raw, info, mut block, mut batch)?
+    }
+
+    let position = bfrows.number(height)
+    // A boundary block has the slot of the first block of its epoch and the number of the block
+    // before it, so neither leads to it.
+    if header.kind != blocks.BYRON_BOUNDARY {
+        batch.put(bfrows.key(bfrows.SLOT, bfrows.number(header.slot).view_of()), position.clone())
+        batch.put(bfrows.key(bfrows.NUMBER, bfrows.number(header.number).view_of()), position.clone())
+    }
+    batch.put(bfrows.key(bfrows.HASH, hash), move position)
+    block
+}
+
+priv fn byron(history: store.Store, raw: [u8], mut block: bfrows.Block, mut batch: bfrows.Batch)
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let txs = try { byrontx.parse_block(raw)? } catch {
+        cbor.Error { at, fault } => fail internal("Byron block: $fault at byte $at"),
+        headers.NativeFault { call, code } => fail native(call, code),
+    }
+    for tx in txs {
+        let created = Vec.with_capacity<bfrows.Coin>(tx.outputs.len())
+        for index in 0..tx.outputs.len() {
+            let output = tx.outputs[index]
+            created.push(bootstrap(tx.id, index, output.address.view_of(), output.lovelace))
+        }
+        settle(history, mut block, mut batch, tx.id, true, tx.inputs.view_of(), move created)?
+    }
+}
+
+priv fn shelley(history: store.Store, raw: [u8], info: blocks.Block, mut block: bfrows.Block, mut batch: bfrows.Batch)
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let kind = info.header.kind
+    let (issuer, body_size, body_hash) = commitments(kind, raw[info.start..info.end]) catch {
+        headers.Malformed { at, what } => fail internal("block header: $what at byte $at"),
+    }
+    // The hash of the issuer's cold key names the pool. The genesis delegates of the overlay
+    // slots have one too, but no registered pool.
+    let pool: [u8; 28] = [0; 28]
+    headers.blake2b(issuer, mut pool) catch { headers.NativeFault { call, code } => fail native(call, code) }
+    block.pool = .Some(pool)
+
+    let txs = try { txseq.parse(raw, kind, info.end, body_size, body_hash)? } catch {
+        headers.NativeFault { call, code } => fail native(call, code),
+        txseq.Malformed { at, what } => fail internal("block body: $what at byte $at"),
+        e => fail internal("block body: $e"),
+    }
+    for tx in txs {
+        let id: [u8; 32] = [0; 32]
+        headers.blake2b(tx.body, mut id) catch { headers.NativeFault { call, code } => fail native(call, code) }
+        let body = transaction.parse_body(kind, tx.body) catch {
+            cbor.Error { at, fault } => fail internal("transaction body: $fault at byte $at"),
+        }
+        let created = Vec.new<bfrows.Coin>()
+        if tx.phase2_valid {
+            for index in 0..body.outputs.len() {
+                created.push(produced(id, index, kind, body.outputs[index].of(tx.body)))
+            }
+        } else if body.collateral_return is .Some(span) {
+            // The return of a failed script takes the index after all the ordinary outputs.
+            created.push(produced(id, body.outputs.len(), kind, span.of(tx.body)))
+        }
+        // A failed script spends the collateral in place of the inputs.
+        let consumed = if tx.phase2_valid { body.inputs.view_of() } else { body.collateral.view_of() }
+        settle(history, mut block, mut batch, id, tx.phase2_valid, consumed, move created)?
+    }
+}
+
+/// The issuer key and the two commitments to the body of a Shelley-based header. Shelley to
+/// Alonzo use the TPraos form.
+priv fn commitments(kind: u8, header: [u8]) -> ([u8; 32], u64, [u8; 32]) fails { headers.Malformed } {
+    if kind >= blocks.BABBAGE {
+        let praos = headers.parse(header)?
+        return (praos.issuer_vkey, praos.body_size, praos.body_hash)
+    }
+    let tpraos = headers.parse_tpraos(header)?
+    (tpraos.header.issuer_vkey, tpraos.header.body_size, tpraos.header.body_hash)
+}
+
+/// Stages the removals that a hard fork made before the transactions of `block`, from `change`,
+/// the ledger's record of the same block: the zero outputs at the Shelley fork and the unspent
+/// AVVM outputs at the Allegra fork. Returns them as the history holds them, so that other
+/// indexes can retire them.
+pub fn translation(history: store.Store, block: bfrows.Block, change: ledger.Change, mut batch: bfrows.Batch)
+    -> Vec<bfrows.Coin> needs { store.Native } fails { apitypes.Error } {
+    let undos = change.outputs()
+    // The ledger records the forks first, then one change for each transaction.
+    retire(history, undos[..undos.len() - change.transactions], block.height, mut batch)?
+}
+
+priv fn retire(history: store.Store, forks: [utxo.Undo], height: u64, mut batch: bfrows.Batch)
+    -> Vec<bfrows.Coin> needs { store.Native } fails { apitypes.Error } {
+    let coins: Vec<bfrows.Coin> = []
+    for fork in forks {
+        for entry in fork.spent {
+            let coin = held(history, batch, entry.input)?
+            batch.put(bfrows.key(REMOVED, bfrows.outref(coin.id, coin.index).view_of()), bfrows.number(height))
+            coins.push(move coin)
+        }
+    }
+    coins
+}
+
+// Resolves what the next transaction of the block spends, among the outputs of the blocks before
+// and of the earlier transactions of this one, and stages its records. A spent output keeps its
+// record, so that the transaction that spent it can show it.
+priv fn settle(
+    history: store.Store, mut block: bfrows.Block, mut batch: bfrows.Batch, id: [u8; 32], valid: bool,
+    consumed: [transaction.Input], move created: Vec<bfrows.Coin>,
+) needs { store.Native } fails { apitypes.Error } {
+    let spent = Vec.with_capacity<bfrows.Coin>(consumed.len())
+    for input in consumed {
+        let coin = held(history, batch, input)?
+        batch.put(bfrows.key(bfrows.SPENT, bfrows.outref(coin.id, coin.index).view_of()), id.to_vec())
+        spent.push(move coin)
+    }
+    for coin in created { put_output(mut batch, coin) }
+    batch.put(bfrows.key(bfrows.TX, id), bfrows.location(block.height, block.effects.len(), 0))
+    block.effects.push(bfrows.Effect { id, valid, spent, created })
+}
+
+// An output that the history holds, from the blocks before or from this one.
+priv fn held(history: store.Store, batch: bfrows.Batch, input: transaction.Input) -> bfrows.Coin
+    needs { store.Native } fails { apitypes.Error } {
+    let index = input.index.to_u64()
+    let reference = bfrows.outref(input.id, index)
+    let .Some(data) = batch.get(history, bfrows.key(bfrows.OUTPUT, reference.view_of()).view_of())? else {
+        fail internal("output ${std.enc.hex_32(input.id)}#$index is not in the history")
+    }
+    bfrows.coin(input.id, index, data.view_of())?
+}
+
+/// A Byron or genesis output as the ledger keeps it: the coin-only form of the Shelley era.
+priv fn bootstrap(id: [u8; 32], index: u64, address: [u8], lovelace: u64) -> bfrows.Coin {
+    let cell = utxo.Cell.coin_only(address, lovelace)
+    bfrows.Coin { id, index, kind: cell.kind, raw: cell.bytes().to_vec() }
+}
+
+/// An output of a Shelley-based transaction, in the exact bytes of its body.
+priv fn produced(id: [u8; 32], index: u64, kind: u8, raw: [u8]) -> bfrows.Coin {
+    bfrows.Coin { id, index, kind, raw: raw.to_vec() }
+}
+
+priv fn put_output(mut batch: bfrows.Batch, coin: bfrows.Coin) {
+    batch.put(bfrows.key(bfrows.OUTPUT, bfrows.outref(coin.id, coin.index).view_of()), coin.encode())
+}
+
+priv fn internal(move reason: str) -> apitypes.Error { .Internal { reason } }
+
+priv fn native(move call: str, code: i32) -> apitypes.Error { internal("$call failed with code $code") }

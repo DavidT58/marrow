@@ -1,0 +1,546 @@
+// fixtures/chainanswers/prime-mainnet.blocks holds the first 117 stored blocks of Prime
+// mainnet: the boundary block of epoch 0, 110 Byron blocks of epochs 0 and 1, and from height 112
+// six Shelley blocks of epoch 2, which genesis delegates issued in overlay slots. Transactions of
+// the blocks at heights 114 and 116 spend outputs of earlier transactions of the same block.
+// fixtures/byronanswers/ holds the 46 Byron blocks of Cardano preprod and its first Shelley
+// block, whose fork removes the zero outputs of the genesis. fixtures/byrontx/ holds a Cardano
+// mainnet Byron block of two payments and the transactions that made the outputs that they spend.
+// The ledger that applies the same blocks is the reference for the unspent outputs; expected ids,
+// hashes and amounts are those of the stored bytes.
+namespace bfproject
+
+priv fn fixture(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+priv fn blocks_of(path: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = fixture(path)?
+    let d = cbor.Decoder.standard(data)?
+    let chain: Vec<Vec<u8>> = []
+    while d.at() < data.len() {
+        let start = d.at()
+        d.skip(data)?
+        chain.push(data[start..d.at()].to_vec())
+    }
+    chain
+}
+
+priv fn launched(network: str) -> (genesis.Launch, ledger.State)
+    needs { std.sys.Fs, std.sys.Env, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, headers.NativeFault } {
+    let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    // The Cardano profiles have a JSON configuration, the Apex ones YAML.
+    let file = if network.starts_with("cardano-") { "config.json" } else { "configuration.yaml" }
+    let launch = genesis.load(manifest, "$cache/profiles/$network/$file", .Some(network.clone()))?
+    let state = ledger.start(launch, manifest.profiles[launch.profile], [5; 16])?
+    (move launch, move state)
+}
+
+priv fn identity() -> store.Identity {
+    let digest: [u8; 32] = [0xb5; 32]
+    store.Identity { network: "bfproject/tests", magic: 764824073, genesis: [digest], rollback_window: 8 }
+}
+
+// Commits a batch as one block of the history store.
+priv fn commit(mut history: store.Store, slot: u64, number: u64, hash: [u8; 32], parent: [u8; 32], move batch: bfrows.Batch)
+    needs { store.Native } fails { store.Error } {
+    let tip = history.tip().point
+    let _ = history.commit(tip, tip, [store.Block { slot, number, hash, parent, bytes: [], writes: batch.finish() }])?
+}
+
+priv fn record(history: store.Store, table: u8, id: [u8]) -> Option<Vec<u8>> needs { store.Native } fails { store.Error } {
+    history.state(bfrows.key(table, id).view_of())?
+}
+
+priv fn spender(history: store.Store, id: [u8; 32], index: u64) -> Option<Vec<u8>>
+    needs { store.Native } fails { store.Error } {
+    record(history, bfrows.SPENT, bfrows.outref(id, index).view_of())?
+}
+
+priv fn output(history: store.Store, id: [u8; 32], index: u64) -> Option<Vec<u8>>
+    needs { store.Native } fails { store.Error } {
+    record(history, bfrows.OUTPUT, bfrows.outref(id, index).view_of())?
+}
+
+priv fn height_at(history: store.Store, table: u8, id: [u8]) -> Option<u64>
+    needs { store.Native } fails { store.Error, apitypes.Error } {
+    let .Some(data) = record(history, table, id)? else { return .None }
+    .Some(bfrows.uint(data.view_of())?)
+}
+
+// Builds the history of `chain` from the genesis of `launch`, block by block as the index does,
+// next to the ledger of the same blocks. Returns the blocks and the outputs that forks removed.
+priv fn follow(mut history: store.Store, launch: genesis.Launch, mut state: ledger.State, chain: [Vec<u8>])
+    -> (Vec<bfrows.Block>, Vec<bfrows.Coin>)
+    needs { headers.Native, plutus.Native, store.Native }
+    fails { ledger.Error, headers.NativeFault, apitypes.Error, store.Error } {
+    let network = origin.Network {
+        magic: launch.parameters.network_magic, requires_magic: launch.parameters.requires_network_magic,
+        mainnet: launch.parameters.network_id == .Mainnet, first_era: (state.time.current_era() + 1).to_u8(),
+    }
+    // The genesis outputs go into the batch of the first block.
+    let batch = bfrows.Batch.new()
+    let _ = genesis(launch.files.byron.bytes.view_of(), launch.files.shelley.bytes.view_of(), network, mut batch)?
+    let made: Vec<bfrows.Block> = []
+    let removed: Vec<bfrows.Coin> = []
+    let parent: [u8; 32] = [0; 32]
+    for at in 0..chain.len() {
+        let change = state.apply(chain[at].view_of())?
+        let block = project(history, chain[at].view_of(), at + 1, state.time, launch.parameters.byron.per_epoch, mut batch)?
+        assert block.hash == change.hash
+        removed.append_move(translation(history, block, change, mut batch)?)
+        commit(mut history, block.slot, block.number, block.hash, parent, std.mem.replace(mut batch, bfrows.Batch.new()))?
+        parent = block.hash
+        made.push(move block)
+    }
+    (move made, move removed)
+}
+
+// Each output that the ledger holds is in the history, in the same bytes, and neither spent nor
+// removed there, and the history holds no other such output.
+priv fn check_unspent(history: store.Store, state: ledger.State)
+    needs { store.Native } fails { store.Error } {
+    let unspent: u64 = 0
+    for entry in history.state_scan([bfrows.OUTPUT], std.u64.MAX, .None, .Prefix(1))? {
+        // After the table and the length of 36 come the id and the index.
+        let reference = entry.key.view_of()[5..]
+        if record(history, bfrows.SPENT, reference)?.is_none() && record(history, REMOVED, reference)?.is_none() {
+            unspent += 1
+        }
+    }
+    assert unspent == state.coins.len()
+    let held: Vec<(transaction.Input, Vec<u8>)> = []
+    state.coins.ordered().for_each { input, cell =>
+        let coin = bfrows.Coin { id: input.id, index: input.index.to_u64(), kind: cell.kind, raw: cell.bytes().to_vec() }
+        held.push((input, coin.encode()))
+    }
+    for (input, value) in held {
+        let index = input.index.to_u64()
+        assert output(history, input.id, index)? == .Some(value.clone())
+        assert spender(history, input.id, index)? == .None
+        assert record(history, REMOVED, bfrows.outref(input.id, index).view_of())? == .None
+    }
+}
+
+test "the first blocks of Prime mainnet leave the unspent outputs of the ledger" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let chain = blocks_of("fixtures/chainanswers/prime-mainnet.blocks")?
+        assert chain.len() == 117
+        let (launch, state) = launched("prime-mainnet")?
+        let dir = std.test.TempDir.with_prefix("bfproject")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("db")?, identity(), true)?
+        defer history.close()
+        let (made, removed) = follow(mut history, launch, mut state, chain.view_of())?
+        // The genesis holds no zero output and no AVVM voucher.
+        assert removed.is_empty()
+        check_unspent(history, state)?
+
+        // Transactions 2, 3 and 4 of the block at height 114 spend outputs that transactions before
+        // them in the block made.
+        let block = made[113]
+        assert block.height == 114 && block.number == 113 && block.slot == 43_542 && block.kind == blocks.SHELLEY
+        assert block.epoch == 2 && block.epoch_slot == 342
+        assert std.enc.hex_32(block.hash) == "8471e88606639f4b5712a12a0aa373bae8f28b43e220a55e0d59b33a0da5ac75"
+        let ids = [
+            "143770bb5638d86ac0fb2de46d10587d6ab6603afcfb87a2c42ff46572c2dfdd",
+            "60dabaa3753b611b3b4f62c2cae9121d0aa3383539620f92cee878a6992df905",
+            "cbe727cb468231da7c75fe35d1d0adea7ff8ab78cfc8732738993ee2c8780a8a",
+            "0ea5136ab23015c11991203cf1c97afeed084879173a9c8f6e163eeac4441af2",
+            "69974dd1b8f12b6c43616f1ffa5924645990c5f17db18c6e2a6c62684bf6c847",
+        ]
+        assert block.effects.len() == 5
+        for i in 0..5u64 {
+            assert std.enc.hex_32(block.effects[i].id) == ids[i]
+            assert bfrows.transaction(history, block.effects[i].id)? == .Some(bfrows.Location { height: 114, tx: i, index: 0 })
+        }
+        for (taker, maker, index) in [(2u64, 1u64, 0u64), (3u64, 2u64, 1u64), (4u64, 0u64, 0u64)] {
+            let source = block.effects[maker].created[index]
+            let spent = block.effects[taker].spent[0]
+            assert spent.id == source.id && spent.index == index && spent.raw == source.raw
+            assert spender(history, source.id, index)? == .Some(block.effects[taker].id.to_vec())
+        }
+        assert height_at(history, bfrows.HASH, block.hash)? == .Some(114)
+        assert height_at(history, bfrows.SLOT, bfrows.number(43_542).view_of())? == .Some(114)
+        assert height_at(history, bfrows.NUMBER, bfrows.number(113).view_of())? == .Some(114)
+
+        // The boundary block of epoch 0 has the slot of the block after it and the number 0, so
+        // only its hash leads to it.
+        let boundary = made[0]
+        assert boundary.kind == blocks.BYRON_BOUNDARY && boundary.slot == 0 && boundary.number == 0
+        assert boundary.effects.is_empty() && boundary.pool == .None
+        assert height_at(history, bfrows.HASH, boundary.hash)? == .Some(1)
+        assert height_at(history, bfrows.SLOT, bfrows.number(0).view_of())? == .Some(2)
+        assert height_at(history, bfrows.NUMBER, bfrows.number(0).view_of())? == .None
+        let last = made[110]
+        assert last.kind == blocks.BYRON_MAIN && last.slot == 43_199 && last.epoch == 1 && last.epoch_slot == 21_599
+        assert last.pool == .None
+        // Two genesis delegates of the Shelley genesis took the overlay slots in turn.
+        let delegates = [
+            "ffcea81631e52237760987ee18352dfa4dd553c06a806de8dee8763e",
+            "6a60e1245178c13fde1be2641ef7878f32dd01849505ddbbdf6685e1",
+        ]
+        for i in 111..117u64 { assert std.enc.hex_str(made[i].pool ?? [0; 28]) == delegates[(i - 111) % 2] }
+    }
+}
+
+test "the Shelley fork of preprod removes the zero outputs of its genesis" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let chain = blocks_of("fixtures/byronanswers/cardano-preprod.blocks")?
+        chain.push(fixture("fixtures/byronanswers/cardano-preprod-shelley.block")?)
+        let (launch, state) = launched("cardano-preprod")?
+        let dir = std.test.TempDir.with_prefix("bfproject")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("db")?, identity(), true)?
+        defer history.close()
+        let (made, removed) = follow(mut history, launch, mut state, chain.view_of())?
+        assert made.len() == 47 && made[46].kind == blocks.SHELLEY
+        // Seven of the eight genesis balances are zero. They keep their records and have no
+        // spending transaction.
+        assert removed.len() == 7
+        for coin in removed {
+            assert lovelace_of(coin.raw.view_of())? == 0
+            let reference = bfrows.outref(coin.id, coin.index)
+            assert record(history, REMOVED, reference.view_of())? == .Some(bfrows.number(47))
+            assert output(history, coin.id, coin.index)? == .Some(coin.encode())
+            assert spender(history, coin.id, coin.index)? == .None
+        }
+        check_unspent(history, state)?
+    }
+}
+
+test "the Allegra fork removes the unspent AVVM outputs of a Byron genesis" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        // Three AVVM vouchers of the Cardano mainnet Byron genesis.
+        let byron = "{\"protocolConsts\":{\"protocolMagic\":764824073},\"nonAvvmBalances\":{},\"avvmDistr\":{\"-0BJDi-gauylk4LptQTgjMeo7kY9lTCbZv12vwOSTZk=\":\"9999300000000\",\"-0Np4pyTOWF26iXWVIvu6fhz9QupwWRS2hcCaOEYlw0=\":\"3760024000000\",\"EXIqdPNaKsWCjLdhv_SpveI4DAEfzs7fu9I-aJDlxtE=\":\"1000000\"}}"
+        let shelley = "{\"networkMagic\":764824073,\"networkId\":\"Mainnet\",\"maxLovelaceSupply\":45000000000000000,\"initialFunds\":{}}"
+        let network = origin.Network { magic: 764824073, requires_magic: false, mainnet: true, first_era: 1 }
+        let dir = std.test.TempDir.with_prefix("bfproject")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("db")?, identity(), true)?
+        defer history.close()
+        let batch = bfrows.Batch.new()
+        let seeded = genesis(byron, shelley, network, mut batch)?
+        assert seeded.len() == 3
+        commit(mut history, 0, 0, [1; 32], [0; 32], move batch)?
+
+        // The translation of the ledger's own UTxO set, as the Allegra fork makes it.
+        let coins = utxo.Utxo.start(origin.initial_utxo(byron, shelley, network)?)
+        let fork = coins.translate(blocks.ALLEGRA)?
+        assert coins.len() == 0
+        let batch = bfrows.Batch.new()
+        let gone = retire(history, [move fork], 2, mut batch)?
+        commit(mut history, 1, 1, [2; 32], [1; 32], move batch)?
+        assert gone.len() == 3
+        for coin in seeded {
+            let reference = bfrows.outref(coin.id, coin.index)
+            assert record(history, REMOVED, reference.view_of())? == .Some(bfrows.number(2))
+            assert output(history, coin.id, coin.index)? == .Some(coin.encode())
+            assert spender(history, coin.id, coin.index)? == .None
+        }
+    }
+}
+
+// The stored form of a Byron output: kind 2 and `[address, lovelace]`.
+priv fn byron_coin(address: [u8], lovelace: u64) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.bytes(address)
+    e.u64(lovelace)
+    let value: Vec<u8> = [2]
+    value.push_bytes(e.finish().view_of())
+    value
+}
+
+priv fn lovelace_of(raw: [u8]) -> u64 fails { cbor.Error } {
+    let d = cbor.Decoder.standard(raw)?
+    let _ = d.array(raw)?
+    let _ = d.bytes_slice(raw)?
+    d.u64(raw)?
+}
+
+test "a mainnet Byron block spends the outputs of its parents and makes its own as the ledger keeps them" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let raw = fixture("fixtures/byrontx/pallas-byron2.block")?
+        let dir = std.test.TempDir.with_prefix("bfproject")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("db")?, identity(), true)?
+        defer history.close()
+
+        // The outputs that its payments spend, from the stored transactions that made them.
+        let parents = bfrows.Batch.new()
+        let expected: Vec<Vec<u8>> = []
+        for tx in byrontx.parse_block(raw.view_of())? {
+            for input in tx.inputs {
+                let name = std.enc.hex_32(input.id)
+                let short: view str = name[0..8]
+                // The parent has no witnesses: add the empty list to read it as a `TxAux`.
+                let aux: Vec<u8> = [0x82]
+                aux.push_bytes(fixture("fixtures/byrontx/$short.tx")?.view_of())
+                aux.push(0x80)
+                let parent = byrontx.parse(aux.view_of())?
+                assert parent.id == input.id
+                let made = parent.outputs[input.index.to_u64()]
+                let value = byron_coin(made.address.view_of(), made.lovelace)
+                let outref = bfrows.outref(input.id, input.index.to_u64())
+                parents.put(bfrows.key(bfrows.OUTPUT, outref.view_of()), value.clone())
+                expected.push(move value)
+            }
+        }
+        // The store wants the block number before that of the block.
+        commit(mut history, 0, 3_239_841, [1; 32], [0; 32], move parents)?
+
+        // The block is of epoch 150: move the tip of the clock there, past the first horizon.
+        let time = eras.Timeline.new(0, [eras.Params.byron(2_160, 20_000)?])?
+        time.advance(blocks.inspect(raw.view_of(), 21_600)?.header.slot)?
+        let batch = bfrows.Batch.new()
+        let block = project(history, raw.view_of(), 2, time, 21_600, mut batch)?
+        assert block.kind == blocks.BYRON_MAIN && block.pool == .None
+        assert block.epoch == 150 && block.epoch_slot == 1_381 && block.number == 3_239_842
+        assert std.enc.hex_32(block.hash) == "5a4f135aac8083df35161afca982d2cbd6c752421ae292ad09735b982d86ce40"
+        commit(mut history, block.slot, block.number, block.hash, [1; 32], move batch)?
+
+        assert block.effects.len() == 2
+        assert std.enc.hex_32(block.effects[0].id).starts_with("a06e5a01")
+        assert std.enc.hex_32(block.effects[1].id).starts_with("f736d556")
+        let amounts: [u64; 8] = [
+            6_218_600_000, 13_780_227_567, 75_550_373_000, 24_652_791_600, 2_229_000_000, 604_598_406_161,
+            21_360_445_595, 76_054_204_502,
+        ]
+        let spends: u64 = 0
+        let creates: u64 = 0
+        for i in 0..2u64 {
+            let effect = block.effects[i]
+            assert effect.valid
+            assert bfrows.transaction(history, effect.id)? == .Some(bfrows.Location { height: 2, tx: i, index: 0 })
+            for coin in effect.spent {
+                assert coin.encode() == expected[spends]
+                assert spender(history, coin.id, coin.index)? == .Some(effect.id.to_vec())
+                spends += 1
+            }
+            for index in 0..effect.created.len() {
+                let coin = effect.created[index]
+                assert coin.id == effect.id && coin.index == index && coin.kind == 2
+                assert lovelace_of(coin.raw.view_of())? == amounts[creates]
+                assert output(history, coin.id, index)? == .Some(coin.encode())
+                assert spender(history, coin.id, index)? == .None
+                creates += 1
+            }
+        }
+        assert spends == 7 && creates == 8
+    }
+}
+
+// An enterprise address of a test network.
+priv fn test_address(byte: u8) -> Vec<u8> {
+    let bytes: Vec<u8> = [0x60]
+    for _ in 0..28u64 { bytes.push(byte) }
+    bytes
+}
+
+// `[address, lovelace]`, an output of the Shelley form.
+priv fn payment(byte: u8, lovelace: u64) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.bytes(test_address(byte).view_of())
+    e.u64(lovelace)
+    e.finish()
+}
+
+priv fn put_inputs(mut e: cbor.Encoder, inputs: [transaction.Input]) {
+    e.array(inputs.len())
+    for input in inputs {
+        e.array(2)
+        e.bytes(input.id)
+        e.u64(input.index.to_u64())
+    }
+}
+
+// A Conway transaction body with a fee of 0, and the collateral and its return of a script
+// transaction.
+priv fn body(inputs: [transaction.Input], outputs: [Vec<u8>], collateral: [transaction.Input], returned: Option<Vec<u8>>)
+    -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.map(if returned.is_some() { 5 } else { 3 })
+    e.u64(0)
+    put_inputs(mut e, inputs)
+    e.u64(1)
+    e.array(outputs.len())
+    for out in outputs { e.raw(out.view_of()) }
+    e.u64(2)
+    e.u64(0)
+    if returned is .Some(out) {
+        e.u64(13)
+        put_inputs(mut e, collateral)
+        e.u64(16)
+        e.raw(out.view_of())
+    }
+    e.finish()
+}
+
+// A synthetic Conway block whose header commits to its body; no signature in it holds. `invalid`
+// lists the transactions whose scripts failed.
+priv fn conway_block(slot: u64, previous: [u8; 32], bodies: [Vec<u8>], invalid: [u64])
+    -> Vec<u8> needs { headers.Native } fails { headers.NativeFault } {
+    let txs = cbor.Encoder.new()
+    txs.array(bodies.len())
+    for one in bodies { txs.raw(one.view_of()) }
+    let witnesses = cbor.Encoder.new()
+    witnesses.array(bodies.len())
+    for _ in bodies { witnesses.map(0) }
+    let auxiliary = cbor.Encoder.new()
+    auxiliary.map(0)
+    let failed = cbor.Encoder.new()
+    failed.array(invalid.len())
+    for index in invalid { failed.u64(index) }
+    let segments: Vec<Vec<u8>> = [txs.finish(), witnesses.finish(), auxiliary.finish(), failed.finish()]
+    let hashes: [u8; 128] = [0; 128]
+    let size: u64 = 0
+    for i in 0..4u64 {
+        headers.blake2b(segments[i].view_of(), mut hashes[i * 32..i * 32 + 32])?
+        size += segments[i].len()
+    }
+    let body_hash: [u8; 32] = [0; 32]
+    headers.blake2b(hashes, mut body_hash)?
+
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(blocks.CONWAY.to_u64())
+    e.array(5)
+    e.array(2)
+    e.array(10)
+    e.u64(1)
+    e.u64(slot)
+    e.bytes(previous)
+    e.bytes([1u8; 32])
+    e.bytes([2u8; 32])
+    e.array(2)
+    e.bytes([3u8; 64])
+    e.bytes([4u8; 80])
+    e.u64(size)
+    e.bytes(body_hash)
+    e.array(4)
+    e.bytes([5u8; 32])
+    e.u64(0)
+    e.u64(0)
+    e.bytes([6u8; 64])
+    e.array(2)
+    e.u64(10)
+    e.u64(0)
+    e.bytes([7u8; 448])
+    for segment in segments { e.raw(segment.view_of()) }
+    e.finish()
+}
+
+priv fn conway_time() -> eras.Timeline fails { eras.Error } {
+    eras.Timeline.new(0, [eras.Params.shelley(432_000, 1_000, 2_160, 1, 20)?])?
+}
+
+test "a failed script spends the collateral in place of its inputs and makes only the return" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfproject")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("db")?, identity(), true)?
+        defer history.close()
+
+        // Two outputs of the initial set of a chain that starts in Conway.
+        let byron = "{\"protocolConsts\":{\"protocolMagic\":42},\"nonAvvmBalances\":{},\"avvmDistr\":{}}"
+        let first_funds = std.enc.hex_str(test_address(0xaa).view_of())
+        let second_funds = std.enc.hex_str(test_address(0xbb).view_of())
+        let shelley = "{\"networkMagic\":42,\"networkId\":\"Testnet\",\"maxLovelaceSupply\":1000,\"initialFunds\":{\"$first_funds\":100,\"$second_funds\":200}}"
+        let network = origin.Network { magic: 42, requires_magic: true, mainnet: false, first_era: blocks.CONWAY }
+        let initial = bfrows.Batch.new()
+        let seeded = genesis(byron, shelley, network, mut initial)?
+        assert seeded.len() == 2
+        commit(mut history, 0, 0, [1; 32], [0; 32], move initial)?
+
+        let collateral = transaction.Input { id: seeded[0].id, index: 0 }
+        let kept = transaction.Input { id: seeded[1].id, index: 0 }
+        let returned = payment(0x22, 90)
+        let failed = body([kept], [payment(0x11, 150)], [collateral], .Some(returned.clone()))
+        let failed_id: [u8; 32] = [0; 32]
+        headers.blake2b(failed.view_of(), mut failed_id)?
+        // The return stands after the one ordinary output; the next transaction spends it.
+        let next = body([transaction.Input { id: failed_id, index: 1 }], [payment(0x33, 90)], [], .None)
+        let next_id: [u8; 32] = [0; 32]
+        headers.blake2b(next.view_of(), mut next_id)?
+        let raw = conway_block(100, [1; 32], [move failed, move next], [0])?
+
+        let batch = bfrows.Batch.new()
+        let block = project(history, raw.view_of(), 2, conway_time()?, 21_600, mut batch)?
+        commit(mut history, block.slot, block.number, block.hash, [1; 32], move batch)?
+        assert block.effects.len() == 2
+        let invalid = block.effects[0]
+        assert !invalid.valid && invalid.id == failed_id
+        assert invalid.spent.len() == 1 && invalid.spent[0].encode() == seeded[0].encode()
+        assert invalid.created.len() == 1 && invalid.created[0].index == 1 && invalid.created[0].raw == returned
+        assert block.effects[1].valid && block.effects[1].spent[0].encode() == invalid.created[0].encode()
+        assert spender(history, collateral.id, 0)? == .Some(failed_id.to_vec())
+        assert spender(history, kept.id, 0)? == .None
+        assert output(history, failed_id, 0)? == .None
+        assert output(history, failed_id, 1)? == .Some(invalid.created[0].encode())
+        assert spender(history, failed_id, 1)? == .Some(next_id.to_vec())
+        assert output(history, next_id, 0)?.is_some()
+        // The pool is the hash of the issuer's cold key.
+        let issuer: [u8; 28] = [0; 28]
+        headers.blake2b([1u8; 32], mut issuer)?
+        assert block.pool == .Some(issuer)
+    }
+}
+
+test "a spend of an output that neither the history nor the block holds fails" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("bfproject")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("db")?, identity(), true)?
+        defer history.close()
+        let unknown = transaction.Input { id: [9; 32], index: 0 }
+        let raw = conway_block(100, [1; 32], [body([unknown], [payment(0x11, 1)], [], .None)], [])?
+        let batch = bfrows.Batch.new()
+        assert (try project(history, raw.view_of(), 1, conway_time()?, 21_600, mut batch)) is .Err(.Internal { .. })
+    }
+}
+
+test "a Vector testnet Conway block of 25 payments keeps the exact bytes of its outputs" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let raw = fixture("fixtures/txseq/vector-testnet-conway-21244087.cbor")?
+        let dir = std.test.TempDir.with_prefix("bfproject")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let history = store.open(dir.join("db")?, identity(), true)?
+        defer history.close()
+        // A placeholder output for each input that the block spends: the block does not hold them.
+        let info = blocks.inspect(raw.view_of(), 21_600)?
+        let header = headers.parse(raw[info.start..info.end])?
+        let batch = bfrows.Batch.new()
+        let placeholder = payment(0x44, 1)
+        for tx in txseq.parse(raw.view_of(), blocks.CONWAY, info.end, header.body_size, header.body_hash)? {
+            for input in transaction.parse_body(blocks.CONWAY, tx.body)?.inputs {
+                put_output(mut batch, produced(input.id, input.index.to_u64(), blocks.CONWAY, placeholder.view_of()))
+            }
+        }
+        let time = conway_time()?
+        time.advance(header.slot)?
+        let block = project(history, raw.view_of(), 1, time, 21_600, mut batch)?
+        assert block.kind == blocks.CONWAY && block.slot == 21_244_087 && block.number == 4_850_963
+        assert std.enc.hex_32(block.hash) == "50a9f8123de9668eedd50cbbb1f8b932f797cb985be0370c8b2cf0d41ad1543b"
+        assert std.enc.hex_str(block.pool ?? [0; 28]) == "5703d40acebc5de55723e60bbdd2d067110d1a7df44fa79b6547faab"
+        assert block.effects.len() == 25
+        assert std.enc.hex_32(block.effects[0].id) == "bf23fcaf67d89038bf6f22e4906f8f452dd94b2513b7277f4d6676c44480e7c7"
+        assert std.enc.hex_32(block.effects[24].id) == "b958f9917de4111918175792f1eab077f6740b9f70973c70338fd9398b2ece84"
+        let outputs = std.bytes.Bytes.new()
+        let spent: u64 = 0
+        let made: u64 = 0
+        for effect in block.effects {
+            assert effect.valid
+            spent += effect.spent.len()
+            for coin in effect.created {
+                outputs.push_bytes(coin.raw.view_of())
+                made += 1
+            }
+        }
+        assert spent == 25 && made == 50
+        // The digest of the 50 outputs as the block writes them, in order.
+        let digest: [u8; 32] = [0; 32]
+        headers.blake2b(outputs, mut digest)?
+        assert std.enc.hex_32(digest) == "1fa8995cf96dd7f43acab897a621b1819e5bcd22bf75fba02783902865341f95"
+    }
+}

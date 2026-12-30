@@ -1,0 +1,656 @@
+namespace oggov
+
+// The records that these tests commit are made from the answers of a stock node, cardano-node
+// 10.5.3 on the Vector testnet at slot 20455193 (epoch 238): fixtures/govanswers and
+// fixtures/ratifyanswers. The account state before Conway is the stock node's GetAccountState
+// answer of the Prime testnet capture in fixtures/dingowire.
+
+priv const CONSTITUTION_JSON: str = "{\"metadata\":{\"url\":\"https://apexfusion.org/constitution\",\"hash\":\"c09da522dac261c3d2566230bed10d2f3ef13f8e7654576c12e857e07f786098\"},\"guardrails\":null}"
+
+priv fn fixture(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("fixtures/$path")?
+}
+
+priv fn identity() -> store.Identity {
+    let digest: [u8; 32] = [0x0e; 32]
+    store.Identity { network: "oggov", magic: 1, genesis: [digest], rollback_window: 8 }
+}
+
+priv fn commit(mut db: store.Store, move writes: Vec<store.Write>) needs { store.Native } fails { store.Error } {
+    let height = db.height() + 1
+    let hash: [u8; 32] = [height.to_u8(); 32]
+    let parent: [u8; 32] = if height == 1 { [0; 32] } else { [(height - 1).to_u8(); 32] }
+    let tip = db.tip().point
+    let _ = db.commit(tip, tip, [store.Block { slot: height, number: height, hash, parent, bytes: [], writes }])?
+}
+
+priv fn put(mut writes: Vec<store.Write>, key: [u8], value: [u8]) {
+    writes.push(.Put { key: key.to_vec(), value: value.to_vec() })
+}
+
+priv fn hex28(byte: u8) -> str { std.enc.hex_str([byte; 28]) }
+
+priv fn credential_item(credential: address.Credential) -> Vec<u8> {
+    let out = cbor.Encoder.new()
+    out.array(2)
+    match credential {
+        .Key { hash } => {
+            out.u64(0)
+            out.bytes(hash)
+        },
+        .Script { hash } => {
+            out.u64(1)
+            out.bytes(hash)
+        },
+    }
+    out.finish()
+}
+
+// `rank, hash`, a script before a key, as the DRep and member keys of the index have them.
+priv fn push_ranked(mut key: Vec<u8>, credential: address.Credential) {
+    match credential {
+        .Script { hash } => {
+            key.push(0)
+            key.push_bytes(hash)
+        },
+        .Key { hash } => {
+            key.push(1)
+            key.push_bytes(hash)
+        },
+    }
+}
+
+priv fn drep_key(drep: address.Credential) -> Vec<u8> {
+    let key: Vec<u8> = [0x91]
+    push_ranked(mut key, drep)
+    key
+}
+
+// A member of the reverse delegation set of `drep`.
+priv fn put_member(mut writes: Vec<store.Write>, drep: address.Credential, member: address.Credential) {
+    let key: Vec<u8> = [0x96]
+    push_ranked(mut key, drep)
+    push_ranked(mut key, member)
+    put(mut writes, key.view_of(), [])
+}
+
+// The delegation of `account` to the DRep `[kind, ...]`.
+priv fn put_delegatee(mut writes: Vec<store.Write>, account: address.Credential, drep: [u8]) {
+    let (kind, hash): (u8, [u8; 28]) = match account {
+        .Key { hash } => (0, hash),
+        .Script { hash } => (1, hash),
+    }
+    let key: Vec<u8> = [0x93, kind]
+    key.push_bytes(hash)
+    put(mut writes, key.view_of(), drep)
+}
+
+priv fn put_dormancy(mut writes: Vec<store.Write>, epoch: u64, dormant: u64) {
+    let out = cbor.Encoder.new()
+    out.array(2)
+    out.u64(epoch)
+    out.u64(dormant)
+    put(mut writes, [0x95], out.view_of())
+}
+
+// The committee record of the index from a GetCommitteeMembersState answer:
+// `[threshold, epoch, [[cold, state, hot, status], ...]]`, its parts as byte strings.
+priv fn committee_record(answer: [u8]) -> Vec<u8> fails { apitypes.Error, cbor.Error } {
+    let d = decoder(answer)?
+    record(mut d, answer, 3)?
+    let length = d.map(answer)?
+    let members = cbor.Encoder.new()
+    let count: u64 = 0
+    loop (i: u64 = 0) {
+        if !more(mut d, answer, length, i)? { break }
+        let cold = item(mut d, answer)?
+        let state = item(mut d, answer)?
+        let s = decoder(state)?
+        record(mut s, state, 4)?
+        let status = item(mut s, state)?
+        let member_status = s.u64(state)?
+        let h = decoder(status)?
+        let _ = h.array(status)?
+        let hot: [u8] = if h.u64(status)? == 0 { item(mut h, status)? } else { status[0..0] }
+        members.array(4)
+        members.bytes(cold)
+        members.bytes(state)
+        members.bytes(hot)
+        members.u64(member_status)
+        count += 1
+        continue(i + 1)
+    }
+    let threshold = item(mut d, answer)?
+    let out = cbor.Encoder.new()
+    out.array(3)
+    out.bytes(threshold)
+    out.u64(d.u64(answer)?)
+    out.array(count)
+    out.raw(members.view_of())
+    out.finish()
+}
+
+// The records of the DReps of a GetDRepState answer: each DRep, the members of its reverse set,
+// and their delegations to it.
+priv fn drep_records(answer: [u8], mut writes: Vec<store.Write>) fails { apitypes.Error, cbor.Error } {
+    let d = decoder(answer)?
+    let length = d.map(answer)?
+    loop (i: u64 = 0) {
+        if !more(mut d, answer, length, i)? { break }
+        let drep = read_credential(mut d, answer)?
+        let state = item(mut d, answer)?
+        let s = decoder(state)?
+        record(mut s, state, 4)?
+        let from = s.at()
+        for _ in 0..3u64 { s.skip(state)? }
+        let value: Vec<u8> = [0x83]
+        value.push_bytes(state[from..s.at()])
+        put(mut writes, drep_key(drep).view_of(), value.view_of())
+        let _ = s.tag(state)?
+        let members = s.array(state)?
+        loop (j: u64 = 0) {
+            if !more(mut s, state, members, j)? { break }
+            let member = read_credential(mut s, state)?
+            put_member(mut writes, drep, member)
+            put_delegatee(mut writes, member, credential_item(drep).view_of())
+            continue(j + 1)
+        }
+        continue(i + 1)
+    }
+}
+
+// The items of a list.
+priv fn elements(list: [u8]) -> Vec<Vec<u8>> fails { cbor.Error } {
+    let d = decoder(list)?
+    let length = d.array(list)?
+    let out: Vec<Vec<u8>> = []
+    loop (i: u64 = 0) {
+        if !more(mut d, list, length, i)? { break }
+        out.push(item(mut d, list)?.to_vec())
+        continue(i + 1)
+    }
+    out
+}
+
+// The records of the live proposals of the GovActionStates `states`, in submission order: each
+// proposal, its vote pages, and the list of their IDs.
+priv fn proposal_records(states: [Vec<u8>], mut writes: Vec<store.Write>) fails { apitypes.Error, cbor.Error } {
+    let order: Vec<u8> = []
+    for n in 0..states.len() {
+        let state = states[n].view_of()
+        let d = decoder(state)?
+        record(mut d, state, 7)?
+        let id = governance.read_action_id(mut d, state)?
+        let key: Vec<u8> = [0x9f]
+        key.push_bytes(id.tx)
+        key.push((id.index >> 8).to_u8())
+        key.push((id.index & 0xff).to_u8())
+        order.push_bytes(key.view_of()[1..key.len()])
+        for map in 0u8..3 {
+            let length = d.map(state)?
+            let at: Vec<u8> = []
+            let page: Vec<u8> = []
+            loop (i: u64 = 0) {
+                if !more(mut d, state, length, i)? { break }
+                let (kind, hash): (u8, [u8; 28]) = if map == 2 {
+                    (0, read_hash28(mut d, state)?)
+                } else {
+                    match read_credential(mut d, state)? {
+                        .Script { hash } => (0, hash),
+                        .Key { hash } => (1, hash),
+                    }
+                }
+                let vote = d.u64(state)?.to_u8()
+                let next = key.clone()
+                next.push(map)
+                next.push(kind)
+                next.push(hash[0])
+                next.push(hash[1])
+                if next != at {
+                    if !page.is_empty() { put(mut writes, at.view_of(), page.view_of()) }
+                    page.clear()
+                    at = next
+                }
+                page.push_bytes(hash)
+                page.push(vote)
+                continue(i + 1)
+            }
+            if !page.is_empty() { put(mut writes, at.view_of(), page.view_of()) }
+        }
+        put(mut writes, key.view_of(), state[d.at()..state.len()])
+    }
+    put(mut writes, [0x9f], order.view_of())
+    // The roots of GetGovState, before its proposals.
+    put(mut writes, [0x98], [0x84, 0x80, 0x80, 0x80, 0x80])
+}
+
+// The governance records of the index at the stock node's ledger.
+priv fn vector_records() -> Vec<store.Write> needs { std.sys.Fs } fails { std.sys.IoError, apitypes.Error, cbor.Error } {
+    let writes: Vec<store.Write> = []
+    put(mut writes, [0x6d], [7, 6])
+    let constitution = fixture("govanswers/constitution.cbor")?
+    put(mut writes, [0x90], constitution.view_of())
+    let committee = fixture("govanswers/committee.cbor")?
+    put(mut writes, [0x92], committee_record(committee.view_of())?.view_of())
+    let dreps = fixture("govanswers/dreps.cbor")?
+    drep_records(dreps.view_of(), mut writes)?
+    put_dormancy(mut writes, 238, 0)
+    let distribution = fixture("ratifyanswers/vt-238/26all.cbor")?
+    put(mut writes, [0x9b], distribution.view_of())
+    let proposals = fixture("govanswers/proposals.cbor")?
+    proposal_records(elements(proposals.view_of())?.view_of(), mut writes)?
+    writes
+}
+
+priv fn asked(db: store.Store, pin: store.Pin, method: str, params: str) -> str
+    needs { store.Native } fails { apitypes.Error }
+{
+    query(db, pin, .Conway, "queryLedgerState/$method", params)? ?? "no answer"
+}
+
+priv fn registered(id: str, delegator: str) -> str {
+    "{\"type\":\"registered\",\"from\":\"verificationKey\",\"id\":\"$id\",\"mandate\":{\"epoch\":7538},\"deposit\":{\"ada\":{\"lovelace\":2000000}},\"stake\":{\"ada\":{\"lovelace\":1000000000}},\"delegators\":[{\"from\":\"verificationKey\",\"credential\":\"$delegator\"}]}"
+}
+
+priv fn predefined() -> str {
+    "{\"type\":\"abstain\",\"stake\":{\"ada\":{\"lovelace\":0}},\"delegators\":[]},{\"type\":\"noConfidence\",\"stake\":{\"ada\":{\"lovelace\":0}},\"delegators\":[]}"
+}
+
+priv fn member(cold: str, hot: str) -> str {
+    "{\"from\":\"verificationKey\",\"id\":\"$cold\",\"delegate\":{\"status\":\"authorized\",\"from\":\"verificationKey\",\"id\":\"$hot\"},\"status\":\"active\",\"mandate\":{\"epoch\":100000}}"
+}
+
+priv fn committee_vote(hot: str) -> str {
+    "{\"issuer\":{\"role\":\"constitutionalCommittee\",\"from\":\"verificationKey\",\"id\":\"$hot\"},\"vote\":\"yes\"}"
+}
+
+priv fn pool_vote(pool: str) -> str {
+    "{\"issuer\":{\"role\":\"stakePoolOperator\",\"id\":\"$pool\"},\"vote\":\"yes\"}"
+}
+
+priv const FIRST: str = "281e519a066ecb685e30ac269ea7714a8855e8b72550414a987491e8"
+priv const SECOND: str = "44f3c4125749548d54e2c48f4d1843554769f680c25a614c5f37e948"
+priv const THIRD: str = "d75013ff106253ac635eb8ec1e1ba252bad6f54f7083358abb0ac62b"
+
+priv fn all_dreps() -> str {
+    "[${registered(FIRST, "f5cce94e41643e83190b9042afe682beea9c840dbee1a1c1199209f0")},${registered(SECOND, "4bd633b17bdc588f817a5c3ada0161a88fba875cac6e669b2e36753c")},${registered(THIRD, "c4b33090dac4de035e8141118d5f5d702987acf17d446aa20b99e631")},${predefined()}]"
+}
+
+test "the answers are those of a stock node's ledger at the pinned height, not of a later one" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("oggov")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        commit(mut db, vector_records()?)?
+        let pin = db.pin(1)?
+        defer db.unpin(move pin)
+
+        // A later block changes the constitution, which now names a guardrails script, and removes
+        // every live proposal.
+        let later = cbor.Encoder.new()
+        later.array(2)
+        later.array(2)
+        later.text("ipfs://guardrails")
+        later.bytes([0x11; 32])
+        later.bytes([0x22; 28])
+        commit(mut db, [.Put { key: [0x90], value: later.finish() }, .Put { key: [0x9f], value: [] }])?
+        let tip = db.pin(2)?
+        assert asked(db, tip, "constitution", "{}")? ==
+            "{\"metadata\":{\"url\":\"ipfs://guardrails\",\"hash\":\"${std.enc.hex_str([0x11u8; 32])}\"},\"guardrails\":{\"hash\":\"${std.enc.hex_str([0x22u8; 28])}\"}}"
+        assert asked(db, tip, "governanceProposals", "{}")? == "[]"
+        db.unpin(move tip)
+
+        assert asked(db, pin, "constitution", "{}")? == CONSTITUTION_JSON
+        assert asked(db, pin, "constitutionalCommittee", "{}")? == "{\"members\":[${member("33265c457bbeb5beaf607d09e12df7f1e7c37b29da2d849273271580", "fa66983abc4c0b85014529aefd0aa47aafd71ce27db42b769ecde769")},${member("3f9eebfc3c649fbf94498266f4e49377bd0e860076051256ac47c6c1", "8657888467cb49e3da8318ea2d70b53698b87f95ecd288108de920a6")},${member("8178f8fdf3fbc19b7b9bb98c08687973e70f210b007ddca6315e51c6", "494fdf637ad3244a497767145277dfdb451d35a07f6bacad54f3a562")}],\"quorum\":\"59/100\"}"
+        assert asked(db, pin, "delegateRepresentatives", "{}")? == all_dreps()
+
+        let votes = "${committee_vote("494fdf637ad3244a497767145277dfdb451d35a07f6bacad54f3a562")},${committee_vote("8657888467cb49e3da8318ea2d70b53698b87f95ecd288108de920a6")},${committee_vote("fa66983abc4c0b85014529aefd0aa47aafd71ce27db42b769ecde769")},${pool_vote("pool1rm6r97lhnw3yqaw262ffnjzjnxh2tqtcw8h9c93yylslgannxf9")},${pool_vote("pool1203tqgpewyrycpy69k9wucl3rvlhdk8f269pfupjcmrzynelz9v")},${pool_vote("pool12upagzkwh3w724eruc9mm5ksvugs6xna73860xm9gla2k6zwg23")},${pool_vote("pool1j5mftyfuzzaeqp8c2sx4u4whm28n9fz5j0xz6wtuytt66zpcpxt")},${pool_vote("pool16gyfvq38jkqz5uz6n53xarh880zqh9cxywpw8mn4eycz7jmng2g")}"
+        assert asked(db, pin, "governanceProposals", "{}")? == "[{\"proposal\":{\"transaction\":{\"id\":\"2ed5421c177588441dbeb678b13bc5a0b914ea9fef3f11976f0f84a68132be20\"},\"index\":0},\"deposit\":{\"ada\":{\"lovelace\":1000000000}},\"returnAccount\":\"stake1uy5zzjnytcz0xt3fduqfvec4z7xnvsz05r4xwwat4ytlyqgu2hafh\",\"metadata\":{\"url\":\"https://apexfusion.org/constitution\",\"hash\":\"0000000000000000000000000000000000000000000000000000000000000050\"},\"action\":{\"type\":\"hardForkInitiation\",\"version\":{\"major\":10,\"minor\":0}},\"since\":{\"epoch\":237},\"until\":{\"epoch\":247},\"votes\":[$votes]}]"
+    }
+}
+
+test "a filter takes base16 or bech32 DReps and always lists the predefined ones" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("oggov")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        commit(mut db, vector_records()?)?
+        let pin = db.pin(1)?
+        defer db.unpin(move pin)
+
+        let one = "[${registered(SECOND, "4bd633b17bdc588f817a5c3ada0161a88fba875cac6e669b2e36753c")},${predefined()}]"
+        let bech32 = "drep_vkh1gneugyjhf92g648zcj856xzr24rkna5qcfdxznzlxl55s2hacnt"
+        for params in ["{\"keys\":[\"$SECOND\",\"$SECOND\"]}", "{\"scripts\":[\"$bech32\"]}", "{\"keys\":[\"$bech32\"],\"more\":1}"] {
+            assert asked(db, pin, "delegateRepresentatives", params)? == one
+        }
+        // A script of the same hash is not registered.
+        assert asked(db, pin, "delegateRepresentatives", "{\"scripts\":[\"$SECOND\"]}")? == "[${predefined()}]"
+        assert asked(db, pin, "delegateRepresentatives", "{\"keys\":[],\"scripts\":null}")? == all_dreps()
+    }
+}
+
+test "predefined DReps and reverse delegation sets follow the reference's merge" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("oggov")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let key_drep: address.Credential = .Key { hash: [0x01; 28] }
+        let script_drep: address.Credential = .Script { hash: [0x02; 28] }
+        // Delegations that the reverse sets of the DReps still hold, though they moved on.
+        let moved_to_abstain: address.Credential = .Key { hash: [0x99; 28] }
+        let moved_to_no_confidence: address.Credential = .Script { hash: [0x55; 28] }
+        let writes: Vec<store.Write> = []
+        put(mut writes, [0x6d], [7, 6])
+        put_dormancy(mut writes, 238, 1)
+        let state = cbor.Encoder.new()
+        state.array(3)
+        state.u64(300)
+        state.array(1)
+        state.array(2)
+        state.text("https://drep.example/\"k\"")
+        state.bytes([0xaa; 32])
+        state.u64(500)
+        put(mut writes, drep_key(key_drep).view_of(), state.view_of())
+        state.clear()
+        state.array(3)
+        state.u64(200)
+        state.array(0)
+        state.u64(500)
+        put(mut writes, drep_key(script_drep).view_of(), state.view_of())
+        put_member(mut writes, key_drep, moved_to_abstain)
+        put_member(mut writes, script_drep, moved_to_no_confidence)
+        put_delegatee(mut writes, moved_to_abstain, [0x81, 0x02])
+        put_delegatee(mut writes, moved_to_no_confidence, [0x81, 0x03])
+        // More than 23 delegators, so the sets have an indefinite length.
+        let delegators: Vec<str> = []
+        for n in 100u8..130 {
+            let account: address.Credential = .Key { hash: [n; 28] }
+            put_member(mut writes, key_drep, account)
+            put_delegatee(mut writes, account, credential_item(key_drep).view_of())
+            delegators.push("{\"from\":\"verificationKey\",\"credential\":\"${std.enc.hex_str([n; 28])}\"}")
+        }
+        let distribution = cbor.Encoder.new()
+        distribution.map(2)
+        distribution.raw(credential_item(key_drep).view_of())
+        distribution.u64(10)
+        distribution.raw([0x81, 0x02])
+        distribution.u64(7)
+        put(mut writes, [0x9b], distribution.view_of())
+        commit(mut db, move writes)?
+        let pin = db.pin(1)?
+        defer db.unpin(move pin)
+
+        let delegated = std.text.join(delegators, ",")
+        let key_id = std.enc.hex_str([0x01u8; 28])
+        let script_id = std.enc.hex_str([0x02u8; 28])
+        assert asked(db, pin, "delegateRepresentatives", "{}")? == "[{\"type\":\"registered\",\"from\":\"verificationKey\",\"id\":\"$key_id\",\"mandate\":{\"epoch\":301},\"deposit\":{\"ada\":{\"lovelace\":500}},\"stake\":{\"ada\":{\"lovelace\":10}},\"metadata\":{\"url\":\"https://drep.example/\\\"k\\\"\",\"hash\":\"${std.enc.hex_str([0xaau8; 32])}\"},\"delegators\":[$delegated]},{\"type\":\"registered\",\"from\":\"script\",\"id\":\"$script_id\",\"mandate\":{\"epoch\":200},\"deposit\":{\"ada\":{\"lovelace\":500}},\"stake\":{\"ada\":{\"lovelace\":0}},\"delegators\":[{\"from\":\"script\",\"credential\":\"${std.enc.hex_str([0x55u8; 28])}\"}]},{\"type\":\"abstain\",\"stake\":{\"ada\":{\"lovelace\":7}},\"delegators\":[{\"from\":\"verificationKey\",\"credential\":\"${std.enc.hex_str([0x99u8; 28])}\"}]},{\"type\":\"noConfidence\",\"stake\":{\"ada\":{\"lovelace\":0}},\"delegators\":[]}]"
+    }
+}
+
+test "committee members of every state keep their next change" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("oggov")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let answer = cbor.Encoder.new()
+        answer.array(3)
+        answer.map(4)
+        let cold: [address.Credential; 4] = [
+            .Script { hash: [1; 28] }, .Script { hash: [2; 28] }, .Key { hash: [3; 28] }, .Key { hash: [4; 28] },
+        ]
+        // Resigned with an anchor, resigned, unauthorized and authorized.
+        answer.raw(credential_item(cold[0]).view_of())
+        answer.array(4)
+        answer.array(2)
+        answer.u64(2)
+        answer.array(1)
+        answer.array(2)
+        answer.text("u")
+        answer.bytes([5; 32])
+        answer.u64(1)
+        answer.array(1)
+        answer.u64(237)
+        answer.array(1)
+        answer.u64(1)
+        answer.raw(credential_item(cold[1]).view_of())
+        answer.array(4)
+        answer.array(2)
+        answer.u64(2)
+        answer.array(0)
+        answer.u64(0)
+        answer.array(1)
+        answer.u64(238)
+        answer.array(1)
+        answer.u64(3)
+        answer.raw(credential_item(cold[2]).view_of())
+        answer.array(4)
+        answer.array(1)
+        answer.u64(1)
+        answer.u64(2)
+        answer.array(0)
+        answer.array(1)
+        answer.u64(0)
+        answer.raw(credential_item(cold[3]).view_of())
+        answer.array(4)
+        answer.array(2)
+        answer.u64(0)
+        answer.raw(credential_item(.Script { hash: [6; 28] }).view_of())
+        answer.u64(0)
+        answer.array(1)
+        answer.u64(240)
+        answer.array(2)
+        answer.u64(4)
+        answer.u64(250)
+        answer.array(0)
+        answer.u64(238)
+        let writes: Vec<store.Write> = []
+        put(mut writes, [0x6d], [7, 6])
+        put(mut writes, [0x92], committee_record(answer.view_of())?.view_of())
+        commit(mut db, move writes)?
+        let pin = db.pin(1)?
+        defer db.unpin(move pin)
+
+        assert asked(db, pin, "constitutionalCommittee", "{}")? == "{\"members\":[{\"from\":\"script\",\"id\":\"${hex28(1)}\",\"delegate\":{\"status\":\"resigned\",\"metadata\":{\"url\":\"u\",\"hash\":\"${std.enc.hex_str([5u8; 32])}\"}},\"status\":\"expired\",\"mandate\":{\"epoch\":237},\"next\":{\"change\":\"toBeRemoved\"}},{\"from\":\"script\",\"id\":\"${hex28(2)}\",\"delegate\":{\"status\":\"resigned\"},\"status\":\"active\",\"mandate\":{\"epoch\":238},\"next\":{\"change\":\"expiring\"}},{\"from\":\"verificationKey\",\"id\":\"${hex28(3)}\",\"delegate\":{\"status\":\"none\"},\"status\":\"unrecognized\",\"next\":{\"change\":\"toBeEnacted\"}},{\"from\":\"verificationKey\",\"id\":\"${hex28(4)}\",\"delegate\":{\"status\":\"authorized\",\"from\":\"script\",\"id\":\"${hex28(6)}\"},\"status\":\"active\",\"mandate\":{\"epoch\":240},\"next\":{\"change\":\"adjustingMandate\",\"mandate\":{\"epoch\":250}}}],\"quorum\":null}"
+    }
+}
+
+// The fixture's hard fork as the action `[tx; 32], index`, with `votes` DRep votes of its own.
+priv fn variant(state: [u8], tx: u8, index: u16, votes: u64) -> Vec<u8> fails { apitypes.Error, cbor.Error } {
+    let d = decoder(state)?
+    record(mut d, state, 7)?
+    d.skip(state)?
+    let committee = item(mut d, state)?
+    d.skip(state)?
+    let out = cbor.Encoder.new()
+    out.array(7)
+    out.array(2)
+    out.bytes([tx; 32])
+    out.u64(index.to_u64())
+    out.raw(committee)
+    out.map(votes)
+    for i in 0..votes {
+        let hash: [u8; 28] = [0; 28]
+        hash[1] = (i / 50).to_u8()
+        hash[2] = (i % 50).to_u8()
+        out.array(2)
+        out.u64(0)
+        out.bytes(hash)
+        out.u64(1)
+    }
+    out.raw(state[d.at()..state.len()])
+    out.finish()
+}
+
+// The transaction, index and number of votes of a proposal of an answer.
+priv fn summary(proposal: std.json.DocNode) -> Option<str> {
+    let reference = proposal.get("proposal")?
+    let tx = reference.get("transaction")?.get("id")?.as_str()?
+    let index = reference.get("index")?.as_u64()?
+    let votes = proposal.get("votes")?.len()
+    .Some("$tx#$index:$votes")
+}
+
+priv fn summaries(answer: str) -> Vec<str> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(answer)
+    let doc = std.json.Doc.parse_bytes(bytes.view_of())?
+    let root = doc.root()
+    let out: Vec<str> = []
+    let proposals = root.elems()
+    while proposals.next(root) is .Some(proposal) { out.push(summary(proposal) ?? "unreadable") }
+    out
+}
+
+priv fn hex32(byte: u8) -> str { std.enc.hex_str([byte; 32]) }
+
+priv fn referenced(id: str, index: u64) -> str { "{\"transaction\":{\"id\":\"$id\"},\"index\":$index}" }
+
+priv const HARD_FORK: str = "2ed5421c177588441dbeb678b13bc5a0b914ea9fef3f11976f0f84a68132be20"
+
+test "live proposals come in submission order, or those named in the order of their IDs" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("oggov")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let list = fixture("govanswers/proposals.cbor")?
+        let fork = elements(list.view_of())?[0].clone()
+        // More than 23 of them, so the list has an indefinite length, and one with more votes than
+        // a part of the answer holds.
+        let live: Vec<Vec<u8>> = [variant(fork.view_of(), 0x30, 7, 6000)?]
+        for n in 0u8..28 { live.push(variant(fork.view_of(), 40 - n, 0, 0)?) }
+        live.push(fork)
+        let writes: Vec<store.Write> = []
+        put(mut writes, [0x6d], [7, 6])
+        proposal_records(live.view_of(), mut writes)?
+        commit(mut db, move writes)?
+        let pin = db.pin(1)?
+        defer db.unpin(move pin)
+
+        // The fork's own three committee and five pool votes remain on each variant.
+        let all = summaries(asked(db, pin, "governanceProposals", "{}")?)?
+        assert all.len() == 30
+        assert all[0] == "${hex32(0x30)}#7:6008" && all[1] == "${hex32(40)}#0:8"
+        assert all[28] == "${hex32(13)}#0:8" && all[29] == "$HARD_FORK#0:8"
+
+        let named = "{\"proposals\":[${referenced(hex32(0x30), 7)},${referenced(HARD_FORK, 0)},${referenced(hex32(20), 0)},${referenced(hex32(20), 0)},${referenced(hex32(0x30), 8)}]}"
+        let picked = summaries(asked(db, pin, "governanceProposals", named)?)?
+        assert picked == ["${hex32(20)}#0:8", "$HARD_FORK#0:8", "${hex32(0x30)}#7:6008"]
+        assert asked(db, pin, "governanceProposals", "{\"proposals\":[]}")? == "[]"
+    }
+}
+
+test "before Conway only the treasury and reserves answer, from Shelley" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("oggov")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        // The stock node's account state on the Prime testnet in Babbage: `[0, 599999996400000]`.
+        let pots = cbor.Encoder.new()
+        pots.array(2)
+        pots.u64(0)
+        pots.u64(599_999_996_400_000)
+        commit(mut db, [.Put { key: [0x6d], value: [7, 5] }, .Put { key: [0x74], value: pots.finish() }])?
+        let pin = db.pin(1)?
+        defer db.unpin(move pin)
+        let answer = query(db, pin, .Babbage, "queryLedgerState/treasuryAndReserves", "{}")?
+        assert answer == .Some("{\"treasury\":{\"ada\":{\"lovelace\":0}},\"reserves\":{\"ada\":{\"lovelace\":599999996400000}}}")
+        for method in ["constitution", "constitutionalCommittee", "delegateRepresentatives", "governanceProposals"] {
+            assert (try query(db, pin, .Babbage, "queryLedgerState/$method", "{}")) is .Err(.Rpc { code: 2002, .. })
+        }
+        assert (try query(db, pin, .Byron, "queryLedgerState/treasuryAndReserves", "{}")) is .Err(.Rpc { code: 2002, .. })
+        // An index of another era refuses, and a pin that the store does not hold is not ready.
+        assert (try query(db, pin, .Conway, "queryLedgerState/constitution", "{}")) is .Err(.Internal { .. })
+        let other = store.open(dir.join("other")?, identity(), true)?
+        defer other.close()
+        assert (try query(other, pin, .Babbage, "queryLedgerState/treasuryAndReserves", "{}")) is .Err(.NotReady)
+    }
+}
+
+test "parameters are read as the reference reads them, and other methods are not answered" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("oggov")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        commit(mut db, vector_records()?)?
+        let pin = db.pin(1)?
+        defer db.unpin(move pin)
+
+        for method in ["queryLedgerState/stakePools", "queryLedgerState/protocolParameters", "queryNetwork/tip", "queryLedgerState/dump"] {
+            assert query(db, pin, .Conway, method, "{}")? == .None
+        }
+        assert asked(db, pin, "constitution", "null")? == CONSTITUTION_JSON
+        assert asked(db, pin, "delegateRepresentatives", "null")? == all_dreps()
+        let tx = std.enc.hex_str([1u8; 32])
+        for (method, params) in [
+            ("constitution", "{\"a\":1}"),
+            ("constitutionalCommittee", "[]"),
+            ("treasuryAndReserves", "{"),
+            ("delegateRepresentatives", "{\"keys\":\"$SECOND\"}"),
+            ("delegateRepresentatives", "{\"keys\":[1]}"),
+            ("delegateRepresentatives", "{\"keys\":[\"abcd\"]}"),
+            ("delegateRepresentatives", "{\"scripts\":[\"stake1uy5zzjnytcz0xt3fduqfvec4z7xnvsz05r4xwwat4ytlyqgu2hafh\"]}"),
+            ("governanceProposals", "{\"other\":1}"),
+            ("governanceProposals", "{\"proposals\":{}}"),
+            ("governanceProposals", "{\"proposals\":null}"),
+            ("governanceProposals", "{\"proposals\":[{\"transaction\":{\"id\":\"01\"},\"index\":0}]}"),
+            ("governanceProposals", "{\"proposals\":[{\"transaction\":{\"id\":\"$tx\"},\"index\":65536}]}"),
+        ] {
+            // The parameters are read before the era.
+            let refused = try query(db, pin, .Babbage, "queryLedgerState/$method", params)
+            assert refused is .Err(.Invalid { .. })
+        }
+    }
+}
+
+// The devnet of fixtures/rejecttx that starts in Conway at epoch 0, with the genesis of its stock
+// nodes: a constitution with a guardrails script, nine script committee members, no DRep.
+priv fn devnet() -> ledger.State
+    needs { std.sys.Fs, headers.Native }
+    fails {
+        std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error,
+        headers.NativeFault,
+    } {
+    let base = "fixtures/rejecttx/devnet-11.2.4-pv11"
+    let manifest = profiles.load(std.sys.Fs.read_text("$base/manifest.json")?)?
+    let launch = genesis.load(manifest, "$base/config.json", .Some("reject-devnet"))?
+    ledger.start(launch, manifest.profiles[launch.profile], [19; 16])?
+}
+
+priv fn at_genesis(state: ledger.State, method: str) -> str fails { apitypes.Error } {
+    origin(state, .Conway, "queryLedgerState/$method", "{}")? ?? "no answer"
+}
+
+test "the origin answers from the initial ledger of a chain that starts in Conway" {
+    provide { std.sys.Host, headers.Native } {
+        let state = devnet()?
+        assert at_genesis(state, "constitution")? == "{\"metadata\":{\"url\":\"ipfs://bafkreifnwj6zpu3ixa4siz2lndqybyc5wnnt3jkwyutci4e2tmbnj3xrdm\",\"hash\":\"ca41a91f399259bcefe57f9858e91f6d00e1a38d6d9c63d4052914ea7bd70cb2\"},\"guardrails\":{\"hash\":\"fa24fb305126805cf2164c161d852a0e7330cf988f1fe558cf7d4a64\"}}"
+        let members: Vec<str> = []
+        for (cold, until) in [
+            ("2f4a6c6f098e20ee4bfd5b39942c164575f8ceb348e754df5d0ec04f", 229u64),
+            ("46784afee9d1bb594a1872f8fc98cb643dd006532b64caf9d24fa7c2", 100),
+            ("5098dfd0deba725fadd692198fc33ee959fbe7e6edf1b5a695e06e61", 229),
+            ("5a71f17f4ce4c1c0be053575d717ade6ad8a1d5453d02a65ce40d4b1", 229),
+            ("6095e643ea6f1cccb6e463ec34349026b3a48621aac5d512655ab1bf", 229),
+            ("94c0de47e7ae32e3f7234ada5cf976506b68e3bb88c54dc53b4ba984", 229),
+            ("94f51c795a6c11adb9c1e30f0b6def4230cbd0b8bc800098e2d2307b", 229),
+            ("a6a5e006fd4e8f51062dc431362369b2a43140abced8aa2ff2256d7b", 229),
+            ("e577661fcce7847367c7aca0ea027ae8b98c4940952fc105e418b921", 100),
+        ] {
+            members.push("{\"from\":\"script\",\"id\":\"$cold\",\"delegate\":{\"status\":\"none\"},\"status\":\"active\",\"mandate\":{\"epoch\":$until}}")
+        }
+        assert at_genesis(state, "constitutionalCommittee")? == "{\"members\":[${std.text.join(members, ",")}],\"quorum\":\"2/3\"}"
+        assert at_genesis(state, "delegateRepresentatives")? == "[${predefined()}]"
+        assert at_genesis(state, "governanceProposals")? == "[]"
+        // The lovelace supply less the genesis funds, of which the Byron genesis holds 1000000.
+        assert at_genesis(state, "treasuryAndReserves")? ==
+            "{\"treasury\":{\"ada\":{\"lovelace\":0}},\"reserves\":{\"ada\":{\"lovelace\":1993999999000000}}}"
+        assert origin(state, .Conway, "queryLedgerState/stakePools", "{}")? == .None
+        assert (try origin(state, .Babbage, "queryLedgerState/constitution", "{}")) is .Err(.Rpc { code: 2002, .. })
+    }
+}

@@ -61,6 +61,17 @@ Use the `marrow_` metrics on the configured Prometheus listener to check sync:
 
 For an example, scrape each relay as a separate instance of the `marrow` job. Load the [Prometheus rules](fixtures/operator/prometheus.rules.yaml) in the monitoring server, not in the node configuration. Adjust the delays and disk limits for your network and volume. Use `promtool test rules tests/relay_alerts.yaml` to check the examples. If a fatal write error stops the relay, the service alert detects the outage. Check the node log for the cause.
 
+To compare a relay with an independent stock node, use two local Unix sockets. Both nodes must keep the full history and support the native local version of the profile.
+
+```sh
+python3 tools/clients/agreement.py --network vector-mainnet \
+  --reference "$STOCK_SOCKET" --socket "$SOCKET"
+```
+
+The check verifies a recorded block on each chain. It checks the earlier immutable point on the other chain. It then compares small ledger queries at the later immutable point. That point can still be volatile on one node. A match (exit 0) is not a full ledger comparison. A different chain or answer gives exit 1. If the nodes have no shared query window yet, the result is pending (exit 2). A socket or protocol error gives exit 125.
+
+To monitor the result, run the command once a minute with `--textfile DIR/marrow.prom`. Use a separate file for each network in the `node_exporter` textfile directory. The rules distinguish disagreement from a stale file or a prolonged wait. Monitor the exporter separately.
+
 With `serve`, `--shutdown-timeout`, `CARDANO_SHUTDOWN_TIMEOUT` or `shutdownTimeout` sets the total wait for pending network output. Each listener can wait up to one second. The database closes after the listeners. Allow time for that close when you set the supervisor's stop deadline.
 
 For a supervised `run`, pass the read end of an inherited pipe as `--shutdown-ipc FD`. Close the write end to request a clean stop. To stop after sync, use either `--shutdown-on-slot-synced SLOT` or `--shutdown-on-block-synced BLOCK`. The first validated, committed tip at or above the limit triggers the stop. A batch can pass the limit. Origin does not count as block zero.

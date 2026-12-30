@@ -1,7 +1,11 @@
 // A post-Byron test chain can inject stake at origin. The 10.x releases
 // register keys and pools with zero deposits. The 11.x ledger uses the
 // enacted deposits and makes certificate pointers in eras before Conway.
-// The caller supplies these rules from the pinned release, never the peer.
+// Node 11.2.4 also reads the inline `extraConfig.stakePools` and
+// `stakeCredentials` in place of empty `staking` maps (`resolveInjectionSource`
+// of cardano-ledger 95b369053fd32422695a81fb7d5289d6dd35eee2). Node 10
+// ignores `extraConfig`. The caller supplies these rules from the pinned
+// release, never the peer.
 namespace initialstake
 
 // The era numbers of the chain database, as in `blocks`.
@@ -58,13 +62,17 @@ pub struct Genesis {
     /// `genDelegs`, in ascending order of genesis key. Every chain has them; one that starts in
     /// Byron uses them from its Shelley transition.
     pub delegations: Vec<staking.GenesisDelegation>
-    /// `staking.pools` of a chain that starts after Byron, in ascending order of pool id.
+    /// The pools of `staking` or `extraConfig` of a chain that starts after Byron, in ascending
+    /// order of pool id.
     pub pools: Vec<Pool>
-    /// `staking.stake` of a chain that starts after Byron, in ascending order of stake key, which
-    /// is the order in which the reference reads them.
+    /// The delegations of `staking` or `extraConfig` of a chain that starts after Byron, in
+    /// ascending order of stake key, which is the order in which the reference reads them.
     pub stakes: Vec<staking.GenesisStake>
-    /// Entries of `staking` that a chain which starts in Byron never gets.
+    /// Entries of pools and delegations that a chain which starts in Byron never gets.
     pub unapplied: u64
+    /// `extraConfig` names funds, pools or delegations. Node 11 injects them; an earlier release
+    /// ignores `extraConfig`, so [[initialize]] refuses them there.
+    pub extra_config: bool
 }
 
 /// One pool of the distribution that elects leaders.
@@ -97,8 +105,11 @@ pub enum Error {
     Duplicate { key: str }
     /// Genesis staking on Mainnet in a chain that starts after Byron: the reference refuses it.
     StakingOnMainnet
-    /// `extraConfig` pools or delegations, which this package does not read.
+    /// An `extraConfig` form other than inline `data` (a `file` form names a file that no pin
+    /// covers), or `extraConfig` of a release before node 11.
     UnsupportedExtraConfig
+    /// Entries in `staking` and in `extraConfig` for one list: node 11 refuses the two.
+    ConflictingSources { field: str }
 }
 
 /// Reads the stake part of the Shelley genesis of `network`. The caller checks that the file is
@@ -117,16 +128,22 @@ pub fn read(shelley: [u8], network: origin.Network) -> Genesis fails { Error } {
     let .Some(network_id) = string(root, "networkId") else { fail Error.Malformed("networkId") }
     let ledger_network: address.Network = if network.mainnet { .Mainnet } else { .Testnet }
     if network_id != network_name(ledger_network) { fail Error.WrongNetwork("networkId") }
-    reject_extra_staking(root)?
+    let extra = extra_record(root)?
 
     let .Some(protocol_major) = protocol_major(root) else { fail Error.Malformed("protocolVersion") }
     let delegations = read_delegations(root)?
-    let pools: Vec<Pool> = []
-    let stakes: Vec<staking.GenesisStake> = []
-    if root.get("staking") is .Some(section) && !section.is_null() {
-        if !is_record(section) { fail Error.Malformed("staking") }
-        pools = read_pools(section, ledger_network)?
-        stakes = read_stakes(section, pools)?
+    let section: Option<std.json.DocNode> = .None
+    if root.get("staking") is .Some(node) && !node.is_null() {
+        if !is_record(node) { fail Error.Malformed("staking") }
+        section = .Some(node)
+    }
+    let pools = genesis_pools(section, extra, ledger_network)?
+    let stakes = genesis_delegators(section, extra, pools)?
+    // `origin` reads the funds. An earlier release ignores all three.
+    let extra_config = match extra {
+        .Some(record) => names(record, "initialFunds") || names(record, "stakePools") ||
+            names(record, "stakeCredentials"),
+        .None => false,
     }
     let entries = pools.len() + stakes.len()
     if network.first_era >= SHELLEY && entries > 0 {
@@ -138,7 +155,7 @@ pub fn read(shelley: [u8], network: origin.Network) -> Genesis fails { Error } {
         pools = []
         stakes = []
     }
-    Genesis { first_era: network.first_era, protocol_major, delegations, pools, stakes, unapplied }
+    Genesis { first_era: network.first_era, protocol_major, delegations, pools, stakes, unapplied, extra_config }
 }
 
 /// Node 11 charges the protocol deposits. Earlier releases leave both at zero.
@@ -150,9 +167,11 @@ pub struct Deposits {
 
 /// Sets the genesis delegations and, on a chain that starts after Byron,
 /// registers the genesis pools and adds the stake of the initial outputs.
+/// `deposits` is `.None` for a release before node 11.
 pub fn initialize(mut state: staking.State, genesis: Genesis, initial: [origin.Output], deposits: Option<Deposits>)
-    fails { staking.Error, address.Error }
+    fails { Error, staking.Error, address.Error }
 {
+    if genesis.extra_config && deposits.is_none() { fail Error.UnsupportedExtraConfig }
     state.genesis_delegates(genesis.delegations)
     if genesis.first_era < SHELLEY { return }
     let amounts = deposits ?? Deposits { key: 0, pool: 0 }
@@ -201,14 +220,68 @@ priv fn network_name(network: address.Network) -> str {
     }
 }
 
-// The newer `extraConfig` can give pools and delegations from another list.
-priv fn reject_extra_staking(root: std.json.DocNode) fails { Error } {
-    let .Some(extra) = root.get("extraConfig") else { return }
-    if extra.is_null() { return }
+// The `extraConfig` record, if the genesis has one.
+priv fn extra_record(root: std.json.DocNode) -> Option<std.json.DocNode> from { root } fails { Error } {
+    let .Some(extra) = root.get("extraConfig") else { return .None }
+    if extra.is_null() { return .None }
     if !is_record(extra) { fail Error.Malformed("extraConfig") }
-    for key in ["stakePools", "stakeCredentials"] {
-        if extra.get(key) is .Some(value) && !value.is_null() { fail .UnsupportedExtraConfig }
+    .Some(extra)
+}
+
+// Whether `extraConfig` names something to inject under `key`.
+priv fn names(record: std.json.DocNode, key: str) -> bool {
+    match record.get(key) {
+        .Some(value) => !value.is_null(),
+        .None => false,
     }
+}
+
+// The pools of `staking.pools`, or of the inline `data` of `extraConfig.stakePools` next to an
+// empty `staking.pools`: the form of cardano-cli 11.
+priv fn genesis_pools(section: Option<std.json.DocNode>, extra: Option<std.json.DocNode>,
+    network: address.Network) -> Vec<Pool> fails { Error }
+{
+    if extra is .Some(record) && record.get("stakePools") is .Some(source) && !source.is_null() {
+        let data = inline_data(source)?
+        if section is .Some(listed) && map_field(listed, "pools")?.len() != 0 {
+            fail Error.ConflictingSources("stakePools")
+        }
+        return read_pools(data, network, true)?
+    }
+    let .Some(listed) = section else { return [] }
+    read_pools(map_field(listed, "pools")?, network, false)?
+}
+
+// The delegations of `staking.stake`, or of the inline `data` of `extraConfig.stakeCredentials`,
+// with the same rule.
+priv fn genesis_delegators(section: Option<std.json.DocNode>, extra: Option<std.json.DocNode>, pools: Vec<Pool>)
+    -> Vec<staking.GenesisStake> fails { Error }
+{
+    if extra is .Some(record) && record.get("stakeCredentials") is .Some(source) && !source.is_null() {
+        let data = inline_data(source)?
+        if section is .Some(listed) && map_field(listed, "stake")?.len() != 0 {
+            fail Error.ConflictingSources("stakeCredentials")
+        }
+        return read_stakes(data, pools)?
+    }
+    let .Some(listed) = section else { return [] }
+    read_stakes(map_field(listed, "stake")?, pools)?
+}
+
+// A map of `staking`, which the reference requires when `staking` is there.
+priv fn map_field(record: std.json.DocNode, key: str) -> std.json.DocNode from { record } fails { Error } {
+    let .Some(map) = record.get(key) else { fail Error.Malformed(key.clone()) }
+    if !map.is_object() { fail Error.Malformed(key.clone()) }
+    map
+}
+
+// The `data` object of an inline injection. Another form names a file that no pin covers, or
+// says nothing.
+priv fn inline_data(source: std.json.DocNode) -> std.json.DocNode from { source } fails { Error } {
+    if !source.is_object() || source.len() != 1 { fail .UnsupportedExtraConfig }
+    let .Some(data) = source.get("data") else { fail .UnsupportedExtraConfig }
+    if !data.is_object() { fail .UnsupportedExtraConfig }
+    data
 }
 
 priv fn protocol_major(root: std.json.DocNode) -> Option<u64> {
@@ -244,13 +317,13 @@ priv fn read_delegations(root: std.json.DocNode) -> Vec<staking.GenesisDelegatio
     delegations
 }
 
-priv fn read_pools(section: std.json.DocNode, network: address.Network) -> Vec<Pool> fails { Error } {
-    let .Some(entries) = section.get("pools") else { fail Error.Malformed("pools") }
-    if !entries.is_object() { fail Error.Malformed("pools") }
+priv fn read_pools(entries: std.json.DocNode, network: address.Network, inline: bool) -> Vec<Pool>
+    fails { Error }
+{
     let pools: Vec<Pool> = []
     let fields = entries.fields()
     while fields.next(entries) is .Some(entry) {
-        pools.push(read_pool(entry.key_str(), entry.value, network)?)
+        pools.push(read_pool(entry.key_str(), entry.value, network, inline)?)
     }
     pools.sort_by { a, b => std.bytes.cmp(a.id, b.id) }
     for i in 1..pools.len() {
@@ -259,9 +332,15 @@ priv fn read_pools(section: std.json.DocNode, network: address.Network) -> Vec<P
     pools
 }
 
-priv fn read_pool(key: str, node: std.json.DocNode, network: address.Network) -> Pool fails { Error } {
+priv fn read_pool(key: str, node: std.json.DocNode, network: address.Network, inline: bool) -> Pool
+    fails { Error }
+{
     let .Some(id) = hex28(key) else { fail Error.BadPool { pool: key.clone(), field: "id" } }
     if !is_record(node) { fail Error.BadPool { pool: key.clone(), field: "params" } }
+    // cardano-cli 11 writes a null Leios key; Marrow would drop another one.
+    if inline && node.get("blsKey") is .Some(bls) && !bls.is_null() {
+        fail Error.BadPool { pool: key.clone(), field: "blsKey" }
+    }
     // `publicKey` and `rewardAccount` are the older names of `poolId` and `accountAddress`. The
     // reference registers the pool under the map key, so the two must agree.
     let stated: Option<[u8; 28]> = if node.get("poolId").is_some() {
@@ -303,11 +382,9 @@ priv fn read_pool(key: str, node: std.json.DocNode, network: address.Network) ->
 
 // The reference reads the delegations into a `ListMap` from a JSON object whose keys aeson keeps
 // sorted, so the stakes go in ascending key order.
-priv fn read_stakes(section: std.json.DocNode, pools: Vec<Pool>) -> Vec<staking.GenesisStake>
+priv fn read_stakes(entries: std.json.DocNode, pools: Vec<Pool>) -> Vec<staking.GenesisStake>
     fails { Error }
 {
-    let .Some(entries) = section.get("stake") else { fail Error.Malformed("stake") }
-    if !entries.is_object() { fail Error.Malformed("stake") }
     let stakes: Vec<staking.GenesisStake> = []
     let fields = entries.fields()
     while fields.next(entries) is .Some(entry) {

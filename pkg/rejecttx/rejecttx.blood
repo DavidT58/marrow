@@ -39,9 +39,6 @@ pub fn encode(
     dialect: rejection.Dialect, s: ledger.State, tx: txseq.Tx, slot: u64, predicate: ledger.Predicate,
 ) -> Vec<u8> needs { headers.Native } fails { Error, headers.NativeFault } {
     screen(predicate)?
-    if dialect.release != .Node11_2 && predicate is .WithdrawalMissing | .WithdrawalIncomplete {
-        fail .Unsupported { reason: "withdrawal failure of the previous certificate rule" }
-    }
     let kind = era_kind(dialect, s)?
     let body = transaction.parse_body(kind, tx.body) catch { e => fail Error.Malformed { reason: "body: $e" } }
     let wits = witnesses.parse(kind, tx.witnesses) catch { e => fail Error.Malformed { reason: "witnesses: $e" } }
@@ -50,14 +47,21 @@ pub fn encode(
     if !bounded.is_empty() { return encode_mempool(dialect, bounded)? }
     let faults = diagnose(dialect.release, s, tx, body, wits, slot)?
     match predicate {
-        // Scripts run only after every other rule passed, so they are the only failure.
+        // Scripts run only when every other rule passes. The ledger of this node runs them before its
+        // certificate and value rules: the reference states such a failure and runs no script.
         .ScriptsFailed { reason } => {
-            if !faults.is_empty() { fail .Fault { reason: "scripts failed, but the state has other failures" } }
-            faults.push(.ScriptsFailed { messages: [reason.clone()] })
+            if faults.is_empty() {
+                faults.push(.ScriptsFailed { messages: [reason.clone()] })
+            } else if !found_after_scripts(faults) {
+                fail .Fault { reason: "scripts failed, but the state has other failures" }
+            }
         },
         .ScriptsPassed => {
-            if !faults.is_empty() { fail .Fault { reason: "scripts passed, but the state has other failures" } }
-            faults.push(.ScriptsPassed)
+            if faults.is_empty() {
+                faults.push(.ScriptsPassed)
+            } else if !found_after_scripts(faults) {
+                fail .Fault { reason: "scripts passed, but the state has other failures" }
+            }
         },
         _ => {
             // With every input spent, the node 11 mempool states nothing else.
@@ -92,6 +96,14 @@ priv fn screen(predicate: ledger.Predicate) fails { Error } {
             .Malformed(found) => fail .Malformed { reason: "output: $found" },
             _ => {},
         },
+        // This package does not repeat the checks of these certificates.
+        .Certificate(error) => match error {
+            .UnknownGenesisKey { .. } | .DuplicateGenesisDelegate { .. } | .DuplicateGenesisVrf { .. } |
+            .MirTooLate | .MirNotAllowed | .MirNegative | .MirInsufficient => {
+                fail .Unsupported { reason: "a genesis delegation or a move of instantaneous rewards: $error" }
+            },
+            _ => {},
+        },
         _ => {},
     }
 }
@@ -115,9 +127,9 @@ pub fn pool_size(release: rejection.Release, tx: txseq.Tx) -> u64 fails { Error 
 }
 
 // The consensus mempool bounds each transaction before any ledger rule (`txMeasure`), and states
-// these failures alone and in this order: size, execution units and, on node 11, reference scripts
-// (node 10 leaves them to the `LEDGER` rule). The consensus of node 10.1 counts the four bytes of
-// overhead of a transaction in a block as part of its size.
+// these failures alone and in this order: size, execution units and, on nodes 10.1 and 11 in
+// Conway, reference scripts (node 10.5 leaves them to the `LEDGER` rule). The consensus of node 10.1
+// counts the four bytes of overhead of a transaction in a block as part of its size.
 priv fn check_mempool(
     release: rejection.Release, s: ledger.State, tx: txseq.Tx, body: transaction.Body, wits: witnesses.Witnesses,
 ) -> Vec<rejection.Fault> fails { Error } {
@@ -133,7 +145,7 @@ priv fn check_mempool(
             max_memory: most.memory, max_steps: most.steps, memory: units.memory, steps: units.steps,
         })
     }
-    if release == .Node11_2 && body.kind == blocks.CONWAY {
+    if release != .Node10_5 && body.kind == blocks.CONWAY {
         let bytes = reference_script_bytes(body, resolve(s, body.inputs)?, resolve(s, body.reference_inputs)?)
         if bytes > limits.MAX_TX_REF_SCRIPT_BYTES {
             faults.push(.RefScriptsTooBig { size: bytes, max: limits.MAX_TX_REF_SCRIPT_BYTES })
@@ -213,13 +225,14 @@ priv fn diagnose(
     check_outputs(s, kind, made, mut faults)?
     check_fee(s, tx, body, wits, spend, referenced, mut faults)?
     if !wits.redeemers.is_empty() { check_collateral(s, body, collateral, made, mut faults)? }
-    check_value(s, body, tx.body, spend, made, certs, withdrawals, proposals.len(), slot, mut faults)?
+    check_value(release, s, body, tx.body, spend, made, certs, withdrawals, proposals.len(), slot, mut faults)?
     check_witnesses(s, tx, body, wits, spend, collateral, referenced, made, certs, withdrawals, proposals, mut faults)?
     check_auxiliary(s, tx, body, mut faults)?
     if kind == blocks.CONWAY && tx.phase2_valid {
         check_governance(s, body, withdrawals, mut faults)
         if release == .Node11_2 { check_withdrawals(s, withdrawals, mut faults) }
     }
+    if tx.phase2_valid { check_certificates(release, s, certs, withdrawals, mut faults)? }
     faults
 }
 
@@ -246,6 +259,13 @@ priv fn confirms(predicate: ledger.Predicate, faults: [rejection.Fault]) -> bool
         if states(faults[i], predicate) { return true }
     }
     false
+}
+
+// Whether every fault is of a rule that the ledger of this node checks after it runs the scripts.
+priv fn found_after_scripts(faults: [rejection.Fault]) -> bool {
+    faults.all({ fault => fault is .TreasuryValueMismatch { .. } | .WithdrawalsNotDelegated { .. } |
+        .WithdrawalsMissingAccounts { .. } | .IncompleteWithdrawals { .. } | .Certificates { .. } |
+        .ValueNotConserved { .. } })
 }
 
 priv fn states(fault: rejection.Fault, predicate: ledger.Predicate) -> bool {
@@ -306,8 +326,24 @@ priv fn states(fault: rejection.Fault, predicate: ledger.Predicate) -> bool {
             .HashMismatch { .. } => fault is .ConflictingAuxiliaryHash { .. },
             .LongString { .. } => fault is .InvalidMetadata,
         },
-        .WithdrawalMissing => fault is .WithdrawalsMissingAccounts { .. },
-        .WithdrawalIncomplete => fault is .IncompleteWithdrawals { .. },
+        .WithdrawalMissing => match fault {
+            .WithdrawalsMissingAccounts { .. } => true,
+            .Certificates { withdrawals, .. } => !withdrawals.is_empty(),
+            _ => false,
+        },
+        .WithdrawalIncomplete => match fault {
+            .IncompleteWithdrawals { .. } => true,
+            .Certificates { withdrawals, .. } => !withdrawals.is_empty(),
+            _ => false,
+        },
+        .Certificate(error) => match fault {
+            .Certificates { certificates, .. } => certificates.any({ found => found.any({ f => names_stake(f, error) }) }),
+            _ => false,
+        },
+        .Voter(error) => match fault {
+            .Certificates { certificates, .. } => certificates.any({ found => found.any({ f => names_voter(f, error) }) }),
+            _ => false,
+        },
         .WithdrawalNotDelegated => fault is .WithdrawalsNotDelegated { .. },
         .TreasuryMismatch => fault is .TreasuryValueMismatch { .. },
         .ScriptsFailed { .. } | .ScriptsPassed => false,

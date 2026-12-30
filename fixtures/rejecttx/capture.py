@@ -8,8 +8,10 @@ that hold on their own, and every captured transaction is invalid.
     capture.py chain --out FILE     as COMMAND of `reference.py --network prime-testnet`
 
 `devnet` writes DIR/cases.json with the setup and refused transactions and their `error` bytes, and
-the configuration, genesis files and profile manifest of the chain. The node release, the genesis
-files of Vector testnet (the base of the devnet) and `reference.py` are those of tools/reference.
+the configuration, genesis files and profile manifest of the chain: Babbage below protocol 9,
+Conway from it on. The node release, the genesis files of Vector testnet (the base of the devnet,
+with deposits, a genesis stake pool and two committee members of its own) and `reference.py` are
+those of tools/reference.
 """
 
 import argparse
@@ -308,9 +310,31 @@ ASSET_NAME = b"token"
 DATUM = 42
 
 
-def devnet_setup(chain, key_deposit):
+def always(n):
+    """A native script that holds on its own, a different one for each `n`."""
+    return [1, [ALWAYS] * n]
+
+
+def scripted(script):
+    """The credential of a native script."""
+    return [1, script_hash(0, script)]
+
+
+# The script credentials of the certificate cases. Setup registers REGISTERED and, in Conway,
+# registers DREP as a DRep and resigns the committee member RESIGNED; MEMBER is a member as well.
+REGISTERED, UNREGISTERED, DREP, MEMBER, RESIGNED, OUTSIDER = (ALWAYS, *map(always, range(1, 6)))
+# The pool of the genesis `staking`, its VRF key hash, a pool that setup does not register and one
+# that no certificate registers. Nobody holds their keys.
+POOL, NEW_POOL, UNKNOWN_POOL = (key_hash(bytes([n]) * 32) for n in (9, 10, 11))
+POOL_VRF = blake2b(bytes([9]) * 32)
+KEY_DEPOSIT, POOL_DEPOSIT, MIN_POOL_COST = 2 * 10**6, 500 * 10**6, 10**6
+TERM = 100  # the last epoch of the committee members that the devnet adds
+
+
+def devnet_setup(chain, key_deposit, drep_deposit):
     """Valid transactions that only always-true scripts witness: outputs with assets, datums and
-    reference scripts, two registered credentials and large reference scripts."""
+    reference scripts, two registered credentials, large reference scripts and, in Conway, a DRep
+    and a resigned committee member."""
     funds = devnet_funds()
     funder, funded = funds["funder"]
     change = funder
@@ -344,11 +368,129 @@ def devnet_setup(chain, key_deposit):
         large.append([tx_id(tx), 1])
     first_id = tx_id(first)
     ids.update(tokens=[first_id, 1], hashed=[first_id, 2], inline=[first_id, 3], reference=[first_id, 4],
-               small=[first_id, 5], hashed3=[first_id, 6], reference0=[first_id, 7], large=large, balance=balance)
+               small=[first_id, 5], hashed3=[first_id, 6], reference0=[first_id, 7], large=large)
+    if chain.era == "Conway":
+        balance -= drep_deposit + fee
+        certs = [[16, scripted(DREP), drep_deposit, None], [15, scripted(RESIGNED), None]]
+        tx = chain.tx([ids["change"]], [output(change, balance)], fee, body={4: chain.set(certs)},
+                      witnesses={1: [ALWAYS, DREP, RESIGNED]})
+        setup.append(tx)
+        ids["change"] = [tx_id(tx), 0]
+    ids["balance"] = balance
     return setup, ids
 
 
-def devnet_cases(chain, era, ids, release):
+def certificate_cases(chain, ids, drep_deposit, case):
+    """Refused certificates and withdrawals of script credentials, so that only a case with a key
+    or a pool certificate lacks a signature. Each spends the change of setup and balances what its
+    certificates pay and refund as the ledger counts them, also when a rule refuses them."""
+    fee = 10**6
+    home = enterprise(key_hash(KEY2))
+    kd, dd, pd = KEY_DEPOSIT, drep_deposit, POOL_DEPOSIT
+    reg, unreg = scripted(REGISTERED), scripted(UNREGISTERED)
+
+    def certs(name, certificates, scripts=(), moved=0, withdrawals=(), valid=True, body=None, keys=None):
+        fields = dict(body or {})
+        if certificates:
+            fields[4] = chain.set(certificates)
+        if withdrawals:
+            fields[5] = dict(withdrawals)
+        witnesses = {1: [ALWAYS, *(script for script in scripts if script != ALWAYS)]}
+        if keys:
+            witnesses[0] = keys
+        coin = ids["balance"] - fee - moved + sum(amount for _, amount in withdrawals)
+        case(name, chain.tx([ids["change"]], [output(home, coin)], fee, body=fields, witnesses=witnesses,
+                            valid=valid))
+
+    def account(script, network=0):
+        return reward(script_hash(0, script), True, network)
+
+    def pool(operator, vrf=blake2b(b"new pool"), cost=MIN_POOL_COST, network=0, metadata=None):
+        return [3, operator, vrf, 0, cost, Tag(30, [0, 1]), reward(key_hash(KEY2), network=network),
+                chain.set([]), [], metadata]
+
+    if chain.era == "Conway":
+        certs("register-again", [[7, reg, kd]], moved=kd)
+        certs("register-again-legacy", [[0, reg]], moved=kd)
+        certs("register-wrong-deposit", [[7, unreg, kd + 1]], [UNREGISTERED], moved=kd)
+        certs("deregister-unregistered", [[1, unreg]], [UNREGISTERED])
+        certs("deregister-unregistered-refund", [[8, unreg, 5]], [UNREGISTERED])
+        certs("deregister-wrong-refund", [[8, reg, 5]], moved=-kd)
+        certs("delegate-unregistered", [[2, unreg, POOL]], [UNREGISTERED])
+        certs("delegate-unknown-pool", [[2, reg, UNKNOWN_POOL]])
+        certs("delegate-unknown-drep", [[9, reg, unreg]])
+        certs("delegate-nothing-known", [[10, unreg, UNKNOWN_POOL, scripted(OUTSIDER)]], [UNREGISTERED])
+        certs("register-delegate-nothing-known", [[13, reg, UNKNOWN_POOL, unreg, 5]], moved=kd)
+        certs("drep-register-again", [[16, scripted(DREP), dd, None]], [DREP], moved=dd)
+        certs("drep-register-again-wrong-deposit", [[16, scripted(DREP), 5, None]], [DREP], moved=dd)
+        certs("drep-wrong-deposit", [[16, unreg, 5, None]], [UNREGISTERED], moved=dd)
+        certs("drep-deregister-unknown", [[17, unreg, dd]], [UNREGISTERED])
+        certs("drep-wrong-refund", [[17, scripted(DREP), 5]], [DREP], moved=-dd)
+        certs("drep-update-unknown", [[18, unreg, None]], [UNREGISTERED])
+        certs("committee-unknown", [[14, scripted(OUTSIDER), unreg]], [OUTSIDER])
+        certs("committee-resigned", [[14, scripted(RESIGNED), unreg]], [RESIGNED])
+        certs("committee-resign-unknown", [[15, scripted(OUTSIDER), None]], [OUTSIDER])
+        certs("committee-resigned-in-transaction",
+              [[15, scripted(MEMBER), None], [14, scripted(MEMBER), unreg]], [MEMBER])
+        # The ledger applies a refused certificate and runs the next one on the result.
+        certs("deregistered-despite-refund", [[8, reg, 5], [2, reg, POOL]], moved=-kd)
+        certs("registered-despite-deposit", [[7, unreg, 5], [2, unreg, POOL], [1, unreg]], [UNREGISTERED])
+        certs("drep-registered-despite-deposit", [[16, unreg, 5, None], [17, unreg, 5], [17, unreg, dd]],
+              [UNREGISTERED], moved=dd - 5)
+        certs("deregister-twice", [[1, reg], [8, reg, kd]], moved=-2 * kd)
+        certs("drep-deregister-twice", [[17, scripted(DREP), dd], [17, scripted(DREP), 5]], [DREP], moved=-2 * dd)
+        three = [[7, reg, kd], [1, unreg], [17, unreg, dd]]
+    else:
+        certs("register-again", [[0, reg]], moved=kd)
+        certs("register-again-key", [[0, [0, key_hash(KEY3)]]], moved=kd)
+        certs("deregister-unregistered", [[1, unreg]], [UNREGISTERED])
+        certs("delegate-unregistered", [[2, unreg, POOL]], [UNREGISTERED])
+        certs("delegate-unknown-pool", [[2, reg, UNKNOWN_POOL]])
+        certs("delegate-nothing-known", [[2, unreg, UNKNOWN_POOL]], [UNREGISTERED])
+        certs("deregistered-then-delegate", [[1, reg], [2, reg, POOL]], moved=-kd)
+        certs("registered-despite-failure", [[2, unreg, POOL], [0, unreg], [2, unreg, POOL], [1, unreg]],
+              [UNREGISTERED])
+        certs("deregister-twice", [[1, reg], [1, reg]], moved=-2 * kd)
+        three = [[0, reg], [1, unreg], [2, unreg, UNKNOWN_POOL]]
+    certs("three-certificates", three, [UNREGISTERED], moved=kd)
+    certs("certificates-and-withdrawal", three, [UNREGISTERED], moved=kd, withdrawals=[(account(REGISTERED), 73)])
+
+    # Pool certificates lack the signatures of their keys.
+    certs("pool-retire-unknown", [[4, UNKNOWN_POOL, 100]])
+    certs("pool-retire-epoch", [[4, POOL, 0]])
+    certs("pool-retire-epoch-past-limit", [[4, POOL, 19]])
+    certs("pool-low-cost", [pool(NEW_POOL, cost=1)], moved=pd)
+    certs("pool-wrong-network", [pool(NEW_POOL, network=1)], moved=pd)
+    certs("pool-long-metadata", [pool(NEW_POOL, metadata=["https://example.com", bytes(33)])], moved=pd)
+    certs("pool-every-rule", [pool(NEW_POOL, cost=1, network=1, metadata=["https://example.com", bytes(33)])],
+          moved=pd)
+    certs("pool-update-low-cost", [pool(POOL, cost=1)])
+    certs("pool-vrf-reused", [pool(NEW_POOL, vrf=POOL_VRF)], moved=pd)
+    certs("pool-vrf-reused-in-transaction", [pool(NEW_POOL), pool(UNKNOWN_POOL)], moved=2 * pd)
+    certs("pool-retired-in-transaction", [pool(NEW_POOL), [4, NEW_POOL, 1]], moved=pd)
+
+    certs("withdrawal-unregistered", [], [UNREGISTERED], withdrawals=[(account(UNREGISTERED), 0)])
+    certs("wrong-network-and-missing-withdrawals", [], [UNREGISTERED],
+          withdrawals=[(account(REGISTERED, 1), 0), (account(UNREGISTERED), 5)])
+    certs("withdrawal-unregistered-key", [], withdrawals=[(reward(key_hash(KEY1)), 5)])
+    certs("withdrawal-then-deregistration", [[1, reg]], moved=-kd, withdrawals=[(account(REGISTERED), 73)])
+
+    # Only a transaction that claims to pass its scripts runs the certificate rules.
+    certs("certificate-of-failing-scripts", [[1, unreg]], [UNREGISTERED], valid=False)
+    # With another failure the node runs no script, so it does not state the claim.
+    certs("flagged-invalid-and-unbalanced", [], moved=5, valid=False)
+    certs("certificate-and-expired", [[1, unreg]], [UNREGISTERED], body={3: 0})
+    certs("certificate-and-bad-signature", [[1, unreg]], [UNREGISTERED], keys=[KEY1])
+    certs("certificate-and-missing-key", [[1, [0, key_hash(KEY1)]]])
+
+    # More failures than the ledger writes in a definite list.
+    many = [always(n) for n in range(10, 35)]
+    certs("many-failures", [[1, scripted(script)] for script in many], many)
+    certs("many-failures-and-withdrawal", [[1, scripted(script)] for script in many[:24]], many[:24],
+          withdrawals=[(account(REGISTERED), 73)])
+
+
+def devnet_cases(chain, era, ids, release, drep_deposit):
     funds = devnet_funds()
     funder, _ = funds["funder"]
     k1, c1 = funds["key1"]
@@ -434,18 +576,17 @@ def devnet_cases(chain, era, ids, release):
         case("undelegated-withdrawal", pay(body={5: {reward(key_hash(KEY3)): 0}}))
         case("wrong-network-withdrawal", pay(body={5: {reward(script_hash(0, ALWAYS), True, 1): 0}},
                                              witnesses={1: [ALWAYS]}))
-        if release.startswith("11."):
-            # No missing signatures: these isolate the two withdrawal predicates.
-            single = reward(script_hash(0, ALWAYS), True)
-            unused = [1, [ALWAYS]]
-            other = reward(script_hash(0, unused), True)
-            for name, amounts, scripts in [
-                ("incomplete-withdrawal", {single: 73}, [ALWAYS]),
-                ("missing-reward-account", {other: 13}, [ALWAYS, unused]),
-                ("mixed-withdrawals", {single: 73, other: 13}, [ALWAYS, unused]),
-            ]:
-                case(name, pay([ids["change"]], coin=ids["balance"] + sum(amounts.values()),
-                               body={5: amounts}, witnesses={1: scripts}))
+    # No missing signatures: these isolate the two withdrawal failures.
+    single = reward(script_hash(0, REGISTERED), True)
+    other = reward(script_hash(0, UNREGISTERED), True)
+    for name, amounts, scripts in [
+        ("incomplete-withdrawal", {single: 73}, [REGISTERED]),
+        ("missing-reward-account", {other: 13}, [REGISTERED, UNREGISTERED]),
+        ("mixed-withdrawals", {single: 73, other: 13}, [REGISTERED, UNREGISTERED]),
+    ]:
+        case(name, pay([ids["change"]], coin=ids["balance"] + sum(amounts.values()),
+                       body={5: amounts}, witnesses={1: scripts}))
+    certificate_cases(chain, ids, drep_deposit, case)
     return cases
 
 
@@ -509,7 +650,7 @@ def devnet(args):
         script = 'ip link set lo up && exec "$0" "$@"'
         os.execvp("unshare", ["unshare", "--user", "--map-root-user", "--net", "--", "sh", "-c", script,
                               sys.executable, *sys.argv])
-    era = "Conway" if args.node != "10.1.4" else "Babbage"
+    era = "Conway" if args.protocol >= 9 else "Babbage"
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
 
@@ -517,8 +658,15 @@ def devnet(args):
     funds = devnet_funds()
     shelley.update(systemStart="2026-01-01T00:00:00Z", networkMagic=MAGIC, networkId="Testnet",
                    initialFunds={address.hex(): coin for address, coin in funds.values()})
-    shelley.pop("staking", None)
-    shelley["protocolParams"]["protocolVersion"] = {"major": args.protocol, "minor": 0}
+    # The deposits, a pool and two committee members, for the certificate cases.
+    shelley["protocolParams"].update(protocolVersion={"major": args.protocol, "minor": 0}, keyDeposit=KEY_DEPOSIT,
+                                     poolDeposit=POOL_DEPOSIT, minPoolCost=MIN_POOL_COST)
+    pool = {"publicKey": POOL.hex(), "vrf": POOL_VRF.hex(), "pledge": 0, "cost": MIN_POOL_COST, "margin": 0,
+            "metadata": None, "owners": [], "relays": [],
+            "rewardAccount": {"network": "Testnet", "credential": {"keyHash": key_hash(KEY2).hex()}}}
+    shelley["staking"] = {"pools": {POOL.hex(): pool}, "stake": {}}
+    conway = json.loads(paths["conway"].read_bytes())
+    conway["committee"]["members"].update({f"scriptHash-{script_hash(0, m).hex()}": TERM for m in (MEMBER, RESIGNED)})
     byron = json.loads(paths["byron"].read_bytes())
     byron["startTime"] = START
     # Vector's balances take the whole supply: keep one address with a little coin.
@@ -527,7 +675,7 @@ def devnet(args):
     if byron["protocolConsts"]["protocolMagic"] != MAGIC:
         raise SystemExit("the Byron genesis has another protocol magic")
     contents = {"byron": json.dumps(byron).encode(), "shelley": (json.dumps(shelley, indent=1) + "\n").encode(),
-                "alonzo": paths["alonzo"].read_bytes(), "conway": paths["conway"].read_bytes()}
+                "alonzo": paths["alonzo"].read_bytes(), "conway": (json.dumps(conway, indent=1) + "\n").encode()}
     hashes = {}
     for name, content in contents.items():
         path = out / f"{name}-genesis.json"
@@ -592,8 +740,8 @@ def devnet(args):
         client = Node(run / "node.socket", MAGIC)
         chain = Chain(era)
         key_deposit = shelley["protocolParams"]["keyDeposit"]
-        setup, ids = devnet_setup(chain, key_deposit)
-        cases = run_cases(client, era, setup, devnet_cases(chain, era, ids, args.node))
+        setup, ids = devnet_setup(chain, key_deposit, conway["dRepDeposit"])
+        cases = run_cases(client, era, setup, devnet_cases(chain, era, ids, args.node, conway["dRepDeposit"]))
         (out / "cases.json").write_text(json.dumps(
             {"release": args.node, "era": era, "protocol": args.protocol, "slot": 0,
              "setup": [pieces(tx) for tx in setup], "cases": cases}, indent=1) + "\n")

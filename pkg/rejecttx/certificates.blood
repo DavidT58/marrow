@@ -1,0 +1,397 @@
+// The certificate rules of a refused transaction again: `CERTS` of Conway and `DELEGS` of Babbage
+// with their sub-rules, as cardano-ledger of nodes 10.1.4, 10.5.3 and 11.2.4 has them. The ledger of
+// this node stops at its first failed check. The reference runs every check and applies a refused
+// certificate all the same, so that the next one sees its change; those changes stay here, and the
+// state that judged is not changed. The checks of moves of instantaneous rewards and of genesis
+// delegations are not repeated.
+namespace rejecttx
+
+// Key hashes as the keys of a map.
+@derive(Copy, Eq)
+priv struct PoolKey {
+    bytes: [u8; 28]
+}
+
+@derive(Copy, Eq)
+priv struct VrfKey {
+    bytes: [u8; 32]
+}
+
+impl std.Ord for PoolKey {
+    fn cmp(a: Self, b: Self) -> std.Ordering { std.bytes.cmp(a.bytes, b.bytes) }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Ord for VrfKey {
+    fn cmp(a: Self, b: Self) -> std.Ordering { std.bytes.cmp(a.bytes, b.bytes) }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+@derive(Copy)
+priv struct Account {
+    balance: u64
+    deposit: u64
+}
+
+// What the checks need of the state, and what the withdrawals and earlier certificates changed.
+priv struct Trial {
+    release: rejection.Release
+    conway: bool
+    protocol: u64
+    minor: u64
+    key_deposit: u64
+    drep_deposit: u64
+    least_cost: u64
+    e_max: u64
+    epoch: u64
+    network: address.Network
+    // The cold credentials of the committee and those that pending proposals add.
+    members: Vec<address.Credential>
+    // `.None` for a removed account.
+    accounts: std.BTreeMap<address.Credential, Option<Account>>
+    // The VRF key hashes of the pools that a certificate registered, and of the updates one gave.
+    pools: std.BTreeMap<PoolKey, [u8; 32]>
+    updates: std.BTreeMap<PoolKey, [u8; 32]>
+    // From protocol 11 on: the VRF key hashes that the state has in use, and what changed.
+    taken: Vec<[u8; 32]>
+    vrfs: std.BTreeMap<VrfKey, bool>
+    // The deposit of each DRep, `.None` for a removed one.
+    dreps: std.BTreeMap<address.Credential, Option<u64>>
+    // Whether the last word of a cold credential was its resignation.
+    resigned: std.BTreeMap<address.Credential, bool>
+}
+
+// Adds the failures that the certificate rules of a transaction which claims to pass its scripts
+// find: of its certificates and, before node 11, of its withdrawals.
+priv fn check_certificates(
+    release: rejection.Release, s: ledger.State, certs: [certificates.Entry],
+    withdrawals: [staking.Withdrawal], mut faults: Vec<rejection.Fault>,
+) fails { Error } {
+    if certs.is_empty() && withdrawals.is_empty() { return }
+    let trial = Trial.start(release, s, certs)
+    let missed: Vec<([u8; 29], u64)> = if release == .Node11_2 { [] } else { missed_withdrawals(s, withdrawals) }
+    // Node 11 before Conway states the withdrawals in `LEDGER`, in a form of its own.
+    let unwritten = release == .Node11_2 && !trial.conway && withdrawals.any({ w => !drains(s, w) })
+    // The withdrawals empty their accounts before the first certificate.
+    for w in withdrawals {
+        if trial.account(s, w.account.credential) is .Some(account) {
+            trial.accounts.insert(w.account.credential, .Some(Account { balance: 0, deposit: account.deposit }))
+        }
+    }
+    let failed: Vec<Vec<rejection.CertificateFailure>> = Vec.with_capacity(certs.len())
+    let any = !missed.is_empty()
+    for i in 0..certs.len() {
+        let found: Vec<rejection.CertificateFailure> = []
+        trial.certificate(s, certs[i].certificate, mut found)
+        if !found.is_empty() { any = true }
+        failed.push(move found)
+    }
+    if unwritten || any && release == .Node11_2 && !trial.conway {
+        fail .Unsupported { reason: "certificate and withdrawal failures of node 11 before Conway" }
+    }
+    if any { faults.push(.Certificates { withdrawals: missed, certificates: failed }) }
+}
+
+// Whether a withdrawal takes the whole balance of an account of this network.
+priv fn drains(s: ledger.State, w: staking.Withdrawal) -> bool {
+    w.account.network == s.network && s.stake.account(w.account.credential) is .Some(account) && account.balance == w.amount
+}
+
+// `WithdrawalsNotInRewards` of node 10: each withdrawal that does not take the whole balance of an
+// account of this network. The ledger lists them only when the withdrawals, compared by their
+// credentials alone, do not empty registered accounts.
+priv fn missed_withdrawals(s: ledger.State, withdrawals: [staking.Withdrawal]) -> Vec<([u8; 29], u64)> {
+    let whole = true
+    for w in withdrawals {
+        // Of two withdrawals of one credential, that of the main network counts.
+        let replaced = w.account.network == .Testnet &&
+            withdrawals.any({ o => o.account.network == .Mainnet && o.account.credential == w.account.credential })
+        if !replaced && !(s.stake.account(w.account.credential) is .Some(account) && account.balance == w.amount) {
+            whole = false
+        }
+    }
+    let missed: Vec<([u8; 29], u64)> = []
+    if !whole {
+        for w in withdrawals { if !drains(s, w) { missed.push((w.account.bytes(), w.amount)) } }
+    }
+    missed
+}
+
+priv fn Trial.start(release: rejection.Release, s: ledger.State, certs: [certificates.Entry]) -> Trial {
+    let pp = s.protocol.current
+    let conway = s.protocol.era == blocks.CONWAY
+    let protocol = pp.protocol_version.major
+    let members: Vec<address.Credential> = []
+    if conway {
+        if s.gov.committee() is .Some(committee) { for member in committee.members { members.push(member.cold) } }
+        for cold in s.gov.proposed_members() { members.push(cold) }
+    }
+    let taken: Vec<[u8; 32]> = []
+    if protocol > 10 && certs.any({ entry => entry.certificate is .PoolRegistration { .. } }) {
+        for held in s.stake.vrf_uses() { taken.push(held.hash) }
+    }
+    Trial {
+        release, conway, protocol, minor: pp.protocol_version.minor.to_u64(),
+        key_deposit: pp.key_deposit, drep_deposit: s.gov.params().drep_deposit, least_cost: pp.min_pool_cost,
+        e_max: pp.e_max.to_u64(), epoch: s.protocol.epoch, network: s.network, members,
+        accounts: std.BTreeMap.new(), pools: std.BTreeMap.new(), updates: std.BTreeMap.new(), taken,
+        vrfs: std.BTreeMap.new(), dreps: std.BTreeMap.new(), resigned: std.BTreeMap.new(),
+    }
+}
+
+priv fn Trial.account(t: Trial, s: ledger.State, credential: address.Credential) -> Option<Account> {
+    if t.accounts.get_cloned(credential) is .Some(changed) { return changed }
+    match s.stake.account(credential) {
+        .Some(account) => .Some(Account { balance: account.balance, deposit: account.deposit }),
+        .None => .None,
+    }
+}
+
+priv fn Trial.register(mut t: Trial, credential: address.Credential) {
+    t.accounts.insert(credential, .Some(Account { balance: 0, deposit: t.key_deposit }))
+}
+
+// The VRF key hash of a registered pool.
+priv fn Trial.pool(t: Trial, s: ledger.State, pool: [u8; 28]) -> Option<[u8; 32]> {
+    if t.pools.get_cloned(PoolKey { bytes: pool }) is .Some(vrf) { return .Some(vrf) }
+    match s.stake.pool(pool) {
+        .Some(state) => .Some(state.params.vrf),
+        .None => .None,
+    }
+}
+
+// The deposit of a registered DRep.
+priv fn Trial.drep(t: Trial, s: ledger.State, credential: address.Credential) -> Option<u64> {
+    if t.dreps.get_cloned(credential) is .Some(changed) { return changed }
+    match s.voters.drep(credential) {
+        .Some(drep) => .Some(drep.deposit),
+        .None => .None,
+    }
+}
+
+// Adds to `failed` the failed checks of one certificate, in their order, and applies it.
+priv fn Trial.certificate(
+    mut t: Trial, s: ledger.State, certificate: certificates.Certificate,
+    mut failed: Vec<rejection.CertificateFailure>,
+) {
+    match certificate {
+        .Registration { credential, deposit } => {
+            if deposit is .Some(stated) && stated != t.key_deposit {
+                failed.push(.Deposit { stated, due: t.key_deposit })
+            }
+            let registered = t.account(s, credential).is_some()
+            if registered { failed.push(.Registered { credential }) }
+            // Conway registers the credential anew; before it, a registered account stays as it is.
+            if t.conway || !registered { t.register(credential) }
+        },
+        .Deregistration { credential, deposit } => match t.account(s, credential) {
+            .Some(account) => {
+                if deposit is .Some(stated) && stated != account.deposit {
+                    failed.push(.Refund { stated, due: account.deposit })
+                }
+                if account.balance != 0 { failed.push(.NonZeroBalance { balance: account.balance }) }
+                t.accounts.insert(credential, .None)
+            },
+            .None => failed.push(.NotRegistered { credential }),
+        },
+        .Delegation { credential, pool, drep, deposit } => {
+            if t.conway {
+                t.delegate(s, credential, pool, drep, deposit, mut failed)
+            } else {
+                // `DELEGS` checks the pool before `DELEG` checks the credential.
+                if pool is .Some(id) && t.pool(s, id).is_none() { failed.push(.DelegateeNotRegistered { pool: id }) }
+                if t.account(s, credential).is_none() { failed.push(.DelegationImpossible { credential }) }
+            }
+        },
+        .DrepRegistration { credential, deposit, .. } => {
+            if t.drep(s, credential).is_some() { failed.push(.DrepRegistered { credential }) }
+            if deposit != t.drep_deposit { failed.push(.DrepDeposit { stated: deposit, due: t.drep_deposit }) }
+            t.dreps.insert(credential, .Some(t.drep_deposit))
+        },
+        .DrepDeregistration { credential, refund } => match t.drep(s, credential) {
+            .Some(paid) => {
+                if refund != paid { failed.push(.DrepRefund { stated: refund, due: paid }) }
+                t.dreps.insert(credential, .None)
+            },
+            .None => failed.push(.DrepNotRegistered { credential }),
+        },
+        .DrepUpdate { credential, .. } => {
+            if t.drep(s, credential).is_none() { failed.push(.DrepNotRegistered { credential }) }
+        },
+        .CommitteeAuthorization { cold, .. } => t.speak(s, cold, false, mut failed),
+        .CommitteeResignation { cold, .. } => t.speak(s, cold, true, mut failed),
+        .PoolRegistration { pool } => t.register_pool(s, pool, mut failed),
+        .PoolRetirement { pool, epoch } => {
+            if t.pool(s, pool).is_none() { failed.push(.PoolNotRegistered { pool }) }
+            let limit = t.epoch + t.e_max
+            if epoch <= t.epoch || epoch > limit {
+                failed.push(.RetirementEpoch { current: t.epoch, stated: epoch, limit })
+            }
+        },
+        .GenesisDelegation { .. } | .Mir { .. } => {},
+    }
+}
+
+// `ConwayDELEG` of a delegation; with a deposit it registers the credential first. Node 10 checks a
+// delegating credential before the delegatees, node 11 after them.
+priv fn Trial.delegate(
+    mut t: Trial, s: ledger.State, credential: address.Credential, pool: Option<[u8; 28]>,
+    drep: Option<certificates.DRep>, deposit: Option<u64>, mut failed: Vec<rejection.CertificateFailure>,
+) {
+    let registered = t.account(s, credential).is_some()
+    if deposit is .Some(stated) {
+        if stated != t.key_deposit { failed.push(.Deposit { stated, due: t.key_deposit }) }
+        if registered { failed.push(.Registered { credential }) }
+    } else if !registered && t.release != .Node11_2 {
+        failed.push(.NotRegistered { credential })
+    }
+    if pool is .Some(id) && t.pool(s, id).is_none() { failed.push(.DelegateePool { pool: id }) }
+    // The bootstrap phase, protocol 9, accepts a DRep that is not registered.
+    if t.protocol != 9 && drep is .Some(choice) {
+        let to: Option<address.Credential> = match choice {
+            .Key(hash) => .Some(.Key(hash)),
+            .Script(hash) => .Some(.Script(hash)),
+            _ => .None,
+        }
+        if to is .Some(delegatee) && t.drep(s, delegatee).is_none() {
+            failed.push(.DelegateeDrep { credential: delegatee })
+        }
+    }
+    if deposit.is_some() {
+        t.register(credential)
+    } else if !registered && t.release == .Node11_2 {
+        failed.push(.NotRegistered { credential })
+    }
+}
+
+// `checkAndOverwriteCommitteeMemberState`: a resignation is final, and only a current or a proposed
+// member can speak.
+priv fn Trial.speak(
+    mut t: Trial, s: ledger.State, cold: address.Credential, resigns: bool,
+    mut failed: Vec<rejection.CertificateFailure>,
+) {
+    let resigned = t.resigned.get_cloned(cold) ??
+        (s.voters.authorization(cold) is .Some(word) && word is .Resigned { .. })
+    if resigned { failed.push(.CommitteeResigned { cold }) }
+    if !t.members.contains(cold) { failed.push(.CommitteeUnknown { cold }) }
+    t.resigned.insert(cold, resigns)
+}
+
+// `POOL` of a registration: a registered pool gets the new parameters at the next epoch. From
+// protocol 11 on, no other pool may use the VRF key hash.
+priv fn Trial.register_pool(
+    mut t: Trial, s: ledger.State, pool: certificates.Pool, mut failed: Vec<rejection.CertificateFailure>,
+) {
+    let id = pool.operator
+    if t.protocol > 4 && pool.reward_account.network != t.network {
+        let supplied = pool.reward_account.network.id()
+        failed.push(.PoolNetwork { expected: t.network.id(), supplied, pool: id })
+    }
+    if (t.protocol > 4 || t.protocol == 4 && t.minor > 0) && pool.metadata is .Some(m) && m.hash.len() > 32 {
+        failed.push(.MetadataHashTooBig { pool: id, size: m.hash.len() })
+    }
+    if pool.cost < t.least_cost { failed.push(.CostTooLow { stated: pool.cost, least: t.least_cost }) }
+    let unique = t.protocol > 10
+    let current = t.pool(s, id)
+    if unique && current != .Some(pool.vrf) && (t.vrfs.get_cloned(VrfKey { bytes: pool.vrf }) ?? t.taken.contains(pool.vrf)) {
+        failed.push(.VrfKeyInUse { pool: id, vrf: pool.vrf })
+    }
+    if current.is_none() {
+        t.pools.insert(PoolKey { bytes: id }, pool.vrf)
+        if unique { t.vrfs.insert(VrfKey { bytes: pool.vrf }, true) }
+        return
+    }
+    if unique {
+        let pending: Option<[u8; 32]> = match t.updates.get_cloned(PoolKey { bytes: id }) {
+            .Some(vrf) => .Some(vrf),
+            .None => match s.stake.future_pool(id) {
+                .Some(params) => .Some(params.vrf),
+                .None => .None,
+            },
+        }
+        if pending != .Some(pool.vrf) {
+            if pending is .Some(old) { t.vrfs.insert(VrfKey { bytes: old }, false) }
+            t.vrfs.insert(VrfKey { bytes: pool.vrf }, true)
+        }
+    }
+    t.updates.insert(PoolKey { bytes: id }, pool.vrf)
+}
+
+// The DRep refunds in the certificates, as they state them and as node 10 counts them for
+// `ValueNotConservedUTxO`: the deposit that a registration earlier in the transaction states, or
+// else the one that the DRep paid. Node 11 counts the stated ones.
+priv fn drep_refunds(s: ledger.State, certs: [certificates.Entry]) -> (u64, u64) fails { Error } {
+    let stated: u64 = 0
+    let counted: u64 = 0
+    let registered = std.BTreeMap.new<address.Credential, u64>()
+    for i in 0..certs.len() {
+        match certs[i].certificate {
+            .DrepRegistration { credential, deposit, .. } => registered.insert(credential, deposit),
+            .DrepDeregistration { credential, refund } => {
+                stated = add(stated, refund)?
+                let paid = match registered.remove(credential) {
+                    .Some(deposit) => deposit,
+                    .None => match s.voters.drep(credential) {
+                        .Some(drep) => drep.deposit,
+                        .None => 0,
+                    },
+                }
+                counted = add(counted, paid)?
+            },
+            _ => {},
+        }
+    }
+    (stated, counted)
+}
+
+// Whether a failure of a certificate states `error`.
+priv fn names_stake(failure: rejection.CertificateFailure, error: staking.Error) -> bool {
+    match error {
+        .AlreadyRegistered { credential } => failure == .Registered { credential },
+        .NotRegistered { credential } => {
+            failure == .NotRegistered { credential } || failure == .DelegationImpossible { credential }
+        },
+        .NonZeroBalance { balance, .. } => failure == .NonZeroBalance { balance },
+        .IncorrectDeposit { stated, due } => {
+            failure == .Deposit { stated, due } || failure == .Refund { stated, due }
+        },
+        .PoolNotRegistered { pool } => {
+            failure == .DelegateePool { pool } || failure == .DelegateeNotRegistered { pool } ||
+                failure == .PoolNotRegistered { pool }
+        },
+        .DrepNotRegistered { credential } => {
+            failure == .DrepNotRegistered { credential } || failure == .DelegateeDrep { credential }
+        },
+        .DrepAlreadyRegistered { credential } => failure == .DrepRegistered { credential },
+        .PoolWrongNetwork { pool } => match failure {
+            .PoolNetwork { pool: found, .. } => found == pool,
+            _ => false,
+        },
+        .PoolMetadataHashTooBig { pool } => match failure {
+            .MetadataHashTooBig { pool: found, .. } => found == pool,
+            _ => false,
+        },
+        .PoolCostTooLow { cost, .. } => match failure {
+            .CostTooLow { stated, .. } => stated == cost,
+            _ => false,
+        },
+        .VrfKeyInUse { pool } => match failure {
+            .VrfKeyInUse { pool: found, .. } => found == pool,
+            _ => false,
+        },
+        .RetirementEpoch { epoch, .. } => match failure {
+            .RetirementEpoch { stated, .. } => stated == epoch,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn names_voter(failure: rejection.CertificateFailure, error: voters.Error) -> bool {
+    match error {
+        .IncorrectDeposit { stated, due } => failure == .DrepDeposit { stated, due },
+        .IncorrectRefund { stated, due } => failure == .DrepRefund { stated, due },
+        .CommitteeResigned { cold } => failure == .CommitteeResigned { cold },
+        .CommitteeUnknown { cold } => failure == .CommitteeUnknown { cold },
+    }
+}

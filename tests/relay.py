@@ -152,6 +152,7 @@ def recovery_health(relay, sock, blocks):
     assert json.loads(check_http(12799, '/readyz', 503))['reason'] == 'node_starting'
     sync = sync_metrics()
     assert 'validated_slot' not in sync and not sock.exists(), sync
+    assert 'indexed_slot' not in sync and 'index_gap_slots' not in sync, sync
     assert 0 <= sync['recovery_height'] <= sync['recovery_target'] == blocks, sync
     assert 0 < sync['disk_available_bytes'] <= sync['disk_capacity_bytes'], sync
     print(f'restart: live but not ready during replay of {blocks} stored blocks', flush=True)
@@ -247,7 +248,10 @@ def exercise(args, work):
         with n2c.Client(sock, magic, version=version) as pinned:
             assert point(pinned) == []
             if args.mode == 'serve':
-                assert sync_metrics()['snapshots'] == 0, 'origin must not retain a database view'
+                origin = sync_metrics()
+                assert origin['snapshots'] == 0, 'origin must not retain a database view'
+                assert 'indexed_slot' not in origin and 'tip_gap_slots' not in origin, origin
+                assert origin['sync_sessions_total'] == origin['sync_departures_total'] == 0, origin
             if name != 'prime-testnet':
                 updates = pinned.query([0, [0, [0, 0]]])
             else:
@@ -272,9 +276,13 @@ def exercise(args, work):
             check_http(12799, '/readyz', 200 if env else 503)
             sync = sync_metrics()
             assert sync['validated_slot'] == sync['downloaded_slot'] == tip['slot'], sync
+            assert sync['indexed_slot'] == tip['slot'] and sync['index_gap_slots'] == 0, sync
+            assert sync['sync_sessions_total'] >= 1 and sync['deepest_rollback_blocks'] == 0, sync
+            assert sync['sync_peers'] == sync['sync_sessions_total'] - sync['sync_departures_total'], sync
             assert sync['committed_blocks_total'] >= tip['block'], sync
             assert 0 < sync['commit_batches_total'] <= sync['committed_blocks_total'], sync
-            assert sync['validation_seconds_total'] > 0 and sync['commit_seconds_total'] > 0, sync
+            for phase in ('validation', 'commit'):
+                assert 0 < sync[f'max_{phase}_seconds'] <= sync[f'{phase}_seconds_total'], sync
             assert 0 < sync['disk_available_bytes'] <= sync['disk_capacity_bytes'], sync
             assert sync['connections_total'] >= 3 and min(sync['received_bytes_total'], sync['sent_bytes_total']) > 0, sync
             assert sync['state_queries_total'] > 0 and sync['state_query_seconds_total'] > 0, sync
@@ -354,6 +362,9 @@ def exercise(args, work):
         if args.recovery_health:
             after = sync_metrics()
             assert after['validated_slot'] == tip['slot'] and after['committed_blocks_total'] == 0, after
+            assert after['indexed_slot'] == tip['slot'] and after['index_gap_slots'] == 0, after
+            assert after['max_commit_seconds'] == after['max_validation_seconds'] == 0, after
+            assert after['sync_sessions_total'] == 0, after
             assert 'recovery_height' not in after and 'recovery_target' not in after
         check_blocks(info, RELAY_PORT)
     assert not sock.exists()

@@ -70,7 +70,7 @@ def exercise(binary, work, epoch, timeout, persist):
     if epoch:
         oracle = [sys.executable, 'tools/state/epoch.py']
         stock = work / 'stock-epoch.json'
-        subprocess.run([*oracle, 'dump', '--detail', '--out', stock], check=True)
+        subprocess.run([*oracle, 'dump', '--detail', '--utxo', expected, '--out', stock], check=True)
         subprocess.run([*oracle, 'compare', stock, report, '--partial', '--show', '20'], check=True)
 
 

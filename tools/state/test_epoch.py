@@ -168,6 +168,28 @@ class Projection(unittest.TestCase):
             found["tip"]["slotInEpoch"] = slot_in_epoch
             self.assertEqual(epoch.project(found)[0]["rewardUpdate"], expected)
 
+    def test_reuse_checks_the_chain_era_and_point(self):
+        found = answers()
+        tip = found["tip"]
+        headers = {"network": found["network"], "point": f"{tip['slot']} {tip['hash']}", "era": tip["era"]}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "outputs.tsv")
+            path.write_text(utxo.canonical(headers, found["utxo"]))
+            self.assertEqual(epoch.stock_utxo(path, found["network"], tip), found["utxo"])
+            for field in ("network", "point", "era", "replay"):
+                path.write_text(utxo.canonical(headers | {field: "foreign"}, found["utxo"]))
+                with self.assertRaises(utxo.Bad):
+                    epoch.stock_utxo(path, found["network"], tip)
+
+    def test_node_11_accounts_keep_the_delegation_and_refuse_inconsistent_balances(self):
+        state = {"accounts": {f"keyHash-{A}": {"reward": 7, "balance": 7, "deposit": 2,
+                                               "spool": P, "drep": f"drep-keyHash-{C}"}}}
+        self.assertEqual(epoch.accounts(state)[f"key:{A}"],
+                         {"reward": 7, "deposit": 2, "pool": P, "drep": f"key:{C}", "pointers": []})
+        state["accounts"][f"keyHash-{A}"]["balance"] += 1
+        with self.assertRaises(utxo.Bad):
+            epoch.accounts(state)
+
     def test_unknown_shapes_are_refused(self):
         def extra(found):
             found["ledger"]["stateBefore"]["esAccountState"]["donation"] = 1
@@ -191,6 +213,13 @@ class Projection(unittest.TestCase):
 
 
 class Addresses(unittest.TestCase):
+    def test_cli_11_pool_id_must_agree_in_both_encodings(self):
+        pool = {"stakePoolBech32": "pool1e0arfuamnymdkmjztvkryasxv9d8u8key27ajgc4mquz2nr8mk9",
+                "stakePoolHex": "cbfa34f3bb9936db6e425b2c327606615a7e1ed922bdd92315d83825"}
+        self.assertEqual(epoch.pool_of(pool), pool["stakePoolHex"])
+        with self.assertRaises(utxo.Bad):
+            epoch.pool_of(pool | {"stakePoolHex": P})
+
     def test_cip19_stake_addresses(self):
         key = hashlib.blake2b(utxo.bech32(STAKE_KEY)[1], digest_size=28).hexdigest()
         hashes = {"key": key, "script": utxo.bech32(SCRIPT)[1].hex()}
@@ -206,11 +235,13 @@ class Addresses(unittest.TestCase):
 
 
 class Checks(unittest.TestCase):
-    def check(self, found, info=None):
+    def check(self, found, info=None, refusal=None):
         document, internals = epoch.project(found)
         circulation = found["supply"] - 10
 
         def query(*what):
+            if refusal:
+                raise utxo.Bad(f"cardano-cli query {what[0]} failed: {refusal}")
             name = what[what.index("--address") + 1]
             state = found["ledger"]["stateBefore"]["esLState"]["delegationState"]["dstate"]
             registered = state["unified"]["credentials"]
@@ -237,6 +268,12 @@ class Checks(unittest.TestCase):
         self.assertIn("check supply: 1000 lovelace in all pots", report)
         self.assertIn("check stake-address-info: 3 of 3 accounts", report)
         self.assertIn("check reward update: pots and rewards balance (4 paid)", report)
+
+    def test_reports_the_account_cross_check_that_old_cli_refuses(self):
+        report = self.check(answers(), refusal=OptionalQueries.MISMATCH)
+        self.assertIn("check stake-address-info: unavailable in this era", report)
+        with self.assertRaises(utxo.Bad):
+            self.check(answers(), refusal="Network.Socket.connect: does not exist")
 
     def test_rejects_disagreement(self):
         def supply(found):
@@ -312,6 +349,24 @@ class Comparison(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertIn("different point", err)
         self.assertEqual(self.compare(document, other, "--any-point")[0], 1)
+
+
+class OptionalQueries(unittest.TestCase):
+    MISMATCH = "A query from Babbage era was applied to a ledger from a different era: Allegra"
+
+    def test_old_cli_era_mismatch_skips_only_the_cross_checks(self):
+        def refusing(message):
+            def query(*what):
+                raise utxo.Bad(f"cardano-cli query {what[0]} failed: {message}")
+            return query
+
+        for name in ("pool-state", "stake-snapshot", "stake-address-info"):
+            self.assertIsNone(epoch.optional(refusing(self.MISMATCH), name))
+        for name, message in (("ledger-state", self.MISMATCH),
+                              ("pool-state", self.MISMATCH.replace("Allegra", "Conway")),
+                              ("stake-address-info", "Network.Socket.connect: does not exist")):
+            with self.assertRaises(utxo.Bad):
+                epoch.optional(refusing(message), name)
 
 
 if __name__ == "__main__":

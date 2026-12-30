@@ -2,7 +2,7 @@
 """Accounts, pools, stake snapshots and pots of the stock reference node at a fixed point, for
 M3 parity checks of the epoch transition.
 
-    epoch.py dump --out FILE [--detail] [--sample N]     inside tools/reference/reference.py
+    epoch.py dump --out FILE [--detail] [--sample N] [--utxo STOCK.tsv]  inside the reference lab
     epoch.py compare REF OTHER [--partial] [--any-point] status 0: same, 1: different, 2: error
 
 The file is a JSON document "marrow-epoch/1". Amounts are integers, hashes lowercase hex,
@@ -194,16 +194,31 @@ def dash(item):
 
 # Sections of the node's answers
 
+def registered_pool(item, network):
+    """Node 11 reconstructs the network of the reward credential from the ledger."""
+    shape(item, "spsAccountId spsBlsKey spsCost spsDelegators spsDeposit spsMargin spsMetadata "
+                "spsOwners spsPledge spsRelays spsVrf")
+    if item["spsBlsKey"] is not None:
+        raise Bad("a pool has a BLS key before its era")
+    return pool_fields(item["spsVrf"], item["spsPledge"], item["spsCost"], item["spsMargin"],
+                       item["spsAccountId"], ledgerstate.NETWORKS[network], item["spsOwners"])
+
+
 def pool_params(item):
     shape(item, "cost margin metadata owners pledge publicKey relays rewardAccount vrf")
     account = shape(item["rewardAccount"], "credential network")
     network = account["network"]
     if network not in NETWORK_IDS:
         raise Bad(f"unknown network {network!r}")
-    return {"vrf": utxo.unhex(item["vrf"], 32).hex(), "pledge": amount(item["pledge"]),
-            "cost": amount(item["cost"]), "margin": ratio(item["margin"]),
-            "rewardAccount": f"{network.lower()}:{credential(account['credential'])}",
-            "owners": sorted(hex28(owner) for owner in item["owners"])}
+    return pool_fields(item["vrf"], item["pledge"], item["cost"], item["margin"],
+                       account["credential"], network, item["owners"])
+
+
+def pool_fields(vrf, pledge, cost, margin, holder, network, owners):
+    return {"vrf": utxo.unhex(vrf, 32).hex(), "pledge": amount(pledge),
+            "cost": amount(cost), "margin": ratio(margin),
+            "rewardAccount": f"{network.lower()}:{credential(holder)}",
+            "owners": sorted(hex28(owner) for owner in owners)}
 
 
 def params_line(params):
@@ -247,17 +262,23 @@ def nonces(item):
     return {key: nonce(value) for key, value in found.items()}
 
 
-def accounts(unified):
-    """{credential: account} of the registered credentials."""
-    shape(unified, "credentials pointers")
+def accounts(dstate):
+    """Node 11 stores accounts directly. In Conway it no longer stores pointers."""
+    modern = "accounts" in dstate
+    if modern:
+        source = dstate["accounts"]
+    else:
+        source = shape(dstate["unified"], "credentials pointers")["credentials"]
     found = {}
-    for key, entry in unified["credentials"].items():
-        shape(entry, "reward deposit ptr spool drep")
+    for key, entry in source.items():
+        shape(entry, "reward deposit spool drep " + ("balance" if modern else "ptr"))
+        if modern and amount(entry["balance"]) != amount(entry["reward"]):
+            raise Bad(f"{key}: reward and balance disagree")
         found[credential(key)] = {
             "reward": amount(entry["reward"]), "deposit": amount(entry["deposit"]),
             "pool": None if entry["spool"] is None else hex28(entry["spool"]),
             "drep": drep(entry["drep"]),
-            "pointers": sorted(pointer(item) for item in entry["ptr"])}
+            "pointers": sorted(pointer(item) for item in entry.get("ptr", []))}
     return found
 
 
@@ -301,7 +322,30 @@ def snapshot(stake, delegations, pools, delegators=None):
     return summary, sorted(lines)
 
 
-def node_snapshot(item):
+def node_snapshot(item, network):
+    if "snapShot" in item:
+        wrapper = shape(item, "snapShot", "epochNo leiosCommitteeSize leiosCommittee")
+        held = shape(wrapper["snapShot"], "activeStake stakePoolsSnapShot")
+        stake, delegations, pools, counts = {}, {}, {}, {}
+        for key, entry in held["activeStake"].items():
+            shape(entry, "swdStake swdDelegation")
+            name = credential(key)
+            stake[name] = amount(entry["swdStake"])
+            delegations[name] = hex28(entry["swdDelegation"])
+        for key, entry in held["stakePoolsSnapShot"].items():
+            shape(entry, "accountId blsKey cost margin numDelegators pledge selfDelegatedOwners "
+                         "selfDelegatedOwnersStake stake stakeRatio vrf")
+            if entry["blsKey"] is not None:
+                raise Bad("a snapshot has a BLS key before its era")
+            pools[hex28(key)] = pool_fields(entry["vrf"], entry["pledge"], entry["cost"],
+                                           entry["margin"], entry["accountId"],
+                                           ledgerstate.NETWORKS[network], entry["selfDelegatedOwners"])
+            counts[key] = amount(entry["numDelegators"])
+        summary, lines = snapshot(stake, delegations, pools, counts)
+        for pool, entry in held["stakePoolsSnapShot"].items():
+            if summary["pools"][pool]["stake"] != amount(entry["stake"]):
+                raise Bad(f"{pool}: snapshot stake disagrees with its delegation records")
+        return summary, lines
     shape(item, "stake delegations poolParams", "delegators")
     return snapshot(mapping(item["stake"], credential, amount),
                     mapping(item["delegations"], credential, hex28),
@@ -406,23 +450,31 @@ def project(answers, detail=False):
     ledger, tip = answers["ledger"], answers["tip"]
     shape(ledger, "lastEpoch blocksBefore blocksCurrent stateBefore possibleRewardUpdate "
                   "stakeDistrib")
-    state = shape(ledger["stateBefore"], "esAccountState esSnapshots esLState esNonMyopic")
-    account_state = shape(state["esAccountState"], "treasury reserves")
+    modern = "esChainAccountState" in ledger["stateBefore"]
+    account_key = "esChainAccountState" if modern else "esAccountState"
+    state = shape(ledger["stateBefore"], f"{account_key} esSnapshots esLState esNonMyopic")
+    account_state = shape(state[account_key], "treasury reserves")
     snapshots = shape(state["esSnapshots"], "pstakeMark pstakeSet pstakeGo feeSS")
     lstate = shape(state["esLState"], "utxoState delegationState")
     utxo_state = shape(lstate["utxoState"], "utxo deposited fees ppups stake", "donation")
     delegation = shape(lstate["delegationState"], "dstate pstate", "vstate")
-    dstate = shape(delegation["dstate"], "unified fGenDelegs genDelegs irwd")
+    account_map = "accounts" if modern else "unified"
+    dstate = shape(delegation["dstate"], f"{account_map} fGenDelegs genDelegs irwd")
     irwd = shape(dstate["irwd"], "iRReserves iRTreasury deltaReserves deltaTreasury")
-    pstate = shape(delegation["pstate"],
-                   "stakePoolParams futureStakePoolParams retiring deposits")
+    pool_keys = "stakePools vrfKeyHashes" if modern else "stakePoolParams deposits"
+    pstate = shape(delegation["pstate"], f"{pool_keys} futureStakePoolParams retiring")
     ppups = utxo_state["ppups"]
 
-    registered = accounts(dstate["unified"])
-    pools = mapping(pstate["stakePoolParams"], hex28, pool_params)
+    registered = accounts(dstate)
+    if modern:
+        pools = mapping(pstate["stakePools"], hex28,
+                        lambda item: registered_pool(item, answers["mainnet"]))
+        deposits = {key: amount(row["spsDeposit"]) for key, row in pstate["stakePools"].items()}
+    else:
+        pools = mapping(pstate["stakePoolParams"], hex28, pool_params)
+        deposits = mapping(pstate["deposits"], hex28, amount)
     future = mapping(pstate["futureStakePoolParams"], hex28, pool_params)
     retiring = mapping(pstate["retiring"], hex28, amount)
-    deposits = mapping(pstate["deposits"], hex28, amount)
     if stray := (future.keys() | retiring.keys() | deposits.keys()) - pools.keys():
         raise Bad(f"pool state of unregistered pools: {sorted(stray)}")
     governed = None
@@ -439,7 +491,7 @@ def project(answers, detail=False):
     rows = {"accounts": sorted(account_line(*item) for item in registered.items())}
     stakes = {}
     for name, key in (("mark", "pstakeMark"), ("set", "pstakeSet"), ("go", "pstakeGo")):
-        stakes[name], rows[name] = node_snapshot(snapshots[key])
+        stakes[name], rows[name] = node_snapshot(snapshots[key], answers["mainnet"])
     outputs = answers["utxo"]
     stakes["now"], rows["now"] = derived_now(registered, output_stake(outputs), pools,
                                              protocol["current"][0])
@@ -531,10 +583,19 @@ def bech32_encode(prefix, data):
     return prefix + "1" + "".join(utxo.BECH32[value] for value in values)
 
 
-def pool_of(text):
+def pool_of(item):
+    """The CLI gives a pool ID, or, from 11, both encodings of the ID."""
+    if isinstance(item, dict):
+        text = shape(item, "stakePoolBech32 stakePoolHex")["stakePoolBech32"]
+    else:
+        text = item
+    if not isinstance(text, str):
+        raise Bad(f"not a pool id: {text!r}")
     prefix, raw = utxo.bech32(text)
     if prefix != "pool" or len(raw) != 28:
         raise Bad(f"not a pool id: {text}")
+    if isinstance(item, dict) and hex28(item["stakePoolHex"]) != raw.hex():
+        raise Bad(f"pool id encodings disagree: {text}")
     return raw.hex()
 
 
@@ -632,8 +693,15 @@ def checks(document, internals, answers, query, size):
             item, "poolParams futurePoolParams retiring"))
         for pool, item in listed.items():
             params = document["pools"].get(pool)
+            raw = item["poolParams"]
+            if raw is not None and "spsAccountId" in raw:
+                active = registered_pool(raw, answers["mainnet"])
+                require(params is not None and amount(raw["spsDeposit"]) == params["deposit"],
+                        f"pool {pool} deposit", raw["spsDeposit"], params)
+            else:
+                active = pool_params(raw) if raw is not None else None
             require(params is not None and item["poolParams"] is not None
-                    and pool_params(item["poolParams"]) == {
+                    and active == {
                         k: v for k, v in params.items()
                         if k not in ("deposit", "retiring", "future")}
                     and item["retiring"] == params["retiring"]
@@ -695,12 +763,21 @@ def lab_genesis(config):
     return read_json((config.parent / found[1]).read_bytes())
 
 
+# cardano-cli 10.x asks these cross-checks of an older ledger as Babbage queries. The document
+# comes from the ledger state either way.
+CROSS_CHECKS = ("pool-state", "stake-snapshot", "stake-address-info")
+BABBAGE_QUERY = re.compile(r"A query from Babbage era was applied to a ledger from a "
+                           r"different era: (?:Shelley|Allegra|Mary|Alonzo)\b")
+
+
 def optional(query, *what):
     """The JSON answer, or None if cardano-cli cannot ask this query in the node's era."""
     try:
         return read_json(query(*what))
     except Bad as error:
-        if "Specified query era" not in str(error):
+        refused = "Specified query era" in str(error) or (
+            what[0] in CROSS_CHECKS and BABBAGE_QUERY.search(str(error)))
+        if not refused:
             raise
         return None
 
@@ -760,7 +837,15 @@ def node_answer(node, era, network, what):
     raise Bad(f"no query of the node for {name}")
 
 
-def ask(query):
+def stock_utxo(path, network, tip):
+    """Reuse only a canonical reference dump for the same exact block."""
+    headers, rows = utxo.from_canonical(path.read_bytes())
+    if headers != {"network": network, "point": f"{tip['slot']} {tip['hash']}", "era": tip["era"]}:
+        raise Bad("the UTxO dump is not a stock dump at this network, point and era")
+    return rows
+
+
+def ask(query, rows=None):
     """The answers of the node's queries that the document and the checks use. They come from
     stdout, which holds JSON in all releases; --out-file of ledger-state and protocol-state is
     CBOR before cardano-cli 10.11, and stake-distribution prints a table without it."""
@@ -774,8 +859,10 @@ def ask(query):
         query("stake-distribution", "--out-file", str(shares))
         answers["distribution"] = read_json(shares.read_bytes())
         # JSON: cardano-cli 10.1 has no CBOR output for UTxO. Only address and coin are used.
-        query("utxo", "--whole-utxo", "--output-json", "--out-file", str(outputs))
-        answers["utxo"] = utxo.from_json(outputs.read_bytes())
+        if rows is None:
+            query("utxo", "--whole-utxo", "--output-json", "--out-file", str(outputs))
+            rows = utxo.from_json(outputs.read_bytes())
+        answers["utxo"] = rows
     return answers
 
 
@@ -788,7 +875,7 @@ def dump_command(args):
                    int(args.magic or os.environ.get("REFERENCE_MAGIC", 0)),
                    NETWORK_IDS[genesis["networkId"]])
     tip = utxo.lab_tip(query)
-    answers = ask(query)
+    answers = ask(query, stock_utxo(args.utxo, network, tip) if args.utxo else None)
     window = 4 * amount(genesis["securityParam"]) / Fraction(genesis["activeSlotsCoeff"])
     answers |= {"tip": tip, "network": network, "window": window,
                 "supply": amount(genesis["maxLovelaceSupply"]),
@@ -907,6 +994,7 @@ def main(argv=None):
 
     command = commands.add_parser("dump", help="query the reference node and check its answers")
     command.add_argument("--out", type=Path, required=True, help="the document to write")
+    command.add_argument("--utxo", type=Path, help="reuse the stock utxo.py dump from the same point")
     command.add_argument("--detail", action="store_true", help="include the digest lines")
     command.add_argument("--sample", type=int, default=8,
                          help="accounts to check with stake-address-info")

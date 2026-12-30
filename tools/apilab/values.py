@@ -23,6 +23,9 @@ found. The new folder DIR gets:
     ogmios.draft.json, blockfrost.draft.json workload.py drafts: a common and a large workload
     ogmios.manifest.json, blockfrost.manifest.json
                                              the drafts, frozen (paired.py --manifest)
+    ogmios-probes.draft.json, ogmios-probes.manifest.json
+                                             queryLedgerState/nonces and liveStakeDistribution,
+                                             outside the load of the drafts above (--probe)
     expected/*.json                          expected answers of the large reads
     sources.json                             the source of each expected value, and what is left
                                              out and why
@@ -35,6 +38,15 @@ named cost_models take the ledger's names; without the fetched names they are le
 guessed. sources.json records where backend-ryo 97ed267 would name them otherwise. Reward
 account answers follow the pinned Ogmios: it omits an account without a delegation and gives no
 rewards to one that delegates only to a DRep.
+
+liveStakeDistribution follows the query that the pinned Ogmios asks, GetPoolDistr2: the share of
+each pool in the active stake of the set snapshot, the stake that elects the leaders, as the node
+reports it (with the stake of pointer addresses before Conway only). The Ogmios schema says
+"relative to the total stake"; that is GetStakeDistribution, which v7.0.0 does not ask. The shares
+are checked against the set snapshot, the VRF keys against the blocks of the epoch. nonces come
+from the node's chain-dependent state; the lab nonce and lastEpochLastAncestor are also checked
+against the blocks. The three other nonces fold the VRF outputs of whole epochs, which a window of
+blocks cannot rebuild.
 
 Both steps of one prefix, in one lab:
 
@@ -81,6 +93,7 @@ BABBAGE = 6  # era numbers of the block encoding; 0 and 1 are Byron
 UNUSED = b"marrow api lab: unused address"  # hashed into the key of the unused address
 SCRIPT_TYPES = ("timelock", "plutusV1", "plutusV2", "plutusV3")
 PARAMETER_ERAS = ("Babbage", "Conway")  # the eras whose protocol parameters are translated
+TPRAOS_ERAS = ("Shelley", "Allegra", "Mary", "Alonzo")  # their chain state is that of TPraos
 # Conway parameters: (cardano-cli name, db-sync column).
 POOL_THRESHOLDS = (
     ("motionNoConfidence", "pvt_motion_no_confidence"),
@@ -610,6 +623,16 @@ def account_params(names):
     return {key: hashes for key, hashes in split.items() if hashes}
 
 
+def ogmios_nonces(nonces, era):
+    """queryLedgerState/nonces from the chain-dependent state of epoch.py, as Ogmios v7.0.0
+    Data/Json/Query.hs encodes it: up to Alonzo the TPraos state, whose last ancestor is its
+    previous hash nonce, from Babbage on the Praos state. The neutral nonce is "neutral"."""
+    ancestor = "previousHash" if era in TPRAOS_ERAS else "lastEpochBlock"
+    return {name: nonces[key] or "neutral" for name, key in (
+        ("epochNonce", "epoch"), ("candidateNonce", "candidate"),
+        ("evolvingNonce", "evolving"), ("lastEpochLastAncestor", ancestor))}
+
+
 def amounts(coin, column):
     """A Blockfrost amount list: lovelace, then the assets in byte order."""
     return [{"unit": "lovelace", "quantity": str(coin)}] + [
@@ -1043,8 +1066,9 @@ class Facts:
 class Draft:
     """The requests of one API and their sources."""
 
-    def __init__(self, api):
-        self.api, self.requests, self.sources, self.large = api, {}, {}, {}
+    def __init__(self, api, stem=None):
+        self.api, self.stem = api, stem or api  # `stem` names the files of the draft
+        self.requests, self.sources, self.large = {}, {}, {}
         self.mixes = {name: [] for name in workload.CLASSES}
 
     def add(self, kind, name, source, request, expected=None, *, unordered=(), ignore=()):
@@ -1065,16 +1089,16 @@ class Draft:
 
     def write(self, folder, network, point, source):
         for name, expected in self.large.items():
-            relative = f"expected/{self.api}-{name}.json"
+            relative = f"expected/{self.stem}-{name}.json"
             write(folder / relative, expected)
             self.requests[name]["expect"]["body_file"] = relative
-        path = folder / f"{self.api}.draft.json"
+        path = folder / f"{self.stem}.draft.json"
         write(path, {"schema": workload.DRAFT_SCHEMA, "api": self.api, "network": network,
                      "point": point, "source": source, "requests": self.requests,
                      "workloads": {name: {**WORKLOADS[name], "mix": mix}
                                    for name, mix in self.mixes.items() if mix},
                      "load": LOAD})
-        workload.freeze(path, folder / f"{self.api}.manifest.json")
+        workload.freeze(path, folder / f"{self.stem}.manifest.json")
 
 
 def ogmios_draft(facts, leave):
@@ -1182,6 +1206,74 @@ def mixed_accounts(accounts):
         groups[f"{bool(pool)} {drep and drep.partition(':')[0]}"].append(name)
     turns = itertools.zip_longest(*(groups[key] for key in sorted(groups)))
     return [name for turn in turns for name in turn if name][:PAGE]
+
+
+def nonce_probe(draft, facts, before):
+    """queryLedgerState/nonces; `before` is the newest block before the tip's epoch, or None."""
+    nonces = facts.state.document["nonces"]
+    answer = ogmios_nonces(nonces, facts.era)
+    if nonces["lab"] != facts.tip.previous:
+        raise Bad("the lab nonce of epoch.json is not the previous hash of the tip")
+    checked = "the lab nonce against the tip"
+    if before and before.era >= 2:  # the first Shelley epoch starts from neutral nonces
+        if answer["lastEpochLastAncestor"] != (before.previous or "neutral"):
+            raise Bad("lastEpochLastAncestor of epoch.json is not the previous hash of block "
+                      f"{before.number}, the last one before the tip's epoch")
+        checked += (f" and lastEpochLastAncestor against block {before.number}, the last one "
+                    "before the epoch")
+    draft.add("common", "nonces", "epoch.json, the node's chain-dependent state; checked "
+              f"{checked}; the epoch, candidate and evolving nonces come from the node alone",
+              {"method": "queryLedgerState/nonces"}, answer)
+
+
+def stake_probe(draft, facts, blocks, leave):
+    """queryLedgerState/liveStakeDistribution; `blocks` are those of the tip's epoch."""
+    document = facts.state.document
+    pools, held = document["distribution"]["pools"], document["snapshots"]["set"]
+    if pools and not held["pools"]:
+        leave("ogmios live-stake-distribution", "the leader distribution is the genesis staking "
+              "and the set snapshot is empty: releases answer GetPoolDistr2 from one or the other")
+        return
+    active = held["stake"]
+    staked = {pool: item["stake"] for pool, item in held["pools"].items() if item["stake"]}
+    shares = {pool: Fraction(item["share"]) * active for pool, item in pools.items()}
+    if (document["distribution"]["total"] != active
+            or {pool: share for pool, share in shares.items() if share} != staked):
+        raise Bad("the leader distribution and the set snapshot of epoch.json differ")
+    made = collections.Counter()
+    for block in blocks:
+        pool = key_hash(block.issuer)
+        if pool not in pools and block.era < BABBAGE:
+            continue  # a genesis delegate made it, in an overlay slot
+        if pool not in pools or pools[pool]["vrf"] != utxo.blake2b(block.vrf):
+            raise Bad(f"block {block.number}: its pool and VRF key are not in the leader "
+                      "distribution")
+        made[pool] += 1
+
+    def pool_id(pool):
+        return epoch.bech32_encode("pool", bytes.fromhex(pool))
+
+    answer = {pool_id(pool): {"stake": item["share"], "vrf": item["vrf"]}
+              for pool, item in pools.items()}
+    # Releases list or omit a pool whose delegators hold no stake: its entry is not compared.
+    open_pools = [f"/{pool_id(pool)}" for pool, item in held["pools"].items()
+                  if item["delegators"] and not item["stake"]]
+    draft.add("common", "live-stake-distribution", "epoch.json leader distribution, equal to its "
+              f"set snapshot: each pool's share of the {active} lovelace of active stake "
+              f"(GetPoolDistr2); the VRF keys of {len(made)} of {len(pools)} pools match "
+              f"{sum(made.values())} blocks of the epoch",
+              {"method": "queryLedgerState/liveStakeDistribution"}, answer, ignore=open_pools)
+
+
+def ogmios_probes(facts, leave):
+    """queryLedgerState/nonces and liveStakeDistribution in a draft of their own, so that the load
+    of the other drafts stays as it was. Stock Ogmios 7.0.0 cannot serve them from a node 10.5.3,
+    which has no GetPoolDistr2 and writes a PraosState of 7 fields, not of 8."""
+    draft = Draft("ogmios", "ogmios-probes")
+    first = facts.chain.first_slot(facts.chain.epoch(facts.tip.slot))
+    nonce_probe(draft, facts, next((block for block in facts.window if block.slot < first), None))
+    stake_probe(draft, facts, [block for block in facts.window if block.slot >= first], leave)
+    return draft
 
 
 def blockfrost_draft(facts, leave, names, notes):
@@ -1411,7 +1503,8 @@ def build(args):
               f"{slot} {point['id']}, and the ledger state of cardano-node {state.point['node']} "
               "there (sources.json); never Marrow or Dingo")
     notes = {}  # further entries of sources.json
-    drafts = [ogmios_draft(facts, leave), blockfrost_draft(facts, leave, names, notes)]
+    drafts = [ogmios_draft(facts, leave), blockfrost_draft(facts, leave, names, notes),
+              ogmios_probes(facts, leave)]
     for draft in drafts:
         draft.write(args.out, state.point["network"], point, source)
     oldest = window[-1]
@@ -1419,11 +1512,11 @@ def build(args):
         "schema": SCHEMA, "network": state.point["network"], "point": point, "chunks": chunks,
         "blocks_read": len(window), "oldest_block": {"slot": oldest.slot, "number": oldest.number},
         "chosen": {"tx": facts.tx.id, "output": facts.output, "block": facts.block.number},
-        "state_sha256": state.sha256, **{draft.api: draft.sources for draft in drafts}, **notes,
+        "state_sha256": state.sha256, **{draft.stem: draft.sources for draft in drafts}, **notes,
         "left_out": left_out})
     print(f"point slot {slot} {point['id']} block {point['height']}; {len(window)} blocks read; "
           f"transaction {facts.tx.id} of block {facts.block.number}")
-    print(", ".join(f"{len(draft.requests)} {draft.api} requests" for draft in drafts)
+    print(", ".join(f"{len(draft.requests)} {draft.stem} requests" for draft in drafts)
           + f"; files in {args.out}")
     for entry in left_out:
         print(f"left out {entry['item']}: {entry['reason']}")

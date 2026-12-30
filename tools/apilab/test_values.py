@@ -170,6 +170,13 @@ class Translations(unittest.TestCase):
         with self.assertRaises(utxo.Bad):
             values.metadata_json({1: 2, "1": 3})
 
+    def test_nonces_of_the_tpraos_state(self):
+        nonces = {"epoch": "11" * 32, "evolving": None, "candidate": "22" * 32, "lab": "44" * 32,
+                  "previousHash": None}
+        self.assertEqual(values.ogmios_nonces(nonces, "Alonzo"), {
+            "epochNonce": "11" * 32, "candidateNonce": "22" * 32, "evolvingNonce": "neutral",
+            "lastEpochLastAncestor": "neutral"})
+
 
 def praos_block(kind, number, slot, previous, issuer, txs):
     """A stored block of era `kind` (6 Babbage, 7 Conway) of (body, witness set, auxiliary data or
@@ -276,6 +283,18 @@ class Lab:
         document["pools"] |= dict.fromkeys(self.pools, template)
         document |= {"network": "prime-testnet", "epoch": 1,
                      "point": {"slot": 1195, "hash": self.hashes[-1]}}
+        # The stake state of this chain: blocks 100 to 119 are of epoch 1, 14 of them of pool 0,
+        # and block 99 (number 1099) is the last of epoch 0.
+        stake = {self.pools[0]: 3_000_000, self.pools[1]: 1_000_000, "ee" * 28: 0}
+        document["snapshots"]["set"] = {
+            "stakers": 2, "stake": 4_000_000, "delegators": 3, "digest": "00" * 32,
+            "pools": {pool: {"stake": coin, "delegators": 1, "params": "00" * 32}
+                      for pool, coin in stake.items()}}
+        document["distribution"] = {"total": 4_000_000, "pools": {
+            pool: {"share": share, "vrf": h256(VRF).hex()}
+            for pool, share in zip(self.pools, ("3/4", "1/4"))}}
+        document["nonces"] = {"epoch": "11" * 32, "candidate": "22" * 32, "evolving": "33" * 32,
+                              "lab": self.hashes[-2], "lastEpochBlock": self.hashes[98]}
         self.document = document
         self.state = self.record(folder, tip)
 
@@ -512,6 +531,81 @@ class Files(Built):
                           parameters["pvt_committee_normal"]), (0.3, 7.21e-05, "2000000", None))
         self.assertEqual(parameters["cost_models_raw"],
                          json.loads(PARAMETERS.read_bytes())["costModels"])
+
+    def test_probes_of_the_nonces_and_the_leader_distribution(self):
+        lab = self.lab
+        manifest = read(self.out / "ogmios-probes.manifest.json")
+        workload.validate(manifest, frozen=True)
+        self.assertEqual(manifest["workloads"]["common"]["mix"],
+                         ["nonces", "live-stake-distribution"])
+        self.assertEqual(self.drafts["ogmios"]["requests"].keys()
+                         & {"nonces", "live-stake-distribution"}, set())
+        requests = read(self.out / "ogmios-probes.draft.json")["requests"]
+        self.assertEqual(requests["nonces"]["method"], "queryLedgerState/nonces")
+        self.assertEqual(requests["nonces"]["expect"]["value"], {
+            "epochNonce": "11" * 32, "candidateNonce": "22" * 32, "evolvingNonce": "33" * 32,
+            "lastEpochLastAncestor": lab.hashes[98]})
+
+        def pool(hashed):
+            return epoch.bech32_encode("pool", bytes.fromhex(hashed))
+
+        listed = {pool(lab.pools[0]): {"stake": "3/4", "vrf": h256(VRF).hex()},
+                  pool(lab.pools[1]): {"stake": "1/4", "vrf": h256(VRF).hex()}}
+        stake = requests["live-stake-distribution"]
+        self.assertEqual(stake["method"], "queryLedgerState/liveStakeDistribution")
+        self.assertEqual(stake["expect"]["value"], listed)
+        # A server may list the pool without stake or omit it.
+        entry = manifest["requests"]["live-stake-distribution"]
+        for answer in (listed, listed | {pool("ee" * 28): {"stake": "0/1", "vrf": "0" * 64}}):
+            body = json.dumps({"jsonrpc": "2.0", "id": "x", "result": answer}).encode()
+            self.assertEqual(workload.judge("ogmios", "x", entry, 200, body)[0], "ok")
+        sources = read(self.out / "sources.json")["ogmios-probes"]
+        self.assertIn("match 20 blocks", sources["live-stake-distribution"])
+        self.assertIn("against block 1099", sources["nonces"])
+
+    def changed_epoch(self, name, change):
+        """A copy of the lab's state whose epoch.json `change` edited."""
+        state = self.folder / f"{name}-state"
+        shutil.copytree(self.lab.state, state)
+        document = read(state / "epoch.json")
+        change(document)
+        (state / "epoch.json").write_text(json.dumps(document))
+        return state
+
+    def test_leaves_out_the_distribution_of_a_genesis_staking(self):
+        def seeded(document):
+            document["snapshots"]["set"] |= {"stake": 0, "pools": {}}
+
+        out = self.folder / "seeded"
+        result = build(self.changed_epoch("seeded", seeded), self.lab.immutable, out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(read(out / "ogmios-probes.draft.json")["requests"]), ["nonces"])
+        self.assertIn("ogmios live-stake-distribution",
+                      [entry["item"] for entry in read(out / "sources.json")["left_out"]])
+
+    def test_refuses_stake_and_nonces_that_the_chain_does_not_have(self):
+        def lab_nonce(document):
+            document["nonces"]["lab"] = self.lab.hashes[-1]
+
+        def last_ancestor(document):
+            document["nonces"]["lastEpochBlock"] = self.lab.hashes[99]
+
+        def shares(document):
+            for item in document["distribution"]["pools"].values():
+                item["share"] = "1/2"
+
+        def vrf_key(document):
+            next(iter(document["distribution"]["pools"].values()))["vrf"] = "0" * 64
+
+        for change, message in ((lab_nonce, "the previous hash of the tip"),
+                                (last_ancestor, "the last one before the tip's epoch"),
+                                (shares, "distribution and the set snapshot"),
+                                (vrf_key, "VRF key are not in the leader distribution")):
+            with self.subTest(change.__name__):
+                result = build(self.changed_epoch(change.__name__, change), self.lab.immutable,
+                               self.folder / f"out-{change.__name__}")
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn(message, result.stderr)
 
     def test_a_bounded_window_leaves_out_what_it_cannot_determine(self):
         out = self.folder / "narrow"

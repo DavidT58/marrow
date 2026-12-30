@@ -612,6 +612,16 @@ class SlowReader(threading.Thread):
             raw += data
         if decode(reply[0][1])[0][0] != 1:
             raise ValueError("handshake refused")
+        if self.rate:
+            # Arm the responder's idle limit before BlockFetch blocks the socket.
+            # During the transfer the next ping can be waiting in unread input.
+            sock.sendall(frame(KEEP_ALIVE, [0, 1]))
+            while not (reply := list(segments(raw))):
+                if not (data := sock.recv(4096)):
+                    raise OSError("closed before the first KeepAlive reply")
+                raw += data
+            if reply[0][0] != KEEP_ALIVE or decode(reply[0][1])[0] != [1, 1]:
+                raise ValueError("wrong first KeepAlive reply")
         request, out = frame(BLOCK_FETCH, [0, *self.points]), bytearray()
         sock.setblocking(False)
         pinged = time.monotonic()

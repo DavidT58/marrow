@@ -93,6 +93,8 @@ To repeat one comparison, use the [reference lab](README.md#reference-lab) with 
 
 Each stock downstream reached the expected hash with only Marrow as its peer. The [socket test](tests/relay.py) keeps a reader at origin, reloads the topology and checks a restart without an upstream. The [protocol comparison](tools/clients/matrix.py) uses the stock downstream as its control: both nodes built a volatile suffix. A stock node opened on an immutable archive alone has a different acquisition window.
 
+In the [Dingo downstream test](tests/dingo_transit.py), Marrow first took half the blocks from a stock node. It restarted without that peer. Dingo 0.103.3 then took the half chain from Marrow. After reconnection both relays had to serve every header and block of the prefix. Both launch modes passed on the Prime, Vector and preprod samples. On the 43,177-block Cardano mainnet prefix, Dingo missed the 1,200 s deadline in each mode on the first host. Both reruns on the second host passed. The cause of the timeouts is not known.
+
 | Profile | Node | Last slot | Local versions | Raw checks matched | CLI and Ogmios checks passed |
 | --- | --- | ---: | --- | ---: | ---: |
 | Vector mainnet | 10.5.3 | 107,996 | 16–20 | 509 | 55 |
@@ -118,7 +120,11 @@ The [closed cluster](tools/cluster/cluster.py) uses two or three independent sto
 
 In a 120-second BlockFetch test, a reader started KeepAlive, took 512 bytes per second and then drained all 362 ranges (4,706 blocks) without a byte difference. Marrow closed a second connection after 40 seconds when that reader stopped in the middle of a segment. The stock relay kept both connections. The test requires a slow peer to finish and allows a relay to disconnect a stopped peer.
 
-The [recovery test](tools/cluster/soak.py) also kept the slow reader for 600 seconds. The old relay closed the connection after 247,808 bytes. With the corrected peer clock, the reader got all 144 ranges. The relay recovered after an outage and caught up with its reference. This was one cycle, not a long-term reliability result.
+The [recovery test](tools/cluster/soak.py) ran 12 cycles with two private producers and a stock downstream. Each cycle included 600 s of load, an outage and forced stops during catch-up and during load. The relay lost no announced block on restart. All 2,357 transactions sent through it reached blocks. During the six slow reads, the reader received all 834 requested ranges. Before the peer clock fix the relay closed the connection after 247,808 bytes. The test used a rollback limit of five blocks.
+
+The [clock test](tests/clock_correction.py) changed only the wall clock of the test relay. On a Prime testnet prefix both launch modes held back a future block, caught up after correction and kept the recorded tip across further clock changes and restarts. With the clock 30 days ahead, `serve` stayed live but not ready. It became ready again without a restart.
+
+At preprod slot 79,595,974, the [epoch query test](tests/epoch_stream.py) matched the 227,659,462-byte epoch state and the 227,698,912-byte new epoch state from node 11.2.4. It also matched the CBOR wrappers. During the epoch state query, peak resident memory above idle fell from 217 MiB to less than 1 MiB when the relay read the governance state in pages. This compares two runs on the same stored ledger. It is not a bound on total memory.
 
 The [arrival test](tools/arrivals/arrivals.py) releases two blocks from the same slot in eight orders. This includes a header that arrives during a disk write. The relay and its reader selected the same block as the stock control. The [transaction test](tools/txexercise/run.py) also checks expiry, conflicting and dependent payments, a full pool, held monitor snapshots and resubmission after a fork.
 
@@ -152,9 +158,13 @@ The [local checkpoint check](tests/checkpoint.py) compared normal recovery with 
 | Vector testnet, Babbage | 197,696 | 33,856 | 20.29 s | 147.20 s |
 | Vector mainnet, Conway | 4,354,046 | 28,670 | 65.17 s | 1,549.36 s |
 
+On 3,027,098 preprod blocks, `replay --resume` with a full output and epoch export took 1,895.82 s with 187,340 blocks after the checkpoint. A checkpoint at the end of the immutable history left 2,160 blocks to replay. The repeat took 134.85 s and returned the same 514,149,446 bytes.
+
 All 12 [migration rehearsals](tools/migration/rehearse.py) passed. Each restored the original database unchanged. The old program then caught up to the same block. Dingo needed `--dingo-single-peer` in the lab on the four Prime and Cardano histories. This changes the control's bootstrap settings, not Marrow's. It does not prove public bootstrap.
 
 For revision `0503bc5`, two clean builds produced identical Linux and OCI archives. The [image checks](tools/image/smoke.py) started both entrypoints on each network. They checked the socket version, origin and system start against the selected genesis. Four profiles share a network magic, so a handshake alone cannot identify the chain. All 12 isolated relays stopped cleanly on each host.
+
+The [image sync test](tests/image_sync.py) started the same two images on empty volumes. A topology reload added one Prime testnet peer. Both images reached block 1,068. After a restart without a peer, each still matched 16 stock ledger answers and 64 sampled blocks. Both stopped with exit status 0 and left the source files unchanged.
 
 ### Two-host sync measurements
 

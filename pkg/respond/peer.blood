@@ -7,19 +7,42 @@ priv const SECOND_NS: u64 = 1_000_000_000
 // `timeLimitsKeepAlive`. TxSubmission2 gives its own limit.
 priv const CHAIN_SYNC_IDLE_NS: u64 = 3_373 * SECOND_NS
 priv const KEEP_ALIVE_NS: u64 = 97 * SECOND_NS
+priv const INBOUND_IDLE_NS: u64 = 5 * SECOND_NS
 // The input that the reference holds for KeepAlive while a reply is due (`keepAliveProtocolLimits`,
 // same revision): 1280 bytes and one SDU header, plus 10 %. Each message counts as one SDU.
 priv const KEEP_ALIVE_QUEUE_BYTES: u64 = 1_416
 
-/// The sessions of one node-to-node connection. Like the reference, a session that the peer ended
-/// with MsgDone starts again at its next message, and a limit runs only for a started protocol.
+/// Which responders start together on a node-to-node connection.
+@derive(Copy, Eq)
+pub enum Activation {
+    Independent
+    /// The non-P2P server starts KeepAlive at the handshake and exits with its first responder.
+    Legacy
+    /// The inbound governor starts each protocol on demand.
+    Managed
+    /// Node 11 starts KeepAlive on any protocol start (`StartOnDemandAny`).
+    ManagedAny
+}
+
+@derive(Copy)
+pub struct Start {
+    pub mode: Activation = .Independent
+    pub now_ns: u64 = 0
+    /// The local initiator holds this duplex connection, even without an active responder.
+    pub initiating: bool = false
+}
+
+/// The sessions of one node-to-node connection. A protocol can be active even when it has no
+/// input or output queued. Only a completed MsgDone releases its bit.
 struct PeerConn {
     work: Work
+    mode: Activation
+    active: u16 = 0
+    initiating: bool
+    idle_deadline: Option<u64> = .None
     /// Both sides offered peer sharing.
     sharing_agreed: bool
     sync: stream.ChainSyncServer
-    /// The peer used ChainSync, so it has to send again within the limit.
-    sync_used: bool
     sync_deadline: Option<u64>
     fetch: stream.BlockFetchServer
     inbound: poolwire.Inbound
@@ -34,12 +57,12 @@ struct PeerConn {
     sharing: sharing.State
 }
 
-fn PeerConn.new(conn: u64, epoch_slots: u64, sharing_agreed: bool, offers_per_second: u64) -> PeerConn {
-    PeerConn {
+fn PeerConn.new(conn: u64, epoch_slots: u64, sharing_agreed: bool, offers_per_second: u64, start: Start) -> PeerConn {
+    let p = PeerConn {
+        mode: start.mode, initiating: start.initiating,
         work: Work.new(conn),
         sharing_agreed,
         sync: stream.ChainSyncServer.headers(epoch_slots),
-        sync_used: false,
         sync_deadline: .None,
         fetch: stream.BlockFetchServer.new(),
         inbound: poolwire.Inbound.limited(conn, offers_per_second),
@@ -51,12 +74,51 @@ fn PeerConn.new(conn: u64, epoch_slots: u64, sharing_agreed: bool, offers_per_se
         paused_since: .None,
         sharing: .Idle,
     }
+    if p.mode == .Legacy {
+        p.keepalive_deadline = .Some(start.now_ns + KEEP_ALIVE_NS)
+    } else { p.idle(start.now_ns) }
+    p
+}
+
+fn PeerConn.idle(mut p: PeerConn, now_ns: u64) {
+    if p.active == 0 && !p.initiating && (p.mode is .Managed | .ManagedAny) {
+        p.idle_deadline = .Some(now_ns + INBOUND_IDLE_NS)
+    }
+}
+
+fn PeerConn.start(mut p: PeerConn, protocol: u16, now_ns: u64) {
+    let bit = 1u16 << protocol
+    if p.active & bit != 0 { return }
+    p.idle_deadline = .None
+    if p.mode == .ManagedAny && protocol != KEEP_ALIVE && p.active & (1u16 << KEEP_ALIVE) == 0 {
+        p.active |= 1u16 << KEEP_ALIVE
+        p.keepalive_deadline = .Some(now_ns + KEEP_ALIVE_NS)
+    }
+    p.active |= bit
+}
+
+/// A pipelined Done can take effect while we send the last reply, not when we receive it.
+fn PeerConn.settle(mut p: PeerConn, protocol: u16, now_ns: u64) {
+    let bit = 1u16 << protocol
+    if p.active & bit == 0 { return }
+    let done = match protocol {
+        CHAIN_SYNC => p.sync.is_done(),
+        BLOCK_FETCH => p.fetch.is_done(),
+        TX_SUBMISSION => p.inbound.is_done(),
+        KEEP_ALIVE => p.keepalive == .Done,
+        PEER_SHARING => p.sharing == .Done,
+        _ => false,
+    }
+    if !done { return }
+    p.active &= ~bit
+    if p.mode == .Legacy { p.idle_deadline = .Some(now_ns) }
+    else { p.idle(now_ns) }
 }
 
 /// The earliest of the peer's limits.
 fn PeerConn.deadline(p: PeerConn) -> Option<u64> {
     if p.paused_since.is_some() { return .None }
-    earlier(earlier(p.sync_deadline, p.inbound_deadline), p.keepalive_deadline)
+    earlier(earlier(p.sync_deadline, p.inbound_deadline), earlier(p.keepalive_deadline, p.idle_deadline))
 }
 
 /// Exclude the interval in which the transport could not read the peer.
@@ -67,6 +129,7 @@ fn PeerConn.input_resumed(mut p: PeerConn, now_ns: u64) {
     if p.sync_deadline is .Some(at) { p.sync_deadline = .Some(at.saturating_add(held)) }
     if p.inbound_deadline is .Some(at) { p.inbound_deadline = .Some(at.saturating_add(held)) }
     if p.keepalive_deadline is .Some(at) { p.keepalive_deadline = .Some(at.saturating_add(held)) }
+    if p.idle_deadline is .Some(at) { p.idle_deadline = .Some(at.saturating_add(held)) }
 }
 
 fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -83,12 +146,13 @@ fn PeerConn.receive(
 ) -> Option<Reason> needs { headers.Native } fails { headers.NativeFault } {
     // The reactor delivers buffered messages before the next expiry pass.
     p.input_resumed(now_ns)
+    if p.mode == .Legacy && p.idle_deadline.is_some() { return .Some(.Closed) }
+    p.start(protocol, now_ns)
     try {
         match protocol {
             CHAIN_SYNC => {
                 if p.sync.is_done() { p.sync = stream.ChainSyncServer.headers(epoch_slots) }
                 p.sync.request(message)?
-                p.sync_used = true
                 p.sync_deadline = .None
             },
             BLOCK_FETCH => {
@@ -135,6 +199,7 @@ fn PeerConn.receive(
         sharing.Error.TooMany { .. } | sharing.Error.TooLarge { .. } => return .Some(.Violation),
         _ => ?,
     }
+    p.settle(protocol, now_ns)
     .None
 }
 
@@ -165,7 +230,7 @@ fn PeerConn.drain(
             CHAIN_SYNC => {
                 if p.sync.next(mut window, db, mut out)? { return .Ok(true) }
                 // The server waits for the peer's next request: its limit runs.
-                if p.sync_used && !p.sync.awaiting() && !p.sync.is_done() && p.sync_deadline is .None {
+                if p.active & (1u16 << CHAIN_SYNC) != 0 && !p.sync.awaiting() && !p.sync.is_done() && p.sync_deadline is .None {
                     p.sync_deadline = .Some(now_ns + CHAIN_SYNC_IDLE_NS)
                 }
                 false
@@ -189,6 +254,7 @@ fn PeerConn.drain(
                     let .Some((request, size)) = p.keepalive_queue.pop_front() else { break }
                     p.keepalive_queued -= size
                     p.read_keepalive(request)?
+                    if p.mode == .Legacy && p.keepalive == .Done { break }
                 }
                 true
             },

@@ -1,0 +1,134 @@
+// The protocols that a node-to-client program starts. The reference sets no time limits on them.
+namespace respond
+
+// The monitor takes one message at a time; a client that sends ahead is limited.
+priv const MONITOR_MESSAGES: u64 = 64
+priv const MONITOR_BYTES: u64 = 65_536
+
+/// The sessions of one node-to-client connection. A session that the client ended with MsgDone
+/// starts again at its next message.
+struct LocalConn {
+    work: Work
+    version: u16
+    sync: stream.ChainSyncServer
+    submission: poolwire.Submission
+    monitor: poolwire.Monitor
+    /// Monitor messages that wait for the output of the ones before them.
+    requests: Vec<Vec<u8>>
+}
+
+/// `.None` for a version that no session supports.
+fn LocalConn.new(conn: u64, version: u16) -> Option<LocalConn> {
+    let monitor = try { poolwire.Monitor.new(version)? } catch {
+        localtx.Error.Unexpected | localtx.Error.Version => return .None,
+    }
+    .Some(LocalConn {
+        work: Work.new(conn),
+        version,
+        sync: stream.ChainSyncServer.blocks(),
+        submission: poolwire.Submission.new(conn),
+        monitor,
+        requests: [],
+    })
+}
+
+/// Takes one message; `.Some` says why the connection has to be closed.
+fn LocalConn.receive(mut c: LocalConn, protocol: u16, message: [u8], mut intake: poolwire.Intake)
+    -> Option<Reason> needs { headers.Native } fails { headers.NativeFault }
+{
+    try {
+        match protocol {
+            LOCAL_CHAIN_SYNC => {
+                if c.sync.is_done() { c.sync = stream.ChainSyncServer.blocks() }
+                c.sync.request(message)?
+            },
+            LOCAL_SUBMISSION => {
+                if c.submission.is_done() {
+                    let ended = std.mem.replace(mut c.submission, poolwire.Submission.new(c.work.conn))
+                    ended.close(mut intake)
+                }
+                c.submission.receive(mut intake, message)?
+            },
+            LOCAL_MONITOR => {
+                let held: u64 = 0
+                for waiting in c.requests { held += waiting.len() }
+                if c.requests.len() >= MONITOR_MESSAGES || message.len() > MONITOR_BYTES - held { return .Some(.Backlog) }
+                c.requests.push(message.to_vec())
+            },
+            _ => return .Some(.Disabled),
+        }
+    } catch {
+        cbor.Error { .. } => return .Some(.Decode),
+        exchange.Error.Window => return .Some(.Backlog),
+        exchange.Error.Unexpected | exchange.Error.Cookie => return .Some(.State),
+        localtx.Error.Unexpected => return .Some(.State),
+        localtx.Error.Version => return .Some(.Version),
+        poolwire.Error.Backlog => return .Some(.Backlog),
+        poolwire.Error.Verdict => return .Some(.Verdict),
+        _ => ?,
+    }
+    .None
+}
+
+/// Appends one payload of `protocol`, if one is due, and returns whether it did; `.Err` says why
+/// the connection has to be closed.
+fn LocalConn.drain(
+    mut c: LocalConn,
+    protocol: u16,
+    mut window: stream.ChainWindow,
+    mut intake: poolwire.Intake,
+    db: store.Store,
+    mut pool: mempool.Pool,
+    mut out: cbor.Encoder,
+) -> Result<bool, Reason> needs { store.Native, headers.Native } fails { store.Error, headers.NativeFault } {
+    let wrote: bool = try {
+        match protocol {
+            LOCAL_CHAIN_SYNC => try {
+                c.sync.next(mut window, db, mut out)?
+            } catch {
+                // Only a stored block is decoded here.
+                cbor.Error { .. } => fail store.Error.Corrupt { reason: "a stored block cannot be served" },
+                _ => ?,
+            },
+            LOCAL_SUBMISSION => c.submission.poll(mut intake, mut out)?,
+            LOCAL_MONITOR => c.drain_monitor(mut pool, mut out)?,
+            _ => false,
+        }
+    } catch {
+        stream.Error.InvalidRange | stream.Error.BranchGone => return .Err(.Range),
+        stream.Error.Diverged => fail store.Error.Foreign { reason: "the responder follows another store" },
+        cbor.Error { .. } => return .Err(.Decode),
+        exchange.Error.Window => return .Err(.Backlog),
+        exchange.Error.Unexpected | exchange.Error.Cookie => return .Err(.State),
+        localtx.Error.Unexpected => return .Err(.State),
+        localtx.Error.Version => return .Err(.Version),
+        poolwire.Error.Backlog => return .Err(.Backlog),
+        poolwire.Error.Verdict => return .Err(.Verdict),
+        _ => ?,
+    }
+    .Ok(wrote)
+}
+
+/// Answers a waiting MsgAwaitAcquire after a change of the pool, or takes waiting messages until
+/// one has a reply.
+fn LocalConn.drain_monitor(mut c: LocalConn, mut pool: mempool.Pool, mut out: cbor.Encoder) -> bool
+    fails { cbor.Error, localtx.Error, poolwire.Error }
+{
+    let before = out.len()
+    while out.len() == before {
+        if c.monitor.awaiting() {
+            let _ = c.monitor.poll(mut pool, mut out)?
+            break
+        }
+        if c.requests.is_empty() { break }
+        // MsgDone ends the session; a later message starts a new one.
+        if c.monitor.is_done() {
+            let ended = std.mem.replace(mut c.monitor, poolwire.Monitor.new(c.version)?)
+            ended.close(mut pool)
+        }
+        let message = std.mem.take(mut c.requests[0])
+        c.requests.drop_front(1)
+        c.monitor.receive(mut pool, message.view_of(), mut out)?
+    }
+    out.len() != before
+}

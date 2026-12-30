@@ -1,0 +1,611 @@
+namespace respond
+
+// Blocks of the public Vector testnet chain (pkg/stream/testdata, see the tests of `stream`) and
+// the golden Conway transaction of ouroboros-consensus 88ae3dbc203891130b77247d9efd0f5606da1533,
+// as in pkg/poolwire. The test ledger accepts what spends known outputs; its measures are invented.
+
+priv const EPOCH_SLOTS: u64 = 21_600
+priv const SECOND: u64 = 1_000_000_000
+priv const TX_HEX: str = "8206d8184e84a300d901028001800200a0f5f6"
+priv const TX_ID_HEX: str = "3da9a3b38dce0e87ca4a88f3328caac7a970cf9ac40424cde2b675768d11f11b"
+priv const MAGIC: u32 = 764_824_073
+
+priv struct Sample {
+    hash: [u8; 32]
+    bytes: Vec<u8>
+}
+
+priv fn samples(name: str) -> Vec<Sample> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("pkg/stream/testdata/vector-testnet-$name.cbor")?
+    let d = cbor.Decoder.standard(data)?
+    let .Some(count) = d.array(data)? else { fail wire.invalid(0) }
+    let out: Vec<Sample> = []
+    for _ in 0..count {
+        let _ = d.array(data)?
+        let hash = wire.digest(d.bytes_slice(data)?)?
+        out.push(Sample { hash, bytes: wire.raw(mut d, data)?.to_vec() })
+    }
+    out
+}
+
+priv fn point_of(sample: Sample) -> wire.Point fails { cbor.Error } {
+    .At { slot: blocks.inspect(sample.bytes, EPOCH_SLOTS)?.header.slot, hash: sample.hash }
+}
+
+priv fn append(mut db: store.Store, chain: [Sample]) needs { store.Native } fails { store.Error, cbor.Error } {
+    let batch: Vec<store.Block> = []
+    for sample in chain {
+        let header = blocks.inspect(sample.bytes, EPOCH_SLOTS)?.header
+        let parent: [u8; 32] = if header.previous is .Some(hash) { hash } else { [0; 32] }
+        batch.push(store.Block {
+            slot: header.slot, number: header.number, hash: sample.hash, parent,
+            bytes: sample.bytes.clone(), writes: [],
+        })
+    }
+    let tip = db.tip().point
+    let _ = db.commit(tip, tip, batch)?
+}
+
+priv fn open_db(path: str, limits: store.SnapshotLimits = .{}) -> store.Store
+    needs { store.Native, std.sys.Fs } fails { store.Error }
+{
+    let genesis: [u8; 32] = [0x5A; 32]
+    let identity = store.Identity { network: "respond-lab", magic: MAGIC, genesis: [genesis], rollback_window: 2160 }
+    store.open(path, identity, true, limits)?
+}
+
+priv const WIDE: mempool.Cost = mempool.Cost {
+    bytes: 100_000, ex_memory: 100_000, ex_steps: 100_000_000, ref_script_bytes: 100_000,
+    validation_micros: 100_000,
+}
+
+priv fn new_pool() -> mempool.Pool {
+    let hash: [u8; 32] = [7; 32]
+    mempool.Pool.new(mempool.Base { point: .At { slot: 99, hash }, slot: 100 }, WIDE, [3; 16])
+}
+
+priv fn responder() -> Responder { Responder.new(Config { epoch_slots: EPOCH_SLOTS, sharing_seed: 5 }) }
+
+priv fn data(sharing: bool) -> handshake.Data { handshake.Data { magic: MAGIC, peer_sharing: sharing } }
+
+priv fn unhex(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(text)? }
+
+priv fn tx_id() -> txwire.TxId fails { cbor.Error, std.Malformed } {
+    txwire.TxId { era: .Conway, kind: 0, hash: wire.digest(unhex(TX_ID_HEX)?.view_of())? }
+}
+
+// Client messages.
+priv fn sync_next() -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    let request: exchange.ChainSync.Request = .RequestNext
+    request.put(mut e)
+    e.finish()
+}
+
+priv fn sync_find(move points: Vec<wire.Point>) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    let request: exchange.ChainSync.Request = .FindIntersect { points }
+    request.put(mut e)
+    e.finish()
+}
+
+priv fn sync_done() -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    let request: exchange.ChainSync.Request = .Done
+    request.put(mut e)
+    e.finish()
+}
+
+priv fn fetch_range(first: wire.Point, last: wire.Point) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    let request: exchange.BlockFetch.Request = .RequestRange { first, last }
+    request.put(mut e)
+    e.finish()
+}
+
+priv fn ping(cookie: u16) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    let request = exchange.KeepAlive.Request.Ping { cookie }
+    request.put(mut e)
+    e.finish()
+}
+
+priv fn monitor_message(request: localtx.Monitor.Request) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    request.put(mut e)
+    e.finish()
+}
+
+/// What a payload says, message by message, as the client of the protocol reads it.
+priv fn say(protocol: u16, payload: [u8]) -> str fails { cbor.Error } {
+    let d = cbor.Decoder.new(payload, cbor.Options { max_depth: 64, max_items: payload.len() + 1, allow_trailing: true })?
+    let out: Vec<str> = []
+    while d.at() < payload.len() {
+        let message = wire.raw(mut d, payload)?
+        out.push(say_one(protocol, message)?)
+    }
+    std.text.join(out, " + ")
+}
+
+priv fn say_one(protocol: u16, message: [u8]) -> str fails { cbor.Error } {
+    match protocol {
+        CHAIN_SYNC | LOCAL_CHAIN_SYNC => match exchange.ChainSync.Reply.decode(message)? {
+            .AwaitReply => "await",
+            .RollForward { header, .. } => "forward ${field_slot(header)?}",
+            .RollBackward { point, .. } => "back ${slot_of(point)}",
+            .IntersectFound { point, .. } => "found ${slot_of(point)}",
+            .IntersectNotFound { .. } => "not found",
+        },
+        BLOCK_FETCH => match exchange.BlockFetch.Reply.decode(message)? {
+            .StartBatch => "start",
+            .NoBlocks => "no blocks",
+            .BatchDone => "done",
+            .Block { block } => "block ${blocks.inspect(block, EPOCH_SLOTS)?.header.slot}",
+        },
+        TX_SUBMISSION => match txwire.Request.decode(message)? {
+            .TxIds { blocking, ack, req } => "ids blocking=$blocking ack=$ack req=$req",
+            .Txs { ids } => "txs ${ids.len()}",
+        },
+        KEEP_ALIVE => match exchange.KeepAlive.Reply.decode(message)? {
+            .Response { cookie } => "pong $cookie",
+        },
+        LOCAL_SUBMISSION => match localtx.Submission.Reply.decode(message)? {
+            .Accept => "accept",
+            .Reject { reason } => match reason {
+                .Ledger { error, .. } => "reject ${std.enc.hex_str(error)}",
+                .EraMismatch { .. } => "era mismatch",
+            },
+        },
+        LOCAL_MONITOR => match localtx.Monitor.Reply.decode(message)? {
+            .Acquired { slot } => "acquired $slot",
+            .NextTx { tx } => if tx is .Some(next) { "tx ${next.payload.len()}" } else { "no tx" },
+            .HasTx { present } => "has $present",
+            .Sizes { count, .. } => "sizes $count",
+            .Measures { .. } => "measures",
+        },
+        _ => std.enc.hex_str(message),
+    }
+}
+
+priv fn slot_of(point: wire.Point) -> str {
+    match point {
+        .Origin => "origin",
+        .At { slot, .. } => "$slot",
+    }
+}
+
+priv fn field_slot(field: [u8]) -> u64 fails { cbor.Error } {
+    if field[0] == 0xd8 {
+        let d = cbor.Decoder.standard(field)?
+        return blocks.inspect(wire.embedded(mut d, field)?, EPOCH_SLOTS)?.header.slot
+    }
+    blocks.from_chain_sync(field, EPOCH_SLOTS)?.header.slot
+}
+
+/// The next output as `conn/protocol: messages`, or `-` when there is none.
+priv fn next(mut r: Responder, mut db: store.Store, mut pool: mempool.Pool, now: u64) -> str
+    needs { store.Native, headers.Native } fails { Error, store.Error, headers.NativeFault, cbor.Error }
+{
+    let out = cbor.Encoder.new()
+    let .Some(channel) = r.next_output(mut db, mut pool, mut out, now, { _ => true })? else {
+        assert out.is_empty()
+        return "-"
+    }
+    "${channel.conn}/${channel.protocol}: ${say(channel.protocol, out.view_of())?}"
+}
+
+/// Every output until there is none.
+priv fn all(mut r: Responder, mut db: store.Store, mut pool: mempool.Pool, now: u64) -> Vec<str>
+    needs { store.Native, headers.Native } fails { Error, store.Error, headers.NativeFault, cbor.Error }
+{
+    let out: Vec<str> = []
+    loop {
+        let line = next(mut r, mut db, mut pool, now)?
+        if line == "-" { break }
+        out.push(line)
+    }
+    out
+}
+
+priv fn refused(mut r: Responder, conn: u64, protocol: u16, message: [u8]) -> str needs { headers.Native } {
+    try {
+        r.receive(conn, protocol, message, 0)?
+        "taken"
+    } catch {
+        Error { conn: at, protocol: on, reason } => "${at}/${on} ${reason}",
+        headers.NativeFault { .. } => "native",
+    }
+}
+
+/// How the next output fails.
+priv fn failure(mut r: Responder, mut db: store.Store, mut pool: mempool.Pool) -> str
+    needs { store.Native, headers.Native } fails { store.Error, headers.NativeFault }
+{
+    let out = cbor.Encoder.new()
+    try {
+        let _ = r.next_output(mut db, mut pool, mut out, 0, { _ => true })?
+        "served"
+    } catch {
+        Error { conn, protocol, reason } => "$conn/$protocol $reason",
+        _ => ?,
+    }
+}
+
+/// The test ledger: every reference must resolve against what the test says is unspent.
+priv fn judge_next(mut r: Responder, mut pool: mempool.Pool, accept: bool) -> str
+    fails { poolwire.Error, cbor.Error }
+{
+    let .Some(job) = r.job(pool) else { return "no job" }
+    let source = "${job.source}"
+    let effects = mempool.Effects.from_tx(job.tx, true)?
+    let verdict: poolwire.Verdict = if accept {
+        .Accept { effects, cost: mempool.Cost { bytes: 100, ex_memory: 1, ex_steps: 1, ref_script_bytes: 0, validation_micros: 1 } }
+    } else {
+        .Reject { era: .Conway, error: b"\x80" }
+    }
+    let judged = r.judge(mut pool, verdict)?
+    "$source ${judged is .Admitted { .. }}"
+}
+
+
+test "one payload at a time, and the connections and their protocols take turns" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("respond")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let chain = samples("shelley")?
+        append(mut db, chain)?
+        let pool = new_pool()
+        let r = responder()
+        assert r.open(1, .Peer, 14, data(false))?
+        assert r.open(2, .Peer, 14, data(false))?
+        assert !r.open(2, .Local, 23, data(false))?
+        let third = point_of(chain[2])?
+        let fifth = point_of(chain[4])?
+        r.receive(1, CHAIN_SYNC, sync_find([third]), 0)?
+        r.receive(1, CHAIN_SYNC, sync_next(), 0)?
+        r.receive(1, CHAIN_SYNC, sync_next(), 0)?
+        r.receive(1, BLOCK_FETCH, fetch_range(third, fifth), 0)?
+        r.receive(1, KEEP_ALIVE, ping(7), 0)?
+        r.receive(2, CHAIN_SYNC, sync_next(), 0)?
+        r.receive(2, CHAIN_SYNC, sync_next(), 0)?
+        assert r.ready(1, CHAIN_SYNC) && r.ready(1, BLOCK_FETCH) && !r.ready(1, TX_SUBMISSION)
+        assert !r.ready(2, BLOCK_FETCH) && !r.ready(9, CHAIN_SYNC)
+        assert all(mut r, mut db, mut pool, 0)? == [
+            "1/2: found 43199", "2/2: back origin",
+            "1/3: start", "2/2: forward 43197",
+            "1/8: pong 7",
+            "1/2: back 43199",
+            "1/3: block 43199",
+            "1/2: forward 43200",
+            "1/3: block 43200",
+            "1/3: block 43204",
+            "1/3: done",
+        ]
+        assert !r.ready(1, BLOCK_FETCH) && !r.ready(1, CHAIN_SYNC)
+        // A caller that picks the channel itself gets the same payloads.
+        r.receive(1, KEEP_ALIVE, ping(8), 0)?
+        let out = cbor.Encoder.new()
+        assert !r.drain(1, CHAIN_SYNC, mut db, mut pool, mut out, 0)?
+        assert r.drain(1, KEEP_ALIVE, mut db, mut pool, mut out, 0)?
+        assert say(KEEP_ALIVE, out.view_of())? == "pong 8"
+        assert !r.drain(1, KEEP_ALIVE, mut db, mut pool, mut out, 0)?
+        assert all(mut r, mut db, mut pool, 0)? == []
+        assert r.close(1, mut db, mut pool) && r.close(2, mut db, mut pool)
+        assert !r.close(1, mut db, mut pool)
+    }
+}
+
+test "blocked connections keep their turn and cannot make next_output spin" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("respond")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        append(mut db, samples("shelley")?)?
+        let pool = new_pool()
+        let r = responder()
+        for conn in [1u64, 2, 3] {
+            let _ = r.open(conn, .Peer, 14, data(false))?
+            r.receive(conn, CHAIN_SYNC, sync_next(), 0)?
+        }
+        let out = cbor.Encoder.new()
+        let asked: Vec<u64> = []
+        let blocked = r.next_output(mut db, mut pool, mut out, 0) { conn =>
+            asked.push(conn)
+            false
+        }?
+        assert blocked is .None && out.is_empty()
+        assert asked == [1, 2, 3]
+        // Only one connection can send: the others are asked once each, and wait.
+        let only = r.next_output(mut db, mut pool, mut out, 0, { conn => conn == 2 })?
+        assert only is .Some(channel) && channel.conn == 2
+        assert all(mut r, mut db, mut pool, 0)? == ["3/2: back origin", "1/2: back origin"]
+    }
+}
+
+test "closing releases the snapshots of both kinds and the waiting transactions" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("respond")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?, .{ count: 1 })?
+        defer db.close()
+        let chain = samples("shelley")?
+        append(mut db, chain)?
+        let pool = new_pool()
+        let r = responder()
+        let _ = r.open(1, .Peer, 14, data(false))?
+        r.receive(1, BLOCK_FETCH, fetch_range(point_of(chain[2])?, point_of(chain[6])?), 0)?
+        assert next(mut r, mut db, mut pool, 0)? == "1/3: start"
+        // The batch holds the only store snapshot.
+        assert (try db.snapshot()) is .Err(.SnapshotLimit)
+        assert r.close(1, mut db, mut pool)
+        let free = db.snapshot()?
+        db.release(free)
+        assert all(mut r, mut db, mut pool, 0)? == []
+
+        let _ = r.open(2, .Local, 23, data(false))?
+        let _ = r.open(3, .Local, 23, data(false))?
+        let submit: Vec<u8> = unhex("8200$TX_HEX")?
+        r.receive(2, LOCAL_SUBMISSION, submit, 0)?
+        assert judge_next(mut r, mut pool, true)? == "Source.Local true"
+        assert all(mut r, mut db, mut pool, 0)? == ["2/6: accept"]
+        r.receive(3, LOCAL_MONITOR, monitor_message(.Acquire), 0)?
+        assert next(mut r, mut db, mut pool, 0)? == "3/9: acquired 100"
+        // The pool drops the transaction; the monitor's snapshot still holds its bytes.
+        let _ = pool.rebase(pool.base(), pool.capacity(), [tx_id()?], [])
+        assert pool.len() == 0 && pool.stored() == 1
+        assert r.close(3, mut db, mut pool)
+        assert pool.stored() == 0
+        // A transaction of a closed connection leaves the line.
+        r.receive(2, LOCAL_SUBMISSION, unhex("8200$TX_HEX")?, 0)?
+        assert r.close(2, mut db, mut pool)
+        assert r.job(pool) is .None
+    }
+}
+
+test "the peer's limits run as the reference's, and expiry closes the connection" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("respond")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        append(mut db, samples("shelley")?)?
+        let pool = new_pool()
+        let r = responder()
+        for conn in [1u64, 2, 3] { let _ = r.open(conn, .Peer, 14, data(false))? }
+        // No limit before a protocol starts.
+        assert r.deadline() is .None
+        r.receive(1, KEEP_ALIVE, ping(1), SECOND)?
+        assert all(mut r, mut db, mut pool, 2 * SECOND)? == ["1/8: pong 1"]
+        assert r.deadline() == .Some(99 * SECOND)
+        r.receive(2, CHAIN_SYNC, sync_next(), 0)?
+        assert all(mut r, mut db, mut pool, 3 * SECOND)? == ["2/2: back origin"]
+        assert r.deadline() == .Some(99 * SECOND)
+        // A blocking request for transaction ids waits without limit, the next ones 10 s.
+        r.receive(3, TX_SUBMISSION, b"\x81\x06", 0)?
+        assert all(mut r, mut db, mut pool, 0)? == ["3/4: ids blocking=true ack=0 req=10"]
+        r.receive(3, TX_SUBMISSION, unhex("82019f8282065820${TX_ID_HEX}13ff")?, 5 * SECOND)?
+        assert all(mut r, mut db, mut pool, 5 * SECOND)? == ["3/4: txs 1 + ids blocking=false ack=0 req=9"]
+        assert r.deadline() == .Some(15 * SECOND)
+        assert r.expired(15 * SECOND - 1, mut db, mut pool) == []
+        assert r.expired(15 * SECOND, mut db, mut pool) == [3]
+        assert r.expired(99 * SECOND, mut db, mut pool) == [1]
+        assert r.deadline() == .Some(3 * SECOND + 3_373 * SECOND)
+        assert r.expired(3_376 * SECOND, mut db, mut pool) == [2]
+        assert r.deadline() is .None
+        assert refused(mut r, 1, KEEP_ALIVE, ping(2)) == "1/8 Reason.Closed"
+    }
+}
+
+test "a broken rule fails the connection until it is closed" {
+    for protocol in [2u16, 3, 4, 8, 10] { assert handles(.Peer, protocol) && !handles(.Local, protocol) }
+    for protocol in [5u16, 6, 9] { assert handles(.Local, protocol) && !handles(.Peer, protocol) }
+    for protocol in [0u16, 1, 7, 11] { assert !handles(.Peer, protocol) && !handles(.Local, protocol) }
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("respond")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let pool = new_pool()
+        let r = responder()
+        for conn in [1u64, 2, 3, 4] { let _ = r.open(conn, .Peer, 14, data(false))? }
+        let _ = r.open(5, .Local, 23, data(false))?
+        // A second ping before the response.
+        r.receive(1, KEEP_ALIVE, ping(1), 0)?
+        assert refused(mut r, 1, KEEP_ALIVE, ping(2)) == "1/8 Reason.State"
+        assert refused(mut r, 1, CHAIN_SYNC, sync_next()) == "1/2 Reason.Closed"
+        assert !r.ready(1, KEEP_ALIVE)
+        assert refused(mut r, 2, PEER_SHARING, b"\x82\x00\x05") == "2/10 Reason.Disabled"
+        assert refused(mut r, 3, LOCAL_CHAIN_SYNC, sync_next()) == "3/5 Reason.Disabled"
+        assert refused(mut r, 4, CHAIN_SYNC, b"\x81\x09") == "4/2 Reason.Decode"
+        assert refused(mut r, 5, LOCAL_MONITOR + 1, b"\x80") == "5/10 Reason.Disabled"
+        assert refused(mut r, 6, CHAIN_SYNC, sync_next()) == "6/2 Reason.Closed"
+        assert all(mut r, mut db, mut pool, 0)? == []
+        for conn in [1u64, 2, 3, 4, 5] { assert r.close(conn, mut db, mut pool) }
+        let old = try r.open(7, .Local, 15, data(false))
+        assert old is .Err(Error { reason: .Version, .. })
+        // Monitor messages wait for their output, within limits; they are decoded in their turn.
+        let _ = r.open(8, .Local, 23, data(false))?
+        r.receive(8, LOCAL_MONITOR, b"\x81\x0c", 0)?
+        assert failure(mut r, mut db, mut pool)? == "8/9 Reason.Decode"
+        let _ = r.open(9, .Local, 23, data(false))?
+        for _ in 0..64u64 { r.receive(9, LOCAL_MONITOR, monitor_message(.Acquire), 0)? }
+        assert refused(mut r, 9, LOCAL_MONITOR, monitor_message(.Acquire)) == "9/9 Reason.Backlog"
+    }
+}
+
+test "peer sharing replies with the shareable candidates" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("respond")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let pool = new_pool()
+        let r = responder()
+        let _ = r.open(1, .Peer, 14, data(true))?
+        let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), 3001)
+        let hidden = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 2]), 3001)
+        r.share([
+            sharing.Candidate { address, advertise: .Some(true), connected: true, failures: 0 },
+            sharing.Candidate { address: hidden, advertise: .None, connected: true, failures: 0 },
+        ])
+        let state: sharing.State = .Idle
+        let request = sharing.send(mut state, .Request { amount: 8 })?
+        r.receive(1, PEER_SHARING, request, 0)?
+        let out = cbor.Encoder.new()
+        let .Some(channel) = r.next_output(mut db, mut pool, mut out, 0, { _ => true })? else { assert false; return }
+        assert channel.protocol == PEER_SHARING
+        let reply = sharing.receive(mut state, out.view_of())?
+        assert reply is .Peers { .. }
+        if reply is .Peers { peers } { assert peers == [address] }
+    }
+}
+
+test "a peer's transactions are asked for, judged and acknowledged" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("respond")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let pool = new_pool()
+        let r = responder()
+        let _ = r.open(1, .Peer, 14, data(false))?
+        r.receive(1, TX_SUBMISSION, b"\x81\x06", 0)?
+        assert all(mut r, mut db, mut pool, 0)? == ["1/4: ids blocking=true ack=0 req=10"]
+        r.receive(1, TX_SUBMISSION, unhex("82019f8282065820${TX_ID_HEX}13ff")?, 0)?
+        assert all(mut r, mut db, mut pool, 0)? == ["1/4: txs 1 + ids blocking=false ack=0 req=9"]
+        assert r.job(pool) is .None
+        r.receive(1, TX_SUBMISSION, unhex("82039f${TX_HEX}ff")?, 0)?
+        r.receive(1, TX_SUBMISSION, b"\x82\x01\x9f\xff", 0)?
+        assert all(mut r, mut db, mut pool, 0)? == []
+        assert judge_next(mut r, mut pool, true)? == "Source.Peer true"
+        assert pool.get(tx_id()?) is .Some(_)
+        assert all(mut r, mut db, mut pool, 0)? == ["1/4: ids blocking=true ack=1 req=10"]
+    }
+}
+
+test "a local transaction waits for the ledger's verdict" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("respond")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let pool = new_pool()
+        let r = responder()
+        let _ = r.open(1, .Local, 23, data(false))?
+        r.receive(1, LOCAL_SUBMISSION, unhex("8200$TX_HEX")?, 0)?
+        assert all(mut r, mut db, mut pool, 0)? == []
+        assert judge_next(mut r, mut pool, false)? == "Source.Local false"
+        assert all(mut r, mut db, mut pool, 0)? == ["1/6: reject 80"]
+        r.receive(1, LOCAL_SUBMISSION, unhex("8200$TX_HEX")?, 0)?
+        assert judge_next(mut r, mut pool, true)? == "Source.Local true"
+        assert all(mut r, mut db, mut pool, 0)? == ["1/6: accept"]
+        // MsgDone, then a new session.
+        r.receive(1, LOCAL_SUBMISSION, b"\x81\x03", 0)?
+        r.receive(1, LOCAL_SUBMISSION, unhex("8200$TX_HEX")?, 0)?
+        assert judge_next(mut r, mut pool, false)? == "Source.Local false"
+        assert all(mut r, mut db, mut pool, 0)? == ["1/6: reject 80"]
+    }
+}
+
+test "the monitor answers from its snapshot, waits for a change and starts again after MsgDone" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("respond")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let pool = new_pool()
+        let r = responder()
+        let _ = r.open(1, .Local, 23, data(false))?
+        let _ = r.open(2, .Local, 23, data(false))?
+        r.receive(1, LOCAL_MONITOR, monitor_message(.Acquire), 0)?
+        assert all(mut r, mut db, mut pool, 0)? == ["1/9: acquired 100"]
+        let id: localtx.TxId = localtx.TxId { era: .Conway, kind: 0, hash: tx_id()?.hash }
+        r.receive(1, LOCAL_MONITOR, monitor_message(.HasTx { id }), 0)?
+        r.receive(1, LOCAL_MONITOR, monitor_message(.NextTx), 0)?
+        // Acquiring again waits for a change of the pool.
+        r.receive(1, LOCAL_MONITOR, monitor_message(.Acquire), 0)?
+        assert all(mut r, mut db, mut pool, 0)? == ["1/9: has false", "1/9: no tx"]
+        r.receive(2, LOCAL_SUBMISSION, unhex("8200$TX_HEX")?, 0)?
+        assert judge_next(mut r, mut pool, true)? == "Source.Local true"
+        assert all(mut r, mut db, mut pool, 0)? == ["2/6: accept", "1/9: acquired 100"]
+        r.receive(1, LOCAL_MONITOR, monitor_message(.NextTx), 0)?
+        r.receive(1, LOCAL_MONITOR, monitor_message(.Release), 0)?
+        r.receive(1, LOCAL_MONITOR, monitor_message(.Done), 0)?
+        r.receive(1, LOCAL_MONITOR, monitor_message(.Acquire), 0)?
+        r.receive(1, LOCAL_MONITOR, monitor_message(.GetSizes), 0)?
+        assert all(mut r, mut db, mut pool, 0)? == ["1/9: tx 14", "1/9: acquired 100", "1/9: sizes 1"]
+        // A change outside `judge` reaches a waiting monitor once reported.
+        r.receive(1, LOCAL_MONITOR, monitor_message(.Acquire), 0)?
+        assert all(mut r, mut db, mut pool, 0)? == []
+        let _ = pool.rebase(pool.base(), pool.capacity(), [tx_id()?], [])
+        r.pool_changed()
+        assert all(mut r, mut db, mut pool, 0)? == ["1/9: acquired 100"]
+    }
+}
+
+test "a session that the peer ended starts again at its next message" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("respond")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let chain = samples("shelley")?
+        append(mut db, chain)?
+        let pool = new_pool()
+        let r = responder()
+        let _ = r.open(1, .Peer, 14, data(true))?
+        r.receive(1, CHAIN_SYNC, sync_next(), 0)?
+        r.receive(1, CHAIN_SYNC, sync_done(), 0)?
+        r.receive(1, BLOCK_FETCH, b"\x81\x01", 0)?
+        r.receive(1, KEEP_ALIVE, b"\x81\x02", 0)?
+        assert all(mut r, mut db, mut pool, 0)? == ["1/2: back origin"]
+        assert r.deadline() is .None
+        let first = point_of(chain[0])?
+        r.receive(1, CHAIN_SYNC, sync_next(), 0)?
+        r.receive(1, BLOCK_FETCH, fetch_range(first, first), 0)?
+        r.receive(1, KEEP_ALIVE, ping(3), 0)?
+        // The turns go on after the protocol served last: ChainSync.
+        assert all(mut r, mut db, mut pool, 0)? == [
+            "1/3: start", "1/8: pong 3", "1/2: back origin", "1/3: block 43197", "1/3: done",
+        ]
+    }
+}
+
+test "a commit reaches the peers that wait at the head" {
+    provide { std.sys.Host, store.Native, headers.Native } {
+        let dir = std.test.TempDir.with_prefix("respond")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let chain = samples("shelley")?
+        append(mut db, chain.view_of()[0..6])?
+        let pool = new_pool()
+        let r = responder()
+        let _ = r.open(1, .Peer, 14, data(false))?
+        let _ = r.open(2, .Local, 23, data(false))?
+        let tip = point_of(chain[5])?
+        r.receive(1, CHAIN_SYNC, sync_find([tip]), 0)?
+        r.receive(1, CHAIN_SYNC, sync_next(), 0)?
+        r.receive(1, CHAIN_SYNC, sync_next(), 0)?
+        r.receive(2, LOCAL_CHAIN_SYNC, sync_find([tip]), 0)?
+        r.receive(2, LOCAL_CHAIN_SYNC, sync_next(), 0)?
+        r.receive(2, LOCAL_CHAIN_SYNC, sync_next(), 0)?
+        assert all(mut r, mut db, mut pool, 0)? == [
+            "1/2: found 43208", "2/5: found 43208", "1/2: back 43208", "2/5: back 43208", "1/2: await", "2/5: await",
+        ]
+        r.chain_changed(db)?
+        assert all(mut r, mut db, mut pool, 0)? == []
+        append(mut db, chain.view_of()[6..7])?
+        r.chain_changed(db)?
+        assert all(mut r, mut db, mut pool, 0)? == ["1/2: forward 43212", "2/5: forward 43212"]
+        // A rollback reaches them too.
+        let _ = db.commit(db.tip().point, tip, [])?
+        r.chain_changed(db)?
+        r.receive(1, CHAIN_SYNC, sync_next(), 0)?
+        r.receive(2, LOCAL_CHAIN_SYNC, sync_next(), 0)?
+        assert all(mut r, mut db, mut pool, 0)? == ["1/2: back 43208", "2/5: back 43208"]
+    }
+}

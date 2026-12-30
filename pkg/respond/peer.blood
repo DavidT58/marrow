@@ -1,0 +1,175 @@
+// The protocols that a node-to-node peer starts.
+namespace respond
+
+priv const SECOND_NS: u64 = 1_000_000_000
+// The reference waits of the server for the peer's next message (ouroboros-network
+// f4bf3dd066553e48695800a4df0c5b0870060400): `ChainSyncIdleTimeout` of the inbound side and
+// `timeLimitsKeepAlive`. TxSubmission2 gives its own limit.
+priv const CHAIN_SYNC_IDLE_NS: u64 = 3_373 * SECOND_NS
+priv const KEEP_ALIVE_NS: u64 = 97 * SECOND_NS
+
+/// The sessions of one node-to-node connection. Like the reference, a session that the peer ended
+/// with MsgDone starts again at its next message, and a limit runs only for a started protocol.
+struct PeerConn {
+    work: Work
+    /// Both sides offered peer sharing.
+    sharing_agreed: bool
+    sync: stream.ChainSyncServer
+    /// The peer used ChainSync, so it has to send again within the limit.
+    sync_used: bool
+    sync_deadline: Option<u64>
+    fetch: stream.BlockFetchServer
+    inbound: poolwire.Inbound
+    inbound_deadline: Option<u64>
+    keepalive: exchange.KeepAlive
+    keepalive_deadline: Option<u64>
+    sharing: sharing.State
+}
+
+fn PeerConn.new(conn: u64, epoch_slots: u64, sharing_agreed: bool) -> PeerConn {
+    PeerConn {
+        work: Work.new(conn),
+        sharing_agreed,
+        sync: stream.ChainSyncServer.headers(epoch_slots),
+        sync_used: false,
+        sync_deadline: .None,
+        fetch: stream.BlockFetchServer.new(),
+        inbound: poolwire.Inbound.new(conn),
+        inbound_deadline: .None,
+        keepalive: exchange.KeepAlive.new(),
+        keepalive_deadline: .None,
+        sharing: .Idle,
+    }
+}
+
+/// The earliest of the peer's limits.
+fn PeerConn.deadline(p: PeerConn) -> Option<u64> {
+    earlier(earlier(p.sync_deadline, p.inbound_deadline), p.keepalive_deadline)
+}
+
+fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
+        (.Some(x), .None) => .Some(x),
+        (.None, y) => y,
+    }
+}
+
+/// Takes one message; `.Some` says why the connection has to be closed.
+fn PeerConn.receive(
+    mut p: PeerConn, protocol: u16, message: [u8], epoch_slots: u64, mut intake: poolwire.Intake, now_ns: u64,
+) -> Option<Reason> needs { headers.Native } fails { headers.NativeFault } {
+    try {
+        match protocol {
+            CHAIN_SYNC => {
+                if p.sync.is_done() { p.sync = stream.ChainSyncServer.headers(epoch_slots) }
+                p.sync.request(message)?
+                p.sync_used = true
+                p.sync_deadline = .None
+            },
+            BLOCK_FETCH => {
+                if p.fetch.is_done() { p.fetch = stream.BlockFetchServer.new() }
+                p.fetch.request(message)?
+            },
+            TX_SUBMISSION => {
+                if p.inbound.is_done() {
+                    let ended = std.mem.replace(mut p.inbound, poolwire.Inbound.new(p.work.conn))
+                    ended.close(mut intake)
+                }
+                p.inbound.receive(mut intake, message)?
+                p.inbound_deadline = .None
+                if p.inbound.reply_timeout() is .Some(seconds) {
+                    p.inbound_deadline = .Some(now_ns + seconds * SECOND_NS)
+                }
+            },
+            KEEP_ALIVE => {
+                if p.keepalive == .Done { p.keepalive = exchange.KeepAlive.new() }
+                p.keepalive = p.keepalive.request(exchange.KeepAlive.Request.decode(message)?)?
+                p.keepalive_deadline = .None
+            },
+            PEER_SHARING => {
+                if !p.sharing_agreed { return .Some(.Disabled) }
+                if p.sharing == .Done { p.sharing = .Idle }
+                let _ = sharing.receive(mut p.sharing, message)?
+            },
+            _ => return .Some(.Disabled),
+        }
+    } catch {
+        cbor.Error { .. } => return .Some(.Decode),
+        exchange.Error.Window => return .Some(.Backlog),
+        exchange.Error.Unexpected | exchange.Error.Cookie => return .Some(.State),
+        stream.Error.InvalidRange | stream.Error.BranchGone | stream.Error.Diverged => return .Some(.Range),
+        txwire.Error.Unexpected => return .Some(.State),
+        txwire.Error.AckTooMany | txwire.Error.RequestedNothing | txwire.Error.RequestedTooMany
+            | txwire.Error.Blocking | txwire.Error.NonBlocking | txwire.Error.Unavailable
+            | txwire.Error.DuplicateTx | txwire.Error.TooManyIds | txwire.Error.EmptyReply
+            | txwire.Error.NotRequested | txwire.Error.WrongSize => return .Some(.Violation),
+        sharing.Error.Agency { .. } => return .Some(.State),
+        sharing.Error.TooMany { .. } | sharing.Error.TooLarge { .. } => return .Some(.Violation),
+        _ => ?,
+    }
+    .None
+}
+
+/// Appends one payload of `protocol`, if one is due, and returns whether it did; `.Err` says why
+/// the connection has to be closed.
+fn PeerConn.drain(
+    mut p: PeerConn,
+    protocol: u16,
+    mut window: stream.ChainWindow,
+    intake: poolwire.Intake,
+    candidates: [sharing.Candidate],
+    mut sticky: sharing.Sticky,
+    mut db: store.Store,
+    pool: mempool.Pool,
+    mut out: cbor.Encoder,
+    now_ns: u64,
+) -> Result<bool, Reason> needs { store.Native } fails { store.Error } {
+    let wrote: bool = try {
+        match protocol {
+            CHAIN_SYNC => {
+                if p.sync.next(mut window, db, mut out)? { return .Ok(true) }
+                // The server waits for the peer's next request: its limit runs.
+                if p.sync_used && !p.sync.awaiting() && !p.sync.is_done() && p.sync_deadline is .None {
+                    p.sync_deadline = .Some(now_ns + CHAIN_SYNC_IDLE_NS)
+                }
+                false
+            },
+            BLOCK_FETCH => p.fetch.next(mut db, mut out)?,
+            TX_SUBMISSION => {
+                if !p.inbound.poll(pool, intake, mut out) { return .Ok(false) }
+                if p.inbound_deadline is .None && p.inbound.reply_timeout() is .Some(seconds) {
+                    p.inbound_deadline = .Some(now_ns + seconds * SECOND_NS)
+                }
+                true
+            },
+            KEEP_ALIVE => {
+                let .Waiting { cookie } = p.keepalive else { return .Ok(false) }
+                let reply = exchange.KeepAlive.Reply.Response { cookie }
+                p.keepalive = p.keepalive.reply(reply)?
+                reply.put(mut out)
+                p.keepalive_deadline = .Some(now_ns + KEEP_ALIVE_NS)
+                true
+            },
+            PEER_SHARING => {
+                let .Busy { amount } = p.sharing else { return .Ok(false) }
+                let peers = sharing.select(candidates, amount, sticky.at(now_ns / 1_000_000))
+                out.raw(sharing.send(mut p.sharing, .Peers { peers })?)
+                true
+            },
+            _ => false,
+        }
+    } catch {
+        stream.Error.InvalidRange => return .Err(.Range),
+        stream.Error.BranchGone => return .Err(.BranchGone),
+        stream.Error.Diverged => fail store.Error.Foreign { reason: "the responder follows another store" },
+        // Only a stored block is decoded here.
+        cbor.Error { .. } => fail store.Error.Corrupt { reason: "a stored block cannot be served" },
+        exchange.Error.Window => return .Err(.Backlog),
+        exchange.Error.Unexpected | exchange.Error.Cookie => return .Err(.State),
+        sharing.Error.Agency { .. } => return .Err(.State),
+        sharing.Error.TooMany { .. } | sharing.Error.TooLarge { .. } => return .Err(.Violation),
+        _ => ?,
+    }
+    .Ok(wrote)
+}

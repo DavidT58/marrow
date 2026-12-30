@@ -1,0 +1,285 @@
+// The connection table and its turns.
+namespace respond
+
+/// What every connection of the responder shares.
+@derive(Copy)
+pub struct Config {
+    /// Byron epoch length of the network, for node-to-node headers.
+    pub epoch_slots: u64
+    /// Secret random seed for the order of peer-sharing replies.
+    pub sharing_seed: u64
+}
+
+/// The place of a connection in its list.
+@derive(Copy)
+priv struct Slot {
+    kind: Kind
+    at: u64
+}
+
+/// The sessions of all connections of one store and one pool. The store and the pool stay with the
+/// caller, who passes them to each call that reads them; always pass the same ones.
+pub struct Responder {
+    priv epoch_slots: u64
+    priv window: stream.ChainWindow
+    priv intake: poolwire.Intake
+    priv candidates: Vec<sharing.Candidate>
+    priv sticky: sharing.Sticky
+    priv index: Map<u64, Slot>
+    priv peers: Vec<PeerConn>
+    priv locals: Vec<LocalConn>
+    priv queue: Queue
+}
+
+pub fn Responder.new(config: Config) -> Responder {
+    Responder {
+        epoch_slots: config.epoch_slots,
+        window: stream.ChainWindow.new(),
+        intake: poolwire.Intake.new(),
+        candidates: [],
+        sticky: sharing.Sticky.new(config.sharing_seed),
+        index: Map.new(),
+        peers: [],
+        locals: [],
+        queue: Queue { older: [], newer: [] },
+    }
+}
+
+/// Opens the sessions of `conn` after its handshake, with the accepted version (without bit 15)
+/// and data. Connection ids must never repeat. Returns false when `conn` is already open.
+pub fn Responder.open(mut r: Responder, conn: u64, kind: Kind, version: u16, data: handshake.Data) -> bool
+    fails { Error }
+{
+    if r.index.contains(conn) { return false }
+    match kind {
+        .Peer => {
+            r.index.insert(conn, Slot { kind, at: r.peers.len() })
+            r.peers.push(PeerConn.new(conn, r.epoch_slots, data.peer_sharing))
+        },
+        .Local => {
+            let .Some(local) = LocalConn.new(conn, version) else {
+                fail Error { conn, protocol: LOCAL_MONITOR, reason: .Version }
+            }
+            r.index.insert(conn, Slot { kind, at: r.locals.len() })
+            r.locals.push(local)
+        },
+    }
+    true
+}
+
+/// Takes one complete message that `conn` sent as the initiator of `protocol`. It only decodes and
+/// keeps it: it reads no store, and [[Responder.next_output]] gives the replies.
+pub fn Responder.receive(mut r: Responder, conn: u64, protocol: u16, message: [u8], now_ns: u64)
+    needs { headers.Native } fails { Error, headers.NativeFault }
+{
+    let .Some(slot) = r.index.lookup(conn) else { fail Error { conn, protocol, reason: .Closed } }
+    if r.work(slot).failed { fail Error { conn, protocol, reason: .Closed } }
+    if !handles(slot.kind, protocol) { fail r.refuse(slot, protocol, .Disabled) }
+    let refused = match slot.kind {
+        .Peer => r.peers[slot.at].receive(protocol, message, r.epoch_slots, mut r.intake, now_ns)?,
+        .Local => r.locals[slot.at].receive(protocol, message, mut r.intake)?,
+    }
+    if refused is .Some(reason) { fail r.refuse(slot, protocol, reason) }
+    r.wake(slot, protocol)
+}
+
+/// Whether the channel may have output.
+pub fn Responder.ready(r: Responder, conn: u64, protocol: u16) -> bool {
+    let .Some(slot) = r.index.lookup(conn) else { return false }
+    protocol < 16 && r.work(slot).has(protocol)
+}
+
+/// Appends the next payload of one channel to `out`, one or a few whole messages, for a caller
+/// that orders the channels itself. Returns false when it has none.
+pub fn Responder.drain(
+    mut r: Responder, conn: u64, protocol: u16, mut db: store.Store, mut pool: mempool.Pool,
+    mut out: cbor.Encoder, now_ns: u64,
+) -> bool needs { store.Native, headers.Native } fails { Error, store.Error, headers.NativeFault } {
+    let .Some(slot) = r.index.lookup(conn) else { return false }
+    if !r.ready(conn, protocol) { return false }
+    r.produce(slot, protocol, mut db, mut pool, mut out, now_ns)?
+}
+
+/// Appends one payload of the next channel to `out` and names the channel. The connections take
+/// turns, and so do the ready protocols of each; a connection that `admits` refuses now keeps its
+/// turn for later. Each call looks at every waiting connection at most once, so it returns
+/// `.None` when nothing can be sent. Call it until then. After a failure, discard what `out` got.
+pub fn Responder.next_output(
+    mut r: Responder, mut db: store.Store, mut pool: mempool.Pool, mut out: cbor.Encoder, now_ns: u64,
+    admits: (u64) -> bool,
+) -> Option<Channel> needs { store.Native, headers.Native } fails { Error, store.Error, headers.NativeFault } {
+    for _ in 0..r.queue.len() {
+        let .Some(conn) = r.queue.pop() else { break }
+        let .Some(slot) = r.index.lookup(conn) else { continue }
+        if !admits(conn) {
+            r.queue.push(conn)
+            continue
+        }
+        for protocol in r.work(slot).turns() {
+            if r.produce(slot, protocol, mut db, mut pool, mut out, now_ns)? {
+                let work = r.work(slot)
+                work.last = protocol
+                r.queue.push(conn)
+                r.put_work(slot, work)
+                return .Some(Channel { conn, protocol })
+            }
+        }
+        let work = r.work(slot)
+        work.queued = false
+        r.put_work(slot, work)
+    }
+    .None
+}
+
+/// Call after each commit of the store: peers that wait at the head can get the new blocks.
+pub fn Responder.chain_changed(mut r: Responder, db: store.Store) needs { store.Native } fails { store.Error } {
+    let changed = try { r.window.sync(db)? } catch {
+        stream.Error.InvalidRange | stream.Error.BranchGone | stream.Error.Diverged =>
+            fail store.Error.Foreign { reason: "the responder follows another store" },
+        _ => ?,
+    }
+    if !changed { return }
+    for i in 0..r.peers.len() {
+        if r.peers[i].sync.awaiting() { r.wake(Slot { kind: .Peer, at: i }, CHAIN_SYNC) }
+    }
+    for i in 0..r.locals.len() {
+        if r.locals[i].sync.awaiting() { r.wake(Slot { kind: .Local, at: i }, LOCAL_CHAIN_SYNC) }
+    }
+}
+
+/// Call after a change of the pool that did not come from [[Responder.judge]], such as a rebase.
+pub fn Responder.pool_changed(mut r: Responder) {
+    for i in 0..r.peers.len() { r.wake(Slot { kind: .Peer, at: i }, TX_SUBMISSION) }
+    for i in 0..r.locals.len() {
+        r.wake(Slot { kind: .Local, at: i }, LOCAL_SUBMISSION)
+        r.wake(Slot { kind: .Local, at: i }, LOCAL_MONITOR)
+    }
+}
+
+/// The next transaction that the ledger must judge, from a local client, a peer or the pool: see
+/// [[poolwire.Intake.next]].
+pub fn Responder.job(mut r: Responder, pool: mempool.Pool) -> Option<poolwire.Job> from { r, pool } {
+    r.intake.next(pool)
+}
+
+/// The ledger's verdict on the job of the last [[Responder.job]]: see [[poolwire.Intake.judge]].
+pub fn Responder.judge(mut r: Responder, mut pool: mempool.Pool, move verdict: poolwire.Verdict) -> poolwire.Judged
+    fails { poolwire.Error }
+{
+    let judged = r.intake.judge(mut pool, verdict)?
+    r.pool_changed()
+    judged
+}
+
+/// The peers that peer-sharing replies choose from, until the next call.
+pub fn Responder.share(mut r: Responder, move candidates: Vec<sharing.Candidate>) { r.candidates = candidates }
+
+/// Ends the sessions of `conn` and releases their store and pool snapshots and their waiting
+/// transactions. Returns false for a connection that is not open. Call it for every closed one.
+pub fn Responder.close(mut r: Responder, conn: u64, mut db: store.Store, mut pool: mempool.Pool) -> bool
+    needs { store.Native }
+{
+    let .Some(slot) = r.index.remove(conn) else { return false }
+    match slot.kind {
+        .Peer => {
+            let gone = (try r.peers.swap_remove(slot.at)).ok()
+            if slot.at < r.peers.len() { r.index.insert(r.peers[slot.at].work.conn, slot) }
+            if move gone is .Some(peer) {
+                let PeerConn { fetch, inbound, .. } = move peer
+                fetch.close(mut db)
+                inbound.close(mut r.intake)
+            }
+        },
+        .Local => {
+            let gone = (try r.locals.swap_remove(slot.at)).ok()
+            if slot.at < r.locals.len() { r.index.insert(r.locals[slot.at].work.conn, slot) }
+            if move gone is .Some(local) {
+                let LocalConn { submission, monitor, .. } = move local
+                submission.close(mut r.intake)
+                monitor.close(mut pool)
+            }
+        },
+    }
+    true
+}
+
+/// The earliest time at which [[Responder.expired]] answers a connection, for the hub's timeout.
+pub fn Responder.deadline(r: Responder) -> Option<u64> {
+    let best: Option<u64> = .None
+    for peer in r.peers {
+        if !peer.work.failed { best = earlier(best, peer.deadline()) }
+    }
+    best
+}
+
+/// Closes, as [[Responder.close]] does, the connections whose peer did not send within its limit,
+/// and returns them: drop them.
+pub fn Responder.expired(mut r: Responder, now_ns: u64, mut db: store.Store, mut pool: mempool.Pool) -> Vec<u64>
+    needs { store.Native }
+{
+    let ids: Vec<u64> = []
+    for peer in r.peers {
+        if !peer.work.failed && peer.deadline() is .Some(at) && at <= now_ns { ids.push(peer.work.conn) }
+    }
+    for conn in ids {
+        let _ = r.close(conn, mut db, mut pool)
+    }
+    ids
+}
+
+priv fn Responder.work(r: Responder, slot: Slot) -> Work {
+    match slot.kind {
+        .Peer => r.peers[slot.at].work,
+        .Local => r.locals[slot.at].work,
+    }
+}
+
+priv fn Responder.put_work(mut r: Responder, slot: Slot, work: Work) {
+    match slot.kind {
+        .Peer => r.peers[slot.at].work = work,
+        .Local => r.locals[slot.at].work = work,
+    }
+}
+
+priv fn Responder.wake(mut r: Responder, slot: Slot, protocol: u16) {
+    let work = r.work(slot)
+    if work.failed { return }
+    work.ready |= 1u16 << protocol
+    if !work.queued {
+        work.queued = true
+        r.queue.push(work.conn)
+    }
+    r.put_work(slot, work)
+}
+
+/// Marks the connection as failed, and returns its error.
+priv fn Responder.refuse(mut r: Responder, slot: Slot, protocol: u16, reason: Reason) -> Error {
+    let work = r.work(slot)
+    work.failed = true
+    work.ready = 0
+    r.put_work(slot, work)
+    Error { conn: work.conn, protocol, reason }
+}
+
+/// Appends one payload of the channel; a channel without output is no longer ready.
+priv fn Responder.produce(
+    mut r: Responder, slot: Slot, protocol: u16, mut db: store.Store, mut pool: mempool.Pool,
+    mut out: cbor.Encoder, now_ns: u64,
+) -> bool needs { store.Native, headers.Native } fails { Error, store.Error, headers.NativeFault } {
+    let result = match slot.kind {
+        .Peer => r.peers[slot.at].drain(
+            protocol, mut r.window, r.intake, r.candidates, mut r.sticky, mut db, pool, mut out, now_ns,
+        )?,
+        .Local => r.locals[slot.at].drain(protocol, mut r.window, mut r.intake, db, mut pool, mut out)?,
+    }
+    let wrote = match result {
+        .Ok(wrote) => wrote,
+        .Err(reason) => fail r.refuse(slot, protocol, reason),
+    }
+    if !wrote {
+        let work = r.work(slot)
+        work.ready &= ~(1u16 << protocol)
+        r.put_work(slot, work)
+    }
+    wrote
+}

@@ -2,7 +2,7 @@
 """External Ogmios as the client of a live, changing chain through Marrow (M5).
 
     clients_flow.py --marrow PATH [--relay marrow|stock] [--ogmios 6.8.0|6.10.0|6.15.0]
-                    [--keep DIR]
+                    [--mode run|serve] [--reference-spend] [--keep DIR]
 
 The private network of tools/forkproof: loopback only, disposable keys on a tmpfs, the pinned
 cardano-node 10.5.3, Conway from genesis at protocol 10 and three stock block producers. The
@@ -28,14 +28,21 @@ Each step is checked against the control:
    transaction that spends the same output as one of them, and the longer branch. After the
    heal both followers roll back to the fork point, the abandoned outputs are gone, held states
    answer as before, and a client whose checkpoint is on the abandoned branch intersects at the
-   fork point. A stock relay takes no transaction of the abandoned branch back into its
-   mempool; that is checked of the node under test, and if it does, the run follows the
-   transaction into the chain so that the later checks still stand on one state.
+   fork point. In run mode the node must leave both abandoned transactions out of its pool.
+   In serve mode only the transaction without a conflicting spend must return and reach a block
+   on the new branch.
 4. The Ogmios processes restart: new followers resume from the old checkpoints.
 5. SIGKILL of both nodes under the running Ogmios: the held sessions end alike, Ogmios
    reconnects by itself, followers resume, and another mint is evaluated, submitted and
    included.
 6. The whole chain from origin, block by block.
+
+With --reference-spend a short targeted path takes the place of steps 2 to 6. One transaction
+locks an output at a script with an inline datum and puts the script into an output of its own.
+A second one spends the locked output and reads the script from that output as a reference input.
+Both Ogmios evaluate each transaction alike and as the stock CLI does, the Ogmios of the node
+under test submits it, both followers give the same block with it, and both Ogmios then hold its
+new outputs and the unchanged output with the script, and not the locked one.
 
 stdout: one JSON report. Exit status: 0 all checks pass, 1 a check fails, 2 inconclusive (the
 stock chain did not take the shape of the partition: run again), 125 the harness fails.
@@ -96,14 +103,19 @@ LEDGER = tuple(f"queryLedgerState/{name}" for name in (
     "treasuryAndReserves", "constitution", "constitutionalCommittee", "governanceProposals"))
 NETWORK = ("queryNetwork/tip", "queryNetwork/blockHeight", "queryNetwork/startTime")
 DUMP = "queryLedgerState/dump"  # its answer is the file that Ogmios writes
+NO_PLUTUS_SPEND = ("Plutus V1 and V3, spending scripts, reference inputs, evaluation with "
+                   "additionalUtxo")
 NOT_COVERED = [
     "Ogmios over HTTP and queryNetwork/genesisConfiguration (tools/clients/check.py has both)",
     "cardano-cli beyond transaction build and query utxo",
     "submission of invalid, conflicting or repeated transactions to the node under test",
     "a rollback deeper than k or across an epoch boundary, a change of era (Conway from genesis)",
-    "Plutus V1 and V3, spending scripts, reference inputs, evaluation with additionalUtxo",
+    NO_PLUTUS_SPEND,
     "the built-in APIs of the node under test",
 ]
+# --reference-spend covers a Plutus V2 spend with an inline datum through a reference script.
+SPEND_LIMIT = ("Plutus V1 and V3, a datum hash, a script or datum in the witness set, a failed "
+               "script, evaluation with additionalUtxo")
 
 
 def point(block):
@@ -320,6 +332,20 @@ class Flow(forkproof.Fork):
         self.addresses, self.expected, self.made = {}, {}, []
         self.proxy_errors, self.saved, self.submitted_again_at = [], [], 0.0
         self.returned = False  # the node under test took an abandoned transaction back
+        self._producing = True
+        if args.reference_spend:
+            self.not_covered = ["--reference-spend: the mint, partition, rollback and restarts "
+                                "of the default run",
+                                *(SPEND_LIMIT if line == NO_PLUTUS_SPEND else line
+                                  for line in self.not_covered)]
+
+    def run_argv(self, binary, name, port, config, topology):
+        if binary != self.marrow_bin or self.args.mode != "serve":
+            return super().run_argv(binary, name, port, config, topology)
+        return [binary, "serve", "--cardano-config", config, "--topology", topology,
+                "--data-dir", self.run / name / "db", "--socket-path", self.socket(name),
+                "--bind-addr", "127.0.0.1", "--port", str(port), "--peer-sharing=false",
+                "--storage-mode", "core"]
 
     def plan(self):
         super().plan()
@@ -353,6 +379,9 @@ class Flow(forkproof.Fork):
         self.prepare_keys()
         self.warm_up()
         self.first_clients()
+        if self.args.reference_spend:
+            self.reference_spend()
+            return
         self.payment()
         self.script_mint()
         self.check_first_state("after two transactions")
@@ -363,6 +392,29 @@ class Flow(forkproof.Fork):
 
     # Network
 
+    def _forge(self, on):
+        """Wait for each producer to read the new credentials. A gap between blocks does
+        not mean that a producer has acted on SIGHUP yet."""
+        if self._producing == on:
+            return
+        logs = [self.nodes[name].log for name in self.producers]
+        pending = {path: path.stat().st_size for path in logs}
+        marker = b"Enabling block forging" if on else b"Disabling block forging"
+        self.forging(self.producers, on)
+
+        def acknowledged():
+            for path, offset in list(pending.items()):
+                with path.open("rb") as stream:
+                    stream.seek(offset)
+                    if marker in stream.read():
+                        del pending[path]
+            return not pending
+
+        if not self.wait(acknowledged, 20):
+            missing = ", ".join(path.parent.name for path in pending)
+            raise forkproof.Inconclusive(f"{missing}: no {marker.decode()} notice")
+        self._producing = on
+
     @contextlib.contextmanager
     def quiet(self):
         """No producer forges while the block runs; yields the tip of the relay, the control
@@ -370,21 +422,21 @@ class Flow(forkproof.Fork):
         nodes = [*self.producers, *RELAYS]
         try:
             for attempt in range(1, 5):
-                self.forging(self.producers, False)
-                still = (self.settle(nodes, quiet=1.0, limit=15)
+                self._forge(False)
+                still = (self.settle(nodes, quiet=1, limit=15)
                          and self.agreed(nodes, limit=5))
                 if still or attempt == 4:
                     break
                 # Two blocks of one height can part the nodes until the next block.
                 self.results.setdefault("quiet_retries", []).append(
                     {name: self.tip(name) for name in nodes})
-                self.forging(self.producers, True)
+                self._forge(True)
                 self.pause(3)
             self.require("the nodes stand at one tip while no producer forges", still,
                          {name: self.tip(name) for name in nodes})
             yield self.chain("control")[-1]
         finally:
-            self.forging(self.producers, True)
+            self._forge(True)
 
     def warm_up(self):
         """Conway from genesis; a node asks a new peer for transactions after about 60 s."""
@@ -601,13 +653,16 @@ class Flow(forkproof.Fork):
         return ["--tx-in-collateral", collateral, "--mint", token, "--mint-script-file",
                 self.script, "--mint-redeemer-value", "1"], token
 
-    def make_tx(self, label, spend, paid, change, keys, extra=()):
+    def make_tx(self, label, spend, paid, change, keys, extra=(), witness=()):
         """A transaction that the stock CLI builds through the relay and through the control
-        (`build` sets the fee and the execution units), signed with `keys`."""
+        (`build` sets the fee and the execution units), signed with `keys`. An entry of `paid`
+        is a --tx-out value, or a tuple of it and its datum or script flags; `witness` follows
+        the input `spend`."""
         stem, net = self.folder / label, ["--testnet-magic", self.args.magic]
-        argv = ["conway", "transaction", "build", "--tx-in", spend,
-                *[a for out in paid for a in ("--tx-out", out)], "--change-address", change,
-                *extra, *net]
+        outs = [arg for out in paid
+                for arg in ("--tx-out", *((out,) if isinstance(out, str) else out))]
+        argv = ["conway", "transaction", "build", "--tx-in", spend, *witness, *outs,
+                "--change-address", change, *extra, *net]
         bodies = {}
         for name in RELAYS:
             self.cli(*argv, "--socket-path", self.socket(name), "--out-file",
@@ -744,12 +799,16 @@ class Flow(forkproof.Fork):
             mempool.close()
         return tx
 
+    def genesis_input(self):
+        """The largest output at the genesis address, as the control's CLI lists it."""
+        funds = json.loads(self.cli(
+            "conway", "query", "utxo", "--address", self.genesis_address, "--output-json",
+            "--testnet-magic", self.args.magic, "--socket-path", self.socket("control")))
+        return max(funds, key=lambda ref: funds[ref]["value"]["lovelace"])
+
     def payment(self):
         def make():
-            funds = json.loads(self.cli(
-                "conway", "query", "utxo", "--address", self.genesis_address, "--output-json",
-                "--testnet-magic", self.args.magic, "--socket-path", self.socket("control")))
-            source = max(funds, key=lambda ref: funds[ref]["value"]["lovelace"])
+            source = self.genesis_input()
             wallet = self.addresses["wallet"]
             return self.make_tx("payment", source,
                                 [f"{wallet}+{500 * ADA}", f"{wallet}+{10 * ADA}"],
@@ -778,6 +837,81 @@ class Flow(forkproof.Fork):
         self.check("after two transactions: both Ogmios show the delegation that the payment "
                    "made", delegations["relay"] == delegations["control"] is not None,
                    delegations)
+
+    # A spend through a reference script (--reference-spend)
+
+    def unspent(self, refs):
+        """{node: {"txid#index": row}} of the outputs of `refs` that the Ogmios of the node
+        under test and of the control list."""
+        found = {}
+        for name in RELAYS:
+            reply = self.endpoints[name].call(
+                "queryLedgerState/utxo",
+                {"outputReferences": [output_reference(ref) for ref in refs]})
+            if "result" not in reply:
+                raise cluster.Failure(f"{name}: no UTxO: {reply.get('error')}")
+            found[name] = {f"{row['transaction']['id']}#{row['index']}": row
+                           for row in reply["result"]}
+        return found
+
+    def reference_spend(self):
+        """Lock an output at the script with an inline datum, put the script into an output of
+        its own, and spend the locked output with that output as a reference input."""
+        wallet, receiver, holder = (self.addresses[n] for n in ("wallet", "receiver", "other"))
+        locker = self.cli("conway", "address", "build", "--payment-script-file", self.script,
+                          "--testnet-magic", self.args.magic).strip()
+        self.addresses["script"] = locker
+        lock = self.transact("lock", lambda: self.make_tx(
+            "lock", self.genesis_input(),
+            [(f"{locker}+{20 * ADA}", "--tx-out-inline-datum-value", "42"),
+             (f"{holder}+{10 * ADA}", "--tx-out-reference-script-file", self.script),
+             f"{wallet}+{10 * ADA}"], self.genesis_address, [self.genesis_key]))
+        locked, script_output, collateral = (f"{lock['id']}#{i}" for i in range(3))
+        held, before = [locked, script_output, collateral], {}
+
+        def spend():
+            before.update(self.unspent(held))  # at the tip at which the CLI builds
+            return self.make_tx(
+                "reference spend", locked, [f"{receiver}+{5 * ADA}"], wallet, [self.wallet_key],
+                ["--tx-in-collateral", collateral],
+                ["--spending-tx-in-reference", script_output, "--spending-plutus-script-v2",
+                 "--spending-reference-tx-in-inline-datum-present",
+                 "--spending-reference-tx-in-redeemer-value", "1"])
+        tx = self.transact("reference spend", spend)
+        self.check("reference spend: the transaction runs one Plutus script",
+                   len(tx["units"]) == 1, tx["units"])
+        row = before["control"].get(script_output, {})
+        self.check("reference spend: before it, both Ogmios hold the locked output with its "
+                   "datum and the script in its output", before["relay"] == before["control"]
+                   and set(before["control"]) == set(held)
+                   and before["control"][locked].get("datum") == "182a"  # CBOR 42
+                   and row.get("script", {}).get("language") == "plutus:v2"
+                   and row["script"].get("cbor") == SCRIPT[2:], before)
+        placed = {name: next(t for block in self.followers[name].blocks() or ()
+                             for t in block["transactions"] if t["id"] == tx["id"])
+                  for name in RELAYS}
+        self.check("reference spend: both followers give it with the locked output as its "
+                   "input, the script output as a reference input and no script of its own",
+                   all(t["inputs"] == [output_reference(locked)]
+                       and t.get("references") == [output_reference(script_output)]
+                       and not t.get("scripts") for t in placed.values()),
+                   {name: {key: t.get(key) for key in ("inputs", "references", "scripts")}
+                    for name, t in placed.items()})
+        made = [f"{tx['id']}#0", f"{tx['id']}#1"]
+        self.expected = {"script": set(), "other": {script_output},
+                         "receiver": {made[0]}, "wallet": {collateral, made[1]}}
+        with self.quiet() as tip:
+            self.checkpoint("after the reference spend", tip)
+            after = self.unspent([*held, *made])
+        self.check("reference spend: after it, both Ogmios hold its new outputs, the script "
+                   "output and the collateral unchanged, and not the locked output",
+                   after["relay"] == after["control"]
+                   and set(after["control"]) == {script_output, collateral, *made}
+                   and all(after["control"][ref] == before["control"][ref]
+                           for ref in (script_output, collateral)), after)
+        self.results["reference_spend"] = {
+            "locked": locked, "reference_input": script_output, "collateral": collateral,
+            "before": before["control"], "after": after["control"]}
 
     # The partition
 
@@ -822,7 +956,7 @@ class Flow(forkproof.Fork):
                        sorted(listed))
             # No producer forges from here until the mempools are read: nothing can put a
             # returned transaction into a block yet.
-            self.forging(self.producers, False)
+            self._forge(False)
             self.heal_partition(far, fork_point, marks)
             self.expected = {"wallet": {f"{self.paid}#1", f"{self.minted}#1", f"{far['id']}#1"},
                              "receiver": {f"{self.minted}#0"}, "other": {f"{far['id']}#0"}}
@@ -837,8 +971,7 @@ class Flow(forkproof.Fork):
             mempool.close()
 
     def check_returned(self, unopposed):
-        """A stock relay takes no transaction of an abandoned branch back; whether the node
-        under test did."""
+        """Only serve mode reconsiders transactions of abandoned blocks."""
         found = {}
         for name in RELAYS:
             client = Mempool(self.endpoints[name])
@@ -846,8 +979,9 @@ class Flow(forkproof.Fork):
                 "hasTransaction", {"id": unopposed["id"]})}
             client.close()
         self.results["rollback"]["mempools_after"] = found
-        self.check("rollback: the node under test takes no transaction of the abandoned branch "
-                   "back into its mempool", found["relay"] == {"pending": 0, "has": False}, found)
+        restore = self.args.mode == "serve"
+        self.check(f"rollback: the {self.args.mode} mempool follows its rollback policy",
+                   found["relay"] == {"pending": int(restore), "has": restore}, found)
         return found["relay"]["has"]
 
     def follow_returned(self, unopposed):
@@ -1164,12 +1298,14 @@ def inside(args, run):
         name="clients-flow", producers=3, relay=args.relay, marrow=args.marrow,
         scenario="clients-flow", k=args.k, f=args.f, epoch=args.epoch,
         conway_epoch=0, magic=args.magic, delay=args.delay, order="minority", depth="k",
-        keep=args.keep, tx=False, ogmios=args.ogmios)
+        keep=args.keep, tx=False, ogmios=args.ogmios, reference_spend=args.reference_spend,
+        mode=args.mode)
     executable = ogmios.binary(cache(), args.ogmios, False)
     kind = FLOWS[args.ogmios]
     flow = kind(network, run, *kind.stock_inputs(run), executable)
     header = {
-        "relay": args.relay, "ogmios": args.ogmios,
+        "relay": args.relay, "mode": args.mode, "ogmios": args.ogmios,
+        "reference_spend": args.reference_spend,
         "ogmios_release_sha256": ogmios.RELEASES[args.ogmios][1],
         "ogmios_sha256": reference.sha256(executable),
         "node": f"cardano-node {kind.node_release}", "protocol_version": "10.0",
@@ -1218,8 +1354,12 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--relay", choices=("marrow", "stock"), default="marrow")
+    parser.add_argument("--mode", choices=("run", "serve"), default="run")
     parser.add_argument("--marrow", type=Path, help="marrow binary or release prefix")
     parser.add_argument("--ogmios", choices=tuple(FLOWS), default="6.8.0")
+    parser.add_argument("--reference-spend", action="store_true",
+                        help="only a Plutus V2 spend with an inline datum through a reference "
+                        "script, in place of the mint, partition and restarts")
     parser.add_argument("--k", type=int, default=10, help="security parameter")
     parser.add_argument("--f", type=float, default=0.5, help="active slots coefficient")
     parser.add_argument("--epoch", type=int, default=200, help="epoch length in slots")
@@ -1230,6 +1370,8 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.relay == "marrow" and not args.marrow:
         parser.error("--relay marrow needs --marrow")
+    if args.relay == "stock" and args.mode != "run":
+        parser.error("--relay stock needs --mode run")
     if args.magic in cluster.PUBLIC_MAGICS:
         parser.error("use a private network magic")
     args.marrow = args.marrow and args.marrow.resolve()

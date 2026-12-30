@@ -1,0 +1,179 @@
+namespace ledgerindex
+
+// testdata/prime-testnet-prefix.blocks: the first four stored blocks of the Prime public testnet,
+// as cardano-node wrote them (ImmutableDB chunk 00000). Its chain starts in Babbage. Each test
+// starts its ledger from the genesis files of the prime-testnet profile (`make fetch`).
+
+priv fn prefix() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("pkg/ledgerindex/testdata/prime-testnet-prefix.blocks")?
+    let d = cbor.Decoder.standard(data)?
+    let chain: Vec<Vec<u8>> = []
+    while d.at() < data.len() {
+        let start = d.at()
+        d.skip(data)?
+        chain.push(data[start..d.at()].to_vec())
+    }
+    chain
+}
+
+priv fn prime() -> ledger.State
+    needs { std.sys.Fs, std.sys.Env, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, headers.NativeFault } {
+    let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let launch = genesis.load(manifest, "$cache/profiles/prime-testnet/configuration.yaml", .Some("prime-testnet"))?
+    ledger.start(launch, manifest.profiles[launch.profile], [9; 16])?
+}
+
+priv fn identity() -> store.Identity {
+    let digest: [u8; 32] = [0x1D; 32]
+    store.Identity { network: "ledgerindex/prime-testnet", magic: 3311, genesis: [digest], rollback_window: 8 }
+}
+
+priv fn stored(raw: [u8], change: ledger.Change, move changes: Vec<store.Write>) -> store.Block {
+    let header = change.block.header
+    store.Block {
+        slot: header.slot, number: header.number, hash: change.hash, parent: header.previous ?? [0; 32],
+        bytes: raw.to_vec(), writes: changes,
+    }
+}
+
+// The typed queries, GetUTxOWhole among them, for one output of the genesis and its address.
+priv fn requests(input: transaction.Input, at: [u8], credentials: [acquire.Credential], any: [u8], whole: [u8])
+    -> Vec<acquire.LedgerRequest> from { at, any, whole } {
+    let era: localquery.Era = .Babbage
+    let inputs: Vec<acquire.TxIn> = [acquire.TxIn { id: input.id, index: input.index }]
+    let addresses: Vec<[u8]> = [at]
+    let set: Vec<acquire.Credential> = []
+    for credential in credentials { set.push(credential) }
+    let other: Vec<acquire.Credential> = set.clone()
+    [
+        acquire.LedgerRequest { era, query: .EpochNo, raw: any },
+        acquire.LedgerRequest { era, query: .ProtocolParameters, raw: any },
+        acquire.LedgerRequest { era, query: .AccountState, raw: any },
+        acquire.LedgerRequest { era, query: .UtxoByTxIn { inputs }, raw: any },
+        acquire.LedgerRequest { era, query: .UtxoByAddress { addresses }, raw: any },
+        acquire.LedgerRequest { era, query: .DelegationsAndRewards { credentials: set }, raw: any },
+        acquire.LedgerRequest { era, query: .StakeDeposits { credentials: other }, raw: any },
+        acquire.LedgerRequest { era, query: .Other, raw: whole },
+    ]
+}
+
+priv fn direct(state: ledger.State, asked: [acquire.LedgerRequest]) -> Vec<Vec<u8>> fails { localquery.Error, Error } {
+    let version = localquery.Version.new(20)?
+    let out: Vec<Vec<u8>> = []
+    for request in asked {
+        let result = cbor.Encoder.new()
+        answer_state(state, request, version, mut result)?
+        out.push(result.finish())
+    }
+    out
+}
+
+priv fn pinned(mut db: store.Store, height: u64, asked: [acquire.LedgerRequest]) -> Vec<Vec<u8>>
+    needs { store.Native } fails { localquery.Error, store.Error, Error } {
+    let pin = db.pin(height)?
+    let answers = read(db, pin, asked)?
+    db.unpin(move pin)
+    answers?
+}
+
+priv fn read(db: store.Store, pin: store.Pin, asked: [acquire.LedgerRequest]) -> Result<Vec<Vec<u8>>, Error>
+    needs { store.Native } fails { localquery.Error } {
+    let version = localquery.Version.new(20)?
+    let out: Vec<Vec<u8>> = []
+    for request in asked {
+        let result = cbor.Encoder.new()
+        let done: Result<(), Error> = try answer(db, pin, request, version, mut result)
+        if done is .Err(error) { return .Err(error) }
+        out.push(result.finish())
+    }
+    .Ok(out)
+}
+
+test "the index of a real branch answers as the ledger did at each height" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let chain = prefix()?
+        let state = prime()?
+        let first: Option<(transaction.Input, Vec<u8>)> = .None
+        state.coins.ordered().for_each { input, cell =>
+            if first is .None { first = .Some((input, cell.output()?.address.to_vec())) }
+        }
+        let .Some((input, at)) = move first else { fail Error.Ledger { reason: "an empty genesis" } }
+        let credentials: Vec<acquire.Credential> = []
+        for credential in state.stake.credentials() {
+            if credentials.len() == 3 { break }
+            match credential {
+                .Script(hash) => credentials.push(acquire.Credential { script: true, hash }),
+                .Key(hash) => credentials.push(acquire.Credential { script: false, hash }),
+            }
+        }
+        // Only GetUTxOWhole reads its bytes.
+        let any: Vec<u8> = [0x81, 0x01]
+        let whole: Vec<u8> = [0x81, 0x07]
+        let asked = requests(input, at.view_of(), credentials.view_of(), any.view_of(), whole.view_of())
+
+        let dir = std.test.TempDir.with_prefix("ledgerindex")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+
+        // The origin answers from the ledger itself, and its index is empty.
+        verify(db, state)?
+        let origin_answers: Vec<Vec<u8>> = []
+        for request in asked {
+            let out = cbor.Encoder.new()
+            answer_genesis(state, request, localquery.Version.new(20)?, mut out)?
+            origin_answers.push(out.finish())
+        }
+        assert origin_answers == direct(state, asked.view_of())?
+
+        let expected: Vec<Vec<Vec<u8>>> = []
+        let changes = std.VecDeque.new<ledger.Change>()
+        for raw in chain {
+            let change = state.apply(raw.view_of())?
+            let block = stored(raw.view_of(), change, writes(state, change)?)
+            let tip = db.tip().point
+            let _ = db.commit(tip, tip, [block])?
+            verify(db, state)?
+            expected.push(direct(state, asked.view_of())?)
+            changes.push_back(move change)
+        }
+        assert db.height() == 4
+        for height in 1..=4 {
+            assert pinned(mut db, height, asked.view_of())? == expected[height - 1]
+        }
+
+        // Undo the last two blocks: a pin taken before keeps its answers, the rest follow.
+        let held = db.pin(4)?
+        let .Some(last) = changes.pop_back() else { return }
+        state.revert(move last)?
+        let .Some(before) = changes.pop_back() else { return }
+        state.revert(move before)?
+        let _ = db.commit(db.tip().point, db.point_at(2)? ?? .Origin, [])?
+        let kept = read(db, held, asked.view_of())?
+        db.unpin(move held)
+        assert kept is .Ok(answers) && answers == expected[3]
+        verify(db, state)?
+        assert pinned(mut db, 2, asked.view_of())? == expected[1]
+    }
+}
+
+test "verify refuses a record that differs from the ledger" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let chain = prefix()?
+        let state = prime()?
+        let dir = std.test.TempDir.with_prefix("ledgerindex")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let change = state.apply(chain[0].view_of())?
+        let changed = writes(state, change)?
+        let extra: Vec<u8> = [0x75]
+        for _ in 0..34u64 { extra.push(0) }
+        changed.push(.Put { key: extra, value: [6, 0x82, 0x00, 0x00] })
+        let _ = db.commit(.Origin, .Origin, [stored(chain[0].view_of(), change, changed)])?
+        let refused: Result<(), Error> = try verify(db, state)
+        assert refused is .Err(.Corrupt { .. })
+    }
+}

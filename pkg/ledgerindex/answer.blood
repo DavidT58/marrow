@@ -1,0 +1,226 @@
+// One ledger query result at a pinned height, or at the origin, for `acquire.Server.answer`.
+namespace ledgerindex
+
+// Entries that one scan of the store reads.
+priv const PAGE: u64 = 512
+
+/// Writes the result of `request` at the height that `pin` holds, in the form of its era and of
+/// the local version `version`: one item. On a failure `out` gets nothing. Height 0 has no
+/// records: use [[answer_genesis]] there.
+pub fn answer(
+    db: store.Store, pin: store.Pin, request: acquire.LedgerRequest, version: localquery.Version, mut out: cbor.Encoder,
+) needs { store.Native } fails { Error } {
+    let meta = required(db, pin, [META])?
+    if meta.len() != 2 || meta[0] != FORMAT { fail .Corrupt { reason: "unknown index format" } }
+    if meta[1].to_u64() != request.era.index() { fail .Corrupt { reason: "the index holds another era" } }
+    if request.era == .Byron { fail .Unsupported }
+    let result = cbor.Encoder.new()
+    match request.query {
+        .EpochNo => result.raw(required(db, pin, [EPOCH])?.view_of()),
+        .AccountState => result.raw(required(db, pin, [POTS])?.view_of()),
+        .ProtocolParameters => {
+            let dialect: u8 = if version.number() >= LEDGER_FORM { 1 } else { 0 }
+            result.raw(required(db, pin, [PARAMETERS, dialect])?.view_of())
+        },
+        .UtxoByTxIn { inputs } => {
+            let found = utxos(request.era)?
+            for txin in inputs {
+                let input = transaction.Input { id: txin.id, index: txin.index }
+                if get(db, pin, output_key(input))? is .Some(value) { add_output(mut found, input, value)? }
+            }
+            found.finish(mut result)
+        },
+        .UtxoByAddress { addresses } => {
+            let wanted = try { localanswers.Addresses.new(request.era, addresses.view_of())? } catch {
+                localanswers.Error.Era | localanswers.Error.Parameters | localanswers.Error.TooLarge =>
+                    fail .Ledger { reason: "no addresses in the queried era" },
+                _ => fail .Query { reason: "an address that the era does not read" },
+            }
+            let found = utxos(request.era)?
+            if !wanted.is_empty() { scan_outputs(db, pin, .Some(wanted), mut found)? }
+            found.finish(mut result)
+        },
+        .DelegationsAndRewards { credentials } => {
+            localanswers.write_delegations(accounts(db, pin, credentials)?, mut result)
+        },
+        .StakeDeposits { credentials } => localanswers.write_deposits(accounts(db, pin, credentials)?, mut result),
+        .Other => {
+            if !whole_utxo(request.raw) { fail .Unsupported }
+            let found = utxos(request.era)?
+            scan_outputs(db, pin, .None, mut found)?
+            found.finish(mut result)
+        },
+    }
+    out.raw(result.view_of())
+}
+
+/// Writes the result of `request` at the origin, from `state`, a ledger that has applied no block.
+/// The store has no records there.
+pub fn answer_genesis(
+    state: ledger.State, request: acquire.LedgerRequest, version: localquery.Version, mut out: cbor.Encoder,
+) fails { Error } {
+    if state.height != 0 { fail .Ledger { reason: "the ledger is not at the origin" } }
+    answer_state(state, request, version, mut out)?
+}
+
+// The same result from the ledger state itself: the origin, and the tests of the index.
+priv fn answer_state(
+    state: ledger.State, request: acquire.LedgerRequest, version: localquery.Version, mut out: cbor.Encoder,
+) fails { Error } {
+    if state.time.current_era() != request.era.index() { fail .Ledger { reason: "the ledger is in another era" } }
+    if request.era == .Byron { fail .Unsupported }
+    let result = cbor.Encoder.new()
+    match request.query {
+        .EpochNo => localanswers.epoch_no(state.account.epoch(), mut result),
+        .AccountState => {
+            let pots = state.account.pots()
+            localanswers.account_state(pots.treasury, pots.reserves, mut result)
+        },
+        .ProtocolParameters => parameters(state, version.number(), mut result)?,
+        .UtxoByTxIn { .. } | .UtxoByAddress { .. } => state_utxo(state, request, mut result)?,
+        .DelegationsAndRewards { credentials } => {
+            localanswers.delegations_and_rewards(state.stake, credentials.view_of(), mut result)
+        },
+        .StakeDeposits { credentials } => localanswers.stake_deposits(state.stake, credentials.view_of(), mut result),
+        .Other => {
+            if !whole_utxo(request.raw) { fail .Unsupported }
+            state_utxo(state, request, mut result)?
+        },
+    }
+    out.raw(result.view_of())
+}
+
+// A UTxO query on the ledger's own set; an other query is GetUTxOWhole.
+priv fn state_utxo(state: ledger.State, request: acquire.LedgerRequest, mut out: cbor.Encoder) fails { Error } {
+    let limits = localanswers.Limits {}
+    let by_address = request.query is .UtxoByAddress { .. }
+    try {
+        match request.query {
+            .UtxoByTxIn { inputs } => {
+                localanswers.utxo_by_inputs(state.coins, request.era, inputs.view_of(), limits, mut out)?
+            },
+            .UtxoByAddress { addresses } => {
+                localanswers.utxo_by_addresses(state.coins, request.era, addresses.view_of(), limits, mut out)?
+            },
+            _ => localanswers.utxo_whole(state.coins, request.era, limits, mut out)?,
+        }
+    } catch {
+        localanswers.Error.TooLarge => fail .TooLarge,
+        // The ledger checked its outputs: a bad address is the query's.
+        _ => if by_address {
+            fail .Query { reason: "an address that the era does not read" }
+        } else {
+            fail .Ledger { reason: "cannot write the outputs" }
+        },
+    }
+}
+
+// `[7]`, `GetUTxOWhole`.
+priv fn whole_utxo(raw: [u8]) -> bool {
+    try {
+        let d = cbor.Decoder.standard(raw)?
+        let length = d.array(raw)?
+        if length is .Some(n) && n != 1 { return false }
+        if d.u64(raw)? != 7 { return false }
+        if length is .None { d.break_code(raw)? }
+        d.expect_end()?
+        true
+    } catch {
+        cbor.Error { .. } => false,
+    }
+}
+
+priv fn utxos(era: localquery.Era) -> localanswers.Utxos fails { Error } {
+    try { localanswers.Utxos.new(era, localanswers.Limits {})? } catch {
+        _ => fail .Ledger { reason: "no outputs in the queried era" },
+    }
+}
+
+// Adds the output record `value` of `input` to `answer`.
+priv fn add_output(mut found: localanswers.Utxos, input: transaction.Input, value: Vec<u8>) fails { Error } {
+    if value.len() < 2 { fail .Corrupt { reason: "a short output record" } }
+    try { found.add(input, value[0], value[1..value.len()])? } catch {
+        localanswers.Error.TooLarge => fail .TooLarge,
+        _ => fail .Corrupt { reason: "a stored output does not decode" },
+    }
+}
+
+// The stored outputs at the pinned height, in input order, those at `wanted` when given.
+priv fn scan_outputs(
+    db: store.Store, pin: store.Pin, wanted: Option<localanswers.Addresses>, mut found: localanswers.Utxos,
+) needs { store.Native } fails { Error } {
+    let from: Vec<u8> = [OUTPUT]
+    loop {
+        let page = try { pin.scan(db, from.view_of(), PAGE)? } catch { e => fail .Store { error: e } }
+        for entry in page {
+            if entry.key.is_empty() || entry.key[0] != OUTPUT { return }
+            let input = output_input(entry.key.view_of())?
+            if wanted is .Some(addresses) {
+                if entry.value.len() < 2 { fail .Corrupt { reason: "a short output record" } }
+                let kept = try { addresses.matches(entry.value[0], entry.value[1..entry.value.len()])? } catch {
+                    _ => fail .Corrupt { reason: "a stored output does not decode" },
+                }
+                if !kept { continue }
+            }
+            add_output(mut found, input, entry.value)?
+        }
+        if page.len() < PAGE { return }
+        from = page[page.len() - 1].key.clone()
+        from.push(0)
+    }
+}
+
+priv fn output_input(key: [u8]) -> transaction.Input fails { Error } {
+    if key.len() != 35 { fail .Corrupt { reason: "a bad output key" } }
+    let id: [u8; 32] = [0; 32]
+    for i in 0..32u64 { id[i] = key[i + 1] }
+    transaction.Input { id, index: (key[33].to_u16() << 8) | key[34].to_u16() }
+}
+
+// The accounts of the registered credentials of the set, in its order.
+priv fn accounts(db: store.Store, pin: store.Pin, credentials: Vec<acquire.Credential>) -> Vec<localanswers.Registered>
+    needs { store.Native } fails { Error } {
+    let found: Vec<localanswers.Registered> = []
+    for credential in credentials {
+        let key: address.Credential = if credential.script {
+            .Script(credential.hash)
+        } else {
+            .Key(credential.hash)
+        }
+        if get(db, pin, account_key(key))? is .Some(value) { found.push(read_account(credential, value.view_of())?) }
+    }
+    found
+}
+
+priv fn read_account(credential: acquire.Credential, value: [u8]) -> localanswers.Registered fails { Error } {
+    try {
+        let d = cbor.Decoder.standard(value)?
+        if d.array(value)? != .Some(3) { fail .Corrupt { reason: "a bad account record" } }
+        let balance = d.u64(value)?
+        let deposit = d.u64(value)?
+        let pool: Option<[u8; 28]> = if d.peek_kind(value)? is .Null {
+            d.null(value)?
+            .None
+        } else {
+            let bytes = d.bytes_slice(value)?
+            if bytes.len() != 28 { fail .Corrupt { reason: "a bad account record" } }
+            let hash: [u8; 28] = [0; 28]
+            for i in 0..28u64 { hash[i] = bytes[i] }
+            .Some(hash)
+        }
+        d.expect_end()?
+        localanswers.Registered { credential, pool, balance, deposit }
+    } catch {
+        cbor.Error { .. } => fail .Corrupt { reason: "a bad account record" },
+        e => fail e,
+    }
+}
+
+priv fn get(db: store.Store, pin: store.Pin, key: Vec<u8>) -> Option<Vec<u8>> needs { store.Native } fails { Error } {
+    try { pin.get(db, key.view_of())? } catch { e => fail .Store { error: e } }
+}
+
+priv fn required(db: store.Store, pin: store.Pin, key: Vec<u8>) -> Vec<u8> needs { store.Native } fails { Error } {
+    let .Some(value) = get(db, pin, key)? else { fail .Corrupt { reason: "a record is missing at the pinned height" } }
+    value
+}

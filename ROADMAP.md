@@ -116,9 +116,13 @@ The [external client test](tools/cluster/clients_flow.py) uses Ogmios 6.8.0 and 
 
 The [fork comparison](tools/forkproof/forkproof.py) uses a stock relay as a control. It checks payments, stake registrations, deposits and governance records on competing branches. It also checks which state the client sees during a switch, after a forced stop and at later epoch boundaries. The private chain uses a short rollback window. A pass there does not prove full-size fork behavior.
 
+The [enactment test](tools/cluster/enact_rollback.py) crosses an epoch boundary on each side of a fork. The branches disagree on a treasury withdrawal, deposit refunds and committee votes. All 33 relay checks and 58 stock expectations passed. A held query kept its point, three chain readers saw the rollback and the winning state survived a forced restart without a peer.
+
 The [long fork test](tools/cluster/contested.py) used two independent branches with a rollback limit of 2,160 blocks. Both relays moved from that limit on the sparse branch to the same tip 5,401 blocks past the fork on the dense branch. Marrow took 3.44 s. The stock node missed the 30 s deadline. A separate observation recorded its switch at 47.99 s. The stock timing check remains a failure. One trial does not establish a speed ratio.
 
 The [Byron check](tests/byron.py) sent four original historical payments through two Marrow relays to a stock node in the isolated lab. The [pool check](tools/txexercise/run.py) uses a separate private network. The Dingo limit counts the submitted bytes and the outputs that the pool retains. The monitor reports the ledger measure. A payment can fit the second limit and wait at the first.
+
+The [watermark checks](tools/txexercise/watermarks.py) cover eviction of an oldest payment, removal of its dependent, immediate refusal above the rejection threshold and reuse of the same session. Separate full-pool runs passed 33 checks in Babbage and 33 in Conway with the `serve` rollback policy. The `run` check passed 33 in Babbage.
 
 The [restart checks](tests/relay_restart.py) cover interrupted writes, restart from a partial log, client reads across stops and signals during recovery. They model loss of data without a completed sync. They do not simulate a disk that fails to preserve a completed sync.
 

@@ -42,6 +42,8 @@ The second example uses the Vector testnet profile. `serve` uses Dingo launch se
 
 The launch mode also selects the rollback policy. `run` checks pending transactions again. It does not submit the contents of removed blocks. `serve` first checks the pending list. It then tries transactions from removed blocks in their original order. A local acceptance is not a confirmation.
 
+In `serve` mode, `plugins.mempool.config.evictionWatermark` and `rejectionWatermark` are fractions of the retained byte limit. Above the eviction threshold, the relay removes the oldest transactions and any invalid dependents. Above an explicit rejection threshold, it refuses a new submission immediately. With no rejection threshold, a full pool waits for space.
+
 In `serve` mode, `localStateQueryViewMaxLifetime` limits each database view. The default is five minutes. A later query can reopen the same block only while it is available. The node never substitutes its current tip. At origin or after the block leaves the acquisition window, use an explicit reacquisition instead.
 
 Marrow saves local checkpoints after it validates and commits blocks. On restart it checks the original block bytes and points against the last immutable checkpoint, then replays the rest. Without a checkpoint it starts from genesis. Use `run --validate-db` for a full replay. Do not import a checkpoint from another node.

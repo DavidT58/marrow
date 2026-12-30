@@ -408,6 +408,7 @@ def demote_and_promote(lab, args, process, info, chain, root, topology, target):
     root.held = []
     due_replies = root.sessions.due
     lab.pump(lambda: due_replies[BLOCK_FETCH], 'BlockFetch range of the target without its reply', process)
+    drains = root.sessions.drains
     local_root(topology, name, True, hot=0)
     process.send_signal(signal.SIGHUP)
     lab.quiet(HOLD, process)
@@ -417,7 +418,9 @@ def demote_and_promote(lab, args, process, info, chain, root, topology, target):
     intersects, inits = root.requests[CHAIN_SYNC, 4], root.requests[TX_SUBMISSION, 6]
     root.release()
     started = time.monotonic()
-    lab.pump(lambda: root.sessions.ended == set(DONE), 'MsgDone of ChainSync, BlockFetch and TxSubmission2', process)
+    lab.pump(lambda: root.sessions.drains > drains, 'MsgDone of ChainSync, BlockFetch and TxSubmission2', process)
+    if args.mode != 'serve':
+        assert root.sessions.ended == set(DONE), f'{target} made the root hot during demotion'
     drained = time.monotonic() - started
 
     hot = lambda: [root.requests[key] for key in sorted(root.requests) if key[0] in DONE]

@@ -138,6 +138,9 @@ class Sessions:
         self.due = collections.Counter()  # mini-protocol: requests of the target without their reply
         self.blocking = False  # a blocking MsgRequestTxIds without its reply
         self.ended = set()  # the hot mini-protocols that the target ended
+        # One socket read can contain the last MsgDone and the next MsgInit.
+        # Record the transition before a new request clears `ended`.
+        self.drains = 0
         self.stream = Stream('the replies to the target', None)
 
     def request(self, protocol, tag):
@@ -151,6 +154,10 @@ class Sessions:
             assert self.blocking if protocol == TX_SUBMISSION else not self.due[protocol], \
                 f'{self.name}: the target ended {label} with {self.due[protocol]} replies due'
             self.ended.add(protocol)
+            if protocol == TX_SUBMISSION:
+                self.blocking = False
+            if self.ended.issuperset(DONE):
+                self.drains += 1
         elif protocol != TX_SUBMISSION:
             self.due[protocol] += 1
         elif tag in (1, 3):
@@ -357,14 +364,15 @@ def demote(lab, process, topology, roots, ended, done_timeout, warm=1):
     due = lab.sessions.due
     lab.pump(lambda: lab.headers >= HEADERS and due[CHAIN_SYNC] and due[BLOCK_FETCH],
              'forward ChainSync and BlockFetch requests without their replies', process)
+    drains = lab.sessions.drains
     set_valency(topology, roots, 0, warm)
     process.send_signal(signal.SIGHUP)
     lab.quiet(HOLD, process)
     waiting, sent = collections.Counter(due), collections.Counter(lab.requests)
     lab.release()
     started = time.monotonic()
-    lab.pump(lambda: lab.sessions.ended >= ended, f'MsgDone of {", ".join(NAMES[p] for p in sorted(ended))}',
-             process, done_timeout)
+    lab.pump(lambda: lab.sessions.drains > drains and (warm or lab.sessions.ended >= ended),
+             f'MsgDone of {", ".join(NAMES[p] for p in sorted(ended))}', process, done_timeout)
     return waiting, sent, time.monotonic() - started
 
 
@@ -386,6 +394,7 @@ def demote_and_promote(lab, process, topology, roots, done_timeout, stays_warm):
             lab.ask(PEER_SHARING, [0, 8])
             assert (message := lab.reply(PEER_SHARING, process))[0] == 1, message
     if stays_warm:
+        assert lab.sessions.ended.issuperset(DONE), 'the target made the root hot during demotion'
         lab.quiet(QUIET, process)
         assert hot() == before, 'the target started a hot protocol of the demoted peer again'
         assert len(lab.answered) > pings, 'the target stopped its KeepAlive to the demoted peer'

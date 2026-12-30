@@ -1075,8 +1075,8 @@ def scenario_name(depth, order, span, kill):
     return f"{depth}-{order}-{span}" + ("-switchkill" if kill == "switch" else "")
 
 
-def inside(args, run):
-    """One scenario in the private namespaces."""
+def inside(args, run, kind=Fork):
+    """One scenario in the private namespaces, run by `kind`: Fork or an extension of it."""
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.mount(b"tmpfs", os.fsencode(run), b"tmpfs", 0, b"mode=700,size=4g"):
@@ -1090,7 +1090,7 @@ def inside(args, run):
         magic=args.magic,
         delay=args.delay, depth=args.depth, order=args.order, span=args.span, kill=args.kill,
         tx=False, keep=args.keep)
-    proof = Fork(network, run, *cluster.pinned_inputs())
+    proof = kind(network, run, *cluster.pinned_inputs())
     header = {"scenario": name, "k": args.k, "depth": proof.depth, "f": args.f,
               "epoch_slots": args.epoch, "conway_epoch": args.conway_epoch, "magic": args.magic,
               "node": f"cardano-node {cluster.NODE_RELEASE}", "isolation": isolation()}

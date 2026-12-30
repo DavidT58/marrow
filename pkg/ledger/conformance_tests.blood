@@ -107,15 +107,21 @@ priv struct CorpusSeat { cold: str, status: Option<str>, valid_until: Option<u64
 priv struct CorpusProposal { tx: str, index: u16, kind: str, valid_until: u64 }
 
 @derive(std.Json)
+priv struct CorpusId { tx: str, index: u16 }
+
+@derive(std.Json)
 priv struct CorpusCase {
     id: str
     params: u64
     slot: u64
+    // The input, then the output in hex parts.
     utxo: Vec<Vec<str>>
     pools: Vec<str>
     accounts: Vec<CorpusAccount>
     dreps: Vec<CorpusDrep>
     committee: Vec<CorpusSeat>
+    // The enacted roots of parameter changes, hard forks, the committee and the constitution.
+    roots: Vec<Option<CorpusId>>
     proposals: Vec<CorpusProposal>
     treasury: u64
     reserves: u64
@@ -209,7 +215,7 @@ priv fn corpus_update_params(p: CorpusParams) -> updates.Params {
     }
 }
 
-priv fn corpus_conway(p: CorpusParams, lifetime: u32, move members: Vec<parameters.CommitteeMember>,
+priv fn corpus_conway(p: CorpusParams, move members: Vec<parameters.CommitteeMember>,
     guardrail: Option<[u8; 28]>) -> parameters.Conway {
     let pool = p.stake_pool_voting_thresholds
     let drep = p.delegate_representative_voting_thresholds
@@ -235,7 +241,7 @@ priv fn corpus_conway(p: CorpusParams, lifetime: u32, move members: Vec<paramete
         },
         committee_min_size: p.constitutional_committee_min_size,
         committee_max_term_length: p.constitutional_committee_max_term_length,
-        gov_action_lifetime: lifetime,
+        gov_action_lifetime: p.governance_action_lifetime,
         gov_action_deposit: p.governance_action_deposit,
         drep_deposit: p.delegate_representative_deposit,
         drep_activity: p.delegate_representative_max_idle_time,
@@ -258,12 +264,24 @@ priv fn corpus_env(c: CorpusCase, p: CorpusParams, key_deposit: u64) -> staking.
     }
 }
 
+// An output in hex parts; "01*204800" repeats a byte.
+priv fn corpus_output(parts: [str]) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let out: Vec<u8> = []
+    for part in parts {
+        let pieces = part.split("*")
+        let unit = corpus_bytes(pieces[0])?
+        let times = if pieces.len() == 2 { std.num.parse_u64(pieces[1])? } else { 1 }
+        for _ in 0..times { out.push_bytes(unit.view_of()) }
+    }
+    out
+}
+
 // The UTxO set, through the loader of this node's own checkpoint. Some corpus sets hold more than
 // the maximum supply of preprod, so the set takes any bound.
 priv fn corpus_outputs(mut s: State, c: CorpusCase)
-    fails { std.Malformed, checkpoint.Error, cbor.Error, address.Error, staking.Error } {
+    fails { std.Malformed, std.Overflow, checkpoint.Error, cbor.Error, address.Error, staking.Error } {
     let entries: Vec<(transaction.Input, Vec<u8>)> = []
-    for row in c.utxo { entries.push((corpus_input(row[0])?, corpus_bytes(row[1])?)) }
+    for row in c.utxo { entries.push((corpus_input(row[0])?, corpus_output(row[1..])?)) }
     entries.sort_by { a, b => a.0.cmp(b.0) }
     let total: u64 = 0
     for i in 0..entries.len() { total += outputs.parse(blocks.CONWAY, entries[i].1.view_of())?.value.coin }
@@ -356,131 +374,202 @@ priv fn corpus_delegation(mut s: State, c: CorpusCase, p: CorpusParams)
     for _ in 0..c.dormant { s.voters.boundary(true, colds, mut changed) }
 }
 
-priv fn corpus_action(kind: str, version: updates.Version, account: address.RewardAddress,
-    policy: Option<[u8; 28]>) -> (governance.Action, updates.Version) {
-    let current = version
-    if kind == "Information" || kind == "Orphan" { return (.Info, current) }
-    if kind == "ProtocolParameters" {
-        let update = governance.ParamUpdate { key_deposit: .Some(2_000_000) }
-        return (.ParameterChange { previous: .None, update, policy }, current)
+// [0, key hash] or [1, script hash].
+priv fn corpus_put_credential(mut e: cbor.Encoder, credential: address.Credential) {
+    e.array(2)
+    match credential {
+        .Key { hash } => {
+            e.u64(0)
+            e.bytes(hash)
+        },
+        .Script { hash } => {
+            e.u64(1)
+            e.bytes(hash)
+        },
     }
-    if kind == "ProtocolParameters(security-group)" {
-        let update = governance.ParamUpdate { min_fee_a: .Some(44) }
-        return (.ParameterChange { previous: .None, update, policy }, current)
-    }
-    if kind == "ConstitutionalCommittee" {
-        let threshold = updates.Ratio.new(1, 2)
-        return (.UpdateCommittee { previous: .None, removed: [], added: [], threshold }, current)
-    }
-    if kind == "Constitution" {
-        let anchor = certificates.Anchor { url: [], hash: [0; 32] }
-        let constitution = governance.Constitution { anchor, policy: .None }
-        return (.NewConstitution { previous: .None, constitution }, current)
-    }
-    if kind == "TreasuryWithdrawals" {
-        let withdrawals: Vec<governance.TreasuryWithdrawal> = []
-        withdrawals.push(governance.TreasuryWithdrawal { account, amount: 1 })
-        return (.TreasuryWithdrawals { withdrawals, policy }, current)
-    }
-    // A hard fork proposal must follow the version that the seeding claims.
-    let next: updates.Version = if kind == "HardFork(10.0)" { updates.Version { major: 10, minor: 0 } }
-        else if kind == "HardFork(10.1)" { updates.Version { major: 10, minor: 1 } }
-        else { assert kind == "HardFork(11.0)"; updates.Version { major: 11, minor: 0 } }
-    let previous = if next.minor != 0 { updates.Version { major: next.major, minor: next.minor - 1 } }
-        else { updates.Version { major: next.major - 1, minor: 0 } }
-    (.HardForkInitiation { previous: .None, version: next }, previous)
 }
 
-priv fn corpus_at(proposals: [CorpusProposal], tx: str, index: u16) -> Option<u64> {
-    for i in 0..proposals.len() {
-        if proposals[i].tx == tx && proposals[i].index == index { return .Some(i) }
-    }
-    .None
+// The testnet reward account that gets back the deposit of each pending proposal.
+priv fn corpus_return_account() -> Vec<u8> {
+    let out: Vec<u8> = [0xe0]
+    for _ in 0..28 { out.push(0x52) }
+    out
 }
 
-// Pending proposals, through the GOV rule, which assigns their indexes in order. A missing index
-// below a given one gets an Info filler that the transaction must not name. A committee seat
-// without a term is one that a pending proposal would add: cardano-node lets it authorize a key.
-priv fn corpus_proposals(mut s: State, c: CorpusCase, p: CorpusParams, lifetime: u32)
-    fails { std.Malformed, staking.Error, govstate.Error } {
-    let unelected: Vec<governance.Member> = []
+priv fn corpus_put_root(mut e: cbor.Encoder, root: Option<CorpusId>) fails { std.Malformed } {
+    match root {
+        .Some(id) => {
+            e.array(2)
+            e.bytes(corpus_bytes(id.tx)?.view_of())
+            e.u64(id.index.to_u64())
+        },
+        .None => e.null(),
+    }
+}
+
+priv fn corpus_put_script(mut e: cbor.Encoder, hash: Option<str>) fails { std.Malformed } {
+    match hash {
+        .Some(hex) => e.bytes(corpus_bytes(hex)?.view_of()),
+        .None => e.null(),
+    }
+}
+
+// An anchor with an empty URL and a zero hash.
+priv fn corpus_put_anchor(mut e: cbor.Encoder) {
+    e.array(2)
+    e.text("")
+    e.bytes([0; 32])
+}
+
+// `update_committee`: adds `added`, each until epoch 1,000, with the threshold 1/2.
+priv fn corpus_put_committee(mut e: cbor.Encoder, root: Option<CorpusId>, added: [address.Credential])
+    fails { std.Malformed }
+{
+    e.array(5)
+    e.u64(4)
+    corpus_put_root(mut e, root)?
+    e.array(0)
+    e.map(added.len())
+    for cold in added {
+        corpus_put_credential(mut e, cold)
+        e.u64(1_000)
+    }
+    e.tag(30)
+    e.array(2)
+    e.u64(1)
+    e.u64(2)
+}
+
+// The action of a pending proposal of `kind`. The corpus gives no other content, so it is a small
+// action of that kind, after the enacted root of its purpose.
+priv fn corpus_put_action(mut e: cbor.Encoder, kind: str, c: CorpusCase) fails { std.Malformed, std.Overflow } {
+    if kind == "Information" || kind == "Orphan" {
+        e.array(1)
+        e.u64(6)
+    } else if kind == "ProtocolParameters" || kind == "ProtocolParameters(security-group)" {
+        e.array(4)
+        e.u64(0)
+        corpus_put_root(mut e, c.roots[0])?
+        // The key deposit, or the fee coefficient, which is in the security group.
+        e.map(1)
+        if kind == "ProtocolParameters" {
+            e.u64(5)
+            e.u64(2_000_000)
+        } else {
+            e.u64(0)
+            e.u64(44)
+        }
+        corpus_put_script(mut e, c.guardrail)?
+    } else if kind.starts_with("HardFork(") {
+        let version = kind.replace("HardFork(", "").replace(")", "").split(".")
+        e.array(3)
+        e.u64(1)
+        corpus_put_root(mut e, c.roots[1])?
+        e.array(2)
+        e.u64(std.num.parse_u64(version[0])?)
+        e.u64(std.num.parse_u64(version[1])?)
+    } else if kind == "TreasuryWithdrawals" {
+        e.array(3)
+        e.u64(2)
+        e.map(1)
+        e.bytes(corpus_return_account().view_of())
+        e.u64(1)
+        corpus_put_script(mut e, c.guardrail)?
+    } else if kind == "ConstitutionalCommittee" {
+        corpus_put_committee(mut e, c.roots[2], [])?
+    } else {
+        assert kind == "Constitution"
+        e.array(3)
+        e.u64(5)
+        corpus_put_root(mut e, c.roots[3])?
+        e.array(2)
+        corpus_put_anchor(mut e)
+        e.null()
+    }
+}
+
+// Starts a proposal procedure: the action and the anchor follow.
+priv fn corpus_procedure(deposit: u64) -> cbor.Encoder {
+    let e = cbor.Encoder.new()
+    e.array(4)
+    e.u64(deposit)
+    e.bytes(corpus_return_account().view_of())
+    e
+}
+
+// One pending proposal of the governance record, without votes.
+priv fn corpus_pending(mut w: checkpoint.Writer, tx: [u8; 32], index: u16, procedure: [u8], expires: u64,
+    lifetime: u64) {
+    w.fixed(tx)
+    w.uint(index.to_u32())
+    w.bytes(procedure)
+    w.word(expires.saturating_sub(lifetime))
+    w.word(expires)
+    for _ in 0..3 { w.word(0) }
+}
+
+// The enacted roots and pending proposals, through the reader of this node's own checkpoint; the
+// record of the fresh state gives all that precedes them. A committee seat without a term is one
+// that a pending proposal would add: cardano-node lets it authorize a key.
+priv fn corpus_governance(mut s: State, c: CorpusCase, p: CorpusParams)
+    fails { std.Malformed, std.Overflow, checkpoint.Error }
+{
+    if p.plutus_cost_models.plutus_v3.is_none() { s.gov.replace_plutus_v3(.None) }
+    if c.proposals.is_empty() && c.roots.all({ root => root.is_none() }) &&
+        c.committee.all({ seat => seat.valid_until.is_some() }) { return }
+    let fresh = checkpoint.Writer.new()
+    s.gov.save_resume(mut fresh)
+    let record = fresh.finish()
+    // It ends with four absent roots, no proposal, an empty ratification and no snapshot of one.
+    let tail: [u8; 29] = [0; 29]
+    assert record.len() > 29 && std.bytes.eq(record.view_of()[record.len() - 29..], tail)
+    let w = checkpoint.Writer.new()
+    w.fixed(record.view_of()[..record.len() - tail.len()])
+    for root in c.roots {
+        w.flag(root.is_some())
+        if root is .Some(id) {
+            w.fixed(corpus_hash32(corpus_bytes(id.tx)?.view_of()))
+            w.uint(id.index.to_u32())
+        }
+    }
+    let unelected: Vec<address.Credential> = []
     for seat in c.committee {
-        if seat.valid_until.is_none() {
-            unelected.push(governance.Member { cold: corpus_credential(seat.cold)?, expires: 1_000 })
-        }
+        if seat.valid_until.is_none() { unelected.push(corpus_credential(seat.cold)?) }
     }
-    if c.proposals.is_empty() && unelected.is_empty() { return }
-    let payer: [u8; 28] = [0x52; 28]
-    let registered = staking.State.new([7; 16])
-    registered.genesis_pool(certificates.Pool {
-        operator: payer, vrf: [0; 32], pledge: 0, cost: 0,
-        margin: certificates.Ratio { numerator: 0, denominator: 1 },
-        reward_account: address.RewardAddress { network: .Testnet, credential: .Key { hash: payer } },
-        owners: [], relays: [], metadata: .None,
-    }, 0)
-    let delegation: Vec<staking.GenesisStake> = []
-    delegation.push(staking.GenesisStake { key: payer, pool: payer })
-    registered.genesis_stakes(delegation, 0, false)?
-    let account = address.RewardAddress { network: .Testnet, credential: .Key { hash: payer } }
-    let policy = s.gov.constitution().policy
-    let seeded: Vec<str> = []
-    for first in c.proposals {
-        if seeded.contains(first.tx) { continue }
-        seeded.push(first.tx.clone())
-        let highest: u16 = 0
-        for other in c.proposals { if other.tx == first.tx { highest = std.num.max(highest, other.index) } }
-        let version = updates.Version { major: std.num.max(p.version.major, 10), minor: p.version.minor }
-        let entries: Vec<governance.Entry> = []
-        for index in 0..highest + 1 {
-            let action: governance.Action = .Info
-            if corpus_at(c.proposals, first.tx, index) is .Some(at) {
-                let (built, claimed) = corpus_action(c.proposals[at].kind, version, account, policy)
-                action = built
-                version = claimed
-                assert c.proposals[at].valid_until == first.valid_until
-            } else {
-                assert !c.tx.contains("825820${first.tx}0$index")
-            }
-            let anchor = certificates.Anchor { url: [], hash: [0; 32] }
-            entries.push(governance.Entry {
-                raw: [],
-                proposal: governance.Proposal {
-                    deposit: p.governance_action_deposit, return_account: account, action, anchor,
-                },
-            })
-        }
-        let id = corpus_hash32(corpus_bytes(first.tx)?.view_of())
-        let epoch = first.valid_until - lifetime.to_u64()
-        let env = govstate.Env { epoch, version, network: .Testnet }
-        s.gov.apply(id, [], entries, [], env, registered, |_| .None, |_| false, |_| false,
-            mut govstate.Undo.new())?
+    unelected.sort()
+    let lifetime = p.governance_action_lifetime.to_u64()
+    w.word(c.proposals.len() + if unelected.is_empty() { 0 } else { 1 })
+    for proposal in c.proposals {
+        let e = corpus_procedure(p.governance_action_deposit)
+        corpus_put_action(mut e, proposal.kind, c)?
+        corpus_put_anchor(mut e)
+        let procedure = e.finish()
+        let tx = corpus_hash32(corpus_bytes(proposal.tx)?.view_of())
+        corpus_pending(mut w, tx, proposal.index, procedure.view_of(), proposal.valid_until, lifetime)
     }
     if !unelected.is_empty() {
-        unelected.sort_by { a, b => std.Ord.cmp(a.cold, b.cold) }
-        let threshold = updates.Ratio.new(1, 2)
-        let entries: Vec<governance.Entry> = []
-        entries.push(governance.Entry {
-            raw: [],
-            proposal: governance.Proposal {
-                deposit: p.governance_action_deposit, return_account: account,
-                action: .UpdateCommittee { previous: .None, removed: [], added: unelected, threshold },
-                anchor: certificates.Anchor { url: [], hash: [0; 32] },
-            },
-        })
-        let env = govstate.Env {
-            epoch: 0, version: updates.Version { major: std.num.max(p.version.major, 10), minor: 0 }, network: .Testnet,
-        }
-        s.gov.apply([0x55; 32], [], entries, [], env, registered, |_| .None, |_| false, |_| false,
-            mut govstate.Undo.new())?
+        let e = corpus_procedure(p.governance_action_deposit)
+        corpus_put_committee(mut e, c.roots[2], unelected)?
+        corpus_put_anchor(mut e)
+        let procedure = e.finish()
+        corpus_pending(mut w, [0x55; 32], 0, procedure.view_of(), c.slot / CORPUS_EPOCH + lifetime, lifetime)
     }
+    // Nothing ratified, no snapshot.
+    w.word(0)
+    w.word(0)
+    w.flag(false)
+    let data = w.finish()
+    let r = checkpoint.Reader.new(data.view_of())
+    s.gov.load_resume(mut r)?
+    r.end()?
 }
 
 // The state as of the case's slot, as a pending overlay: no epoch boundary runs.
 priv fn corpus_state(c: CorpusCase, p: CorpusParams) -> State
     needs { std.sys.Fs, headers.Native }
     fails {
-        std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, eras.Error, Error,
-        checkpoint.Error, cbor.Error, address.Error, staking.Error, voters.Error, govstate.Error, headers.NativeFault,
+        std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad, profiles.Invalid, genesis.Error, eras.Error,
+        Error, checkpoint.Error, cbor.Error, address.Error, staking.Error, voters.Error, headers.NativeFault,
     }
 {
     let found = profiles.load(std.sys.Fs.read_text("$CORPUS_GENESIS/manifest.json")?)?
@@ -506,10 +595,6 @@ priv fn corpus_state(c: CorpusCase, p: CorpusParams) -> State
     s.protocol = updates.State.new(params.clone(), 5, move alonzo, epoch)
     s.protocol.era = blocks.CONWAY
 
-    // A seeded proposal can have expired; a shorter lifetime lets GOV place it there. Only new
-    // proposals read the lifetime, so it changes no answer.
-    let lifetime = p.governance_action_lifetime
-    for proposal in c.proposals { lifetime = std.num.min(lifetime, proposal.valid_until.to_u32()) }
     let members: Vec<parameters.CommitteeMember> = []
     for seat in c.committee {
         if seat.valid_until is .Some(expires) {
@@ -520,13 +605,13 @@ priv fn corpus_state(c: CorpusCase, p: CorpusParams) -> State
     let guardrail: Option<[u8; 28]> = if c.guardrail is .Some(hex) {
         .Some(corpus_hash28(corpus_bytes(hex)?.view_of()))
     } else { .None }
-    s.gov = govstate.State.new(corpus_conway(p, lifetime, move members, guardrail))
+    s.gov = govstate.State.new(corpus_conway(p, move members, guardrail))
     s.account = epochs.State.new(s.constants, s.protocol, c.reserves, c.treasury,
         staking.Snapshot { stakers: [], pools: [] })
 
     corpus_outputs(mut s, c)?
     corpus_delegation(mut s, c, p)?
-    corpus_proposals(mut s, c, p, lifetime)?
+    corpus_governance(mut s, c, p)?
 
     let position = updates.Position.new(c.slot, epoch, (epoch + 1) * CORPUS_EPOCH, CORPUS_STABILITY)
     s.pending = .Some(Pending { tick: journal(mut s), slot: c.slot, position: .Some(position) })
@@ -693,6 +778,7 @@ priv fn corpus_differences() -> Vec<str> {[
     "00124 InsufficientCollateral",
     "00125 ConwayWdrlNotDelegatedToDRep",
     "00148 ProposalReturnAccountDoesNotExist",
+    "00150 ProposalReturnAccountDoesNotExist",
     "00278 InsufficientCollateral",
     "00285 cost without a value",
     "00327 ValidationTagMismatch",
@@ -712,7 +798,7 @@ priv fn corpus_differences() -> Vec<str> {[
 test "the Conway corpus agrees on admission and identifies the first failed rule" {
     provide { std.sys.Host, headers.Native, plutus.Native } {
         let corpus = std.json.decode<Corpus>(std.sys.Fs.read_text(CORPUS)?)?
-        assert corpus.cases.len() == 361
+        assert corpus.cases.len() == 375
         let differ: Vec<str> = []
         for c in corpus.cases {
             let s = corpus_state(c, corpus.parameters[c.params])?

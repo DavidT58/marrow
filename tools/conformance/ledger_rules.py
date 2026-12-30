@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build fixtures/conformance/ledger-rules.json from the public ledger transaction-rule corpus.
 
-    python3 tools/conformance/ledger_rules.py [--all] [OUTPUT]
+    python3 tools/conformance/ledger_rules.py [OUTPUT]
 
 Source (both Apache-2.0): scenarios/ledger-rules/fixtures of pragma-org/node-diversity-conformance
 at 03e2ce3a189f702796518987c33a61c91f1c03f5, the M3 reference of ROADMAP.md. That copy of Amaru's
@@ -11,13 +11,13 @@ gives all 408 expected results. pkg/ledger/conformance_tests.blood runs the case
 
 The bundle keeps transaction and UTxO bytes unchanged. It resolves each parameter "$ref" and
 "$override" as the corpus schema defines, and writes the initial state with shorter field names.
-It leaves out witness and decoding cases and the files above 100 kB (204,801-byte reference
-scripts); --all keeps them, for a local run. It also leaves out the few states that the harness
-cannot set, and lists each omission with its reason.
+An output with a long run of one byte (the 204,801-byte reference scripts) is written in parts,
+with "01*204800" for the run. The bundle leaves out witness and decoding cases only, and lists them.
 """
 import hashlib
 import io
 import json
+import re
 import sys
 import tarfile
 import urllib.request
@@ -29,11 +29,9 @@ MISSING = ["preprod-conway-v9-zero-cost-models", "preprod-conway-v10-zero-cost-m
            "preprod-conway-v10-no-v3-cost-models"]
 # SHA-256 of the sorted "name sha256" lines of every file read.
 DIGEST = "ba7c74dc19b03e1c696da428f27e4861fca5a9711d5c7ecd6866b884a902183f"
-LARGE = 100_000
-# The harness cannot set an enacted proposal root: only the governance boundary writes one.
-ROOTS = "needs an enacted proposal root"
-NO_V3 = "no PlutusV3 cost model: the Conway genesis always gives one"
-TWO_EXPIRIES = "proposals of one transaction with two expiries: the harness seeds them together"
+RUN = re.compile(rb"(.)\1{999,}", re.DOTALL)
+# The order of the four enacted roots in the governance record of this node.
+ROOTS = ("protocol_parameters", "hard_fork", "constitutional_committee", "constitution")
 
 HERE = Path(__file__).resolve()
 OUTPUT = HERE.parents[2] / "fixtures/conformance/ledger-rules.json"
@@ -69,18 +67,32 @@ def digest(files):
     return hashlib.sha256(lines.encode()).hexdigest()
 
 
-def excluded(case, size, everything):
-    if everything:
-        return None
+def excluded(case):
     expected = case["expected"]
     predicate = "" if expected == "Pass" else expected.get("predicate", "decoding")
     if case["category"] == "witnesses" or "Witness" in predicate:
         return "witness case"
     if predicate == "decoding":
         return "decoding case"
-    if size > LARGE:
-        return "file above 100 kB"
     return None
+
+
+def parts(text):
+    """An output as hex, or in parts: "01*204800" stands for a long run of one byte."""
+    data, out, at = bytes.fromhex(text), [], 0
+    for run in RUN.finditer(data):
+        out += [data[at:run.start()].hex(), f"{run[1].hex()}*{len(run[0])}"]
+        at = run.end()
+    if not out:
+        return [text]
+    out = [part for part in out + [data[at:].hex()] if part]
+    pieces = (part.partition("*") for part in out)
+    assert b"".join(bytes.fromhex(unit) * int(count or 1) for unit, _, count in pieces) == data
+    return out
+
+
+def proposal_id(proposal):
+    return {"tx": proposal["transaction_id"], "index": proposal["proposal_index"]}
 
 
 def convert(name, case, parameters, sets):
@@ -90,9 +102,10 @@ def convert(name, case, parameters, sets):
     values.update(source.get("$override", {}))
     if values not in sets:
         sets.append(values)
+    roots = state.get("proposals_roots", {})
     return {
         "id": name[:5], "name": name[6:], "params": sets.index(values), "slot": case["point"]["slot"],
-        "utxo": [[entry["input"], entry["output"]] for entry in state.get("utxo", [])],
+        "utxo": [[entry["input"], *parts(entry["output"])] for entry in state.get("utxo", [])],
         "pools": state.get("pools", []),
         "accounts": [{"credential": a["credential"], "deposit": a["deposit"], "rewards": a.get("rewards", 0),
                       "pool": a.get("pool", {}).get("id"), "drep": a.get("drep", {}).get("id")}
@@ -101,7 +114,8 @@ def convert(name, case, parameters, sets):
                   for d in state.get("dreps", [])],
         "committee": [{"cold": m["cold_credential"], "status": m.get("status"), "valid_until": m.get("valid_until")}
                       for m in state.get("committee", [])],
-        "proposals": [{"tx": p["transaction_id"], "index": p["proposal_index"], "kind": kind, "valid_until": until}
+        "roots": [proposal_id(roots[key]) if key in roots else None for key in ROOTS],
+        "proposals": [{**proposal_id(p), "kind": kind, "valid_until": until}
                       for p, kind, until in state.get("proposals", [])],
         "treasury": state.get("pots", {}).get("treasury", 0),
         "reserves": state.get("pots", {}).get("reserves", 0),
@@ -113,10 +127,7 @@ def convert(name, case, parameters, sets):
 
 
 def main():
-    args = sys.argv[1:]
-    everything = "--all" in args
-    args = [a for a in args if a != "--all"]
-    output = Path(args[0]) if args else OUTPUT
+    output = Path(sys.argv[1]) if len(sys.argv) > 1 else OUTPUT
     files = download()
     found = digest(files)
     if found != DIGEST:
@@ -134,16 +145,7 @@ def main():
         stem = name.removeprefix("scenarios/").removesuffix(".json")
         assert case["network"] == "preprod" and case["era_history"] == {
             "$ref": "common/era-history/preprod-conway.json"}, stem
-        reason = excluded(case, len(files[name]), everything)
-        if reason is None and "proposals_roots" in case["initial_state"]:
-            reason = ROOTS
-        if reason is None and "no-v3" in case["protocol_parameters"]["$ref"]:
-            reason = NO_V3
-        expiries = {}
-        for pid, _, until in case["initial_state"].get("proposals", []):
-            expiries.setdefault(pid["transaction_id"], set()).add(until)
-        if reason is None and any(len(found) > 1 for found in expiries.values()):
-            reason = TWO_EXPIRIES
+        reason = excluded(case)
         if reason:
             skipped.setdefault(reason, []).append(stem[:5])
             continue

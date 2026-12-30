@@ -1,0 +1,354 @@
+namespace ledger
+
+// The forecast on real chains: the first blocks of the Prime public testnet, which starts in
+// Babbage (pkg/ledgerindex/testdata/), and, when MARROW_FORECAST_IMMUTABLE names the ImmutableDB of
+// a Vector testnet node, a replay from origin across the Byron to Shelley and the Shelley to
+// Allegra transitions, which takes longer than the default case timeout (`blood test --timeout`).
+// All start from the genesis files of their profile (`make fetch`).
+
+priv fn network(name: str) -> State needs { std.sys.Fs, std.sys.Env, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, Error, headers.NativeFault } {
+    let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let launch = genesis.load(manifest, "$cache/profiles/$name/configuration.yaml", .Some(name.clone()))?
+    start(launch, manifest.profiles[launch.profile], [21; 16])?
+}
+
+priv fn prime_prefix() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("pkg/ledgerindex/testdata/prime-testnet-prefix.blocks")?
+    let d = cbor.Decoder.standard(data)?
+    let chain: Vec<Vec<u8>> = []
+    while d.at() < data.len() {
+        let start = d.at()
+        d.skip(data)?
+        chain.push(data[start..d.at()].to_vec())
+    }
+    chain
+}
+
+/// The verdict on the header of the stored block `raw`, as a peer announces it before its body.
+priv fn judge_block(mut b: forecast.Branch, chain: forecast.Chain, fc: forecast.Forecast, raw: [u8])
+    -> forecast.Verdict needs { headers.Native } fails { cbor.Error, headers.NativeFault } {
+    let info = blocks.inspect(raw, chain.byron_epoch_slots)?
+    let .Some(kind) = consensus.Kind.from_code(info.header.kind) else { assert false; return .Deferred { slot: 0, wait: .NoView } }
+    b.extend(chain, fc, kind, raw[info.start..info.end])?
+}
+
+/// The index of the first block of `chain[from..until]` that a branch from `start` does not
+/// accept, `until` when it accepts all.
+priv fn accepted_to(move start: forecast.State, constants: forecast.Chain, fc: forecast.Forecast, chain: Vec<Vec<u8>>, from: u64, until: u64)
+    -> u64 needs { headers.Native } fails { cbor.Error, headers.NativeFault } {
+    let branch = forecast.Branch.new(start)
+    for i in from..until {
+        if !(judge_block(mut branch, constants, fc, chain[i])? is .Accepted { .. }) { return i }
+    }
+    until
+}
+
+priv fn same_view(a: headerstate.View, b: headerstate.View) -> bool {
+    if a.pools.len() != b.pools.len() { return false }
+    for i in 0..a.pools.len() {
+        if a.pools[i].id != b.pools[i].id || a.pools[i].vrf_key_hash != b.pools[i].vrf_key_hash ||
+            a.pools[i].stake.num != b.pools[i].stake.num || a.pools[i].stake.den != b.pools[i].stake.den
+        {
+            return false
+        }
+    }
+    a.kind == b.kind && a.epoch == b.epoch && a.first_slot == b.first_slot && a.next_first_slot == b.next_first_slot &&
+        a.protocol_major == b.protocol_major && a.max_header_size == b.max_header_size &&
+        a.max_body_size == b.max_body_size && a.extra_entropy == b.extra_entropy &&
+        a.decentralisation.num == b.decentralisation.num && a.decentralisation.den == b.decentralisation.den &&
+        a.genesis == b.genesis
+}
+
+/// The view of `epoch` that counts at its first slot.
+priv fn view_of_epoch(fc: forecast.Forecast, epoch: u64) -> Option<headerstate.View> {
+    let found: Option<u64> = .None
+    for i in 0..fc.views.len() {
+        if fc.views[i].view.epoch == epoch && (found is .None || (found is .Some(f) && fc.views[i].until_slot <= fc.views[f].until_slot)) {
+            found = .Some(i)
+        }
+    }
+    let .Some(i) = found else { return .None }
+    .Some(fc.views[i].view.clone())
+}
+
+test "prime testnet: the first headers pass from origin ahead of their bodies, after a rewind and a restart" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let s = network("prime-testnet")?
+        let constants = s.chain()
+        let chain = prime_prefix()?
+        let n = chain.len()
+        let fc = forecast.Forecast { time: s.time.clone() }
+        s.forecast(mut fc)?
+        assert accepted_to(s.forecast_state(), constants, fc, chain, 0, n)? == n
+
+        let changes: std.VecDeque<Change> = std.VecDeque.new()
+        for raw in chain {
+            let branch = forecast.Branch.new(s.forecast_state())
+            let verdict = judge_block(mut branch, constants, fc, raw)?
+            changes.push_back(s.apply(raw)?)
+            s.forecast(mut fc)?
+            // The branch accepted the header that the ledger selected.
+            let .Accepted { header } = verdict else { assert false; continue }
+            assert s.selection() == .Some(header.view) && s.tip == .Some(header.link)
+        }
+
+        // Journal steps take a header state back to any earlier block.
+        let rewound = s.forecast_state()
+        for back in 1..=changes.len() {
+            let .Some(change) = changes.get(changes.len() - back) else { break }
+            rewound.undo(change.step())?
+        }
+        assert rewound.tip == .None
+        assert accepted_to(rewound, constants, fc, chain, 0, n)? == n
+
+        // A rollback keeps the views of the tip, and a restart rebuilds the same.
+        let .Some(last) = changes.pop_back() else { assert false; return }
+        s.revert(move last)?
+        s.forecast(mut fc)?
+        assert accepted_to(s.forecast_state(), constants, fc, chain, n - 1, n)? == n
+        let again = forecast.Forecast { time: s.time.clone() }
+        let delegation = s.byron_delegation()
+        for back in 1..=changes.len() {
+            let .Some(change) = changes.get(changes.len() - back) else { break }
+            change.seed_past(mut delegation, mut again)?
+        }
+        s.forecast(mut again)?
+        assert again.views.len() == fc.views.len() && accepted_to(s.forecast_state(), constants, again, chain, n - 1, n)? == n
+    }
+}
+
+test "a scheduled genesis delegation splits the views without a change to the ledger" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let s = network("prime-testnet")?
+        let fc = forecast.Forecast { time: s.time.clone() }
+        s.forecast(mut fc)?
+        assert fc.views.len() == 1
+        let before = s.stake.genesis_delegations()
+
+        // A genesis delegation certificate at slot 100, which takes effect 3k/f slots later.
+        let body = std.bytes.Bytes.with_capacity(96)
+        body.push_bytes([0x81, 0x84, 0x05, 0x58, 0x1c])
+        body.push_bytes(before[0].genesis)
+        body.push_bytes([0x58, 0x1c])
+        body.push_bytes([0x07; 28])
+        body.push_bytes([0x58, 0x20])
+        body.push_bytes([0x08; 32])
+        let certs = certificates.parse(blocks.BABBAGE, body)?
+        let env = stake_env(s, updates.Position.new(100, 0, s.constants.epoch_slots, s.stability))
+        let undo = staking.Undo.new()
+        let _ = s.stake.apply(certs, [], 0, env, mut undo)?
+        let due = 100 + s.stability
+        assert s.stake.next_genesis_slot() == .Some(due)
+
+        let view = s.view.clone()
+        s.forecast(mut fc)?
+        s.forecast(mut fc)?
+        // Neither the delegations nor the schedule nor the view moved.
+        assert s.stake.next_genesis_slot() == .Some(due) && s.stake.genesis_delegations().len() == before.len()
+        assert s.view.is_some() == view.is_some() && fc.views.len() == 2
+        for entry in fc.views {
+            let delegate = entry.view.genesis.find_index({ d => d.genesis_key == before[0].genesis })
+            let .Some(i) = delegate else { assert false; continue }
+            if entry.until_slot == due {
+                assert entry.view.genesis[i].delegate == before[0].delegate
+            } else {
+                assert entry.until_slot == s.constants.epoch_slots && entry.view.genesis[i].delegate == [0x07; 28]
+            }
+        }
+
+        // Without the certificate the split goes away.
+        s.stake.revert(move undo)
+        s.forecast(mut fc)?
+        assert fc.views.len() == 1 && fc.views[0].view.genesis.len() == before.len()
+        assert fc.views[0].view.genesis.find_index({ d => d.delegate == [0x07; 28] }) == .None
+    }
+}
+
+/// The ImmutableDB blocks of a Vector testnet node in slots before `end`, by block number.
+priv fn stored_blocks(dir: str, end: u64) -> Vec<Vec<u8>>
+    needs { std.sys.Fs } fails { immutable.Error, std.sys.IoError } {
+    let store = immutable.Store.open(dir, .{ chunk_slots: 21_600 })?
+    let chain: Vec<Vec<u8>> = []
+    for number in 0..end / 21_600 {
+        let chunk = store.chunk(number)?
+        for at in 0..chunk.len() { chain.push(chunk.block(at).to_vec()) }
+    }
+    chain
+}
+
+/// Replays the Vector testnet and checks headers ahead of the tip against the forecast.
+priv fn replay_vector(dir: str)
+    needs { std.sys.Fs, std.sys.Env, headers.Native, plutus.Native }
+    fails {
+        immutable.Error, std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, Error,
+        cbor.Error, headers.NativeFault, forecast.BranchError,
+    } {
+    // Byron blocks 0 to 42,990, Shelley from 42,991, Allegra from 64,585 (slot 129,600).
+    let chain = stored_blocks(dir, 151_200)?
+    let s = network("vector-testnet")?
+    let constants = s.chain()
+    let fc = forecast.Forecast { time: s.time.clone() }
+    s.forecast(mut fc)?
+    let changes: std.VecDeque<Change> = std.VecDeque.new()
+    let allegra: Option<headerstate.View> = .None
+    let applied: u64 = 0
+    // The last tip from which to judge the headers that follow.
+    let checks: Vec<(u64, u64)> = [(0, 1), (1, 300), (42_900, 43_100), (42_991, 43_100), (64_000, 64_800)]
+    for check in checks {
+        let (at, until) = check
+        while applied < at {
+            changes.push_back(s.apply(chain[applied])?)
+            applied += 1
+            if changes.len() > 1_000 { let _ = changes.pop_front() }
+            if applied % 100 == 0 { s.forecast(mut fc)? }
+        }
+        s.forecast(mut fc)?
+        assert accepted_to(s.forecast_state(), constants, fc, chain, applied, until)? == until
+        if at == 64_000 { allegra = view_of_epoch(fc, 3) }
+    }
+    // The view that the forecast computed for epoch 3 is the one that the ledger built there.
+    while applied < 64_700 {
+        changes.push_back(s.apply(chain[applied])?)
+        applied += 1
+        if changes.len() > 1_000 { let _ = changes.pop_front() }
+        if applied == 64_586 {
+            let .Some(forecast_view) = allegra else { assert false; continue }
+            let .Some(actual) = s.view else { assert false; continue }
+            assert same_view(forecast_view, actual)
+        }
+        if applied % 100 == 0 { s.forecast(mut fc)? }
+    }
+    s.forecast(mut fc)?
+
+    // The running forecast still serves a branch from before the boundary.
+    let behind = s.forecast_state()
+    for back in 1..=changes.len() {
+        if behind.tip is .Some(tip) && tip.number == 64_500 { break }
+        let .Some(change) = changes.get(changes.len() - back) else { break }
+        behind.undo(change.step())?
+    }
+    assert accepted_to(behind, constants, fc, chain, 64_501, 64_800)? == 64_800
+
+    // Back before the boundary: the forecast from there still crosses it.
+    for _ in 0..150 {
+        let .Some(change) = changes.pop_back() else { assert false; break }
+        s.revert(move change)?
+    }
+    applied -= 150
+    s.forecast(mut fc)?
+    assert accepted_to(s.forecast_state(), constants, fc, chain, applied, 64_800)? == 64_800
+    while applied < 64_800 {
+        changes.push_back(s.apply(chain[applied])?)
+        applied += 1
+        if changes.len() > 1_000 { let _ = changes.pop_front() }
+    }
+
+    // A restart: a branch from before the boundary needs the views that the journal retired.
+    let restarted = forecast.Forecast { time: s.time.clone() }
+    s.forecast(mut restarted)?
+    let rewound = s.forecast_state()
+    for back in 1..=changes.len() {
+        if rewound.tip is .Some(tip) && tip.number == 64_500 { break }
+        let .Some(change) = changes.get(changes.len() - back) else { break }
+        rewound.undo(change.step())?
+    }
+    assert accepted_to(rewound.clone(), constants, restarted, chain, 64_501, 64_800)? == 64_501
+    let delegation = s.byron_delegation()
+    for back in 1..=changes.len() {
+        let .Some(change) = changes.get(changes.len() - back) else { break }
+        change.seed_past(mut delegation, mut restarted)?
+    }
+    s.forecast(mut restarted)?
+    assert accepted_to(rewound, constants, restarted, chain, 64_501, 64_800)? == 64_800
+}
+
+test "vector testnet: headers ahead of the bodies pass across both transitions and from a past point" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        // At origin the Byron chain forecasts only its genesis delegation.
+        let s = network("vector-testnet")?
+        let fc = forecast.Forecast { time: s.time.clone() }
+        s.forecast(mut fc)?
+        assert fc.byron.len() == 1 && fc.byron[0].slot == 0 && fc.views.is_empty()
+        if std.sys.Env.var("MARROW_FORECAST_IMMUTABLE") is .Some(dir) { replay_vector(dir)? }
+    }
+}
+
+priv fn balance_of(s: State, credential: address.Credential) -> u64 {
+    let .Some(account) = s.stake.account(credential) else { assert false; return 0 }
+    account.balance
+}
+
+/// A hard fork proposal `[[deposit, reward account, [1, null, [major, 0]], anchor]]`.
+priv fn hard_fork(deposit: u64, major: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_bytes([0x81, 0x84, 0x1b])
+    for shift in 0..8u64 { out.push_byte(((deposit >> (56 - 8 * shift)) & 0xff).to_u8()) }
+    out.push_bytes([0x58, 0x1d, 0xe0])
+    out.push_bytes([0x05; 28])
+    out.push_bytes([0x83, 0x01, 0xf6, 0x82, major.to_u8(), 0x00, 0x82, 0x60, 0x58, 0x20])
+    out.push_bytes([0x06; 32])
+    out.view_of().to_vec()
+}
+
+/// The Prime testnet with Conway from epoch 1, where a hard fork needs no vote: the committee is
+/// empty with threshold 0 already, and the hard-fork thresholds of pools and DReps go to 0.
+priv fn conway_without_votes() -> State needs { std.sys.Fs, std.sys.Env, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, Error, headers.NativeFault } {
+    let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let launch = genesis.load(manifest, "$cache/profiles/prime-testnet/configuration.yaml", .Some("prime-testnet"))?
+    launch.parameters.hard_fork_epochs.conway = .Some(1)
+    let text = launch.files.conway.bytes.to_str()?.replace("\"hardForkInitiation\": 0.51", "\"hardForkInitiation\": 0")
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_bytes(std.bytes.of_str(text))
+    launch.files.conway.bytes = bytes
+    start(launch, manifest.profiles[launch.profile], [23; 16])?
+}
+
+test "a forecast shows what the last ratification enacts and changes neither governance nor the ledger" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let s = conway_without_votes()?
+        let fc = forecast.Forecast { time: s.time.clone() }
+        s.forecast(mut fc)?
+        let major = s.protocol.current.protocol_version.major
+
+        // The proposal's deposit returns to a registered stake credential: `[[0, [0, hash]]]`.
+        let registration = std.bytes.Bytes.with_capacity(40)
+        registration.push_bytes([0x81, 0x82, 0x00, 0x82, 0x00, 0x58, 0x1c])
+        registration.push_bytes([0x05; 28])
+        let certs = certificates.parse(blocks.BABBAGE, registration)?
+        let slot_env = stake_env(s, updates.Position.new(100, 0, s.constants.epoch_slots, s.stability))
+        let registered = staking.Undo.new()
+        let _ = s.stake.apply(certs, [], 0, slot_env, mut registered)?
+        let returns = address.Credential.Key { hash: [0x05; 28] }
+
+        // A hard fork that the next boundary's ratification accepts without votes.
+        let proposal = hard_fork(s.gov.params().action_deposit, major + 1)
+        let proposals = governance.parse_proposals(proposal)?
+        let env = govstate.Env { epoch: 0, version: s.protocol.current.protocol_version, network: s.network }
+        let effects = Effects {}
+        let account = epochs.Undo.new()
+        procedures(mut s.gov, s.voters, s.stake, [0x01; 32], [], proposals, [], env, mut effects.governance)?
+        govern_epoch(mut s, 1, mut effects, mut account)?
+        assert s.gov.ratified().enacted.len() == 1 && s.gov.proposals().len() == 1
+        let roots = s.gov.roots()
+        let balance = balance_of(s, returns)
+
+        let .Some(current) = s.view.clone() else { assert false; return }
+        for _ in 0..3 {
+            let next = next_view(mut s, current, .None)?
+            assert next.kind == .Conway && next.epoch == 1 && next.protocol_major == major + 1
+            assert s.gov.ratified().enacted.len() == 1 && s.gov.proposals().len() == 1 && s.gov.roots() == roots
+            assert s.protocol.current.protocol_version.major == major
+            assert balance_of(s, returns) == balance
+        }
+
+        // Taking back the ratification takes the enactment out of the forecast.
+        s.account.revert(move account)
+        undo_effects(mut s, move effects)?
+        assert s.gov.proposals().is_empty() && s.gov.ratified().enacted.is_empty()
+        assert next_view(mut s, current, .None)?.protocol_major == major
+    }
+}

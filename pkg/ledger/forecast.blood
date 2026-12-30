@@ -1,0 +1,246 @@
+namespace ledger
+
+// What header validation ahead of bodies (`forecast`) reads from the ledger: the constants of the
+// network, the header state and the ledger views, the current ones and those that the committed
+// state already fixes for later slots (reference `ledgerViewForecastAt`). Later views come from
+// reversible ticks: a copy of the protocol parameters for the next epoch, and undo records on the
+// stake and governance states for the scheduled genesis delegations and enacted actions. Nothing is
+// ratified, and no reward or stake snapshot is computed.
+
+/// The constants of this network, which the branches of all peers share.
+pub fn State.chain(s: State) -> forecast.Chain {
+    forecast.Chain {
+        params: s.header_params.clone(),
+        initial_nonce: s.nonce,
+        byron_magic: s.byron.magic,
+        byron_genesis_hash: s.genesis_hash,
+        byron_epoch_slots: s.byron_slots,
+        checkpoints: s.checkpoints.rows.clone(),
+    }
+}
+
+/// The header state at the tip, where a branch at the tip starts. For an earlier block, undo journal
+/// steps ([[Change.step]]) newest first. Read it from the committed state.
+pub fn State.forecast_state(s: State) -> forecast.State {
+    forecast.State { tip: s.tip.clone(), headers: s.headers.clone(), window: s.byron.window.clone() }
+}
+
+/// What `c` changed in the header state.
+pub fn Change.step(c: Change) -> forecast.Step {
+    forecast.Step {
+        tip: c.journal.tip.clone(),
+        headers: c.journal.header.clone(),
+        window: match c.journal.byron {
+            .Some(undo) => undo.window.clone(),
+            .None => .None,
+        },
+    }
+}
+
+/// The Byron delegation state at the tip, from which [[Change.seed_past]] walks back.
+pub fn State.byron_delegation(s: State) -> byroncert.DelegationState { s.byron.delegates.clone() }
+
+/// Adds to `fc` what `c` retired, for branches below the tip: the view that it replaced and the
+/// Byron delegation states around it. `delegation` is the state after `c` and goes back to the state
+/// before it, so give the entries of a journal newest first.
+pub fn Change.seed_past(c: Change, mut delegation: byroncert.DelegationState, mut fc: forecast.Forecast)
+    fails { Error } {
+    if c.journal.retired is .Some(old) { fc.add_view(old.clone()) }
+    let .Some(undo) = c.journal.byron else { return }
+    fc.add_byron(forecast.ByronView { slot: c.block.header.slot, delegation: delegation.clone() })
+    if undo.scheduled is .Some(change) { rewind(mut delegation, change)? }
+    rewind(mut delegation, undo.tick)?
+    let before = match c.journal.tip { .Some(t) => t.slot, .None => 0u64 }
+    fc.add_byron(forecast.ByronView { slot: before, delegation: delegation.clone() })
+}
+
+priv fn rewind(mut delegation: byroncert.DelegationState, undo: byroncert.DelegationUndo) fails { Error } {
+    delegation.rollback(undo) catch { e => fail .Internal { reason: "delegation undo: $e" } }
+}
+
+/// Brings `fc` to the committed tip: the era history, the current views and those that the tip
+/// fixes for later slots, and of the past views those that a branch below the tip can still need.
+/// Views of blocks that a rollback undid are dropped or replaced. Call it after each change of the
+/// ledger, with no pending transactions. After a restart, first give the retained journal entries
+/// to [[Change.seed_past]].
+pub fn State.forecast(mut s: State, mut fc: forecast.Forecast) fails { Error } {
+    if s.pending.is_some() { fail .Internal { reason: "clear pending transactions before a forecast" } }
+    fc.time = s.time.clone()
+    let tip: Option<u64> = match s.tip { .Some(t) => .Some(t.slot), .None => .None }
+    if s.time.current_era() == 0 {
+        forecast_byron(mut s, mut fc, tip ?? 0)?
+    } else {
+        forecast_shelley(mut s, mut fc, tip)?
+    }
+}
+
+priv fn forecast_byron(mut s: State, mut fc: forecast.Forecast, tip: u64) fails { Error } {
+    drop_states_after(mut fc, tip)
+    fc.add_byron(forecast.ByronView { slot: tip, delegation: s.byron.delegates.clone() })
+    // A branch leaves the chain at most k blocks back, a few times k slots.
+    drop_states_before(mut fc, tip.saturating_sub(s.header_params.security_param().saturating_mul(4)))
+    // Of the Shelley views only that of the first epoch, once the chain fixes the transition.
+    fc.views = []
+    if s.time.era(1) is .Some(first) { fc.add_view(first_shelley_view(s, first)?) }
+}
+
+priv fn drop_states_after(mut fc: forecast.Forecast, tip: u64) {
+    let i = fc.byron.len()
+    while i > 0 {
+        i -= 1
+        if fc.byron[i].slot > tip {
+            let _ = fc.byron.remove(i) catch { std.NotFound {} => assert false }
+        }
+    }
+}
+
+/// Drops the states before `slot`, keeping the newest of them for the slots up to `slot`.
+priv fn drop_states_before(mut fc: forecast.Forecast, slot: u64) {
+    let keep: Option<u64> = .None
+    for state in fc.byron {
+        if state.slot <= slot && (keep is .None || (keep is .Some(k) && state.slot > k)) { keep = .Some(state.slot) }
+    }
+    let .Some(kept) = keep else { return }
+    let i = fc.byron.len()
+    while i > 0 {
+        i -= 1
+        if fc.byron[i].slot < kept {
+            let _ = fc.byron.remove(i) catch { std.NotFound {} => assert false }
+        }
+    }
+}
+
+/// The view of the first Shelley epoch, before any Shelley block: the genesis protocol parameters and
+/// delegations and an empty stake distribution.
+priv fn first_shelley_view(s: State, first: eras.Era) -> forecast.EpochView fails { Error } {
+    let start = first.start.slot
+    let time = s.time.clone()
+    time.advance(start) catch { e => fail .Internal { reason: "Shelley clock: $e" } }
+    let protocol = s.protocol.clone()
+    protocol.epoch = first.start.epoch
+    enter(mut protocol, time, start, first.start.epoch, s.constants.epoch_slots, s.stability)?
+    let view = leader_view(time, protocol, s.stake, staking.Snapshot { stakers: [], pools: [] })?
+    forecast.EpochView { until_slot: view.next_first_slot, view }
+}
+
+/// The block rule TICK of `protocol` for a block at the first slot of `epoch`, in the era of the
+/// clock there.
+priv fn enter(mut protocol: updates.State, time: eras.Timeline, slot: u64, epoch: u64, epoch_slots: u64, stability: u64)
+    fails { Error } {
+    let next = slot.checked_add(epoch_slots) catch {
+        std.Overflow => fail .Refused { rule: "slot", detail: "next epoch overflows" },
+    }
+    let kind = (time.current_era() + 1).to_u8()
+    protocol.tick(kind, updates.Position.new(slot, epoch, next, stability)) catch {
+        e => fail .Internal { reason: "protocol forecast: $e" },
+    }
+}
+
+priv fn forecast_shelley(mut s: State, mut fc: forecast.Forecast, tip: Option<u64>) fails { Error } {
+    if s.view.is_none() { s.view = .Some(leader_view(s.time, s.protocol, s.stake, s.account.leader_snapshot())?) }
+    let .Some(current) = s.view else { fail .Internal { reason: "no ledger view at the tip" } }
+    let epoch = current.epoch
+    // Byron branches reach the chain only near the transition.
+    if s.time.era(1) is .Some(first) && epoch > first.start.epoch + 1 {
+        fc.byron = []
+    } else if tip is .Some(t) {
+        drop_states_after(mut fc, t)
+    }
+
+    // Past views stay for branches below the tip: those of the previous epoch, and those of this one
+    // that end by the tip. The others come again from the committed state. The stake distribution of
+    // the next epoch is fixed before any block that a rollback can undo, so one built before is kept.
+    let pools: Option<Vec<headerstate.Pool>> = .None
+    let i = fc.views.len()
+    while i > 0 {
+        i -= 1
+        let past = fc.views[i].view.epoch + 1 == epoch ||
+            (fc.views[i].view.epoch == epoch && tip is .Some(t) && fc.views[i].until_slot <= t)
+        if past { continue }
+        let old = fc.views.remove(i) catch { std.NotFound {} => assert false }
+        if old.view.epoch == epoch + 1 && pools.is_none() {
+            let forecast.EpochView { view, until_slot: _ } = old
+            pools = .Some(view.pools)
+        }
+    }
+
+    let following = current.next_first_slot.saturating_add(s.constants.epoch_slots)
+    let adoptions = scheduled_delegations(mut s, following)
+    // A branch at the tip reaches 3k/f slots past the next one.
+    let next = match tip { .Some(t) => t + 1, .None => 0u64 }
+    let reaches = next.saturating_add(s.stability) > current.next_first_slot
+    add_segments(mut fc, current.clone(), adoptions)
+    if reaches {
+        let view = next_view(mut s, current, move pools)?
+        add_segments(mut fc, move view, adoptions)
+    }
+}
+
+/// The genesis delegations from a scheduled slot on.
+priv struct Adoption {
+    slot: u64
+    genesis: Vec<headerstate.GenesisDelegate>
+}
+
+/// The genesis delegations that the committed state schedules before `end`, in slot order.
+priv fn scheduled_delegations(mut s: State, end: u64) -> Vec<Adoption> {
+    let undo = staking.Undo.new()
+    let adoptions: Vec<Adoption> = []
+    while s.stake.next_genesis_slot() is .Some(due) && due < end {
+        s.stake.tick(due, mut undo)
+        let genesis = Vec.new<headerstate.GenesisDelegate>()
+        for delegate in s.stake.genesis_delegations() {
+            genesis.push(headerstate.GenesisDelegate {
+                genesis_key: delegate.genesis, delegate: delegate.delegate, vrf_key_hash: delegate.vrf,
+            })
+        }
+        adoptions.push(Adoption { slot: due, genesis })
+    }
+    s.stake.revert(move undo)
+    adoptions
+}
+
+/// Adds the view of one epoch, split at the slots where `adoptions` change its delegations.
+priv fn add_segments(mut fc: forecast.Forecast, move view: headerstate.View, adoptions: Vec<Adoption>) {
+    for adoption in adoptions {
+        if adoption.slot >= view.next_first_slot { break }
+        if adoption.slot > view.first_slot {
+            fc.add_view(forecast.EpochView { view: view.clone(), until_slot: adoption.slot })
+        }
+        view.genesis = adoption.genesis.clone()
+    }
+    let until_slot = view.next_first_slot
+    fc.add_view(forecast.EpochView { view, until_slot })
+}
+
+/// The view of the epoch after `current`: the parameters that its boundary adopts, and the stake
+/// distribution of the mark snapshot, which the boundary makes the leader snapshot.
+priv fn next_view(mut s: State, current: headerstate.View, move pools: Option<Vec<headerstate.Pool>>)
+    -> headerstate.View fails { Error } {
+    let epoch = current.epoch + 1
+    let first = current.next_first_slot
+    let time = s.time.clone()
+    time.advance(first) catch { e => fail .Internal { reason: "forecast clock: $e" } }
+    let protocol = s.protocol.clone()
+    enter(mut protocol, time, first, epoch, s.constants.epoch_slots, s.stability)?
+    if protocol.era == blocks.CONWAY { enacted(mut s, mut protocol, epoch)? }
+    match move pools {
+        .Some(kept) => {
+            let view = leader_view(time, protocol, s.stake, staking.Snapshot { stakers: [], pools: [] })?
+            view.pools = kept
+            view
+        },
+        .None => leader_view(time, protocol, s.stake, s.account.snapshots().mark)?,
+    }
+}
+
+/// Takes into `protocol` what the last ratification enacts at the next boundary, then takes the
+/// governance and stake states back. It ratifies nothing.
+priv fn enacted(mut s: State, mut protocol: updates.State, epoch: u64) fails { Error } {
+    let stake = staking.Undo.new()
+    let governance = govstate.Undo.new()
+    let outcome = try s.gov.boundary(epoch, mut protocol, mut s.stake, mut stake, mut governance)
+    s.gov.revert(move governance)
+    s.stake.revert(move stake)
+    if outcome is .Err(error) { fail .Internal { reason: "enactment forecast: $error" } }
+}

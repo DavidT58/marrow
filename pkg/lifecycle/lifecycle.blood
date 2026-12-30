@@ -1,0 +1,139 @@
+/// Stop and reload requests of a running node, and the directory of its node-to-client socket.
+///
+/// Open the [[Guard]] first in `main`, before any task or native library starts a thread. It blocks
+/// SIGINT, SIGTERM and SIGHUP, which every later thread inherits, and reads them from a descriptor,
+/// so the Go evaluator and RocksDB never take them. The service loop calls [[Guard.poll]] between
+/// its turns. Bound each turn: a blocked signal does not end a wait.
+///
+/// The first SIGINT or SIGTERM starts a drain with a deadline. The second one, or the deadline, ends
+/// the process at once with `128 + signal`, also when the loop is stuck and when the process is
+/// PID 1. SIGHUP asks for a reload; during a drain it is dropped.
+///
+/// A child that `std.sys` starts gets none of this: the block is lifted and no handler survives
+/// `exec`. SIGPIPE keeps its default action: sockets send with `MSG_NOSIGNAL`. Do not ignore it for
+/// the whole process, or each child inherits the ignore unless `SpawnOptions.reset_sigpipe` is set.
+namespace lifecycle
+
+/// The C side of the hard stop, `stop.c`.
+pub extern service Native {
+    priv fn stop(seconds: u32, signals: i32) = "marrow_lifecycle_stop"
+    priv fn disarm() = "marrow_lifecycle_disarm"
+}
+
+/// What [[Guard.poll]] reports.
+@derive(Copy, Eq, Show)
+pub enum Request {
+    /// SIGHUP: read the reloadable configuration again.
+    Reload,
+    /// Drain, then return from `main` before `deadline_ns` on the clock of `std.perf.now_ns`.
+    /// Reported once.
+    Stop { deadline_ns: u64 },
+}
+
+/// Why [[Guard.open]] refused.
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    /// Threads that run already would take the signals with their default action.
+    Threads { count: u64 },
+}
+
+pub linear struct Guard {
+    priv watcher: std.sys.SignalWatcher,
+    priv grace_s: u32,
+    /// Set by the first stop.
+    priv deadline: Option<u64>,
+    /// The stop that [[Guard.poll]] has not reported yet.
+    priv pending: bool,
+}
+
+/// Blocks SIGINT, SIGTERM and SIGHUP. A stop gives the node `grace_s` seconds to drain.
+pub fn Guard.open(grace_s: u32) -> Guard
+    needs { std.sys.Fs, std.sys.Signals } fails { std.sys.IoError, Refused }
+    requires grace_s > 0
+{
+    let count: u64 = std.sys.Fs.list("/proc/self/task")?.len()
+    if count != 1 {
+        fail Refused.Threads { count }
+    }
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+    Guard { watcher, grace_s, deadline: .None, pending: false }
+}
+
+/// The next request that arrived, without waiting.
+pub fn Guard.poll(mut g: Guard) -> Option<Request>
+    needs { Native, std.sys.Signals } fails { std.sys.IoError }
+{
+    while std.sys.Signals.try_recv(g.watcher)? is .Some(signal) {
+        if signal != .Hup {
+            g.stop(1)
+        } else if g.deadline is .None {
+            return .Some(.Reload)
+        }
+    }
+    if g.pending && g.deadline is .Some(deadline_ns) {
+        g.pending = false
+        return .Some(.Stop { deadline_ns })
+    }
+    .None
+}
+
+/// Starts the drain for the program itself, for example on a fatal error. The next
+/// [[Guard.poll]] reports it. A first SIGINT or SIGTERM after it is part of this stop.
+pub fn Guard.request_stop(mut g: Guard) needs { Native } {
+    g.stop(0)
+}
+
+/// The deadline of the stop, on the clock of `std.perf.now_ns`, once one started.
+pub fn Guard.deadline(g: Guard) -> Option<u64> {
+    g.deadline
+}
+
+/// Cancels the deadline and restores the signals. Call it last.
+pub fn Guard.close(move g: Guard) needs { Native, std.sys.Signals } fails { std.sys.IoError } {
+    let Guard { watcher, .. } = move g
+    Native.disarm()
+    std.sys.Signals.close(move watcher)?
+}
+
+/// Starts the drain after `signals` stop signals; the first stop wins.
+priv fn Guard.stop(mut g: Guard, signals: i32) needs { Native } {
+    if g.deadline is .None {
+        Native.stop(g.grace_s, signals)
+        g.deadline = .Some(std.perf.now_ns() + g.grace_s.to_u64() * 1_000_000_000)
+        g.pending = true
+    }
+}
+
+/// Makes the socket of a launch ready for its listener, and answers the permission bits to listen
+/// with. With `make_dir`, as in the image entrypoints, it creates the missing directories of the
+/// path; existing directories keep their permissions. The socket, its lock file and a process that
+/// listens there stay untouched: the listener claims them.
+pub fn prepare_socket(socket: operator.Socket, make_dir: bool) -> u32
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    if make_dir {
+        let parent: str = std.path.parent(socket.path) ?? ""
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    match socket.mode {
+        .Some(mode) => mode,
+        // As `bind` does without a mode: all permission bits that the umask leaves.
+        .None => 0o777 ^ (umask()? & 0o777),
+    }
+}
+
+/// The umask of this process. `umask(2)` cannot read it without a change.
+priv fn umask() -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let status: str = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/status")?.view_of())
+    for line in status.split("\n") {
+        if line.starts_with("Umask:") {
+            let mask: Option<u64> = try std.num.parse_u64_radix(line["Umask:".len()..].trim(), 8)
+            if mask is .Some(bits) {
+                return bits.to_u32()
+            }
+        }
+    }
+    fail std.sys.io(.Invalid, "/proc/self/status")
+}

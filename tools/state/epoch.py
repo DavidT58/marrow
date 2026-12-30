@@ -1,0 +1,850 @@
+#!/usr/bin/env python3
+"""Accounts, pools, stake snapshots and pots of the stock reference node at a fixed point, for
+M3 parity checks of the epoch transition.
+
+    epoch.py dump --out FILE [--detail] [--sample N]     inside tools/reference/reference.py
+    epoch.py compare REF OTHER [--partial] [--any-point] status 0: same, 1: different, 2: error
+
+The file is a JSON document "marrow-epoch/1". Amounts are integers, hashes lowercase hex,
+rationals "n/d" in lowest terms. A credential is "key:H" or "script:H". The sections:
+
+    format, network, era, point {slot, hash}, epoch
+    protocol      {current: [major, minor], previous}
+    parameters    {current, previous}: a0, rho, tau, nOpt, minPoolCost, keyDeposit,
+                  poolDeposit, retireMaxEpoch; before Babbage also d and extraEntropy
+    nonces        epoch, evolving, candidate, lab, and lastEpochBlock (Praos) or previousHash
+    pots          reserves, treasury, fees, deposits, donation, feeSnapshot, rewards (all reward
+                  accounts), utxo (all unspent outputs)
+    blocks        {previous, current}: {pool: blocks made in the epoch}
+    instantaneous {reserves, treasury, deltaReserves, deltaTreasury}: MIR not yet applied
+    accounts      {registered, delegated, rewards, deposits, digest}
+    pools         {pool: {vrf, pledge, cost, margin, rewardAccount, owners, deposit,
+                  retiring: epoch or null, future: parameters or null}}
+    snapshots     {mark, set, go, now}: {stakers, stake, delegators, digest,
+                  pools: {pool: {stake, delegators, params}}}. "now" is what a snapshot of this
+                  state would hold; this tool derives it, the node does not report it.
+    distribution  {total, pools: {pool: {share, stake, vrf}}}: the leader election stake
+    rewardUpdate  null before its time in the epoch, "pulsing" while the node computes it, else
+                  {treasury: deltaT, reserves: deltaR (signed), fees: -deltaF, pot, accounts,
+                  total, digest}
+    governance    Conway: {dreps, drepDeposits, dormantEpochs, proposals, proposalDeposits}
+    rows          with --detail: the sorted lines of the digests
+
+A digest is BLAKE2b-256 over lines, sorted as bytes, each with its LF. "-" marks an absent
+field:
+
+    accounts      credential reward deposit pool drep pointers (slot:tx:certificate, comma)
+    snapshots     credential stake pool     (stakers: delegated, with stake)
+    rewardUpdate  credential Leader|Member pool amount
+    params        vrf pledge cost margin rewardAccount owners (comma)     (one line)
+
+The rewardAccount is "testnet:" or "mainnet:" and a credential. Relays and metadata are not
+compared.
+
+dump reads the node's ledger state, chain state and UTxO set. It fails unless other queries
+agree with it: lovelace adds up to the maximum supply, the deposits add up, the node's stake of
+outputs equals that of its UTxO set, the current snapshot agrees with stake-distribution, the
+leader distribution with the set snapshot, and protocol-parameters with the protocol version.
+From Babbage on, stake-snapshot, pool-state and stake-address-info (for a few accounts) agree
+too; cardano-cli 10.11 cannot ask them before. The CLI JSON of a Conway state leaves donations
+out: donation is then what the supply lacks in the other pots.
+
+compare --partial checks only the fields that OTHER has, so an implementation can emit a subset
+(format and point are required); "pulsing" in REF then matches anything.
+
+Public reference points, with tools/reference/reference.py (--chunks N): Prime testnet 2 (the
+genesis staking), 80 and 81 (before and after the boundary into epoch 4, with rewards); Vector
+mainnet 830 (Conway; about 15 minutes to replay once).
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from decimal import Decimal
+from fractions import Fraction
+from pathlib import Path
+
+import utxo
+from utxo import Bad
+
+FORMAT = "marrow-epoch/1"
+# The order in which compare reports sections.
+SECTIONS = ("format", "network", "era", "point", "epoch", "protocol", "parameters", "nonces",
+            "pots", "blocks", "instantaneous", "accounts", "pools", "snapshots", "distribution",
+            "rewardUpdate", "governance", "rows")
+CREDENTIAL = re.compile(r"(key|script)Hash-([0-9a-f]{56})")
+PARAMETERS = {"a0": "poolPledgeInfluence", "rho": "monetaryExpansion", "tau": "treasuryCut",
+              "nOpt": "stakePoolTargetNum", "minPoolCost": "minPoolCost",
+              "keyDeposit": "stakeAddressDeposit", "poolDeposit": "stakePoolDeposit",
+              "retireMaxEpoch": "poolRetireMaxEpoch"}
+RATIOS = {"a0", "rho", "tau"}
+NETWORK_IDS = {"Testnet": 0, "Mainnet": 1}
+CONWAY_MAJOR = 9
+# The pots that hold lovelace; together they make the maximum supply.
+HOLDERS = ("reserves", "treasury", "fees", "deposits", "donation", "rewards", "utxo")
+
+
+def read_json(data):
+    """CLI JSON with exact decimals; an object that repeats a key is refused."""
+    return json.loads(data, parse_float=Decimal, object_pairs_hook=utxo.unique_keys)
+
+
+def shape(item, required, optional=""):
+    """`item`, a JSON object with the required keys and none but the optional ones."""
+    need, more = set(required.split()), set(optional.split())
+    if not isinstance(item, dict) or not need <= item.keys() <= need | more:
+        found = sorted(item) if isinstance(item, dict) else repr(item)[:80]
+        raise Bad(f"expected the keys {sorted(need)} (and maybe {sorted(more)}), got {found}")
+    return item
+
+
+amount = utxo.amount_of
+
+
+def signed(item):
+    if type(item) is not int or not -2**63 <= item < 2**63:
+        raise Bad(f"{item!r} is not a signed amount")
+    return item
+
+
+def hex28(item):
+    utxo.unhex(item, 28)
+    return item
+
+
+def nonce(item):
+    return None if item is None else utxo.unhex(item, 32).hex()
+
+
+def ratio(item):
+    """A non-negative rational of the CLI, a decimal or {numerator, denominator}, as "n/d"."""
+    if isinstance(item, dict):
+        shape(item, "numerator denominator")
+        value = Fraction(amount(item["numerator"]), amount(item["denominator"], 1))
+    elif type(item) is int or isinstance(item, Decimal):
+        value = Fraction(item)
+    else:
+        raise Bad(f"{item!r} is not a rational")
+    if value < 0:
+        raise Bad(f"{item!r} is negative")
+    return f"{value.numerator}/{value.denominator}"
+
+
+def credential(item):
+    """The CLI forms "keyHash-H" and {"keyHash": H} as "key:H"."""
+    if isinstance(item, dict) and len(item) == 1:
+        (kind, value), = item.items()
+        item = f"{kind}-{value}"
+    if not (isinstance(item, str) and (match := CREDENTIAL.fullmatch(item))):
+        raise Bad(f"not a credential: {item!r}")
+    return f"{match[1]}:{match[2]}"
+
+
+def pointer(item):
+    shape(item, "slot txIndex certIndex")
+    return tuple(amount(item[key]) for key in ("slot", "txIndex", "certIndex"))
+
+
+def drep(item):
+    """A vote delegation as "key:H", "script:H", "abstain" or "noConfidence"."""
+    if item is None:
+        return None
+    named = {"drep-alwaysAbstain": "abstain", "drep-alwaysNoConfidence": "noConfidence"}
+    if isinstance(item, str) and item.startswith("drep-"):
+        return named.get(item) or credential(item.removeprefix("drep-"))
+    raise Bad(f"not a vote delegation: {item!r}")
+
+
+def mapping(item, key, value):
+    if not isinstance(item, dict):
+        raise Bad(f"expected a JSON object, not {repr(item)[:80]}")
+    return {key(name): value(entry) for name, entry in item.items()}
+
+
+def pairs(item, key, value):
+    """A JSON list of [key, value] pairs, as cardano-cli writes a map with structured keys."""
+    found = {}
+    for entry in item:
+        if not isinstance(entry, list) or len(entry) != 2 or key(entry[0]) in found:
+            raise Bad(f"not a list of distinct pairs: {repr(item)[:80]}")
+        found[key(entry[0])] = value(entry[1])
+    return found
+
+
+def digest(lines):
+    return utxo.blake2b("".join(line + "\n" for line in sorted(lines)).encode())
+
+
+def dash(item):
+    return "-" if item is None else item
+
+
+# Sections of the node's answers
+
+def pool_params(item):
+    shape(item, "cost margin metadata owners pledge publicKey relays rewardAccount vrf")
+    account = shape(item["rewardAccount"], "credential network")
+    network = account["network"]
+    if network not in NETWORK_IDS:
+        raise Bad(f"unknown network {network!r}")
+    return {"vrf": utxo.unhex(item["vrf"], 32).hex(), "pledge": amount(item["pledge"]),
+            "cost": amount(item["cost"]), "margin": ratio(item["margin"]),
+            "rewardAccount": f"{network.lower()}:{credential(account['credential'])}",
+            "owners": sorted(hex28(owner) for owner in item["owners"])}
+
+
+def params_line(params):
+    return " ".join(str(params[key]) for key in
+                    ("vrf", "pledge", "cost", "margin", "rewardAccount")) \
+        + " " + (",".join(params["owners"]) or "-")
+
+
+def parameters(item):
+    """The protocol parameters that rewards, deposits and pools use."""
+    out = {name: (ratio if name in RATIOS else amount)(item[key])
+           for name, key in PARAMETERS.items()}
+    if "decentralization" in item:
+        out["d"] = ratio(item["decentralization"])
+    if "extraPraosEntropy" in item:
+        out["extraEntropy"] = nonce(item["extraPraosEntropy"])
+    return out
+
+
+def version(item):
+    shape(item["protocolVersion"], "major minor")
+    return [amount(item["protocolVersion"][key]) for key in ("major", "minor")]
+
+
+def nonces(item):
+    """The nonces of the chain dependent state, TPraos (Shelley to Alonzo) or Praos."""
+    state = item.get("chainDepState", item)
+    if "csTickn" in state:
+        shape(state, "csLabNonce csProtocol csTickn", "lastSlot")
+        tickn = shape(state["csTickn"], "ticknStateEpochNonce ticknStatePrevHashNonce")
+        _, evolving, candidate = state["csProtocol"]  # opcert counters first
+        found = {"epoch": tickn["ticknStateEpochNonce"], "evolving": evolving,
+                 "candidate": candidate, "lab": state["csLabNonce"],
+                 "previousHash": tickn["ticknStatePrevHashNonce"]}
+    else:
+        shape(state, "candidateNonce epochNonce evolvingNonce labNonce lastEpochBlockNonce "
+                     "oCertCounters", "lastSlot")
+        found = {"epoch": state["epochNonce"], "evolving": state["evolvingNonce"],
+                 "candidate": state["candidateNonce"], "lab": state["labNonce"],
+                 "lastEpochBlock": state["lastEpochBlockNonce"]}
+    return {key: nonce(value) for key, value in found.items()}
+
+
+def accounts(unified):
+    """{credential: account} of the registered credentials."""
+    shape(unified, "credentials pointers")
+    found = {}
+    for key, entry in unified["credentials"].items():
+        shape(entry, "reward deposit ptr spool drep")
+        found[credential(key)] = {
+            "reward": amount(entry["reward"]), "deposit": amount(entry["deposit"]),
+            "pool": None if entry["spool"] is None else hex28(entry["spool"]),
+            "drep": drep(entry["drep"]),
+            "pointers": sorted(pointer(item) for item in entry["ptr"])}
+    return found
+
+
+def account_line(name, account):
+    pointers = ",".join(":".join(map(str, ptr)) for ptr in account["pointers"]) or "-"
+    return (f"{name} {account['reward']} {account['deposit']} {dash(account['pool'])} "
+            f"{dash(account['drep'])} {pointers}")
+
+
+def snapshot(stake, delegations, pools):
+    """The stakers of a snapshot and its totals per pool, from {credential: coin},
+    {credential: pool} and {pool: parameters}."""
+    if stray := stake.keys() - delegations.keys():
+        raise Bad(f"stake of credentials without delegation: {sorted(stray)[:3]}")
+    per_pool = {pool: {"stake": 0, "delegators": 0, "params": digest([params_line(params)])}
+                for pool, params in pools.items()}
+    lines = []
+    total = 0
+    for name, pool in delegations.items():
+        coin = stake.get(name, 0)
+        if pool in per_pool:
+            per_pool[pool]["delegators"] += 1
+            per_pool[pool]["stake"] += coin
+        if coin:
+            lines.append(f"{name} {coin} {pool}")
+            total += coin
+    summary = {"stakers": len(lines), "stake": total, "delegators": len(delegations),
+               "digest": digest(lines), "pools": per_pool}
+    return summary, sorted(lines)
+
+
+def node_snapshot(item):
+    shape(item, "stake delegations poolParams")
+    return snapshot(mapping(item["stake"], credential, amount),
+                    mapping(item["delegations"], credential, hex28),
+                    mapping(item["poolParams"], hex28, pool_params))
+
+
+def reward_update(item):
+    shape(item, "deltaT deltaR rs deltaF nonMyopic")
+    lines = []
+    total = 0
+    for name, rewards in item["rs"].items():
+        for entry in rewards:
+            shape(entry, "rewardType rewardPool rewardAmount")
+            kind = entry["rewardType"].removesuffix("Reward")
+            if kind not in ("Leader", "Member"):
+                raise Bad(f"unknown reward type {entry['rewardType']!r}")
+            paid = amount(entry["rewardAmount"])
+            total += paid
+            lines.append(f"{credential(name)} {kind} {hex28(entry['rewardPool'])} {paid}")
+    update = {"treasury": signed(item["deltaT"]), "reserves": signed(item["deltaR"]),
+              "fees": -signed(item["deltaF"]),
+              "pot": amount(item["nonMyopic"]["rewardPotNM"]), "accounts": len(item["rs"]),
+              "total": total, "digest": digest(lines)}
+    return update, sorted(lines)
+
+
+# Outputs of the UTxO set
+
+def pointer_number(data, at):
+    value = 0
+    while True:
+        byte = data[at]
+        value = value << 7 | byte & 0x7F
+        at += 1
+        if not byte & 0x80:
+            return value, at
+
+
+def stake_reference(address):
+    """The stake part of the address bytes of an output: a credential, a pointer (tuple) or
+    None."""
+    data = bytes.fromhex(address)
+    kind = data[0] >> 4
+    if kind < 4 and len(data) >= 57:
+        return f"{'script' if kind & 2 else 'key'}:{data[29:57].hex()}"
+    if kind in (4, 5):
+        slot, at = pointer_number(data, 29)
+        tx, at = pointer_number(data, at)
+        certificate, _ = pointer_number(data, at)
+        # A pointer beyond the ledger's sizes is normalized to (0, 0, 0).
+        if slot >= 2**32 or tx >= 2**16 or certificate >= 2**16:
+            return 0, 0, 0
+        return slot, tx, certificate
+    if kind in (6, 7, 8):  # enterprise or Byron
+        return None
+    raise Bad(f"not an output address: {address}")
+
+
+def output_stake(rows):
+    """({credential: coin}, {pointer: coin}) of the unspent outputs, without zeros."""
+    by_credential, by_pointer = {}, {}
+    for row in rows:
+        reference, coin = stake_reference(row[2]), row[3]
+        if reference is None or not coin:
+            continue
+        target = by_pointer if isinstance(reference, tuple) else by_credential
+        target[reference] = target.get(reference, 0) + coin
+    return by_credential, by_pointer
+
+
+def derived_now(registered, output_stakes, pools, protocol_major):
+    """The snapshot that the SNAP rule would take of this state."""
+    by_credential, by_pointer = output_stakes
+    stake, delegations = {}, {}
+    for name, account in registered.items():
+        if account["pool"] is None:
+            continue
+        delegations[name] = account["pool"]
+        coin = by_credential.get(name, 0) + account["reward"]
+        if protocol_major < CONWAY_MAJOR:
+            coin += sum(by_pointer.get(ptr, 0) for ptr in account["pointers"])
+        if coin:
+            stake[name] = coin
+    return snapshot(stake, delegations, pools)
+
+
+def governance(proposals, vstate):
+    """The DReps and the proposals of a Conway state, and their deposits."""
+    shape(vstate, "committeeState dreps numDormantEpochs")
+    dreps = mapping(vstate["dreps"], credential, lambda item: amount(item["deposit"]))
+    held = [amount(item["proposalProcedure"]["deposit"]) for item in proposals]
+    return {"dreps": len(dreps), "drepDeposits": sum(dreps.values()),
+            "dormantEpochs": amount(vstate["numDormantEpochs"]), "proposals": len(held),
+            "proposalDeposits": sum(held)}
+
+
+# The document
+
+def project(answers, detail=False):
+    """The document from the answers of the queries, and what the checks need besides it."""
+    ledger, tip = answers["ledger"], answers["tip"]
+    shape(ledger, "lastEpoch blocksBefore blocksCurrent stateBefore possibleRewardUpdate "
+                  "stakeDistrib")
+    state = shape(ledger["stateBefore"], "esAccountState esSnapshots esLState esNonMyopic")
+    account_state = shape(state["esAccountState"], "treasury reserves")
+    snapshots = shape(state["esSnapshots"], "pstakeMark pstakeSet pstakeGo feeSS")
+    lstate = shape(state["esLState"], "utxoState delegationState")
+    utxo_state = shape(lstate["utxoState"], "utxo deposited fees ppups stake", "donation")
+    delegation = shape(lstate["delegationState"], "dstate pstate", "vstate")
+    dstate = shape(delegation["dstate"], "unified fGenDelegs genDelegs irwd")
+    irwd = shape(dstate["irwd"], "iRReserves iRTreasury deltaReserves deltaTreasury")
+    pstate = shape(delegation["pstate"],
+                   "stakePoolParams futureStakePoolParams retiring deposits")
+    ppups = utxo_state["ppups"]
+
+    registered = accounts(dstate["unified"])
+    pools = mapping(pstate["stakePoolParams"], hex28, pool_params)
+    future = mapping(pstate["futureStakePoolParams"], hex28, pool_params)
+    retiring = mapping(pstate["retiring"], hex28, amount)
+    deposits = mapping(pstate["deposits"], hex28, amount)
+    if stray := (future.keys() | retiring.keys() | deposits.keys()) - pools.keys():
+        raise Bad(f"pool state of unregistered pools: {sorted(stray)}")
+    governed = None
+    if "currentPParams" in ppups:  # Conway
+        shape(ppups, "committee constitution currentPParams futurePParams nextRatifyState "
+                     "previousPParams proposals")
+        current, previous = ppups["currentPParams"], ppups["previousPParams"]
+        governed = governance(ppups["proposals"], delegation["vstate"])
+    else:
+        shape(ppups, "curPParams futureProposals prevPParams proposals")
+        current, previous = ppups["curPParams"], ppups["prevPParams"]
+    protocol = {"current": version(current), "previous": version(previous)}
+
+    rows = {"accounts": sorted(account_line(*item) for item in registered.items())}
+    stakes = {}
+    for name, key in (("mark", "pstakeMark"), ("set", "pstakeSet"), ("go", "pstakeGo")):
+        stakes[name], rows[name] = node_snapshot(snapshots[key])
+    outputs = answers["utxo"]
+    stakes["now"], rows["now"] = derived_now(registered, output_stake(outputs), pools,
+                                             protocol["current"][0])
+
+    update = ledger["possibleRewardUpdate"]
+    if update is None:
+        # The reward calculation starts after 4k/f slots of the epoch.
+        rupd, rows["rewards"] = ("pulsing" if tip["slotInEpoch"] > answers["window"]
+                                 else None), []
+    else:
+        rupd, rows["rewards"] = reward_update(update)
+
+    distribution = shape(ledger["stakeDistrib"], "pdTotalActiveStake unPoolDistr")
+    shares = {}
+    for pool, entry in distribution["unPoolDistr"].items():
+        shape(entry, "individualPoolStake individualPoolStakeVrf", "individualTotalPoolStake")
+        share = {"share": ratio(entry["individualPoolStake"]),
+                 "vrf": utxo.unhex(entry["individualPoolStakeVrf"], 32).hex()}
+        if "individualTotalPoolStake" in entry:
+            share["stake"] = amount(entry["individualTotalPoolStake"])
+        shares[hex28(pool)] = share
+
+    pots = {"reserves": amount(account_state["reserves"]),
+            "treasury": amount(account_state["treasury"]),
+            "fees": amount(utxo_state["fees"]),
+            "deposits": amount(utxo_state["deposited"]),
+            "feeSnapshot": amount(snapshots["feeSS"]),
+            "rewards": sum(account["reward"] for account in registered.values()),
+            "utxo": sum(row[3] for row in outputs)}
+    if "donation" in utxo_state:
+        pots["donation"] = amount(utxo_state["donation"])
+    elif governed is None:
+        pots["donation"] = 0
+    else:  # the CLI JSON of a Conway state leaves donations out
+        pots["donation"] = answers["supply"] - sum(
+            pots[key] for key in HOLDERS if key != "donation")
+
+    document = {
+        "format": FORMAT, "network": answers["network"], "era": tip["era"],
+        "point": {"slot": tip["slot"], "hash": tip["hash"]}, "epoch": ledger["lastEpoch"],
+        "protocol": protocol,
+        "parameters": {"current": parameters(current), "previous": parameters(previous)},
+        "nonces": nonces(answers["chain"]),
+        "pots": pots,
+        "blocks": {name: mapping(ledger[key], hex28, amount) for name, key in
+                   (("previous", "blocksBefore"), ("current", "blocksCurrent"))},
+        "instantaneous": {
+            "reserves": sum(mapping(irwd["iRReserves"], credential, amount).values()),
+            "treasury": sum(mapping(irwd["iRTreasury"], credential, amount).values()),
+            "deltaReserves": signed(irwd["deltaReserves"]),
+            "deltaTreasury": signed(irwd["deltaTreasury"])},
+        "accounts": {"registered": len(registered),
+                     "delegated": sum(a["pool"] is not None for a in registered.values()),
+                     "rewards": sum(a["reward"] for a in registered.values()),
+                     "deposits": sum(a["deposit"] for a in registered.values()),
+                     "digest": digest(rows["accounts"])},
+        "pools": {pool: params | {"deposit": deposits.get(pool, 0),
+                                  "retiring": retiring.get(pool), "future": future.get(pool)}
+                  for pool, params in pools.items()},
+        "snapshots": stakes,
+        "distribution": {"total": amount(distribution["pdTotalActiveStake"]), "pools": shares},
+        "rewardUpdate": rupd,
+    }
+    if governed is not None:
+        document["governance"] = governed
+    if detail:
+        document["rows"] = rows
+    internals = {"accounts": registered, "stake": utxo_state["stake"], "rows": rows,
+                 "implied": governed is not None and "donation" not in utxo_state}
+    return document, internals
+
+
+# Independent checks
+
+def bech32_encode(prefix, data):
+    values, bits, size = [], 0, 0
+    for byte in data:
+        bits, size = (bits << 8 | byte) & 0xFFF, size + 8
+        while size >= 5:
+            size -= 5
+            values.append(bits >> size & 31)
+    if size:
+        values.append(bits << (5 - size) & 31)
+    expanded = [ord(c) >> 5 for c in prefix] + [0] + [ord(c) & 31 for c in prefix]
+    check = utxo.polymod(expanded + values + [0] * 6) ^ 1
+    values += [check >> 5 * (5 - i) & 31 for i in range(6)]
+    return prefix + "1" + "".join(utxo.BECH32[value] for value in values)
+
+
+def pool_of(text):
+    prefix, raw = utxo.bech32(text)
+    if prefix != "pool" or len(raw) != 28:
+        raise Bad(f"not a pool id: {text}")
+    return raw.hex()
+
+
+def stake_address(name, mainnet):
+    kind, value = name.split(":")
+    header = (0xF0 if kind == "script" else 0xE0) | mainnet
+    return bech32_encode("stake" if mainnet else "stake_test", bytes([header]) + bytes.fromhex(value))
+
+
+def sample(registered, size):
+    """Up to `size` accounts: those with the largest rewards, then the first ones."""
+    richest = sorted(registered, key=lambda name: (-registered[name]["reward"], name))
+    chosen = dict.fromkeys(richest[:size // 2] + sorted(registered))
+    return list(chosen)[:size]
+
+
+def require(condition, what, found, expected):
+    if not condition:
+        raise Bad(f"{what}: {repr(found)[:200]} against {repr(expected)[:200]}")
+
+
+def checks(document, internals, answers, query, size):
+    """Compare the document with other queries; returns the report lines."""
+    pots, report = document["pots"], []
+    total = sum(pots[key] for key in HOLDERS)
+    require(total == answers["supply"] and pots["donation"] >= 0,
+            "lovelace against the maximum supply", total, answers["supply"])
+    note = (f", of which {pots['donation']} donations implied by this sum (not in the JSON)"
+            if internals["implied"] and pots["donation"] else "")
+    report.append(f"check supply: {total} lovelace in all pots{note}")
+
+    held = document["accounts"]["deposits"] + sum(
+        pool["deposit"] for pool in document["pools"].values())
+    if "governance" in document:
+        held += (document["governance"]["drepDeposits"]
+                 + document["governance"]["proposalDeposits"])
+    require(held == pots["deposits"], "deposits in the delegation state", held, pots["deposits"])
+    report.append(f"check deposits: {held} lovelace")
+
+    stake = shape(internals["stake"], "credentials", "pointers")  # no pointers in Conway
+    node = ({k: v for k, v in mapping(stake["credentials"], credential, amount).items() if v},
+            {k: v for k, v in pairs(stake.get("pointers", []), pointer, amount).items() if v})
+    derived = output_stake(answers["utxo"])
+    if document["protocol"]["current"][0] >= CONWAY_MAJOR:
+        derived = derived[0], {}  # Conway no longer tracks the stake of pointers
+    require(node == derived, "stake of outputs, node against UTxO set", node, derived)
+    report.append(f"check output stake: {len(derived[0])} credentials, {len(derived[1])} "
+                  "pointers")
+
+    if answers["snapshot"] is None:
+        report.append("check stake-snapshot: unavailable in this era")
+    else:
+        for name, key in (("mark", "stakeMark"), ("set", "stakeSet"), ("go", "stakeGo")):
+            held = {pool: item["stake"]
+                    for pool, item in document["snapshots"][name]["pools"].items()}
+            other = {hex28(pool): item[key]
+                     for pool, item in answers["snapshot"]["pools"].items()}
+            require(all(other.get(pool, 0) == coin for pool, coin in held.items())
+                    and all(held.get(pool, 0) == coin for pool, coin in other.items()),
+                    f"{name} stake per pool, ledger state against stake-snapshot", held, other)
+            require(answers["snapshot"]["total"][key] == document["snapshots"][name]["stake"],
+                    f"total {name} stake", document["snapshots"][name]["stake"],
+                    answers["snapshot"]["total"][key])
+        report.append(f"check stake-snapshot: mark, set and go of "
+                      f"{len(answers['snapshot']['pools'])} pools")
+
+    # stake-distribution is the current snapshot as a share of the circulating supply.
+    circulation = answers["supply"] - pots["reserves"]
+    held = {pool: item["stake"]
+            for pool, item in document["snapshots"]["now"]["pools"].items()}
+    other = {pool_of(pool): Fraction(ratio(item))
+             for pool, item in answers["distribution"].items()}
+    require(all(share == Fraction(held.get(pool, 0), circulation)
+                for pool, share in other.items())
+            and all(pool in other for pool, coin in held.items() if coin),
+            "derived current stake against stake-distribution", held, other)
+    report.append(f"check stake-distribution: derived current stake of {len(other)} pools")
+
+    # The stored leader distribution is the set snapshot. In the first epoch of a chain with a
+    # genesis staking, before any boundary, it comes from that staking, which is the mark.
+    seeded = document["distribution"]["pools"] and not document["snapshots"]["set"]["pools"]
+    name = "mark" if seeded else "set"
+    total = document["distribution"]["total"]
+    held = {pool: item["stake"]
+            for pool, item in document["snapshots"][name]["pools"].items() if item["stake"]}
+    stored = {pool: Fraction(item["share"]) * total
+              for pool, item in document["distribution"]["pools"].items() if item["share"] != "0/1"}
+    require(stored == held, f"leader distribution against the {name} snapshot", stored, held)
+    report.append(f"check leader distribution: {name} snapshot of {len(held)} pools")
+
+    if answers["pools"] is None:
+        report.append("check pool-state: unavailable in this era")
+    else:
+        listed = mapping(answers["pools"], hex28, lambda item: shape(
+            item, "poolParams futurePoolParams retiring"))
+        for pool, item in listed.items():
+            params = document["pools"].get(pool)
+            require(params is not None and item["poolParams"] is not None
+                    and pool_params(item["poolParams"]) == {
+                        k: v for k, v in params.items()
+                        if k not in ("deposit", "retiring", "future")}
+                    and item["retiring"] == params["retiring"]
+                    and (item["futurePoolParams"] and pool_params(item["futurePoolParams"]))
+                    == params["future"], f"pool {pool}, ledger state against pool-state",
+                    params, item)
+        require(listed.keys() == document["pools"].keys(), "registered pools",
+                sorted(document["pools"]), sorted(listed))
+        report.append(f"check pool-state: {len(listed)} pools")
+
+    major, minor = document["protocol"]["current"]
+    found = shape(answers["parameters"]["protocolVersion"], "major minor")
+    require((found["major"], found["minor"]) == (major, minor), "protocol version",
+            (major, minor), found)
+
+    registered = internals["accounts"]
+    chosen = sample(registered, size)
+    checked = 0
+    for name in chosen:
+        account = registered[name]
+        address = stake_address(name, answers["mainnet"])
+        found = optional(query, "stake-address-info", "--address", address)
+        if found is None:
+            break
+        [info] = found
+        pool = info.get("delegation", info.get("stakeDelegation"))
+        deposit = info.get("delegationDeposit", info.get("stakeRegistrationDeposit"))
+        found = (info["rewardAccountBalance"], deposit, pool and pool_of(pool))
+        expected = (account["reward"], account["deposit"], account["pool"])
+        require(found == expected, f"account {name}, ledger state against stake-address-info",
+                expected, found)
+        checked += 1
+    if checked < len(chosen):
+        report.append("check stake-address-info: unavailable in this era")
+    else:
+        report.append(f"check stake-address-info: {checked} of {len(registered)} accounts")
+
+    update = document["rewardUpdate"]
+    if isinstance(update, dict):
+        rest = update["treasury"] + update["reserves"] + update["total"] - update["fees"]
+        require(rest == 0, "reward update moves value out of the pots", rest, 0)
+        report.append(f"check reward update: pots and rewards balance ({update['total']} paid)")
+    return report
+
+
+# Commands
+
+def lab_genesis(config):
+    """The Shelley genesis of the node configuration."""
+    found = re.search(r"^\s*\"?ShelleyGenesisFile\"?\s*:\s*\"?([^\"\s,]+)", config.read_text(),
+                      re.M)
+    if not found:
+        raise Bad(f"no ShelleyGenesisFile in {config}")
+    return read_json((config.parent / found[1]).read_bytes())
+
+
+def optional(query, *what):
+    """The JSON answer, or None if cardano-cli cannot ask this query in the node's era."""
+    try:
+        return read_json(query(*what))
+    except Bad as error:
+        if "Specified query era" not in str(error):
+            raise
+        return None
+
+
+def ask(query):
+    """The answers of the node's queries that the document and the checks use. They come from
+    stdout, which holds JSON in all releases; --out-file of ledger-state and protocol-state is
+    CBOR before cardano-cli 10.11, and stake-distribution prints a table without it."""
+    answers = {name: read_json(query(*what)) for name, what in (
+        ("ledger", ("ledger-state",)), ("chain", ("protocol-state",)),
+        ("parameters", ("protocol-parameters",)))}
+    answers["pools"] = optional(query, "pool-state", "--all-stake-pools")
+    answers["snapshot"] = optional(query, "stake-snapshot", "--all-stake-pools")
+    with tempfile.TemporaryDirectory(prefix="epoch.") as scratch:
+        shares, outputs = Path(scratch, "distribution"), Path(scratch, "utxo")
+        query("stake-distribution", "--out-file", str(shares))
+        answers["distribution"] = read_json(shares.read_bytes())
+        # JSON: cardano-cli 10.1 has no CBOR output for UTxO. Only address and coin are used.
+        query("utxo", "--whole-utxo", "--output-json", "--out-file", str(outputs))
+        answers["utxo"] = utxo.from_json(outputs.read_bytes())
+    return answers
+
+
+def dump_command(args):
+    network, config = os.environ.get("REFERENCE_PROFILE"), os.environ.get("REFERENCE_CONFIG")
+    if not (network and config):
+        raise Bad("dump needs the environment of the lab (REFERENCE_PROFILE, REFERENCE_CONFIG)")
+    genesis = lab_genesis(Path(config))
+    query = utxo.node_query(args)
+    tip = utxo.lab_tip(query)
+    answers = ask(query)
+    window = 4 * amount(genesis["securityParam"]) / Fraction(genesis["activeSlotsCoeff"])
+    answers |= {"tip": tip, "network": network, "window": window,
+                "supply": amount(genesis["maxLovelaceSupply"]),
+                "mainnet": NETWORK_IDS[genesis["networkId"]]}
+    document, internals = project(answers, args.detail)
+    report = checks(document, internals, answers, query, args.sample)
+    if utxo.lab_tip(query)["hash"] != tip["hash"]:
+        raise Bad("the tip moved during the queries")
+    args.out.write_text(json.dumps(document, indent=1, sort_keys=True) + "\n")
+    print(f"point slot {tip['slot']} {tip['hash']} epoch {document['epoch']} ({tip['era']})")
+    print("\n".join(overview(document)))
+    print("\n".join(report))
+    return 0
+
+
+def overview(document):
+    """A few lines about the document."""
+    pots, stakes = document["pots"], document["snapshots"]
+    update = document["rewardUpdate"]
+    return [
+        f"protocol {'.'.join(map(str, document['protocol']['current']))}, epoch nonce "
+        f"{document['nonces']['epoch']}",
+        "pots " + ", ".join(f"{key} {value}" for key, value in pots.items()),
+        f"accounts {document['accounts']['registered']}, pools {len(document['pools'])}",
+        "stake " + ", ".join(f"{name} {stakes[name]['stake']} of {stakes[name]['stakers']}"
+                             for name in ("mark", "set", "go", "now")),
+        f"reward update {update if not isinstance(update, dict) else update['total']}",
+    ]
+
+
+# Comparison
+
+MISSING = object()
+
+
+def differences(a, b, path, partial, omitted):
+    """(path, A value, B value) of each difference; `partial` ignores what only A has and
+    records it in `omitted`."""
+    if partial and a == "pulsing":
+        omitted.append(f"{path} (pulsing in A)")
+        return
+    if isinstance(a, dict) and isinstance(b, dict):
+        rank = {name: i for i, name in enumerate(SECTIONS)} if not path else {}
+        for key in sorted(a.keys() | b.keys(), key=lambda k: (rank.get(k, len(rank)), k)):
+            inner = f"{path}.{key}" if path else key
+            if key not in b:
+                if partial or key == "rows":
+                    omitted.append(inner)
+                else:
+                    yield inner, a[key], MISSING
+            elif key not in a:
+                if key == "rows":
+                    omitted.append(inner)
+                else:
+                    yield inner, MISSING, b[key]
+            else:
+                yield from differences(a[key], b[key], inner, partial, omitted)
+    elif isinstance(a, list) and isinstance(b, list):
+        for i in range(max(len(a), len(b))):
+            inner = f"{path}[{i}]"
+            yield from differences(a[i] if i < len(a) else MISSING,
+                                   b[i] if i < len(b) else MISSING, inner, partial, omitted)
+    elif type(a) is not type(b) or a != b:
+        yield path, a, b
+
+
+def load(path):
+    document = read_json(Path(path).read_bytes())
+    if not isinstance(document, dict) or document.get("format") != FORMAT:
+        raise Bad(f"{path} is not a {FORMAT} document")
+    return document
+
+
+def shown(value):
+    if value is MISSING:
+        return "(absent)"
+    return json.dumps(value, default=str, sort_keys=True)[:200]
+
+
+def compare_command(args):
+    a, b = load(args.a), load(args.b)
+    for key in ("network", "point"):
+        if key in b and a.get(key) != b[key] and not args.any_point:
+            raise Bad(f"different {key}: A {a.get(key)}, B {b[key]} (--any-point compares "
+                      "anyway)")
+    if "point" not in b:
+        raise Bad("B names no point")
+    for side, document in (("A", a), ("B", b)):
+        point = document["point"]
+        print(f"{side} {document.get('network', '-')} epoch {document.get('epoch', '-')} "
+              f"slot {point['slot']} {point['hash']}")
+    omitted = []
+    found = list(differences(a, b, "", args.partial, omitted))
+    if omitted:
+        print(f"not compared ({len(omitted)}): {', '.join(omitted[:20])}"
+              + (" ..." if len(omitted) > 20 else ""))
+    if not found:
+        print("same")
+        return 0
+    counts = {}
+    for path, _, _ in found:
+        section = re.split(r"[.\[]", path)[0]
+        counts[section] = counts.get(section, 0) + 1
+    print(f"differences {len(found)}: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
+    path, x, y = found[0]
+    print(f"first difference {path}: A {shown(x)}, B {shown(y)}")
+    for path, x, y in found[1:args.show]:
+        print(f"  also {path}: A {shown(x)}, B {shown(y)}")
+    return 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(required=True, metavar="COMMAND")
+
+    command = commands.add_parser("dump", help="query the reference node and check its answers")
+    command.add_argument("--out", type=Path, required=True, help="the document to write")
+    command.add_argument("--detail", action="store_true", help="include the digest lines")
+    command.add_argument("--sample", type=int, default=8,
+                         help="accounts to check with stake-address-info")
+    utxo.add_node_arguments(command)
+    command.set_defaults(run=dump_command)
+
+    command = commands.add_parser("compare", help="count differences, show the first ones")
+    command.add_argument("a", help="the reference document")
+    command.add_argument("b")
+    command.add_argument("--partial", action="store_true",
+                         help="check only the fields that B has")
+    command.add_argument("--any-point", action="store_true",
+                         help="compare documents of different points")
+    command.add_argument("--show", type=int, default=5, help="differences to print")
+    command.set_defaults(run=compare_command)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.run(args)
+    except (Bad, OSError, ValueError, KeyError, IndexError, TypeError,
+            subprocess.SubprocessError) as error:
+        print(f"epoch: {type(error).__name__}: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

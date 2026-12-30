@@ -26,7 +26,8 @@ it is not a ledger or state hash.
 dump asks the node for its whole UTxO set as CBOR and as JSON. It fails unless the tip stays
 at the point of the lab, the two answers agree in all that the JSON keeps exactly (all but the
 hash of a native reference script), and known outputs agree: the Byron genesis balances and
-the public blocks of fixtures/txseq.
+the public blocks of fixtures/txseq. cardano-cli 10.1 (Prime) has no CBOR output: dump then
+takes the JSON alone, without that cross-check.
 """
 
 import argparse
@@ -610,21 +611,25 @@ def controls(rows, network, tip_slot, genesis, fixtures=FIXTURES):
     return report
 
 
-# Commands
+# The node of the lab
 
-def dump_command(args):
-    env = os.environ
-    cli = args.cli or env.get("REFERENCE_CLI")
-    socket = args.socket or env.get("REFERENCE_SOCKET")
-    magic = args.magic or env.get("REFERENCE_MAGIC")
-    network, config = env.get("REFERENCE_PROFILE"), env.get("REFERENCE_CONFIG")
+def add_node_arguments(command):
+    command.add_argument("--cli", help="cardano-cli (default: $REFERENCE_CLI)")
+    command.add_argument("--socket", help="node socket (default: $REFERENCE_SOCKET)")
+    command.add_argument("--magic", type=int, help="network magic (default: $REFERENCE_MAGIC)")
+    command.add_argument("--timeout", type=float, default=600, help="seconds per query")
+
+
+def node_query(args):
+    """query(*what): the output of `cardano-cli query what...` on the node of the lab, or of
+    --cli, --socket and --magic."""
+    cli = args.cli or os.environ.get("REFERENCE_CLI")
+    socket = args.socket or os.environ.get("REFERENCE_SOCKET")
+    magic = args.magic or os.environ.get("REFERENCE_MAGIC")
     if not (cli and socket and magic):
         raise Bad("run inside tools/reference/reference.py, or give --cli, --socket and --magic")
-    if not args.no_controls and not (network and config):
-        raise Bad("the controls need the environment of the lab; use --no-controls")
-
-    # Both Vector networks use the magic of Cardano mainnet with network id Mainnet, which
-    # --mainnet states; cardano-cli 11 refuses --testnet-magic for them.
+    # Both Vector networks and Prime mainnet use the magic of Cardano mainnet with network id
+    # Mainnet, which --mainnet states; cardano-cli 11 refuses --testnet-magic for them.
     flags = (["--mainnet"] if str(magic) == "764824073" else ["--testnet-magic", str(magic)])
 
     def query(*what):
@@ -635,23 +640,54 @@ def dump_command(args):
             raise Bad(f"cardano-cli query {what[0]} failed: {error}")
         return result.stdout
 
+    return query
+
+
+def lab_tip(query):
+    """The tip of the node, which must be the point of the lab."""
     tip = json.loads(query("tip"))
-    if env.get("REFERENCE_TIP_HASH") not in (None, tip["hash"]):
+    if os.environ.get("REFERENCE_TIP_HASH") not in (None, tip["hash"]):
         raise Bad(f"the node tip {tip['hash']} is not the point of the lab")
+    return tip
+
+
+# Commands
+
+def dump_command(args):
+    network, config = os.environ.get("REFERENCE_PROFILE"), os.environ.get("REFERENCE_CONFIG")
+    if not args.no_controls and not (network and config):
+        raise Bad("the controls need the environment of the lab; use --no-controls")
+    query = node_query(args)
+    tip = lab_tip(query)
     with tempfile.TemporaryDirectory(prefix="utxo.") as scratch:
-        answers = {form: Path(scratch, form) for form in ("cbor-bin", "json")}
-        for form, path in answers.items():
+        path = Path(scratch, "answer")
+
+        def answer(form):
             query("utxo", "--whole-utxo", f"--output-{form}", "--out-file", str(path))
-        rows = from_cbor(answers["cbor-bin"].read_bytes())
-        shown = from_json(answers["json"].read_bytes())
-    if json.loads(query("tip"))["hash"] != tip["hash"]:
+            return path.read_bytes()
+
+        shown = from_json(answer("json"))
+        try:
+            rows = from_cbor(answer("cbor-bin"))
+        except Bad as error:
+            if "--output-cbor-bin" not in str(error):  # cardano-cli 10.1 has no CBOR output
+                raise
+            rows = None
+    if lab_tip(query)["hash"] != tip["hash"]:
         raise Bad("the tip moved during the queries")
-    # Only the hash of a native reference script can be missing from the JSON.
-    scripts = {row[:2]: row[6] for row in rows}
-    shown = [(*row[:6], row[6] or scripts.get(row[:2])) for row in shown]
-    if rows != shown:
-        counts, _, first = compare(rows, shown)
-        raise Bad(f"the CBOR (A) and JSON (B) answers differ: {counts}, first {first}")
+    if rows is None:
+        if lost := [row for row in shown if None in row]:
+            raise Bad(f"{lost[0][0]}#{lost[0][1]}: this cardano-cli cannot give the bytes of a "
+                      "native reference script")
+        rows = shown
+        print("this cardano-cli has no CBOR output: the JSON answer is not cross-checked")
+    else:
+        # Only the hash of a native reference script can be missing from the JSON.
+        scripts = {row[:2]: row[6] for row in rows}
+        shown = [(*row[:6], row[6] or scripts.get(row[:2])) for row in shown]
+        if rows != shown:
+            counts, _, first = compare(rows, shown)
+            raise Bad(f"the CBOR (A) and JSON (B) answers differ: {counts}, first {first}")
 
     headers = {"network": network} if network else {}
     headers |= {"point": f"{tip['slot']} {tip['hash']}", "era": tip["era"]}
@@ -712,10 +748,7 @@ def main(argv=None):
 
     command = commands.add_parser("dump", help="query the reference node and check its answer")
     command.add_argument("--out", type=Path, required=True, help="the canonical file to write")
-    command.add_argument("--cli", help="cardano-cli (default: $REFERENCE_CLI)")
-    command.add_argument("--socket", help="node socket (default: $REFERENCE_SOCKET)")
-    command.add_argument("--magic", type=int, help="network magic (default: $REFERENCE_MAGIC)")
-    command.add_argument("--timeout", type=float, default=600, help="seconds per query")
+    add_node_arguments(command)
     command.add_argument("--no-controls", action="store_true",
                          help="skip the genesis and block controls")
     command.set_defaults(run=dump_command)

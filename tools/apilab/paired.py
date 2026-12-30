@@ -25,8 +25,9 @@ loopback only; each manifest must be at the last block of that prefix. Then:
    the other CPUs. Marrow serves Ogmios on 127.0.0.1:1337 and Blockfrost on 3030, Dingo on 1338
    and 3031.
 2. Each is ready when its Ogmios (both tips and the height) and its Blockfrost
-   (/blocks/latest) answer the stock tip exactly, and, for Dingo, the indexer gauges hold that
-   block with no lag. The two sync at once: their ready_s is not a sync measurement.
+   (/blocks/latest) answer the stock tip exactly and its indexer gauges show that same
+   point without lag. Record progress each minute to distinguish recovery, sync and
+   indexing. The two sync at once: their ready_s is not a sync measurement.
 3. CLIENT, if given, runs once for each server (marrow, then dingo) to capture its answers. In
    its arguments {server}, {ogmios_url}, {blockfrost_url}, {ogmios_port}, {blockfrost_port},
    {pid}, {slot}, {hash}, {height} and {out} (a new folder) stand for the values of that run.
@@ -78,8 +79,16 @@ import workload  # noqa: E402
 SERVERS = ("marrow", "dingo")
 APIS = ("ogmios", "blockfrost")
 SOURCE_PORT = 24600  # the stock node; all ports are private to its loopback
-PORTS = {"marrow": {"node": 24701, "ogmios": 1337, "blockfrost": 3030},
+PORTS = {"marrow": {"node": 24701, "ogmios": 1337, "blockfrost": 3030, "metrics": 12797},
          "dingo": {"node": 24702, "ogmios": 1338, "blockfrost": 3031, "metrics": 12798}}
+MEASURES = {
+    "marrow": {"marrow_" + key for key in (
+        "recovery_height", "recovery_target", "validated_slot", "blockfrost_slot",
+        "blockfrost_current", "blockfrost_gap_slots", "blockfrost_history_stops_total",
+        "blockfrost_catchup_seconds_total", "api_seconds_total", "api_max_turn_seconds",
+        "api_queued_bytes", "ogmios_readers", "ogmios_requests_total", "blockfrost_requests_total")},
+    "dingo": {"dingo_indexer_tip_slot", "dingo_indexer_lag_blocks"},
+}
 POLL = 0.5
 IDLE_WINDOW = 5.0  # seconds
 IDLE_CPU = 0.5  # CPU seconds of a server in that window: it no longer syncs or indexes
@@ -285,7 +294,7 @@ def server_command(plan, name, run):
     else:
         argv += ["--ogmios-host", "127.0.0.1", "--ogmios-port", ports["ogmios"],
                  "--blockfrost-host", "127.0.0.1", "--blockfrost-port", ports["blockfrost"],
-                 "--metrics-port", 0, "--health-port", 0]
+                 "--metrics-port", ports["metrics"], "--health-port", 0]
     return [str(part) for part in argv], {"PATH": os.defpath, "HOME": str(run), **spec["env"]}
 
 
@@ -307,6 +316,25 @@ def start(plan, name, unit):
     return process, record
 
 
+def measures(name):
+    """Only fixed metric names, never arbitrary labels, addresses or request bodies."""
+    try:
+        status, data = workload.Http(PORTS[name]["metrics"], "", 5, False).exchange(
+            ("GET", "/metrics", None))
+        if status != 200:
+            return {"error": f"HTTP {status}"}
+        found = {}
+        for line in data.decode().splitlines():
+            if not line or line.startswith("#"):
+                continue
+            key = line.split(None, 1)[0].partition("{")[0]
+            if key in MEASURES[name]:
+                found[key] = float(line.rsplit(None, 1)[1])
+        return found
+    except workload.FAILURES as error:
+        return {"error": str(error)[:200]}
+
+
 def not_ready(name, tip):
     """Why server `name` does not serve the stock tip from both APIs, or None if it does."""
     ports = PORTS[name]
@@ -315,18 +343,15 @@ def not_ready(name, tip):
         session = workload.Http(ports[api], "/api/v0" if api == "blockfrost" else "", 30, True)
         if found := workload.at_point({"api": api, "point": point}, session):  # as the driver
             return f"{api}: {found[1]}"
-    if "metrics" in ports:  # Dingo answers while its index is up to 100 blocks behind
-        try:
-            _, data = workload.Http(ports["metrics"], "", 30, False).exchange(
-                ("GET", "/metrics", None))
-            gauges = {line.split("{")[0].split()[0]: float(line.rsplit(None, 1)[1])
-                      for line in data.decode().splitlines()
-                      if line.startswith("dingo_indexer_")}
-        except workload.FAILURES as error:
-            return f"metrics: {error}"
-        if (gauges.get("dingo_indexer_tip_slot") != tip["slot"]
-                or gauges.get("dingo_indexer_lag_blocks") != 0):
-            return f"indexer gauges {gauges}"
+    gauges = measures(name)
+    if name == "dingo":  # Dingo may serve a reply while its index is up to 100 blocks behind
+        current = (gauges.get("dingo_indexer_tip_slot") == tip["slot"]
+                   and gauges.get("dingo_indexer_lag_blocks") == 0)
+    else:
+        current = (gauges.get("marrow_blockfrost_slot") == tip["slot"]
+                   and gauges.get("marrow_blockfrost_current") == 1)
+    if not current:
+        return f"indexer gauges {gauges}"
     return None
 
 
@@ -360,7 +385,7 @@ def off_point(name, tip, below):
     return None
 
 
-def wait_ready(plan, processes, tip):
+def wait_ready(plan, processes, tip, progress):
     """Seconds from each server's start until both its APIs serve the stock tip. A copied
     database that cannot reach it fails early."""
     started = reported = time.monotonic()
@@ -381,11 +406,15 @@ def wait_ready(plan, processes, tip):
         if len(ready) == len(processes):
             return ready
         now = time.monotonic()
+        if now - reported >= 60 or now - started > plan["timeout"]:
+            reported = now
+            readings = {name: measures(name) for name in reasons}
+            progress.append({"elapsed_s": round(now - started, 2), "waiting": readings})
+            say(f"waiting: {reasons}; progress: {readings}")
+            if readings.get("marrow", {}).get("marrow_blockfrost_history_stops_total", 0):
+                raise reference.Failure("the Marrow history stopped; see the server log")
         if now - started > plan["timeout"]:
             raise reference.Failure(f"no stock tip after {plan['timeout']:.0f} s: {reasons}")
-        if now - reported >= 60:
-            reported = now
-            say(f"waiting: {reasons}")
         time.sleep(POLL)
 
 
@@ -478,7 +507,7 @@ def inside(plan):
         "harness": labfiles.hashes((*labfiles.SYNC, "tools/apilab/paired.py",
                                     "tools/apilab/workload.py")),
         "servers": {name: dict(plan["servers"][name]) for name in SERVERS},
-        "captures": [], "workloads": [],
+        "captures": [], "workloads": [], "progress": [],
     }
     unit = nodes.isolation(plan["memory"])
     processes = {}
@@ -496,8 +525,9 @@ def inside(plan):
             cleanup.callback(processes[name].kill)
             document["servers"][name].update(started)
         key = "open_s" if plan["databases"] else "ready_s"  # opening a copy is not a sync
-        for name, seconds in wait_ready(plan, processes, tip).items():
+        for name, seconds in wait_ready(plan, processes, tip, document["progress"]).items():
             document["servers"][name][key] = seconds
+            document["servers"][name]["at_start"] = measures(name)
         if plan["command"]:
             for name in SERVERS:
                 document["captures"].append(capture(plan, name, processes[name].child.pid, tip))
@@ -510,6 +540,7 @@ def inside(plan):
             if reason := not_ready(name, tip):
                 raise reference.Failure(f"{name} left the point: {reason}")
             document["servers"][name]["usage"] = process.usage()
+            document["servers"][name]["at_end"] = measures(name)
         for name, process in processes.items():
             document["servers"][name]["stop"] = dict(zip(("status", "seconds"), process.stop()))
     except Exception as error:  # a server's fault fails the run; the report keeps the evidence

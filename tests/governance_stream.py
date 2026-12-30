@@ -34,6 +34,7 @@ from pathlib import Path
 import select
 import signal
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -79,7 +80,7 @@ def read_reply(client, query):
             first = last
         if select.select([client.socket], [], [], IDLE_S)[0]:
             continue
-        end = frame.feed(data[parsed:])
+        end = frame.feed(memoryview(data)[parsed:])
         if end is not None:
             break
         parsed = len(data)
@@ -91,16 +92,19 @@ def compare(client, stock, at=0, upto=None):
     """Read segments of a reply from offset `at` to `upto`, by default to the end of `stock`;
     they repeat the stock MsgResult. No CBOR item has a shorter prefix that is a whole item,
     so equal bytes of the same length are the whole reply."""
-    view = memoryview(stock)
     while at < (len(stock) if upto is None else upto):
         part = client.segment()
-        if part != view[at:at + len(part)]:
-            common = min(len(part), len(stock) - at)
-            found = matrix.differ_at(part, view[at:], common)
-            offset = at + (common if found is None else found)
+        # Compare byte buffers directly. memoryview equality walks the
+        # elements in Python's format order and distorts large timings.
+        expected = stock[at:at + len(part)]
+        if part != expected:
+            found = matrix.differ_at(part, expected, len(expected))
+            offset = at + (len(expected) if found is None else found)
+            with memoryview(stock) as view:
+                path = matrix.locate(view[2:], offset - 2)
             raise AssertionError(
                 f'differs from stock at result byte {offset - 2} of {len(stock) - 2} '
-                f'({matrix.locate(view[2:], offset - 2)}): stock {view[offset:offset + 24].hex()}, '
+                f'({path}): stock {stock[offset:offset + 24].hex()}, '
                 f'target {part[offset - at:offset - at + 24].hex()}')
         at += len(part)
     return at
@@ -252,23 +256,35 @@ def held_read(args, path, magic, point, query, stock, ratify, answers):
     return {'bytes_before': at - 2, 'bytes_after': len(stock) - at, 'rest_s': rest, 'second_client': served}
 
 
+def read_quarter(client, query, stock):
+    """Stop even inside a mux segment. The caller must close this connection."""
+    client.send(n2c.STATE_QUERY, [3, query])
+    at, stop = 0, len(stock) // 4
+    while at < stop:
+        _, protocol, size = struct.unpack('>IHH', client.exactly(8))
+        assert protocol == 0x8000 | n2c.STATE_QUERY and size, (protocol, size)
+        end = min(stop, at + size)
+        assert client.exactly(end - at) == stock[at:end], f'different segment at byte {at}'
+        at = end
+    return at
+
+
 def cancelled(path, magic, point, query, stock):
     """A client closes after a quarter of a large reply; the next one reads all of it."""
     with session(path, magic, point) as client:
-        client.send(n2c.STATE_QUERY, [3, query])
-        taken = compare(client, stock, upto=len(stock) // 4)
+        taken = read_quarter(client, query, stock)
     with session(path, magic, point) as client:
         return {'closed_after_bytes': taken, 'next_s': same_reply(client, query, stock)}
 
 
-def wait_ready(node, sock, magic, wanted, timeout):
+def wait_ready(node, sock, magic, wanted, timeout, version):
     """Marrow opens its socket when its stored ledger is ready. With no peer its point is then
     final: another point is a database of another height."""
     deadline = time.monotonic() + timeout
     while True:
         relay.check_running(node)
         try:
-            with n2c.Client(sock, magic, timeout=30, version=VERSION) as client:
+            with n2c.Client(sock, magic, timeout=30, version=version) as client:
                 found = relay.point(client)
             break
         except (FileNotFoundError, ConnectionRefusedError):
@@ -280,7 +296,7 @@ def wait_ready(node, sock, magic, wanted, timeout):
 
 
 @contextlib.contextmanager
-def marrow(args, info, work, wanted):
+def marrow(args, info, work, wanted, version=VERSION):
     """The socket of Marrow on the database, with no peer, at the reference tip."""
     sock, topology = work / 'node.socket', work / 'topology.json'
     topology.write_text(json.dumps(relay.topology(info['profile'], None)))
@@ -295,7 +311,7 @@ def marrow(args, info, work, wanted):
     launch += ['--topology', topology, '--socket-path', sock, '--port', str(relay.RELAY_PORT)]
     started = time.monotonic()
     with relay.running(launch, work, 'marrow', signal.SIGTERM) as node:
-        wait_ready(node, sock, info['magic'], wanted, args.timeout)
+        wait_ready(node, sock, info['magic'], wanted, args.timeout, version)
         print(f'marrow ready after {time.monotonic() - started:.2f} s', flush=True)
         yield sock
         relay.check_running(node)

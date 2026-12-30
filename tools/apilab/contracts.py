@@ -71,6 +71,13 @@ CORRECTIONS = (
     "policy-id propertyNames pattern",
     "Blockfrost empty_object matches only {}: the spec uses it as the anyOf alternative for a "
     "pool without metadata",
+    "cardano.json Genesis<Byron>: it requires a non-existent 'protocolParameters' and types "
+    "'updatableParameters' as Shelley parameters; the server emits the Byron parameters there "
+    "(Data/Json/Byron.hs encodeGenesisData, encodeProtocolParameters)",
+    "cardano.json BootstrapOperationalCertificate: the keys are 64-byte extended keys "
+    "(Byron.hs encodeACertificate), not 32-byte VerificationKey",
+    "ogmios.json QueryNetworkInvalidGenesis: the 2004 error response (Data/Protocol/"
+    "StateQuery.hs) requires 'result' instead of 'error' and is listed as a genesis result",
 )
 OGMIOS_GROUPS = {"findIntersection": "chain-sync", "nextBlock": "chain-sync",
                  "submitTransaction": "transactions", "evaluateTransaction": "transactions",
@@ -265,11 +272,18 @@ def ecma(pattern):
 
 
 def score(problems, path):
-    """Rank failed alternatives: a wrong type or a wrong discriminator of the value is worse."""
+    """Rank failed alternatives, lowest first: a wrong type, a wrong discriminator, then the
+    members missing or unknown at the value's own level (an alternative for another message
+    fails there); problems deeper in the value only break ties."""
     direct = path + "."
+
+    def own(problem):
+        name = problem.path.removeprefix(direct)
+        return problem.path.startswith(direct) and "." not in name and "[" not in name
+
     return (any(p.kind == "type" and p.path == path for p in problems),
-            sum(p.kind == "value" and p.path.startswith(direct) and "." not in
-                p.path[len(direct):] for p in problems),
+            sum(p.kind == "value" and own(p) for p in problems),
+            sum(p.kind in ("missing", "extra") and own(p) for p in problems),
             len(problems))
 
 
@@ -356,13 +370,22 @@ class Schemas:
                 out.append(Problem("extra", at, "field not in the schema"))
 
     def _branches(self, value, branches, keyword, base, path, closed, out):
-        results = [self.problems(value, branch, base, path, closed)
+        results = [(self.problems(value, branch, base, path, closed), branch)
                    for branch in self._tagged(value, branches, base)]
-        matches = sum(not result for result in results)
+        matches = sum(not found for found, _ in results)
         if not matches:
-            out.extend(min(results, key=lambda result: score(result, path)))
+            found, branch = min(results, key=lambda result: score(result[0], path))
+            if title := self._title(branch, base):  # say which shape the problems are against
+                found = [p if "[against " in p.detail else
+                         p._replace(detail=f"{p.detail} [against {title}]") for p in found]
+            out.extend(found)
         elif matches > 1 and keyword == "oneOf":
             out.append(Problem("value", path, f"matches {matches} oneOf alternatives"))
+
+    def _title(self, schema, base):
+        while "$ref" in schema:
+            schema, base = self.resolve(schema["$ref"], base)
+        return schema.get("title")
 
     def _tagged(self, value, branches, base):
         """The alternatives whose enum discriminators admit the value, else all of them."""
@@ -430,6 +453,19 @@ class Ogmios:
         transfer["propertyNames"] = {"pattern": "^([0-9a-f]{56}|stake(_test)?1[0-9a-z]+)$"}
         rewards = ogmios["definitions"]["ProjectedRewards"]["additionalProperties"]
         rewards["propertyNames"] = {"$ref": "cardano.json#/definitions/StakePoolId"}
+        byron = cardano["definitions"]["Genesis<Byron>"]
+        byron["required"] = ["updatableParameters" if name == "protocolParameters" else name
+                             for name in byron["required"]]
+        byron["properties"]["updatableParameters"] = {
+            "$ref": "cardano.json#/definitions/BootstrapProtocolParameters"}
+        certificate = cardano["definitions"]["BootstrapOperationalCertificate"]["properties"]
+        for role in ("issuer", "delegate"):
+            certificate[role]["properties"]["verificationKey"] = {
+                "$ref": "cardano.json#/definitions/ExtendedVerificationKey"}
+        ogmios["properties"]["QueryNetworkInvalidGenesis"]["required"] = [
+            "jsonrpc", "method", "error"]
+        genesis = ogmios["properties"]["QueryNetworkGenesisConfigurationResponse"]["properties"]
+        genesis["result"] = genesis["result"]["oneOf"][1]  # an error response is not a result
         self.schemas = Schemas({"ogmios.json": ogmios, "cardano.json": cardano})
         self.rpc_error = (rpc, "ogmios.json#/properties/RpcError")
         self.requests, results, errors = {}, {}, {}
@@ -1094,11 +1130,17 @@ def ogmios_cases(values, add):
 def blockfrost_cases(blockfrost, values, add):
     get = values.get
     zero = "0" * 64
+    int32 = 2 ** 31 - 1
     names = {"hash_or_number": "block_hash", "slot_number": "slot", "epoch_number": "epoch",
              "hash": "tx_hash", "address": "address", "asset": "asset", "policy_id": "policy_id"}
-    unknown = {"hash_or_number": zero, "slot_number": 10 ** 12, "epoch_number": 10 ** 9,
+    # The upstream server, blockfrost-backend-ryo v7.0.1 (97ed267, openapi v0.1.93): slot, epoch
+    # and block numbers are signed int32, else 400. Digits are a block number (64 zeros is block
+    # 0: src/sql/blocks/blocks_hash_or_number.sql), so the unknown block hash has letters. A tx
+    # hash has no format check (src/routes/txs/hash): a malformed one is 404, not 400.
+    unknown = {"hash_or_number": "f" * 64, "slot_number": int32, "epoch_number": 10 ** 9,
                "hash": zero, "address": get("unused_address"), "asset": "0" * 56,
                "policy_id": "0" * 56}
+    numbers = ("hash_or_number", "slot_number", "epoch_number")
 
     def step(path, expect, query="", **extra):
         return [{"method": "GET", "path": path, "query": query, "expect": expect} | extra]
@@ -1110,8 +1152,8 @@ def blockfrost_cases(blockfrost, values, add):
         slug = "bf" + template.replace("{", "").replace("}", "").replace("/", "-")
         if verb == "POST":  # /tx/submit
             for case_id, body, status, needs in (
-                    (slug, get("lab_tx_cbor"), 200, ("lab_tx_cbor",)), (f"{slug}-empty", "", 400, ()),
-                    (f"{slug}-garbage", "00", 400, ())):
+                    (slug, get("lab_tx_cbor"), 200, ("lab_tx_cbor",)),
+                    (f"{slug}-empty", "", 400, ()), (f"{slug}-garbage", "00", 400, ())):
                 add(case_id, "blockfrost", key, "http",
                     "spec, an isolated lab only" if needs else "upstream service",
                     [{"method": "POST", "path": template, "query": "", "body_hex": body,
@@ -1131,19 +1173,29 @@ def blockfrost_cases(blockfrost, values, add):
                 ("block_number",))
         if params:
             first = params[0]
+            others = tuple(v for p, v in keys.items() if p != first)
             if "404" in operation["responses"]:
                 missing = real | {first: unknown[first]}
                 address = first == "address"
                 add(f"{slug}-unknown", "blockfrost", key, "http",
                     "upstream service: an unused address is 404" if address else "spec",
                     step(template.format(**missing), {"status": 404}),
-                    tuple(v for p, v in keys.items() if p != first)
-                    + (("unused_address",) if address else ()))
+                    others + (("unused_address",) if address else ()))
+                if first == "hash_or_number":
+                    add(f"{slug}-unknown-number", "blockfrost", key, "http", "upstream service",
+                        step(template.format(hash_or_number=int32), {"status": 404}))
             integer = blockfrost.parameters(key, "path")[first].get("type") == "integer"
             add(f"{slug}-malformed", "blockfrost", key, "http",
                 "spec" if integer else "upstream service",
-                step(template.format(**real | {first: "zz"}), {"status": 400}),
-                tuple(v for p, v in keys.items() if p != first))
+                step(template.format(**real | {first: "zz"}),
+                     {"status": 404 if first == "hash" else 400}), others)
+            for name in params:
+                if name in numbers:  # one over the largest signed int32
+                    suffix = "" if name == first else f"-{name}"
+                    add(f"{slug}{suffix}-out-of-range", "blockfrost", key, "http",
+                        "upstream service",
+                        step(template.format(**real | {name: int32 + 1}), {"status": 400}),
+                        tuple(v for p, v in keys.items() if p != name))
         query = blockfrost.parameters(key, "query")
         if "count" not in query:
             continue

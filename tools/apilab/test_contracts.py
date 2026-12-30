@@ -114,6 +114,18 @@ class Checker(unittest.TestCase):
         self.assertEqual(found(1, overlap), [("value", "$")])
         self.assertEqual(found(1.5, overlap), [])
 
+    def test_a_failed_alternative_is_picked_by_its_members_and_named(self):
+        other_message = {"type": "object", "additionalProperties": False, "required": ["error"],
+                         "properties": {"error": {}}}
+        body = {"title": "Body", "type": "object", "additionalProperties": False,
+                "required": ["era", "inner"], "properties": {"era": {}, "inner": {
+                    "type": "object", "required": list("abcd"),
+                    "properties": dict.fromkeys("abcd", {})}}}
+        problems = Schemas({}).problems({"era": 1, "inner": {}},
+                                        {"oneOf": [other_message, body]}, "")
+        self.assertEqual([p.path for p in problems], [f"$.inner.{key}" for key in "abcd"])
+        self.assertTrue(all("[against Body]" in p.detail for p in problems))
+
     def test_property_names_bind_only_undeclared_keys(self):
         schema = {"type": "object", "propertyNames": {"pattern": "^[0-9a-f]{4}$"},
                   "properties": {"ada": {"type": "integer"}},
@@ -215,6 +227,34 @@ class Answers(unittest.TestCase):
     def test_the_upstream_vectors_pass(self):
         report = contracts.check_vectors(CACHE, PINS, OGMIOS)
         self.assertEqual((report["vectors"], report["findings"]), (747, []))
+
+    def test_byron_genesis_follows_the_server_encoding(self):
+        pool, key = "cd" * 28, "ab" * 64
+        role = {"verificationKey": key}
+        size = {"bytes": 1}
+        parameters = {"scriptVersion": 0, "slotDuration": 20000, "maxBlockBodySize": size,
+                      "maxBlockHeaderSize": size, "maxTransactionSize": size,
+                      "maxUpdateProposalSize": size, "unlockStakeEpoch": 2 ** 64 - 1,
+                      "multiPartyComputationThreshold": "1/50", "heavyDelegationThreshold": "1/9",
+                      "updateVoteThreshold": "1/9", "updateProposalThreshold": "1/9",
+                      "updateProposalTimeToLive": 1, "softForkInitThreshold": "9/10",
+                      "softForkMinThreshold": "3/5", "softForkDecrementThreshold": "1/20",
+                      "minFeeConstant": {"ada": {"lovelace": 1}}, "minFeeCoefficient": 44}
+        genesis = {"era": "byron", "genesisKeyHashes": [pool],
+                   "genesisDelegations": {pool: {"issuer": role, "delegate": role}},
+                   "startTime": "2026-12-30T00:00:00Z", "initialFunds": {}, "initialVouchers": {},
+                   "securityParameter": 2160, "networkMagic": 3311,
+                   "updatableParameters": parameters}
+        method = "queryNetwork/genesisConfiguration"
+        short = copy.deepcopy(genesis)
+        short["genesisDelegations"][pool]["issuer"] = {"verificationKey": "ab" * 32}
+        failed = {"code": 2004, "message": "m", "data": "no such file"}
+        answers = [reply(method, result=genesis), reply(method, result=short),
+                   reply(method, error=failed)]
+        request = rpc(method, params={"era": "byron"})
+        report = run([{"api": "ogmios", "request": request, "response": r} for r in answers])
+        self.assertEqual(kinds(report), [
+            ("1", "value", f"$.result.genesisDelegations.{pool}.issuer.verificationKey")])
 
     def test_a_changed_vector_is_found(self):
         tree = contracts.source_folder(CACHE, PINS, "ogmios") / "server/test/vectors"
@@ -334,6 +374,23 @@ class Cases(unittest.TestCase):
         self.assertEqual(partial["unfilled"]["og-utxo-by-reference"], ["output_index"])
         with self.assertRaises(Failure):
             contracts.build_cases(PINS, BLOCKFROST, {"slot": "42"})
+
+    def test_refusals_follow_the_upstream_server(self):
+        def step(case_id):
+            return self.by_id[case_id]["steps"][0]
+
+        def tail(case_id):
+            return step(case_id)["path"].rpartition("/")[2]
+
+        self.assertEqual(step("bf-txs-hash-malformed")["expect"], {"status": 404})
+        self.assertEqual(step("bf-blocks-hash_or_number-malformed")["expect"], {"status": 400})
+        self.assertFalse(tail("bf-blocks-hash_or_number-unknown").isdigit())  # else a number
+        missing, outside = ("bf-blocks-slot-slot_number-unknown",
+                            "bf-blocks-slot-slot_number-out-of-range")
+        self.assertLess(int(tail(missing)), 2 ** 31)
+        self.assertGreaterEqual(int(tail(outside)), 2 ** 31)
+        self.assertEqual((step(missing)["expect"], step(outside)["expect"]),
+                         ({"status": 404}, {"status": 400}))
 
     def test_answers_of_cases_are_judged(self):
         point = {"slot": VALUES["slot"], "id": HASH}

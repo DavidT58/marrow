@@ -2,7 +2,7 @@
 
 Marrow is an independent [Cardano node](https://github.com/IntersectMBO/cardano-node) project in [Blood](https://blood-lang.org/). Its first goal is a fully validating relay. The first intended deployment is on Apex Fusion Vector mainnet.
 
-**Experimental.** The follower can download, compare and resume block history. The replay tool computes ledger state from genesis. The [test results](ROADMAP.md#feasibility-results) cover fixed prefixes, not complete chains. Marrow is not a production relay or a block producer. Do not give it live traffic or credentials.
+**Experimental.** Marrow can validate and relay blocks, serve local clients and relay transactions. It passed [fixed-history and private network checks](ROADMAP.md#relay-and-client-checks). These checks do not establish production safety. Do not give it live traffic, funds or credentials.
 
 ## Build and test
 
@@ -14,6 +14,7 @@ make build                 # build .build/bin/marrow offline
 make m0                    # run native checks, recovery tests and clean runtime checks
 make m1                    # check six configurations and replay protocol traces
 make check                 # check and test the workspace
+make image                 # build and check the Linux bundle and both OCI entrypoints
 source "$HOME/.cache/marrow/m0/env"
 export LD_LIBRARY_PATH="$PWD/pkg/plutus/lib:$LD_LIBRARY_PATH"
 .build/bin/marrow check-config --network vector-testnet
@@ -23,6 +24,23 @@ export LD_LIBRARY_PATH="$PWD/pkg/plutus/lib:$LD_LIBRARY_PATH"
 The example needs a local peer on port 3001. The last argument is the network magic, not a unique chain ID. The reply gives the negotiated version, KeepAlive time in microseconds and the peer's advertised tip. It does not prove chain validity.
 
 Use `--network` with one of the [six profile names](DESIGN.md#network-profiles). Alternatively, supply a node `--config` file. If you specify both, they must agree. The build reads the network pins from this workspace, not from your current directory.
+
+## Run a private relay
+
+Use a reviewed configuration and a topology that names only private test peers. Run one of these commands, not both. Give each database a new directory. Use different paths for the node socket and the database.
+
+```sh
+node=.build/bin/marrow
+"$node" run --config "$NODE_CONFIG" --topology "$TOPOLOGY" \
+  --database-path "$DB" --socket-path "$SOCKET" --host-addr 127.0.0.1 --port 5520
+"$node" serve --config fixtures/operator/relay-vector-testnet.yaml \
+  --cardano-config "$NODE_CONFIG" --topology "$TOPOLOGY" \
+  --data-dir "$DB" --socket-path "$SOCKET" --bind-addr 127.0.0.1 --port 5520
+```
+
+The second example uses the Vector testnet profile. `serve` uses Dingo launch settings. It does not run Dingo. A request for a producer or an unavailable API stops the launch.
+
+Marrow checks the stored blocks from genesis on restart. Health checks can run before the ledger is ready. Peer and node socket listeners open only after the ledger and its query records agree. `SIGHUP` reloads the topology. `SIGINT` and `SIGTERM` stop the relay.
 
 ## Follow and replay
 
@@ -40,18 +58,24 @@ node=.build/bin/marrow
 
 `replay` starts with the genesis balances, not the follower database. It checks the blocks in order and stops on a refusal or a local error. Add `--max-blocks N` to `replay`, `load` or `follow` to limit a run. The `--utxo` output is for `tools/state/utxo.py compare`, not a startup snapshot.
 
+Use `replay "$IMMUTABLE" --network vector-testnet --database-path "$DB"` to prepare a validated relay database. Use the same chain and genesis files at launch. Do not use a `follow`, `load`, `cardano-node` or Dingo database for this. The development store format can change. Keep the original history for a clean replay.
+
 ## Reference lab
 
 `make reference` fetches the pinned reference tools. The lab starts a stock peer in a loopback-only network. For Cardano it can download a small pinned prefix. For Vector or Prime, give it a stopped copy of the chain database.
 
 ```sh
 python3 tools/reference/reference.py --network cardano-preprod \
-  -- python3 tests/replay.py .build/bin/marrow
+  -- python3 tests/replay.py .build/bin/marrow --epoch
 python3 tools/reference/reference.py --network vector-testnet --source "$CHAIN_DB" \
   -- python3 tests/follow.py .build/bin/marrow
+python3 tools/clients/check.py --fetch
+python3 tools/reference/reference.py --network vector-testnet --profile-release --source "$CHAIN_DB" \
+  -- python3 tests/relay.py .build/bin/marrow --downstream --clients --matrix /tmp/marrow-queries.json
+python3 tools/cluster/cluster.py --relay marrow --marrow .build/bin/marrow --scenario bad-body
 ```
 
-Add `--node dingo` before `--` to test with Dingo on either Vector network. The lab copies a prefix of the immutable history. It leaves the source unchanged.
+The lab copies an immutable prefix and leaves the source unchanged. `--profile-release` selects the exact node release in the profile. Without it the lab uses 10.5.3 for both Vector networks. Add `--node dingo` before `--` to use Dingo as the source peer for a Vector follower check. The private cluster creates disposable identities in memory. No public node participates.
 
 ## Release order
 

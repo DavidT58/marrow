@@ -1,8 +1,8 @@
 # Marrow implementation roadmap
 
-**Current stage: M3, ledger replay.** M0, M1 and the M2 follower checks passed on Linux x86-64. Later milestones are requirements, not results. A milestone passes on evidence from a named revision, not on the number of completed tasks.
+**Current work: M3–M5, ledger replay, relay and clients.** M0, M1 and the M2 follower checks passed on Linux x86-64. Marrow also runs between stock nodes in a private network. The results below apply to the stated histories and clients only. A milestone passes on evidence from a named revision, not on the number of completed tasks.
 
-The first useful demo is a restartable Vector testnet follower. The first release is a six-network relay. Do not put a follower in a relay pool.
+The first release is a six-network relay. **No release gate has authorized a deployment.** Do not put the experimental node in a relay pool.
 
 ## Build order
 
@@ -26,7 +26,7 @@ M0 and M1 can share fixtures. Start the reference runs as soon as the profiles a
 
 | Proof | Observed result | Limit |
 | --- | --- | --- |
-| Native build | Blood 0.0.26, Clang 18.1.3, Rust 1.95.0, Go 1.27.5 and RocksDB 8.9.1 | Requires the tested Linux ABI. No release binary yet. |
+| Native build | Blood 0.0.26, Clang 18.1.3, Rust 1.95.0, Go 1.27.5 and RocksDB 8.9.1 | The bundle and OCI checks cover one Linux ABI. They are not a published release. |
 | Network identity | The four reference CLI versions agree on all 24 genesis hashes. The profile harness accepts 18 cases and refuses 55. The loader passes 207 cases on the six pinned networks. | A profile identifies a chain, not a peer's actual history. |
 | Headers | The harness passes 60 checks. TPraos tests cover the first Shelley and Alonzo headers on both Vector networks. | Signature verification alone cannot establish the right to produce a block. |
 | Scripts | 53 evaluations and 55 admission checks on 50 scripts match: 47 node-recorded cases, 51 derived and 10 interface checks. | Cancellation is cooperative. The evaluator uses a Go runtime. |
@@ -50,7 +50,45 @@ The checks are feasibility evidence. They do not establish production safety, a 
 
 The Vector testnet configuration comes from 10.4.1. Its recording uses that release. The history test uses 10.5.3. A separate Dingo 0.103.3 peer serves the first 21,417 Vector testnet blocks over version 15. Each byte matches. These tests establish interoperability at the given points, not relay parity.
 
-The independent ledger run also reaches these six networks. All 150 unspent outputs at Vector testnet slot 2,915,999 match the reference, including seven inline datums and twelve Plutus V2 reference scripts. The first Cardano mainnet run covers only Byron. The reference CLI cannot return a Byron UTxO set. The full-chain M3 gate remains open.
+### Ledger results
+
+Marrow replayed each prefix from genesis. At the same slot and block hash, the [output comparison](tools/state/utxo.py) found no missing, extra or different entry. The [epoch comparison](tools/state/epoch.py) matched the reported accounts, pools, stake snapshots, nonces, balances and protocol fields. It does not compare every ledger field.
+
+| Profile | Chunks | Last slot | Era | Blocks | Unspent outputs |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Vector mainnet | 1,921 | 41,493,598 | Conway | 10,248,852 | 4,454 |
+| Vector testnet | 2,132 | 46,051,199 | Conway | 10,858,699 | 8,020 |
+| Prime mainnet | 3,794 | 81,950,340 | Babbage | 3,040,313 | 5,201 |
+| Prime testnet | 3,821 | 82,533,577 | Babbage | 3,060,563 | 54,243 |
+| Cardano preprod | 3,187 | 68,839,186 | Conway | 2,622,666 | 1,491,713 |
+| Cardano mainnet | 209 | 4,514,380 | Shelley | 4,491,765 | 728,763 |
+
+These are fixed points, not today's heads. The control for both Vector histories was 10.5.3. The Prime control was 10.1.4. Cardano used 11.2.4 and [pinned block archives](tools/reference/prefixes.json). Its control used `db-analyser` to validate the original blocks, not a downloaded ledger snapshot.
+
+The preprod run included 2,253,170 script executions and 1,903 transactions that took the collateral path. The Vector mainnet run included 128,749 script executions. A correct output set alone does not prove the cost of each execution or all refusal rules.
+
+To repeat one comparison, use the [reference lab](README.md#reference-lab) with `--chunks` and `tests/replay.py --epoch`. For a long Cardano prefix, first run `python3 tools/reference/reference.py --fetch --network NAME --chunks N`. Allow enough time for both programs to replay. A changed prefix, profile, node or state invalidates the cached control.
+
+### Relay and client checks
+
+Each stock downstream reached the expected hash with only Marrow as its peer. The [socket test](tests/relay.py) keeps a reader at origin, reloads the topology and checks a restart without an upstream. The [protocol comparison](tools/clients/matrix.py) uses the stock downstream as its control: both nodes built a volatile suffix. A stock node opened on an immutable archive alone has a different acquisition window.
+
+| Profile | Node | Last slot | Local versions | Raw checks matched | CLI and Ogmios checks passed |
+| --- | --- | ---: | --- | ---: | ---: |
+| Vector mainnet | 10.5.3 | 107,996 | 16–20 | 509 | 55 |
+| Vector testnet | 10.4.1 | 64,796 | 16–20 | 509 | 55 |
+| Prime mainnet | 10.1.4 | 43,942 | 9–18 | 823 | 54 |
+| Prime testnet | 10.1.4 | 604,797 | 9–18 | 647 | 54 |
+| Cardano preprod | 11.2.4 | 107,980 | 23 | 121 | 59 |
+| Cardano mainnet | 11.2.4 | 43,199 | 23 | 46 | 58 |
+
+The checks include expected error replies, not only successful reads. They do not cover every query in every era. The Cardano prefixes use a process-local historical clock for Marrow. The test delays the last historical `AwaitReply` to the stock reader until outstanding bodies arrive. The relay has one trusted root and no peer sharing in this test. This is not a live Genesis bootstrap test.
+
+The [closed cluster](tools/cluster/cluster.py) uses two or three independent stock producers. A private payment sent only to Marrow reached a producer and entered a block. The relay switched branches at the rollback limit and retained its branch one block beyond that limit. It rejected a changed body and selected the valid alternative with no new header. Separate runs tested loss of every upstream, delayed bodies and stalled readers.
+
+The [restart checks](tests/relay_restart.py) cover interrupted writes, restart from a partial log, client reads across stops and signals during recovery. They model loss of data without a completed sync. They do not simulate a disk that fails to preserve a completed sync.
+
+The [sync benchmark](tools/sync/bench.py) measures the time to a durable, readable and fetchable tip. Neither a single run nor a local history replay qualifies for the [performance gate](#performance-gates).
 
 ## First work queue
 

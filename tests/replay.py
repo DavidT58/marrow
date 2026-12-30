@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compare a from-origin replay and the stock node at the same immutable tip."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -12,14 +13,34 @@ def run(binary, *args):
     return subprocess.run([binary, *args], stdout=subprocess.PIPE, text=True, check=True, timeout=300).stdout
 
 
-def exercise(binary, work):
+def exercise(binary, work, epoch, timeout):
     ref = json.loads(Path(os.environ['REFERENCE_READY']).read_text())
     assert ref['host'] == '127.0.0.1'
     data = Path(os.environ['REFERENCE_IMMUTABLE'])
     args = ['replay', data, '--network', ref['profile']]
     first = json.loads(run(binary, *args, '--max-blocks', '1'))
     assert first['height'] == 1 and first['tip']['block'] == 0, first
-    result = json.loads(run(binary, *args))
+    state = work / 'marrow.tsv'
+    report = work / 'marrow-epoch.json'
+    if ref['tip']['era'].lower() == 'byron':
+        result = json.loads(run(binary, *args))
+    else:
+        if epoch:
+            args.append('--epoch-detail')
+        with state.open('wb') as stream:
+            subprocess.run([binary, *args, '--utxo'], stdout=stream, timeout=timeout, check=True)
+        count = total = 0
+        result = None
+        with state.open() as stream:
+            for line in stream:
+                if line.startswith('# replay '):
+                    result = json.loads(line.removeprefix('# replay '))
+                elif line.startswith('# epoch '):
+                    report.write_text(line.removeprefix('# epoch '))
+                elif not line.startswith('#'):
+                    count += 1
+                    total += int(line.split('\t', 4)[3])
+        assert result and count == result['utxo'] and total == result['coin'], result
     assert result['state'] == 'replayed' and result['network'] == ref['profile'], result
     assert result['tip'] == {key: ref['tip'][key] for key in ('slot', 'hash', 'block')}, result
     assert result['era'].lower() == ref['tip']['era'].lower(), (result, ref['tip'])
@@ -28,17 +49,22 @@ def exercise(binary, work):
     if result['era'] == 'Byron':
         return  # cardano-cli cannot query a Byron UTxO set
     oracle = [sys.executable, 'tools/state/utxo.py']
-    state = work / 'marrow.tsv'
     expected = work / 'stock.tsv'
-    with state.open('wb') as stream:
-        subprocess.run([binary, *args, '--utxo'], stdout=stream, timeout=300, check=True)
-    rows = [line.split('\t') for line in state.read_text().splitlines() if not line.startswith('#')]
-    assert len(rows) == result['utxo'] and sum(int(row[3]) for row in rows) == result['coin'], result
     controls = [] if ref['profile'].startswith('vector-') else ['--no-controls']
     subprocess.run([*oracle, 'dump', '--out', expected, *controls], check=True)
     subprocess.run([*oracle, 'compare', expected, state], check=True)
+    if epoch:
+        oracle = [sys.executable, 'tools/state/epoch.py']
+        stock = work / 'stock-epoch.json'
+        subprocess.run([*oracle, 'dump', '--detail', '--out', stock], check=True)
+        subprocess.run([*oracle, 'compare', stock, report, '--partial', '--show', '20'], check=True)
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('binary')
+    parser.add_argument('--epoch', action='store_true', help='also compare stake, rewards and parameters')
+    parser.add_argument('--timeout', type=int, default=300, help='seconds for the whole replay')
+    options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='marrow-replay-') as root:
-        exercise(sys.argv[1], Path(root))
+        exercise(options.binary, Path(root), options.epoch, options.timeout)

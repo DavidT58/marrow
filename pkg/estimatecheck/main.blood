@@ -7,7 +7,13 @@ priv const MANIFEST: str = "fixtures/profiles/manifest.json"
 // The parts of a record of fixtures/estimate that the replay needs.
 @derive(std.Json)
 priv struct Record {
+    network: str
+    chunk: u64
+    slot: u64
+    index: u64
+    derived: bool
     era: u8
+    txid: str
     tip: Tip
     tx: str
 }
@@ -17,19 +23,25 @@ priv struct Tip { slot: u64, hash: str }
 
 priv struct Target { name: str, record: Record }
 
+/// A record names another network, transaction or location than the chain holds.
+pub struct Misrecorded { pub detail: str }
+
 /// The state at a record's slot is not on the block that the record names.
 pub struct Diverged { pub detail: str }
 
-/// The proof executable of `ledger.State.estimate`. It replays the closed ImmutableDB of NETWORK
-/// from genesis with the ledger and, at the tip of each RECORD (fixtures/estimate), writes one JSON
-/// line: the conditions that the committed state gives the record's transaction and the estimate of
-/// that transaction. tools/estimate/compare.py compares the lines with the stock answers. Run from
-/// the repository root; the genesis files come from the profile cache.
+/// The proof executable of `ledger.State.estimate`. It first checks each RECORD (fixtures/estimate)
+/// against the chain: its network and transaction id, its location and the block of its tip before
+/// it, and, unless the record is derived, the exact transaction there. Then it replays the closed
+/// ImmutableDB of NETWORK from genesis with the ledger and, at the tip of each record, writes one
+/// JSON line: the conditions that the committed state gives the record's transaction and the
+/// estimate of that transaction. tools/estimate/compare.py compares the lines with the stock
+/// answers. Run from the repository root; the configuration and genesis files of the profile come
+/// from the profile cache.
 pub fn main() -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
     fails {
         std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, immutable.Error,
-        ledger.Error, headers.NativeFault, cbor.Error, Diverged,
+        ledger.Error, headers.NativeFault, headers.Malformed, txseq.Malformed, txseq.Mismatch, cbor.Error,
     }
 {
     let args = std.os.args()
@@ -37,7 +49,21 @@ pub fn main() -> u8
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
-    provide { headers.Native, plutus.Native, std.tasks.PoolTasks } { replay(args)? }
+    provide { headers.Native, plutus.Native, std.tasks.PoolTasks } {
+        try {
+            replay(args)?
+        } catch {
+            Misrecorded { detail } => {
+                std.sys.Stdio.eprintln("estimatecheck: $detail")
+                return 1
+            },
+            Diverged { detail } => {
+                std.sys.Stdio.eprintln("estimatecheck: $detail")
+                return 1
+            },
+            _ => ?,
+        }
+    }
     0
 }
 
@@ -45,21 +71,29 @@ priv fn replay(args: Vec<str>)
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, headers.Native, plutus.Native, std.tasks.Tasks }
     fails {
         std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, immutable.Error,
-        ledger.Error, headers.NativeFault, cbor.Error, Diverged,
+        ledger.Error, headers.NativeFault, headers.Malformed, txseq.Malformed, txseq.Mismatch, cbor.Error,
+        Misrecorded, Diverged,
     }
 {
+    let network = args[1].clone()
+    let manifest = profiles.load(std.sys.Fs.read_text(MANIFEST)?)?
+    let .Some(at) = manifest.profiles.find_index({ p => p.name == network }) else {
+        fail Misrecorded { detail: "no profile '$network'" }
+    }
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let config = "$cache/profiles/$network/${manifest.profiles[at].config.path}"
+    let launch = genesis.load(manifest, config, .Some(network.clone()))?
+    let state = ledger.start(launch, manifest.profiles[launch.profile], [7; 16])?
+    let epoch_slots = launch.parameters.byron.per_epoch
+    let store = immutable.Store.open(args[0], immutable.Options { chunk_slots: epoch_slots })?
+
     let targets: Vec<Target> = []
     for i in 2..args.len() {
         let record = std.json.decode_bytes<Record>(std.sys.Fs.read(args[i])?)?
+        check_location(store, epoch_slots, network, args[i], record)?
         targets.push(Target { name: args[i].clone(), record })
     }
     targets.sort_by { a, b => std.Ord.cmp(a.record.tip.slot, b.record.tip.slot) }
-    let network = args[1].clone()
-    let manifest = profiles.load(std.sys.Fs.read_text(MANIFEST)?)?
-    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
-    let launch = genesis.load(manifest, "$cache/profiles/$network/configuration.yaml", .Some(network.clone()))?
-    let state = ledger.start(launch, manifest.profiles[launch.profile], [7; 16])?
-    let store = immutable.Store.open(args[0], immutable.Options { chunk_slots: launch.parameters.byron.per_epoch })?
 
     let next: u64 = 0
     for n in 0..store.len() {
@@ -83,6 +117,78 @@ priv fn replay(args: Vec<str>)
         report(state, targets[next])?
         next += 1
     }
+}
+
+// The record names `network` and the id of its transaction, and a block of chunk `record.chunk` at
+// `record.slot` that follows the block of its tip. Transaction `record.index` of that block is,
+// unless the record is derived, the record's transaction byte for byte.
+priv fn check_location(store: immutable.Store, epoch_slots: u64, network: str, name: str, record: Record)
+    needs { std.sys.Fs, headers.Native }
+    fails {
+        std.sys.IoError, std.Malformed, immutable.Error, headers.NativeFault, headers.Malformed,
+        txseq.Malformed, txseq.Mismatch, cbor.Error, Misrecorded,
+    }
+{
+    if record.network != network { fail Misrecorded { detail: "$name: a record of ${record.network}, not of $network" } }
+    let raw = std.enc.hex_decode_vec(record.tx)?
+    let tx = txenvelope.parse(record.era, .Required, raw)?
+    let id: [u8; 32] = [0; 32]
+    headers.blake2b(tx.body, mut id)?
+    if std.enc.hex_32(id) != record.txid {
+        fail Misrecorded { detail: "$name: its transaction is ${std.enc.hex_32(id)}, not ${record.txid}" }
+    }
+
+    if record.chunk >= store.len() { fail Misrecorded { detail: "$name: there is no chunk ${record.chunk}" } }
+    let index = store.index(record.chunk)?
+    let position: u64 = 0
+    while position < index.len() && (index.entry(position).slot != record.slot || index.entry(position).ebb) { position += 1 }
+    if position == index.len() { fail Misrecorded { detail: "$name: no block at slot ${record.slot} in chunk ${record.chunk}" } }
+    let .Some((slot, hash)) = parent(store, index, position)? else {
+        fail Misrecorded { detail: "$name: no block before slot ${record.slot}" }
+    }
+    if slot != record.tip.slot || std.enc.hex_32(hash) != record.tip.hash {
+        fail Misrecorded { detail: "$name: the block before slot ${record.slot} is slot $slot ${std.enc.hex_32(hash)}, not the tip" }
+    }
+
+    let block = index.read_block(position)?
+    let info = blocks.inspect(block, epoch_slots)?
+    let kind = info.header.kind
+    if kind != record.era || info.header.slot != record.slot {
+        fail Misrecorded { detail: "$name: the block at slot ${record.slot} has kind $kind" }
+    }
+    let span = block[info.start..info.end]
+    let header = if kind >= blocks.BABBAGE { headers.parse(span)? } else { headers.parse_tpraos(span)?.header }
+    let chain = txseq.parse(block, kind, info.end, header.body_size, header.body_hash)?
+    if record.index >= chain.len() { fail Misrecorded { detail: "$name: the block has ${chain.len()} transactions" } }
+    if record.derived { return }
+    let found = chain[record.index]
+    let same_auxiliary = match found.auxiliary {
+        .Some(data) => tx.auxiliary is .Some(other) && data == other,
+        .None => tx.auxiliary.is_none(),
+    }
+    if found.body != tx.body || found.witnesses != tx.witnesses || found.phase2_valid != tx.phase2_valid || !same_auxiliary {
+        fail Misrecorded { detail: "$name: transaction ${record.index} of the block at slot ${record.slot} differs" }
+    }
+}
+
+// (slot, header hash) of the block before block `position` of chunk `index.number`, in chain order.
+priv fn parent(store: immutable.Store, index: immutable.Index, position: u64) -> Option<(u64, [u8; 32])>
+    needs { std.sys.Fs } fails { std.sys.IoError, immutable.Error }
+{
+    if position > 0 {
+        let entry = index.entry(position - 1)
+        return .Some((entry.slot, entry.hash))
+    }
+    let number = index.number
+    while number > 0 {
+        number -= 1
+        let earlier = store.index(number)?
+        if earlier.len() > 0 {
+            let entry = earlier.entry(earlier.len() - 1)
+            return .Some((entry.slot, entry.hash))
+        }
+    }
+    .None
 }
 
 // Blocks `from` to `to` of `chunk`. As `marrow replay`, it checks header proofs in parallel.
@@ -116,11 +222,12 @@ priv fn report(s: ledger.State, target: Target)
 {
     let record = target.record
     let reached = match s.point().point {
-        .Origin => "",
-        .At { hash, .. } => std.enc.hex_32(hash),
+        .Origin => "origin",
+        .At { slot, hash } => "$slot ${std.enc.hex_32(hash)}",
     }
-    if reached != record.tip.hash {
-        fail Diverged { detail: "${target.name}: the state is at $reached, not at ${record.tip.hash}" }
+    let tip = "${record.tip.slot} ${record.tip.hash}"
+    if reached != tip {
+        fail Diverged { detail: "${target.name}: the state is at $reached, not at $tip" }
     }
     let c = ledger.Conditions.of(record.era, s.protocol.current, s.gov.params())?
     let version = s.protocol.current.protocol_version

@@ -9,10 +9,12 @@ window is 4k/f. So the devnet is forged with k = 10 and answered with k = 3: the
 load the forger's ImmutableDB, which checks no header proof, and their ledger has the reward window
 of k = 3, 12 slots. The forger sleeps (SIGSTOP) outside the slots of WINDOWS. Epochs 5 and 6 then
 start at slot 13 to 14 (within twice the window: the pulser of that block reads the epoch before)
-and past slot 24 (past twice the window: the update is complete at once). Epochs 0 to 4 start before
-the window, and the pulser of epoch 4 is one of its own epoch. Epoch 3 votes protocol 9, so epoch 4
-is Conway. The reward parameters of epoch 5 still have protocol 8, except under node 10.1.4, whose
-consensus ticks the Babbage parameters into Conway.
+and past slot 24 (past twice the window: the update is complete at once). The other epochs start
+before the window. Epoch 3 votes protocol 9, so epoch 4 is Conway. The reward parameters of epoch 5
+still have protocol 8, except under node 10.1.4, whose consensus ticks the Babbage parameters into
+Conway. The update of epoch 5's first block pays the fee of the vote a second time: the fee pot and
+the fee snapshot are below zero in epochs 6 and 7, the reward update of epoch 7 takes that into its
+pot, and epoch 8 has paid it back.
 
 Everything runs with a loopback interface only, with disposable keys that `cardano-cli conway
 genesis create-testnet-data` makes. OUT gets the genesis, configuration and topology files of the
@@ -62,10 +64,9 @@ SLOT = 0.4  # seconds
 # The slots of each epoch in which the forger runs. No gap reaches its horizon of 30 slots.
 SPARSE = [(1, 4), (20, 21), (40, 41), (60, 61), (80, 81), (98, 99)]
 WINDOWS = {0: SPARSE, 1: SPARSE, 2: SPARSE, 3: [(1, 8), *SPARSE[1:]], 4: SPARSE,
-           5: [(14, 23), *SPARSE[2:]], 6: [(26, 45)]}
+           5: [(14, 23), *SPARSE[2:]], 6: [(26, 45), *SPARSE[3:]], 7: SPARSE, 8: [(1, 20)]}
 VOTE_EPOCH = 3
-# Points of the answers: the first block of epoch 4 past its window, then the first block of epoch 5
-# and the blocks after it, by their count, then the first block of epoch 6.
+# The points of the answers at the first block of epoch 5 and after it, by their count of blocks.
 AGES = {"stale-0": 0, "stale-3": 3, "stale-done": 8}
 
 
@@ -252,16 +253,22 @@ def chosen(blocks):
     for at, (_, _, slot, _, _) in enumerate(blocks):
         first.setdefault(slot // EPOCH, at)
     window = 4 * QUERY_K
-    slots = [blocks[first[epoch]][2] % EPOCH for epoch in range(7)]
-    if any(slot > window for slot in slots[:5]) or not window < slots[5] <= 2 * window or slots[6] <= 2 * window:
+    slots = [blocks[first[epoch]][2] % EPOCH for epoch in range(9)]
+    early = [slot for epoch, slot in enumerate(slots) if epoch not in (5, 6)]
+    if any(slot > window for slot in early) or not window < slots[5] <= 2 * window or slots[6] <= 2 * window:
         raise SystemExit(f"the epochs start at the slots {slots} and the chain is not usable")
-    normal = next(at for at in range(first[4], first[5]) if blocks[at][2] % EPOCH > window)
-    points = {"normal-0": normal + 1, **{name: first[5] + age + 1 for name, age in AGES.items()}}
-    last = blocks[points["stale-done"] - 1]
+
+    def past(epoch, start):
+        """The number of blocks up to the first block of `epoch` past slot `start` of it."""
+        return next(at for at in range(first[epoch], len(blocks)) if blocks[at][2] % EPOCH > start) + 1
+
+    stale = {name: first[5] + age + 1 for name, age in AGES.items()}
+    last = blocks[stale["stale-done"] - 1]
     if last[2] // EPOCH != 5 or last[2] % EPOCH > 2 * window:
         raise SystemExit(f"the pulser of epoch 5 has not {max(AGES.values())} blocks within twice the window")
-    points["late-0"] = first[6] + 1
-    return points
+    # The pulser of epoch 4 starts in its own epoch; that of epoch 7 too, with the pot below zero.
+    return {"normal-0": past(4, window), **stale, "late-0": first[6] + 1, "overdrawn-0": past(7, window),
+            "overdrawn-done": past(7, 2 * window), "repaid-0": first[8] + 1}
 
 
 def answer(tools, release, query, source, at, blocks, work):

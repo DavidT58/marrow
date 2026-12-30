@@ -200,14 +200,18 @@ class Rollback(votes.Lifecycle):
         """Cut the producers apart and give each side its transaction; the tip at the cut."""
         cut = self.cut_slot()
         self.require("the leader schedule has a cut for both branches", cut)
+        cut_at = self.start + (cut + 0.5) * self.slot
+        boundary = self.start + BOUNDARY * self.slot
 
         def one_tip():
-            if time.time() - self.start >= (cut + 0.5) * self.slot:
+            if cut_at <= time.time() < boundary:
                 tips = {self.tip(name) for name in self.nodes}
                 return len(tips) == 1 and tips.pop()
             return None
 
-        fork = self.wait(one_tip, 90)
+        # A 150-slot epoch can last longer than 90 seconds. The branches
+        # must split before enactment, not within a fixed time of ratification.
+        fork = self.wait(one_tip, max(0, boundary - time.time()))
         self.require("every node holds one chain at the cut", fork, self.tips())
         for link in self.links["far"]:
             link.rule = forkproof.partitioned

@@ -69,6 +69,12 @@ The Cardano mainnet comparison also matched at the Shelley and Allegra points. T
 
 The preprod run included 2,253,170 script executions and 1,903 transactions that took the collateral path. The Vector mainnet run included 128,749 script executions. A correct output set alone does not prove the cost of each execution or all refusal rules.
 
+The [execution comparison](tools/estimate/compare.py) covers 27 transactions on the two Vector networks and Prime testnet. It checks historical inputs and derived cases. The results match 45 individual execution budgets and 14 reported failures. The cases cover Plutus V1, V2 and V3 and all six purposes. When Ogmios reports only failures, the test cannot compare the budgets of successful scripts in the same transaction.
+
+The [private transition test](tools/cluster/script_fork.py) forces Conway while the protocol version is still 7 or 8. The stock producer included a mint with both V1 and V2 scripts. The relay, reader and replay agreed on the outputs. The [horizon tests](fixtures/horizon) compare 46 refusal replies with four stock releases. An error message that contains a call stack is specific to the reference binary.
+
+The [node 11 genesis test](tools/cluster/genesis11.py) used the files from `cardano-cli conway genesis create-testnet-data`. One case used the default clock. The other ran through two short epochs. At origin and after blocks, all 128 protocol comparisons per case and point matched. These tests include initial committee terms, DReps, vote delegations and cost models. An empty vote-delegation filter asks for every delegation on node 11, but none on node 10.
+
 To repeat one comparison, use the [reference lab](README.md#reference-lab) with `--chunks N` and `tests/replay.py BINARY --pinned`. The [fixed points](tools/state/points.json) include the control release, block hash, epoch nonce and digest of all output rows. For a long Cardano prefix, first run `python3 tools/reference/reference.py --fetch --network NAME --chunks N`. Allow enough time for both programs to replay. Set the timeout on each command. For a different prefix use `--epoch` instead of `--pinned`.
 
 ### Relay and client checks
@@ -86,15 +92,35 @@ Each stock downstream reached the expected hash with only Marrow as its peer. Th
 
 The checks include expected error replies, not only successful reads. They do not cover every query in every era. The Cardano prefixes use a process-local historical clock for Marrow. The test delays the last historical `AwaitReply` to the stock reader until outstanding bodies arrive. The relay has one trusted root and no peer sharing in this test. This is not a live Genesis bootstrap test.
 
+The [two-mode check](tools/qualification/qualify.py) ran `run` and `serve` for all six profiles with build digest `90202751fbfa`. The Prime testnet prefix for that check ended at slot 21,594. Across 12 launches, 5,310 protocol checks, 242 CLI checks, 426 external Ogmios checks and 172 local answers passed. The client totals include 210 expected refusals for the current era. These results do not cover the wallet or db-sync services.
+
+The [connection tests](tests/duplex.py) ran both protocol directions on one TCP connection. On Prime testnet the relay served 1,069 headers and 20 blocks while it synchronized. It respected initiator-only roots and the peer-sharing setting. In a separate preprod test a root behind a firewall opened the only upstream connection. Both launch modes resumed from the same point after a disconnect. Neither used an unrelated peer on the same host.
+
 The [Genesis check](tests/bootstrap.py) used preprod and 11.2.4 without trusted local roots. With a minimum of 3, 5 or 6 ledger peers, both nodes stopped at block 2,159 when one peer was missing. Both resumed when the missing peer became available. The endpoints used one stock source. This tests the peer threshold, not independent sources of stake.
 
 The [closed cluster](tools/cluster/cluster.py) uses two or three independent stock producers. A private payment sent only to Marrow reached a producer and entered a block. The relay switched branches at the rollback limit and retained its branch one block beyond that limit. It rejected a changed body and selected the valid alternative with no new header. Separate runs tested loss of every upstream, delayed bodies and stalled readers.
 
 The [arrival test](tools/arrivals/arrivals.py) releases two blocks from the same slot in eight orders. This includes a header that arrives during a disk write. The relay and its reader selected the same block as the stock control. The [transaction test](tools/txexercise/run.py) also checks expiry, conflicting and dependent payments, a full pool, held monitor snapshots and resubmission after a fork.
 
+The [fork comparison](tools/forkproof/forkproof.py) uses a stock relay as a control. It checks payments, stake registrations, deposits and governance records on competing branches. It also checks which state the client sees during a switch, after a forced stop and at later epoch boundaries. The private chain uses a short rollback window. A pass there does not prove full-size fork behavior.
+
 The [Byron check](tests/byron.py) sent four original historical payments through two Marrow relays to a stock node in the isolated lab. The [pool check](tools/txexercise/run.py) uses a separate private network. The Dingo limit counts the submitted bytes and the outputs that the pool retains. The monitor reports the ledger measure. A payment can fit the second limit and wait at the first.
 
 The [restart checks](tests/relay_restart.py) cover interrupted writes, restart from a partial log, client reads across stops and signals during recovery. They model loss of data without a completed sync. They do not simulate a disk that fails to preserve a completed sync.
+
+The [local checkpoint check](tests/checkpoint.py) compared normal recovery with a full replay of the same stored blocks. Each path had to serve the stock block samples and the same local state. These are single observations, not network sync benchmarks.
+
+| History | Stored blocks | Blocks after checkpoint | Normal restart | Full replay |
+| --- | ---: | ---: | ---: | ---: |
+| Cardano mainnet, Byron | 43,177 | 10,409 | 5.54 s | 18.11 s |
+| Prime testnet, Babbage | 43,878 | 11,110 | 2.64 s | 8.77 s |
+| Cardano preprod, Babbage | 172,607 | 8,767 | 4.34 s | 47.45 s |
+| Vector testnet, Babbage | 197,696 | 33,856 | 20.29 s | 147.20 s |
+| Vector mainnet, Conway | 4,354,046 | 28,670 | 65.17 s | 1,549.36 s |
+
+All 12 [migration rehearsals](tools/migration/rehearse.py) passed. Each restored the original database unchanged. The old program then caught up to the same block. Dingo needed `--dingo-single-peer` in the lab on the four Prime and Cardano histories. This changes the control's bootstrap settings, not Marrow's. It does not prove public bootstrap.
+
+### Two-host sync measurements
 
 The [sync benchmark](tools/sync/bench.py) measures the time to a durable, readable and fetchable tip. Neither a single run nor a local history replay qualifies for the [performance gate](#performance-gates).
 
@@ -106,7 +132,15 @@ One two-host check used 197,696 Vector testnet blocks through slot 755,998. The 
 | Dingo 0.103.3 | 317.64 s | 309.24–319.55 s |
 | Marrow | 37.36 s | 36.98–37.56 s |
 
-This prefix contains only 17 transactions and ends in Babbage. The nodes do not expose the same internal validation counters. This result does not establish full-chain speed or release eligibility.
+The second check used 429,497 Vector mainnet blocks through slot 1,922,398. After restart, every node served the same 429,497 headers and 5,696 sampled blocks in each run.
+
+| Receiver | Median time to ready | Range, three runs |
+| --- | ---: | ---: |
+| `cardano-node` 10.5.3 | 544.81 s | 534.65–559.10 s |
+| Dingo 0.103.3 | 705.35 s | 704.47–705.76 s |
+| Marrow | 86.51 s | 84.63–86.61 s |
+
+Both prefixes end in Babbage. The testnet prefix contains 17 transactions and the mainnet prefix contains 11. The nodes do not expose the same internal validation counters. These results do not establish full-chain speed or release eligibility.
 
 ## First work queue
 

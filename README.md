@@ -42,6 +42,8 @@ The second example uses the Vector testnet profile. `serve` uses Dingo launch se
 
 Marrow saves local checkpoints after it validates and commits blocks. On restart it checks the original block bytes and points against the last immutable checkpoint, then replays the rest. Without a checkpoint it starts from genesis. Use `run --validate-db` for a full replay. Do not import a checkpoint from another node.
 
+Use the same node release and network profile on restart. The development database records the validation rules. If the identity differs, keep the old directory and replay the original blocks into a new directory. `--validate-db` does not convert a database.
+
 Health checks can run before the ledger is ready. Peer and node socket listeners open only after the ledger and its query records agree. `SIGHUP` reloads the topology. `SIGINT` and `SIGTERM` stop the relay.
 
 ## Follow and replay
@@ -74,6 +76,8 @@ python3 tools/reference/reference.py --network vector-testnet --source "$CHAIN_D
 python3 tools/clients/check.py --fetch
 python3 tools/reference/reference.py --network vector-testnet --profile-release --source "$CHAIN_DB" \
   -- python3 tests/relay.py .build/bin/marrow --downstream --clients --matrix /tmp/marrow-queries.json
+python3 tools/cluster/genesis11.py --marrow .build/bin/marrow
+python3 tools/cluster/script_fork.py --marrow .build/bin/marrow --protocol 8
 python3 tools/cluster/cluster.py --relay marrow --marrow .build/bin/marrow --scenario bad-body
 ```
 

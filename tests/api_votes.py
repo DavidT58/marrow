@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compare Ogmios live votes with GetGovState at one large Conway point.
+"""Compare large built-in Ogmios replies with the stock Conway ledger.
 
     tools/reference/reference.py --network cardano-preprod --chunks 3685 -- \
-        python3 tests/api_votes.py BINARY --database PATH [--rewards STOCK_EPOCH_JSON | --rewards-only STOCK_EPOCH_JSON]
+        python3 tests/api_votes.py BINARY --database PATH \\
+            [--rewards STOCK_EPOCH_JSON | --rewards-only STOCK_EPOCH_JSON | --representatives-only]
 
 Use a stopped Marrow database with the same tip. No peers, Blockfrost or submission.
 Read a small query while a client holds the stream. Disconnect that client, then
@@ -10,6 +11,8 @@ read each proposal in full. Only one proposal and its ballots are decoded at onc
 With --rewards, also check every reward and delegator against a detailed stock
 epoch dump at this point. The reward result must cross an HTTP chunk boundary.
 Use --rewards-only at a point without a large vote.
+Use --representatives-only to check the full delegate representative list against
+the three local queries of Ogmios 7 on node 11. Also ask for a subset at the held point.
 """
 import argparse
 import contextlib
@@ -60,8 +63,8 @@ def request(params, method=METHOD):
             yield response
 
 
-def interrupted(point):
-    with request({}) as response:
+def interrupted(point, method=METHOD):
+    with request({}, method) as response:
         assert response.chunked and len(response.read(65536)) == 65536
         started = time.monotonic()
         assert api.http_result('queryNetwork/tip') == point
@@ -125,7 +128,56 @@ def check_rewards(path, point, profile):
           sum(len(p['delegators']) for p in pools.values()), 'delegators,', len(body), 'bytes', flush=True)
 
 
-def exercise(binary, database, folder, rewards, votes):
+def check_representatives(info, point):
+    sys.path.insert(0, str(api.ROOT / 'tools/apilab'))
+    import special
+
+    # Use the three queries from Ogmios 7, not a ledger dump. GetDRepDelegations
+    # with an empty filter gives the current delegation of each account.
+    with gov.n2c.Client(info['socket'], info['magic'], gov.QUERY_S, gov.VERSION) as stock:
+        assert gov.n2c.decode(stock.query([3])) == [point['slot'], bytes.fromhex(point['id'])]
+
+        def ask(name):
+            data = stock.current('Conway', special.gov_compare.QUERIES[name])
+            return special.gov_compare.DECODERS[name](data)
+
+        groups = ask('delegations')
+        accounts = {member: drep for drep, members in groups.items() for member in members}
+        assert len(accounts) == sum(map(len, groups.values()))
+        del groups
+        # The Ogmios map is keyed by DRep (key first), not Credential (script first).
+        states = dict(sorted(ask('drepState').items()))
+        distribution = ask('drepDistr')
+
+    method = special.REPRESENTATIVES
+    elapsed = interrupted(point, method)
+    expected = special.representatives(states, distribution, accounts)
+    with request({}, method) as response:
+        assert response.chunked
+        body = response.read()
+    size = len(body)
+    actual = api.result_of('HTTP', json.loads(body), method, 'live')
+    del body
+    assert len(actual) == len(expected), (len(actual), len(expected))
+    for i, (got, wanted) in enumerate(zip(actual, expected, strict=True)):
+        assert got == wanted, (i, wanted.get('id'), [key for key in got.keys() | wanted.keys()
+                                                    if got.get(key) != wanted.get(key)])
+    delegators = sum(len(row['delegators']) for row in actual)
+    del actual, expected
+    named = special.named_filter(states, accounts)
+    assert named, 'need a registered DRep'
+    params, chosen = named
+    with api.Session() as ws:
+        assert ws.result('acquireLedgerState', {'point': point})['point'] == point
+        assert ws.result(method, params) == special.representatives(states, distribution, accounts, chosen)
+        assert ws.result('queryLedgerState/tip') == point
+        assert ws.result('releaseLedgerState') == {'released': 'ledgerState'}
+    print(json.dumps({'network': info['profile'], 'tip': info['tip'], 'representatives': len(states),
+                      'named': len(chosen), 'delegators': delegators, 'bytes': size,
+                      'tip_during_hold_ms': round(elapsed * 1000, 3)}), flush=True)
+
+
+def exercise(binary, database, folder, rewards, votes, representatives):
     info = json.loads(Path(os.environ['REFERENCE_READY']).read_bytes())
     assert info['host'] == '127.0.0.1' and {n for _, n in socket.if_nameindex()} == {'lo'}
     tip = info['tip']
@@ -142,6 +194,8 @@ def exercise(binary, database, folder, rewards, votes):
                str(api.relay.RELAY_PORT), '--ogmios-host', '127.0.0.1', '--ogmios-port', str(api.OGMIOS_PORT)]
     with api.relay.running(command, folder, 'marrow', signal.SIGTERM) as proc:
         gov.wait_ready(proc, sock, info['magic'], wanted, 7200, gov.VERSION)
+        if representatives:
+            check_representatives(info, point)
         if rewards:
             check_rewards(rewards, point, info['profile'])
         if not votes:
@@ -168,7 +222,10 @@ if __name__ == '__main__':
     reward = parser.add_mutually_exclusive_group()
     reward.add_argument('--rewards', type=Path, help='also check an epoch.py dump --detail from the stock node')
     reward.add_argument('--rewards-only', type=Path, help='check just the stock reward report and its delegators')
+    reward.add_argument('--representatives-only', action='store_true',
+                        help='check just the list of DReps, their stake and their delegators')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='marrow-api-votes-') as work:
         exercise(args.binary.resolve(), args.database.resolve(), Path(work),
-                 args.rewards or args.rewards_only, args.rewards_only is None)
+                 args.rewards or args.rewards_only, not (args.rewards_only or args.representatives_only),
+                 args.representatives_only)

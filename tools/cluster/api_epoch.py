@@ -2,7 +2,8 @@
 """Marrow's governance answers against the stock ledger across real epochs, on a private
 network (ROADMAP A1 and A2).
 
-    api_epoch.py --marrow PATH [--mode run|serve] [--slot SECONDS] [--keep DIR] [--samples DIR]
+    api_epoch.py --marrow PATH [--documents] [--mode run|serve] [--slot SECONDS] [--keep DIR]
+                 [--samples DIR]
     api_epoch.py --marrow PATH --large-registry [--mode run|serve]
 
 vote_cycle.py's genesis, keys and transactions on cardano-node 11.2.4, with a governance
@@ -31,6 +32,12 @@ At one point of each epoch the reference gets no new block, so it and Marrow res
 
 --samples DIR saves Marrow's answers of those points (the compared Blockfrost routes and the
 Ogmios governance queries, as sent) as a capture that tools/apilab/contracts.py checks.
+--documents anchors a CIP-100 style JSON document (non-ASCII text, escapes, uneven spacing and
+a final newline) in place of the short text, and gives Marrow those bytes with
+--governance-documents. The proposal param-c and the DRep drep2 anchor a second document that
+Marrow does not get. Both proposal metadata routes, the DRep metadata route and the DRep lists
+must hold the parsed document and its bytea text. Without a document they hold null, and the
+{tx_hash}/{cert_index} proposal route answers 404.
 --large-registry instead adds 16,384 DReps without keys to the genesis registry.
 Compare the full list with stock Ogmios. Check Blockfrost pages and simultaneous readers.
 
@@ -49,7 +56,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import shutil
 import signal
 import subprocess
@@ -143,9 +149,27 @@ OGMIOS_QUERIES = ("queryNetwork/tip", "queryNetwork/blockHeight", *(
 OGMIOS_GOVERNANCE = tuple(f"queryLedgerState/{name}" for name in (  # Marrow's pkg/oggov
     "constitution", "constitutionalCommittee", "delegateRepresentatives", "governanceProposals",
     "treasuryAndReserves"))
-NOT_COVERED = ["script credentials, anchor documents and hard-fork, committee and constitution "
-               "actions", "rollbacks and restarts (api_switch.py)",
+NOT_COVERED = ["script credentials and hard-fork, committee and constitution actions",
+               "rollbacks and restarts (api_switch.py)",
                "/pools lists and histories, epoch blocks and stakes"]
+# --documents. Marrow gets DOCUMENT, not UNLISTED; the stock CLI reads both from the anchor
+# server. DOCUMENT is not a JSON writer's form: its spacing, escapes, non-ASCII text and the
+# spaces and newline after it are part of its bytes and of its hash.
+DOCUMENT = (r'''{
+  "@context": {"@language": "en-us", "CIP100": "https://cips.cardano.org/cip/CIP-0100#"},
+  "hashAlgorithm" : "blake2b-256",
+  "body": {
+    "title": "Private lab: “Marrow” keeps naïve café, 投票 and 𐐷 as written",
+    "abstract": "Quotes \"inside\", a backslash \\, a slash \/ and an escaped \u00e9.",
+    "motivation": "Keep these bytes,\nnot only what they mean.",
+    "rationale":"A proof:   three spaces here, none after the colon.",
+    "references": [ ]
+  },
+  "authors": []
+}''' + "  \n").encode()
+UNLISTED = b'{"body": {"title": "Marrow gets no copy of this document"}}\n'
+UNLISTED_ACTION, UNLISTED_DREP = "param-c", "drep2"  # they anchor UNLISTED, the others DOCUMENT
+DOCUMENTS_FILE = "governance-documents.json"  # in config/, which --keep copies
 
 
 def identifier(role, key):
@@ -259,10 +283,22 @@ def keep_governance(session, samples):
     session.frame, session.call = frame, recorded
 
 
+class DocumentAnchor(forkproof.Anchor):
+    """The anchor server of --documents. A path is the last part of an anchor URL."""
+
+    def do_GET(self):
+        body = UNLISTED if self.path[1:] in (UNLISTED_ACTION, UNLISTED_DREP) else DOCUMENT
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 class ApiEpoch(vote_cycle.Lifecycle):
     """vote_cycle's network and keys, with Marrow's APIs compared where the chain rests."""
 
     large_registry = False
+    with_documents = False  # --documents
 
     def __init__(self, options, run, stock, release, executable, contract):
         super().__init__(options, run, stock, release)
@@ -272,6 +308,8 @@ class ApiEpoch(vote_cycle.Lifecycle):
         self.history, self.described, self.records, self.unavailable = {}, {}, {}, []
         self.recorded, self.gap = None, False  # the last epoch recorded; an epoch was skipped
         self.samples = None  # sample.Observations of Marrow's answers, with --samples
+        self.supplied, self.unlisted = {}, None  # {anchor hash: bytes} for Marrow; UNLISTED's
+        self.anchored = set()  # (route kind, has a document) of each anchor that a route shows
 
     def log(self, message):
         print(f"api_epoch: [{max(0, (time.time() - self.start) / self.slot):.0f}] {message}",
@@ -291,6 +329,28 @@ class ApiEpoch(vote_cycle.Lifecycle):
         return 0 if all(self.expected.values()) else 2
 
     # The network
+
+    def cli(self, *argv):
+        # vote_cycle.action_file gives each action the one hash self.anchor.
+        if self.unlisted and f"{vote_cycle.ANCHOR_URL}/{UNLISTED_ACTION}" in argv:
+            argv = list(argv)
+            argv[argv.index("--anchor-data-hash") + 1] = self.unlisted
+        return super().cli(*argv)
+
+    def anchor_documents(self):
+        """The anchor hashes of --documents, as the stock CLI reads them from the anchor server
+        and as Python's BLAKE2b-256 gives them, and the file that Marrow reads at its start."""
+        hashes = []
+        for name, data in (("drep3", DOCUMENT), (UNLISTED_DREP, UNLISTED)):
+            url = f"{vote_cycle.ANCHOR_URL}/{name}"
+            found = self.cli("hash", "anchor-data", "--url", url).strip()
+            if found != peers.blake2b(data).hex():
+                raise cluster.Failure(f"the CLI's anchor hash of {url} is {found}")
+            hashes.append(found)
+        self.anchor, self.unlisted = hashes
+        self.supplied = {self.anchor: DOCUMENT}
+        (self.config / DOCUMENTS_FILE).write_text(
+            json.dumps({self.anchor: DOCUMENT.decode()}) + "\n")
 
     def make_chain(self):
         super().make_chain()
@@ -325,8 +385,11 @@ class ApiEpoch(vote_cycle.Lifecycle):
                 settings = json.loads(config.read_bytes())
                 settings["TraceOptions"][""]["backends"].append("PrometheusSimple suffix 127.0.0.1 12798")
                 config.write_text(json.dumps(settings, indent=1) + "\n")
-        return [*argv, "--ogmios-port", str(api_switch.OGMIOS_PORT),
-                "--blockfrost-port", str(api_switch.BLOCKFROST_PORT)]
+        api = ["--ogmios-port", str(api_switch.OGMIOS_PORT),
+               "--blockfrost-port", str(api_switch.BLOCKFROST_PORT)]
+        if self.with_documents:
+            api += ["--governance-documents", self.config / DOCUMENTS_FILE]
+        return [*argv, *api]
 
     def execute(self):
         self.prepare_marrow()
@@ -337,10 +400,15 @@ class ApiEpoch(vote_cycle.Lifecycle):
         checked = self.check_config()
         if not self.check("marrow check-config accepts the launch", checked["pass"], checked):
             raise vote_cycle.Stopped("check-config")
-        anchors = http.server.ThreadingHTTPServer(("127.0.0.1", forkproof.ANCHOR_PORT),
-                                                  forkproof.Anchor)
+        anchors = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", forkproof.ANCHOR_PORT),
+            DocumentAnchor if self.with_documents else forkproof.Anchor)
         threading.Thread(target=anchors.serve_forever, daemon=True).start()
-        self.anchor = self.cli("hash", "anchor-data", "--text", forkproof.ANCHOR.decode()).strip()
+        if self.with_documents:
+            self.anchor_documents()
+        else:
+            self.anchor = self.cli("hash", "anchor-data", "--text",
+                                   forkproof.ANCHOR.decode()).strip()
         self.start_nodes()
         for port in (api_switch.OGMIOS_PORT, api_switch.BLOCKFROST_PORT):
             self.listening("relay", port)
@@ -388,15 +456,22 @@ class ApiEpoch(vote_cycle.Lifecycle):
         self.at_rest("voted", 1, live=ACTIONS)
 
         self.enter(2)
-        self.transact("change-2", certificates=[
+        certificates = [
             self.drep_certificate("drep3", "update", "--drep-metadata-url",
                                   f"{vote_cycle.ANCHOR_URL}/drep3", "--drep-metadata-hash",
                                   self.anchor),
             self.drep_certificate("sleeper", "retirement", "--deposit-amt",
                                   self.deposits["drep"]),
-            self.committee_certificate("cc3", "cold-key-resignation")],
-            votes=[self.vote_file("param-a", "drep1", "no")],
-            signers=["drep3", "sleeper", "cc3", "drep1"])
+            self.committee_certificate("cc3", "cold-key-resignation")]
+        signers = ["drep3", "sleeper", "cc3", "drep1"]
+        if self.with_documents:  # a second DRep anchor, without a document
+            certificates.append(self.drep_certificate(
+                UNLISTED_DREP, "update", "--drep-metadata-url",
+                f"{vote_cycle.ANCHOR_URL}/{UNLISTED_DREP}", "--drep-metadata-hash",
+                self.unlisted))
+            signers.append(UNLISTED_DREP)
+        self.transact("change-2", certificates=certificates,
+                      votes=[self.vote_file("param-a", "drep1", "no")], signers=signers)
         self.done_in(2)
         self.at_rest("ratified", 2, live=ACTIONS, pending=("param-a", "treasury"))
 
@@ -414,6 +489,9 @@ class ApiEpoch(vote_cycle.Lifecycle):
         found = {name: tuple(self.history.get(self.ids[name], {}).get(f"{key}_epoch") for key in (
             "ratified", "enacted", "dropped", "expired")) for name in ACTIONS}
         self.expect("each action went through its planned epochs", found == planned, found)
+        if self.with_documents:  # each kind of route, with and without a document
+            self.expect("proposals and DReps had anchors with and without a document",
+                        len(self.anchored) == 4, sorted(self.anchored))
 
     # One point
 
@@ -640,12 +718,10 @@ class ApiEpoch(vote_cycle.Lifecycle):
                        not differ, differ)
 
     def misfits(self, path, status, body):
-        """How an answer breaks the openapi contract; off-chain fields may be null."""
-        key, _, problems, _ = contracts.check_blockfrost(
+        """Check the pinned response type, including the document fields when present."""
+        _, _, problems, _ = contracts.check_blockfrost(
             self.contract, {"path": path, "status": status, "body": body}, None, [])
-        nullable = contracts.OFFCHAIN.get(key, ())
-        return [f"{p.path}: {p.detail}" for p in problems if not (
-            p.kind == "type" and re.sub(r"\[\d+\]", "", p.path).removeprefix("$.") in nullable)]
+        return [f"{p.path}: {p.detail}" for p in problems]
 
     def compare_blockfrost(self, label, view, apis):
         def serving():
@@ -694,6 +770,14 @@ class ApiEpoch(vote_cycle.Lifecycle):
             "stake": {"live": str(sum(view["live"][key] for key in view["delegations"])),
                       "active": str(view["leader_stake"])}}
 
+    def offchain(self, anchor):
+        """What the document of `anchor` adds to an answer, or null fields. `bytes` is the
+        document in PostgreSQL's bytea text."""
+        data = self.supplied.get(anchor["hash"])
+        if data is None:
+            return {"json_metadata": None, "bytes": None}
+        return {"json_metadata": json.loads(data), "bytes": "\\x" + data.hex()}
+
     def expected_routes(self, view):
         """A GET of each route with what the stock ledger and chain answer at the point."""
         gov, epoch, live = view["gov"], view["epoch"], view["live"]
@@ -727,9 +811,12 @@ class ApiEpoch(vote_cycle.Lifecycle):
                     for to, value in proposal["action"].get("withdrawals", {}).items()])
             # The old route joins a fetched document. The action-ID route returns
             # the on-chain anchor even when no document has been fetched.
-            route(f"/governance/proposals/{tx}/{index}/metadata", ABSENT)
-            route(f"/governance/proposals/{head['id']}/metadata",
-                  {**head, **proposal["metadata"], "json_metadata": None, "bytes": None})
+            anchor = proposal["metadata"]
+            fetched = anchor["hash"] in self.supplied
+            self.anchored.add(("proposal", fetched))
+            answer = {**head, **anchor, **self.offchain(anchor)}
+            route(f"/governance/proposals/{tx}/{index}/metadata", answer if fetched else ABSENT)
+            route(f"/governance/proposals/{head['id']}/metadata", answer)
         route("/governance/proposals?count=100", listed)
         route("/governance/proposals?order=desc&count=100", listed[::-1])
 
@@ -754,8 +841,7 @@ class ApiEpoch(vote_cycle.Lifecycle):
 
         def read_dreps(body):
             return [(named(row["drep_id"]), *(row[key] for key in (
-                "amount", "has_script", "retired", "expired", "last_active_epoch")),
-                row["metadata"] and (row["metadata"]["url"], row["metadata"]["hash"]))
+                "amount", "has_script", "retired", "expired", "last_active_epoch", "metadata")))
                 for row in body]
 
         genesis_keys = sorted([self.hash("drep1"), self.hash("drep2")])
@@ -770,9 +856,11 @@ class ApiEpoch(vote_cycle.Lifecycle):
                         default=None)
             expired = registered and gov["drepState"][key]["expiry"] < epoch
             anchor = next((c["anchor"] for c in reversed(certificates) if c["anchor"]), None)
+            if anchor:
+                self.anchored.add(("DRep", anchor["hash"] in self.supplied))
+            metadata = anchor and {**anchor, **self.offchain(anchor)}
             amount = str(gov["drepDistr"].get(key, 0))
-            entries.append((drep, amount, False, not registered, expired, last,
-                            anchor and (anchor["url"], anchor["hash"])))
+            entries.append((drep, amount, False, not registered, expired, last, metadata))
             detail = (drep, drep, amount, registered, since if registered else None, False,
                       not registered, expired, last)
             route(f"/governance/dreps/{full}", detail, read_drep)
@@ -790,8 +878,7 @@ class ApiEpoch(vote_cycle.Lifecycle):
                  "proposal_cert_index": action_parts(b["action"])[1], "vote": b["vote"]}
                 for b in cast])
             route(f"/governance/dreps/{full}/metadata", ABSENT if anchor is None else {
-                "drep_id": drep, "hex": drep, "url": anchor["url"], "hash": anchor["hash"],
-                "json_metadata": None, "bytes": None}, read_metadata)
+                "drep_id": drep, "hex": drep, **metadata}, read_metadata)
         for drep, name in PREDEFINED.items():
             entries.append((name, str(gov["drepDistr"].get(drep, 0)), False, False, False, None,
                             None))
@@ -919,6 +1006,7 @@ def inside(options, run):
         samples = sample.Observations()
     lab = ApiEpoch(options, run, stock, release, *stock_inputs(fetch=False))
     lab.large_registry = options.large_registry
+    lab.with_documents = options.documents
     lab.samples = samples
     binary = options.marrow / "bin/marrow" if options.marrow.is_dir() else options.marrow
     header = {"node": f"cardano-node {vote_cycle.RELEASE}", "ogmios": ogmios7.VERSION,
@@ -949,11 +1037,15 @@ def inside(options, run):
         for signum in cluster.SIGNALS:
             signal.signal(signum, signal.SIG_IGN)
         lab.close()
+    if options.documents:
+        header["documents"] = {digest: len(data) for digest, data in lab.supplied.items()}
     report = {"harness": header, "actions": lab.ids,
               "history": {name: lab.history.get(ident) for name, ident in lab.ids.items()},
               "points": lab.points, "transactions": lab.transactions, "checks": lab.checks,
               "scenario": lab.expected, "unavailable": lab.unavailable,
-              "target_warnings": lab.warnings(), **report, "not_covered": NOT_COVERED,
+              "target_warnings": lab.warnings(), **report,
+              "not_covered": NOT_COVERED if options.documents else
+              ["anchor documents (--documents)", *NOT_COVERED],
               "status": status, "pass": status == 0}
     if options.keep and lab.config.is_dir():
         lab.keep(options.keep.resolve(), report)
@@ -973,6 +1065,8 @@ def parse_args(argv):
                         help="slot length in seconds (default 0.2: epochs of 30 s)")
     parser.add_argument("--keep", type=Path, help="copy launch files, logs, dumps and the report "
                         "to DIR (never keys)")
+    parser.add_argument("--documents", action="store_true", help="anchor JSON documents, give "
+                        "Marrow one with --governance-documents and check its metadata routes")
     parser.add_argument("--large-registry", action="store_true",
                         help="check large concurrent governance reads instead of the epoch scenario")
     parser.add_argument("--samples", type=Path, help="save Marrow's answers at the points to DIR: "
@@ -982,6 +1076,8 @@ def parse_args(argv):
     options.marrow = options.marrow.resolve()
     if options.large_registry and options.samples:
         parser.error("--samples records only the epoch scenario")
+    if options.large_registry and options.documents:
+        parser.error("--documents checks only the epoch scenario")
     if options.samples and options.samples.exists() and any(options.samples.iterdir()):
         parser.error("--samples needs a new or empty folder")
     return options

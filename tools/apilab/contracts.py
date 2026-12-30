@@ -103,9 +103,9 @@ BLOCKFROST_EXCLUDED_GROUPS = {
 BLOCKFROST_EXCLUDED = {
     "GET /utils/addresses/xpub/{xpub}/{role}/{index}": "wallet key derivation without chain data",
 }
-# Response fields that come from content outside the chain (token registry, metadata URLs). A node
-# has no source for them: they are null, and the optional 'error' objects beside them are absent.
-# The {tx_hash}/{cert_index} proposal metadata is the exception: its 'bytes' cannot be null.
+# The chain does not supply these fields. Without external data they are null, except on the
+# legacy proposal route, which needs a document to return 200. Marrow can read documents for
+# governance anchors from a local file.
 OFFCHAIN = {
     "GET /assets/{asset}": ["metadata"],
     "GET /pools/extended": ["metadata.ticker", "metadata.name", "metadata.description",

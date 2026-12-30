@@ -38,9 +38,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parent / "cluster")]
+sys.path[:0] = [str(HERE), str(HERE.parent / "cluster"), str(HERE.parent / "clients")]
 
 import cluster  # noqa: E402  the private stock network
+import minicbor  # noqa: E402
 import peers  # noqa: E402
 import tap  # noqa: E402
 import wallet  # noqa: E402
@@ -90,6 +91,19 @@ def parents(tx):
     if isinstance(inputs, tuple):  # a set, tag 258
         inputs = inputs[2]
     return {spent[0].hex() for spent in inputs}
+
+
+def retained_bytes(tx):
+    """Dingo counts each produced output as well as the submitted CBOR.
+
+    All transactions in the pressure phase are ordinary, valid payments.
+    Use their actual output spans, not the length of a re-encoding.
+    """
+    body = minicbor.head(tx, 0)[2]
+    fields = minicbor.items(tx, body)
+    outputs = next(value for (key, _), (value, _) in zip(fields[::2], fields[1::2])
+                   if minicbor.value(tx, key) == 1)
+    return len(tx) + sum(end - start for start, end in minicbor.items(tx, outputs))
 
 
 def readable(value):
@@ -730,17 +744,52 @@ class Exercise(cluster.Cluster):
     def full_pool(self):
         build, out = self.wallet.build, self.fan.outputs
         capacity = self.block_bytes()
-        large = [build(f"large {i}", [out[10 + i]], [50 * ADA], metadata=LARGE) for i in range(18)]
-        size = self.pool("relay")[1][1]
-        self.accept(large[0])
-        sizes = self.pool("relay")[1]
-        each = sizes[1] - size
-        fit = (sizes[0] - sizes[1]) // each
-        if not 0 < fit < len(large) - 1:
-            raise cluster.Failure(f"{fit} more of {each} bytes fit: no overflow to test")
-        for tx in large[1:1 + fit]:
+        _, sizes, ids = self.pool("relay")
+        ledger_bytes = sizes[1]
+        retained = sum(retained_bytes(self.wallet.made[key].cbor) for key in ids)
+        # Stop as soon as either admission rule runs out of space. A monitor
+        # reports the ledger measure, not the additional retained outputs.
+        for fit in range(18):
+            tx = build(f"large {fit}", [out[10 + fit]], [50 * ADA], metadata=LARGE)
+            each, charge = len(tx.cbor) + 3, retained_bytes(tx.cbor)
+            if ledger_bytes + each > capacity or self.args.mode == "serve" and retained + charge > capacity:
+                over = tx
+                break
             self.accept(tx)
-        over, small = large[1 + fit], build("small, behind the large one", [out[38]], [2 * ADA])
+            ledger_bytes += each
+            retained += charge
+        else:
+            raise cluster.Failure("the pressure payments did not fill a one-block pool")
+        if not fit:
+            raise cluster.Failure("the first pressure payment does not fit")
+        if self.args.mode == "serve":
+            # A payment in the gap between the two limits must wait in serve
+            # mode even though its ledger measure fits. Disconnect that client
+            # before the producers receive anything.
+            room = capacity - retained
+            pad = (room + capacity - ledger_bytes) // 2 - 260
+            edge = build("retained outputs", [out[36]], [50 * ADA], metadata=pad)
+            monitor_total = ledger_bytes + len(edge.cbor) + 3
+            charged_total = retained + retained_bytes(edge.cbor)
+            if not monitor_total <= capacity < charged_total:
+                raise cluster.Failure("the boundary payment does not distinguish the two limits")
+            with self.submission("relay") as pending:
+                pending.submit(edge.cbor)
+                waited = pending.answer(1) is None
+            self.check("M5.25 retained outputs stop admission before the monitor measure is full",
+                       waited and not self.has("relay", [edge.id])[1][0],
+                       capacity=capacity, monitor_total=monitor_total, charged_total=charged_total)
+            self.refused[edge.id] = edge
+            if ledger_bytes + each <= capacity:
+                # Bring the stock pool to the same waiting point with a payment
+                # small enough to fit both. Keep the original overflow payment.
+                fill = build("fill the shared room", [out[34]], [50 * ADA], metadata=room // 2)
+                self.accept(fill)
+                ledger_bytes += len(fill.cbor) + 3
+                retained += retained_bytes(fill.cbor)
+        if ledger_bytes + each <= capacity or self.pool("relay")[1][1] != ledger_bytes:
+            raise cluster.Failure("the pressure payments do not reach the ledger limit")
+        small = build("small, behind the large one", [out[38]], [2 * ADA])
         remote = build("from the reader into a full pool", [out[9]], [10 * ADA])
         leaving = build("its client leaves while it waits", [out[35]], [10 * ADA])
         if not (self.has("reader", [self.fan.id])[1][0] or self.fan.id in self.positions()):
@@ -808,7 +857,7 @@ class Exercise(cluster.Cluster):
             and len(waiting) == 4 and all(absent.values()) and accepted
             and quiet,
             capacity=capacity, relay_sizes=relay[1], stock_sizes=stock[1], large_bytes=each,
-            large_accepted_before_full=1 + fit,
+            large_accepted_before_full=fit, retained_bytes=retained,
             measures=measures, node_to_client_version=self.probe("relay").version,
             cardano_cli_info=cli_info, waiting_after_blocks=waiting,
             neither_in_pool=absent, released_to_producers_at_s=checked_at,

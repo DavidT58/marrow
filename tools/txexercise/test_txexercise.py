@@ -35,6 +35,15 @@ def receive(sock):
     return int.from_bytes(head[4:6]), exactly(sock, int.from_bytes(head[6:8]))
 
 
+class PoolSize(unittest.TestCase):
+    def test_retention_counts_encoded_outputs_not_their_container_or_metadata(self):
+        outputs = [peers.encode([bytes(29), 10]), peers.encode({0: bytes(57), 1: 123456})]
+        for head, end in ((b"\x82", b""), (b"\x9f", b"\xff")):
+            tx = b"\x84\xa3\x00\x80\x01" + head + b"".join(outputs) + end
+            tx += b"\x02\x05\xa0\xf5" + peers.encode({2: bytes(70)})
+            self.assertEqual(run.retained_bytes(tx), len(tx) + sum(map(len, outputs)))
+
+
 class Taps(unittest.TestCase):
     def setUp(self):
         target = socket.create_server(("127.0.0.1", 0))

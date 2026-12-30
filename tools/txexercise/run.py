@@ -1100,12 +1100,12 @@ class Exercise(cluster.Cluster):
         self.until("the relay switches", lambda: len(self.local.rollbacks) > rollbacks
                    and not set(both) & self.positions().keys(), 30, 0.005)
         switched = time.monotonic()
-        relay = self.args.relay == "marrow"
-        if relay:
+        restore = self.args.mode == "serve"
+        if restore:
             self.until("both return to the pool", lambda: all(self.has("relay", both)[1]), 10)
         returned = self.pool("relay")[2]
         link.release()
-        if relay:
+        if restore:
             self.included(both, 60, resubmit=False)
             self.until("an empty pool", lambda: self.pool("relay")[1][2] == 0, 15)
         else:
@@ -1121,9 +1121,9 @@ class Exercise(cluster.Cluster):
             final_blocks=[found[tx][0][:2] if tx in found else None for tx in both],
             left_in_pool=self.has("relay", both)[1],
             connections_to_the_other_producer=[connections, link.connections()])
-        if relay:
+        if restore:
             self.check(
-                "M5.19 after a switch of branches the relay takes the abandoned transactions "
+                "M5.19 after a switch of branches the Dingo launch takes the abandoned transactions "
                 "back, parent first, announces them again, and they reach the new chain",
                 returned == both and set(reannounced) == set(both)
                 and abandoned[parent.id][0][0] < abandoned[child.id][0][0]
@@ -1131,8 +1131,9 @@ class Exercise(cluster.Cluster):
                 and found[parent.id][0][:2] < found[child.id][0][:2]
                 and not any(facts["left_in_pool"]), **facts)
         else:
-            self.check("M5.19 the stock relay drops the transactions of an abandoned branch",
-                       not set(both) & found.keys() and not any(facts["left_in_pool"]), **facts)
+            self.check("M5.19 a cardano-node launch drops transactions of an abandoned branch",
+                       not set(both).intersection(returned) and not reannounced
+                       and not set(both) & found.keys() and not any(facts["left_in_pool"]), **facts)
 
     # --- the report --------------------------------------------------------------------------
 

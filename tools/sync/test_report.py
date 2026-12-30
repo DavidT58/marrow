@@ -1,0 +1,116 @@
+"""The gate must not be awarded on partial or unmatched evidence:
+python3 -m unittest discover -s tools/sync"""
+
+import unittest
+
+import report
+
+NODES = ("cardano-node", "dingo", "marrow")
+
+
+def run(node, ready, ok=True):
+    if not ok:
+        return {"sequence": 0, "node": node, "ok": False, "failure": "stalled", "times": {},
+                "resources": {}}
+    return {"sequence": 0, "node": node, "ok": True,
+            "times": {"ready_s": ready, "tip_s": ready},
+            "resources": {"cpu_s": 1.0, "rss_peak_bytes": 1, "written_bytes": 1,
+                          "data_bytes": 1, "memory_limit": True, "source_cpu_fraction": 0.1,
+                          "foreign_cpu_fraction": 0.02}}
+
+
+def document(seconds, network="vector-mainnet", rounds=3, names=NODES):
+    order = report.orders(list(names), rounds)
+    return {"network": network, "order": order, "state_check": "full", "tracing": "quiet",
+            "nodes": dict.fromkeys(names, {}), "source": {"tip": {"era": "Conway"}},
+            "limits": {"candidate_cpus": [0], "source_cpus": [1], "filesystem": "ext4"},
+            "runs": [run(node, seconds[node]) for row in order for node in row]}
+
+
+def gate(value, planned=None):
+    planned = len(value["runs"]) if planned is None else planned
+    return report.evaluate(value, planned)["lab_gate"]
+
+
+class Gate(unittest.TestCase):
+    seconds = {"cardano-node": 900.0, "dingo": 600.0, "marrow": 300.0}
+
+    def test_threshold_of_the_network_against_the_faster_control(self):
+        verdict = gate(document(self.seconds))
+        self.assertEqual((verdict["verdict"], verdict["control"], verdict["ratio"]),
+                         ("pass", "dingo", 0.5))
+        slower = {**self.seconds, "marrow": 480.0}  # 0.8 of Dingo
+        self.assertEqual(gate(document(slower))["verdict"], "fail")
+        self.assertEqual(gate(document(slower, "vector-testnet"))["verdict"], "pass")
+
+    def test_partial_runs_never_pass(self):
+        for node in NODES:  # one failed run of any node
+            value = document(self.seconds)
+            last = max(i for i, r in enumerate(value["runs"]) if r["node"] == node)
+            value["runs"][last] = run(node, 0, ok=False)
+            self.assertNotEqual(gate(value)["verdict"], "pass", node)
+            self.assertFalse(value["complete"])
+        interrupted = document(self.seconds)
+        planned = len(interrupted["runs"])
+        del interrupted["runs"][-1]
+        self.assertEqual(gate(interrupted, planned)["verdict"], "unproven")
+        self.assertFalse(interrupted["complete"])
+
+    def test_a_failed_marrow_run_fails(self):
+        value = document(self.seconds)
+        index = next(i for i, r in enumerate(value["runs"]) if r["node"] == "marrow")
+        value["runs"][index] = run("marrow", 0, ok=False)
+        self.assertEqual(gate(value)["verdict"], "fail")
+
+    def test_missing_control_is_unproven_and_a_broken_one_is_excluded(self):
+        names = ("cardano-node", "marrow")
+        self.assertEqual(gate(document(self.seconds, names=names, rounds=4))["verdict"],
+                         "unproven")
+        value = document(self.seconds)
+        value["runs"] = [run("dingo", 0, ok=False) if r["node"] == "dingo" else r
+                         for r in value["runs"]]
+        verdict = gate(value)
+        self.assertEqual((verdict["control"], verdict["controls"]["dingo"]["eligible"]),
+                         ("cardano-node", False))
+        self.assertEqual(verdict["verdict"], "pass")
+
+    def test_unmatched_conditions_are_unproven(self):
+        def busy(value):
+            value["runs"][0]["resources"]["source_cpu_fraction"] = 0.95
+
+        def contended(value):
+            value["runs"][0]["resources"]["foreign_cpu_fraction"] = 0.3
+
+        def unlimited(value):
+            value["runs"][0]["resources"]["memory_limit"] = False
+
+        def shared(value):
+            value["limits"]["source_cpus"] = [0]
+
+        def two_rounds(value):
+            value.update(document(self.seconds, rounds=2))
+
+        def traced(value):
+            value["tracing"] = "pinned"
+
+        def short(value):
+            value.update(document(dict.fromkeys(NODES, 10.0)))
+
+        for change in (busy, contended, unlimited, shared, two_rounds, traced, short):
+            value = document(self.seconds)
+            change(value)
+            self.assertEqual(gate(value)["verdict"], "unproven", change.__name__)
+
+
+class Order(unittest.TestCase):
+    def test_williams_design(self):
+        for names in (["a", "b"], ["a", "b", "c"]):
+            rows = report.orders(names, 2 * len(names))
+            self.assertTrue(report.balanced(rows, names))
+            followers = [(row[i], row[i + 1]) for row in rows
+                         for i in range(len(names) - 1)]
+            self.assertEqual(len({followers.count(pair) for pair in set(followers)}), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

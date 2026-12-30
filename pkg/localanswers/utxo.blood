@@ -1,0 +1,241 @@
+// The UTxO queries. The node does not send the bytes of the transaction that made an output: it
+// writes its own form of the output in the queried era (`EncCBOR` of `TxOut` and of the value).
+// - the address is the one that the ledger keeps, without the bytes that old eras ignore;
+// - a value without native assets is a coin; else `[coin, {policy: {name: quantity}}]`;
+// - an output is `[address, value]` or `[address, value, datum hash]`, and from Babbage on a map
+//   only with an inline datum or a reference script;
+// - inline data and native scripts keep their bytes.
+namespace localanswers
+
+/// Bounds of one UTxO answer.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_entries: u64 = 65_536
+    pub max_bytes: u64 = 16_777_216
+}
+
+// The block kinds of the chain database, as `utxo.Cell.kind`.
+priv const BABBAGE: u8 = 6
+
+// One entry of an answer, borrowed from the set.
+@derive(Copy)
+priv struct Row {
+    input: transaction.Input
+    kind: u8
+    output: [u8]
+}
+
+/// `GetUTxOByTxIn`: the unspent outputs of the inputs, in the form of `era`. `inputs` are in
+/// input order without repeats, as `acquire` gives them.
+pub fn utxo_by_inputs(
+    set: utxo.Utxo, era: localquery.Era, inputs: [acquire.TxIn], limits: Limits, mut out: cbor.Encoder,
+) fails { cbor.Error, address.Error, utxo.Error, Error } {
+    let rows: Vec<Row> = []
+    for txin in inputs {
+        let input = transaction.Input { id: txin.id, index: txin.index }
+        if !set.contains(input) { continue }
+        let cell = set.lookup(input)?
+        rows.push(Row { input, kind: cell.kind, output: cell.bytes() })
+    }
+    put_utxo(era, rows, limits, mut out)?
+}
+
+/// `GetUTxOByAddress`: the unspent outputs at one of the addresses, in the form of `era`. It reads
+/// the whole set once. Each of `addresses` must be an address that the era reads, else the node
+/// ends the session; an output matches when the ledger keeps the same address bytes for both.
+pub fn utxo_by_addresses(
+    set: utxo.Utxo, era: localquery.Era, addresses: [[u8]], limits: Limits, mut out: cbor.Encoder,
+) fails { cbor.Error, address.Error, utxo.Error, Error } {
+    let wanted = stored_addresses(era, addresses)?
+    let found: Vec<transaction.Input> = []
+    if !wanted.is_empty() {
+        set.ordered().for_each { input, cell =>
+            if listed(wanted, cell.kind, output_address(cell.bytes())?)? {
+                if found.len() == limits.max_entries { fail Error.TooLarge }
+                found.push(input)
+            }
+        }
+    }
+    let rows: Vec<Row> = []
+    for input in found {
+        let cell = set.lookup(input)?
+        rows.push(Row { input, kind: cell.kind, output: cell.bytes() })
+    }
+    put_utxo(era, rows, limits, mut out)?
+}
+
+// The map of `UTxO`: rows in input order.
+priv fn put_utxo(era: localquery.Era, rows: [Row], limits: Limits, mut out: cbor.Encoder)
+    fails { cbor.Error, address.Error, Error } {
+    let ledger = block_kind(era)?
+    if rows.len() > limits.max_entries { fail Error.TooLarge }
+    let start = out.len()
+    open_map(rows.len(), mut out)
+    for row in rows {
+        out.array(2)
+        out.bytes(row.input.id)
+        out.u64(row.input.index.to_u64())
+        put_output(ledger, row.kind, row.output, mut out)?
+        if out.len() - start > limits.max_bytes { fail Error.TooLarge }
+    }
+    close_map(rows.len(), mut out)
+}
+
+// The block kind of the era of a query: 2 for Shelley to 7 for Conway.
+priv fn block_kind(era: localquery.Era) -> u8 fails { Error } {
+    match era {
+        .Shelley => 2,
+        .Allegra => 3,
+        .Mary => 4,
+        .Alonzo => 5,
+        .Babbage => 6,
+        .Conway => 7,
+        .Byron | .Dijkstra => fail Error.Era,
+    }
+}
+
+// The output of a block of `kind`, `data`, in the form of the ledger of `ledger`.
+priv fn put_output(ledger: u8, kind: u8, data: [u8], mut out: cbor.Encoder)
+    fails { cbor.Error, address.Error, Error } {
+    if kind > ledger { fail Error.Era }
+    let output = outputs.parse(kind, data)?
+    if ledger >= BABBAGE && (output.datum is .Inline { .. } || output.script is .Some(_)) {
+        out.map(2 + (if output.datum is .None { 0u64 } else { 1u64 }) + (if output.script is .None { 0u64 } else { 1u64 }))
+        out.u64(0)
+        put_address(kind, output.address, mut out)?
+        out.u64(1)
+        put_value(output.value, mut out)
+        match output.datum {
+            .None => {},
+            .Hash { hash } => {
+                out.u64(2)
+                out.array(2)
+                out.u64(0)
+                out.bytes(hash)
+            },
+            .Inline { data: item } => {
+                out.u64(2)
+                out.array(2)
+                out.u64(1)
+                out.tag(24)
+                out.bytes(item)
+            },
+        }
+        if output.script is .Some(script) {
+            out.u64(3)
+            put_script(script, mut out)
+        }
+    } else {
+        out.array(if output.datum is .Hash { .. } { 3 } else { 2 })
+        put_address(kind, output.address, mut out)?
+        put_value(output.value, mut out)
+        if output.datum is .Hash { hash } { out.bytes(hash) }
+    }
+}
+
+// `#6.24(bytes .cbor [language, script])`: a native script keeps its bytes, a Plutus script is
+// a byte string.
+priv fn put_script(script: outputs.Script, mut out: cbor.Encoder) {
+    let item = cbor.Encoder.with_capacity(script.bytes.len() + 8)
+    item.array(2)
+    item.u64(script.language.to_u64())
+    if script.language == 0 { item.raw(script.bytes) } else { item.bytes(script.bytes) }
+    out.tag(24)
+    out.bytes(item.view_of())
+}
+
+priv fn put_value(value: outputs.Value, mut out: cbor.Encoder) {
+    if value.assets.is_empty() {
+        out.u64(value.coin)
+        return
+    }
+    out.array(2)
+    out.u64(value.coin)
+    // The assets are in the order of the ledger's maps: by policy, then by name.
+    let policies: u64 = 1
+    for i in 1..value.assets.len() {
+        if value.assets[i].id.policy != value.assets[i - 1].id.policy { policies += 1 }
+    }
+    open_map(policies, mut out)
+    let first: u64 = 0
+    while first < value.assets.len() {
+        let policy = value.assets[first].id.policy
+        let end = first + 1
+        while end < value.assets.len() && value.assets[end].id.policy == policy { end += 1 }
+        out.bytes(policy)
+        open_map(end - first, mut out)
+        for i in first..end {
+            let id = value.assets[i].id
+            out.bytes(id.name[0..id.name_len.to_u64()])
+            out.u64(value.assets[i].quantity)
+        }
+        close_map(end - first, mut out)
+        first = end
+    }
+    close_map(policies, mut out)
+}
+
+// Whether an address is written as the ledger keeps it: a base or enterprise address of its
+// exact length, or a Byron address. Pointers and longer old addresses can differ.
+priv fn canonical(data: [u8]) -> bool {
+    if data.len() == 0 { return false }
+    let header = data[0]
+    header == 0x82 || (header & 0xC0 == 0 && data.len() == 57) || (header & 0xE0 == 0x60 && data.len() == 29)
+}
+
+priv fn put_address(kind: u8, data: [u8], mut out: cbor.Encoder) fails { address.Error } {
+    if canonical(data) {
+        out.bytes(data)
+    } else {
+        let stored = address.ledger_bytes(kind, data)?
+        out.bytes(stored.view_of())
+    }
+}
+
+// The addresses of a query as the ledger of `era` keeps them, in byte order.
+priv fn stored_addresses(era: localquery.Era, addresses: [[u8]]) -> Vec<Vec<u8>> fails { address.Error, Error } {
+    let kind = block_kind(era)?
+    let stored: Vec<Vec<u8>> = []
+    for data in addresses { stored.push(address.ledger_bytes(kind, data)?) }
+    stored.sort_by { a, b => std.slice.cmp(a, b) }
+    stored
+}
+
+// Whether the stored form of the output address `data` is one of `wanted`.
+priv fn listed(wanted: [Vec<u8>], kind: u8, data: [u8]) -> bool fails { address.Error } {
+    if canonical(data) { return search(wanted, data) }
+    let stored = address.ledger_bytes(kind, data)?
+    search(wanted, stored.view_of())
+}
+
+priv fn search(sorted: [Vec<u8>], data: [u8]) -> bool {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        match std.slice.cmp(sorted[middle], data) {
+            .Less => low = middle + 1,
+            .Greater => high = middle,
+            .Equal => return true,
+        }
+    }
+    false
+}
+
+// The address of a stored output without the rest: the first element of the array form, or key 0
+// of the Babbage map.
+priv fn output_address(data: [u8]) -> [u8] from { data } fails { cbor.Error } {
+    let d = cbor.Decoder.new(data, cbor.Options {
+        max_bytes: data.len(), max_depth: 1_048_576, max_items: std.u64.MAX, max_string_bytes: data.len(),
+    })?
+    if d.peek_kind(data)? is .Map {
+        let _ = d.map(data)?
+        loop {
+            if d.u64(data)? == 0 { break d.bytes_slice(data)? }
+            d.skip(data)?
+        }
+    } else {
+        let _ = d.array(data)?
+        d.bytes_slice(data)?
+    }
+}

@@ -1,0 +1,250 @@
+// LocalTxSubmission and the intake: the client gets MsgAcceptTx only once the pool took its
+// transaction, and the ledger gets one job at a time, in the order of the reference FIFOs.
+namespace poolwire
+
+priv fn submitted(mut session: Submission, mut intake: Intake, tx_hex: str)
+    needs { headers.Native } fails { cbor.Error, localtx.Error, Error, headers.NativeFault, std.Malformed }
+{
+    let message = submit_message(tx_hex)?
+    session.receive(mut intake, message.view_of())?
+}
+
+priv fn replied(mut session: Submission, mut intake: Intake) -> str
+    needs { headers.Native } fails { cbor.Error, localtx.Error, Error, headers.NativeFault }
+{
+    let out = cbor.Encoder.new()
+    let wrote = session.poll(mut intake, mut out)?
+    assert wrote == !out.is_empty()
+    hex_of(out.view_of())
+}
+
+test "the client gets MsgAcceptTx once the pool took the transaction" {
+    provide { headers.Native } {
+        let pool = new_pool(WIDE)
+        let intake = Intake.new()
+        let chain = ledger()?
+        let session = Submission.new(1)
+        submitted(mut session, mut intake, REAL_TX)?
+        assert replied(mut session, mut intake)? == ""
+        assert intake.pending(1) == 1 && pool.len() == 0
+        let .Some(job) = intake.next(pool) else { assert false; return }
+        assert job.source == .Local && job.id == .Some(real_id()?)
+        let bytes = unhex(REAL_TX)?
+        assert same(job.tx.wire, bytes.view_of())
+        let verdict = judge(pool, job, chain)?
+        assert intake.judge(mut pool, verdict)? == .Admitted { ticket: 1 }
+        assert replied(mut session, mut intake)? == "8101"
+        let .Some(tx) = pool.get(real_id()?) else { assert false; return }
+        assert same(tx.wire, bytes.view_of())
+        assert intake.next(pool) is .None
+        session.close(mut intake)
+    }
+}
+
+test "a refusal and an era mismatch go back byte for byte, and nothing is admitted" {
+    provide { headers.Native } {
+        let pool = new_pool(WIDE)
+        let intake = Intake.new()
+        let session = Submission.new(1)
+        let error = unhex(REJECTION)?
+        submitted(mut session, mut intake, GOLDEN_TX)?
+        assert intake.next(pool) is .Some(_)
+        // The golden rejection is `[[6, error]]`: the verdict carries the error item.
+        let verdict: Verdict = .Reject { era: .Conway, error: error.view_of()[3..].to_vec() }
+        assert intake.judge(mut pool, verdict)? == .Dropped
+        assert replied(mut session, mut intake)? == "8202$REJECTION"
+
+        submitted(mut session, mut intake, GOLDEN_TX)?
+        assert intake.next(pool) is .Some(_)
+        let verdict: Verdict = .EraMismatch { tx: .Shelley, ledger: .Byron }
+        assert intake.judge(mut pool, verdict)? == .Dropped
+        assert replied(mut session, mut intake)? == "8202$ERA_MISMATCH"
+        assert pool.len() == 0 && pool.stored() == 0
+        session.close(mut intake)
+    }
+}
+
+test "a full pool keeps the client waiting, and room lets it in" {
+    provide { headers.Native } {
+        let pool = new_pool(mempool.Cost { bytes: 150, ..WIDE })
+        let intake = Intake.new()
+        let chain = ledger()?
+        submit_local(mut intake, mut pool, chain, REAL_TX)?
+        let session = Submission.new(1)
+        submitted(mut session, mut intake, GOLDEN_TX)?
+        let .Some(job) = intake.next(pool) else { assert false; return }
+        let verdict = judge(pool, job, chain)?
+        assert intake.judge(mut pool, verdict)? == .Retry
+        assert replied(mut session, mut intake)? == ""
+        // It waits without more validation until there is room.
+        assert intake.next(pool) is .None
+        let _ = pool.rebase(pool.base(), pool.capacity(), [real_id()?], [])
+        assert run_ledger(mut intake, mut pool, chain)? == 1
+        assert replied(mut session, mut intake)? == "8101"
+        session.close(mut intake)
+    }
+}
+
+test "a verdict on an older state is dropped and the job comes again" {
+    provide { headers.Native } {
+        let pool = new_pool(WIDE)
+        let intake = Intake.new()
+        let chain = ledger()?
+        let session = Submission.new(1)
+        submitted(mut session, mut intake, REAL_TX)?
+        let .Some(job) = intake.next(pool) else { assert false; return }
+        let verdict = judge(pool, job, chain)?
+        let _ = pool.rebase(base_at(101), WIDE, [], [])
+        assert intake.judge(mut pool, verdict)? == .Retry
+        // Also a rejection: the newer state may allow it.
+        assert intake.next(pool) is .Some(_)
+        let _ = pool.rebase(base_at(102), WIDE, [], [])
+        assert intake.judge(mut pool, .Reject { era: .Conway, error: b"\x80" })? == .Retry
+        assert replied(mut session, mut intake)? == ""
+        assert run_ledger(mut intake, mut pool, chain)? == 1
+        assert replied(mut session, mut intake)? == "8101"
+        session.close(mut intake)
+    }
+}
+
+test "a transaction submitted again gets the ledger's rejection, as with the reference" {
+    provide { headers.Native } {
+        let pool = new_pool(WIDE)
+        let intake = Intake.new()
+        let chain = ledger()?
+        submit_local(mut intake, mut pool, chain, REAL_TX)?
+        let session = Submission.new(1)
+        submitted(mut session, mut intake, REAL_TX)?
+        assert run_ledger(mut intake, mut pool, chain)? == 0
+        assert replied(mut session, mut intake)? == "820281820680"
+        assert pool.len() == 1
+        session.close(mut intake)
+    }
+}
+
+test "peers and local clients take turns as the reference queues them" {
+    provide { headers.Native } {
+        let pool = new_pool(WIDE)
+        let intake = Intake.new()
+        let chain = ledger()?
+        let id = real_id()?
+        let first = child_tx(id.hash, 0)
+        let second = child_tx(id.hash, 1)
+        let third = child_tx(id.hash, 2)
+        submit_local(mut intake, mut pool, chain, REAL_TX)?
+        let peer = Inbound.new(1)
+        let other = Inbound.new(2)
+        greet(mut peer, mut intake, pool)?
+        greet(mut other, mut intake, pool)?
+        let local = Submission.new(3)
+        announce_and_send(mut peer, mut intake, pool, [first.clone(), second.clone()])?
+        announce_and_send(mut other, mut intake, pool, [third.clone()])?
+        submitted(mut local, mut intake, GOLDEN_TX)?
+        let order: Vec<str> = []
+        loop {
+            let .Some(job) = intake.next(pool) else { break }
+            order.push("${job.source}")
+            let verdict = judge(pool, job, chain)?
+            assert intake.judge(mut pool, verdict)? is .Admitted { .. }
+        }
+        // The first peer holds the line; the local client passes the second peer and the first
+        // one's second transaction.
+        assert std.text.join(order, " ") == "Source.Peer Source.Local Source.Peer Source.Peer"
+        let listed = pool.since(1, 10)
+        assert listed.len() == 4
+        let ids = [listed[i].id for i in 0..4u64]
+        assert same_tx(pool, ids[0], first.view_of())
+        let golden = unhex(GOLDEN_TX)?
+        assert same_tx(pool, ids[1], golden.view_of())
+        assert same_tx(pool, ids[2], third.view_of())
+        assert same_tx(pool, ids[3], second.view_of())
+        assert replied(mut local, mut intake)? == "8101"
+        peer.close(mut intake)
+        other.close(mut intake)
+        local.close(mut intake)
+    }
+}
+
+priv fn same_tx(pool: mempool.Pool, id: txwire.TxId, wire_bytes: [u8]) -> bool {
+    if pool.get(id) is .Some(tx) { same(tx.wire, wire_bytes) } else { false }
+}
+
+// MsgInit of a peer; the session asks for ids.
+priv fn greet(mut peer: Inbound, mut intake: Intake, pool: mempool.Pool)
+    needs { headers.Native } fails { cbor.Error, txwire.Error, headers.NativeFault, std.Malformed }
+{
+    let init = unhex("8106")?
+    peer.receive(mut intake, init.view_of())?
+    let out = cbor.Encoder.new()
+    assert peer.poll(pool, intake, mut out)
+}
+
+// The peer announces `txs` and sends those that the session requests.
+priv fn announce_and_send(mut peer: Inbound, mut intake: Intake, pool: mempool.Pool, move txs: Vec<Vec<u8>>)
+    needs { headers.Native } fails { cbor.Error, txwire.Error, Error, headers.NativeFault }
+{
+    let announced: Vec<txwire.Announced> = []
+    let bodies: Vec<txwire.Tx> = []
+    for bytes in txs {
+        let tx = txwire.Tx.parse(bytes.view_of())?
+        let .Some(id) = tx.id()? else { fail Error.Verdict }
+        announced.push(txwire.Announced { id, size: tx.wire.len().to_u32() })
+        bodies.push(tx)
+    }
+    let ids = cbor.Encoder.new()
+    let reply: txwire.Reply = .TxIds { ids: announced }
+    reply.put(mut ids)
+    peer.receive(mut intake, ids.view_of())?
+    let requests = cbor.Encoder.new()
+    assert peer.poll(pool, intake, mut requests)
+    let body = cbor.Encoder.new()
+    let reply: txwire.Reply = .Txs { txs: bodies }
+    reply.put(mut body)
+    peer.receive(mut intake, body.view_of())?
+}
+
+test "a verdict that does not fit its job is refused, and a session that ends leaves the line" {
+    provide { headers.Native } {
+        let pool = new_pool(WIDE)
+        let intake = Intake.new()
+        let session = Submission.new(1)
+        submitted(mut session, mut intake, GOLDEN_TX)?
+        assert intake.next(pool) is .Some(_)
+        assert (try intake.judge(mut pool, .Keep)) is .Err(_)
+        // A verdict needs a job.
+        assert (try intake.judge(mut pool, .Keep)) is .Err(_)
+        session.close(mut intake)
+        assert intake.next(pool) is .None && intake.pending(1) == 0
+
+        // The session that the client ends before the answer.
+        let session = Submission.new(2)
+        submitted(mut session, mut intake, GOLDEN_TX)?
+        let .Some(job) = intake.next(pool) else { assert false; return }
+        let verdict = judge(pool, job, ledger()?)?
+        session.close(mut intake)
+        assert intake.judge(mut pool, verdict)? == .Dropped
+        assert pool.len() == 0
+    }
+}
+
+test "the client may send its next messages before the answer" {
+    provide { headers.Native } {
+        let pool = new_pool(WIDE)
+        let intake = Intake.new()
+        let chain = ledger()?
+        let session = Submission.new(1)
+        let child = child_tx(real_id()?.hash, 0)
+        submitted(mut session, mut intake, REAL_TX)?
+        submitted(mut session, mut intake, hex_of(child.view_of()))?
+        let done = unhex("8103")?
+        session.receive(mut intake, done.view_of())?
+        assert intake.pending(1) == 1
+        assert run_ledger(mut intake, mut pool, chain)? == 1
+        assert replied(mut session, mut intake)? == "8101"
+        assert !session.is_done()
+        assert run_ledger(mut intake, mut pool, chain)? == 1
+        assert replied(mut session, mut intake)? == "8101"
+        assert session.is_done() && pool.len() == 2
+        session.close(mut intake)
+    }
+}

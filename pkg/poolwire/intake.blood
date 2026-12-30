@@ -1,0 +1,250 @@
+// The one queue to the ledger: first the pending transactions of a new ledger state, then one new
+// transaction of each submitter, local clients and peers, in the order of the two FIFOs of the
+// reference mempool (`mempool.Turns`).
+namespace poolwire
+
+/// A transaction that the ledger must judge against `mempool.Pool.base`, resolving its inputs and
+/// references with `mempool.Pool.resolve` first.
+pub struct Job {
+    pub tx: txwire.Tx
+    /// Always known after Byron.
+    pub id: Option<txwire.TxId>
+    pub source: Source
+}
+
+@derive(Copy, Eq, Show)
+pub enum Source {
+    /// New, from a local client.
+    Local
+    /// New, from a peer.
+    Peer
+    /// Pending before the ledger state changed: [[Verdict.Keep]] will do. `phase2_valid` is the verdict
+    /// of its first validation.
+    Pending { phase2_valid: bool }
+    /// Of a block that the chain lost: the pool needs [[Verdict.Accept]].
+    Returned
+}
+
+/// The ledger's answer to a [[Job]]. It owns its bytes, so it never borrows the job.
+pub enum Verdict {
+    /// Valid with these effects and this measure.
+    Accept { effects: mempool.Effects, cost: mempool.Cost }
+    /// A pending transaction is still valid, with the effects and measure that the pool has.
+    Keep
+    /// Not valid. A local client gets `error`, the ledger's ApplyTxError of `era` as one CBOR item;
+    /// for every other job both are unused.
+    Reject { era: localtx.Era, error: Vec<u8> }
+    /// Not valid, because the ledger is of the era `ledger`. It is `Reject` for every other job.
+    EraMismatch { tx: localtx.Era, ledger: localtx.Era }
+}
+
+/// What [[Intake.judge]] did.
+@derive(Copy, Eq, Show)
+pub enum Judged {
+    /// The pool took it: now apply what else it changes to the pending ledger state.
+    Admitted { ticket: u64 }
+    /// It is not in the pool.
+    Dropped
+    /// The pool changed since the job, or has no room for it yet: [[Intake.next]] gives it again.
+    Retry
+}
+
+/// The new transactions of the sessions, waiting for the ledger.
+pub struct Intake {
+    priv turns: mempool.Turns
+    priv waiting: Vec<Waiting>
+    /// The answers of local clients until their sessions take them.
+    priv answers: Vec<Answer>
+    priv issued: Option<Issued>
+}
+
+priv struct Waiting {
+    submitter: u64
+    local: bool
+    /// Oldest first; the first one is the job of the submitter's turn.
+    queue: Vec<Held>
+}
+
+priv struct Held {
+    era: txwire.Era
+    id: Option<txwire.TxId>
+    wire: Vec<u8>
+    payload_at: u64
+    /// Known once the pool had no room for it.
+    cost: Option<mempool.Cost>
+}
+
+@derive(Copy)
+priv struct Issued {
+    /// `.None` for a pending transaction.
+    submitter: Option<u64>
+    revision: mempool.Revision
+}
+
+priv struct Answer {
+    submitter: u64
+    outcome: Outcome
+}
+
+priv enum Outcome {
+    Accepted
+    Rejected { era: localtx.Era, error: Vec<u8> }
+    Mismatch { tx: localtx.Era, ledger: localtx.Era }
+    /// The pool refused what the ledger accepted.
+    Broken
+}
+
+pub fn Intake.new() -> Intake { Intake { turns: mempool.Turns.new(), waiting: [], answers: [], issued: .None } }
+
+/// The number of new transactions of `submitter` that wait for the ledger.
+pub fn Intake.pending(intake: Intake, submitter: u64) -> u64 {
+    let .Some(at) = find(intake, submitter) else { return 0 }
+    intake.waiting[at].queue.len()
+}
+
+/// The next transaction for the ledger: pending ones first, then the new one of the submitter whose
+/// turn it is, once the pool has room for it. `.None` when the ledger has nothing to do now.
+pub fn Intake.next(mut intake: Intake, pool: mempool.Pool) -> Option<Job> from { intake, pool } {
+    intake.issued = .None
+    if pool.queued() is .Some(queued) {
+        intake.issued = .Some(Issued { submitter: .None, revision: pool.revision() })
+        let source: Source = if queued.returned { .Returned } else { .Pending { phase2_valid: queued.phase2_valid } }
+        return .Some(Job { tx: queued.tx, id: .Some(queued.id), source })
+    }
+    loop {
+        let .Some(submitter) = intake.turns.current() else { return .None }
+        let .Some(at) = find(intake, submitter) else { assert false; return .None }
+        let local = intake.waiting[at].local
+        let id = intake.waiting[at].queue[0].id
+        // Another session brought a peer's transaction already: nothing to judge.
+        if !local && id is .Some(known) && pool.knows(known) {
+            finish(mut intake, at, .Accepted)
+            continue
+        }
+        if intake.waiting[at].queue[0].cost is .Some(cost) && !pool.has_room(cost) { return .None }
+        intake.issued = .Some(Issued { submitter: .Some(submitter), revision: pool.revision() })
+        let source: Source = if local { .Local } else { .Peer }
+        return .Some(Job { tx: held_tx(intake.waiting[at].queue[0]), id, source })
+    }
+}
+
+/// Applies the ledger's verdict to the job of the last [[Intake.next]].
+pub fn Intake.judge(mut intake: Intake, mut pool: mempool.Pool, move verdict: Verdict) -> Judged fails { Error } {
+    let .Some(issued) = std.mem.replace(mut intake.issued, .None) else { fail .Verdict }
+    if issued.revision != pool.revision() { return .Retry }
+    if issued.submitter is .Some(submitter) {
+        return judge_new(mut intake, mut pool, submitter, issued.revision, verdict)?
+    }
+    judge_pending(mut pool, issued.revision, verdict)?
+}
+
+priv fn judge_pending(mut pool: mempool.Pool, revision: mempool.Revision, move verdict: Verdict) -> Judged fails { Error } {
+    let returned = if pool.queued() is .Some(queued) { queued.returned } else { fail Error.Verdict }
+    let result = match move verdict {
+        .Keep => {
+            if returned { fail Error.Verdict }
+            try pool.keep(revision)
+        },
+        .Accept { effects, cost } => try pool.accept(revision, effects, cost),
+        .Reject { .. } | .EraMismatch { .. } => {
+            if (try pool.discard(revision)) is .Err(_) { fail Error.Verdict }
+            return .Dropped
+        },
+    }
+    // A refused pending transaction left the pool.
+    match result {
+        .Ok(ticket) => .Admitted { ticket },
+        .Err(_) => .Dropped,
+    }
+}
+
+priv fn judge_new(
+    mut intake: Intake, mut pool: mempool.Pool, submitter: u64, revision: mempool.Revision, move verdict: Verdict,
+) -> Judged fails { Error } {
+    // The session closed while the ledger worked.
+    let .Some(at) = find(intake, submitter) else { return .Dropped }
+    match move verdict {
+        .Keep => fail Error.Verdict,
+        .Reject { era, error } => {
+            finish(mut intake, at, .Rejected { era, error })
+            .Dropped
+        },
+        .EraMismatch { tx, ledger } => {
+            finish(mut intake, at, .Mismatch { tx, ledger })
+            .Dropped
+        },
+        .Accept { effects, cost } => {
+            let .Some(id) = intake.waiting[at].queue[0].id else { fail Error.Verdict }
+            match try pool.admit(revision, id, held_tx(intake.waiting[at].queue[0]), effects, cost) {
+                .Ok(ticket) => {
+                    finish(mut intake, at, .Accepted)
+                    .Admitted { ticket }
+                },
+                .Err(reason) => if reason == .Full {
+                    intake.waiting[at].queue[0].cost = .Some(cost)
+                    .Retry
+                } else {
+                    // A local client gets no made-up answer: its session fails. A peer's is dropped.
+                    finish(mut intake, at, .Broken)
+                    .Dropped
+                },
+            }
+        },
+    }
+}
+
+priv fn find(intake: Intake, submitter: u64) -> Option<u64> {
+    for i in 0..intake.waiting.len() {
+        if intake.waiting[i].submitter == submitter { return .Some(i) }
+    }
+    .None
+}
+
+priv fn held_tx(held: Held) -> txwire.Tx from { held } {
+    let wire: [u8] = held.wire.view_of()
+    txwire.Tx { era: held.era, wire, payload: wire[held.payload_at..] }
+}
+
+// The submitter's first transaction is done: its turn ends, and it joins the line again for the next.
+priv fn finish(mut intake: Intake, at: u64, move outcome: Outcome) {
+    let submitter = intake.waiting[at].submitter
+    let local = intake.waiting[at].local
+    intake.waiting[at].queue.drop_front(1)
+    if local { intake.answers.push(Answer { submitter, outcome }) }
+    intake.turns.leave(submitter)
+    if intake.waiting[at].queue.is_empty() {
+        intake.waiting.retain { waiting => waiting.submitter != submitter }
+    } else {
+        intake.turns.join(submitter, local)
+    }
+}
+
+priv fn submit(mut intake: Intake, submitter: u64, local: bool, tx: txwire.Tx, id: Option<txwire.TxId>) {
+    let held = Held {
+        era: tx.era, id, wire: tx.wire.to_vec(), payload_at: tx.wire.len() - tx.payload.len(), cost: .None,
+    }
+    if find(intake, submitter) is .Some(at) {
+        intake.waiting[at].queue.push(held)
+        return
+    }
+    intake.waiting.push(Waiting { submitter, local, queue: [held] })
+    intake.turns.join(submitter, local)
+}
+
+// The session of `submitter` ended: its transactions leave the line.
+priv fn cancel(mut intake: Intake, submitter: u64) {
+    intake.waiting.retain { waiting => waiting.submitter != submitter }
+    intake.answers.retain { answer => answer.submitter != submitter }
+    intake.turns.leave(submitter)
+}
+
+priv fn take_answer(mut intake: Intake, submitter: u64) -> Option<Outcome> {
+    for i in 0..intake.answers.len() {
+        if intake.answers[i].submitter == submitter {
+            let outcome = std.mem.replace(mut intake.answers[i].outcome, .Broken)
+            intake.answers.retain { answer => answer.submitter != submitter }
+            return .Some(outcome)
+        }
+    }
+    .None
+}

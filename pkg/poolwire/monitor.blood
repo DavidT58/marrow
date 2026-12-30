@@ -1,0 +1,160 @@
+// The server of LocalTxMonitor, as `MiniProtocol/LocalTxMonitor/Server.hs` of ouroboros-consensus
+// 88ae3dbc203891130b77247d9efd0f5606da1533 answers it: each acquisition is a snapshot of the pool,
+// NextTx walks it once, and MsgAwaitAcquire waits until a new snapshot would differ.
+namespace poolwire
+
+/// One LocalTxMonitor session.
+pub struct Monitor {
+    priv state: localtx.Monitor
+    /// Held from MsgAcquired to the next acquisition, MsgRelease or a failure.
+    priv snapshot: Option<mempool.Snapshot>
+    priv later: Backlog
+}
+
+/// A session of the negotiated node-to-client version, without bit 15.
+pub fn Monitor.new(version: u16) -> Monitor fails { localtx.Error } {
+    Monitor { state: localtx.Monitor.new(version)?, snapshot: .None, later: empty_backlog() }
+}
+
+/// MsgAwaitAcquire waits: [[Monitor.poll]] answers it after the pool changes.
+pub fn Monitor.awaiting(session: Monitor) -> bool { session.state.phase() == .AwaitingChange }
+
+/// The client sent MsgDone.
+pub fn Monitor.is_done(session: Monitor) -> bool { session.state.phase() == .Done }
+
+/// Takes one complete client message and appends every reply that is ready. A failure releases the
+/// snapshot; close the session then.
+pub fn Monitor.receive(mut session: Monitor, mut pool: mempool.Pool, message: [u8], mut out: cbor.Encoder)
+    fails { cbor.Error, localtx.Error, Error }
+{
+    try {
+        if session.later.messages.is_empty() && !session.awaiting() {
+            take_monitor(mut session, mut pool, message, mut out)?
+        } else {
+            hold(mut session.later, message)?
+        }
+        serve_monitor(mut session, mut pool, mut out)?
+    } catch {
+        e => {
+            drop_snapshot(mut session, mut pool)
+            fail e
+        },
+    }
+}
+
+/// Answers a waiting MsgAwaitAcquire once the pool changed, then the messages that waited behind it.
+/// Returns whether it wrote. Call it after a change of the pool.
+pub fn Monitor.poll(mut session: Monitor, mut pool: mempool.Pool, mut out: cbor.Encoder) -> bool
+    fails { cbor.Error, localtx.Error }
+{
+    let before = out.len()
+    try {
+        serve_monitor(mut session, mut pool, mut out)?
+    } catch {
+        e => {
+            drop_snapshot(mut session, mut pool)
+            fail e
+        },
+    }
+    out.len() != before
+}
+
+/// Ends the session and releases its snapshot. Call it on every exit.
+pub fn Monitor.close(move session: Monitor, mut pool: mempool.Pool) {
+    let ended = move session
+    drop_snapshot(mut ended, mut pool)
+}
+
+priv fn serve_monitor(mut session: Monitor, mut pool: mempool.Pool, mut out: cbor.Encoder)
+    fails { cbor.Error, localtx.Error }
+{
+    loop {
+        if session.awaiting() {
+            if session.snapshot is .Some(held) && pool.unchanged(held) { break }
+            drop_snapshot(mut session, mut pool)
+            take_snapshot(mut session, mut pool, mut out)?
+        }
+        let .Some(message) = take_held(mut session.later) else { break }
+        take_monitor(mut session, mut pool, message.view_of(), mut out)?
+    }
+}
+
+priv fn take_monitor(mut session: Monitor, mut pool: mempool.Pool, message: [u8], mut out: cbor.Encoder)
+    fails { cbor.Error, localtx.Error }
+{
+    let request = localtx.Monitor.Request.decode(message)?
+    session.state = session.state.request(request)?
+    match request {
+        // While a snapshot is held this is MsgAwaitAcquire, which [[serve_monitor]] answers.
+        .Acquire => if session.state.phase() == .Acquiring { take_snapshot(mut session, mut pool, mut out)? },
+        .Release => drop_snapshot(mut session, mut pool),
+        // MsgDone comes only while no snapshot is held.
+        .Done => {},
+        .NextTx => send_next(mut session, pool, mut out)?,
+        .HasTx { id } => {
+            let present = if session.snapshot is .Some(held) { held.has(wire_id(id)) } else { fail localtx.Error.Unexpected }
+            send_monitor(mut session, .HasTx { present }, mut out)?
+        },
+        .GetSizes => send_sizes(mut session, mut out)?,
+        .GetMeasures => send_measures(mut session, mut out)?,
+    }
+}
+
+priv fn take_snapshot(mut session: Monitor, mut pool: mempool.Pool, mut out: cbor.Encoder) fails { localtx.Error } {
+    let snapshot = pool.acquire()
+    let slot = snapshot.slot
+    session.snapshot = .Some(snapshot)
+    send_monitor(mut session, .Acquired { slot }, mut out)?
+}
+
+priv fn drop_snapshot(mut session: Monitor, mut pool: mempool.Pool) {
+    if std.mem.replace(mut session.snapshot, .None) is .Some(snapshot) { pool.release(move snapshot) }
+}
+
+priv fn send_next(mut session: Monitor, pool: mempool.Pool, mut out: cbor.Encoder) fails { localtx.Error } {
+    let held = std.mem.replace(mut session.snapshot, .None)
+    let .Some(snapshot) = move held else { fail localtx.Error.Unexpected }
+    let tx: Option<localtx.Tx> = if pool.next_tx(mut snapshot) is .Some(next) {
+        .Some(localtx.Tx { era: local_era(next.era), payload: next.payload })
+    } else {
+        .None
+    }
+    // The reply is written before the snapshot goes back, and it goes back also on a failure.
+    let sent = try send_monitor(mut session, .NextTx { tx }, mut out)
+    session.snapshot = .Some(snapshot)
+    sent?
+}
+
+priv fn send_sizes(mut session: Monitor, mut out: cbor.Encoder) fails { localtx.Error } {
+    let (capacity, size, count) = if session.snapshot is .Some(held) {
+        (held.capacity.bytes, held.used.bytes, held.count())
+    } else {
+        fail localtx.Error.Unexpected
+    }
+    send_monitor(mut session, .Sizes { capacity: narrow(capacity), size: narrow(size), count: narrow(count) }, mut out)?
+}
+
+// As the reference, these count only what NextTx has not returned yet.
+priv fn send_measures(mut session: Monitor, mut out: cbor.Encoder) fails { localtx.Error } {
+    let measures = if session.snapshot is .Some(held) {
+        let (count, left) = held.remaining()
+        let limit = held.capacity
+        localtx.Measures.reference(
+            narrow(count),
+            localtx.SizeAndCapacity { size: left.bytes, capacity: limit.bytes },
+            localtx.SizeAndCapacity { size: left.ex_memory, capacity: limit.ex_memory },
+            localtx.SizeAndCapacity { size: left.ex_steps, capacity: limit.ex_steps },
+            localtx.SizeAndCapacity { size: left.ref_script_bytes, capacity: limit.ref_script_bytes },
+        )
+    } else {
+        fail localtx.Error.Unexpected
+    }
+    send_monitor(mut session, .Measures { measures }, mut out)?
+}
+
+priv fn send_monitor(mut session: Monitor, reply: localtx.Monitor.Reply, mut out: cbor.Encoder) fails { localtx.Error } {
+    session.state = session.state.reply(reply)?
+    reply.put(mut out)
+}
+
+priv fn narrow(value: u64) -> u32 { std.num.min(value, std.u32.MAX.to_u64()).to_u32() }

@@ -10,6 +10,8 @@ pub struct Job {
     /// Always known after Byron.
     pub id: Option<txwire.TxId>
     pub source: Source
+    /// The turn stays with this session for an entire eviction trial.
+    pub submitter: Option<u64> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -54,6 +56,8 @@ pub enum Judged {
     Dropped
     /// The pool changed since the job, or has no room for it yet: [[Intake.next]] gives it again.
     Retry
+    /// Rebuild the prospective ledger on a smaller inventory and judge this turn again.
+    Rebuild
 }
 
 /// The new transactions of the sessions, waiting for the ledger.
@@ -131,7 +135,7 @@ pub fn Intake.next(mut intake: Intake, pool: mempool.Pool) -> Option<Job> from {
         if intake.waiting[at].queue[0].cost is .Some(cost) && !pool.has_room(cost) { return .None }
         intake.issued = .Some(Issued { submitter: .Some(submitter), revision: pool.revision() })
         let source: Source = if local { .Local } else { .Peer }
-        return .Some(Job { tx: held_tx(intake.waiting[at].queue[0]), id, source })
+        return .Some(Job { tx: held_tx(intake.waiting[at].queue[0]), id, source, submitter: .Some(submitter) })
     }
 }
 
@@ -149,9 +153,8 @@ pub fn Intake.judge(mut intake: Intake, mut pool: mempool.Pool, move verdict: Ve
 // inputs. The transaction measure in a client snapshot does not include that copy.
 priv fn measured(pool: mempool.Pool, tx: txwire.Tx, effects: mempool.Effects, cost: mempool.Cost) -> mempool.Cost {
     if pool.capacity().retained_bytes == 0 { return cost }
-    let retained_bytes = if tx.era == .Byron { cost.bytes } else { tx.payload.len() }
-    for item in effects.creates { retained_bytes += item.span.end - item.span.start }
-    mempool.Cost { retained_bytes, ..cost }
+    let bytes = if tx.era == .Byron { cost.bytes } else { tx.payload.len() }
+    mempool.Cost { retained_bytes: effects.retained(bytes), ..cost }
 }
 
 priv fn judge_pending(mut pool: mempool.Pool, revision: mempool.Revision, move verdict: Verdict) -> Judged fails { Error } {
@@ -182,11 +185,32 @@ priv fn judge_pending(mut pool: mempool.Pool, revision: mempool.Revision, move v
     }
 }
 
+// An offer can conflict with an entry that FIFO eviction would remove.
+// Its first refusal is not final until we have tried the reduced list.
+priv fn retry_charge(held: Held, pool: mempool.Pool) -> Option<u64> {
+    let id = held.id?
+    if !pool.may_evict(held.wire.len()) || pool.knows(id) { return .None }
+    let tx = held_tx(held)
+    if tx.era == .Byron {
+        let .Ok(.Some(aux)) = try tx.tx_aux() else { return .None }
+        let .Ok(effects) = try mempool.Effects.from_tx(tx, true) else { return .None }
+        return .Some(effects.retained(aux.len()))
+    }
+    let kind = txenvelope.kind_of(tx.era.index())?
+    let .Ok(parts) = try txenvelope.parse(kind, .Optional, tx.payload) else { return .None }
+    let .Ok(effects) = try mempool.Effects.from_tx(tx, parts.phase2_valid) else { return .None }
+    .Some(effects.retained(tx.payload.len()))
+}
+
 priv fn judge_new(
     mut intake: Intake, mut pool: mempool.Pool, submitter: u64, revision: mempool.Revision, move verdict: Verdict,
 ) -> Judged fails { Error } {
     // The session closed while the ledger worked.
     let .Some(at) = find(intake, submitter) else { return .Dropped }
+    if (verdict is .Reject { .. } | .Discard) &&
+        retry_charge(intake.waiting[at].queue[0], pool) is .Some(bytes) && pool.try_eviction(submitter, bytes) {
+        return .Rebuild
+    }
     match move verdict {
         .Keep => fail Error.Verdict,
         .Discard => {
@@ -225,6 +249,8 @@ priv fn admit_new(
     }
     let tx = held_tx(intake.waiting[at].queue[0])
     let charge = measured(pool, tx, effects, cost)
+    if charge.retained_bytes != 0 && !pool.knows(id) &&
+        pool.try_eviction(intake.waiting[at].submitter, charge.retained_bytes) { return .Rebuild }
     match try pool.admit(revision, id, tx, effects, charge) {
         .Ok(ticket) => {
             finish(mut intake, at, .Accepted)

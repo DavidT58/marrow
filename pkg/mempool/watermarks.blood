@@ -1,0 +1,89 @@
+namespace mempool
+
+/// The FIFO thresholds of Dingo v0.103.3, in bytes of retained transactions.
+/// The monitor always reports the full configured capacity and ledger measure.
+@derive(Copy, Eq, Show)
+pub struct Watermarks {
+    pub evict: Option<u64> = .None
+    pub reject: Option<u64> = .None
+}
+
+priv struct Trial {
+    submitter: u64
+    charge: u64
+}
+
+/// The waiting session that may commit the current eviction. Closing that
+/// session must restore the old list, not give the next session a cheaper pool.
+pub fn Pool.trial_owner(pool: Pool) -> Option<u64> {
+    if pool.trial is .Some(trial) { .Some(trial.submitter) } else { .None }
+}
+
+// Try rejection on the untrimmed pool. Eviction cannot make room at this limit.
+priv fn below_rejection(pool: Pool, charge: u64) -> bool {
+    let limit = pool.marks.reject ?? pool.limits.retained_bytes
+    if pool.marks.reject.is_none() && limit == 0 { return true }
+    let old = if pool.trial.is_some() && pool.before is .Some(held) { held.used } else { pool.used }
+    room(old.retained_bytes, charge, limit)
+}
+
+/// A fast negative test for an offered transaction. A retained output is a
+/// slice of the transaction. Do not parse it again below the low watermark.
+pub fn Pool.may_evict(pool: Pool, bytes: u64) -> bool {
+    let .Some(limit) = pool.marks.evict else { return false }
+    !pool.order.is_empty() && pool.before.is_none() && !room(pool.used.retained_bytes, bytes.saturating_mul(2), limit)
+}
+
+/// Dingo's oldestOverTarget takes an exact FIFO prefix, *then* prunes
+/// dependents. Reuse the normal revalidation queue for that second step:
+/// the ledger must also drop dependents of certificates and withdrawals.
+/// A true result tells the writer to discard the prospective ledger and
+/// restart validation, with the same submitter first in line.
+pub fn Pool.try_eviction(mut pool: Pool, submitter: u64, charge: u64) -> bool {
+    let .Some(mark) = pool.marks.evict else { return false }
+    if !below_rejection(pool, charge) { return false }
+    if pool.trial is .Some(trial) {
+        assert trial.submitter == submitter && pool.queue.is_empty()
+        if trial.charge == charge { return false }
+        // A peer's phase-two flag or an era translation changed its charge.
+        // Never commit victims selected from a different representation.
+        let _ = restore_trial(mut pool)
+    } else {
+        if pool.order.is_empty() || pool.before.is_some() || room(pool.used.retained_bytes, charge, mark) { return false }
+        pool.before = .Some(pool.acquire())
+    }
+    let target = mark.saturating_sub(charge)
+    let remaining = pool.used.retained_bytes
+    for i in 0..pool.order.len() {
+        if remaining <= target { break }
+        let key = pool.order[i]
+        remaining -= pool.entries.values_view()[index_of(pool, key)].cost.retained_bytes
+        forget(mut pool, key)
+    }
+    pool.trial = .Some(Trial { submitter, charge })
+    let report = Rebased { queued: 0, removed: 0, expired: 0, skipped: 0 }
+    requeue(mut pool, [], mut report)
+    true
+}
+
+// The snapshot pins every byte until the candidate has a ticket. Nothing
+// else can enter meanwhile. The caller requeues this list before its next
+// admission, against the original base or the branch that interrupted it.
+priv fn restore_trial(mut pool: Pool) -> bool {
+    if pool.trial.take().is_none() { return false }
+    let .Some(held) = pool.before.take() else { assert false; return false }
+    pool.order.clear()
+    pool.queue.clear()
+    pool.ids.clear()
+    pool.used = held.used
+    for row in held.rows {
+        let at = index_of(pool, row.key)
+        let values = pool.entries.values_mut()
+        values[at].state = .Queued
+        values[at].cost = row.cost
+        pool.ids.insert(Hash32 { bytes: row.id.hash }, row.key)
+        pool.order.push(row.key)
+    }
+    pool.before = .Some(move held)
+    true
+}

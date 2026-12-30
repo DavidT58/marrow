@@ -135,6 +135,8 @@ impl std.SipHash for OutKey {
 pub struct Pool {
     priv base: Base
     priv limits: Cost
+    priv marks: Watermarks
+    priv trial: Option<Trial> = .None
     priv entries: std.SlotMap<Entry>
     /// The validated ones, oldest first; their tickets grow along the list.
     priv order: Vec<std.SlotMap.Key<Entry>>
@@ -149,15 +151,16 @@ pub struct Pool {
     priv changes: u64
     priv restarts: u64
     /// The state before the running validation: snapshots show it until the validation ends, as the
-    /// reference does. Present only while the queue is not empty.
+    /// reference does. An eviction trial holds it until the candidate has a verdict.
     priv before: Option<Snapshot>
 }
 
 /// An empty pool. `seed` keys the hash of the internal maps: give random bytes.
-pub fn Pool.new(base: Base, capacity: Cost, seed: [u8; 16]) -> Pool {
+pub fn Pool.new(base: Base, capacity: Cost, seed: [u8; 16], marks: Watermarks = Watermarks {}) -> Pool {
     Pool {
         base,
         limits: capacity,
+        marks,
         entries: std.SlotMap.new(),
         order: [],
         queue: [],
@@ -215,7 +218,9 @@ pub fn Pool.contains(pool: Pool, id: txwire.TxId) -> bool {
 }
 
 /// Whether the pool has `id`, validated or waiting. TxSubmission2 need not request it.
-pub fn Pool.knows(pool: Pool, id: txwire.TxId) -> bool { entry_of(pool, id) is .Some(_) }
+pub fn Pool.knows(pool: Pool, id: txwire.TxId) -> bool {
+    entry_of(pool, id).is_some() || pool.trial.is_some() && pool.before is .Some(old) && old.has(id)
+}
 
 /// A validated transaction, byte for byte as it was admitted.
 pub fn Pool.get(pool: Pool, id: txwire.TxId) -> Option<txwire.Tx> from { pool } {
@@ -245,8 +250,8 @@ pub fn Pool.admit(
     let hash = Hash32 { bytes: id.hash }
     if pool.ids.contains(hash) { fail .Duplicate }
     if refusal(pool, effects) is .Some(refused) { fail refused }
-    if exceeds(cost, pool.limits) { fail .TooLarge }
-    if !fits(pool.used, cost, pool.limits) { fail .Full }
+    if too_large(pool, cost) { fail .TooLarge }
+    if !pool.has_room(cost) { fail .Full }
     let key = pool.entries.insert(Entry {
         id,
         wire: tx.wire.to_vec(),
@@ -259,12 +264,20 @@ pub fn Pool.admit(
         pins: 0,
     })
     pool.ids.insert(hash, key)
-    append(mut pool, key)
+    let ticket = append(mut pool, key)
+    if pool.trial.take().is_some() { settle(mut pool) }
+    ticket
 }
 
 /// Whether a new transaction of this measure has room now: the check that the reference makes before
 /// it validates.
-pub fn Pool.has_room(pool: Pool, cost: Cost) -> bool { fits(pool.used, cost, pool.limits) }
+pub fn Pool.has_room(pool: Pool, cost: Cost) -> bool {
+    below_rejection(pool, cost.retained_bytes) && fits(pool.used, cost, pool.limits)
+}
+
+priv fn too_large(pool: Pool, cost: Cost) -> bool {
+    exceeds(cost, pool.limits) || pool.marks.reject is .Some(mark) && cost.retained_bytes > mark
+}
 
 // The timing bounds and the conflicts of a transaction that would be the last of the list.
 priv fn refusal(pool: Pool, effects: Effects) -> Option<Refused> {
@@ -361,8 +374,8 @@ priv fn revalidate(mut pool: Pool, key: std.SlotMap.Key<Entry>) -> u64 fails { R
     let refused: Option<Refused> = match refusal(pool, pool.entries.values_view()[i].effects) {
         .Some(reason) => .Some(reason),
         .None if !pool.entries.values_view()[i].returned => .None,
-        .None if exceeds(pool.entries.values_view()[i].cost, pool.limits) => .Some(.TooLarge),
-        .None if !fits(pool.used, pool.entries.values_view()[i].cost, pool.limits) => .Some(.Full),
+        .None if too_large(pool, pool.entries.values_view()[i].cost) => .Some(.TooLarge),
+        .None if !pool.has_room(pool.entries.values_view()[i].cost) => .Some(.Full),
         .None => .None,
     }
     if refused is .Some(reason) {
@@ -378,7 +391,7 @@ priv fn revalidate(mut pool: Pool, key: std.SlotMap.Key<Entry>) -> u64 fails { R
 
 // Ends a validation: from now on snapshots show the new state.
 priv fn settle(mut pool: Pool) {
-    if !pool.queue.is_empty() { return }
+    if !pool.queue.is_empty() || pool.trial.is_some() { return }
     if std.mem.replace(mut pool.before, .None) is .Some(old) { pool.release(move old) }
 }
 
@@ -405,6 +418,7 @@ pub fn Pool.rebase(
     mut pool: Pool, base: Base, capacity: Cost, removed: [txwire.TxId], returned: [txwire.Received],
 ) -> Rebased {
     let report = Rebased { queued: 0, removed: 0, expired: 0, skipped: 0 }
+    let restored = restore_trial(mut pool)
     if pool.before is .None { pool.before = .Some(pool.acquire()) }
     // By hash: at an era boundary a block can hold a pending transaction under the next era.
     for id in removed {
@@ -441,7 +455,7 @@ pub fn Pool.rebase(
     let moved = base != pool.base
     pool.base = base
     pool.limits = capacity
-    if !moved && report.removed == 0 && work.is_empty() {
+    if !restored && !moved && report.removed == 0 && work.is_empty() {
         report.queued = pool.queue.len()
         settle(mut pool)
         return report
@@ -456,6 +470,7 @@ pub fn Pool.rebase(
 /// answered.
 pub fn Pool.restart(mut pool: Pool) -> Rebased {
     let report = Rebased { queued: 0, removed: 0, expired: 0, skipped: 0 }
+    let _ = restore_trial(mut pool)
     if pool.before is .None { pool.before = .Some(pool.acquire()) }
     requeue(mut pool, [], mut report)
     report

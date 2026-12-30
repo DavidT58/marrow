@@ -2,7 +2,7 @@
 """Canonical UTxO sets at a fixed point of the stock reference node, for M3 parity checks.
 
     utxo.py dump --out FILE [--no-controls]   inside tools/reference/reference.py
-    utxo.py normalize INPUT [--out FILE]      cardano-cli CBOR, CBOR hex or JSON -> canonical
+    utxo.py normalize INPUT [--wrapped-plutus] [--out FILE]    CBOR, CBOR hex or JSON -> canonical
     utxo.py compare A B [--any-point]         status 0: same rows, 1: different, 2: error
     utxo.py summary INPUT
 
@@ -26,8 +26,9 @@ it is not a ledger or state hash.
 dump asks the node for its whole UTxO set as CBOR and as JSON. It fails unless the tip stays
 at the point of the lab, the two answers agree in all that the JSON keeps exactly (all but the
 hash of a native reference script), and known outputs agree: the Byron genesis balances and
-the public blocks of fixtures/txseq. cardano-cli 10.1 (Prime) has no CBOR output: dump then
-takes the JSON alone, without that cross-check.
+the public blocks of fixtures/txseq. For cardano-cli 10.1 (Prime), dump asks the node directly
+for CBOR. That CLI adds a byte string around the Plutus program in JSON. Use --wrapped-plutus
+to normalize a saved JSON answer from that release.
 """
 
 import argparse
@@ -408,7 +409,7 @@ def json_datum(output):
     return "inline:" + digest
 
 
-def json_script(output):
+def json_script(output, wrapped_plutus):
     """The script column of a JSON output; None for a native reference script, whose bytes
     the JSON does not keep."""
     reference = output.get("referenceScript")
@@ -416,14 +417,17 @@ def json_script(output):
         return "-"
     script = object_of(object_of(reference).get("script"))
     kind = script.get("type")
-    if kind in PLUTUS:  # the text envelope holds the bytes that the ledger hashes
-        return script_column(PLUTUS[kind], unhex(script.get("cborHex")))
+    if kind in PLUTUS:
+        program = unhex(script.get("cborHex"))
+        # A Plutus program is itself encoded. Strip the old text envelope's
+        # extra byte string only when the exporting dialect requires it.
+        return script_column(PLUTUS[kind], bytestring(program) if wrapped_plutus else program)
     if kind in NATIVE:
         return None
     raise Bad(f"unknown reference script type {kind!r}")
 
 
-def from_json(data):
+def from_json(data, *, wrapped_plutus=False):
     """The rows of a `query utxo --output-json` answer; see [[json_script]] for None."""
     rows = []
     for key, output in object_of(json.loads(data, object_pairs_hook=unique_keys)).items():
@@ -442,7 +446,7 @@ def from_json(data):
                     raise Bad(f"{key}: an asset name of {len(asset[1])} bytes")
                 quantities[asset] = amount_of(quantity, 1)
         rows.append((match[1], int(match[2]), address_bytes(output["address"]).hex(), coin,
-                     assets_column(quantities), json_datum(output), json_script(output)))
+                     assets_column(quantities), json_datum(output), json_script(output, wrapped_plutus)))
     return ordered(rows)
 
 
@@ -490,13 +494,13 @@ def from_canonical(data):
     return headers, rows
 
 
-def load(path):
+def load(path, *, wrapped_plutus=False):
     """(headers, rows) of a canonical file, or of a cardano-cli CBOR, CBOR hex or JSON file."""
     data = Path(path).read_bytes()
     if data.startswith(b"#"):
         return from_canonical(data)
     if data.lstrip().startswith(b"{"):
-        rows = from_json(data)
+        rows = from_json(data, wrapped_plutus=wrapped_plutus)
         if lost := [row for row in rows if None in row]:
             raise Bad(f"{lost[0][0]}#{lost[0][1]}: the JSON does not keep the bytes of a native "
                       "script; use CBOR output")
@@ -666,28 +670,28 @@ def dump_command(args):
             query("utxo", "--whole-utxo", f"--output-{form}", "--out-file", str(path))
             return path.read_bytes()
 
-        shown = from_json(answer("json"))
+        document = answer("json")
+        wrapped = False
         try:
             rows = from_cbor(answer("cbor-bin"))
         except Bad as error:
             if "--output-cbor-bin" not in str(error):  # cardano-cli 10.1 has no CBOR output
                 raise
-            rows = None
+            import n2c
+            socket = args.socket or os.environ["REFERENCE_SOCKET"]
+            magic = int(args.magic or os.environ["REFERENCE_MAGIC"])
+            with n2c.Client(socket, magic, args.timeout, version=18) as node:
+                rows = from_cbor(node.current_cbor(tip["era"], [7]))  # GetUTxOWhole
+            wrapped = True
+        shown = from_json(document, wrapped_plutus=wrapped)
     if lab_tip(query)["hash"] != tip["hash"]:
         raise Bad("the tip moved during the queries")
-    if rows is None:
-        if lost := [row for row in shown if None in row]:
-            raise Bad(f"{lost[0][0]}#{lost[0][1]}: this cardano-cli cannot give the bytes of a "
-                      "native reference script")
-        rows = shown
-        print("this cardano-cli has no CBOR output: the JSON answer is not cross-checked")
-    else:
-        # Only the hash of a native reference script can be missing from the JSON.
-        scripts = {row[:2]: row[6] for row in rows}
-        shown = [(*row[:6], row[6] or scripts.get(row[:2])) for row in shown]
-        if rows != shown:
-            counts, _, first = compare(rows, shown)
-            raise Bad(f"the CBOR (A) and JSON (B) answers differ: {counts}, first {first}")
+    # Only the hash of a native reference script can be missing from the JSON.
+    scripts = {row[:2]: row[6] for row in rows if row[6].startswith("0:")}
+    shown = [(*row[:6], row[6] or scripts.get(row[:2])) for row in shown]
+    if rows != shown:
+        counts, _, first = compare(rows, shown)
+        raise Bad(f"the CBOR (A) and JSON (B) answers differ: {counts}, first {first}")
 
     headers = {"network": network} if network else {}
     headers |= {"point": f"{tip['slot']} {tip['hash']}", "era": tip["era"]}
@@ -701,7 +705,7 @@ def dump_command(args):
 
 
 def normalize_command(args):
-    text = canonical(*load(args.input))
+    text = canonical(*load(args.input, wrapped_plutus=args.wrapped_plutus))
     if args.out:
         args.out.write_text(text)
     else:
@@ -756,6 +760,8 @@ def main(argv=None):
     command = commands.add_parser("normalize", help="write the canonical form of an answer")
     command.add_argument("input")
     command.add_argument("--out", type=Path)
+    command.add_argument("--wrapped-plutus", action="store_true",
+                         help="cardano-cli 10.1 JSON with wrapped Plutus reference scripts")
     command.set_defaults(run=normalize_command)
 
     command = commands.add_parser("summary", help="print the compact projection")

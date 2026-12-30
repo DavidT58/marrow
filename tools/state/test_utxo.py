@@ -164,6 +164,17 @@ class Answers(unittest.TestCase):
                                                "cborHex": program.hex()}}},
             f"{txid}#1": plain | {"datumhash": datum_hash}}
         self.assertEqual(utxo.from_json(json.dumps(document)), utxo.from_cbor(answer))
+        envelope = document[f"{txid}#0"]["referenceScript"]["script"]
+        envelope["cborHex"] = bstr(program).hex()
+        legacy = json.dumps(document)
+        self.assertEqual(utxo.from_json(legacy, wrapped_plutus=True), utxo.from_cbor(answer))
+        self.assertNotEqual(utxo.from_json(legacy), utxo.from_cbor(answer))
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory, "query.json")
+            source.write_text(legacy)
+            status, text, error = run("normalize", source, "--wrapped-plutus")
+            self.assertEqual((status, error), (0, ""))
+            self.assertEqual(utxo.from_canonical(text.encode())[1], utxo.from_cbor(answer))
         document[f"{txid}#0"]["referenceScript"] = {"script": {"type": "all", "scripts": []}}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "native.json")

@@ -34,17 +34,35 @@ RUN_BYTES = 32 << 20
 
 
 def _count(block, at):
-    """Number of array items or map entries. Read the contents only for indefinite forms."""
-    kind, count, start = minicbor.head(block, at)
+    """Number of array items. Read the contents only for indefinite forms."""
+    _, count, start = minicbor.head(block, at)
     if count is not None:
         return count
     count = 0
     while block[start] != 0xFF:
         start = minicbor.skip(block, start)
-        if kind == 5:
-            start = minicbor.skip(block, start)
         count += 1
     return count
+
+
+def _redeemers(block, at):
+    """Distinct purposes, repeats and end offset. The ledger keeps the last
+    value at each (purpose, index), even in the original list encoding."""
+    kind, size, cursor = minicbor.head(block, at)
+    if size in (0, 1):
+        return size, 0, minicbor.skip(block, at)
+    pointers, read = set(), 0
+    while block[cursor] != 0xFF if size is None else read < size:
+        # List entry [purpose, index, data, units] or map key [purpose, index].
+        _, _, first = minicbor.head(block, cursor)
+        _, purpose, second = minicbor.head(block, first)
+        _, index, _ = minicbor.head(block, second)
+        pointers.add((purpose, index))
+        cursor = minicbor.skip(block, cursor)
+        if kind == 5:
+            cursor = minicbor.skip(block, cursor)
+        read += 1
+    return len(pointers), read - len(pointers), cursor + (size is None)
 
 
 def _measure_body(block, at, entry):
@@ -70,8 +88,11 @@ def _measure_body(block, at, entry):
         while block[at] != 0xFF if fields is None else seen < fields:
             _, key, at = minicbor.head(block, at)
             if key == 5:
-                entry["redeemers"] += _count(block, at)
-            at = minicbor.skip(block, at)
+                unique, repeats, at = _redeemers(block, at)
+                entry["redeemers"] += unique
+                entry["repeated_redeemers"] += repeats
+            else:
+                at = minicbor.skip(block, at)
             seen += 1
         if fields is None:
             at += 1
@@ -127,7 +148,8 @@ def _inspect_chunk(immutable, chunk, files, eras, headers):
         headers.update(digest)
         era = ERAS[block[1]]
         if era not in eras:
-            eras[era] = {"blocks": 0, "transactions": 0, "redeemers": 0, "collateral_transactions": 0, "bytes": 0}
+            eras[era] = {"blocks": 0, "transactions": 0, "redeemers": 0, "repeated_redeemers": 0,
+                         "collateral_transactions": 0, "bytes": 0}
         entry = eras[era]
         entry["blocks"] += 1
         _measure_body(block, offset + size, entry)
@@ -391,10 +413,7 @@ class Downstream(reference.Client):
 
     def message(self):
         while (end := minicbor.skip(self.pending, 0)) is None:
-            payload = self.sdu()
-            if not payload:
-                raise reference.Failure("the candidate closed ChainSync")
-            self.pending += payload
+            self.pending += self.sdu(2)
         message = bytes(self.pending[:end])
         del self.pending[:end]
         return message

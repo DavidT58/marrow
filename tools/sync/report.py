@@ -202,7 +202,8 @@ def render(report):
         f"data on {limits['filesystem']}, {limits.get('link', 'loopback')} unshaped",
         "work by era: " + ", ".join(
             f"{era} {entry['blocks']} blocks {entry['transactions']} transactions "
-            f"{entry['redeemers']} redeemers {entry['collateral_transactions']} collateral transactions"
+            f"{entry['redeemers']} redeemers ({entry['repeated_redeemers']} repeats excluded) "
+            f"{entry['collateral_transactions']} collateral transactions"
             for era, entry in report["work"].items()),
         "",
         f"{'node':<13} {'ok/runs':>7} {'ready s median [min-max]':>27} {'tip s':>8} "

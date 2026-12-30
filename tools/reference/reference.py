@@ -565,7 +565,8 @@ def cbor_point(point):
 
 
 class Client:
-    """A minimal node-to-node client for the readiness checks."""
+    """Node-to-node checks with one data protocol active at a time.
+    KeepAlive runs independently, even while a peer serves a continuous chain."""
 
     def __init__(self, port, magic):
         self.socket = socket.create_connection(("127.0.0.1", port), timeout=30)
@@ -575,38 +576,63 @@ class Client:
         # no peer sharing, no query].
         data = b"\x84\x1a" + magic.to_bytes(4) + b"\xf5\x00\xf4"
         self.send(0, b"\x82\x00\xa2\x0e" + data + b"\x0f" + data)
-        reply = self.sdu()
+        reply = self.sdu(0)
         if not reply.startswith(b"\x83\x01"):  # MsgAcceptVersion [1, version, data]
             raise Failure(f"the peer refused node-to-node 14 and 15: {reply.hex()}")
         self.version = reply[2]
+        self.ping_at = time.monotonic() + 10
+        self.cookie = 0
+        self.pong = b""
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
+        self.replies.close()
         self.socket.close()
 
     def send(self, protocol, message):
         # Mux SDU header: time, mode bit and mini-protocol number, length.
         self.socket.sendall(struct.pack(">IHH", 0, protocol, len(message)) + message)
 
-    def sdu(self):
-        header = self.replies.read(8)
-        return self.replies.read(int.from_bytes(header[6:8]))
+    def sdu(self, protocol):
+        while True:
+            if protocol and time.monotonic() >= self.ping_at:
+                if self.pong:
+                    raise Failure("the peer did not answer KeepAlive within 30 s")
+                # A cookie below 24 encodes in one byte. Only one can be in flight.
+                self.cookie = (self.cookie + 1) % 24
+                self.send(8, bytes((0x82, 0, self.cookie)))
+                self.pong = bytes((0x82, 1, self.cookie))
+                self.ping_at = time.monotonic() + 30
+            header = self.replies.read(8)
+            if len(header) != 8:
+                raise Failure("the peer closed during a mux header")
+            _, channel, size = struct.unpack(">IHH", header)
+            data = self.replies.read(size)
+            if not size or len(data) != size:
+                raise Failure("the peer closed during a mux segment")
+            if channel == 0x8000 | protocol:
+                return data
+            if channel != 0x8008 or not protocol:
+                raise Failure(f"unexpected mux channel {channel:#06x} while reading protocol {protocol}")
+            if not self.pong.startswith(data):
+                raise Failure("unexpected KeepAlive reply or wrong cookie")
+            self.pong = self.pong[len(data):]
+            if not self.pong:
+                self.ping_at = time.monotonic() + 10
 
     def find_intersect(self, point):
         """ChainSync MsgFindIntersect [4, [point]]; IntersectFound is [5, point, tip]."""
         self.send(2, b"\x82\x04\x81" + cbor_point(point))
-        reply = self.sdu()
+        reply = self.sdu(2)
         if not reply.startswith(b"\x83\x05") or point[1] not in reply:
             raise Failure(f"node-to-node ChainSync has no slot {point[0]}: {reply.hex()}")
 
     def take(self, count):
         """The next bytes of the BlockFetch stream; messages may span SDUs."""
         while len(self.blocks) < count:
-            payload = self.sdu()
-            if not payload:
-                raise Failure("the peer closed the BlockFetch stream")
+            payload = self.sdu(3)
             self.blocks += payload
         out = bytes(self.blocks[:count])
         del self.blocks[:count]

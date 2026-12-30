@@ -73,11 +73,18 @@ class Session(socketserver.StreamRequestHandler):
 
     def serve(self):
         candidate, asked, sent = self.server, 0, 0
+        active = None
         while header := self.rfile.read(8):
             _, protocol, length = struct.unpack(">IHH", header)
             request = minicbor.value(self.rfile.read(length))
+            if protocol in (2, 3):
+                active = protocol
             if protocol == 0:
                 replies = [b"\x83\x01\x0e" + n2c.encode([MAGIC, True, 0, False])]
+            elif protocol == 8:
+                candidate.pings.add(active)
+                cookie = request[1] ^ int(candidate.wrong_cookie)
+                replies = [b"\x82", bytes((1, cookie))]  # even a pong can span segments
             elif protocol == 3:  # BlockFetch MsgRequestRange
                 replies = candidate.batch(*request[1:])
             elif request[0] == 4:  # ChainSync MsgFindIntersect [origin]
@@ -86,7 +93,7 @@ class Session(socketserver.StreamRequestHandler):
                 replies, asked = [candidate.roll(asked)], asked + 1
             for reply in replies:
                 frame = struct.pack(">IHH", 0, 0x8000 | protocol, len(reply)) + reply
-                sent += protocol != 0
+                sent += protocol in (2, 3)
                 if candidate.cut and candidate.cut[:2] == (protocol, sent):
                     return self.hang_up(frame[:8 + len(reply) // 2] if candidate.cut[2] else b"")
                 self.wfile.write(frame)
@@ -109,6 +116,7 @@ class Candidate(socketserver.ThreadingTCPServer):
         self.headers = [header for _, _, header, _ in chain]
         self.blocks = [(block_hash, block) for _, block_hash, _, block in chain]
         self.cut, self.ranges = cut, []
+        self.pings, self.wrong_cookie = set(), False
         self.port = self.server_address[1]
         threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
 
@@ -324,7 +332,7 @@ class Commitment(unittest.TestCase):
                 files.update((self.immutable / f"{number:05}.{suffix}").read_bytes())
         work = {"blocks": len(self.chain),  # block n has n % 3 transactions
                 "transactions": sum(n % 3 for n in range(1, len(self.chain) + 1)),
-                "redeemers": 0, "collateral_transactions": 0,
+                "redeemers": 0, "repeated_redeemers": 0, "collateral_transactions": 0,
                 "bytes": sum(len(block) for *_, block in self.chain)}
         self.assertEqual([self.commitment[key] for key in ("work", "digest", "block")],
                          [{"Conway": work}, files.hexdigest(), self.chain[-1][3].hex()])
@@ -334,17 +342,21 @@ class Commitment(unittest.TestCase):
         bodies = b"\x9f\xa0\xa0\xff"
         witnesses = b"\x9f\xa0\xbf\x00\x80\x05"
         tail = b"\xff\xff" + n2c.encode({0: {5: [1, 2, 3]}}) + b"\x9f\x01\xff"
+        # Two spend entries at pointer 0 with different data, one mint at
+        # index 0. The second spend replaces the first, not the mint.
+        entries = [[0, 0, 1, [30, 80]], [1, 0, 2, [10, 90]], [0, 0, 3, [20, 70]]]
         for era, redeemers in (
-                (5, n2c.encode([[0, 0, 1, [30, 80]], [1, 0, 2, [10, 90]]])),
-                (6, b"\x9f\x84\x00\x00\x01\x82\x01\x02\x84\x01\x00\x01\x82\x01\x02\xff"),
-                (7, b"\xbf\x82\x00\x00\x82\x01\x82\x01\x02\x82\x01\x00\x82\x01\x82\x01\x02\xff")):
+                (5, n2c.encode(entries)),
+                (6, b"\x9f" + b"".join(map(n2c.encode, entries)) + b"\xff"),
+                (7, b"\xbf" + b"".join(n2c.encode(v[:2]) + n2c.encode(v[2:]) for v in entries) + b"\xff")):
             with self.subTest(era=era):
                 header = n2c.encode([5, b"header"])
                 block = bytes((0x82, era, 0x85)) + header + bodies + witnesses + redeemers + tail
                 chunk = [(1001, hashlib.blake2b(header, digest_size=32).digest(), header, block)]
                 work = probe.commitment(store(self.folder / f"era-{era}", [chunk]), 1)["work"]
                 self.assertEqual(work[probe.ERAS[era]], {"blocks": 1, "transactions": 2, "redeemers": 2,
-                                                        "collateral_transactions": 1, "bytes": len(block)})
+                                                        "repeated_redeemers": 1, "collateral_transactions": 1,
+                                                        "bytes": len(block)})
 
     def test_rejects_an_index_with_the_right_slot_but_the_wrong_header_extent(self):
         folder = store(self.folder / "short-header", self.chunks[:1])
@@ -362,6 +374,19 @@ class Commitment(unittest.TestCase):
             full, candidate.ranges = candidate.ranges, []
             self.assertEqual(self.check(candidate), (len(self.chain), sampled))
             self.assertEqual(candidate.ranges, full)
+
+    def test_a_long_chain_and_a_long_fetch_keep_their_own_connections_alive(self):
+        with Candidate(self.chain) as candidate, mock.patch.object(reference, "time") as clock:
+            clock.monotonic.side_effect = itertools.count(0, 0.25)
+            self.assertEqual(self.check(candidate), (len(self.chain), sum(
+                length for _, _, length, _ in self.commitment["proof"]["ranges"])))
+            self.assertEqual(candidate.pings, {2, 3})
+
+    def test_a_wrong_keepalive_cookie_fails_even_if_the_headers_match(self):
+        with Candidate(self.chain) as candidate, mock.patch.object(reference, "time") as clock:
+            clock.monotonic.side_effect = itertools.count(0, 0.25)
+            candidate.wrong_cookie = True
+            self.assertRaisesRegex(reference.Failure, "wrong cookie", self.check, candidate)
 
     def test_an_equal_prefix_verifies_a_longer_chain_but_not_a_shorter_one(self):
         prefix = probe.commitment(store(self.folder / "prefix", self.chunks[:2]), 2)

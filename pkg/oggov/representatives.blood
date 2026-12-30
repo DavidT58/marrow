@@ -1,0 +1,248 @@
+// `queryLedgerState/delegateRepresentatives` at a pinned height, written a part at a time from the
+// records: a part reads a bounded number of them, and a pass over the delegations keeps a bounded
+// number of delegators.
+namespace oggov
+
+// A part that has read this many records reads no more.
+priv const ROWS: u64 = 512
+
+// A DRep of the result.
+priv struct Listed {
+    drep: certificates.DRep
+    // `[expiry, anchor list, deposit]` of a registered DRep, as the index keeps it.
+    saved: Vec<u8>
+    // Its stake in the distribution.
+    stake: Option<u64> = .None
+}
+
+// Where the array stands.
+priv enum Stage {
+    // Its `[` comes next.
+    Start
+    // The records of the DReps come next, a page or some of the named ones at a time.
+    Records
+    // The accounts of each DRep are counted, a page of delegations at a time.
+    Count
+    // The DRep listed[at] comes next, or the closing `]`.
+    Drep { at: u64 }
+    // The delegators of listed[at] that the delegations of the accounts name. `any`: one is
+    // written. `read`: `pending` holds the last of them.
+    Current { at: u64, any: bool, read: bool }
+    // The delegators of listed[at] that its reverse delegation set holds, for a DRep that no
+    // delegation names.
+    Reverse { at: u64, members: govanswers.Delegators, any: bool }
+    Done
+}
+
+/// The result of delegateRepresentatives in parts: the registered DReps that the request names, or
+/// all of them, then abstain and no confidence. Besides their records and stakes it holds the
+/// number of accounts of each DRep, a page of records, and at most `govanswers.HELD` delegators of
+/// one pass over the delegations, however many there are.
+pub struct Representatives {
+    priv listing: govanswers.DrepScan
+    // The registered DReps of the result in the order of `Ord DRep`, then the predefined ones,
+    // once their records are read.
+    priv listed: Vec<Listed> = []
+    // GetDRepStakeDistr of the named and predefined DReps, or of all, until the stakes are listed.
+    priv distribution: Vec<u8>
+    // The epoch and the dormant epochs, which the expiries count.
+    priv epoch: u64
+    priv dormant: u64
+    priv accounts: govanswers.Accounts
+    // The accounts that one pass over the delegations keeps.
+    priv held: u64 = govanswers.HELD
+    // The delegators of listed[at] that are read, from `written` on not yet written.
+    priv pending: Vec<address.Credential> = []
+    priv written: u64 = 0
+    // `.None` once a part has failed: the array cannot be completed.
+    priv stage: Option<Stage> = .Some(.Start)
+}
+
+/// Starts the result of [[query]] for delegateRepresentatives at the height that `pin` holds, for
+/// a caller that sends it in parts: call [[Representatives.next]] until it is true. Fails as
+/// [[query]] does, and `.NotReady` at the origin, where the index has no records (see
+/// [[origin]]), or once the pin has expired.
+pub fn representatives(db: store.Store, pin: store.Pin, era: localquery.Era, params: str) -> Representatives
+    needs { store.Native } fails { apitypes.Error }
+{
+    // The reference reads the parameters before it looks at the era.
+    let filter = drep_filter(params)?
+    available(era, .Conway)?
+    open_representatives(db, pin, era, filter.view_of())?
+}
+
+priv fn open_representatives(db: store.Store, pin: store.Pin, era: localquery.Era, filter: [address.Credential])
+    -> Representatives needs { store.Native } fails { apitypes.Error }
+{
+    if !pin.active(db) || pin.tip().point is .Origin { fail .NotReady }
+    let (named, asked) = filtered(filter)
+    // The distribution first: the index refuses an era other than its own.
+    let distribution_query = drep_query(26, asked.view_of())
+    let distribution = answered(db, pin, era, .Other, distribution_query.view_of())?
+    let state_query = drep_query(25, named.view_of())
+    let listing = govanswers.DrepScan.open(state_query.view_of()) catch { e => fail governance_failure(move e) }
+    let (epoch, dormant) = govanswers.stored_dormancy(db, pin) catch { e => fail governance_failure(move e) }
+    let wanted = std.BTreeSet.new<certificates.DRep>()
+    for i in 0..asked.len() { let _ = wanted.insert(asked[i]) }
+    Representatives { listing, distribution, epoch, dormant, accounts: govanswers.Accounts.of(move wanted) }
+}
+
+/// Appends the next part of the array to `out`, possibly nothing. True when the array is
+/// complete; a later call appends nothing. Each call takes the `db` and `pin` of
+/// [[representatives]]. A part reads no more records once it has read 512 of them, and ends with
+/// the first element that takes it to 64 KiB. After a failure the result cannot be completed:
+/// abandon it (a later call fails `.NotReady`).
+pub fn Representatives.next(mut s: Representatives, db: store.Store, pin: store.Pin, mut out: str) -> bool
+    needs { store.Native } fails { apitypes.Error }
+{
+    let .Some(taken) = s.stage.take() else { fail .NotReady }
+    let stage = move taken
+    // A part from memory must not complete the result of a view that is gone.
+    if !(stage is .Done) && !pin.active(db) { fail .NotReady }
+    let end = out.len() + PART
+    let spent: u64 = 0
+    while !(stage is .Done) && out.len() < end && spent < ROWS {
+        stage = s.advance(move stage, db, pin, end, mut spent, mut out)?
+    }
+    let done = stage is .Done
+    s.stage = .Some(move stage)
+    done
+}
+
+// One element of the array, a read of records, or delegators up to `end` bytes of `out`. `spent`
+// counts the records that the call reads.
+priv fn Representatives.advance(mut s: Representatives, move stage: Stage, db: store.Store, pin: store.Pin,
+    end: u64, mut spent: u64, mut out: str) -> Stage needs { store.Native } fails { apitypes.Error }
+{
+    match move stage {
+        .Start => {
+            out.push("[")
+            .Records
+        },
+        .Records => {
+            let found: Vec<(address.Credential, Vec<u8>)> = []
+            let last = s.listing.records(db, pin, mut found, mut spent) catch { e => fail governance_failure(move e) }
+            for (credential, saved) in move found { s.listed.push(Listed { drep: drep_of(credential), saved }) }
+            if !last { return .Records }
+            try { s.list()? } catch { cbor.Error { .. } => fail undecodable() }
+            .Count
+        },
+        .Count => {
+            let counted = s.accounts.count(db, pin, mut spent) catch { e => fail governance_failure(move e) }
+            if !counted { return .Count }
+            s.choose()
+            .Drep { at: 0 }
+        },
+        .Drep { at } => {
+            if at == s.listed.len() {
+                out.push("]")
+                return .Done
+            }
+            try { s.head(at, mut out)? } catch {
+                cbor.Error { .. } => fail undecodable(),
+                e => fail e,
+            }
+            let drep = s.listed[at].drep
+            if s.accounts.current() is .Some((named, _)) && named == drep {
+                return .Current { at, any: false, read: false }
+            }
+            if drep_credential_of(drep) is .Some(credential) {
+                return .Reverse { at, members: govanswers.Delegators.of(credential), any: false }
+            }
+            close_drep(drep, mut out)
+            .Drep { at: at + 1 }
+        },
+        .Current { at, any, read } => {
+            let any_written = any
+            let all = read
+            if s.written == s.pending.len() && !all {
+                s.pending.clear()
+                s.written = 0
+                all = s.accounts.next(db, pin, ROWS, mut spent, mut s.pending) catch { e => fail governance_failure(move e) }
+            }
+            while s.written < s.pending.len() && out.len() < end {
+                write_delegator(s.pending[s.written], mut any_written, mut out)
+                s.written += 1
+            }
+            if all && s.written == s.pending.len() {
+                close_drep(s.listed[at].drep, mut out)
+                return .Drep { at: at + 1 }
+            }
+            .Current { at, any: any_written, read: all }
+        },
+        .Reverse { at, members, any } => {
+            let any_written = any
+            while out.len() < end {
+                let next = members.take(db, pin) catch { e => fail governance_failure(move e) }
+                let .Some(member) = next else {
+                    close_drep(s.listed[at].drep, mut out)
+                    return .Drep { at: at + 1 }
+                }
+                write_delegator(member, mut any_written, mut out)
+            }
+            .Reverse { at, members, any: any_written }
+        },
+        .Done => .Done,
+    }
+}
+
+// Orders the DReps as `Ord DRep`, key hashes before script hashes, adds the predefined ones, and
+// gives each its stake.
+priv fn Representatives.list(mut s: Representatives) fails { cbor.Error } {
+    s.listed.sort_by { a, b => std.Ord.cmp(a.drep, b.drep) }
+    s.listed.push(Listed { drep: .AlwaysAbstain, saved: [] })
+    s.listed.push(Listed { drep: .AlwaysNoConfidence, saved: [] })
+    let distribution = std.mem.take(mut s.distribution)
+    let data = distribution.view_of()
+    let d = decoder(data)?
+    let length = d.map(data)?
+    loop (i: u64 = 0) {
+        if !more(mut d, data, length, i)? { break }
+        let drep = certificates.read_drep(mut d, data)?
+        let stake = d.u64(data)?
+        if listed_at(s.listed.view_of(), drep) is .Some(at) { s.listed[at].stake = .Some(stake) }
+        continue(i + 1)
+    }
+    d.expect_end()?
+}
+
+// Takes the DReps whose delegators come from the delegations of the accounts: those of the result
+// that an account names, and of the predefined ones only those that the distribution has.
+priv fn Representatives.choose(mut s: Representatives) {
+    let chosen: Vec<(certificates.DRep, u64)> = []
+    for (drep, count) in s.accounts.found() {
+        let .Some(at) = listed_at(s.listed.view_of(), drep) else { continue }
+        if drep_credential_of(drep).is_some() || s.listed[at].stake.is_some() { chosen.push((drep, count)) }
+    }
+    s.accounts.choose(move chosen, s.held)
+}
+
+// The members of listed[at] before the elements of its delegators.
+priv fn Representatives.head(s: Representatives, at: u64, mut out: str) fails { apitypes.Error, cbor.Error } {
+    let drep = s.listed[at].drep
+    let stake = s.listed[at].stake ?? 0
+    let .Some(credential) = drep_credential_of(drep) else {
+        write_predefined(drep, stake, mut out)
+        return
+    }
+    let data = s.listed[at].saved.view_of()
+    let d = decoder(data)?
+    record(mut d, data, 3)?
+    let (expiry, anchor, deposit) = read_drep_state(mut d, data)?
+    d.expect_end()?
+    let answered = govanswers.answered_expiry(expiry, s.epoch, s.dormant)
+    write_registered(credential, answered, anchor, deposit, stake, mut out)
+}
+
+priv fn listed_at(listed: [Listed], drep: certificates.DRep) -> Option<u64> {
+    (try std.slice.binary_search_by(listed, { entry => std.Ord.cmp(entry.drep, drep) })).ok()
+}
+
+// The credential of a registered DRep, `.None` for a predefined one.
+priv fn drep_credential_of(drep: certificates.DRep) -> Option<address.Credential> {
+    match drep {
+        .Key { hash } => .Some(.Key { hash }),
+        .Script { hash } => .Some(.Script { hash }),
+        .AlwaysAbstain | .AlwaysNoConfidence => .None,
+    }
+}

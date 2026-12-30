@@ -9,37 +9,160 @@ namespace govanswers
 
 priv const DELEGATIONS: u64 = 39
 
-// The delegators that one pass over the account records keeps until it can write them.
-priv const HELD: u64 = 262_144
+/// The delegators that one pass over the account records keeps until it can give them.
+pub const HELD: u64 = 262_144
 
-/// A paged account query on a single pin. For grouped results the first pass counts each
-/// DRep's accounts. Later passes write the DReps in ledger order with at most `held`
-/// credentials in memory. An ungrouped result only needs the two credential ranges.
-pub struct DelegationScan {
-    // Empty: every DRep.
+/// The accounts that delegate to each DRep at a pin, grouped as the answers list them. A first
+/// pass counts them ([[Accounts.count]]). Then [[Accounts.next]] gives those of the DReps that
+/// [[Accounts.choose]] takes, in DRep order, script credentials first, from passes over the
+/// records that keep at most `held` accounts. All calls take one pin.
+pub struct Accounts {
+    // The DReps whose accounts the first pass counts. Empty: every DRep.
     priv wanted: std.BTreeSet<certificates.DRep>
-    priv held: u64
-    priv stage: Stage
-    // Where the next page of the stage starts.
-    priv from: Vec<u8>
     priv counts: std.BTreeMap<certificates.DRep, u64>
-    // The counts in order, after the first pass.
-    priv found: Vec<(certificates.DRep, u64)>
-    // The pass writes the accounts of found[first] as it reads them and keeps those of
-    // found[first + 1..end] in `sets`.
+    // Where the next page of the running pass starts.
+    priv from: Vec<u8>
+    // The chosen DReps with their numbers of accounts, in DRep order.
+    priv groups: Vec<(certificates.DRep, u64)>
+    // The group whose accounts come next.
+    priv at: u64
+    priv held: u64
+    // The last pass reads the accounts of groups[first] as it goes and keeps those of
+    // groups[first + 1..end] in `sets`.
     priv first: u64
     priv end: u64
     priv sets: Vec<Vec<address.Credential>>
+    priv reading: Reading
+}
+
+@derive(Copy)
+priv enum Reading {
+    // The pass reads the records of one credential kind: the ledger's sets have script hashes first.
+    Records { kind: u8 }
+    // groups[at] is kept: its accounts from `given` on are still to come.
+    Kept { given: u64 }
+}
+
+/// The accounts that delegate to the DReps of `wanted`, or to any DRep when it is empty.
+pub fn Accounts.of(move wanted: std.BTreeSet<certificates.DRep>) -> Accounts {
+    Accounts {
+        wanted: move wanted, counts: std.BTreeMap.new(), from: [DELEGATEE], groups: [], at: 0, held: HELD,
+        first: 0, end: 0, sets: [], reading: .Kept { given: 0 },
+    }
+}
+
+/// Reads a page of the first pass, which counts the accounts of each DRep. True when all are
+/// counted. `spent` gets the number of records read.
+pub fn Accounts.count(mut a: Accounts, db: store.Store, pin: store.Pin, mut spent: u64) -> bool
+    needs { store.Native } fails { Error }
+{
+    let (page, done) = delegations(db, pin, [DELEGATEE], mut a.from)?
+    spent += page.len()
+    for (_, drep) in page {
+        if !wants(a.wanted, drep) { continue }
+        let before = a.counts.get_cloned(drep).unwrap_or(0)
+        a.counts.insert(drep, before + 1)
+    }
+    done
+}
+
+/// The DReps that the counted accounts delegate to, with their numbers, in DRep order.
+pub fn Accounts.found(a: Accounts) -> Vec<(certificates.DRep, u64)> { a.counts.entries_cloned() }
+
+/// Takes the DReps whose accounts [[Accounts.next]] gives: `groups`, a selection of
+/// [[Accounts.found]] in its order.
+pub fn Accounts.choose(mut a: Accounts, move groups: Vec<(certificates.DRep, u64)>, held: u64) {
+    a.groups = groups
+    a.held = held
+    a.at = 0
+    if !a.groups.is_empty() { a.pass() }
+}
+
+/// The DRep whose accounts come next, with their number; `.None` after the last.
+pub fn Accounts.current(a: Accounts) -> Option<(certificates.DRep, u64)> {
+    if a.at < a.groups.len() { .Some(a.groups[a.at]) } else { .None }
+}
+
+/// Whether the next [[Accounts.next]] reads records.
+pub fn Accounts.reads(a: Accounts) -> bool { a.reading is .Records { .. } }
+
+/// Appends to `found` the next accounts of the current DRep: those of one page of records, which
+/// `spent` counts, or at most `room` of the kept ones. True after its last: [[Accounts.current]]
+/// is then the next DRep. Call it only while there is a current one.
+pub fn Accounts.next(
+    mut a: Accounts, db: store.Store, pin: store.Pin, room: u64, mut spent: u64, mut found: Vec<address.Credential>,
+) -> bool needs { store.Native } fails { Error } {
+    match a.reading {
+        .Records { kind } => {
+            let (page, done) = delegations(db, pin, [DELEGATEE, kind], mut a.from)?
+            spent += page.len()
+            let (current, _) = a.groups[a.at]
+            for (credential, drep) in page {
+                if drep == current {
+                    found.push(credential)
+                } else if position(a.groups.view_of()[a.at + 1..a.end], drep) is .Some(i) {
+                    a.sets[i].push(credential)
+                }
+            }
+            if !done { return false }
+            if kind == SCRIPT {
+                a.from = [DELEGATEE, KEY]
+                a.reading = .Records { kind: KEY }
+                return false
+            }
+        },
+        .Kept { given } => {
+            let set = a.at - a.first - 1
+            let until = std.num.min(a.sets[set].len(), given + room)
+            for i in given..until { found.push(a.sets[set][i]) }
+            if until < a.sets[set].len() {
+                a.reading = .Kept { given: until }
+                return false
+            }
+        },
+    }
+    a.at += 1
+    if a.at < a.end {
+        a.reading = .Kept { given: 0 }
+    } else if a.at < a.groups.len() {
+        a.pass()
+    }
+    true
+}
+
+// Starts a pass at groups[at] that keeps the accounts of the following groups that fit in `held`.
+priv fn Accounts.pass(mut a: Accounts) {
+    a.first = a.at
+    a.end = a.at + 1
+    a.sets = []
+    let kept: u64 = 0
+    while a.end < a.groups.len() && kept + a.groups[a.end].1 <= a.held {
+        kept += a.groups[a.end].1
+        a.sets.push(Vec.with_capacity(a.groups[a.end].1))
+        a.end += 1
+    }
+    a.from = [DELEGATEE, SCRIPT]
+    a.reading = .Records { kind: SCRIPT }
+}
+
+/// A paged account query on a single pin. Grouped results read the accounts through
+/// [[Accounts]]. An ungrouped result only needs the two credential ranges.
+pub struct DelegationScan {
+    priv held: u64
+    priv stage: Stage
+    // Where the next page of the ungrouped accounts starts.
+    priv from: Vec<u8>
+    priv accounts: Accounts
+    // The entries of the grouped map.
+    priv size: u64
 }
 
 @derive(Copy)
 priv enum Stage {
     Delegatees { kind: u8, length: u64 }
     Count
-    // Reads the accounts of one credential kind: the ledger's sets have script hashes first.
-    Gather { kind: u8 }
-    // Writes `sets`, from account `at` of set `set`.
-    Write { set: u64, at: u64 }
+    // Writes the accounts of one DRep after another.
+    Groups
 }
 
 /// Open a scan for an unfiltered node 11 delegatee query or a DRep query that needs
@@ -52,10 +175,7 @@ pub fn delegation_scan(request: acquire.LedgerRequest, version: localquery.Versi
             (std.BTreeSet.new(), .Delegatees { kind: SCRIPT, length: 0 }),
         _ => return .None,
     }
-    .Some(DelegationScan {
-        wanted: move wanted, held: HELD, stage, from: [DELEGATEE], counts: std.BTreeMap.new(),
-        found: [], first: 0, end: 0, sets: [],
-    })
+    .Some(DelegationScan { held: HELD, stage, from: [DELEGATEE], accounts: Accounts.of(move wanted), size: 0 })
 }
 
 /// Appends the next part of the result map, or nothing. True when the map is complete. Give the
@@ -66,8 +186,7 @@ pub fn DelegationScan.next(mut s: DelegationScan, db: store.Store, pin: store.Pi
     match s.stage {
         .Delegatees { kind, length } => s.delegatees(db, pin, kind, length, mut out)?,
         .Count => s.count(db, pin, mut out)?,
-        .Gather { kind } => s.gather(db, pin, kind, mut out)?,
-        .Write { set, at } => s.write(set, at, mut out),
+        .Groups => s.groups(db, pin, mut out)?,
     }
 }
 
@@ -75,7 +194,8 @@ pub fn DelegationScan.next(mut s: DelegationScan, db: store.Store, pin: store.Pi
 pub fn DelegationScan.rewind(mut s: DelegationScan) {
     s.stage = if s.stage is .Delegatees { .. } { .Delegatees { kind: SCRIPT, length: 0 } } else { .Count }
     s.from = [DELEGATEE]
-    s.counts.clear()
+    s.accounts.from = [DELEGATEE]
+    s.accounts.counts.clear()
 }
 
 priv fn DelegationScan.delegatees(mut s: DelegationScan, db: store.Store, pin: store.Pin,
@@ -106,94 +226,51 @@ priv fn DelegationScan.delegatees(mut s: DelegationScan, db: store.Store, pin: s
 priv fn DelegationScan.count(mut s: DelegationScan, db: store.Store, pin: store.Pin, mut out: cbor.Encoder) -> bool
     needs { store.Native } fails { Error }
 {
-    let (page, done) = delegations(db, pin, [DELEGATEE], mut s.from)?
-    for (_, drep) in page {
-        if !wants(s.wanted, drep) { continue }
-        let before = s.counts.get_cloned(drep).unwrap_or(0)
-        s.counts.insert(drep, before + 1)
-    }
-    if !done { return false }
-    s.found = s.counts.entries_cloned()
-    s.first = 0
-    open_map(s.found.len(), mut out)
-    s.pass(mut out)
+    let spent: u64 = 0
+    if !s.accounts.count(db, pin, mut spent)? { return false }
+    let found = s.accounts.found()
+    s.size = found.len()
+    open_map(s.size, mut out)
+    s.accounts.choose(move found, s.held)
+    s.stage = .Groups
+    s.open(mut out)
 }
 
-// Starts the pass for found[first], or closes the map: true then.
-priv fn DelegationScan.pass(mut s: DelegationScan, mut out: cbor.Encoder) -> bool {
-    if s.first == s.found.len() {
-        close(s.found.len(), mut out)
+// Writes the key of the next DRep and the start of its set, or closes the map: true then.
+priv fn DelegationScan.open(mut s: DelegationScan, mut out: cbor.Encoder) -> bool {
+    let .Some((drep, count)) = s.accounts.current() else {
+        close(s.size, mut out)
         return true
     }
-    let (drep, count) = s.found[s.first]
-    open_delegators(drep, count, mut out)
-    s.sets = []
-    s.end = s.first + 1
-    let kept: u64 = 0
-    while s.end < s.found.len() && kept + s.found[s.end].1 <= s.held {
-        kept += s.found[s.end].1
-        s.sets.push(Vec.with_capacity(s.found[s.end].1))
-        s.end += 1
-    }
-    s.from = [DELEGATEE, SCRIPT]
-    s.stage = .Gather { kind: SCRIPT }
-    false
-}
-
-priv fn DelegationScan.gather(
-    mut s: DelegationScan, db: store.Store, pin: store.Pin, kind: u8, mut out: cbor.Encoder,
-) -> bool needs { store.Native } fails { Error } {
-    let (page, done) = delegations(db, pin, [DELEGATEE, kind], mut s.from)?
-    let (written, count) = s.found[s.first]
-    for (credential, drep) in page {
-        if drep == written {
-            write_credential(credential, mut out)
-        } else if position(s.found.view_of()[s.first + 1..s.end], drep) is .Some(i) {
-            s.sets[i].push(credential)
-        }
-    }
-    if !done { return false }
-    if kind == SCRIPT {
-        s.from = [DELEGATEE, KEY]
-        s.stage = .Gather { kind: KEY }
-    } else {
-        close(count, mut out)
-        s.stage = .Write { set: 0, at: 0 }
-    }
-    false
-}
-
-// Writes up to a page of the kept accounts, then starts the next pass.
-priv fn DelegationScan.write(mut s: DelegationScan, set: u64, at: u64, mut out: cbor.Encoder) -> bool {
-    let i = set
-    let from = at
-    let room = PAGE
-    while i < s.sets.len() && room > 0 {
-        let count = s.sets[i].len()
-        if from == 0 { open_delegators(s.found[s.first + 1 + i].0, count, mut out) }
-        let until = std.num.min(count, from + room)
-        for k in from..until { write_credential(s.sets[i][k], mut out) }
-        room -= until - from
-        from = until
-        if from == count {
-            close(count, mut out)
-            i += 1
-            from = 0
-        }
-    }
-    if i < s.sets.len() {
-        s.stage = .Write { set: i, at: from }
-        return false
-    }
-    s.first = s.end
-    s.pass(mut out)
-}
-
-// The key of a map entry and the start of its set of `count` delegators.
-priv fn open_delegators(drep: certificates.DRep, count: u64, mut out: cbor.Encoder) {
     write_drep(drep, mut out)
     out.tag(SET_TAG)
     open_list(count, mut out)
+    false
+}
+
+// Writes the accounts of one page of records, or up to a page of the kept ones.
+priv fn DelegationScan.groups(mut s: DelegationScan, db: store.Store, pin: store.Pin, mut out: cbor.Encoder) -> bool
+    needs { store.Native } fails { Error }
+{
+    let found: Vec<address.Credential> = []
+    let given: u64 = 0
+    let spent: u64 = 0
+    while given < PAGE {
+        let .Some((_, count)) = s.accounts.current() else { return true }
+        let reads = s.accounts.reads()
+        // A page of records is a part of its own.
+        if reads && given > 0 { break }
+        let done = s.accounts.next(db, pin, PAGE - given, mut spent, mut found)?
+        for i in 0..found.len() { write_credential(found[i], mut out) }
+        given += found.len()
+        found.clear()
+        if done {
+            close(count, mut out)
+            if s.open(mut out) { return true }
+        }
+        if reads { break }
+    }
+    false
 }
 
 // The account delegations of one page whose keys start with `prefix`, from `from` on, which

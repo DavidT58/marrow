@@ -998,8 +998,8 @@ class Exercise(cluster.Cluster):
         left = self.has("relay", [tx.id for tx in refused])[1]
         self.check(
             "M5.22 a script that needs one unit more than declared, in steps or in memory, fails "
-            "phase 2 on both nodes, with identical replay data",
-            all(f["same_replay_data"] and f["phase2"] for f in failures.values()) and not any(left),
+            "phase 2 on both nodes, with identical refusal bytes",
+            all(f["identical_bytes"] and f["phase2"] for f in failures.values()) and not any(left),
             needs={"steps": needs[0], "memory": needs[1]}, failures=failures)
         exact = mint("mint with exactly its units", needs)
         self.accept(exact)

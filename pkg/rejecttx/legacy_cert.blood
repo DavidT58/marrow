@@ -1,0 +1,176 @@
+// `DELEG` of the genesis delegations and moves of instantaneous rewards of a refused transaction
+// again, Shelley to Babbage: `delegationTransition` of `Shelley/Rules/Deleg.hs`, which checks in the
+// same order in cardano-ledger-shelley 1.14.1.0, 1.16.0.0 and 1.20.0.1 (nodes 10.1.4, 10.5.3 and
+// 11.2.4). As the other rules it makes every check and applies a refused certificate all the same:
+// a genesis delegation is scheduled and a move of rewards changes what the pots owe. Only a
+// transfer before protocol 5 changes nothing.
+namespace rejecttx
+
+// The parts of `DelegEnv` and `DState` that these certificates read and change.
+priv struct Legacy {
+    slot: u64
+    // Moves of rewards are too late from this slot on: the first slot of the next epoch less the
+    // stability window ceil(3k/f).
+    too_late: u64
+    // When a genesis delegation of this transaction takes effect: a stability window from `slot`.
+    adoption: u64
+    delegations: Vec<staking.GenesisDelegation>
+    scheduled: Vec<staking.ScheduledDelegation>
+    reserves: PotRewards
+    treasury: PotRewards
+}
+
+// A pot (`AccountState`), its transfers and what its instantaneous rewards owe (`dsIRewards`).
+priv struct PotRewards {
+    balance: rejection.Coin
+    delta: rejection.Coin
+    owed: std.BTreeMap<address.Credential, rejection.Coin>
+    // The sum of `owed`, and how many of its amounts are below zero.
+    total: rejection.Coin
+    negative: u64
+}
+
+priv fn PotRewards.new(balance: u64, delta: i64, total: u64) -> PotRewards {
+    PotRewards {
+        balance: rejection.Coin.from_u64(balance), delta: rejection.Coin.from_i64(delta),
+        owed: std.BTreeMap.new(), total: rejection.Coin.from_u64(total), negative: 0,
+    }
+}
+
+// Reads from the state only what the certificates of the transaction need.
+priv fn read_legacy(s: ledger.State, slot: u64, certs: [certificates.Entry]) -> Legacy fails { Error } {
+    let legacy = Legacy {
+        slot, too_late: 0, adoption: 0, delegations: [], scheduled: [],
+        reserves: PotRewards.new(0, 0, 0), treasury: PotRewards.new(0, 0, 0),
+    }
+    let delegating = certs.any({ entry => entry.certificate is .GenesisDelegation { .. } })
+    let moving = certs.any({ entry => entry.certificate is .Mir { .. } })
+    if !delegating && !moving { return legacy }
+    let at = s.time.epoch_of(slot) catch { e => fail Error.Fault { reason: "epoch of slot $slot: $e" } }
+    let era = s.time.era_of(slot) catch { e => fail Error.Fault { reason: "era of slot $slot: $e" } }
+    // The genesis window of a Shelley-based era is its stability window.
+    let window = era.params.genesis_window
+    legacy.too_late = (slot - at.slot_in_epoch + era.params.epoch_length).saturating_sub(window)
+    legacy.adoption = slot + window
+    if delegating {
+        legacy.delegations = s.stake.genesis_delegations()
+        legacy.scheduled = s.stake.scheduled_delegations()
+    }
+    if moving {
+        let pots = s.account.pots()
+        let held = s.stake.instantaneous()
+        legacy.reserves = PotRewards.new(pots.reserves, held.delta_reserves, held.reserves)
+        legacy.treasury = PotRewards.new(pots.treasury, held.delta_treasury, held.treasury)
+        for entry in s.stake.owed_from(false) {
+            legacy.reserves.owed.insert(entry.credential, rejection.Coin.from_u64(entry.amount))
+        }
+        for entry in s.stake.owed_from(true) {
+            legacy.treasury.owed.insert(entry.credential, rejection.Coin.from_u64(entry.amount))
+        }
+    }
+    legacy
+}
+
+// `GenesisDelegTxCert`: the key must be a genesis key, and no other genesis key may have or be
+// scheduled for the delegate or the VRF key hash.
+priv fn check_genesis_delegation(
+    mut l: Legacy, genesis: [u8; 28], delegate: [u8; 28], vrf: [u8; 32],
+    mut failed: Vec<rejection.CertificateFailure>,
+) {
+    let known = false
+    let delegate_taken = false
+    let vrf_taken = false
+    for current in l.delegations {
+        if current.genesis == genesis {
+            known = true
+            continue
+        }
+        if current.delegate == delegate { delegate_taken = true }
+        if current.vrf == vrf { vrf_taken = true }
+    }
+    for future in l.scheduled {
+        if future.genesis == genesis { continue }
+        if future.delegate == delegate { delegate_taken = true }
+        if future.vrf == vrf { vrf_taken = true }
+    }
+    if !known { failed.push(.Legacy { failure: .GenesisKeyUnknown { genesis } }) }
+    if delegate_taken { failed.push(.Legacy { failure: .GenesisDelegateTaken { delegate } }) }
+    if vrf_taken { failed.push(.Legacy { failure: .GenesisVrfTaken { vrf } }) }
+    // One delegation of each genesis key for each slot (`dsFutureGenDelegs`).
+    let slot = l.adoption
+    l.scheduled.retain { future => future.slot != slot || future.genesis != genesis }
+    l.scheduled.push(staking.ScheduledDelegation { slot, genesis, delegate, vrf })
+}
+
+// A MIR certificate. `transfers` is `allowMIRTransfer`, from protocol 5 on.
+priv fn check_mir(
+    mut l: Legacy, pot: certificates.Pot, target: certificates.Target, transfers: bool,
+    mut failed: Vec<rejection.CertificateFailure>,
+) {
+    if l.slot >= l.too_late { failed.push(.Legacy { failure: .MirTooLate { slot: l.slot, limit: l.too_late } }) }
+    match pot {
+        .Reserves => l.reserves.move_rewards(mut l.treasury, .Reserves, target, transfers, mut failed),
+        .Treasury => l.treasury.move_rewards(mut l.reserves, .Treasury, target, transfers, mut failed),
+    }
+}
+
+// The checks of the target of a MIR certificate that draws from `from`.
+priv fn PotRewards.move_rewards(
+    mut from: PotRewards, mut to: PotRewards, pot: rejection.MirPot, target: certificates.Target,
+    transfers: bool, mut failed: Vec<rejection.CertificateFailure>,
+) {
+    match target {
+        .Accounts { rewards } => {
+            for reward in rewards {
+                // From protocol 5 a reward adds to what is owed; before it, it replaces that.
+                let old = from.owed.get_cloned(reward.credential) ?? rejection.Coin.from_u64(0)
+                let delta = rejection.Coin.from_i64(reward.delta)
+                from.owe(reward.credential, old, if transfers { old.add(delta) } else { delta })
+            }
+            if transfers {
+                if from.negative > 0 { failed.push(.Legacy { failure: .MirNegativeUpdate }) }
+            } else if rewards.any({ reward => reward.delta < 0 }) {
+                failed.push(.Legacy { failure: .MirNegativesNotAllowed })
+            }
+            let available = if transfers { from.balance.add(from.delta) } else { from.balance }
+            if from.total.exceeds(available) {
+                failed.push(.Legacy { failure: .MirInsufficient { pot, required: from.total, available } })
+            }
+        },
+        .OtherPot { amount } => {
+            if !transfers {
+                failed.push(.Legacy { failure: .MirTransferNotAllowed })
+                return
+            }
+            let available = from.balance.add(from.delta).sub(from.total)
+            let moved = rejection.Coin.from_u64(amount)
+            if moved.exceeds(available) {
+                failed.push(.Legacy { failure: .MirTransferInsufficient { pot, amount, available } })
+            }
+            from.delta = from.delta.sub(moved)
+            to.delta = to.delta.add(moved)
+        },
+    }
+}
+
+priv fn PotRewards.owe(mut p: PotRewards, credential: address.Credential, old: rejection.Coin, new: rejection.Coin) {
+    if old.is_negative() { p.negative -= 1 }
+    if new.is_negative() { p.negative += 1 }
+    p.total = p.total.add(new.sub(old))
+    p.owed.insert(credential, new)
+}
+
+// Whether a failure of a genesis delegation or a move of rewards states `error`.
+priv fn names_legacy(failure: rejection.LegacyFailure, error: staking.Error) -> bool {
+    match error {
+        .UnknownGenesisKey { genesis } => failure == .GenesisKeyUnknown { genesis },
+        .DuplicateGenesisDelegate { delegate } => failure == .GenesisDelegateTaken { delegate },
+        // This ledger names the genesis key, the reference the VRF key hash.
+        .DuplicateGenesisVrf { .. } => failure is .GenesisVrfTaken { .. },
+        .MirTooLate => failure is .MirTooLate { .. },
+        .MirNotAllowed => failure is .MirTransferNotAllowed | .MirNegativesNotAllowed,
+        .MirNegative => failure is .MirNegativeUpdate,
+        .MirInsufficient => failure is .MirInsufficient { .. } | .MirTransferInsufficient { .. },
+        _ => false,
+    }
+}

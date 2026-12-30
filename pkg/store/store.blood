@@ -217,13 +217,14 @@ pub fn Store.commit(
 
     let batch = Native.batch_create()
     defer Native.batch_destroy(batch)
-    let pending = Pending { batch, written: std.BTreeMap.new() }
+    let pending = Pending { batch, staged: std.BTreeMap.new() }
     undo_above(s, mut pending, target)?
     // Records at or below the new immutable height are no longer needed.
     for h in s.immutable + 1..=std.num.min(immutable, target) {
         Native.batch_delete(batch, height_key(KIND_UNDO, h))
     }
     let tip = apply(s, mut pending, target, blocks, immutable)?
+    pending.put_staged(blocks)
     Native.batch_put(batch, KEY_HEAD, head_value(height, immutable))
 
     let written: u64 = 0
@@ -359,7 +360,7 @@ pub fn Store.verify_while(s: Store, progress: (u64) -> bool) -> Report needs { N
                 KIND_UNDO => {
                     let at = decode_height(suffix)?
                     if at <= immutable || at > height { fail corrupt("undo record outside the window") }
-                    decode_undo(entry.value)?
+                    check_undo(entry.value)?
                     undo += 1
                 },
                 KIND_STATE => state += 1,
@@ -504,47 +505,91 @@ priv fn immutable_after(s: Store, target: u64, blocks: Vec<Block>) -> u64 needs 
     low
 }
 
-/// The records of one commit. A write batch cannot be read, so the values that it leaves at
-/// state and hash keys are kept here too: a later step reads what an earlier one wrote.
+/// The records of one commit. A write batch cannot be read, so what the change leaves at each
+/// state and hash key is staged here, where later steps read what earlier ones wrote. The batch
+/// gets each of these keys once, with its final value, however often the change writes it.
 priv struct Pending {
     batch: BatchRef,
-    written: std.BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    staged: std.BTreeMap<ByteKey, Staged>,
 }
 
-priv fn Pending.put(mut p: Pending, move key: Vec<u8>, value: [u8]) needs { Native } {
-    Native.batch_put(p.batch, key, value)
-    p.written.insert(key, .Some(value.to_vec()))
+/// What the change leaves at a state or hash key.
+priv enum Staged {
+    /// What write `write` of block `block` of the change does; a value stays in the change.
+    /// `fresh`: the database does not hold the key, so a delete needs no record.
+    Write { block: u64, write: u64, fresh: bool }
+    /// A value that the rollback restores, or a hash index record.
+    Value(Vec<u8>)
+    /// A key that the rollback removes.
+    Gone
 }
 
-priv fn Pending.delete(mut p: Pending, move key: Vec<u8>) needs { Native } {
-    Native.batch_delete(p.batch, key)
-    p.written.insert(key, .None)
+/// The value that `staged` leaves at its key; `.None` when it deletes the key.
+priv fn staged_value(staged: Staged, blocks: Vec<Block>) -> Option<[u8]> {
+    match staged {
+        .Write { block, write, .. } => match blocks[block].writes[write] {
+            .Put { value, .. } => .Some(value),
+            .Delete { .. } => .None,
+        },
+        .Value(value) => .Some(value),
+        .Gone => .None,
+    }
 }
 
-/// The value at `key` once the change is written.
-priv fn Pending.get(p: Pending, s: Store, key: Vec<u8>) -> Option<Vec<u8>> needs { Native } fails { Error } {
-    if p.written.get_cloned(key) is .Some(value) { return value }
-    db_get(s.db, s.read, key)?
+/// Whether the chain, as the change leaves it so far, holds the hash of the index key `index`.
+priv fn Pending.indexed(p: Pending, s: Store, index: ByteKey) -> bool needs { Native } fails { Error } {
+    if p.staged.get_view(index) is .Some(staged) { return staged is .Value(_) }
+    db_has(s.db, s.read, index.bytes)?
 }
 
-/// Restores the state of every block above `target`, newest first, and drops their records.
+/// Appends to an undo record the value that `key` has before its next write: the staged one, or
+/// the stored one. True when the database does not hold the key.
+priv fn Pending.push_old(p: Pending, s: Store, blocks: Vec<Block>, key: ByteKey, mut record: std.bytes.Bytes) -> bool
+    needs { Native } fails { Error } {
+    if p.staged.get_view(key) is .Some(staged) {
+        push_undo_old(mut record, staged_value(staged, blocks))
+        return staged is .Write { fresh: true, .. }
+    }
+    !db_push_undo_old(s.db, s.read, key.bytes, mut record)?
+}
+
+/// Adds the staged records to the batch in key order.
+priv fn Pending.put_staged(p: Pending, blocks: Vec<Block>) needs { Native } {
+    p.staged.for_each { key, staged =>
+        match staged {
+            .Write { block, write, fresh } => match blocks[block].writes[write] {
+                .Put { value, .. } => Native.batch_put(p.batch, key.bytes, value),
+                .Delete { .. } => if !fresh { Native.batch_delete(p.batch, key.bytes) },
+            },
+            .Value(value) => Native.batch_put(p.batch, key.bytes, value),
+            .Gone => Native.batch_delete(p.batch, key.bytes),
+        }
+    }
+}
+
+/// Stages the state as it was after `target` blocks, and drops the records of the blocks above.
 priv fn undo_above(s: Store, mut pending: Pending, target: u64) needs { Native } fails { Error } {
-    loop (height: u64 = s.height) {
-        if height <= target { break }
+    // Oldest first: the first entry of a key holds its value after `target` blocks, so each
+    // restored value is copied once, however often the blocks above changed it.
+    let key = ByteKey.new([])
+    for height in target + 1..=s.height {
         let .Some(record) = db_get(s.db, s.read, height_key(KIND_UNDO, height))? else {
             fail corrupt("undo record is missing")
         }
-        let entries = decode_undo(record)?
-        while entries.try_pop() is .Some(entry) {
-            let Undo { key, old } = move entry
-            if old is .Some(value) { pending.put(key, value) } else { pending.delete(key) }
+        let at: u64 = 0
+        for _ in 0..undo_count(record, mut at)? {
+            let entry = undo_entry(record, mut at)?
+            ByteKey.set(mut key, entry.key)
+            if pending.staged.contains(key) { continue }
+            let old: Staged = if entry.old is .Some(value) { .Value(value.to_vec()) } else { .Gone }
+            pending.staged.insert(ByteKey.new(key.bytes.clone()), old)
         }
-        let entry = chain_at(s.db, s.read, height)?
-        pending.delete(prefixed_key(KIND_HASH, entry.hash))
+        undo_end(record, at)?
+        let hash = chain_at(s.db, s.read, height)?.hash
+        pending.staged.insert(ByteKey.new(prefixed_key(KIND_HASH, hash)), .Gone)
         Native.batch_delete(pending.batch, height_key(KIND_CHAIN, height))
         Native.batch_delete(pending.batch, height_key(KIND_BLOCK, height))
         Native.batch_delete(pending.batch, height_key(KIND_UNDO, height))
-        continue(height - 1)
     }
 }
 
@@ -557,30 +602,32 @@ priv fn apply(
     immutable: u64,
 ) -> wire.Tip needs { Native } fails { Error } {
     let tip = if target == s.height { s.tip } else { tip_at(s.db, s.read, target)? }
-    // The encoded undo records of the blocks above `immutable`, with their heights.
-    let undos: Vec<(u64, Vec<u8>)> = []
+    // One undo record at a time, built here and copied into the batch.
+    let record = std.bytes.Bytes.new()
     for i in 0..blocks.len() {
         let height = target + i + 1
         if tip.point is .At { hash, .. } {
             let follows = blocks[i].number == tip.number || blocks[i].number == tip.number.saturating_add(1)
             if !follows || !std.bytes.eq(blocks[i].parent, hash) { fail .BrokenLink { height } }
         }
-        let index = prefixed_key(KIND_HASH, blocks[i].hash)
-        if pending.get(s, index)? is .Some(_) { fail .DuplicateBlock { height } }
+        let index = ByteKey.new(prefixed_key(KIND_HASH, blocks[i].hash))
+        if pending.indexed(s, index)? { fail .DuplicateBlock { height } }
         // Only blocks that can still be undone need the values they replace.
-        let undo: Vec<Undo> = []
-        for write in blocks[i].writes {
-            let key = match write {
-                .Put { key, .. } | .Delete { key } => prefixed_key(KIND_STATE, key),
+        let kept = height > immutable
+        if kept { start_undo(mut record, blocks[i].writes.len()) }
+        for write in 0..blocks[i].writes.len() {
+            let key = match blocks[i].writes[write] {
+                .Put { key, .. } | .Delete { key } => ByteKey.new(prefixed_key(KIND_STATE, key)),
             }
-            if height > immutable { undo.push(Undo { key: key.clone(), old: pending.get(s, key)? }) }
-            match write {
-                .Put { value, .. } => pending.put(key, value),
-                .Delete { .. } => pending.delete(key),
+            let fresh = false
+            if kept {
+                push_undo_key(mut record, key.bytes)
+                fresh = pending.push_old(s, blocks, key, mut record)?
             }
+            pending.staged.insert(move key, .Write { block: i, write, fresh })
         }
-        if height > immutable { undos.push((height, encode_undo(undo))) }
-        pending.put(index, u64_value(height))
+        if kept { Native.batch_put(pending.batch, height_key(KIND_UNDO, height), record.view_of()) }
+        pending.staged.insert(move index, .Value(u64_value(height)))
         tip = wire.Tip { point: .At { slot: blocks[i].slot, hash: blocks[i].hash }, number: blocks[i].number }
     }
     // The keys of these records rise with the height. Put in one kind at a time, each lands next
@@ -592,7 +639,6 @@ priv fn apply(
     for i in 0..blocks.len() {
         Native.batch_put(pending.batch, height_key(KIND_BLOCK, target + i + 1), blocks[i].bytes)
     }
-    for (height, record) in undos { Native.batch_put(pending.batch, height_key(KIND_UNDO, height), record) }
     tip
 }
 

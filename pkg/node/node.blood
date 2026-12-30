@@ -99,6 +99,14 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
     }
 }
 
+// The same signal watcher owns startup and service. Do not turn a watcher
+// failure into a successful stop, or release a partial history to a client.
+priv fn keep_starting(mut guard: lifecycle.Guard, mut fault: Option<std.sys.IoError>) -> bool
+    needs { std.sys.Signals, lifecycle.Native } {
+    let stopping = guard.stopping() catch { e => { fault = .Some(move e); return false } }
+    !stopping
+}
+
 /// The launcher has already verified the profile and configuration. Never open
 /// a listener until a fresh ledger replay agrees with the stored chain and index.
 pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: profiles.Profile,
@@ -124,21 +132,30 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
         max_major: state.node.max_major,
         local_version: state.local_version(), sharing: network.shares(), sharing_seed: std.bytes.load_u64_be(seed, 8),
     }
-    let origin: Option<ledger.State> = if state.time.current_era() == 0 { .None } else {
-        .Some(ledger.start(launch, profile, pool_seed) catch {
-            headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
-            e => fail Error { reason: "initial state: $e" },
-        })
-    }
-    let front = serve.Server.new(incoming, launch.files.shelley.bytes.view_of(), move origin) catch {
+    let front = serve.Server.new(incoming, profile, launch, state) catch {
         serve.Error { reason } => fail Error { reason },
     }
     let db = store.open(settings.database_path, identity, true) catch { e => fail Error { reason: e.describe() } }
     defer db.close()
-    if settings.validate_db { let _ = db.verify() catch { e => fail Error { reason: e.describe() } } }
+    let fault: Option<std.sys.IoError> = .None
+    if settings.validate_db {
+        let _ = db.verify_while({ _ => keep_starting(mut guard, mut fault) }) catch {
+            store.Error.Interrupted => { if fault is .Some(io) { fail io }; return },
+            e => fail Error { reason: e.describe() },
+        }
+    }
     if db.height() > 0 { report(settings.log, .Info, "validating ${db.height()} stored blocks from genesis") }
-    let history = chainstore.History.recover(db, mut state, p.security_param) catch { e => fail Error { reason: e.describe() } }
-    if guard.poll()? is .Some(.Stop { .. }) { return }
+    let replay = chainstore.Recovery.new(state, p.security_param) catch { e => fail Error { reason: e.describe() } }
+    loop {
+        if guard.stopping()? { return }
+        let complete = replay.advance(db, mut state) catch { e => fail Error { reason: e.describe() } }
+        if complete { break }
+    }
+    let history = replay.finish(db, state, { _ => keep_starting(mut guard, mut fault) }) catch {
+        chainstore.Error.Store { error: .Interrupted } => { if fault is .Some(io) { fail io }; return },
+        e => fail Error { reason: e.describe() },
+    }
+    if guard.stopping()? { return }
     let sync = syncer.Coordinator.new(move config, clock(), mut state, history) catch { e => fail Error { reason: "cannot open the volatile header window: $e" } }
     let pool = mempool.Pool.new(mempool.Base.from_tip(state.point().point), admit.capacity(state, settings.mempool_bytes), pool_seed)
     let pool_epoch = state.account.epoch()

@@ -1,9 +1,10 @@
 namespace syncer
 
-// Only messages after a deferred header need a copy. Do not ask the peer for
-// more headers until the ordered backlog is processed. Bodies can still arrive.
+// A burst of headers shares one byte buffer. Do not request any more
+// until the ordered backlog is empty. A deferred header can wait for bodies.
+@derive(Copy)
 priv enum Waiting {
-    Header { kind: consensus.Kind, bytes: Vec<u8> }
+    Header { kind: consensus.Kind, slot: u64, start: u64, end: u64 }
     Back { point: wire.Point }
     Await
 }
@@ -14,6 +15,7 @@ priv struct Remote {
     branch: Option<forecast.Branch> = .None
     backlog: std.VecDeque<Waiting> = std.VecDeque.new()
     paused: bool = false
+    raw: Vec<u8> = []
     dirty: bool = false
     failed: bool = false
     reason: Option<str> = .None
@@ -23,14 +25,16 @@ priv fn reset(mut p: Remote, choice: selector.Selector) {
     p.pipe.intersect(intersection_points(choice.selection()))
     p.branch = .None
     p.backlog = std.VecDeque.new()
+    p.raw.clear()
     p.paused = false
     p.dirty = false
 }
 
 priv fn forward(mut p: Remote, mut choice: selector.Selector, chain: forecast.Chain, views: forecast.Forecast,
-    now: density.Now, kind: consensus.Kind, raw: [u8]) -> bool needs { headers.Native } fails { Error, headers.NativeFault } {
+    now: density.Now, kind: consensus.Kind, raw: [u8], proof: forecast.Prepared)
+    -> bool needs { headers.Native } fails { Error, headers.NativeFault } {
     let .Some(branch) = p.branch.take() else { fail Error.History }
-    let result = branch.extend(chain, views, kind, raw)?
+    let result = branch.extend_prepared(chain, views, kind, raw, proof)?
     p.branch = .Some(branch)
     match move result {
         .Accepted { header } => {
@@ -77,12 +81,20 @@ priv fn header_message(mut p: Remote, mut choice: selector.Selector, chain: fore
             if drop.is_some() { p.failed = true; return }
             p.branch = .Some(branch_at(state, history, point)?)
             p.backlog = std.VecDeque.new()
+            p.raw.clear()
         },
-        .Header { link, start, end, .. } => {
+        .Header { link, start, end, tip } => {
             let header = payload[start..end]
-            if !p.backlog.is_empty() || !forward(mut p, mut choice, chain, views, now, link.kind, header)? {
-                p.backlog.push_back(.Header { kind: link.kind, bytes: header.to_vec() })
+            if p.backlog.is_empty() {
+                // Deliver tip traffic immediately. A blocked forecast waits
+                // for a commit, not another preparation on every turn.
+                if tip.number.saturating_sub(link.number) <= 4 {
+                    if forward(mut p, mut choice, chain, views, now, link.kind, header, .Direct)? { return }
+                } else { p.dirty = true }
             }
+            let offset = p.raw.len()
+            p.raw.push_bytes(header)
+            p.backlog.push_back(.Header { kind: link.kind, slot: link.slot, start: offset, end: p.raw.len() })
         },
         .RolledBack { point, .. } => {
             if !p.backlog.is_empty() { p.backlog.push_back(.Back { point }) }
@@ -96,21 +108,52 @@ priv fn header_message(mut p: Remote, mut choice: selector.Selector, chain: fore
     }
 }
 
+priv fn prepare_waiting(branch: forecast.Branch, chain: forecast.Chain, views: forecast.Forecast,
+    pending: std.VecDeque<Waiting>, raw: [u8]) -> Vec<forecast.Prepared> needs { headers.Native, std.tasks.Tasks } {
+    let count: u64 = 0
+    while count < pending.len() && pending.get(count) is .Some(.Header { .. }) { count += 1 }
+    if count < 8 || std.tasks.Tasks.width() < 2 { return [] }
+    std.tasks.for_n_bounded(count, 16, { i =>
+        if pending.get(i) is .Some(.Header { kind, slot, start, end }) {
+            branch.prepare(chain, views, kind, slot, raw[start..end])
+        } else { forecast.Prepared.Direct }
+    })
+}
+
 priv fn resume(mut p: Remote, mut choice: selector.Selector, chain: forecast.Chain, views: forecast.Forecast,
-    now: density.Now, state: ledger.State, history: chainstore.History)
-    needs { headers.Native } fails { Error, headers.NativeFault } {
+    now: density.Now, state: ledger.State, history: chainstore.History, mut proofs: ProofWindow)
+    needs { headers.Native, std.tasks.Tasks } fails { Error, headers.NativeFault } {
     p.dirty = false
+    let raw = std.mem.take(mut p.raw)
+    let ahead: Vec<forecast.Prepared> = []
+    let at: u64 = 0
     while !p.failed && !p.backlog.is_empty() {
+        if at == ahead.len() && p.backlog.len() >= 8 {
+            let .Some(branch) = p.branch else { fail Error.History }
+            ahead = prepare_waiting(branch, chain, views, p.backlog, raw.view_of())
+            at = 0
+        }
         let .Some(item) = p.backlog.pop_front() else { break }
         match item {
-            .Header { kind, bytes } => {
-                if !forward(mut p, mut choice, chain, views, now, kind, bytes)? {
+            .Header { kind, slot, start, end } => {
+                let .Some(branch) = p.branch else { fail Error.History }
+                let bytes = raw.view_of()[start..end]
+                let proof = if at < ahead.len() {
+                    at += 1
+                    std.mem.replace(mut ahead[at - 1], .Direct)
+                } else { branch.prepare(chain, views, kind, slot, bytes) }
+                if !forward(mut p, mut choice, chain, views, now, kind, bytes, proof)? {
                     p.backlog.push_front(move item)
                     break
+                }
+                if !p.failed && p.branch is .Some(extended) && extended.tip() is .Some(link) {
+                    keep_proof(mut proofs, link, move proof)
                 }
             },
             .Await => waiting(mut p, mut choice, now, views.time)?,
             .Back { point } => backward(mut p, mut choice, now, views.time, state, history, point)?,
         }
     }
+    if p.backlog.is_empty() { raw.clear() }
+    p.raw = move raw
 }

@@ -9,12 +9,20 @@ pub enum Error {
     Forecast { error: ledger.Error }
 }
 
+// While far behind, a small prefix can otherwise force one disk sync per
+// socket read. Wait for requested bodies only, never for another header.
+priv const BULK_BLOCKS: u64 = 384
+priv const BULK_WAIT_MS: u64 = 10
+
 pub struct Coordinator {
     priv choice: selector.Selector
     priv views: forecast.Forecast
     priv chain: forecast.Chain
     priv peers: Vec<Remote>
     priv index: Map<u64, u64>
+    priv proofs: ProofWindow = ProofWindow {}
+    priv downloaded: Option<u64> = .None
+    priv flush_by: Option<u64> = .None
     priv k: u64
     priv epoch_slots: u64
 }
@@ -24,6 +32,7 @@ pub struct Coordinator {
 pub struct Trial {
     pub peer: u64
     pub batch: pipeline.Batch
+    pub proofs: Vec<forecast.Prepared>
     priv headers: Vec<density.Header>
 }
 
@@ -66,7 +75,10 @@ pub fn Coordinator.status(mut c: Coordinator, status: selector.Status) { c.choic
 
 pub fn Coordinator.connect(mut c: Coordinator, now: density.Now, id: u64) fails { Error } {
     c.choice.connect(now, id) catch { error => fail Error.Policy { error } }
-    let limits = pipeline.Config { k: c.k, epoch_slots: c.epoch_slots }
+    let limits = pipeline.Config {
+        k: c.k, epoch_slots: c.epoch_slots,
+        range_blocks: 128, batch_blocks: BULK_BLOCKS, batch_bytes: 4_194_304,
+    }
     let pipe = pipeline.Pipeline.new(move limits, intersection_points(c.choice.selection()))
     c.index.insert(id, c.peers.len())
     c.peers.push(Remote { id, pipe })
@@ -79,14 +91,22 @@ pub fn Coordinator.close(mut c: Coordinator, id: u64) {
     if i < c.peers.len() { c.index.insert(c.peers[i].id, i) }
 }
 
+pub struct Progress {
+    pub observed: wire.Tip
+    pub downloaded: Option<u64>
+    pub buffered_bytes: u64
+}
+
 /// Advertised heights are used for observations, never to validate progress.
-pub fn Coordinator.observed(c: Coordinator) -> wire.Tip {
+pub fn Coordinator.progress(c: Coordinator) -> Progress {
     let best = c.choice.selection().tip()
+    let bytes: u64 = 0
     for p in c.peers {
         let tip = p.pipe.peer_tip()
+        bytes = bytes.saturating_add(p.pipe.buffered())
         if tip.number > best.number || (best.point == .Origin && tip.point != .Origin) { best = tip }
     }
-    best
+    Progress { observed: best, downloaded: c.downloaded, buffered_bytes: bytes }
 }
 
 pub fn Coordinator.timeline(c: Coordinator) -> view eras.Timeline from { c } { c.views.time }
@@ -129,6 +149,7 @@ pub fn Coordinator.fetch(mut c: Coordinator, id: u64, now: u64, bytes: [u8]) -> 
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
         e => return invalid(mut c.peers[i], e),
     }
+    if event is .Block { slot } { c.downloaded = .Some(slot) }
     // This is a live range on the peer's own branch. Reconnect from an
     // intersection rather than sit forever in AwaitReply at a withheld tip.
     !(event is .Refused { .. })
@@ -163,10 +184,15 @@ priv fn ready(choice: selector.Selector, peers: [Remote], index: Map<u64, u64>) 
 }
 
 pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.State, history: chainstore.History) -> Step
-    needs { headers.Native } fails { Error, headers.NativeFault } {
+    needs { headers.Native, std.tasks.Tasks } fails { Error, headers.NativeFault } {
     let close: Vec<u64> = []
     for p in mut c.peers {
-        if p.dirty && !p.failed { resume(mut p, mut c.choice, c.chain, c.views, now, state, history)? }
+        if p.dirty && !p.failed {
+            resume(mut p, mut c.choice, c.chain, c.views, now, state, history, mut c.proofs) catch {
+                Error.Policy { error: .Backlog } => p.failed = true,
+                _ => ?,
+            }
+        }
         if p.failed || p.pipe.expired(now.mono_ms).is_some() {
             let _ = c.choice.drop(p.id)
             p.failed = true
@@ -186,16 +212,29 @@ pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.Stat
         if c.index.lookup(id) is .Some(i) && c.peers[i].branch.is_some() { reset(mut c.peers[i], c.choice) }
     }
     let out = Step { close, trial: .None, mode: decision.mode, fetch: decision.fetch, deadline_ms: decision.deadline_ms }
-    let .Some(candidate) = ready(c.choice, c.peers, c.index) else { return out }
+    let .Some(candidate) = ready(c.choice, c.peers, c.index) else { c.flush_by = .None; return out }
     let .Some(i) = c.index.lookup(candidate.peer) else { fail Error.History }
     if c.peers[i].pipe.endpoint(candidate.count) != .Some(candidate.to) {
         // ChainSync rolled back behind an earlier, future-dated message.
         return out
     }
+    if decision.fetch != .Deadline && candidate.fork == c.choice.selection().tip().point &&
+        c.peers[i].pipe.peer_tip().number.saturating_sub(candidate.number) >= BULK_BLOCKS &&
+        c.peers[i].pipe.filling(candidate.count) {
+        let end = c.flush_by ?? now.mono_ms.saturating_add(BULK_WAIT_MS)
+        if now.mono_ms < end {
+            c.flush_by = .Some(end)
+            out.deadline_ms = .Some(std.num.min(out.deadline_ms ?? end, end))
+            return out
+        }
+    }
+    c.flush_by = .None
     let headers = c.choice.prefix(candidate) catch { error => fail Error.Policy { error } }
     let .Some(batch) = c.peers[i].pipe.take_batch(candidate.count) else { fail Error.History }
     if batch.base != candidate.fork || batch.blocks.len() != headers.len() { fail Error.History }
-    out.trial = .Some(Trial { peer: candidate.peer, batch, headers })
+    let proofs = Vec.with_capacity<forecast.Prepared>(headers.len())
+    for header in headers { proofs.push(take_proof(mut c.proofs, header.link)) }
+    out.trial = .Some(Trial { peer: candidate.peer, batch, headers, proofs })
     out
 }
 
@@ -203,9 +242,12 @@ pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.Stat
 /// peer messages. Refresh every pipeline, including ones with requests in flight.
 pub fn Coordinator.complete(mut c: Coordinator, now: density.Now, mut state: ledger.State, history: chainstore.History,
     move trial: Trial, count: u64) fails { Error } {
-    let Trial { peer, batch, headers } = move trial
+    let Trial { peer, batch, headers, proofs } = move trial
     let .Some(i) = c.index.lookup(peer) else { fail .History }
     if count > headers.len() { fail .History }
+    for j in count..headers.len() {
+        keep_proof(mut c.proofs, headers[j].link, std.mem.replace(mut proofs[j], .Direct))
+    }
     let change = c.peers[i].pipe.commit(move batch, count)
     if count == 0 { return }
     let .Some(applied) = change else { fail .History }

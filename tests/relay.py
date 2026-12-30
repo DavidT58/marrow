@@ -138,7 +138,9 @@ def check_blocks(info, port):
 def compare_local(path, info, version):
     tip = info['tip']
     queries = [[1], [2], [3], [0, [2, [0]]], [0, [2, [1]]]]
-    if tip['era'] != 'Byron':
+    if tip['era'] == 'Byron':
+        queries.append([0, [0, [0, 0]]])
+    else:
         era = n2c.ERAS.index(tip['era'])
         for q in [[0], [1], [3], [7], [11], [13], [16], [29], [9, [13]], [9, [7]], [9, [9, [7]]]]:
             queries.append([0, [0, [era, q]]])
@@ -204,19 +206,30 @@ def exercise(args, work):
         # The client holds the origin while the first block and the tip arrive.
         with n2c.Client(sock, magic, version=version) as pinned:
             assert point(pinned) == []
+            if name != 'prime-testnet':
+                updates = pinned.query([0, [0, [0, 0]]])
             upstream.write_text(json.dumps(topology(name, info['port'])))
             started = time.monotonic()
             relay.send_signal(signal.SIGHUP)
             wait_tip(relay, sock, magic, version, wanted, args.timeout)
             print(f'{name}: origin to block {tip["block"]} in {time.monotonic()-started:.2f} s', flush=True)
             assert point(pinned) == []
+            if name != 'prime-testnet':
+                assert pinned.query([0, [0, [0, 0]]]) == updates
             pinned.send(n2c.STATE_QUERY, [9])
             assert n2c.decode(pinned.receive(n2c.STATE_QUERY)) == [1] and point(pinned) == wanted
         check_blocks(info, RELAY_PORT)
         if args.mode == 'serve':
             check_http(12799, '/health', 200)
             check_http(12799, '/readyz', 200 if env else 503)
-            check_http(12798, '/metrics', 200)
+            metrics = check_http(12798, '/metrics', 200).decode()
+            sync = {line.split('{')[0].removeprefix('marrow_'): float(line.rsplit(' ', 1)[1])
+                    for line in metrics.splitlines() if line.startswith('marrow_')}
+            assert sync['validated_slot'] == sync['downloaded_slot'] == tip['slot'], sync
+            assert sync['committed_blocks_total'] >= tip['block'], sync
+            assert 0 < sync['commit_batches_total'] <= sync['committed_blocks_total'], sync
+            assert sync['validation_seconds_total'] > 0 and sync['commit_seconds_total'] > 0, sync
+            print(f'{name}: network sync counters {sync}', flush=True)
         if info['node'].startswith('cardano-node'):
             compare_local(sock, info, version)
         if args.downstream:
@@ -247,10 +260,18 @@ def exercise(args, work):
                         assert process.poll() is None
                     check_running(relay)
                     print(f'{name}: stock downstream reached the same hash through Marrow alone', flush=True)
+                    if args.matrix:
+                        # Unlike the upstream ImmutableDB import, this node
+                        # has the same volatile suffix as Marrow. Compare all
+                        # acquisition replies as well as the ledger results.
+                        print('matrix control: stock downstream from origin', flush=True)
+                        subprocess.run([sys.executable, ROOT / 'tools/clients/matrix.py',
+                                        '--reference', reader, '--socket', sock, '--json', args.matrix],
+                                       check=True, timeout=600)
         if args.clients:
             subprocess.run([sys.executable, ROOT / 'tools/clients/check.py', '--socket', sock,
                             *(['--only', args.only] if args.only else [])], check=True, timeout=300)
-        if args.matrix:
+        if args.matrix and not args.downstream:
             subprocess.run([sys.executable, ROOT / 'tools/clients/matrix.py', '--socket', sock,
                             '--json', args.matrix], check=True, timeout=600)
     assert not sock.exists(), 'socket leaked at shutdown'

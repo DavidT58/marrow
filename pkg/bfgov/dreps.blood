@@ -1,0 +1,284 @@
+// `/governance/dreps`. The list in chain order without a filter reads its page of the registry. A
+// filter or the amount order can read the whole registry, so those lists are made in parts of a
+// bounded number of records, between which a caller can do other work: see [[drep_page]].
+namespace bfgov
+
+// The registry entries that one part reads at most, with up to three records each: the entry, the
+// DRep's record and its stake.
+priv const DREP_BATCH: u64 = 32
+// The most places of the amount order that a list keeps: a page that ends past them fails
+// `.TooLarge` when more than this many DReps pass the filters.
+priv const MAX_SORTED: u64 = 100_000
+
+// A DRep in the amount order. The derived order is that of the answer: by amount in the direction
+// of the page, equal amounts by first reference.
+@derive(Copy, Eq, Ord)
+priv struct Ranked {
+    // The amount, or its complement in a descending list.
+    rank: u64
+    // Its number among the DReps that pass the filters, in the order of first reference.
+    number: u64
+    // Its credential, or 2 or 3 and zeros.
+    id: [u8; 29]
+}
+
+priv enum Stage {
+    // The ledger record comes next.
+    Start
+    // The registry is read a batch at a time.
+    Scan { now: Ledger }
+    // The places of the page in the amount order, of which the first `written` are in the answer.
+    Write { now: Ledger, picked: Vec<Ranked>, written: u64 }
+}
+
+/// A DRep list with a filter or the amount order, made in parts: [[drep_page]] makes it and
+/// [[DrepPage.next]] reads it. It holds the page so far and, in amount order, the first places of
+/// the order up to the end of the page, at most [[MAX_SORTED]] of them.
+pub struct DrepPage {
+    priv retired: Option<bool>
+    priv expired: Option<bool>
+    priv by_amount: bool
+    priv descending: bool
+    // The places of the page in the answer.
+    priv start: u64
+    priv end: u64
+    // The registry keys that are left to read: from `from` up to `before`.
+    priv from: Vec<u8>
+    priv before: Vec<u8>
+    // The DReps that pass the filters so far.
+    priv matched: u64
+    // In amount order, the first `end` of them so far; the last of those is on top.
+    priv best: std.BinaryHeap<Ranked>
+    // The answer so far.
+    priv out: str
+    // `.None` once the page is given or a part has failed.
+    priv stage: Option<Stage>
+}
+
+/// The DRep list of the raw `query` and `page`, to be read in parts. `.None` for a list without a
+/// filter and in chain order: [[query]] reads only the page of such a list. Refuses a bad
+/// `order_by`, `retired` or `expired` as [[query]] does.
+pub fn drep_page(query: str, page: apitypes.Page) -> Option<DrepPage> fails { apitypes.Error } {
+    let by_amount = if parameter(query, "order_by")? is .Some(key) {
+        if key != "amount" { fail bad_query("order_by", "must be equal to one of the allowed values") }
+        true
+    } else {
+        false
+    }
+    let retired = flag(query, "retired")?
+    let expired = flag(query, "expired")?
+    if !by_amount && retired is .None && expired is .None { return .None }
+    let (start, end) = bounds(page)?
+    let from = bfrows.key(DREPS, [])
+    // Every registry key starts with `from`, whose last byte is 0.
+    let before = from.clone()
+    let last = before.len() - 1
+    before[last] += 1
+    .Some(DrepPage {
+        retired, expired, by_amount, descending: page.descending, start, end, from, before, matched: 0,
+        best: std.BinaryHeap.new(), out: "[", stage: .Some(.Start),
+    })
+}
+
+/// Reads the next part of the list, at most 3 * [[DREP_BATCH]] records and the ledger record.
+/// `.None` while the list is not complete, then the JSON of the whole page. A later call, and a
+/// call after a failure, fails `.NotReady`. Give the same `at` to each call: with `.None` the
+/// history must not change between the calls. A released or expired `at` fails `.NotReady`. A
+/// page of the amount order that ends past its first [[MAX_SORTED]] places fails `.TooLarge` when
+/// more than that many DReps pass the filters.
+pub fn DrepPage.next(mut c: DrepPage, history: store.Store, at: Option<store.Snapshot>) -> Option<str>
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(stage) = c.stage.take() else { fail .NotReady }
+    let rest: Option<Stage> = match move stage {
+        .Start => {
+            if ledger_at(history, at)? is .Some(now) { c.scan(history, at, now)? } else { .None }
+        },
+        .Scan { now } => c.scan(history, at, now)?,
+        .Write { now, picked, written } => c.write(history, at, now, move picked, written)?,
+    }
+    if move rest is .Some(stage) {
+        c.stage = .Some(move stage)
+        return .None
+    }
+    c.out.push("]")
+    .Some(std.mem.take(mut c.out))
+}
+
+// Reads the next DReps of the registry. Gives what comes next, `.None` when the page is written.
+priv fn DrepPage.scan(mut c: DrepPage, history: store.Store, at: Option<store.Snapshot>, now: Ledger)
+    -> Option<Stage> needs { store.Native } fails { apitypes.Error } {
+    // The list in the order of first reference runs backward in a descending page. The amount
+    // order reads forward, which numbers the DReps for equal amounts.
+    let backward = c.descending && !c.by_amount
+    let rows = history.state_range(c.from.view_of(), c.before.view_of(), 0, DREP_BATCH, backward, at) catch {
+        store.Error.SnapshotGone => fail .NotReady,
+        error => fail .Internal { reason: error.describe() },
+    }
+    let filtered = c.retired.is_some() || c.expired.is_some()
+    for i in 0..rows.len() {
+        let id = rows[i].value.view_of()
+        if c.by_amount {
+            if filtered && !c.passes(listed_record(history, id, at)?, now) { continue }
+            keep_ranked(mut c, id, stake_at(history, id, now.epoch, at)?)?
+        } else {
+            let record = listed_record(history, id, at)?
+            if !c.passes(record, now) { continue }
+            if c.matched >= c.start {
+                if c.matched > c.start { c.out.push(",") }
+                let expired = is_expired(record, now)
+                let amount = stake_at(history, id, now.epoch, at)?
+                push_listed(mut c.out, id, Status { record: move record, expired, amount })?
+            }
+            c.matched += 1
+            if c.matched == c.end { return .None }
+        }
+    }
+    if rows.len() == DREP_BATCH {
+        let next = std.mem.take(mut rows[DREP_BATCH - 1].key)
+        if backward {
+            c.before = move next
+        } else {
+            c.from = move next
+            c.from.push(0)
+        }
+        return .Some(.Scan { now })
+    }
+    // The registry is read to its end.
+    if !c.by_amount { return .None }
+    // The places of the page are the last ones of those kept, at most the count of the page.
+    let picked: Vec<Ranked> = []
+    while c.best.len() > c.start {
+        let .Some(last) = c.best.pop() else { break }
+        picked.push(last)
+    }
+    picked.reverse()
+    c.best = std.BinaryHeap.new()
+    if picked.is_empty() { return .None }
+    .Some(.Write { now, picked, written: 0 })
+}
+
+priv fn DrepPage.passes(c: DrepPage, record: Drep, now: Ledger) -> bool {
+    if c.retired is .Some(wanted) && record.retired != wanted { return false }
+    if c.expired is .Some(wanted) && is_expired(record, now) != wanted { return false }
+    true
+}
+
+// Keeps the next DRep that passes the filters, `id` with `amount`, while its place is among the
+// first `end` of the amount order.
+priv fn keep_ranked(mut c: DrepPage, id: [u8], amount: u64) fails { apitypes.Error } {
+    let place = Ranked {
+        rank: if c.descending { std.u64.MAX - amount } else { amount },
+        number: c.matched,
+        id: fixed_id(id)?,
+    }
+    c.matched += 1
+    if c.best.len() < std.num.min(c.end, MAX_SORTED) {
+        c.best.push(place)
+    } else if c.end > MAX_SORTED {
+        // The page ends past the places that are kept, and the list is longer than them.
+        fail .TooLarge
+    } else if c.best.peek_cloned() is .Some(last) && place.cmp(last) is .Less {
+        let _ = c.best.replace_top(place)
+    }
+}
+
+// Writes the next places of the amount order. Gives what comes next, `.None` when all are written.
+priv fn DrepPage.write(mut c: DrepPage, history: store.Store, at: Option<store.Snapshot>, now: Ledger,
+    move picked: Vec<Ranked>, written: u64) -> Option<Stage> needs { store.Native } fails { apitypes.Error } {
+    let until = std.num.min(written + DREP_BATCH, picked.len())
+    for i in written..until {
+        let place = picked[i]
+        let id: [u8] = if place.id[0] >= 2 { place.id[..1] } else { place.id[..] }
+        let record = listed_record(history, id, at)?
+        let expired = is_expired(record, now)
+        let amount = if c.descending { std.u64.MAX - place.rank } else { place.rank }
+        if i > 0 { c.out.push(",") }
+        push_listed(mut c.out, id, Status { record: move record, expired, amount })?
+    }
+    if until == picked.len() { return .None }
+    .Some(.Write { now, picked: move picked, written: until })
+}
+
+// The id of a registry entry in the size of a credential: the special DReps, 2 and 3, take zeros.
+priv fn fixed_id(id: [u8]) -> [u8; 29] fails { apitypes.Error } {
+    if id.len() != 29 && !(id.len() == 1 && (id[0] == 2 || id[0] == 3)) { fail corrupt() }
+    let out: [u8; 29] = [0; 29]
+    for i in 0..id.len() { out[i] = id[i] }
+    out
+}
+
+// The record of a DRep of the registry, which it must have.
+priv fn listed_record(history: store.Store, id: [u8], at: Option<store.Snapshot>) -> Drep
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(record) = drep_at(history, id, at)? else { fail corrupt() }
+    record
+}
+
+priv fn listed_status(history: store.Store, now: Ledger, id: [u8]) -> Status
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(found) = status(history, now, id)? else { fail corrupt() }
+    found
+}
+
+priv fn bad_query(name: str, problem: str) -> apitypes.Error { .Invalid { reason: "querystring/$name $problem" } }
+
+// A query name or value, decoded as bfroute checks it.
+priv fn unescape(text: str, name: str) -> str fails { apitypes.Error } {
+    let data = std.enc.percent_decode_form_bytes(text) catch {
+        std.Malformed { .. } => fail bad_query(name, "must be valid"),
+    }
+    std.bytes.to_str(data) catch { std.Malformed { .. } => fail bad_query(name, "must be valid") }
+}
+
+priv fn parameter(query: str, name: str) -> Option<str> fails { apitypes.Error } {
+    for pair in query.split("&") {
+        let cut = std.text.find(pair, "=") ?? pair.len()
+        if unescape(pair[..cut], name)? != name { continue }
+        return .Some(unescape(if cut < pair.len() { pair[cut + 1..] } else { "" }, name)?)
+    }
+    .None
+}
+
+priv fn flag(query: str, name: str) -> Option<bool> fails { apitypes.Error } {
+    let .Some(text) = parameter(query, name)? else { return .None }
+    if text == "true" { return .Some(true) }
+    if text == "false" { return .Some(false) }
+    fail bad_query(name, "must be boolean")
+}
+
+priv fn drep_list(history: store.Store, query: str, page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let paged = drep_page(query, page)?
+    if move paged is .Some(list) {
+        loop {
+            if list.next(history, .None)? is .Some(body) { return body }
+        }
+    }
+    let .Some(now) = ledger_at(history)? else { return "[]" }
+    let rows = bfrows.page(history, bfrows.key(DREPS, []).view_of(), page)?
+    let out = "["
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        let id = rows[i].value.view_of()
+        push_listed(mut out, id, listed_status(history, now, id)?)?
+    }
+    out.push("]")
+    out
+}
+
+priv fn push_listed(mut out: str, id: [u8], found: Status) fails { apitypes.Error } {
+    let name = listed_name(id)?
+    out.push("{\"drep_id\":\"${name.shown}\",\"hex\":\"${name.hex}\",\"amount\":\"${found.amount}\",")
+    out.push("\"has_script\":${id[0] == 1},\"retired\":${found.record.retired},\"expired\":${found.expired},")
+    out.push("\"last_active_epoch\":")
+    push_optional(mut out, found.record.active)
+    out.push(",\"metadata\":")
+    if found.record.anchor is .Some(a) {
+        out.push("{")
+        push_anchor_fields(mut out, a.url.view_of(), a.hash)?
+        out.push("}")
+    } else {
+        out.push("null")
+    }
+    out.push("}")
+}

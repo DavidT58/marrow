@@ -1,0 +1,264 @@
+// The pool ranking and member rewards of `PoolRank.hs` and the results of `Shelley/API/Wallet.hs`
+// (`getNonMyopicMemberRewards`, `getRewardInfoPools`): the current pools, parameters and stake, with
+// the performance history of the ledger. Node 10 counts the stake of every owner that delegates;
+// node 11 only that of the owners that delegate to the pool.
+namespace epochanswers
+
+/// Node releases from 11 count only the owners that delegate to their own pool.
+priv const SELF_DELEGATED_RELEASE: u64 = 11
+
+// One pool of an answer.
+priv struct Pool {
+    record: PoolRecord
+    /// The stake delegated to it.
+    stake: u64
+    /// The stake of its owners.
+    owned: u64
+    /// `percentile'` of its history.
+    performance: f64
+    /// In the history, so it can rank.
+    ranked: bool
+}
+
+// What a query reads from the records.
+priv struct Index {
+    params: Params
+    history: History
+    /// `percentile'` of a pool without history.
+    unknown: f64
+    /// In ascending order of pool.
+    pools: Vec<Pool>
+    /// The stake of the member of each target: the amount, or the stake of the credential.
+    members: Vec<u64>
+}
+
+priv fn Index.new(params: Params, move history: History, targets: [Target]) -> Index {
+    let members: Vec<u64> = [match targets[i] {
+        .Amount { coin } => coin,
+        .Staking { .. } => 0u64,
+    } for i in 0..targets.len()]
+    let prior = rewards.percentile_prior()
+    let empty = rewards.Likelihood.empty()
+    Index { params, history, unknown: empty.percentile(prior), pools: [], members }
+}
+
+priv fn Index.add_pool(mut index: Index, key: [u8], value: [u8]) fails { Error } {
+    let record = read_pool(key, value)?
+    let estimates = index.history.estimates.view_of()
+    let at = std.slice.partition_point(estimates) { e => std.bytes.cmp(e.pool, record.id) is .Less }
+    let ranked = at < estimates.len() && estimates[at].pool == record.id
+    let performance = if ranked { estimates[at].performance } else { index.unknown }
+    index.pools.push(Pool { record, stake: 0, owned: 0, performance, ranked })
+}
+
+// Each owner with the position of a pool that it owns, in the order of the owners.
+priv fn Index.owners(index: Index) -> Vec<([u8; 28], u64)> {
+    let owners: Vec<([u8; 28], u64)> = []
+    for at in 0..index.pools.len() {
+        for owner in index.pools[at].record.owners { owners.push((owner, at)) }
+    }
+    owners.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    owners
+}
+
+// Counts one delegation record. All pools must be there.
+priv fn Index.add_delegation(
+    mut index: Index, owners: [([u8; 28], u64)], targets: [Target], key: [u8], value: [u8],
+) fails { Error } {
+    let credential = delegation_credential(key)?
+    let (pool, stake) = read_delegation(value)?
+    let found = index.position(pool)
+    if found is .Some(at) { index.pools[at].stake = index.pools[at].stake.saturating_add(stake) }
+    if credential is .Key(owner) {
+        let next = std.slice.partition_point(owners) { o => std.bytes.cmp(o.0, owner) is .Less }
+        while next < owners.len() && owners[next].0 == owner {
+            let at = owners[next].1
+            if index.params.release < SELF_DELEGATED_RELEASE || index.pools[at].record.id == pool {
+                index.pools[at].owned = index.pools[at].owned.saturating_add(stake)
+            }
+            next += 1
+        }
+    }
+    let target: Target = .Staking { credential }
+    let at = std.slice.partition_point(targets) { t => t < target }
+    if at < targets.len() && targets[at] == target { index.members[at] = stake }
+}
+
+priv fn Index.position(index: Index, pool: [u8; 28]) -> Option<u64> {
+    let pools = index.pools.view_of()
+    let at = std.slice.partition_point(pools) { p => std.bytes.cmp(p.record.id, pool) is .Less }
+    if at < pools.len() && pools[at].record.id == pool { .Some(at) } else { .None }
+}
+
+priv fn load(db: store.Store, pin: store.Pin, params: Params, targets: [Target]) -> Index
+    needs { store.Native } fails { Error }
+{
+    let history = read_history(required(db, pin, [HISTORY])?.view_of())?
+    let index = Index.new(params, move history, targets)
+    let read: u64 = 0
+    let from: Vec<u8> = [POOL]
+    loop {
+        let page = next_page(db, pin, POOL, mut from, mut read)?
+        if page.is_empty() { break }
+        for entry in page { index.add_pool(entry.key.view_of(), entry.value.view_of())? }
+    }
+    let owners = index.owners()
+    from = [DELEGATION]
+    loop {
+        let page = next_page(db, pin, DELEGATION, mut from, mut read)?
+        if page.is_empty() { break }
+        for entry in page {
+            index.add_delegation(owners.view_of(), targets, entry.key.view_of(), entry.value.view_of())?
+        }
+    }
+    index
+}
+
+// The same from the records of the ledger state, in key order.
+priv fn load_records(records: [store.Entry], params: Params, targets: [Target]) -> Index fails { Error } {
+    let history = read_history(found(records, HISTORY)?)?
+    let index = Index.new(params, move history, targets)
+    for entry in records {
+        if entry.key[0] == POOL { index.add_pool(entry.key.view_of(), entry.value.view_of())? }
+    }
+    let owners = index.owners()
+    for entry in records {
+        if entry.key[0] == DELEGATION {
+            index.add_delegation(owners.view_of(), targets, entry.key.view_of(), entry.value.view_of())?
+        }
+    }
+    index
+}
+
+priv fn big(n: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(n) }
+
+// The saturation size z0 = 1 / max(1, n_opt).
+priv fn Index.n_opt(index: Index) -> u64 { std.num.max(index.params.n_opt.to_u64(), 1) }
+
+// `desirability`: what the members of a pool get when it is saturated, f~, after cost and margin.
+priv fn Index.desirability(index: Index, at: u64) -> f64 {
+    let pool = index.pools[at].record
+    let total = std.num.max(index.params.total, 1)
+    let n = index.n_opt()
+    let a0 = index.params.a0
+    // min(pledge / total, z0) = capped / (total n)
+    let capped = if pool.pledge > total / n { total } else { pool.pledge * n }
+    // r (z0 + min(s, z0) a0) = r (total a0.den + capped a0.num) / (total n a0.den)
+    let num = big(index.history.pot).mul(big(total).mul(big(a0.den)).add(big(capped).mul(big(a0.num))))
+    let den = big(total).mul(big(n)).mul(big(a0.den))
+    let one_plus_a0 = rewards.nearest_f64(big(a0.den).add(big(a0.num)), big(a0.den))
+    let tilde = index.pools[at].performance * rewards.nearest_f64(num, den) / one_plus_a0
+    let cost = pool.cost.to_f64()
+    if tilde <= cost { return 0.0 }
+    (tilde - cost) * (1.0 - rewards.nearest_f64(big(pool.margin.num), big(pool.margin.den)))
+}
+
+// Which pools are among the n_opt most desirable of those with a history (`getTopRankedPools`).
+priv fn Index.top(index: Index) -> Vec<bool> {
+    let ranked: Vec<(f64, u64)> = []
+    for at in 0..index.pools.len() {
+        if index.pools[at].ranked { ranked.push((index.desirability(at), at)) }
+    }
+    // Descending; the stable sort keeps the pool order among equals.
+    ranked.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    let top: Vec<bool> = Vec.filled(index.pools.len(), false)
+    for r in 0..std.num.min(ranked.len(), index.params.n_opt.to_u64()) { top[ranked[r].1] = true }
+    top
+}
+
+// `nonMyopicMemberRew`: what a member with `member` lovelace gets from the pool at `at` with the
+// non-myopic stake of a top pool or of another one, floor((f^ - cost) (1 - m) t / nm).
+priv fn Index.member_reward(index: Index, at: u64, member: u64, top: bool) -> u64 fails { Error } {
+    let pool = index.pools[at].record
+    let total = index.params.total
+    if pool.pledge > index.pools[at].owned || total == 0 { return 0 }
+    let n = index.n_opt()
+    // maxPool with sigma' = min(nm, z0): z0 itself for a top pool, whose nm is at least z0.
+    let stake = if top { total } else { pool.pledge.saturating_add(member) }
+    let max = rewards.max_pool(index.history.pot, n.to_u16(), index.params.a0, stake, pool.pledge, total) catch {
+        _ => fail .Ledger { reason: "a pool reward passes 64 bits" },
+    }
+    let expected = std.f64.floor(index.pools[at].performance * max.to_f64()).to_u64()
+    if expected <= pool.cost || member == 0 { return 0 }
+    // t / nm: with nm = max(sigma + t, z0) for a top pool, else s + t.
+    let (part, whole) = if top {
+        let pooled = big(index.pools[at].stake).add(big(member))
+        if pooled.mul(big(n)) >= big(total) {
+            (big(member), pooled)
+        } else {
+            (big(member).mul(big(n)), big(total))
+        }
+    } else {
+        (big(member), big(pool.pledge).add(big(member)))
+    }
+    let num = big(expected - pool.cost).mul(big(pool.margin.den - pool.margin.num)).mul(part)
+    let pair = num.div_rem(big(pool.margin.den).mul(whole)) catch {
+        std.DivByZero => fail .Ledger { reason: "a pool margin without a denominator" },
+    }
+    pair.0.to_u64_checked() catch { std.Overflow => fail .Ledger { reason: "a member reward passes 64 bits" } }
+}
+
+priv fn target(mut e: cbor.Encoder, t: Target) {
+    e.array(2)
+    match t {
+        .Amount { coin } => {
+            e.u64(0)
+            e.u64(coin)
+        },
+        .Staking { credential } => {
+            e.u64(1)
+            e.array(2)
+            match credential {
+                .Key(hash) => {
+                    e.u64(0)
+                    e.bytes(hash)
+                },
+                .Script(hash) => {
+                    e.u64(1)
+                    e.bytes(hash)
+                },
+            }
+        },
+    }
+}
+
+// `Map (Either Coin Credential) (Map PoolId Coin)`, with definite maps (`toCBOR`).
+priv fn non_myopic_rewards(index: Index, targets: [Target], mut out: cbor.Encoder) fails { Error } {
+    if targets.len() * index.pools.len() > MAX_REWARDS { fail .TooLarge }
+    let top = index.top()
+    let e = cbor.Encoder.new()
+    e.map(targets.len())
+    for t in 0..targets.len() {
+        target(mut e, targets[t])
+        e.map(index.pools.len())
+        for at in 0..index.pools.len() {
+            e.bytes(index.pools[at].record.id)
+            e.u64(index.member_reward(at, index.members[t], top[at])?)
+        }
+    }
+    out.raw(e.view_of())
+}
+
+// `(RewardParams, Map PoolId RewardInfoPool)`, as the ledger encodes it (`toEraCBOR`).
+priv fn reward_info(index: Index, mut out: cbor.Encoder) {
+    let params = index.params
+    out.array(2)
+    out.array(4)
+    out.u64(params.n_opt.to_u64())
+    rational(mut out, params.a0)
+    out.u64(index.history.pot)
+    out.u64(params.total)
+    let count = index.pools.len()
+    if count <= DEFINITE { out.map(count) } else { out.begin_map() }
+    for pool in index.pools {
+        out.bytes(pool.record.id)
+        out.array(6)
+        out.u64(pool.stake)
+        out.u64(pool.record.pledge)
+        out.u64(pool.owned)
+        out.u64(pool.record.cost)
+        rational(mut out, pool.record.margin)
+        out.f64(pool.performance)
+    }
+    if count > DEFINITE { out.end_indef() }
+}

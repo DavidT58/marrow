@@ -1,0 +1,193 @@
+// What a block changes in the index. The store commits the records with the block, so its undo
+// records keep the index of every height that it can roll back to.
+namespace epochanswers
+
+/// Adds the records of the reward index that the block which `s` applied last changes, as `change`
+/// records it: call it right after that block, before the next one. The first block and each epoch
+/// boundary write every current record. Byron blocks change none.
+pub fn writes(s: ledger.State, change: ledger.Change, mut out: Vec<store.Write>) fails { Error } {
+    if s.time.current_era() == BYRON_ERA { return }
+    let major = s.protocol.current.protocol_version.major
+    if s.height == 1 || change.epoch_changed() {
+        // Every account that can have or have lost a record, and every current pool.
+        let accounts = s.stake.credentials()
+        for credential in change.accounts() { accounts.push(credential) }
+        accounts.sort_by { a, b => std.Ord.cmp(a, b) }
+        accounts.dedup()
+        for credential in accounts {
+            if delegation_record(s, credential, major)? is .Some(entry) {
+                out.push(put(move entry))
+            } else {
+                out.push(.Delete { key: delegation_key(credential) })
+            }
+        }
+        for id in change.pools() {
+            if s.stake.pool(id).is_none() { out.push(.Delete { key: pool_key(id) }) }
+        }
+        for id in s.stake.pool_ids() {
+            if s.stake.pool(id) is .Some(pool) { out.push(put(pool_record(id, pool))) }
+        }
+        out.push(put(history_record(s)))
+        out.push(put(params_record(s)?))
+        out.push(put(proposals_record(s)))
+        return
+    }
+    for id in change.pools() {
+        if s.stake.pool(id) is .Some(pool) {
+            out.push(put(pool_record(id, pool)))
+        } else {
+            out.push(.Delete { key: pool_key(id) })
+        }
+    }
+    let accounts = change.accounts()
+    for credential in accounts {
+        if delegation_record(s, credential, major)? is .Some(entry) {
+            out.push(put(move entry))
+        } else {
+            out.push(.Delete { key: delegation_key(credential) })
+        }
+    }
+    // Outputs move stake without changing an account. A holder that delegates to no pool has no
+    // record; one that lost all its stake loses its record.
+    for credential in holders(s, change.outputs())? {
+        if accounts.contains(credential) { continue }
+        match live(s, credential, major)? {
+            .Some(share) => if share.stake > 0 {
+                out.push(put(delegation_entry(credential, share.pool, share.stake)))
+            } else {
+                out.push(.Delete { key: delegation_key(credential) })
+            },
+            .None => {},
+        }
+    }
+    if change.parameters_changed() {
+        out.push(put(params_record(s)?))
+        out.push(put(proposals_record(s)))
+    }
+}
+
+priv fn put(move entry: store.Entry) -> store.Write {
+    let store.Entry { key, value } = move entry
+    .Put { key, value }
+}
+
+// Every record of the index for the state, in key order.
+priv fn current(s: ledger.State) -> Vec<store.Entry> fails { Error } {
+    let major = s.protocol.current.protocol_version.major
+    let records: Vec<store.Entry> = []
+    for credential in s.stake.credentials() {
+        if delegation_record(s, credential, major)? is .Some(entry) { records.push(move entry) }
+    }
+    for id in s.stake.pool_ids() {
+        if s.stake.pool(id) is .Some(pool) { records.push(pool_record(id, pool)) }
+    }
+    records.push(history_record(s))
+    records.push(params_record(s)?)
+    records.push(proposals_record(s))
+    records.sort_by { a, b => std.bytes.cmp(a.key.view_of(), b.key.view_of()) }
+    records
+}
+
+priv fn live(s: ledger.State, credential: address.Credential, major: u64) -> Option<staking.LiveStake>
+    fails { Error }
+{
+    try { s.stake.live_stake(credential, major)? } catch { _ => fail .Ledger { reason: "a stake sum passes 64 bits" } }
+}
+
+priv fn delegation_record(s: ledger.State, credential: address.Credential, major: u64) -> Option<store.Entry>
+    fails { Error }
+{
+    let .Some(share) = live(s, credential, major)? else { return .None }
+    if share.stake == 0 { return .None }
+    .Some(delegation_entry(credential, share.pool, share.stake))
+}
+
+priv fn delegation_entry(credential: address.Credential, pool: [u8; 28], stake: u64) -> store.Entry {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.bytes(pool)
+    e.u64(stake)
+    store.Entry { key: delegation_key(credential), value: e.finish() }
+}
+
+priv fn ratio(mut e: cbor.Encoder, num: u64, den: u64) {
+    e.array(2)
+    e.u64(num)
+    e.u64(den)
+}
+
+priv fn pool_record(id: [u8; 28], pool: staking.PoolState) -> store.Entry {
+    let params = pool.params
+    let e = cbor.Encoder.new()
+    e.array(4)
+    e.u64(params.pledge)
+    e.u64(params.cost)
+    ratio(mut e, params.margin.numerator, params.margin.denominator)
+    e.array(params.owners.len())
+    for owner in params.owners { e.bytes(owner) }
+    store.Entry { key: pool_key(id), value: e.finish() }
+}
+
+// The estimates are `percentile'` of each history, which the queries only read.
+priv fn history_record(s: ledger.State) -> store.Entry {
+    let history = s.account.nonmyopic()
+    let prior = rewards.percentile_prior()
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(history.pot)
+    e.array(history.pools.len())
+    for performance in history.pools {
+        e.array(2)
+        e.bytes(performance.pool)
+        e.u64(std.f64.to_bits(performance.likelihood.percentile(prior)))
+    }
+    store.Entry { key: [HISTORY], value: e.finish() }
+}
+
+priv fn params_record(s: ledger.State) -> store.Entry fails { Error } {
+    let reserves = s.account.pots().reserves
+    if reserves > s.max_supply { fail .Ledger { reason: "the reserves pass the supply" } }
+    let params = s.protocol.current
+    let e = cbor.Encoder.new()
+    e.array(6)
+    e.u64(FORMAT)
+    e.u64(s.time.current_era())
+    e.u64(s.node.max_major)
+    e.u64(params.n_opt.to_u64())
+    ratio(mut e, params.a0.num, params.a0.den)
+    e.u64(s.max_supply - reserves)
+    store.Entry { key: [PARAMS], value: e.finish() }
+}
+
+priv fn proposals_record(s: ledger.State) -> store.Entry {
+    // Consensus 0.25 returns an empty ProposedPPUpdates map, including
+    // when an older client negotiates v16–18. Node 10.1 exposes the votes.
+    let value = if s.local_version() == 18 { proposals(s.protocol.proposals) } else { proposals([]) }
+    store.Entry { key: [PROPOSALS], value }
+}
+
+// The credentials whose stake the outputs of a block moved, in order and without repeats.
+priv fn holders(s: ledger.State, undos: [utxo.Undo]) -> Vec<address.Credential> fails { Error } {
+    let found: Vec<address.Credential> = []
+    let live_outputs = s.coins.ordered()
+    for undo in undos {
+        for entry in undo.spent { add_holder(s, entry.cell, mut found)? }
+        for input in undo.created {
+            // One that a later transaction of the block spent is among the spent ones.
+            if live_outputs.get_view(input) is .Some(cell) { add_holder(s, cell, mut found)? }
+        }
+    }
+    found.sort_by { a, b => std.Ord.cmp(a, b) }
+    found.dedup()
+    found
+}
+
+priv fn add_holder(s: ledger.State, cell: utxo.Cell, mut found: Vec<address.Credential>) fails { Error } {
+    let output = cell.output() catch { _ => fail .Ledger { reason: "a stored output does not decode" } }
+    let at = address.parse(cell.kind, output.address) catch { _ => fail .Ledger { reason: "a stored address does not decode" } }
+    match at.stake() {
+        .Base(credential) => found.push(credential),
+        .Pointer(pointer) => if s.stake.pointer_holder(pointer) is .Some(credential) { found.push(credential) },
+        .Null => {},
+    }
+}

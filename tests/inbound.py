@@ -23,8 +23,12 @@ Checks, in this order:
 - The root connects duplex: the target starts KeepAlive, ChainSync, BlockFetch and
   TxSubmission2 on this connection and syncs over it, while the lab peer fetches blocks from
   it on the same connection. The lab peer resets the connection in mid-sync and waits.
-- The root connects again: the target resumes from its chain on the new connection, reaches
-  the stock tip and answers with the stock blocks and the stock local state.
+- The root connects again: the target resumes from its chain on the new connection. In mid-sync
+  the root's hot valency goes to 0 (SIGHUP) while stock replies wait at the lab peer. The target
+  ends ChainSync, BlockFetch and TxSubmission2 only when their replies are in (MsgDone of
+  TxSubmission2 only at a blocking request), keeps the connection with KeepAlive, and serves the
+  root's BlockFetch on it. With hot valency 1 again, it starts them anew on the same connection,
+  reaches the stock tip and answers with the stock blocks and the stock local state.
 The target never dials the root.
 """
 import argparse
@@ -57,6 +61,9 @@ OTHER_PORT = 24655  # the same host and another port, not in the topology
 SAMPLE = 10  # blocks of each BlockFetch of the lab peer
 ADOPT = 100  # blocks that the target adopts on the first connection before the reset
 PING = 5.0  # seconds between the KeepAlive pings of the lab peer on each connection
+HOLD = 3  # seconds that stock replies wait, below the 10 s ChainSync reply limit of both targets
+DONE = {CHAIN_SYNC: 7, BLOCK_FETCH: 1, TX_SUBMISSION: 4}  # the MsgDone of each hot protocol
+FIRST = {CHAIN_SYNC: 4, TX_SUBMISSION: 6}  # the first message of each session that has one
 
 
 def bound(port):
@@ -85,6 +92,11 @@ class Connection:
         self.blocks = 0  # stock blocks for the target
         self.intersections = []  # stock MsgIntersectFound points for the target
         self.hold_blocks_after = None  # stock blocks, then the BlockFetch replies stay here
+        self.held = None  # stock ChainSync and BlockFetch replies that wait here
+        self.due_replies = collections.Counter()  # mini-protocol: requests of the target without reply
+        self.blocking = False  # a blocking MsgRequestTxIds without its reply
+        self.ended = set()  # the hot mini-protocols that the target ended
+        self.passed = duplex.Stream('the replies to the target', None)  # decodes what the target got
         self.chain_sync = bytearray()  # stock ChainSync replies that wait for their end
         self.target = duplex.Stream(name, lab.dial(port))
         data = [lab.magic, initiator_only, 0, False]
@@ -158,23 +170,53 @@ class Connection:
                     f'{self.name}: the target sent {label} message {message[0]} with the initiator bit'
                 if protocol == TX_SUBMISSION and not self.requests[TX_SUBMISSION, 6]:
                     assert message == [6], f'{self.name}: TxSubmission2 began with {message}, not MsgInit'
+                if protocol in DONE:
+                    self.follow(protocol, message[0])
                 self.requests[protocol, message[0]] += 1
             self.upstream().sock.sendall(sdu)
+
+    def follow(self, protocol, tag):
+        """The state of the target's hot protocols as the stock node sees them: MsgDone only with no
+        reply due, and a new session after it."""
+        label = NAMES[protocol]
+        if protocol in self.ended:
+            assert tag == FIRST.get(protocol, tag), f'{self.name}: {label} message {tag} after MsgDone'
+            self.ended.discard(protocol)
+        if tag == DONE[protocol]:
+            assert self.blocking if protocol == TX_SUBMISSION else not self.due_replies[protocol], \
+                f'{self.name}: the target ended {label} with {self.due_replies[protocol]} replies due'
+            self.ended.add(protocol)
+        elif protocol != TX_SUBMISSION:
+            self.due_replies[protocol] += 1
+        elif tag in (1, 3):
+            self.blocking = False
 
     def from_stock(self):
         for mode, protocol, sdu in self.stock.read():
             assert mode == 1, f'the stock node sent mode {mode} of protocol {protocol}'
-            if protocol == CHAIN_SYNC:
-                self.chain_sync_reply(sdu)
-                continue
-            messages = self.stock.messages(mode, protocol, sdu)
-            if protocol == KEEP_ALIVE:
-                self.pongs += sum(message[0] == 1 for message in messages)
-            elif protocol == BLOCK_FETCH:
-                self.blocks += sum(message[0] == 4 for message in messages)
-                if self.hold_blocks_after is not None and self.blocks >= self.hold_blocks_after:
-                    continue  # the lab peer resets this connection
-            self.pass_on(protocol, sdu)
+            if self.held is not None and protocol in (CHAIN_SYNC, BLOCK_FETCH):
+                self.held.append((protocol, sdu))
+            else:
+                self.deliver(protocol, sdu)
+
+    def deliver(self, protocol, sdu):
+        """Pass a stock reply on, but not the blocks past the reset point."""
+        if protocol == CHAIN_SYNC:
+            self.chain_sync_reply(sdu)
+            return
+        messages = self.stock.messages(1, protocol, sdu)
+        if protocol == KEEP_ALIVE:
+            self.pongs += sum(message[0] == 1 for message in messages)
+        elif protocol == BLOCK_FETCH:
+            self.blocks += sum(message[0] == 4 for message in messages)
+            if self.hold_blocks_after is not None and self.blocks >= self.hold_blocks_after:
+                return  # the lab peer resets this connection
+        self.pass_on(protocol, sdu)
+
+    def release(self):
+        held, self.held = self.held, None
+        for protocol, sdu in held:
+            self.deliver(protocol, sdu)
 
     def chain_sync_reply(self, sdu):
         """Pass on the stock ChainSync replies. A stock target reads the real time and
@@ -196,6 +238,11 @@ class Connection:
             self.pass_on(CHAIN_SYNC, sdu)
 
     def pass_on(self, protocol, sdu):
+        for message in self.passed.messages(1, protocol, sdu):
+            if protocol == CHAIN_SYNC and message[0] != 1 or protocol == BLOCK_FETCH and message[0] in (3, 5):
+                self.due_replies[protocol] -= 1  # MsgAwaitReply does not answer a request
+            elif protocol == TX_SUBMISSION and message[0] == 0:
+                self.blocking = message[1]
         self.lab.note(self.name, 'stock', 1, protocol, sdu)
         self.target.sock.sendall(sdu)
 
@@ -324,12 +371,14 @@ def at_genesis(point):
 
 def configure(work, stock):
     """The reference configuration without peer sharing, which would make Genesis require ledger
-    peers (tests/relay.py). A stock target also logs its connection manager."""
+    peers (tests/relay.py), and without hot peers beyond the local roots, so that a demoted root
+    stays warm. A stock target also logs its connection manager."""
     source = Path(os.environ['REFERENCE_CONFIG'])
     shutil.copytree(source.parent, work / 'config')
     path = work / 'config' / source.name
     settings = json.loads(path.read_bytes())
-    settings['Configuration'].setdefault('Network', {})['PeerSharing'] = False
+    settings['Configuration'].setdefault('Network', {}).update(
+        PeerSharing=False, DeadlineTargetNumberOfActivePeers=0, SyncTargetNumberOfActivePeers=0)
     if stock:
         settings['Configuration']['HermodTracing']['TraceOptions']['Net.ConnectionManager.Remote'] = \
             {'severity': 'Debug'}
@@ -337,16 +386,20 @@ def configure(work, stock):
     return path
 
 
+def local_root(topology, network, behind_firewall, hot=1):
+    """Write the topology with the one local root at ROOT_PORT."""
+    settings = relay.topology(network, ROOT_PORT)
+    settings['localRoots'][0].update(behindFirewall=behind_firewall, hotValency=hot)
+    topology.write_text(json.dumps(settings))
+
+
 @contextlib.contextmanager
 def running(args, work, label, config, network, behind_firewall, env):
     """(process, node socket) of the target in a folder of its own, with the local root."""
     folder = work / label
     folder.mkdir()
-    settings = relay.topology(network, ROOT_PORT)
-    if behind_firewall:
-        settings['localRoots'][0]['behindFirewall'] = True
     topology, sock = folder / 'topology.json', folder / 'node.socket'
-    topology.write_text(json.dumps(settings))
+    local_root(topology, network, behind_firewall)
     paths = ['--topology', topology, '--socket-path', sock, '--port', str(relay.RELAY_PORT)]
     if args.mode == 'serve':
         command = [args.binary, 'serve', '--cardano-config', config, '--bind-addr', '127.0.0.1', '--data-dir',
@@ -381,9 +434,47 @@ def refused_peers(lab, args, process, sock, info, target):
     return other
 
 
-def sync_over_root(lab, args, process, sock, info, chain, target):
+def demote_and_promote(lab, args, process, info, chain, root, topology, target):
+    """The root's hot valency goes to 0 in mid-sync while stock replies wait here: the target ends
+    its hot protocols only with their replies, keeps the connection and serves the root on it. With
+    hot valency 1 again, it starts them anew on the same connection."""
+    name = info['profile']
+    root.held = []
+    lab.pump(lambda: root.due_replies[BLOCK_FETCH], 'BlockFetch range of the target without its reply', process)
+    local_root(topology, name, True, hot=0)
+    process.send_signal(signal.SIGHUP)
+    lab.quiet(HOLD, process)
+    due = dict(root.due_replies)
+    assert due.get(BLOCK_FETCH) and BLOCK_FETCH not in root.ended
+    root.fetch(chain[:SAMPLE], process)
+    intersects, inits = root.requests[CHAIN_SYNC, 4], root.requests[TX_SUBMISSION, 6]
+    root.release()
+    started = time.monotonic()
+    lab.pump(lambda: root.ended == set(DONE), 'MsgDone of ChainSync, BlockFetch and TxSubmission2', process)
+    drained = time.monotonic() - started
+
+    hot = lambda: [root.requests[key] for key in sorted(root.requests) if key[0] in DONE]
+    before, pings = hot(), root.requests[KEEP_ALIVE, 0]
+    lab.quiet(args.quiet, process)
+    # serve reads no Genesis sync target from the node configuration: its global one (5) makes the
+    # demoted root hot again at once.
+    assert args.mode == 'serve' or hot() == before, f'{target} started a hot protocol of a demoted root again'
+    assert root.requests[KEEP_ALIVE, 0] > pings, f'{target} stopped KeepAlive to a warm root'
+    root.fetch(chain[ADOPT - SAMPLE:ADOPT], process)
+    print(f'{name}: {target} demoted the root with {due.get(BLOCK_FETCH, 0)} BlockFetch ranges and '
+          f'{due.get(CHAIN_SYNC, 0)} ChainSync requests due, ended its hot protocols {drained:.2f} s after their '
+          f'replies came, kept the connection with KeepAlive and served BlockFetch on it', flush=True)
+
+    local_root(topology, name, True)
+    process.send_signal(signal.SIGHUP)
+    lab.pump(lambda: root.requests[CHAIN_SYNC, 4] > intersects and root.requests[TX_SUBMISSION, 6] > inits,
+             'new ChainSync and TxSubmission2 sessions on the same connection', process)
+    print(f'{name}: {target} started ChainSync and TxSubmission2 anew on the same connection', flush=True)
+
+
+def sync_over_root(lab, args, process, sock, info, chain, topology, target):
     """The target uses the duplex connection of the root and syncs over it, loses it in mid-sync,
-    and resumes over the next one to the stock tip."""
+    resumes over the next one, demotes and promotes the root on it and reaches the stock tip."""
     name, magic, tip = info['profile'], info['magic'], info['tip']
     wanted = [tip['slot'], bytes.fromhex(tip['hash'])]
     adopted = chain[ADOPT][0][0]
@@ -415,6 +506,7 @@ def sync_over_root(lab, args, process, sock, info, chain, target):
     lab.pump(root.active, 'KeepAlive, ChainSync, BlockFetch and TxSubmission2 on the new connection of the root',
              process)
     latency = time.monotonic() - started
+    demote_and_promote(lab, args, process, info, chain, root, topology, target)
     lab.pump(polled(lambda: local_point(sock, magic) == wanted), f'stock tip, block {tip["block"]}', process)
     root.fetch(chain[-SAMPLE:], process)
     found = root.intersections[0] if root.intersections else None
@@ -451,7 +543,7 @@ def exercise(args, work):
         with running(args, work, 'firewalled', config, name, True, env) as (process, sock):
             lab.pump(polled(lambda: at_genesis(local_point(sock, magic))), 'node socket at genesis', process)
             other = refused_peers(lab, args, process, sock, info, target)
-            sync_over_root(lab, args, process, sock, info, chain, target)
+            sync_over_root(lab, args, process, sock, info, chain, work / 'firewalled' / 'topology.json', target)
             relay.check_blocks(info, relay.RELAY_PORT)
             relay.compare_local(sock, info, 23)
             lab.quiet(5, process)

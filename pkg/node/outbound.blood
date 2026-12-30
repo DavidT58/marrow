@@ -4,6 +4,7 @@ priv struct Active {
     id: u64
     inventory: poolwire.Outbound
     score: u64 = 0
+    drain: Option<pipeline.Drain> = .None
 }
 
 priv fn forget(mut n: Node, id: u64) {
@@ -33,6 +34,18 @@ priv fn connect(mut n: Node, mut dns: resolver.Resolver, mut links: uplink.Uplin
                     n.active.push(Active { id, inventory })
                 } else { drop(mut n, mut links, mut h, id) }
             },
+            .Quiesce { id } => {
+                let .Some(i) = n.active.find_index({ peer => peer.id == id }) else {
+                    drop(mut n, mut links, mut h, id)
+                    continue
+                }
+                let .Some(drain) = n.sync.retire(id) else {
+                    drop(mut n, mut links, mut h, id)
+                    continue
+                }
+                n.active[i].drain = .Some(move drain)
+                n.active[i].inventory.retire()
+            },
             .Stopped { id } => {
                 if n.active.find_index({ peer => peer.id == id }) is .Some(i) && discovery.admits(links, h, id) {
                     n.output.clear()
@@ -50,7 +63,20 @@ priv fn connect(mut n: Node, mut dns: resolver.Resolver, mut links: uplink.Uplin
 }
 
 priv fn receive(mut n: Node, now: density.Now, id: u64, number: u16, bytes: [u8], mut reply: std.bytes.Bytes)
-    -> bool needs { headers.Native } fails { syncer.Error, headers.NativeFault } {
+    -> bool needs { headers.Native, std.sys.Stdio } fails { syncer.Error, headers.NativeFault } {
+    if id & discovery.INCOMING != 0 && (number == uplink.CHAIN_SYNC || number == uplink.BLOCK_FETCH) &&
+        n.active.find_index({ peer => peer.id == id }) is .Some(i) && n.active[i].drain.take() is .Some(drain) {
+        let stream: pipeline.Stream = if number == uplink.CHAIN_SYNC { .ChainSync } else { .BlockFetch }
+        drain.receive(stream, bytes) catch {
+            headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+            error => {
+                report(n.log, .Warn, "peer $id, retiring protocol $number: $error")
+                return false
+            },
+        }
+        n.active[i].drain = .Some(move drain)
+        return true
+    }
     if number == uplink.CHAIN_SYNC { return n.sync.sync(id, now, n.ledger, n.history, bytes)? }
     if number == uplink.BLOCK_FETCH { return n.sync.fetch(id, now.mono_ms, bytes)? }
     if number == uplink.PEER_SHARING { return n.network.received(now.mono_ms, id, bytes) }
@@ -119,7 +145,14 @@ priv fn send(mut n: Node, mut links: uplink.Uplink, mut h: hub.Hub, i: u64, now:
     for stream in [pipeline.Stream.BlockFetch, .ChainSync] {
         if !discovery.admits(links, h, id) { break }
         n.output.clear()
-        let .Ok(has) = try n.sync.requests(id, now, stream, mut n.output) else { return false }
+        let has = if n.active[i].drain.take() is .Some(drain) {
+            let wrote = drain.finish(stream, mut n.output)
+            n.active[i].drain = .Some(move drain)
+            wrote
+        } else {
+            let .Ok(wrote) = try n.sync.requests(id, now, stream, mut n.output) else { return false }
+            wrote
+        }
         if !has { continue }
         let number = if stream == .BlockFetch { uplink.BLOCK_FETCH } else { uplink.CHAIN_SYNC }
         if !discovery.send(mut links, mut h, id, number, n.output.view_of())? { return false }
@@ -132,6 +165,11 @@ priv fn dispatch(mut n: Node, mut links: uplink.Uplink, mut h: hub.Hub, now: u64
     let i: u64 = 0
     while i < n.active.len() {
         let id = n.active[i].id
-        if send(mut n, mut links, mut h, i, now)? { i += 1 } else { drop(mut n, mut links, mut h, id) }
+        if !send(mut n, mut links, mut h, i, now)? {
+            drop(mut n, mut links, mut h, id)
+        } else if n.active[i].drain is .Some(drain) && drain.done() && n.active[i].inventory.is_done() {
+            let _ = n.active.swap_remove(i) catch { std.NotFound {} => assert false }
+            n.network.quiesced(now, id)
+        } else { i += 1 }
     }
 }

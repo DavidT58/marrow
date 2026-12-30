@@ -150,6 +150,13 @@ priv fn Remote.send(mut p: Remote, conn: u64, protocol: u16, payload: [u8]) need
     let _ = p.reactor.send(conn, bytes.view_of())?
 }
 
+/// Sends `payload` on a connection that the peer dialed, as the initiator of its own mini-protocol.
+priv fn Remote.request(mut p: Remote, conn: u64, protocol: u16, payload: [u8]) needs { std.sys.Poll } fails { std.sys.IoError, cbor.Error } {
+    let bytes = std.bytes.Bytes.new()
+    wire.frame(mut bytes, 0, protocol, false, payload)?
+    assert p.reactor.send(conn, bytes.view_of())?
+}
+
 /// A name server that answers every A question with 127.0.0.1 and every other one with nothing.
 priv linear struct Names {
     socket: std.os.Fd,
@@ -236,7 +243,7 @@ priv fn hub_turn(mut r: Run, mut h: hub.Hub)
     needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError }
 {
     let now = r.now()
-    h.turn(.Some(1_000_000)) { notice, mut _reply => incoming(mut r, now, notice) }?
+    h.turn(.Some(1_000_000)) { notice, mut reply => incoming(mut r, now, notice, mut reply) }?
 }
 
 priv fn deliver(mut m: Manager, mut replies: u64, now: u64, notice: uplink.Notice) -> ingress.Verdict {
@@ -253,8 +260,9 @@ priv fn deliver(mut m: Manager, mut replies: u64, now: u64, notice: uplink.Notic
     .Continue
 }
 
-/// A notice of the hub, as the node gives it to the manager. The scripted peer starts no protocol.
-priv fn incoming(mut r: Run, now: u64, notice: hub.Notice) -> ingress.Verdict {
+/// A notice of the hub, as the node gives it to the manager. The scripted peer's own client only
+/// pings, and each ping gets its response at once, as the node's responder gives it.
+priv fn incoming(mut r: Run, now: u64, notice: hub.Notice, mut reply: std.bytes.Bytes) -> ingress.Verdict {
     match notice {
         .Accepted(_) => {},
         .Opened(session) => {
@@ -264,7 +272,13 @@ priv fn incoming(mut r: Run, now: u64, notice: hub.Notice) -> ingress.Verdict {
             r.opened += 1
         },
         .Message { session, protocol, ours, bytes } => {
-            if !ours { return .Reject }
+            if !ours {
+                let .Ok(.Ping { cookie }) = try exchange.KeepAlive.Request.decode(bytes) else { return .Reject }
+                let e = cbor.Encoder.new()
+                exchange.KeepAlive.Reply.Response { cookie }.put(mut e)
+                reply.push_bytes(e.view_of())
+                return if protocol == uplink.KEEP_ALIVE { .Continue } else { .Reject }
+            }
             let id = session.conn.id | INCOMING
             if protocol == uplink.KEEP_ALIVE {
                 if !r.m.pong(now, id, bytes) {
@@ -674,7 +688,17 @@ priv fn local_roots(groups: str) -> str {
 priv const FIREWALLED: str = r#", "behindFirewall": true"#
 priv const INITIATOR_ONLY: str = r#", "diffusionMode": "InitiatorOnly""#
 
-test "a firewalled root is served by its incoming connection, pinged and asked there, then closed" {
+/// The hot protocols that the node ran on `conn` end first, then PeerSharing and KeepAlive of this
+/// side; the peer's own client goes on.
+priv fn served(peer: Remote, conn: u64, cookie: u8) -> bool {
+    peer.inbox.any({ m => m.0 == conn && m.1 == uplink.KEEP_ALIVE && m.2.view_of().eq([0x82, 0x01, cookie]) })
+}
+
+priv fn ended(peer: Remote) -> bool {
+    peer.inbox.any({ m => m.2.view_of().eq(b"\x81\x02") })
+}
+
+test "a firewalled root is served by its incoming connection, which stays for the peer without the root" {
     provide { std.sys.Host, std.os.Libc } {
         let peer = Remote.open(0)?
         defer Remote.close(move peer)
@@ -688,7 +712,8 @@ test "a firewalled root is served by its incoming connection, pinged and asked t
         let caught = trap(port)?
         defer std.sys.Net.close_quiet(move caught)
         // No target keeps a peer that is no root.
-        let r = run(local_roots(group(point(port), 1, 1, FIREWALLED)), 0)?
+        let firewalled = local_roots(group(point(port), 1, 1, FIREWALLED))
+        let r = run(firewalled, 0)?
 
         let id = active_id(until(mut r, mut dns, mut links, mut peer, mut names, 0, { e => is_active(e) })?)
         let address = std.sys.SocketAddr.localhost(port)
@@ -712,21 +737,53 @@ test "a firewalled root is served by its incoming connection, pinged and asked t
         steps(mut r, mut dns, mut links, mut peer, mut names, 100)?
         assert peer.inbox.any({ m => m.1 == uplink.TX_SUBMISSION && m.2.view_of().eq(b"\x81\x06") })
 
-        // Without its root the connection ends in order: MsgDone of PeerSharing and KeepAlive.
+        // Without its root: nothing ends on this side before the node ended its hot protocols.
         r.m.reconfigure(r.now(), parsed(NO_ROOTS)?)?
         let mark = r.log.len()
-        assert until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => e == .Stopped { id } })? is .Some(_)
-        steps(mut r, mut dns, mut links, mut peer, mut names, 300)?
-        assert peer.gone.contains(conn) && r.m.promoted_inbound() == 0 && r.m.counts().established == 0
+        assert until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => e == .Quiesce { id } })? is .Some(_)
+        steps(mut r, mut dns, mut links, mut peer, mut names, 100)?
+        assert r.m.status(id) is .Some(s) && s.warmth == .Warm
+        assert !ended(peer)
+        r.m.quiesced(r.now(), id)
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
         for protocol in [uplink.PEER_SHARING, uplink.KEEP_ALIVE] {
             assert peer.inbox.any({ m => m.1 == protocol && m.2.view_of().eq(b"\x81\x02") })
         }
+        assert r.m.status(id) is .None && r.m.promoted_inbound() == 0 && r.m.counts().established == 0
         assert r.log.count({ e => status_of(e) is .Some(s) && s.peer == id && s.warmth == .Cold }) == 1
-        assert links.up.stats().conns == 0
+        // The connection stays, and the peer's own client gets its replies.
+        peer.request(conn, uplink.KEEP_ALIVE, b"\x82\x00\x07")?
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        assert served(peer, conn, 7) && peer.gone.is_empty() && links.up.stats().conns == 0
+
+        // The root is back: the same connection serves it again, with fresh sessions.
+        r.m.reconfigure(r.now(), parsed(firewalled)?)?
+        let back = r.log.len()
+        assert active_id(until(mut r, mut dns, mut links, mut peer, mut names, back, { e => is_active(e) })?) == id
+        let pongs = r.pongs
+        steps(mut r, mut dns, mut links, mut peer, mut names, 100)?
+        assert r.pongs == pongs + 1 && r.refused_pongs == 0 && links.up.stats().conns == 0
+
+        // Given up again, it closes once the peer does not use it for 97 s.
+        r.m.reconfigure(r.now(), parsed(NO_ROOTS)?)?
+        let last = r.log.len()
+        assert until(mut r, mut dns, mut links, mut peer, mut names, last, { e => e == .Quiesce { id } })? is .Some(_)
+        r.m.quiesced(r.now(), id)
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        assert r.m.status(id) is .None
+        r.ahead += 96_000
+        peer.request(conn, uplink.KEEP_ALIVE, b"\x82\x00\x09")?
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        r.ahead += 96_000
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        assert served(peer, conn, 9) && peer.gone.is_empty()
+        r.ahead += 2_000
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        assert peer.gone.contains(conn) && r.m.counts().established == 0 && links.up.stats().conns == 0
     }
 }
 
-test "a demoted firewalled root is not dialed and comes back over its next incoming connection" {
+test "a demoted firewalled root stays on its connection and turns hot on it only after the drain" {
     provide { std.sys.Host, std.os.Libc } {
         let peer = Remote.open(0)?
         defer Remote.close(move peer)
@@ -743,7 +800,9 @@ test "a demoted firewalled root is not dialed and comes back over its next incom
         let caught_too = trap(second_port)?
         defer std.sys.Net.close_quiet(move caught_too)
         let both = "${point(first_port)}, ${point(second_port)}"
-        let r = run(local_roots(group(both, 2, 2, FIREWALLED)))?
+        let two = local_roots(group(both, 2, 2, FIREWALLED))
+        let one = local_roots(group(both, 2, 1, FIREWALLED))
+        let r = run(two)?
         let limit = millis() + 5_000
         while r.log.count(is_active) < 2 {
             assert millis() < limit
@@ -751,17 +810,33 @@ test "a demoted firewalled root is not dialed and comes back over its next incom
         }
         assert r.m.promoted_inbound() == 2 && r.m.counts().active == 2
 
-        r.m.reconfigure(r.now(), parsed(local_roots(group(both, 2, 1, FIREWALLED)))?)?
+        r.m.reconfigure(r.now(), parsed(one)?)?
         let mark = r.log.len()
-        assert until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => e is .Stopped { .. } })? is .Some(_)
-        steps(mut r, mut dns, mut links, mut peer, mut names, 300)?
-        assert peer.gone.len() == 1 && r.m.promoted_inbound() == 1
-        // Past its backoff there is still nothing to dial.
+        let demoted = quiesce_id(until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => e is .Quiesce { .. } })?)
+        // Wanted hot again while its requests drain: not before they ended.
+        r.m.reconfigure(r.now(), parsed(two)?)?
+        let pongs = r.pongs
         r.ahead += 10_000
         steps(mut r, mut dns, mut links, mut peer, mut names, 300)?
-        assert r.m.counts().established == 1 && links.up.stats().conns == 0
+        for e in r.log[mark..] { assert !is_active(e) && !(e is .Stopped { .. }) }
+        assert r.pongs == pongs + 2 && peer.gone.is_empty() && r.m.promoted_inbound() == 2
+        r.m.quiesced(r.now(), demoted)
+        let again = r.log.len()
+        assert active_id(until(mut r, mut dns, mut links, mut peer, mut names, again, { e => is_active(e) })?) == demoted
 
+        // Not drained within the reference's 300 s, the connection drops; the root is not dialed
+        // and comes back over its next one.
+        r.m.reconfigure(r.now(), parsed(one)?)?
+        let last = r.log.len()
+        let _ = quiesce_id(until(mut r, mut dns, mut links, mut peer, mut names, last, { e => e is .Quiesce { .. } })?)
+        r.ahead += 299_000
+        steps(mut r, mut dns, mut links, mut peer, mut names, 300)?
+        assert peer.gone.is_empty()
+        r.ahead += 2_000
+        steps(mut r, mut dns, mut links, mut peer, mut names, 300)?
+        assert peer.gone.len() == 1 && r.m.promoted_inbound() == 1 && links.up.stats().conns == 0
         let port = if peer.gone.contains(first) { first_port } else { assert peer.gone.contains(second); second_port }
+        r.ahead += 30_000
         let back = r.log.len()
         let _ = peer.dial(links.address(1), port)?
         let warm = until(mut r, mut dns, mut links, mut peer, mut names, back, { e =>
@@ -771,6 +846,11 @@ test "a demoted firewalled root is not dialed and comes back over its next incom
         assert r.m.promoted_inbound() == 2 && r.m.counts().established == 2 && r.m.counts().active == 1
         assert links.up.stats().conns == 0
     }
+}
+
+priv fn quiesce_id(e: Option<Event>) -> u64 {
+    let .Some(.Quiesce { id }) = e else { assert false }
+    id
 }
 
 test "no incoming connection is used without an exact duplex match and the governor's approval" {
@@ -807,7 +887,7 @@ test "no incoming connection is used without an exact duplex match and the gover
     }
 }
 
-test "a warm incoming link that its root no longer covers is replaced by a dial, counted once" {
+test "a warm incoming link that its root no longer covers stays on its connection, counted once" {
     provide { std.sys.Host, std.os.Libc } {
         let peer = Remote.open(0)?
         defer Remote.close(move peer)
@@ -817,7 +897,7 @@ test "a warm incoming link that its root no longer covers is replaced by a dial,
         defer close_resolver(move dns)
         let links = open_links(true)?
         defer close_links(move links)
-        let (conn, port) = peer.dial(links.address(0))?
+        let (_, port) = peer.dial(links.address(0))?
         let r = run(local_roots(group(point(port), 1, 1)))?
         // The hub has the session before the manager first decides.
         let opening = millis() + 5_000
@@ -831,24 +911,49 @@ test "a warm incoming link that its root no longer covers is replaced by a dial,
 
         r.m.reconfigure(r.now(), parsed(NO_ROOTS)?)?
         let mark = r.log.len()
-        assert until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => e == .Stopped { id } })? is .Some(_)
-        // The poll that closes it, then the hub and the peer until it is gone: the peer listens on
-        // that port before the manager dials it again.
-        for event in r.m.poll(mut dns, mut links.up, mut links.down, r.now())? { r.log.push(event) }
-        let limit = millis() + 5_000
-        while !peer.gone.contains(conn) {
-            assert millis() < limit
-            hub_turn(mut r, mut links.down)?
-            peer.turn()?
-        }
-        assert r.m.promoted_inbound() == 0
-        peer.ports.push(peer.reactor.listen_tcp(std.sys.SocketAddr.localhost(port))?)
-        let warm = until(mut r, mut dns, mut links, mut peer, mut names, mark, { e =>
-            status_of(e) is .Some(s) && s.warmth == .Warm && s.peer != id
-        })?
-        assert warm is .Some(e) && status_of(e) is .Some(s) && s.peer & INCOMING == 0
-        assert r.m.promoted_inbound() == 0 && r.m.counts().established == 1 && links.up.stats().conns == 1
-        assert r.log.count({ e => status_of(e) is .Some(s) && s.peer == id && s.warmth == .Cold }) == 1
+        assert until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => e == .Quiesce { id } })? is .Some(_)
+        r.m.quiesced(r.now(), id)
+        steps(mut r, mut dns, mut links, mut peer, mut names, 300)?
+        assert r.m.status(id) is .Some(s) && s.warmth == .Warm && !s.trustable_local_root
+        assert peer.gone.is_empty() && !ended(peer) && links.up.stats().conns == 0
+        assert r.m.promoted_inbound() == 1 && r.m.counts().established == 1
+        assert r.log.count({ e => status_of(e) is .Some(s) && s.peer == id && s.warmth == .Cold }) == 0
+    }
+}
+
+test "a cold demotion lets the due KeepAlive response arrive before the MsgDone" {
+    provide { std.sys.Host, std.os.Libc } {
+        let peer = Remote.open(0)?
+        defer Remote.close(move peer)
+        let names = Names.open()?
+        defer Names.close(move names)
+        let dns = open_resolver(names.address)?
+        defer close_resolver(move dns)
+        let links = open_links(true)?
+        defer close_links(move links)
+        let (conn, port) = peer.dial(links.address(0))?
+        let caught = trap(port)?
+        defer std.sys.Net.close_quiet(move caught)
+        let r = run(local_roots(group(point(port), 1, 1, FIREWALLED)), 0)?
+        let id = active_id(until(mut r, mut dns, mut links, mut peer, mut names, 0, { e => is_active(e) })?)
+        steps(mut r, mut dns, mut links, mut peer, mut names, 100)?
+        assert r.pongs == 1
+        // The next ping, cookie 1, gets no response yet.
+        peer.mute = true
+        r.ahead += 10_000
+        steps(mut r, mut dns, mut links, mut peer, mut names, 100)?
+        assert peer.inbox.any({ m => m.2.view_of().eq(b"\x82\x00\x01") })
+        r.m.reconfigure(r.now(), parsed(NO_ROOTS)?)?
+        let mark = r.log.len()
+        assert until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => e == .Quiesce { id } })? is .Some(_)
+        r.m.quiesced(r.now(), id)
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        assert r.m.status(id) is .Some(s) && s.warmth == .Cold
+        assert !ended(peer) && r.m.promoted_inbound() == 1
+        peer.send(conn, uplink.KEEP_ALIVE, b"\x82\x01\x01")?
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        assert r.pongs == 2 && r.refused_pongs == 0 && ended(peer)
+        assert r.m.status(id) is .None && r.m.promoted_inbound() == 0 && peer.gone.is_empty()
     }
 }
 

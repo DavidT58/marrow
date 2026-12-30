@@ -1,0 +1,327 @@
+// The rows of the epoch and pool history, in tables 75 to 99 of the history store. Numbers are
+// big-endian and a place is a `bfrows.Location`: store height, transaction and certificate.
+//
+// 75 epoch                  the sums of the epoch
+// 76 pool                   blocks, first registration, retirement, registration certificate
+// 77 pool, height           a block of the pool
+// 78 pool, epoch            stake, delegators, rewards, cost and margin in the epoch
+// 79 pool, epoch            how many blocks the pool made in the epoch
+// 80 pool, place            a certificate: [kind, epoch, transaction id]; `bftx` reads these
+// 81 epoch, credential      [pool, active stake]
+// 82 pool, epoch            its active stakers: (credential, stake) after each other
+// 83 credential             [pool, place of its delegation]
+// 84 pool, place            the credential of a current delegator
+// 85 place of first         pool
+// 86 retiring epoch, place  pool
+// 87                        the epoch of the last block
+namespace bfepochs
+
+priv const EPOCHS: u8 = 75
+priv const POOLS: u8 = 76
+priv const POOL_BLOCKS: u8 = 77
+priv const POOL_HISTORY: u8 = 78
+priv const POOL_COUNTS: u8 = 79
+priv const POOL_CERTS: u8 = 80
+priv const STAKES: u8 = 81
+priv const POOL_STAKES: u8 = 82
+priv const DELEGATIONS: u8 = 83
+priv const DELEGATORS: u8 = 84
+priv const REGISTERED: u8 = 85
+priv const RETIREMENTS: u8 = 86
+priv const TIP: u8 = 87
+
+/// The kinds of a certificate row.
+priv const CERT_RETIREMENT: u8 = 0
+priv const CERT_REGISTRATION: u8 = 1
+
+/// Rows that one scan of the store reads.
+priv const SCAN: u64 = 512
+priv const EPOCH_BYTES: u64 = 120
+priv const POOL_EPOCH_BYTES: u64 = 48
+/// The bytes of a pool record before its certificate.
+priv const POOL_BYTES: u64 = 50
+/// A staker in a `POOL_STAKES` row: its credential and stake.
+priv const MEMBER_BYTES: u64 = 37
+priv const DELEGATION_BYTES: u64 = 44
+priv const CERT_BYTES: u64 = 41
+priv const UNIT: u64 = 1_000_000_000_000_000_000
+
+/// A lovelace sum that can pass 64 bits: `high * 10^18 + low`, `low` below 10^18.
+@derive(Copy)
+struct Sum {
+    high: u64
+    low: u64
+}
+
+fn Sum.add(mut s: Sum, amount: u64) {
+    s.low += amount % UNIT
+    s.high += amount / UNIT
+    if s.low >= UNIT {
+        s.low -= UNIT
+        s.high += 1
+    }
+}
+
+fn Sum.text(s: Sum) -> str {
+    if s.high == 0 { return "${s.low}" }
+    let low = "${s.low}"
+    "${s.high}${std.text.repeat("0", 18 - low.len())}$low"
+}
+
+priv struct Epoch {
+    first_height: u64
+    last_height: u64
+    first_slot: u64
+    last_slot: u64
+    /// The epoch of the block before the first one.
+    previous: u64
+    blocks: u64
+    transactions: u64
+    output: Sum
+    fees: u64
+    /// The active stake, `.None` without a stake snapshot.
+    stake: Option<u64>
+    n_opt: u64
+    /// The maximum supply less the reserves at the start of the epoch.
+    circulation: u64
+    /// Whether the rewards of the epoch before are in the pool histories.
+    rewarded: bool
+}
+
+struct Pool {
+    blocks: u64
+    /// The place of the first registration, which orders the pool list.
+    first: bfrows.Location
+    retirement: Option<Retirement>
+    /// The block kind of `certificate`.
+    kind: u8
+    /// The latest registration certificate.
+    certificate: Vec<u8>
+}
+
+@derive(Copy)
+priv struct Retirement {
+    epoch: u64
+    at: bfrows.Location
+}
+
+/// Whether the ledger has removed the pool by the start of `epoch`.
+fn Pool.retired(p: Pool, epoch: u64) -> bool {
+    if p.retirement is .Some(r) { r.epoch <= epoch } else { false }
+}
+
+@derive(Copy)
+priv struct PoolEpoch {
+    stake: u64
+    delegators: u64
+    rewards: u64
+    /// The cost and margin of the pool when it earned the rewards.
+    cost: u64
+    margin: certificates.Ratio
+}
+
+priv fn epoch_value(e: Epoch) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(EPOCH_BYTES)
+    for n in [
+        e.first_height, e.last_height, e.first_slot, e.last_slot, e.previous, e.blocks, e.transactions,
+        e.output.high, e.output.low, e.fees, if e.stake is .Some(_) { 1 } else { 0 }, e.stake ?? 0, e.n_opt,
+        e.circulation, if e.rewarded { 1 } else { 0 },
+    ] {
+        out.push_u64_be(n)
+    }
+    out.into_vec()
+}
+
+priv fn read_epoch(data: [u8]) -> Epoch fails { apitypes.Error } {
+    if data.len() != EPOCH_BYTES { fail corrupt("epoch") }
+    Epoch {
+        first_height: word(data, 0),
+        last_height: word(data, 1),
+        first_slot: word(data, 2),
+        last_slot: word(data, 3),
+        previous: word(data, 4),
+        blocks: word(data, 5),
+        transactions: word(data, 6),
+        output: Sum { high: word(data, 7), low: word(data, 8) },
+        fees: word(data, 9),
+        stake: if word(data, 10) == 1 { .Some(word(data, 11)) } else { .None },
+        n_opt: word(data, 12),
+        circulation: word(data, 13),
+        rewarded: word(data, 14) == 1,
+    }
+}
+
+priv fn pool_value(p: Pool) -> Vec<u8> {
+    let (retiring, epoch, at): (u8, u64, bfrows.Location) = match p.retirement {
+        .Some(r) => (1, r.epoch, r.at),
+        .None => (0, 0, bfrows.Location { height: 0, tx: 0, index: 0 }),
+    }
+    let out = std.bytes.Bytes.with_capacity(POOL_BYTES + p.certificate.len())
+    out.push_u64_be(p.blocks)
+    out.push_bytes(bfrows.location(p.first.height, p.first.tx, p.first.index).view_of())
+    out.push_byte(retiring)
+    out.push_u64_be(epoch)
+    out.push_bytes(bfrows.location(at.height, at.tx, at.index).view_of())
+    out.push_byte(p.kind)
+    out.push_bytes(p.certificate.view_of())
+    out.into_vec()
+}
+
+priv fn read_pool(data: [u8]) -> Pool fails { apitypes.Error } {
+    if data.len() <= POOL_BYTES { fail corrupt("pool") }
+    let retirement: Option<Retirement> = if data[24] == 0 {
+        .None
+    } else {
+        .Some(Retirement { epoch: std.bytes.load_u64_be(data, 25), at: bfrows.locate(data[33..49])? })
+    }
+    Pool {
+        blocks: word(data, 0),
+        first: bfrows.locate(data[8..24])?,
+        retirement,
+        kind: data[49],
+        certificate: data[50..].to_vec(),
+    }
+}
+
+priv fn pool_epoch_value(e: PoolEpoch) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(POOL_EPOCH_BYTES)
+    for n in [e.stake, e.delegators, e.rewards, e.cost, e.margin.numerator, e.margin.denominator] {
+        out.push_u64_be(n)
+    }
+    out.into_vec()
+}
+
+priv fn read_pool_epoch(data: [u8]) -> PoolEpoch fails { apitypes.Error } {
+    if data.len() != POOL_EPOCH_BYTES { fail corrupt("pool epoch") }
+    let margin = certificates.Ratio { numerator: word(data, 4), denominator: word(data, 5) }
+    if margin.denominator == 0 || margin.numerator > margin.denominator { fail corrupt("pool epoch") }
+    PoolEpoch { stake: word(data, 0), delegators: word(data, 1), rewards: word(data, 2), cost: word(data, 3), margin }
+}
+
+/// The operator's part of the rewards as Blockfrost gives it: all of them below the fixed cost,
+/// else the cost and the margin of the rest.
+priv fn operator_fees(e: PoolEpoch) -> u64 fails { apitypes.Error } {
+    if e.rewards < e.cost { return e.rewards }
+    let part = std.u64.mul_wide(e.rewards - e.cost, e.margin.numerator)
+    let (share, _) = std.u64.div_rem_wide(part, e.margin.denominator) catch { _ => fail corrupt("pool margin") }
+    e.cost + share
+}
+
+/// A certificate row: its kind, the epoch from which a registration is active or in which a
+/// retirement takes effect, and the transaction.
+priv fn cert_value(kind: u8, epoch: u64, tx: [u8; 32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(CERT_BYTES)
+    out.push_byte(kind)
+    out.push_u64_be(epoch)
+    out.push_bytes(tx)
+    out.into_vec()
+}
+
+priv fn epoch_key(epoch: u64) -> Vec<u8> { bfrows.key(EPOCHS, bfrows.number(epoch).view_of()) }
+
+priv fn pool_key(id: [u8; 28]) -> Vec<u8> { bfrows.key(POOLS, id) }
+
+priv fn history_key(id: [u8; 28], epoch: u64) -> Vec<u8> { bfrows.item(POOL_HISTORY, id, epoch, 0, 0) }
+
+priv fn count_key(id: [u8; 28], epoch: u64) -> Vec<u8> { bfrows.item(POOL_COUNTS, id, epoch, 0, 0) }
+
+priv fn cert_key(id: [u8; 28], at: bfrows.Location) -> Vec<u8> {
+    bfrows.item(POOL_CERTS, id, at.height, at.tx, at.index)
+}
+
+priv fn stake_key(epoch: u64, credential: address.Credential) -> Vec<u8> {
+    let key = bfrows.key(STAKES, bfrows.number(epoch).view_of())
+    key.push_bytes(credential_bytes(credential))
+    key
+}
+
+priv fn pool_stake_key(id: [u8; 28], epoch: u64) -> Vec<u8> { bfrows.item(POOL_STAKES, id, epoch, 0, 0) }
+
+priv fn delegation_key(credential: address.Credential) -> Vec<u8> {
+    bfrows.key(DELEGATIONS, credential_bytes(credential))
+}
+
+priv fn delegator_key(id: [u8; 28], at: bfrows.Location) -> Vec<u8> {
+    bfrows.item(DELEGATORS, id, at.height, at.tx, at.index)
+}
+
+priv fn registered_key(at: bfrows.Location) -> Vec<u8> { bfrows.item(REGISTERED, [], at.height, at.tx, at.index) }
+
+priv fn retirement_key(r: Retirement) -> Vec<u8> {
+    bfrows.item(RETIREMENTS, bfrows.number(r.epoch).view_of(), r.at.height, r.at.tx, r.at.index)
+}
+
+priv fn tip_key() -> Vec<u8> { bfrows.key(TIP, []) }
+
+/// The epoch of the last block, `.None` before the first one.
+priv fn read_tip(history: store.Store) -> Option<u64> needs { store.Native } fails { apitypes.Error } {
+    let .Some(data) = bfrows.get(history, tip_key().view_of())? else { return .None }
+    .Some(bfrows.uint(data.view_of())?)
+}
+
+/// A script (0) or key (1) credential, as the history and the ledger records write it.
+priv fn credential_bytes(credential: address.Credential) -> [u8; 29] {
+    let (kind, hash) = match credential {
+        .Script(hash) => (0u8, hash),
+        .Key(hash) => (1u8, hash),
+    }
+    let out: [u8; 29] = [0; 29]
+    out[0] = kind
+    for i in 0..28u64 { out[i + 1] = hash[i] }
+    out
+}
+
+priv fn credential_of(data: [u8]) -> address.Credential fails { apitypes.Error } {
+    if data.len() != 29 || data[0] > 1 { fail corrupt("credential") }
+    let hash = hash28(data[1..])?
+    if data[0] == 0 { .Script { hash } } else { .Key { hash } }
+}
+
+priv fn hash28(data: [u8]) -> [u8; 28] fails { apitypes.Error } {
+    if data.len() != 28 { fail corrupt("hash") }
+    let out: [u8; 28] = [0; 28]
+    for i in 0..28u64 { out[i] = data[i] }
+    out
+}
+
+priv fn word(data: [u8], at: u64) -> u64 { std.bytes.load_u64_be(data, 8 * at) }
+
+priv fn add(a: u64, b: u64) -> u64 fails { apitypes.Error } {
+    if a > std.u64.MAX - b { fail internal("a sum passes 64 bits") }
+    a + b
+}
+
+/// Every row whose key starts with `prefix`, in key order. Only for rows that one pool or all
+/// pools have, which are bounded by the number of pools and their certificates.
+priv fn scan_all(history: store.Store, prefix: [u8]) -> Vec<store.Entry>
+    needs { store.Native } fails { apitypes.Error } {
+    let out: Vec<store.Entry> = []
+    let from: Vec<u8> = prefix.to_vec()
+    loop {
+        let rows = scan(history, from.view_of(), prefix.len())?
+        let full = rows.len() == SCAN
+        for row in move rows { out.push(row) }
+        if !full { break }
+        from = after(out[out.len() - 1].key.view_of())
+    }
+    out
+}
+
+/// At most `SCAN` rows from `from` on whose keys keep its first `prefix` bytes.
+priv fn scan(history: store.Store, from: [u8], prefix: u64) -> Vec<store.Entry>
+    needs { store.Native } fails { apitypes.Error } {
+    history.state_scan(from, SCAN, .None, .Prefix(prefix)) catch { e => fail store_failed(e) }
+}
+
+/// The first key after `key` in byte order.
+priv fn after(key: [u8]) -> Vec<u8> {
+    let next = key.to_vec()
+    next.push(0)
+    next
+}
+
+priv fn internal(move reason: str) -> apitypes.Error { apitypes.Error.Internal { reason } }
+
+priv fn corrupt(what: str) -> apitypes.Error { internal("corrupt history $what record") }
+
+priv fn store_failed(e: store.Error) -> apitypes.Error { internal(e.describe()) }

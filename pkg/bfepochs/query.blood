@@ -1,0 +1,266 @@
+// The routes, the epoch answers and the JSON that all answers share.
+namespace bfepochs
+
+priv const MAX_EPOCH: u64 = 2_147_483_647
+
+/// Answers `/epochs…` and `/pools…`, except the protocol parameters, which `bfnetwork` serves,
+/// and the pool votes, which `bfgov` serves. `path` follows `/api/v0`, `network` is the network
+/// ID of the chain and `time` its era history at the pinned tip. `history` must be at that tip.
+pub fn query(
+    history: store.Store, db: store.Store, pin: store.Pin, time: eras.Timeline, network: u8, path: str, _query: str,
+    page: apitypes.Page,
+) -> Option<str> needs { store.Native } fails { apitypes.Error } {
+    let parts = path.split("/")
+    if parts.len() < 2 || !parts[0].is_empty() { return .None }
+    match parts[1] {
+        "epochs" => epochs_route(history, db, pin, time, network, parts[2..], page)?,
+        "pools" => pools_route(history, db, pin, network, parts[2..], page)?,
+        _ => .None,
+    }
+}
+
+priv fn epochs_route(
+    history: store.Store, db: store.Store, pin: store.Pin, time: eras.Timeline, network: u8, rest: [str],
+    page: apitypes.Page,
+) -> Option<str> needs { store.Native } fails { apitypes.Error } {
+    // The parameters of an epoch are not here.
+    if rest.is_empty() || rest.len() > 3 || rest[rest.len() - 1] == "parameters" { return .None }
+    if rest[0] == "latest" {
+        if rest.len() > 1 { return .None }
+        let .Some(current) = read_tip(history)? else { fail .Missing }
+        return .Some(epoch_json(time, current, epoch_row(history, current)?)?)
+    }
+    let action: view str = if rest.len() > 1 { rest[1] } else { "" }
+    let known = match rest.len() {
+        1 => true,
+        2 => action == "next" || action == "previous" || action == "stakes" || action == "blocks",
+        _ => action == "stakes" || action == "blocks",
+    }
+    if !known { return .None }
+    let number = epoch_number(rest[0])?
+    let epoch = epoch_row(history, number)?
+    if rest.len() == 1 { return .Some(epoch_json(time, number, epoch)?) }
+    let pool: Option<[u8; 28]> = .None
+    if rest.len() == 3 {
+        let id = pool_id(rest[2])?
+        if find_pool(history, id)? is .None { fail .Missing }
+        pool = .Some(id)
+    }
+    let body = if action == "next" {
+        // The epochs after `number`, by number.
+        let .Some(current) = read_tip(history)? else { fail .Missing }
+        let after = number + offset(page)
+        epoch_list(history, time, after + 1, std.num.min(after + page.count, current) + 1)?
+    } else if action == "previous" {
+        // The epochs before `number`, the nearest first page, each page in ascending order.
+        let before = number.saturating_sub(offset(page))
+        epoch_list(history, time, before.saturating_sub(page.count), before)?
+    } else if action == "stakes" {
+        epoch_stakes(history, network, number, pool, page)?
+    } else {
+        epoch_blocks(history, db, pin, epoch, pool, page)?
+    }
+    return .Some(body)
+}
+
+priv fn epoch_number(text: str) -> u64 fails { apitypes.Error } {
+    let digits = !text.is_empty()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { digits = false }
+    }
+    let number = std.num.parse_u64(text) ?? std.u64.MAX
+    if !digits || number > MAX_EPOCH { fail .Invalid { reason: "Missing, out of range or malformed epoch_number." } }
+    number
+}
+
+/// The record of an epoch with blocks; `.Missing` for any other.
+priv fn epoch_row(history: store.Store, number: u64) -> Epoch needs { store.Native } fails { apitypes.Error } {
+    let .Some(data) = bfrows.get(history, epoch_key(number).view_of())? else { fail .Missing }
+    read_epoch(data.view_of())?
+}
+
+priv fn epoch_json(time: eras.Timeline, number: u64, epoch: Epoch) -> str fails { apitypes.Error } {
+    let era = time.era_of_epoch(number) catch { _ => fail internal("epoch $number is past the era history") }
+    let first = time.first_slot(number) catch { _ => fail internal("epoch $number is past the era history") }
+    let start = unix_seconds(time, first)?
+    let out = "{"
+    json_uint(mut out, "epoch", number)
+    json_uint(mut out, "start_time", start)
+    json_uint(mut out, "end_time", start + era.params.epoch_length * era.params.slot_length_ms / 1000)
+    json_uint(mut out, "first_block_time", unix_seconds(time, epoch.first_slot)?)
+    json_uint(mut out, "last_block_time", unix_seconds(time, epoch.last_slot)?)
+    json_uint(mut out, "block_count", epoch.blocks)
+    json_uint(mut out, "tx_count", epoch.transactions)
+    json_text(mut out, "output", epoch.output.text())
+    json_amount(mut out, "fees", epoch.fees)
+    if epoch.stake is .Some(stake) {
+        json_amount(mut out, "active_stake", stake)
+    } else {
+        json_raw(mut out, "active_stake", "null")
+    }
+    out.push("}")
+    out
+}
+
+priv fn unix_seconds(time: eras.Timeline, slot: u64) -> u64 fails { apitypes.Error } {
+    let ms = time.time_of(slot) catch { _ => fail internal("slot $slot is past the era history") }
+    ms / 1000
+}
+
+/// The epochs from `first` below `end` that have blocks.
+priv fn epoch_list(history: store.Store, time: eras.Timeline, first: u64, end: u64) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let items: Vec<str> = []
+    for number in std.num.min(first, end)..end {
+        if bfrows.get(history, epoch_key(number).view_of())? is .Some(data) {
+            items.push(epoch_json(time, number, read_epoch(data.view_of())?)?)
+        }
+    }
+    json_list(items)
+}
+
+priv fn epoch_blocks(
+    history: store.Store, db: store.Store, pin: store.Pin, epoch: Epoch, pool: Option<[u8; 28]>,
+    page: apitypes.Page,
+) -> str needs { store.Native } fails { apitypes.Error } {
+    let heights: Vec<u64> = []
+    match pool {
+        // Heights rise with the slot, so the blocks of the epoch are one range of them.
+        .None => {
+            for at in window(epoch.last_height - epoch.first_height + 1, page) { heights.push(epoch.first_height + at) }
+        }
+        .Some(id) => {
+            let made = pool_heights(history, id, epoch.first_height, epoch.last_height)?
+            for at in window(made.len(), page) { heights.push(made[at]) }
+        }
+    }
+    block_hashes(db, pin, heights.view_of())?
+}
+
+/// The heights of the blocks of a pool from `first` to `last`.
+priv fn pool_heights(history: store.Store, id: [u8; 28], first: u64, last: u64) -> Vec<u64>
+    needs { store.Native } fails { apitypes.Error } {
+    let prefix = bfrows.key(POOL_BLOCKS, id)
+    let from = bfrows.item(POOL_BLOCKS, id, first, 0, 0)
+    let out: Vec<u64> = []
+    loop {
+        let rows = scan(history, from.view_of(), prefix.len())?
+        for row in rows {
+            let height = bfrows.locate(row.key.view_of())?.height
+            if height > last { return out }
+            out.push(height)
+        }
+        if rows.len() < SCAN { return out }
+        from = after(rows[rows.len() - 1].key.view_of())
+    }
+}
+
+priv fn block_hashes(db: store.Store, pin: store.Pin, heights: [u64]) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let items: Vec<str> = []
+    for height in heights {
+        let found = db.point_at(height, .Some(pin.snapshot())) catch { e => fail store_failed(e) }
+        let .Some(point) = found else { fail internal("a block of the history is not stored") }
+        let .At { hash, .. } = point else { fail internal("a block of the history is not stored") }
+        items.push("\"${std.enc.hex_32(hash)}\"")
+    }
+    json_list(items)
+}
+
+priv fn epoch_stakes(
+    history: store.Store, network: u8, number: u64, pool: Option<[u8; 28]>, page: apitypes.Page,
+) -> str needs { store.Native } fails { apitypes.Error } {
+    let items: Vec<str> = []
+    match pool {
+        .None => {
+            // In the order of the credentials, as the ledger lists its snapshot.
+            let prefix = bfrows.key(STAKES, bfrows.number(number).view_of())
+            for row in bfrows.page(history, prefix.view_of(), page)? {
+                if row.key.len() != prefix.len() + 29 || row.value.len() != 36 { fail corrupt("stake") }
+                let out = "{"
+                json_text(mut out, "stake_address", stake_address(network, credential_of(row.key[prefix.len()..])?)?)
+                json_text(mut out, "pool_id", apiaddr.pool(hash28(row.value[0..28])?))
+                json_amount(mut out, "amount", std.bytes.load_u64_be(row.value.view_of(), 28))
+                out.push("}")
+                items.push(move out)
+            }
+        }
+        .Some(id) => {
+            if bfrows.get(history, pool_stake_key(id, number).view_of())? is .Some(members) {
+                if members.len() % MEMBER_BYTES != 0 { fail corrupt("pool stake") }
+                for at in window(members.len() / MEMBER_BYTES, page) {
+                    let start = at * MEMBER_BYTES
+                    let owner = credential_of(members[start..start + 29])?
+                    let out = "{"
+                    json_text(mut out, "stake_address", stake_address(network, owner)?)
+                    json_amount(mut out, "amount", std.bytes.load_u64_be(members.view_of(), start + 29))
+                    out.push("}")
+                    items.push(move out)
+                }
+            }
+        }
+    }
+    json_list(items)
+}
+
+priv fn stake_address(network: u8, credential: address.Credential) -> str fails { apitypes.Error } {
+    let .Some(id) = address.Network.from_id(network) else { fail internal("unknown network ID") }
+    let reward = address.RewardAddress { network: id, credential }
+    apiaddr.encode(reward.bytes())?
+}
+
+/// The number of entries before `page`, whose numbers the router checked.
+priv fn offset(page: apitypes.Page) -> u64 { (page.number - 1) * page.count }
+
+/// The positions of the entries of `page` in a list of `total` in ascending order.
+priv fn window(total: u64, page: apitypes.Page) -> Vec<u64> {
+    let skip = offset(page)
+    let out: Vec<u64> = []
+    if skip >= total { return out }
+    for at in skip..skip + std.num.min(page.count, total - skip) {
+        out.push(if page.descending { total - 1 - at } else { at })
+    }
+    out
+}
+
+// A comma goes before each member but the first: no JSON value ends with `{`. Names are fixed
+// words without characters that JSON escapes.
+priv fn json_member(mut out: str, name: str) {
+    if !out.ends_with("{") { out.push(",") }
+    out.push("\"")
+    out.push(name)
+    out.push("\":")
+}
+
+priv fn json_raw(mut out: str, name: str, value: str) {
+    json_member(mut out, name)
+    out.push(value)
+}
+
+priv fn json_uint(mut out: str, name: str, value: u64) {
+    json_member(mut out, name)
+    std.text.push_u64(mut out, value)
+}
+
+/// Lovelace, which the schema types as a string.
+priv fn json_amount(mut out: str, name: str, value: u64) {
+    json_member(mut out, name)
+    out.push("\"")
+    std.text.push_u64(mut out, value)
+    out.push("\"")
+}
+
+priv fn json_text(mut out: str, name: str, value: str) {
+    json_member(mut out, name)
+    out.push(std.json.encode(value))
+}
+
+priv fn json_float(mut out: str, name: str, value: f64) {
+    json_member(mut out, name)
+    std.text.push_f64_shortest_compact(mut out, value)
+}
+
+priv fn json_list(items: Vec<str>) -> str {
+    "[${std.text.join(items, ",")}]"
+}

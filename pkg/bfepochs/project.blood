@@ -1,0 +1,450 @@
+// What one block adds to the epoch and pool history. The blocks come in chain order from the first
+// one, each with the ledger state right after it and with its own batch, so the rows of the blocks
+// before are in `history`.
+namespace bfepochs
+
+/// Adds `block` to the epoch and pool history. `raw` is the stored block and `state` the ledger
+/// after it.
+pub fn project(
+    history: store.Store, block: bfrows.Block, raw: [u8], state: ledger.State, mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    // An epoch boundary block holds no transaction, and db-sync gives it no epoch.
+    if block.kind == blocks.BYRON_BOUNDARY { return }
+    let tip = read_tip(history)?
+    if tip is .None { genesis(history, state, mut batch)? }
+    let key = epoch_key(block.epoch)
+    let epoch = match batch.get(history, key.view_of())? {
+        .Some(data) => read_epoch(data.view_of())?,
+        .None => open_epoch(history, block, state, tip ?? block.epoch, mut batch)?,
+    }
+    // The epoch of the block before this one.
+    let before = if block.height == epoch.first_height { epoch.previous } else { block.epoch }
+    transactions(history, block, raw, state, before, mut epoch, mut batch)?
+    count_block(history, block, mut batch)?
+    if !epoch.rewarded && block.epoch > 0 && state.account.epoch() == block.epoch {
+        if state.account.reward_update() is .Some(update) {
+            record_rewards(history, block.epoch - 1, state, update, mut batch)?
+            epoch.rewarded = true
+        }
+    }
+    epoch.last_height = block.height
+    epoch.last_slot = block.slot
+    epoch.blocks = add(epoch.blocks, 1)?
+    epoch.transactions = add(epoch.transactions, block.effects.len())?
+    batch.put(move key, epoch_value(epoch))
+    batch.put(tip_key(), bfrows.number(block.epoch))
+}
+
+// The first block of an epoch: the pools that retired at its boundary and its active stake.
+priv fn open_epoch(
+    history: store.Store, block: bfrows.Block, state: ledger.State, previous: u64, mut batch: bfrows.Batch,
+) -> Epoch needs { store.Native } fails { apitypes.Error } {
+    reap(history, previous, block.epoch, mut batch)?
+    Epoch {
+        first_height: block.height,
+        last_height: block.height,
+        first_slot: block.slot,
+        last_slot: block.slot,
+        previous,
+        blocks: 0,
+        transactions: 0,
+        output: Sum { high: 0, low: 0 },
+        fees: 0,
+        stake: active_stake(block.epoch, state, mut batch)?,
+        n_opt: state.protocol.current.n_opt.to_u64(),
+        circulation: state.max_supply.saturating_sub(state.account.pots().reserves),
+        rewarded: false,
+    }
+}
+
+// The fees, the outputs and the certificates of the transactions.
+priv fn transactions(
+    history: store.Store, block: bfrows.Block, raw: [u8], state: ledger.State, before: u64, mut epoch: Epoch,
+    mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    // A Byron transaction has no certificates, and its fee is what it does not pay out.
+    let shelley = block.kind >= blocks.SHELLEY
+    let bodies: Vec<[u8]> = if shelley { body_spans(raw)? } else { [] }
+    if shelley && bodies.len() != block.effects.len() { fail internal("the block and its effects differ") }
+    for i in 0..block.effects.len() {
+        let effect = block.effects[i]
+        let made = coin_sum(effect.created.view_of())?
+        epoch.output.add(made)
+        // A failed script pays the collateral that it does not get back.
+        if !shelley || !effect.valid {
+            let spent = coin_sum(effect.spent.view_of())?
+            if spent < made { fail internal("a transaction pays out more than it spends") }
+            epoch.fees = add(epoch.fees, spent - made)?
+            continue
+        }
+        let data = bodies[i]
+        let body = transaction.parse_body(block.kind, data) catch {
+            cbor.Error { at, fault } => fail internal("transaction body: $fault at byte $at"),
+        }
+        epoch.fees = add(epoch.fees, body.fee)?
+        let .Some(span) = body.certificates else { continue }
+        let entries = certificates.parse(block.kind, span.of(data)) catch {
+            cbor.Error { at, fault } => fail internal("certificates: $fault at byte $at"),
+        }
+        for j in 0..entries.len() {
+            let at = bfrows.Location { height: block.height, tx: i, index: j }
+            let change = certificate(history, entries[j], block.kind, effect.id, at, block.epoch, before, mut batch)?
+            // Rewards that are counted already follow the registration of their accounts.
+            if epoch.rewarded && change is .Some((credential, registered)) {
+                adjust_rewards(history, block.epoch - 1, state, credential, registered, mut batch)?
+            }
+        }
+    }
+}
+
+/// The transaction bodies of a block `[kind, [header, [body…], …]]` from Shelley on, in order.
+priv fn body_spans(raw: [u8]) -> Vec<[u8]> from { raw } fails { apitypes.Error } {
+    try {
+        let n = raw.len()
+        let d = cbor.Decoder.new(raw, cbor.Options { max_bytes: n, max_depth: n, max_items: n, max_string_bytes: n })?
+        let _ = d.array(raw)?
+        let _ = d.u64(raw)?
+        let _ = d.array(raw)?
+        d.skip(raw)?
+        let length = d.array(raw)?
+        let out: Vec<[u8]> = []
+        loop {
+            if length is .Some(count) {
+                if out.len() == count { break }
+            } else if d.peek_kind(raw)? is .Break {
+                break
+            }
+            out.push(wire.raw(mut d, raw)?)
+        }
+        out
+    } catch {
+        cbor.Error { at, fault } => fail internal("stored block: $fault at byte $at"),
+    }
+}
+
+priv fn coin_sum(coins: [bfrows.Coin]) -> u64 fails { apitypes.Error } {
+    let total: u64 = 0
+    for coin in coins {
+        let output = outputs.parse(coin.kind, coin.raw.view_of()) catch {
+            cbor.Error { at, fault } => fail internal("history output: $fault at byte $at"),
+        }
+        total = add(total, output.value.coin)?
+    }
+    total
+}
+
+// Records one certificate of a valid transaction at `at`, in a block of `epoch` after one of
+// `before`. Gives the account that it registered (true) or removed (false).
+priv fn certificate(
+    history: store.Store, entry: certificates.Entry, kind: u8, tx: [u8; 32], at: bfrows.Location, epoch: u64,
+    before: u64, mut batch: bfrows.Batch,
+) -> Option<(address.Credential, bool)> needs { store.Native } fails { apitypes.Error } {
+    match entry.certificate {
+        .PoolRegistration { pool } => {
+            register(history, pool.operator, kind, entry.raw, tx, at, epoch, before, mut batch)?
+            .None
+        }
+        .PoolRetirement { pool, epoch: retiring } => {
+            retire(history, pool, retiring, tx, at, mut batch)?
+            .None
+        }
+        .Delegation { credential, pool, deposit, .. } => {
+            if pool is .Some(id) { delegate(history, credential, id, at, mut batch)? }
+            if deposit is .Some(_) { .Some((credential, true)) } else { .None }
+        }
+        .Registration { credential, .. } => .Some((credential, true)),
+        .Deregistration { credential, .. } => {
+            undelegate(history, credential, mut batch)?
+            .Some((credential, false))
+        }
+        _ => .None,
+    }
+}
+
+priv fn register(
+    history: store.Store, id: [u8; 28], kind: u8, bytes: [u8], tx: [u8; 32], at: bfrows.Location, epoch: u64,
+    before: u64, mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    let key = pool_key(id)
+    // As db-sync: a pool that the ledger held before this block, or that an earlier certificate of
+    // the block registered, takes effect one epoch later than a new one.
+    let held = false
+    let pool = match batch.get(history, key.view_of())? {
+        .Some(data) => {
+            let pool = read_pool(data.view_of())?
+            held = !pool.retired(before)
+            if pool.retirement is .Some(old) { batch.remove(retirement_key(old)) }
+            pool.retirement = .None
+            pool.kind = kind
+            pool.certificate = bytes.to_vec()
+            pool
+        },
+        .None => {
+            batch.put(registered_key(at), id.to_vec())
+            Pool { blocks: 0, first: at, retirement: .None, kind, certificate: bytes.to_vec() }
+        },
+    }
+    batch.put(move key, pool_value(pool))
+    batch.put(cert_key(id, at), cert_value(CERT_REGISTRATION, epoch + if held { 3 } else { 2 }, tx))
+}
+
+priv fn retire(
+    history: store.Store, id: [u8; 28], retiring: u64, tx: [u8; 32], at: bfrows.Location, mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    let key = pool_key(id)
+    let .Some(data) = batch.get(history, key.view_of())? else { fail internal("a pool retires before it registers") }
+    let pool = read_pool(data.view_of())?
+    if pool.retirement is .Some(old) { batch.remove(retirement_key(old)) }
+    let retirement = Retirement { epoch: retiring, at }
+    pool.retirement = .Some(retirement)
+    batch.put(retirement_key(retirement), id.to_vec())
+    batch.put(move key, pool_value(pool))
+    batch.put(cert_key(id, at), cert_value(CERT_RETIREMENT, retiring, tx))
+}
+
+priv fn delegate(
+    history: store.Store, credential: address.Credential, id: [u8; 28], at: bfrows.Location, mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    undelegate(history, credential, mut batch)?
+    let value = id.to_vec()
+    value.push_bytes(bfrows.location(at.height, at.tx, at.index).view_of())
+    batch.put(delegation_key(credential), move value)
+    batch.put(delegator_key(id, at), credential_bytes(credential).to_vec())
+}
+
+priv fn undelegate(history: store.Store, credential: address.Credential, mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    let key = delegation_key(credential)
+    let .Some(data) = batch.get(history, key.view_of())? else { return }
+    if data.len() != DELEGATION_BYTES { fail corrupt("delegation") }
+    batch.remove(delegator_key(hash28(data[0..28])?, bfrows.locate(data.view_of())?))
+    batch.remove(move key)
+}
+
+// The pools and delegations that the chain starts with, which no certificate records.
+priv fn genesis(history: store.Store, state: ledger.State, mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    let ids = state.stake.pool_ids()
+    ids.sort_by { a, b => std.bytes.cmp(a, b) }
+    let order: u64 = 0
+    for id in ids {
+        let .Some(pool) = state.stake.pool(id) else { continue }
+        if !pool.genesis { continue }
+        let at = bfrows.Location { height: 0, tx: 0, index: order }
+        let bytes = genesis_certificate(id, pool.params)?
+        let record = Pool { blocks: 0, first: at, retirement: .None, kind: blocks.CONWAY, certificate: move bytes }
+        batch.put(pool_key(id), pool_value(record))
+        batch.put(registered_key(at), id.to_vec())
+        order += 1
+    }
+    let place: u64 = 0
+    for delegator in state.stake.delegators() {
+        let .Some(id) = delegator.pool else { continue }
+        delegate(history, delegator.credential, id, bfrows.Location { height: 0, tx: 0, index: place }, mut batch)?
+        place += 1
+    }
+}
+
+// A genesis pool in the form of a registration certificate, as the history keeps the others.
+priv fn genesis_certificate(id: [u8; 28], params: staking.PoolParams) -> Vec<u8> fails { apitypes.Error } {
+    let e = cbor.Encoder.new()
+    e.array(10)
+    e.u64(3)
+    e.bytes(id)
+    e.bytes(params.vrf)
+    e.u64(params.pledge)
+    e.u64(params.cost)
+    e.tag(30)
+    e.array(2)
+    e.u64(params.margin.numerator)
+    e.u64(params.margin.denominator)
+    e.bytes(params.reward_account.bytes())
+    e.array(params.owners.len())
+    for owner in params.owners { e.bytes(owner) }
+    e.array(params.relays.len())
+    for relay in params.relays { put_relay(relay, mut e)? }
+    if params.metadata is .Some(metadata) {
+        e.array(2)
+        put_text(metadata.url.view_of(), mut e)?
+        e.bytes(metadata.hash.view_of())
+    } else {
+        e.null()
+    }
+    e.finish()
+}
+
+priv fn put_relay(relay: staking.Relay, mut e: cbor.Encoder) fails { apitypes.Error } {
+    match relay {
+        .SingleHostAddr { port, ipv4, ipv6 } => {
+            e.array(4)
+            e.u64(0)
+            put_port(port, mut e)
+            if ipv4 is .Some(ip) { e.bytes(ip) } else { e.null() }
+            if ipv6 is .Some(ip) { e.bytes(ip) } else { e.null() }
+        }
+        .SingleHostName { port, name } => {
+            e.array(3)
+            e.u64(1)
+            put_port(port, mut e)
+            put_text(name.view_of(), mut e)?
+        }
+        .MultiHostName { name } => {
+            e.array(2)
+            e.u64(2)
+            put_text(name.view_of(), mut e)?
+        }
+    }
+}
+
+priv fn put_port(port: Option<u16>, mut e: cbor.Encoder) {
+    if port is .Some(number) { e.u64(number.to_u64()) } else { e.null() }
+}
+
+priv fn put_text(utf8: [u8], mut e: cbor.Encoder) fails { apitypes.Error } {
+    e.text_bytes(utf8) catch { _ => fail internal("a genesis pool name is not text") }
+}
+
+// The ledger removes the pools that retire at a boundary, and their delegations with them: those
+// of the epochs after `previous` up to `epoch`.
+priv fn reap(history: store.Store, previous: u64, epoch: u64, mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    if previous >= epoch { return }
+    let from = bfrows.item(RETIREMENTS, bfrows.number(previous + 1).view_of(), 0, 0, 0)
+    loop {
+        // The table and the length of the retiring epoch bound the scan to this table.
+        let rows = scan(history, from.view_of(), 5)?
+        for row in rows {
+            if row.key.len() != 29 { fail corrupt("retirement") }
+            if std.bytes.load_u64_be(row.key.view_of(), 5) > epoch { return }
+            let id = hash28(row.value.view_of())?
+            for member in scan_all(history, bfrows.key(DELEGATORS, id).view_of())? {
+                batch.remove(delegation_key(credential_of(member.value.view_of())?))
+                batch.remove(member.key.clone())
+            }
+        }
+        if rows.len() < SCAN { return }
+        from = after(rows[rows.len() - 1].key.view_of())
+    }
+}
+
+// The active stake of `epoch` is the ledger's `set` snapshot: the rows of its accounts and of its
+// pools. `.None` before the first snapshot and in Byron.
+priv fn active_stake(epoch: u64, state: ledger.State, mut batch: bfrows.Batch) -> Option<u64>
+    fails { apitypes.Error } {
+    if state.account.epoch() != epoch { return .None }
+    let snapshots = state.account.snapshots()
+    if snapshots.set.stakers.is_empty() { return .None }
+    let count = snapshots.set.pools.len()
+    let members: Vec<Vec<u8>> = Vec.with_capacity(count)
+    let stakes: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0..count {
+        members.push([])
+        stakes.push(0)
+    }
+    let total: u64 = 0
+    for staker in snapshots.set.stakers {
+        total = add(total, staker.stake)?
+        let row = staker.pool.to_vec()
+        row.push_bytes(bfrows.number(staker.stake).view_of())
+        batch.put(stake_key(epoch, staker.credential), move row)
+        let .Some(i) = pool_position(snapshots.set.pools.view_of(), staker.pool) else { continue }
+        stakes[i] = add(stakes[i], staker.stake)?
+        members[i].push_bytes(credential_bytes(staker.credential))
+        members[i].push_bytes(bfrows.number(staker.stake).view_of())
+    }
+    for i in 0..count {
+        if members[i].is_empty() { continue }
+        let id = snapshots.set.pools[i].id
+        let record = PoolEpoch {
+            stake: stakes[i], delegators: members[i].len() / MEMBER_BYTES, rewards: 0, cost: 0,
+            margin: certificates.Ratio { numerator: 0, denominator: 1 },
+        }
+        batch.put(history_key(id, epoch), pool_epoch_value(record))
+        batch.put(pool_stake_key(id, epoch), std.mem.replace(mut members[i], []))
+    }
+    .Some(total)
+}
+
+priv fn pool_position(pools: [staking.PoolSnapshot], id: [u8; 28]) -> Option<u64> {
+    let found = try std.slice.binary_search_by(pools) { pool => std.bytes.cmp(pool.id, id) }
+    if found is .Ok(i) { .Some(i) } else { .None }
+}
+
+// The block counts of the pool that made `block`. The issuer of a Byron or an overlay block is no
+// registered pool.
+priv fn count_block(history: store.Store, block: bfrows.Block, mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(id) = block.pool else { return }
+    let key = pool_key(id)
+    let .Some(data) = batch.get(history, key.view_of())? else { return }
+    let pool = read_pool(data.view_of())?
+    pool.blocks = add(pool.blocks, 1)?
+    batch.put(move key, pool_value(pool))
+    batch.put(bfrows.item(POOL_BLOCKS, id, block.height, 0, 0), [])
+    let counter = count_key(id, block.epoch)
+    let made = match batch.get(history, counter.view_of())? {
+        .Some(found) => bfrows.uint(found.view_of())?,
+        .None => 0,
+    }
+    batch.put(move counter, bfrows.number(add(made, 1)?))
+}
+
+// The rewards of `earned`, from the update that the ledger calculated in the epoch after it, into
+// the histories of its pools, with the cost and margin of that epoch from the `go` snapshot. The
+// ledger pays only registered accounts, and before protocol 3 only the first reward of each.
+priv fn record_rewards(
+    history: store.Store, earned: u64, state: ledger.State, update: rewards.Update, mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    let snapshots = state.account.snapshots()
+    let totals: Vec<u64> = Vec.filled(snapshots.go.pools.len(), 0u64)
+    let holder: Option<address.Credential> = .None
+    let registered = false
+    for reward in update.rewards {
+        if holder != .Some(reward.credential) {
+            holder = .Some(reward.credential)
+            registered = state.stake.account(reward.credential) is .Some(_)
+        } else if update.protocol_major <= 2 {
+            continue
+        }
+        if !registered { continue }
+        let .Some(i) = pool_position(snapshots.go.pools.view_of(), reward.pool) else { continue }
+        totals[i] = add(totals[i], reward.amount)?
+    }
+    for i in 0..snapshots.go.pools.len() {
+        let key = history_key(snapshots.go.pools[i].id, earned)
+        // A pool without active stake in that epoch is not listed.
+        let .Some(data) = batch.get(history, key.view_of())? else { continue }
+        let record = read_pool_epoch(data.view_of())?
+        record.rewards = totals[i]
+        record.cost = snapshots.go.pools[i].params.cost
+        record.margin = snapshots.go.pools[i].params.margin
+        batch.put(move key, pool_epoch_value(record))
+    }
+}
+
+// A certificate that registers or removes an account after the rewards of `earned` are counted:
+// the ledger pays the update to the accounts of the end of the epoch.
+priv fn adjust_rewards(
+    history: store.Store, earned: u64, state: ledger.State, credential: address.Credential, registered: bool,
+    mut batch: bfrows.Batch,
+) needs { store.Native } fails { apitypes.Error } {
+    let .Some(update) = state.account.reward_update() else { return }
+    let list = update.rewards.view_of()
+    let first = std.slice.partition_point(list, { r => std.Ord.cmp(r.credential, credential) is .Less })
+    let end = first
+    while end < list.len() && list[end].credential == credential { end += 1 }
+    if update.protocol_major <= 2 { end = std.num.min(end, first + 1) }
+    for i in first..end {
+        let reward = list[i]
+        let key = history_key(reward.pool, earned)
+        let .Some(data) = batch.get(history, key.view_of())? else { continue }
+        let record = read_pool_epoch(data.view_of())?
+        if registered {
+            record.rewards = add(record.rewards, reward.amount)?
+        } else {
+            if record.rewards < reward.amount { fail corrupt("pool reward") }
+            record.rewards -= reward.amount
+        }
+        batch.put(move key, pool_epoch_value(record))
+    }
+}

@@ -1,0 +1,469 @@
+// The epoch and pool history of a real chain and of real certificates. `fixtures/epochpulse` is a
+// private devnet of 178 ledger-validated blocks over nine epochs, with two genesis pools and six
+// genesis delegators of 3,000,000,000 ada each (capture.py there). Its rewards follow from the
+// genesis: rho 1/100000, tau 1/1000000, a0 0, n_opt 100, cost 1000 and margin 1/20, and no
+// registered reward account. The certificates are those of fixtures/certificates.
+namespace bfepochs
+
+priv const DEVNET: str = "fixtures/epochpulse"
+// The genesis pools in the order of their IDs, and their delegators in the order of credentials.
+priv const POOL_A: str = "pool10tpc07k5wz82g2w06pzhh8durva3uermp6kq5rr5gqtp2wh72cf"
+priv const POOL_B: str = "pool1up5mgt2cftxeme9xyel7le9f8kvfdn8rdafm0alghl2q5flaftk"
+priv const B1: str = "stake_test1uqyzn4ang9h80fnz9hfcv96649pre02cueuzux98hgmreesalzku6"
+priv const B2: str = "stake_test1uqszg75lg47sq724nv3t3j7yqvpvcavqcqwg4ykddxa5hkshu3yg4"
+priv const A1: str = "stake_test1uq43qhauzvgn075wdgn7pt6xvlw8l34g0nmszahc4jpa4kgf30agk"
+priv const A2: str = "stake_test1uptzahka4ljuaple9yujcyw0ldftdprrj9hggv6nsljts6cdzwzmu"
+priv const B3: str = "stake_test1upcwxrdwsa9rx6l5gra90c39264vmya74gxc8szgye3rj8quh48mh"
+priv const A3: str = "stake_test1uz4zvme2rlg5u34jlvcju3056usdqayp7ur9a8nx3z99s3qp28uyv"
+/// A well-formed ID that no pool has: 28 bytes of 1.
+priv const NOBODY: str = "pool1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszp9s8mq"
+/// The pool of the public Vector testnet certificates and that of the golden Conway block.
+priv const VECTOR_POOL: str = "pool1tywmy6sjfna8lh88tmpl2x93ucfhq0d0uqe2lj9kyhml7mr2ctn"
+priv const GOLDEN_POOL: str = "pool1p449wl55gxkcaktx8yceqmjdg0kw37pvwy436q344lasv85l0w5"
+
+@derive(std.Json)
+priv struct Past {
+    epoch: u64
+    blocks: u64
+    active_stake: str
+    active_size: f64
+    delegators_count: u64
+    rewards: str
+    fees: str
+}
+
+@derive(std.Json)
+priv struct Member {
+    address: str
+    live_stake: str
+}
+
+priv fn devnet_blocks() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("$DEVNET/chain.blocks")?
+    let d = cbor.Decoder.standard(data)?
+    let out: Vec<Vec<u8>> = []
+    while d.at() < data.len() {
+        let start = d.at()
+        d.skip(data)?
+        out.push(data[start..d.at()].to_vec())
+    }
+    out
+}
+
+// The ledger of the forger's genesis, with the reward window of k = 3 of the answering nodes, as
+// `classicepoch` loads it.
+priv fn devnet() -> (genesis.Launch, ledger.State)
+    needs { std.sys.Fs, headers.Native }
+    fails {
+        std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, staking.Error,
+        headers.NativeFault,
+    } {
+    let manifest = profiles.load(std.sys.Fs.read_text("$DEVNET/10.5.3/manifest.json")?)?
+    let launch = genesis.load(manifest, "$DEVNET/config.json", .Some("pulse-devnet"))?
+    let epoch_slots = launch.parameters.shelley.per_epoch
+    let state = ledger.start(launch, manifest.profiles[launch.profile], [5; 16])?
+    let constants = epochs.Constants {
+        max_supply: state.max_supply, active_slots: updates.Ratio.new(1, 1), epoch_slots, randomness_window: 12,
+    }
+    let mark = state.stake.snapshot(state.protocol.era)?
+    let reserves = state.account.pots().reserves
+    state.account = epochs.State.new(constants, state.protocol, reserves, 0, move mark)
+    (launch, state)
+}
+
+priv fn identity(move network: str) -> store.Identity {
+    let digest: [u8; 32] = [0x45; 32]
+    store.Identity { network, magic: 42, genesis: [digest], rollback_window: 200 }
+}
+
+priv fn append(
+    mut db: store.Store, slot: u64, number: u64, hash: [u8; 32], bytes: [u8], move writes: Vec<store.Write>,
+) needs { store.Native } fails { store.Error } {
+    let tip = db.tip().point
+    let parent: [u8; 32] = [0; 32]
+    if tip is .At { hash: last, .. } { parent = last }
+    let _ = db.commit(tip, tip, [store.Block { slot, number, hash, parent, bytes: bytes.to_vec(), writes }])?
+}
+
+// Applies the chain up to block `upto`: the ledger database with the pool records of the ledger,
+// and the history, as the server writes them.
+priv fn follow(
+    launch: genesis.Launch, chain: [Vec<u8>], upto: u64, mut state: ledger.State, mut db: store.Store,
+    mut history: store.Store,
+) needs { headers.Native, plutus.Native, store.Native }
+    fails { ledger.Error, headers.NativeFault, poolanswers.Error, store.Error, apitypes.Error } {
+    while state.height < upto {
+        let raw = chain[state.height].view_of()
+        let change = state.apply(raw)?
+        let writes: Vec<store.Write> = []
+        poolanswers.writes(state, change.stake_changes(state), mut writes)?
+        let header = change.block.header
+        append(mut db, header.slot, header.number, change.hash, raw, move writes)?
+
+        let batch = bfrows.Batch.new()
+        if history.height() == 0 {
+            let p = launch.parameters
+            let network = origin.Network {
+                magic: p.network_magic, requires_magic: p.requires_network_magic, mainnet: false,
+                first_era: (state.time.current_era() + 1).to_u8(),
+            }
+            let byron = launch.files.byron.bytes.view_of()
+            let _ = bfproject.genesis(byron, launch.files.shelley.bytes.view_of(), network, mut batch)?
+        }
+        let height = history.height() + 1
+        let block = bfproject.project(
+            history, raw, height, state.time, launch.parameters.byron.per_epoch, mut batch)?
+        project(history, block, raw, state, mut batch)?
+        append(mut history, block.slot, block.number, block.hash, [], batch.finish())?
+    }
+}
+
+// Adds a block of one transaction, with the certificates field `field` if it is not empty, as the
+// next block of the history, at `slot` of `epoch`. The projector reads no header.
+priv fn certify(
+    mut history: store.Store, state: ledger.State, kind: u8, epoch: u64, slot: u64, field: [u8],
+) needs { store.Native } fails { apitypes.Error, store.Error } {
+    let height = history.height() + 1
+    let id = tx_id(height)
+    let address: Vec<u8> = [0x60]
+    for _ in 0..28u64 { address.push(0x11) }
+    let cell = cbor.Encoder.new()
+    cell.array(2)
+    cell.bytes(address.view_of())
+    cell.u64(1_000_000)
+    let output = cell.finish()
+    let e = cbor.Encoder.new()
+    e.map(if field.is_empty() { 3 } else { 4 })
+    e.u64(0)
+    e.array(1)
+    e.array(2)
+    e.bytes(id)
+    e.u64(0)
+    e.u64(1)
+    e.array(1)
+    e.raw(output.view_of())
+    e.u64(2)
+    e.u64(170_000)
+    if !field.is_empty() {
+        e.u64(4)
+        e.raw(field)
+    }
+    let body = e.finish()
+    let b = cbor.Encoder.new()
+    b.array(2)
+    b.u64(kind.to_u64())
+    b.array(5)
+    b.array(0)
+    b.array(1)
+    b.raw(body.view_of())
+    b.array(1)
+    b.map(0)
+    b.map(0)
+    b.array(0)
+    let raw = b.finish()
+
+    let coin = bfrows.Coin { id, index: 0, kind, raw: output.clone() }
+    let effect = bfrows.Effect { id, valid: true, spent: [], created: [move coin] }
+    let block = bfrows.Block {
+        height, slot, number: height, hash: id, epoch, epoch_slot: slot % 100, kind, pool: .None,
+        effects: [move effect],
+    }
+    let batch = bfrows.Batch.new()
+    project(history, block, raw.view_of(), state, mut batch)?
+    // A store block has the number of the one before it, or the next one.
+    let number = history.tip().number + 1
+    append(mut history, slot, number, id, [], batch.finish())?
+}
+
+priv fn tx_id(height: u64) -> [u8; 32] {
+    let id: [u8; 32] = [0; 32]
+    id[31] = height.to_u8()
+    id
+}
+
+// A certificates field of one certificate.
+priv fn one(certificate: [u8]) -> Vec<u8> {
+    let field: Vec<u8> = [0x81]
+    field.push_bytes(certificate)
+    field
+}
+
+priv fn retirement(pool: [u8; 28], epoch: u64) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.array(1)
+    e.array(3)
+    e.u64(4)
+    e.bytes(pool)
+    e.u64(epoch)
+    e.finish()
+}
+
+priv fn ask(
+    history: store.Store, db: store.Store, pin: store.Pin, time: eras.Timeline, network: u8, path: str,
+    page: apitypes.Page = .{},
+) -> str needs { store.Native } fails { apitypes.Error, std.NotFound } {
+    let .Some(body) = query(history, db, pin, time, network, path, "", page)? else { fail std.NotFound {} }
+    body
+}
+
+priv fn outcome(
+    history: store.Store, db: store.Store, pin: store.Pin, time: eras.Timeline, path: str,
+) -> Result<Option<str>, apitypes.Error> needs { store.Native } {
+    try query(history, db, pin, time, 0, path, "", .{})
+}
+
+priv fn latest(history: store.Store, mut db: store.Store, time: eras.Timeline) -> str
+    needs { store.Native } fails { apitypes.Error, store.Error, std.NotFound } {
+    let pin = db.pin(db.height())?
+    let body = ask(history, db, pin, time, 0, "/epochs/latest")?
+    db.unpin(move pin)
+    body
+}
+
+// The list of the hashes of the blocks at these heights of the ledger database.
+priv fn hashes(db: store.Store, heights: [u64]) -> str needs { store.Native } fails { store.Error, std.NotFound } {
+    let items: Vec<str> = []
+    for height in heights {
+        let .Some(point) = db.point_at(height)? else { fail std.NotFound {} }
+        let .At { hash, .. } = point else { fail std.NotFound {} }
+        items.push("\"${std.enc.hex_32(hash)}\"")
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn stake_entry(address: str, pool: str, amount: u64) -> str {
+    "{\"stake_address\":\"$address\",\"pool_id\":\"$pool\",\"amount\":\"$amount\"}"
+}
+
+priv fn retiring_entry(pool: str, epoch: u64) -> str { "[{\"pool_id\":\"$pool\",\"epoch\":$epoch}]" }
+
+priv fn update_entry(height: u64, index: u64, action: str) -> str {
+    "{\"tx_hash\":\"${std.enc.hex_32(tx_id(height))}\",\"cert_index\":$index,\"action\":\"$action\"}"
+}
+
+priv fn cert_row(history: store.Store, pool: [u8; 28], height: u64, index: u64) -> Option<Vec<u8>>
+    needs { store.Native } fails { apitypes.Error } {
+    bfrows.get(history, bfrows.item(80, pool, height, 0, index).view_of())?
+}
+
+priv fn row_of(kind: u8, epoch: u64, height: u64) -> Vec<u8> {
+    let row: Vec<u8> = [kind]
+    row.push_bytes(bfrows.number(epoch).view_of())
+    row.push_bytes(tx_id(height))
+    row
+}
+
+test "the epochs and pools of a ledger-validated chain, with its rewards and across a rollback" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let chain = devnet_blocks()?
+        let (launch, state) = devnet()?
+        let dir = std.test.TempDir.with_prefix("bfepochs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity("devnet"), true)?
+        defer db.close()
+        let history = store.open(dir.join("history")?, identity("history"), true)?
+        defer history.close()
+
+        // Block 46 is the first one past the reward window of epoch 2: the rewards of epoch 1 are
+        // calculated there. The reserves are 4.5e15 less the 6,000 ada of Byron balances, 20 of
+        // 100 blocks are made, and pool A made 7 of them: 19949636 for each of its members, and
+        // 37049596 for those of pool B. The stock node holds the same stakes after the rewards
+        // (the `set` snapshot of fixtures/epochpulse/10.5.3/normal-0.cbor).
+        follow(launch, chain.view_of(), 46, mut state, mut db, mut history)?
+        let first_a = "{\"epoch\":1,\"blocks\":7,\"active_stake\":\"9000000000000000\",\"active_size\":0.5,\"delegators_count\":3,\"rewards\":\"59848908\",\"fees\":\"2993395\"}"
+        let early = db.pin(46)?
+        assert ask(history, db, early, state.time, 0, "/pools/$POOL_A/history")? == "[$first_a]"
+
+        // A delegator of pool A removes its account: the ledger will not pay it, so its reward of
+        // 19949636 leaves the pool history, and returns when the account registers again.
+        let member = std.enc.hex_decode_vec("2b105fbc131137fa8e6a27e0af4667dc7fc6a87cf70176f8ac83dad9")?
+        let leave: Vec<u8> = [0x81, 0x82, 0x01, 0x82, 0x00, 0x58, 0x1c]
+        leave.push_bytes(member.view_of())
+        certify(mut history, state, blocks.BABBAGE, 2, 230, leave.view_of())?
+        assert ask(history, db, early, state.time, 0, "/pools/$POOL_A/history")?.contains(
+            "\"rewards\":\"39899272\",\"fees\":\"1995913\"")
+        let back: Vec<u8> = [0x81, 0x82, 0x00, 0x82, 0x00, 0x58, 0x1c]
+        back.push_bytes(member.view_of())
+        certify(mut history, state, blocks.BABBAGE, 2, 231, back.view_of())?
+        assert ask(history, db, early, state.time, 0, "/pools/$POOL_A/history")? == "[$first_a]"
+        assert !ask(history, db, early, state.time, 0, "/pools/$POOL_A/delegators")?.contains(A1)
+        db.unpin(move early)
+
+        // Rolling both blocks back restores the delegation.
+        let tip = history.tip().point
+        let target = history.tip_at_height(46)?.point
+        let _ = history.commit(tip, target, [])?
+
+        // The first block of epoch 3, and the block with the one transaction of the chain.
+        follow(launch, chain.view_of(), 61, mut state, mut db, mut history)?
+        assert latest(history, mut db, state.time)?.starts_with(
+            "{\"epoch\":3,\"start_time\":1798603801,\"end_time\":1798603841,\"first_block_time\":1798603801,\"last_block_time\":1798603801,\"block_count\":1,\"tx_count\":0,\"output\":\"0\",\"fees\":\"0\",")
+        follow(launch, chain.view_of(), 62, mut state, mut db, mut history)?
+        assert latest(history, mut db, state.time)?.contains(
+            "\"block_count\":2,\"tx_count\":1,\"output\":\"22499999999700000\",\"fees\":\"300000\",")
+
+        follow(launch, chain.view_of(), 178, mut state, mut db, mut history)?
+        let pin = db.pin(178)?
+        assert ask(history, db, pin, state.time, 0, "/epochs/0")? ==
+            "{\"epoch\":0,\"start_time\":1798603681,\"end_time\":1798603721,\"first_block_time\":1798603681,\"last_block_time\":1798603720,\"block_count\":20,\"tx_count\":0,\"output\":\"0\",\"fees\":\"0\",\"active_stake\":null}"
+        assert ask(history, db, pin, state.time, 0, "/epochs/3")? ==
+            "{\"epoch\":3,\"start_time\":1798603801,\"end_time\":1798603841,\"first_block_time\":1798603801,\"last_block_time\":1798603840,\"block_count\":24,\"tx_count\":1,\"output\":\"22499999999700000\",\"fees\":\"300000\",\"active_stake\":\"18000000000000000\"}"
+        // The snapshot of boundary 3 holds the rewards of epoch 1.
+        assert ask(history, db, pin, state.time, 0, "/epochs/4")?.contains("\"active_stake\":\"18000000170997696\"")
+        assert ask(history, db, pin, state.time, 0, "/epochs/5")?.starts_with(
+            "{\"epoch\":5,\"start_time\":1798603881,\"end_time\":1798603921,\"first_block_time\":1798603886,\"last_block_time\":1798603920,\"block_count\":23,")
+        assert ask(history, db, pin, state.time, 0, "/epochs/latest")?.starts_with(
+            "{\"epoch\":8,\"start_time\":1798604001,\"end_time\":1798604041,\"first_block_time\":1798604001,\"last_block_time\":1798604001,\"block_count\":1,")
+
+        let around: Vec<str> = []
+        for number in 0..=8u64 { around.push(ask(history, db, pin, state.time, 0, "/epochs/$number")?) }
+        let two = apitypes.Page { count: 2 }
+        assert ask(history, db, pin, state.time, 0, "/epochs/3/next", two)? == "[${around[4]},${around[5]}]"
+        assert ask(history, db, pin, state.time, 0, "/epochs/3/previous", two)? == "[${around[1]},${around[2]}]"
+        assert ask(history, db, pin, state.time, 0, "/epochs/3/previous", apitypes.Page { number: 2, count: 2 })? ==
+            "[${around[0]}]"
+        assert ask(history, db, pin, state.time, 0, "/epochs/8/next")? == "[]"
+        assert ask(history, db, pin, state.time, 0, "/epochs/0/previous")? == "[]"
+
+        let newest = apitypes.Page { count: 5, descending: true }
+        assert ask(history, db, pin, state.time, 0, "/epochs/1/blocks", newest)? == hashes(db, [40, 39, 38, 37, 36])?
+        let by_a = "/epochs/1/blocks/$POOL_A"
+        assert ask(history, db, pin, state.time, 0, by_a)? == hashes(db, [21, 29, 31, 32, 35, 36, 38])?
+        assert ask(history, db, pin, state.time, 0, by_a, apitypes.Page { number: 2, count: 3 })? == hashes(db, [32, 35, 36])?
+        assert ask(history, db, pin, state.time, 0, by_a, apitypes.Page { count: 2, descending: true })? ==
+            hashes(db, [38, 36])?
+
+        // Each delegator holds 3e15 lovelace.
+        let each: u64 = 3_000_000_000_000_000
+        assert ask(history, db, pin, state.time, 0, "/epochs/1/stakes", apitypes.Page { count: 4 })? ==
+            "[${stake_entry(B1, POOL_B, each)},${stake_entry(B2, POOL_B, each)},${stake_entry(A1, POOL_A, each)},${stake_entry(A2, POOL_A, each)}]"
+        assert ask(history, db, pin, state.time, 0, "/epochs/1/stakes", apitypes.Page { number: 2, count: 4 })? ==
+            "[${stake_entry(B3, POOL_B, each)},${stake_entry(A3, POOL_A, each)}]"
+        let of_a = ask(history, db, pin, state.time, 0, "/epochs/4/stakes/$POOL_A")?
+        assert of_a == "[{\"stake_address\":\"$A1\",\"amount\":\"3000000019949636\"},{\"stake_address\":\"$A2\",\"amount\":\"3000000019949636\"},{\"stake_address\":\"$A3\",\"amount\":\"3000000019949636\"}]"
+
+        assert ask(history, db, pin, state.time, 0, "/pools")? == "[\"$POOL_A\",\"$POOL_B\"]"
+        assert ask(history, db, pin, state.time, 0, "/pools", apitypes.Page { descending: true })? ==
+            "[\"$POOL_B\",\"$POOL_A\"]"
+        assert ask(history, db, pin, state.time, 0, "/pools/retired")? == "[]"
+        assert ask(history, db, pin, state.time, 0, "/pools/retiring")? == "[]"
+
+        // The history lists the epochs before the current one, and the rewards of its epochs
+        // are what the ledger credited to the accounts of the pool.
+        let past = std.json.decode<Vec<Past>>(ask(history, db, pin, state.time, 0, "/pools/$POOL_A/history")?)?
+        assert past.len() == 7 && past[0].epoch == 1 && past[6].epoch == 7 && past[0].rewards == "59848908"
+        let paid: u64 = 0
+        for entry in past { paid += std.num.parse_u64(entry.rewards)? }
+        let newest_two = apitypes.Page { number: 2, count: 2, descending: true }
+        let middle = std.json.decode<Vec<Past>>(ask(history, db, pin, state.time, 0, "/pools/$POOL_A/history", newest_two)?)?
+        assert middle.len() == 2 && middle[0].epoch == 5 && middle[1].epoch == 4
+        let live = 9_000_000_000_000_000 + paid
+        let detail = ask(history, db, pin, state.time, 0, "/pools/$POOL_A")?
+        assert detail.contains("\"blocks_minted\":88,\"blocks_epoch\":0,\"live_stake\":\"$live\",")
+        assert detail.contains("\"live_delegators\":3,")
+        assert detail.contains("\"declared_pledge\":\"0\",\"live_pledge\":\"0\",\"margin_cost\":0.05,\"fixed_cost\":\"1000\",\"reward_account\":\"stake_test1upkq8egq9d36hwpt49m07jqefeqesscg3h382p3vdph3jsctpelpe\",\"owners\":[],\"registration\":[],\"retirement\":[],\"calidus_key\":null}")
+        assert ask(history, db, pin, state.time, 0, "/pools/$POOL_B")?.contains("\"blocks_minted\":90,\"blocks_epoch\":1,")
+
+        let members = std.json.decode<Vec<Member>>(ask(history, db, pin, state.time, 0, "/pools/$POOL_A/delegators")?)?
+        assert members.len() == 3
+        assert members[0].address == A1 && members[1].address == A2 && members[2].address == A3
+        for m in members { assert std.num.parse_u64(m.live_stake)? == 3_000_000_000_000_000 + paid / 3 }
+        let last = std.json.decode<Vec<Member>>(
+            ask(history, db, pin, state.time, 0, "/pools/$POOL_A/delegators", apitypes.Page { count: 1, descending: true })?)?
+        assert last.len() == 1 && last[0].address == A3
+
+        let blocks_of_a = "/pools/$POOL_A/blocks"
+        assert ask(history, db, pin, state.time, 0, blocks_of_a, apitypes.Page { count: 3 })? == hashes(db, [2, 6, 7])?
+        assert ask(history, db, pin, state.time, 0, blocks_of_a, apitypes.Page { count: 2, descending: true })? ==
+            hashes(db, [177, 176])?
+        assert ask(history, db, pin, state.time, 0, "/pools/$POOL_A/relays")? == "[]"
+        assert ask(history, db, pin, state.time, 0, "/pools/$POOL_A/metadata")? == "{}"
+        assert ask(history, db, pin, state.time, 0, "/pools/$POOL_A/updates")? == "[]"
+        db.unpin(move pin)
+    }
+}
+
+test "real certificates register, update and retire a pool, and the ledger boundary drops it" {
+    provide { std.sys.Host, headers.Native, store.Native } {
+        let (_, state) = devnet()?
+        let vector_field = std.sys.Fs.read("fixtures/certificates/vector-testnet-babbage-pool.certificates")?
+        let golden_field = std.sys.Fs.read("fixtures/certificates/golden-conway.certificates")?
+        let vector = certificates.parse(blocks.BABBAGE, vector_field.view_of())?
+        let golden = certificates.parse(blocks.CONWAY, golden_field.view_of())?
+        let id = pool_id(VECTOR_POOL)?
+        let dir = std.test.TempDir.with_prefix("bfepochs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity("certificates"), true)?
+        defer db.close()
+        let history = store.open(dir.join("history")?, identity("history"), true)?
+        defer history.close()
+        let pin = db.pin(0)?
+
+        // Stake registration, pool registration and delegation of one public transaction, then
+        // the golden pool, then a retirement of the Vector pool in epoch 2.
+        certify(mut history, state, blocks.BABBAGE, 0, 10, vector_field.view_of())?
+        certify(mut history, state, blocks.CONWAY, 0, 20, one(golden[0].raw).view_of())?
+        certify(mut history, state, blocks.BABBAGE, 0, 30, retirement(id, 2).view_of())?
+        assert ask(history, db, pin, state.time, 1, "/pools/retiring")? == retiring_entry(VECTOR_POOL, 2)
+        assert ask(history, db, pin, state.time, 1, "/pools")? ==
+            "[\"$POOL_A\",\"$POOL_B\",\"$VECTOR_POOL\",\"$GOLDEN_POOL\"]"
+
+        // A new registration cancels the retirement, and a second retirement follows.
+        certify(mut history, state, blocks.BABBAGE, 1, 110, one(vector[1].raw).view_of())?
+        assert ask(history, db, pin, state.time, 1, "/pools/retiring")? == "[]"
+        certify(mut history, state, blocks.BABBAGE, 1, 120, retirement(id, 2).view_of())?
+        let delegators_of = bfrows.key(DELEGATORS, id)
+        assert bfrows.page(history, delegators_of.view_of(), .{})?.len() == 1
+        assert ask(history, db, pin, state.time, 1, "/pools/retired")? == "[]"
+
+        // The first block of epoch 2: the pool and its delegation are gone.
+        certify(mut history, state, blocks.BABBAGE, 2, 210, [])?
+        assert ask(history, db, pin, state.time, 1, "/pools")? == "[\"$POOL_A\",\"$POOL_B\",\"$GOLDEN_POOL\"]"
+        assert ask(history, db, pin, state.time, 1, "/pools/retired")? == retiring_entry(VECTOR_POOL, 2)
+        assert ask(history, db, pin, state.time, 1, "/pools/retiring")? == "[]"
+        assert bfrows.page(history, delegators_of.view_of(), .{})?.is_empty()
+        assert ask(history, db, pin, state.time, 1, "/pools/$VECTOR_POOL/delegators")? == "[]"
+
+        certify(mut history, state, blocks.BABBAGE, 2, 220, one(vector[1].raw).view_of())?
+        assert ask(history, db, pin, state.time, 1, "/pools")? ==
+            "[\"$POOL_A\",\"$POOL_B\",\"$VECTOR_POOL\",\"$GOLDEN_POOL\"]"
+        assert ask(history, db, pin, state.time, 1, "/pools/retired")? == "[]"
+        assert ask(history, db, pin, state.time, 1, "/pools/$VECTOR_POOL/updates")? ==
+            "[${update_entry(1, 1, "registered")},${update_entry(3, 0, "deregistered")},${update_entry(4, 0, "registered")},${update_entry(5, 0, "deregistered")},${update_entry(7, 0, "registered")}]"
+        assert ask(history, db, pin, state.time, 1, "/pools/$VECTOR_POOL/updates", apitypes.Page { count: 1, descending: true })? ==
+            "[${update_entry(7, 0, "registered")}]"
+
+        // The active epochs that `bftx` reads: 2 for a new pool, 3 later for one that the ledger
+        // held, and 2 again after the boundary removed it.
+        assert cert_row(history, id, 1, 1)? == .Some(row_of(1, 2, 1))
+        assert cert_row(history, id, 4, 0)? == .Some(row_of(1, 4, 4))
+        assert cert_row(history, id, 7, 0)? == .Some(row_of(1, 4, 7))
+        assert cert_row(history, id, 3, 0)? == .Some(row_of(0, 2, 3))
+
+        let detail = ask(history, db, pin, state.time, 1, "/pools/$VECTOR_POOL")?
+        assert detail.contains("\"hex\":\"591db26a124cfa7fdce75ec3f518b1e613703dafe032afc8b625f7ff\",\"vrf_key\":\"3a90d01452a4747f4b6dbc7beeacbfd14dc378670883fcfda59f7a148c6cc025\",\"blocks_minted\":0,")
+        assert detail.contains("\"declared_pledge\":\"1000000\"")
+        assert detail.contains("\"fixed_cost\":\"100\",\"reward_account\":\"stake1u9cvenp8jgmmlagwly9zm4jhfh47clyg52rc3ty3d049e5q8yz2zn\",\"owners\":[\"stake1u9cvenp8jgmmlagwly9zm4jhfh47clyg52rc3ty3d049e5q8yz2zn\"],")
+        assert detail.contains("\"registration\":[\"${std.enc.hex_32(tx_id(1))}\",\"${std.enc.hex_32(tx_id(4))}\",\"${std.enc.hex_32(tx_id(7))}\"],\"retirement\":[\"${std.enc.hex_32(tx_id(3))}\",\"${std.enc.hex_32(tx_id(5))}\"]")
+        assert ask(history, db, pin, state.time, 1, "/pools/$VECTOR_POOL/relays")? ==
+            "[{\"ipv4\":null,\"ipv6\":null,\"dns\":\"95.216.203.144\",\"dns_srv\":null,\"port\":5520}]"
+        assert ask(history, db, pin, state.time, 1, "/pools/$GOLDEN_POOL/relays")? ==
+            "[{\"ipv4\":\"127.0.0.1\",\"ipv6\":\"2001:db8::1\",\"dns\":null,\"dns_srv\":null,\"port\":3000},{\"ipv4\":null,\"ipv6\":null,\"dns\":\"relay.example.com\",\"dns_srv\":null,\"port\":3001},{\"ipv4\":null,\"ipv6\":null,\"dns\":null,\"dns_srv\":\"relay.example.com\",\"port\":0}]"
+        assert ask(history, db, pin, state.time, 1, "/pools/$VECTOR_POOL/metadata")? ==
+            "{\"pool_id\":\"$VECTOR_POOL\",\"hex\":\"591db26a124cfa7fdce75ec3f518b1e613703dafe032afc8b625f7ff\",\"url\":\"https://storage.googleapis.com/vectorpool/VT002.metadata.json\",\"hash\":\"cbe99d14070925686c00605f317f01aa73134e5b9b808ac8f751f79bb14ed5d1\",\"error\":{\"code\":\"UNKNOWN_ERROR\",\"message\":\"The metadata file is not fetched.\"},\"ticker\":null,\"name\":null,\"description\":null,\"homepage\":null}"
+        let extended = ask(history, db, pin, state.time, 1, "/pools/extended", apitypes.Page { number: 4, count: 1 })?
+        assert extended.contains("\"pool_id\":\"$GOLDEN_POOL\"")
+        assert extended.contains("\"declared_pledge\":\"1\",\"margin_cost\":0.1,\"fixed_cost\":\"5\",\"metadata\":{\"url\":\"consensus.pool\",\"hash\":\"7b7d\",")
+
+        assert outcome(history, db, pin, state.time, "/pools/pool1xyz") is .Err(.Invalid { .. })
+        assert outcome(history, db, pin, state.time, "/pools/$NOBODY") is .Err(.Missing)
+        assert outcome(history, db, pin, state.time, "/pools/${std.text.repeat("00", 28)}/blocks") is .Err(.Missing)
+        assert outcome(history, db, pin, state.time, "/epochs/3") is .Err(.Missing)
+        assert outcome(history, db, pin, state.time, "/epochs/x") is .Err(.Invalid { .. })
+        assert outcome(history, db, pin, state.time, "/epochs/0/blocks/$NOBODY") is .Err(.Missing)
+        assert outcome(history, db, pin, state.time, "/epochs/1/parameters") is .Ok(.None)
+        assert outcome(history, db, pin, state.time, "/pools/$VECTOR_POOL/votes") is .Ok(.None)
+        assert outcome(history, db, pin, state.time, "/blocks/1") is .Ok(.None)
+        db.unpin(move pin)
+    }
+}

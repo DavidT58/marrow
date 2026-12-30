@@ -1,0 +1,482 @@
+// `/pools…`: the pools from the history, and their live stake from the ledger records at the pin.
+namespace bfepochs
+
+// The record of each delegating account in the ledger index (`poolanswers/records.blood`): at
+// 0x81 and its credential, [pool, live stake].
+priv const LIVE_DELEGATION: u8 = 0x81
+/// The most delegation records that one answer reads.
+priv const MAX_SCANNED: u64 = 4_194_304
+
+priv struct Live {
+    /// The live stake of all delegating accounts.
+    total: u64
+    /// For each pool asked for.
+    stakes: Vec<u64>
+    delegators: Vec<u64>
+}
+
+priv fn pools_route(
+    history: store.Store, db: store.Store, pin: store.Pin, network: u8, rest: [str], page: apitypes.Page,
+) -> Option<str> needs { store.Native } fails { apitypes.Error } {
+    let current = read_tip(history)?
+    if rest.is_empty() { return .Some(pool_list(history, current, page)?) }
+    if rest.len() == 1 {
+        if rest[0] == "extended" { return .Some(extended_list(history, db, pin, current, page)?) }
+        if rest[0] == "retired" { return .Some(retirement_list(history, current, false, page)?) }
+        if rest[0] == "retiring" { return .Some(retirement_list(history, current, true, page)?) }
+    }
+    if rest.len() > 2 { return .None }
+    let action: view str = if rest.len() == 2 { rest[1] } else { "" }
+    let known = rest.len() == 1 || action == "history" || action == "metadata" || action == "relays"
+        || action == "delegators" || action == "blocks" || action == "updates"
+    if !known { return .None }
+    let id = pool_id(rest[0])?
+    let .Some(pool) = find_pool(history, id)? else { fail .Missing }
+    // A pool is in the history only after a block.
+    let .Some(epoch) = current else { fail internal("a pool without a block") }
+    let body = if action == "history" {
+        pool_history(history, epoch, id, page)?
+    } else if action == "metadata" {
+        pool_metadata(pool, id)?
+    } else if action == "relays" {
+        pool_relays(pool)?
+    } else if action == "delegators" {
+        delegators(history, db, pin, network, id, page)?
+    } else if action == "blocks" {
+        pool_blocks(history, db, pin, id, page)?
+    } else if action == "updates" {
+        pool_updates(history, id, page)?
+    } else {
+        pool_detail(history, db, pin, network, epoch, id, pool)?
+    }
+    return .Some(body)
+}
+
+priv fn pool_id(text: str) -> [u8; 28] fails { apitypes.Error } {
+    let bytes = if text.len() == 56 && !text.starts_with("pool1") {
+        std.enc.hex_decode_vec(text) catch { _ => fail bad_pool() }
+    } else {
+        apiaddr.unbech32("pool", text) catch { _ => fail bad_pool() }
+    }
+    if bytes.len() != 28 { fail bad_pool() }
+    hash28(bytes.view_of())?
+}
+
+priv fn bad_pool() -> apitypes.Error { apitypes.Error.Invalid { reason: "Invalid or malformed pool id format." } }
+
+priv fn find_pool(history: store.Store, id: [u8; 28]) -> Option<Pool> needs { store.Native } fails { apitypes.Error } {
+    if bfrows.get(history, pool_key(id).view_of())? is .Some(data) { .Some(read_pool(data.view_of())?) } else { .None }
+}
+
+/// The pools that the ledger holds in `current`, in the order of their first registration.
+priv fn active_pools(history: store.Store, current: u64) -> Vec<[u8; 28]>
+    needs { store.Native } fails { apitypes.Error } {
+    let out: Vec<[u8; 28]> = []
+    for row in scan_all(history, bfrows.key(REGISTERED, []).view_of())? {
+        let id = hash28(row.value.view_of())?
+        let .Some(pool) = find_pool(history, id)? else { fail corrupt("pool list") }
+        if !pool.retired(current) { out.push(id) }
+    }
+    out
+}
+
+priv fn pool_list(history: store.Store, tip: Option<u64>, page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(current) = tip else { return "[]" }
+    let ids = active_pools(history, current)?
+    let items: Vec<str> = []
+    for at in window(ids.len(), page) { items.push("\"${apiaddr.pool(ids[at])}\"") }
+    json_list(items)
+}
+
+/// The pools whose latest retirement is done (`upcoming` false) or ahead (true), by its epoch and
+/// the place of its certificate.
+priv fn retirement_list(history: store.Store, tip: Option<u64>, upcoming: bool, page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let .Some(current) = tip else { return "[]" }
+    let found: Vec<(u64, [u8; 28])> = []
+    // The table and the length of the epoch that all retirement rows share.
+    for row in scan_all(history, [RETIREMENTS, 0, 0, 0, 8])? {
+        if row.key.len() != 29 { fail corrupt("retirement") }
+        let epoch = std.bytes.load_u64_be(row.key.view_of(), 5)
+        if (epoch > current) == upcoming { found.push((epoch, hash28(row.value.view_of())?)) }
+    }
+    let items: Vec<str> = []
+    for at in window(found.len(), page) {
+        let (epoch, id) = found[at]
+        let out = "{"
+        json_text(mut out, "pool_id", apiaddr.pool(id))
+        json_uint(mut out, "epoch", epoch)
+        out.push("}")
+        items.push(move out)
+    }
+    json_list(items)
+}
+
+priv fn extended_list(
+    history: store.Store, db: store.Store, pin: store.Pin, tip: Option<u64>, page: apitypes.Page,
+) -> str needs { store.Native } fails { apitypes.Error } {
+    let .Some(current) = tip else { return "[]" }
+    let ids = active_pools(history, current)?
+    let shown: Vec<[u8; 28]> = []
+    for at in window(ids.len(), page) { shown.push(ids[at]) }
+    let live = live_stakes(db, pin, shown.view_of())?
+    let epoch = epoch_row(history, current)?
+    let items: Vec<str> = []
+    for i in 0..shown.len() {
+        let id = shown[i]
+        let .Some(pool) = find_pool(history, id)? else { fail corrupt("pool list") }
+        let field = certificate_field(pool)
+        let entries = registration(pool.kind, field.view_of())?
+        let .PoolRegistration { pool: params } = entries[0].certificate else { fail corrupt("pool certificate") }
+        let active = if pool_epoch(history, id, current)? is .Some(record) { record.stake } else { 0 }
+        let out = "{"
+        json_text(mut out, "pool_id", apiaddr.pool(id))
+        json_text(mut out, "hex", std.enc.hex_str(id))
+        json_amount(mut out, "active_stake", active)
+        json_amount(mut out, "live_stake", live.stakes[i])
+        json_float(mut out, "live_saturation", saturation(live.stakes[i], epoch))
+        json_uint(mut out, "blocks_minted", pool.blocks)
+        json_amount(mut out, "declared_pledge", params.pledge)
+        json_float(mut out, "margin_cost", share(params.margin.numerator, params.margin.denominator))
+        json_amount(mut out, "fixed_cost", params.cost)
+        if params.metadata is .Some(metadata) {
+            let content = "{"
+            reference_fields(mut content, metadata)
+            content.push("}")
+            json_raw(mut out, "metadata", content)
+        } else {
+            json_raw(mut out, "metadata", "null")
+        }
+        out.push("}")
+        items.push(move out)
+    }
+    json_list(items)
+}
+
+priv fn pool_detail(
+    history: store.Store, db: store.Store, pin: store.Pin, network: u8, current: u64, id: [u8; 28], pool: Pool,
+) -> str needs { store.Native } fails { apitypes.Error } {
+    let field = certificate_field(pool)
+    let entries = registration(pool.kind, field.view_of())?
+    let .PoolRegistration { pool: params } = entries[0].certificate else { fail corrupt("pool certificate") }
+    let epoch = epoch_row(history, current)?
+    let live = live_stakes(db, pin, [id])?
+    let active = if pool_epoch(history, id, current)? is .Some(record) { record.stake } else { 0 }
+    // The stake of the owners that delegate to the pool.
+    let pledged: u64 = 0
+    let owners: Vec<str> = []
+    for owner in params.owners {
+        let credential: address.Credential = .Key { hash: owner }
+        if live_delegation(db, pin, credential)? is .Some((to, stake)) && to == id { pledged = add(pledged, stake)? }
+        owners.push("\"${stake_address(network, credential)?}\"")
+    }
+    let registrations: Vec<str> = []
+    let retirements: Vec<str> = []
+    for row in scan_all(history, bfrows.key(POOL_CERTS, id).view_of())? {
+        if row.value.len() != CERT_BYTES { fail corrupt("certificate") }
+        let tx = "\"${std.enc.hex_str(row.value[9..41])}\""
+        if row.value[0] == CERT_REGISTRATION { registrations.push(move tx) } else { retirements.push(move tx) }
+    }
+    let out = "{"
+    json_text(mut out, "pool_id", apiaddr.pool(id))
+    json_text(mut out, "hex", std.enc.hex_str(id))
+    json_text(mut out, "vrf_key", std.enc.hex_32(params.vrf))
+    json_uint(mut out, "blocks_minted", pool.blocks)
+    json_uint(mut out, "blocks_epoch", blocks_in(history, id, current)?)
+    json_amount(mut out, "live_stake", live.stakes[0])
+    json_float(mut out, "live_size", share(live.stakes[0], live.total))
+    json_float(mut out, "live_saturation", saturation(live.stakes[0], epoch))
+    json_uint(mut out, "live_delegators", live.delegators[0])
+    json_amount(mut out, "active_stake", active)
+    json_float(mut out, "active_size", share(active, epoch.stake ?? 0))
+    json_amount(mut out, "declared_pledge", params.pledge)
+    json_amount(mut out, "live_pledge", pledged)
+    json_float(mut out, "margin_cost", share(params.margin.numerator, params.margin.denominator))
+    json_amount(mut out, "fixed_cost", params.cost)
+    json_text(mut out, "reward_account", apiaddr.encode(params.reward_account.bytes())?)
+    json_raw(mut out, "owners", json_list(owners))
+    json_raw(mut out, "registration", json_list(registrations))
+    json_raw(mut out, "retirement", json_list(retirements))
+    // Calidus keys (CIP-151) need the signature of their metadata to be checked, which is not done.
+    json_raw(mut out, "calidus_key", "null")
+    out.push("}")
+    out
+}
+
+priv fn pool_history(history: store.Store, current: u64, id: [u8; 28], page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let prefix = bfrows.key(POOL_HISTORY, id)
+    // The record of the current epoch is the newest one, and it is not listed yet.
+    let newest = history.state_page(prefix.view_of(), 0, 1, true) catch { e => fail store_failed(e) }
+    let skip = offset(page)
+    if page.descending && !newest.is_empty() && bfrows.locate(newest[0].key.view_of())?.height >= current { skip += 1 }
+    let rows = history.state_page(prefix.view_of(), skip, page.count, page.descending) catch {
+        e => fail store_failed(e),
+    }
+    let items: Vec<str> = []
+    for row in rows {
+        let epoch = bfrows.locate(row.key.view_of())?.height
+        if epoch >= current { continue }
+        let record = read_pool_epoch(row.value.view_of())?
+        let total = epoch_row(history, epoch)?.stake ?? 0
+        let out = "{"
+        json_uint(mut out, "epoch", epoch)
+        json_uint(mut out, "blocks", blocks_in(history, id, epoch)?)
+        json_amount(mut out, "active_stake", record.stake)
+        json_float(mut out, "active_size", share(record.stake, total))
+        json_uint(mut out, "delegators_count", record.delegators)
+        json_amount(mut out, "rewards", record.rewards)
+        json_amount(mut out, "fees", operator_fees(record)?)
+        out.push("}")
+        items.push(move out)
+    }
+    json_list(items)
+}
+
+priv fn pool_epoch(history: store.Store, id: [u8; 28], epoch: u64) -> Option<PoolEpoch>
+    needs { store.Native } fails { apitypes.Error } {
+    if bfrows.get(history, history_key(id, epoch).view_of())? is .Some(data) {
+        .Some(read_pool_epoch(data.view_of())?)
+    } else {
+        .None
+    }
+}
+
+priv fn blocks_in(history: store.Store, id: [u8; 28], epoch: u64) -> u64 needs { store.Native } fails { apitypes.Error } {
+    if bfrows.get(history, count_key(id, epoch).view_of())? is .Some(data) { bfrows.uint(data.view_of())? } else { 0 }
+}
+
+priv fn pool_metadata(pool: Pool, id: [u8; 28]) -> str fails { apitypes.Error } {
+    let field = certificate_field(pool)
+    let entries = registration(pool.kind, field.view_of())?
+    let .PoolRegistration { pool: params } = entries[0].certificate else { fail corrupt("pool certificate") }
+    let .Some(metadata) = params.metadata else { return "{}" }
+    let out = "{"
+    json_text(mut out, "pool_id", apiaddr.pool(id))
+    json_text(mut out, "hex", std.enc.hex_str(id))
+    reference_fields(mut out, metadata)
+    out.push("}")
+    out
+}
+
+// The reference that the certificate gives. This server fetches nothing from outside the chain,
+// so the content of the file is missing.
+priv fn reference_fields(mut out: str, metadata: certificates.Metadata) {
+    json_text(mut out, "url", std.text.from_utf8_lossy(metadata.url))
+    json_text(mut out, "hash", std.enc.hex_str(metadata.hash))
+    json_raw(mut out, "error", "{\"code\":\"UNKNOWN_ERROR\",\"message\":\"The metadata file is not fetched.\"}")
+    json_raw(mut out, "ticker", "null")
+    json_raw(mut out, "name", "null")
+    json_raw(mut out, "description", "null")
+    json_raw(mut out, "homepage", "null")
+}
+
+priv fn pool_relays(pool: Pool) -> str fails { apitypes.Error } {
+    let field = certificate_field(pool)
+    let entries = registration(pool.kind, field.view_of())?
+    let .PoolRegistration { pool: params } = entries[0].certificate else { fail corrupt("pool certificate") }
+    let items: Vec<str> = []
+    for relay in params.relays { items.push(relay_json(relay)) }
+    json_list(items)
+}
+
+priv fn relay_json(relay: certificates.Relay) -> str {
+    let port: Option<u16> = .None
+    let ipv4 = "null"
+    let ipv6 = "null"
+    let dns = "null"
+    let srv = "null"
+    match relay {
+        .SingleHostAddr { port: number, ipv4: four, ipv6: six } => {
+            port = number
+            if four is .Some(ip) { ipv4 = "\"${ipv4_text(ip)}\"" }
+            if six is .Some(ip) { ipv6 = "\"${ipv6_text(ip)}\"" }
+        }
+        .SingleHostName { port: number, name } => {
+            port = number
+            dns = std.json.encode(std.text.from_utf8_lossy(name))
+        }
+        .MultiHostName { name } => {
+            srv = std.json.encode(std.text.from_utf8_lossy(name))
+        }
+    }
+    let out = "{"
+    json_raw(mut out, "ipv4", ipv4)
+    json_raw(mut out, "ipv6", ipv6)
+    json_raw(mut out, "dns", dns)
+    json_raw(mut out, "dns_srv", srv)
+    // The reference writes 0 for a relay without a port, which an SRV name never has.
+    json_uint(mut out, "port", if port is .Some(number) { number.to_u64() } else { 0 })
+    out.push("}")
+    out
+}
+
+priv fn ipv4_text(ip: [u8]) -> str { "${ip[0]}.${ip[1]}.${ip[2]}.${ip[3]}" }
+
+// The certificate writes four 32-bit words, each little-endian. The text is that of RFC 5952, with
+// a dotted IPv4 tail for a mapped and a compatible address.
+priv fn ipv6_text(written: [u8; 16]) -> str {
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0..16u64 { bytes[i] = written[i - i % 4 + 3 - i % 4] }
+    let groups: [u64; 8] = [0; 8]
+    for i in 0..8u64 { groups[i] = (bytes[2 * i].to_u64() << 8) | bytes[2 * i + 1].to_u64() }
+    let upper_zero = groups[0] == 0 && groups[1] == 0 && groups[2] == 0 && groups[3] == 0 && groups[4] == 0
+    if upper_zero && (groups[5] == 0xffff || (groups[5] == 0 && groups[6] != 0)) {
+        let head = if groups[5] == 0 { "::" } else { "::ffff:" }
+        return "$head${ipv4_text(bytes[12..16])}"
+    }
+    // The first of the longest runs of two or more zero groups becomes `::`.
+    let start: u64 = 8
+    let length: u64 = 1
+    let run: u64 = 0
+    for i in 0..8u64 {
+        if groups[i] == 0 {
+            run += 1
+            if run > length {
+                length = run
+                start = i + 1 - run
+            }
+        } else {
+            run = 0
+        }
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < 8 {
+        if i == start {
+            out.push("::")
+            i += length
+        } else {
+            if i > 0 && i != start + length { out.push(":") }
+            out.push(hex_group(groups[i]))
+            i += 1
+        }
+    }
+    out
+}
+
+// A group of an IPv6 address in lower case without leading zeros.
+priv fn hex_group(value: u64) -> str {
+    let digits = std.enc.hex_str([(value >> 8).to_u8(), (value & 0xff).to_u8()])
+    let from: u64 = 0
+    while from < 3 && digits.byte(from) == '0' { from += 1 }
+    "${digits[from..]}"
+}
+
+priv fn delegators(
+    history: store.Store, db: store.Store, pin: store.Pin, network: u8, id: [u8; 28], page: apitypes.Page,
+) -> str needs { store.Native } fails { apitypes.Error } {
+    let items: Vec<str> = []
+    for row in bfrows.page(history, bfrows.key(DELEGATORS, id).view_of(), page)? {
+        let credential = credential_of(row.value.view_of())?
+        // The history and the ledger records are at the same tip.
+        let .Some((to, stake)) = live_delegation(db, pin, credential)? else {
+            fail internal("the ledger does not hold a delegator of the history")
+        }
+        if to != id { fail internal("the ledger does not hold a delegator of the history") }
+        let out = "{"
+        json_text(mut out, "address", stake_address(network, credential)?)
+        json_amount(mut out, "live_stake", stake)
+        out.push("}")
+        items.push(move out)
+    }
+    json_list(items)
+}
+
+priv fn pool_blocks(history: store.Store, db: store.Store, pin: store.Pin, id: [u8; 28], page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let heights: Vec<u64> = []
+    for row in bfrows.page(history, bfrows.key(POOL_BLOCKS, id).view_of(), page)? {
+        heights.push(bfrows.locate(row.key.view_of())?.height)
+    }
+    block_hashes(db, pin, heights.view_of())?
+}
+
+priv fn pool_updates(history: store.Store, id: [u8; 28], page: apitypes.Page) -> str
+    needs { store.Native } fails { apitypes.Error } {
+    let items: Vec<str> = []
+    for row in bfrows.page(history, bfrows.key(POOL_CERTS, id).view_of(), page)? {
+        if row.value.len() != CERT_BYTES { fail corrupt("certificate") }
+        let out = "{"
+        json_text(mut out, "tx_hash", std.enc.hex_str(row.value[9..41]))
+        json_uint(mut out, "cert_index", bfrows.locate(row.key.view_of())?.index)
+        json_text(mut out, "action", if row.value[0] == CERT_REGISTRATION { "registered" } else { "deregistered" })
+        out.push("}")
+        items.push(move out)
+    }
+    json_list(items)
+}
+
+/// The stored certificate as the certificates field of a transaction, which `certificates` reads.
+priv fn certificate_field(pool: Pool) -> Vec<u8> {
+    let field: Vec<u8> = [0x81]
+    field.push_bytes(pool.certificate.view_of())
+    field
+}
+
+priv fn registration(kind: u8, field: [u8]) -> Vec<certificates.Entry> from { field } fails { apitypes.Error } {
+    certificates.parse(kind, field) catch { cbor.Error { .. } => fail corrupt("pool certificate") }
+}
+
+priv fn live_value(data: [u8]) -> ([u8; 28], u64) fails { apitypes.Error } {
+    try {
+        let d = cbor.Decoder.standard(data)?
+        if d.array(data)? != .Some(2) { fail internal("corrupt ledger delegation record") }
+        let id = hash28(d.bytes_slice(data)?)?
+        let stake = d.u64(data)?
+        d.expect_end()?
+        (id, stake)
+    } catch {
+        cbor.Error { .. } => fail internal("corrupt ledger delegation record"),
+        e => fail e,
+    }
+}
+
+/// The pool and live stake of an account at the pinned tip, `.None` when it delegates to none.
+priv fn live_delegation(db: store.Store, pin: store.Pin, credential: address.Credential) -> Option<([u8; 28], u64)>
+    needs { store.Native } fails { apitypes.Error } {
+    let key: Vec<u8> = [LIVE_DELEGATION]
+    key.push_bytes(credential_bytes(credential))
+    let found = pin.get(db, key.view_of()) catch { e => fail store_failed(e) }
+    if found is .Some(data) { .Some(live_value(data.view_of())?) } else { .None }
+}
+
+/// The live stake and delegators of each of the distinct `ids`, and the total live stake.
+priv fn live_stakes(db: store.Store, pin: store.Pin, ids: [[u8; 28]]) -> Live
+    needs { store.Native } fails { apitypes.Error } {
+    let order: Vec<u64> = []
+    for i in 0..ids.len() { order.push(i) }
+    order.sort_by { a, b => std.bytes.cmp(ids[a], ids[b]) }
+    let live = Live { total: 0, stakes: Vec.filled(ids.len(), 0u64), delegators: Vec.filled(ids.len(), 0u64) }
+    let from: Vec<u8> = [LIVE_DELEGATION]
+    let scanned: u64 = 0
+    loop {
+        let rows = pin.scan(db, from.view_of(), SCAN, .Prefix(1)) catch { e => fail store_failed(e) }
+        scanned += rows.len()
+        if scanned > MAX_SCANNED { fail .TooLarge }
+        for row in rows {
+            let (id, stake) = live_value(row.value.view_of())?
+            live.total = add(live.total, stake)?
+            let found = try std.slice.binary_search_by(order.view_of()) { i => std.bytes.cmp(ids[i], id) }
+            if found is .Ok(at) {
+                let i = order[at]
+                live.stakes[i] = add(live.stakes[i], stake)?
+                live.delegators[i] += 1
+            }
+        }
+        if rows.len() < SCAN { break }
+        from = rows[rows.len() - 1].key.clone()
+        from.push(0)
+    }
+    live
+}
+
+priv fn share(part: u64, whole: u64) -> f64 {
+    if whole == 0 { 0.0 } else { part.to_f64() / whole.to_f64() }
+}
+
+// The stake over the saturation point, the circulation over the target number of pools.
+priv fn saturation(stake: u64, epoch: Epoch) -> f64 {
+    if epoch.circulation == 0 { 0.0 } else { stake.to_f64() * epoch.n_opt.to_f64() / epoch.circulation.to_f64() }
+}

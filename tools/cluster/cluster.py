@@ -38,7 +38,8 @@ connected to each other and go on. The relay and the reader must catch up.
 slow-reader: two downstreams with a tiny receive window ask the relay for its chain about
 4 MB over, 100 ranges in flight at most; one reads 512 B/s, the other half a mux segment
 and nothing more. The relay's send buffers are capped (in the private network only), so its
-writes to them block. Over 45 s it must keep following the producers and serving the reader.
+writes to them block. Over 120 s it must keep following the producers and serving the reader.
+The reader that continues at 512 B/s must get all requested ranges when it drains.
 bad-body: the relay hears of no new block until the producers' chains fork at its tip. It
 asks for the longer branch, hears of the shorter one, and gets the first block of the longer
 branch with a synthetic transaction in its body: the header is authentic and no longer
@@ -85,7 +86,7 @@ SILENT = (20, 40)
 CUT_AT = 15
 STEPPED = ("outage", "slow-reader", "bad-body")  # drive() runs these step by step
 OUTAGE = 20  # seconds without any producer
-SLOW_WINDOW = 45  # seconds with the slow downstreams
+SLOW_WINDOW = 120  # cross several stall deadlines and the first window update
 ALONE = 20  # seconds for the relay to take the genuine branch over the faulted connections
 RECOVERY = 90  # seconds after their reset
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -666,8 +667,9 @@ class Cluster:
             d["stuck_s"] >= (0.25 if d["closed_by_relay"] else 10)
             and d["answered_in_window"] < copies for d in downstreams)
         self.verdicts[intact] = all(
-            not d["mismatched"] and (d["answered_ranges"] == copies or d["closed_by_relay"])
-            for d in downstreams)
+            not d["mismatched"] and not d["error"]
+            and (d["answered_ranges"] == copies or (not reader.rate and d["closed_by_relay"]))
+            for reader, d in zip(readers, downstreams))
         self.extra = {"window_s": SLOW_WINDOW, "range_blocks": len(blocks), "ranges": copies,
                       "range_bytes": sum(map(len, blocks)), "downstreams": downstreams,
                       "blocks_in_window": len(relayed), "missed_in_window": missing,

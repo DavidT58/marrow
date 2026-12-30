@@ -149,8 +149,8 @@ priv struct State {
     reverse_used: bool = false,
     /// When to drop a finished connection that does not take its last bytes.
     close_by: Option<u64>,
-    /// Since when `out_high` bytes or more have waited, or the connection has been closing.
-    blocked_since: Option<u64>,
+    /// Output that blocks further sends or keeps the input paused.
+    output: transport.OutputWatch,
     /// Since when the reactor has read nothing until the output drains. Sends wait too, so that it
     /// can, and the reply limits do not count.
     paused_since: Option<u64>,
@@ -290,7 +290,7 @@ priv fn start(address: std.sys.SocketAddr) -> std.os.Fd from {}
 /// responder; the uplink frames it. `.Reject` closes the connection.
 pub fn Uplink.turn(
     mut u: Uplink, timeout_ns: Option<u64>, on: (Notice, mut std.bytes.Bytes) -> ingress.Verdict,
-) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
     u.core.turns += 1
     // Notices of drops and finishes since the last turn must not wait for the sockets.
     let told: bool = u.report(on)
@@ -490,7 +490,7 @@ priv fn Uplink.ping(mut u: Uplink, now: u64) needs { std.sys.Poll } fails { std.
 }
 
 /// Drops the connections past a deadline.
-priv fn Uplink.expire(mut u: Uplink, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Uplink.expire(mut u: Uplink, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let due: Vec<(u64, Cause)> = []
     for id in u.core.mux.expired(now) {
         // The mux answers a late handshake, or a stall of an open connection.
@@ -499,12 +499,13 @@ priv fn Uplink.expire(mut u: Uplink, now: u64) needs { std.sys.Net, std.sys.Poll
     }
     for i in 0..u.core.states.len() {
         let id: u64 = u.core.states[i].peer.id
-        if u.reactor.admits(id) {
-            u.core.states[i].blocked_since = .None
-        } else if u.core.states[i].blocked_since is .None {
-            u.core.states[i].blocked_since = .Some(now)
+        if u.core.overdue(i, now) is .Some(cause) {
+            due.push((id, cause))
+        } else if u.reactor.admits(id) && u.core.states[i].paused_since.is_none() {
+            u.core.states[i].output = transport.OutputWatch.new()
+        } else if u.core.states[i].output.stalled(u.reactor, id, now, u.core.config.mux.stall_ns) {
+            due.push((id, .Stalled))
         }
-        if u.core.overdue(i, now) is .Some(cause) { due.push((id, cause)) }
     }
     for (id, cause) in due {
         u.core.mark(id, cause)
@@ -516,7 +517,6 @@ priv fn Uplink.expire(mut u: Uplink, now: u64) needs { std.sys.Net, std.sys.Poll
 priv fn Core.overdue(c: Core, i: u64, now: u64) -> Option<Cause> {
     let state = c.states[i]
     if state.close_by is .Some(at) && at <= now { return .Some(.Local) }
-    if state.blocked_since is .Some(t) && t.saturating_add(c.config.mux.stall_ns) <= now { return .Some(.Stalled) }
     // An ending connection reads nothing more, and a paused one nothing until its output drains:
     // its reply limits wait. A reply can wait in input that this turn did not read yet, for example
     // after a long pause of the caller: judge it once a turn finds nothing more to read.
@@ -538,7 +538,7 @@ priv fn Core.wait(c: Core, timeout_ns: Option<u64>, now: u64) -> Option<u64> {
     let next: Option<u64> = c.mux.deadline()
     for state in c.states {
         next = sooner(next, state.close_by)
-        if state.blocked_since is .Some(t) { next = sooner(next, .Some(t.saturating_add(c.config.mux.stall_ns))) }
+        next = sooner(next, state.output.deadline(c.config.mux.stall_ns))
         if state.cause is .Some(_) || state.session is .None { continue }
         let timers = state.timers
         next = sooner(next, timers.ping_at)
@@ -581,8 +581,8 @@ priv fn Uplink.report(mut u: Uplink, on: (Notice, mut std.bytes.Bytes) -> ingres
     for event in u.events {
         match event {
             .Closed { conn, why } => if u.core.closed(conn, why, on) { told = true },
-            .Paused(id) => u.core.pause(id, true, event),
-            .Resumed(id) => u.core.pause(id, false, event),
+            .Paused(id) => u.core.pause(id, true),
+            .Resumed(id) => u.core.pause(id, false),
             // The uplink has no listener.
             .Accepted(_) => (),
         }
@@ -755,7 +755,7 @@ priv fn Core.add(mut c: Core, peer: Peer, mode: u64, now: u64) {
         },
         read_turn: 0,
         close_by: .None,
-        blocked_since: .None,
+        output: transport.OutputWatch.new(),
         paused_since: .None,
     })
 }
@@ -818,10 +818,11 @@ priv fn Core.mark(mut c: Core, id: u64, cause: Cause) {
     }
 }
 
-priv fn Core.pause(mut c: Core, id: u64, paused: bool, event: transport.Event) {
+priv fn Core.pause(mut c: Core, id: u64, paused: bool) {
     let now: u64 = std.perf.now_ns()
-    // The mux starts or stops its stall clock.
-    let _ = c.mux.event(event, now)
+    // The output clock owns this pause. The mux must not expire a reply
+    // that is still draining, or charge that time to unfinished input.
+    if paused { c.mux.input_paused(id, now) } else { c.mux.input_resumed(id, now) }
     let .Some(i) = c.index.lookup(id) else { return }
     if paused {
         c.states[i].paused_since = .Some(now)

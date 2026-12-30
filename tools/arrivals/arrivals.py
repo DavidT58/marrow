@@ -42,7 +42,6 @@ import math
 import os
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -128,12 +127,6 @@ class Proxy(peers.MessageLink):
         self.flushes.clear()
         self.target, self.gate = target, gate
         self.up()
-
-    def pump(self, source, sink, client, from_target):
-        # The mux writes a message at a time: with Nagle's algorithm the next one would wait
-        # about 40 ms for a delayed acknowledgement, and that would count as the relay's time.
-        sink.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        super().pump(source, sink, client, from_target)
 
     def units(self, header, body, from_target, partial):
         session = partial.setdefault("chain-sync", {"awaiting": False})
@@ -510,6 +503,11 @@ class Network(cluster.Cluster):
                 SCENARIOS[scenario](trial)
                 self.pause(SETTLE)
                 result.update(trial.evaluate())
+                if scenario == "better-first":
+                    a = trial.hash["A"]
+                    trial.checks["the losing header arrived without a fetch of its body"] = (
+                        ("header", a) in trial.gates["A"].sent
+                        and ("block", a) not in trial.gates["A"].wanted)
         except cluster.NodeExit as error:
             if error.name not in names:
                 raise

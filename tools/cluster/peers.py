@@ -426,6 +426,9 @@ class Link:
 
     def pump(self, source, sink, client, from_target):
         """Read segments of `source` into a queue ordered by release time; write to `sink`."""
+        # Do not let a delayed ACK add a second, uncontrolled delay to small
+        # mux messages, such as two competing announcements or a keepalive.
+        sink.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         queue, held, stopped, ready = [], [], set(), threading.Condition()
         order, last, partial = itertools.count(), {}, {}
 

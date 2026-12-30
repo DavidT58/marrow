@@ -104,21 +104,36 @@ The Blockfrost listener can hold four long history reads at once. Another long r
 
 These experimental interfaces target [Ogmios v7 and Blockfrost v0](ROADMAP.md#optional-apis-and-block-production). They do not provide the Ogmios dashboard, server-side file dumps, wallet key derivation or hosted services. Use the [contract checker](tools/apilab/contracts.py) to distinguish tested answers from untested routes.
 
+### Governance documents
+
+By default, Marrow returns the URL and hash of an anchor, without its document. The old proposal metadata route needs the document and returns `404` without it. Marrow never fetches an anchor URL.
+
+To supply public documents, add `--governance-documents public.json` to either launch mode with Blockfrost enabled. The path is relative to the working directory. For example, to include one proposal:
+
+```sh
+hash=$(b2sum -l 256 proposal.json | cut -d' ' -f1)
+jq -n --arg hash "$hash" --rawfile text proposal.json '{($hash): $text}' > public.json
+```
+
+The file maps each lowercase BLAKE2b-256 hash to the original UTF-8 JSON text as a string. Include all spaces and line endings. Use at most 512 documents, 32 KiB per document and 1 MiB for the file. Do not use duplicate keys, a NUL in a string or more than 64 levels of nesting. Marrow checks the file before it opens the database. Restart to change the documents.
+
+Only a proposal or DRep with a matching on-chain anchor can return the data. `json_metadata` holds the value. `bytes` holds `\x` followed by the hexadecimal bytes. The hash checks the content, not the author or the truth of a claim.
+
 ### Check the APIs
 
 Use `python3 tools/apilab/contracts.py fetch` for the pinned schemas and `python3 tools/apilab/ogmios7.py --fetch` for the comparison server. For the named cost model checks, run `python3 tools/apilab/values.py fetch`. Fetch before you enter the isolated network.
 
 The [reference test](tests/builtin_api.py) uses a stopped copy of the stock database and the [expected values](tools/apilab/values.py) at the same point. The [payment](tools/cluster/api_payments.py), [asset](tools/cluster/api_assets.py) and [governance](tools/cluster/api_epoch.py) tests start private networks. Use `--samples DIR` with a new directory for each test. Keep these directories private. They can contain test transactions.
 
-Use `api_assets.py --large-account` to check assets that span many pages. Use `api_epoch.py --large-registry` to check concurrent DRep reads and cancellation. Both commands need `--marrow PATH`. The [withdrawal test](tools/cluster/api_withdrawals.py) checks balances against the ledger. For an account that delegates only to a DRep, Marrow returns the ledger reward balance. Ogmios 7.0.0 returns zero in that case.
+Use `api_assets.py --large-account` to check assets that span many pages. Use `api_epoch.py --large-registry` to check concurrent DRep reads and cancellation. In a separate run, use `api_epoch.py --documents` to check present and missing documents. Each command needs `--marrow PATH`. The [withdrawal test](tools/cluster/api_withdrawals.py) checks balances against the ledger. For an account that delegates only to a DRep, Marrow returns the ledger reward balance. Ogmios 7.0.0 returns zero in that case.
 
 ```sh
-python3 tools/apilab/coverage.py --server-binary .build/bin/marrow --require cases \
-  prime="$PRIME" payments="$PAYMENTS" assets="$ASSETS" governance="$GOVERNANCE" \
-  --out matrix.json
+python3 tools/apilab/coverage.py --server-binary .build/bin/marrow --require cases --require answers \
+  prime="$PRIME" vector="$VECTOR" payments="$PAYMENTS" assets="$ASSETS" \
+  governance="$GOVERNANCE" metadata="$CIP68" balances="$LARGE_ACCOUNT" --out matrix.json
 ```
 
-`--require cases` checks the named cases, including expected errors. Add `--require answers` to require a successful answer on every route. A valid `404` does not meet that requirement. Exit code `2` means incomplete evidence or an input error. Neither check proves ledger agreement or performance.
+Use the recording directories for the same binary. Set `GOVERNANCE` to the `--documents` recording and `CIP68` to the `api_assets.py --cip68` recording. `--require cases` checks the named cases, including expected errors. `--require answers` also requires a successful answer on every route. A valid `404` does not meet that requirement. Exit code `2` means incomplete evidence or an input error. Neither check proves ledger agreement or performance.
 
 For a [balance check](tools/apilab/balances.py), set `STOCK` to the directory that `values.py record` wrote. Use `--dump "$STOCK"` instead of `--state "$STOCK"` for a pinned `stock.tsv` and `stock-epoch.json` with detailed rows. These files must come from the reference node.
 

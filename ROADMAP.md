@@ -150,6 +150,8 @@ The [long fork test](tools/cluster/contested.py) used two independent branches w
 
 With `--ledger-peers`, the [same test](tools/cluster/contested.py) uses no trusted root. Ten proxy addresses with synthetic stake serve two independent branches. Both relays stopped at height 2,160 with four endpoints available. When all ten became available, both dropped the sparse peers and served the entire denser branch. With `--keep-sparse-online`, Marrow also finished after the sparse peers reconnected. The stock relay reached only 2,160 blocks past the fork in 600 s in that case.
 
+The [transaction request test](tests/tx_init_delay.py) passed 14 cases against node 10.1.4, 10.4.1, 10.5.3, 11.2.4 and Dingo 0.103.3. In `run`, the first request asks for three IDs 60 seconds after `MsgInit`, not after the handshake. KeepAlive still works during the delay. Only the node 11 profile uses `TxSubmissionInitDelay` from the configuration. The three-ID test also matched the order of requests for two bodies and then one. In `serve`, the first request asks for ten IDs immediately.
+
 The [Byron check](tests/byron.py) sent four original historical payments through two Marrow relays to a stock node in the isolated lab. The [pool check](tools/txexercise/run.py) uses a separate private network. The Dingo limit counts the submitted bytes and the outputs that the pool retains. The monitor reports the ledger measure. A payment can fit the second limit and wait at the first.
 
 The [watermark checks](tools/txexercise/watermarks.py) cover eviction of an oldest payment, removal of its dependent, immediate refusal above the rejection threshold and reuse of the same session. All 33 checks passed in each of Babbage and Conway in `serve` mode. The separate `run` scenarios passed all 32 checks in each era. These scenarios keep the different rollback rules of the two launch modes.
@@ -305,15 +307,15 @@ The [pinned contract checker](tools/apilab/contracts.py) covers 34 Ogmios method
 
 ### API results
 
-One Linux executable (`91eec260c783`) passed all 238 named cases in the [coverage matrix](tools/apilab/coverage.py). Seven recordings supplied 1,272 exchanges. The Prime testnet sample ends at block 58,537 and the Vector mainnet sample at 504,627. The other five samples use private Conway chains. Each sample records the executable digest. The checks cover the response format, method, status and case expectations, not every value in every result.
+One Linux executable (`b74f920d2621`) passed all 238 named cases and the successful-answer check in the [coverage matrix](tools/apilab/coverage.py). Seven recordings supplied 1,279 exchanges. The Prime testnet sample ends at block 58,537 and the Vector mainnet sample at 504,627. The other five samples use private Conway chains. Each sample records the executable digest. The checks cover the response format, method, status and case expectations, not every value in every result.
 
 | Interface | Successful reply | Only expected errors | No request |
 | --- | ---: | ---: | ---: |
 | Ogmios JSON-RPC | 34 | 0 | 0 |
 | Ogmios HTTP health and metrics | 2 | 0 | 0 |
-| Blockfrost | 115 | 1 | 0 |
+| Blockfrost | 116 | 0 | 0 |
 
-The [older proposal metadata route](https://github.com/blockfrost/blockfrost-backend-ryo/blob/97ed2674573e9bb2066b7eb64af915643b56af73/src/routes/governance/proposals/tx-hash/cert-index/metadata.ts) needs a document from outside the chain. Marrow does not fetch it. The route gave `404`. The action-ID route returned the on-chain anchor. The check that requires a successful answer on every route remains **unproven**.
+The [older proposal metadata route](https://github.com/blockfrost/blockfrost-backend-ryo/blob/97ed2674573e9bb2066b7eb64af915643b56af73/src/routes/governance/proposals/tx-hash/cert-index/metadata.ts) needs a document from outside the chain. Both modes returned the exact bytes of a [local document](README.md#governance-documents) with a matching hash and refused to start after a one-byte change. Without that file, all named cases still passed, but this route gave only `404`. The action-ID route still returned the on-chain anchor. Neither mode fetches URLs.
 
 The [stock client check](tools/apilab/client/proof.mjs) passed 24 reads with `@cardano-ogmios/client` 7.0.0 and `@blockfrost/blockfrost-js` 6.2.0 on Prime testnet. The [private payment test](tools/cluster/api_payments.py) passed 120 checks in each launch mode. It included duplicate and conflicting payments, invalid request bodies, script budgets and inclusion by a stock producer. With two payments pending, the first `/network` read gave the committed supply. Only the fees left circulation after inclusion.
 
@@ -338,6 +340,8 @@ The [history upgrade test](tests/api_upgrade.py) changed from format 2 to 3 and 
 The [direct Ogmios check](tools/apilab/ogmios7.py) compares the v7 server on the stock node with the built-in service. It counts a closed reference connection as missing evidence. The [Dingo comparison](tools/apilab/paired.py) can start with two empty stores or two closed copies. The time to open an existing store does not count as sync time. The [moving-tip test](tools/cluster/api_load.py) measures block delivery with and without API requests. The [fork test](tools/cluster/api_switch.py) checks that the service never mixes the two branches.
 
 At Vector mainnet block 504,627, [both launch modes](tools/apilab/reopen.py) gave the expected results for 15 Ogmios and 25 Blockfrost requests on one copy without a peer. These included [balances](tools/apilab/balances.py) from the stock epoch and unspent outputs. At block 10,248,851, seven [certificate and DRep queries](tools/apilab/special.py) matched independent expectations from the stock node and the original block headers.
+
+At Prime mainnet slot 81,950,340, a [cold index and restart](tools/apilab/reopen.py) with `ba6725396a66` passed 129 Blockfrost balance checks in `serve` and again in `run`. The first launch used a closed ledger with no history index. The second used the index of the first. Neither had a peer.
 
 At the pinned Vector mainnet and testnet points, Marrow (`a82904a2d2b4`) matched all 33 available Ogmios 7.0.0 results per network. On each, the reference could not return the Conway genesis and closed the connection on five ledger queries. These six cases do not count as matches.
 

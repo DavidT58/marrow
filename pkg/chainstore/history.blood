@@ -63,9 +63,20 @@ pub enum Outcome {
     Invalid { index: u64, rule: str, detail: str }
 }
 
+/// Work since startup. Count only durable batches, but include the time
+/// spent checking refused candidates. Recovery is not network sync.
+pub struct Totals {
+    pub commits: u64 = 0
+    pub blocks: u64 = 0
+    pub reverted: u64 = 0
+    pub validation_ns: u64 = 0
+    pub commit_ns: u64 = 0
+}
+
 /// A ledger that follows one store.
 pub struct History {
     priv k: u64
+    pub totals: Totals = Totals {}
     priv head: wire.Tip
     // The immutable point: its height, point and block number.
     priv base: u64
@@ -77,12 +88,13 @@ pub struct History {
     priv unusable: bool
 }
 
-/// Replays every stored block from origin into `state`, which must be fresh from
-/// `ledger.start`, and checks each block against its recorded point and the stored index against
-/// the replayed ledger. A rollback can go back `k` block numbers, and never below the store's
-/// immutable height.
-pub fn History.recover(db: store.Store, mut state: ledger.State, k: u64) -> History
-    needs { store.Native, headers.Native, plutus.Native, std.tasks.Tasks } fails { Error } {
+/// Only `finish` can release a recovered history. Dropping a recovery
+/// leaves the store untouched. Discard its partial ledger as well.
+pub struct Recovery {
+    priv history: History
+}
+
+pub fn Recovery.new(state: ledger.State, k: u64) -> Recovery fails { Error } {
     if state.height != 0 || state.point().point != .Origin { fail .Diverged { reason: "the ledger is not at origin" } }
     let h = History {
         k,
@@ -93,11 +105,34 @@ pub fn History.recover(db: store.Store, mut state: ledger.State, k: u64) -> Hist
         journals: std.VecDeque.new(),
         unusable: false,
     }
-    h.replay(db, mut state, 1, db.height(), db.immutable_height())?
-    if state.point() != db.tip() {
+    Recovery { history: h }
+}
+
+/// Return to the supervisor between groups of blocks. A private rollback
+/// in a running node still restores its whole branch before returning.
+pub fn Recovery.advance(mut r: Recovery, db: store.Store, mut state: ledger.State) -> bool
+    needs { store.Native, headers.Native, plutus.Native, std.tasks.Tasks } fails { Error } {
+    let height = r.history.base + r.history.journals.len()
+    if height != state.height { fail .Diverged { reason: "recovery lost its ledger" } }
+    if height < db.height() {
+        let last = std.num.min(height.saturating_add(256), db.height())
+        r.history.replay(db, mut state, height + 1, last, db.immutable_height())?
+    }
+    state.height == db.height()
+}
+
+/// Check the committed point and every index entry before serving this
+/// branch. The progress callback runs only on the supervisor thread.
+pub fn Recovery.finish(move r: Recovery, db: store.Store, state: ledger.State, progress: (u64) -> bool) -> History
+    needs { store.Native } fails { Error } {
+    let Recovery { history: h } = move r
+    if h.base + h.journals.len() != db.height() || state.height != db.height() || state.point() != db.tip() {
         fail .Corrupt { height: db.height(), reason: "the replayed tip is not the stored tip" }
     }
-    try { ledgerindex.verify(db, state)? } catch { e => fail .Index { error: e } }
+    try { ledgerindex.verify_while(db, state, progress)? } catch {
+        ledgerindex.Error.Store { error: .Interrupted } => fail .Store { error: .Interrupted },
+        e => fail .Index { error: e },
+    }
     h.head = db.tip()
     h
 }
@@ -133,7 +168,8 @@ pub fn History.change(h: History, height: u64) -> Option<view ledger.Change> fro
 /// ledger accepts every block and chain selection prefers the new tip to `expected`, the current
 /// one. The store changes only then, in one synced write; otherwise `state` is back on the
 /// current branch on return. Clears the ledger's pending transactions before the ledger moves:
-/// admit them again afterwards.
+/// admit them again afterwards. Header proofs from the candidate are optional.
+/// The ledger rechecks the binding to each block and its actual branch.
 pub fn History.adopt(
     mut h: History,
     mut db: store.Store,
@@ -141,6 +177,7 @@ pub fn History.adopt(
     expected: wire.Tip,
     fork: wire.Point,
     candidate: [Vec<u8>],
+    proofs: [forecast.Prepared] = [],
 ) -> Outcome needs { store.Native, headers.Native, plutus.Native, std.tasks.Tasks } fails { Error } {
     if h.unusable { fail .Unusable }
     if expected != h.head { fail .StaleTip }
@@ -172,8 +209,9 @@ pub fn History.adopt(
     }
     let applied: std.VecDeque<ledger.Change> = std.VecDeque.new()
     let writes: std.VecDeque<Vec<store.Write>> = std.VecDeque.new()
+    let checking = std.perf.now_ns()
     let refused = try {
-        judge(mut state, ours, candidate, mut applied, mut writes)?
+        judge(mut state, ours, candidate, proofs, mut applied, mut writes)?
     } catch {
         e => {
             h.restore(db, mut state, mut applied, old_height)?
@@ -181,6 +219,7 @@ pub fn History.adopt(
             fail e
         },
     }
+    h.totals.validation_ns += std.perf.now_ns() - checking
     match move refused {
         .Some(outcome) => {
             h.restore(db, mut state, mut applied, old_height)?
@@ -196,6 +235,7 @@ pub fn History.adopt(
         let .Some(records) = writes.pop_front() else { break }
         blocks.push(stored_block(candidate[i], change, move records))
     }
+    let storing = std.perf.now_ns()
     let head = try { db.commit(h.head.point, fork, blocks)? } catch {
         e => {
             // The write is not acknowledged. The history stays unusable: the store decides on
@@ -204,6 +244,10 @@ pub fn History.adopt(
             fail .Store { error: e }
         },
     }
+    h.totals.commit_ns += std.perf.now_ns() - storing
+    h.totals.commits += 1
+    h.totals.blocks += candidate.len()
+    h.totals.reverted += old_height - target
     h.head = head
     while applied.pop_front() is .Some(change) { h.journals.push_back(move change) }
     h.trim(head.number, db.immutable_height())
@@ -218,24 +262,24 @@ priv fn judge(
     mut state: ledger.State,
     ours: Option<consensus.SelectView>,
     candidate: [Vec<u8>],
+    proofs: [forecast.Prepared],
     mut applied: std.VecDeque<ledger.Change>,
     mut writes: std.VecDeque<Vec<store.Write>>,
-) -> Option<Outcome> needs { headers.Native, plutus.Native, std.tasks.Tasks } fails { Error } {
-    let i: u64 = 0
-    while i < candidate.len() {
-        for proof in prepare_from(state, candidate, i) {
-            try {
-                applied.push_back(state.apply_prepared(candidate[i], proof)?)
-            } catch {
-                headers.NativeFault { call, code } => fail .Native { call, code },
-                ledger.Error.Refused { rule, detail } => return .Some(.Invalid { index: i, rule, detail }),
-                e => fail .Ledger { error: e },
-            }
-            // The records must be taken while the ledger is exactly at this block.
-            if applied.back() is .Some(change) {
-                writes.push_back(try { ledgerindex.writes(state, change)? } catch { e => fail .Index { error: e } })
-            }
-            i += 1
+) -> Option<Outcome> needs { headers.Native, plutus.Native } fails { Error } {
+    for i in 0..candidate.len() {
+        let next = try {
+            if i < proofs.len() { state.apply_prepared(candidate[i], proofs[i])? }
+            else { state.apply(candidate[i])? }
+        } catch {
+            headers.NativeFault { call, code } => fail .Native { call, code },
+            ledger.Error.Refused { rule, detail } => return .Some(.Invalid { index: i, rule, detail }),
+            e => fail .Ledger { error: e },
+        }
+        // Retain the inverse before encoding the index: a failed encoding
+        // must restore this block too.
+        applied.push_back(move next)
+        if applied.back() is .Some(change) {
+            writes.push_back(try { ledgerindex.writes(state, change)? } catch { e => fail .Index { error: e } })
         }
     }
     let theirs = state.selection()
@@ -285,7 +329,7 @@ priv fn History.replay_block(
     mut state: ledger.State,
     height: u64,
     raw: [u8],
-    proof: ledger.Prepared,
+    proof: forecast.Prepared,
 ) needs { store.Native, headers.Native, plutus.Native } fails { Error } {
     let recorded = try { db.point_at(height)? } catch { e => fail .Store { error: e } }
     let change = try { state.apply_prepared(raw, proof)? } catch {
@@ -315,7 +359,7 @@ priv fn stored_run(db: store.Store, from: u64, to: u64) -> Vec<Vec<u8>> needs { 
 /// Header proofs for the blocks of `chain` from `at`: for a run of them checked in parallel, or
 /// `.Direct` for the next one alone. Applying a block checks its proof against the ledger again,
 /// so a proof made ahead of a fork or an epoch change is not trusted.
-priv fn prepare_from(state: ledger.State, chain: [Vec<u8>], at: u64) -> Vec<ledger.Prepared>
+priv fn prepare_from(state: ledger.State, chain: [Vec<u8>], at: u64) -> Vec<forecast.Prepared>
     needs { headers.Native, std.tasks.Tasks } {
     let end = at
     let bytes: u64 = 0
@@ -336,7 +380,7 @@ priv fn can_prepare(state: ledger.State, raw: [u8], slots: u64) -> bool {
     try { state.can_prepare(blocks.inspect(raw, slots)?.header.slot) } catch { cbor.Error { .. } => false }
 }
 
-priv fn prepare(state: ledger.State, raw: [u8], slots: u64) -> ledger.Prepared needs { headers.Native } {
+priv fn prepare(state: ledger.State, raw: [u8], slots: u64) -> forecast.Prepared needs { headers.Native } {
     try {
         let info = blocks.inspect(raw, slots)?
         state.prepare(raw[info.start..info.end])

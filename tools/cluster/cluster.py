@@ -10,12 +10,13 @@ create-testnet-data`) inside private user, network, mount and pid namespaces. On
 loopback exists there. All keys, databases and logs are on a tmpfs that goes away with the
 run: no key outlives it, and nothing reaches a public network. The stock node and CLI are
 the pinned 10.5.3 release of tools/reference. The chain starts in Babbage and Conway begins
-at epoch 1 (--conway-epoch 0: from genesis; Marrow refuses genesis staking there).
+at epoch 1 (--conway-epoch 0: from genesis).
 
 Topology: stock block producers <-> relay <-> reader (a stock node with the relay as its
-only peer). Each producer link passes a delay proxy of peers.py. A reference node (stock,
-initiator only) follows all producers directly and serves no peer, so the relay stays the
-only path between producers. Observers follow each node and record its chain.
+only peer). Each producer link passes a delay proxy of peers.py, which can also cut, hold or
+change it. A reference node (stock, initiator only) follows all producers directly and
+serves no peer, so the relay stays the only path between producers (except in rollback and
+outage). Observers follow each node and record its chain.
 
 --relay marrow puts `marrow run` in the relay position. --marrow PATH (a binary or a
 release prefix with bin/marrow) also runs `marrow check-config` on the generated files,
@@ -27,6 +28,24 @@ way); silent (from 20 s to 40 s producer 1 announces its blocks and never delive
 the relay); rollback (the relay and producers 2 and 3 do not hear of each other's new
 blocks until the relay's branch has D blocks, D = k by default; then producer 1 stops and
 the partition heals: up to k the relay must switch, beyond k it must not).
+
+These scenarios have two producers and no transaction. They start once the relay follows
+both producers, run step by step with a limit on each step, and end with the check that the
+relay serves its whole chain byte for byte as the producers forged it.
+
+outage: every producer link goes down at once for 20 s, then returns. The producers stay
+connected to each other and go on. The relay and the reader must catch up.
+slow-reader: two downstreams with a tiny receive window ask the relay for its chain about
+4 MB over, 100 ranges in flight at most; one reads 512 B/s, the other half a mux segment
+and nothing more. The relay's send buffers are capped (in the private network only), so its
+writes to them block. Over 45 s it must keep following the producers and serving the reader.
+bad-body: the relay hears of no new block until the producers' chains fork at its tip. It
+asks for the longer branch, hears of the shorter one, and gets the first block of the longer
+branch with a synthetic transaction in its body: the header is authentic and no longer
+commits to the body. The relay must not adopt it, and must take the shorter branch without
+any other block. Then the shorter producer stops and the longer branch is served unchanged,
+on the same connections for 20 s and, if the relay does not take it there, on new ones (the
+stock relay stops fetching from a peer after such a body and keeps the connection).
 
 stdout: one JSON report. Exit status: 0 all checks pass, 1 a check fails, 125 the harness
 fails.
@@ -64,6 +83,11 @@ TOTAL_SUPPLY, DELEGATED_SUPPLY = 30_000_000_000_000, 20_000_000_000_000
 TX_AFTER = 65  # seconds: a node asks a new peer for transactions only after about 60 s
 SILENT = (20, 40)
 CUT_AT = 15
+STEPPED = ("outage", "slow-reader", "bad-body")  # drive() runs these step by step
+OUTAGE = 20  # seconds without any producer
+SLOW_WINDOW = 45  # seconds with the slow downstreams
+ALONE = 20  # seconds for the relay to take the genuine branch over the faulted connections
+RECOVERY = 90  # seconds after their reset
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
@@ -143,6 +167,15 @@ def spread(samples):
             "max": round(ordered[-1][0]), "max_slot": ordered[-1][1]}
 
 
+def rss_mb(pid):
+    status = Path(f"/proc/{pid}/status").read_text()
+    return int(status.split("VmRSS:")[1].split()[0]) // 1024
+
+
+def chain_point(block):
+    return block["slot"], bytes.fromhex(block["hash"])
+
+
 class Node:
     def __init__(self, name, folder, argv, env):
         self.name, self.folder, self.argv, self.env = name, folder, argv, env
@@ -176,6 +209,8 @@ class Cluster:
         self.nodes, self.observers, self.links = {}, {}, {}
         self.tx, self.fork = None, None
         self.marrow_bin = None
+        self.gates = {}  # bad-body: what each producer's links let through
+        self.extra, self.verdicts = {}, {}  # the report and checks of a STEPPED scenario
 
     def cli(self, *argv):
         result = subprocess.run([self.cli_bin, *map(str, argv)], capture_output=True, text=True,
@@ -283,11 +318,17 @@ class Cluster:
     def plan(self):
         """Nodes, their topologies and the delay proxies between producers and the relay."""
         args = self.args
-        majority = self.producers[1:] if args.scenario == "rollback" else []
+        majority = {"rollback": self.producers[1:], "outage": self.producers}.get(args.scenario, [])
         for i, name in enumerate(self.producers, 1):
             to_producer, to_relay = 4000 + i, 4100 + i
-            self.links[name] = [peers.Link(to_producer, RELAY_PORT + i, args.delay),
-                                peers.Link(to_relay, RELAY_PORT, args.delay)]
+            if args.scenario == "bad-body":
+                gate = self.gates[name] = peers.Gate()
+                self.links[name] = [
+                    peers.MessageLink(to_producer, RELAY_PORT + i, args.delay, gate, True),
+                    peers.MessageLink(to_relay, RELAY_PORT, args.delay, gate, False)]
+            else:
+                self.links[name] = [peers.Link(to_producer, RELAY_PORT + i, args.delay),
+                                    peers.Link(to_relay, RELAY_PORT, args.delay)]
             keys = self.run / f"testnet/pools-keys/pool{i}"
             direct = [RELAY_PORT + j for j, other in enumerate(self.producers, 1)
                       if name in majority and other in majority and other != name]
@@ -472,7 +513,10 @@ class Cluster:
         return []
 
     def drive(self):
-        """Run the scenario until --seconds after the system start."""
+        """Run the scenario: until --seconds after the system start, or step by step."""
+        if self.args.scenario in STEPPED:
+            getattr(self, self.args.scenario.replace("-", "_"))()
+            return
         begin = time.monotonic() + (self.start - time.time())
         events = self.events()
         while True:
@@ -489,6 +533,327 @@ class Cluster:
             if now >= self.args.seconds and done:
                 return
             time.sleep(0.1)
+
+    def wait(self, ready, limit):
+        """Poll `ready` while the nodes run, for at most `limit` seconds; its last result."""
+        deadline = time.monotonic() + limit
+        while True:
+            self.check_alive()
+            if (result := ready()) or time.monotonic() >= deadline:
+                return result
+            time.sleep(0.05)
+
+    def pause(self, seconds):
+        self.wait(lambda: False, seconds)
+
+    def hashes(self, name):
+        return [b["hash"] for b in self.observers[name].snapshot()]
+
+    def warm_up(self):
+        """Wait until the relay is in step with both producers and has some immutable blocks."""
+        def ready():
+            relay = self.observers["relay"].snapshot()
+            return (time.time() >= self.start + 20 and len(relay) >= self.args.k + 3
+                    and all(follows(relation(relay, self.observers[p].snapshot()))
+                            for p in self.producers))
+        check = "the relay followed both producers before the fault"
+        self.verdicts[check] = bool(self.wait(ready, 90))
+        return self.verdicts[check]
+
+    def outage(self):
+        """Every producer link goes down at once for OUTAGE seconds; then the peers return."""
+        cut, back, reader_back = names = (
+            "every producer link was cut and the chain went on without the relay",
+            "the relay caught up when the peers returned", "the reader caught up with the relay")
+        self.verdicts.update(dict.fromkeys(names, False))
+        if not self.warm_up():
+            return
+        links = [link for name in self.producers for link in self.links[name]]
+        height = len(self.hashes("reference"))
+        down = time.monotonic()
+        for link in links:
+            link.down()
+        self.step(f"every producer link is down, {height} blocks on the reference")
+        self.pause(1)  # what was on its way arrives
+        quiet_from = time.monotonic()
+        self.pause(OUTAGE - 1)
+        heard = [h for h, times in list(self.observers["relay"].adopted.items())
+                 if times[-1] > quiet_from]
+        missed = self.hashes("reference")[height:]
+        self.verdicts[cut] = all(link.cut for link in links) and not heard and len(missed) >= 3
+        target = self.hashes("reference")[-2]  # not the tip, which may still lose a battle
+        up = time.monotonic()
+        for link in links:
+            link.up()
+        self.step(f"the peers return, {len(missed)} blocks on")
+        self.verdicts[back] = bool(self.wait(lambda: target in self.hashes("relay"), 90))
+        relay_s = time.monotonic() - up
+        self.verdicts[reader_back] = bool(self.wait(lambda: target in self.hashes("reader"), 30))
+        reader_s = time.monotonic() - up
+        self.step(f"the relay has the chain {relay_s:.1f} s after the return, the reader "
+                  f"{reader_s:.1f} s")
+        self.pause(10)
+        self.extra = {"down_at_s": round(down - self.clock_zero(), 1), "outage_s": OUTAGE,
+                      "blocks_missed": len(missed),
+                      "connections_cut": sum(link.cut for link in links),
+                      "connections_refused": sum(link.refused for link in links),
+                      "relay_caught_up_s": round(relay_s, 2),
+                      "reader_caught_up_s": round(reader_s, 2)}
+
+    def clock_zero(self):
+        """The monotonic time of slot 0."""
+        return time.monotonic() - (time.time() - self.start)
+
+    def step(self, message):
+        log(f"{self.args.scenario} at slot {time.time() - self.start:.1f}: {message}")
+
+    def slow_reader(self):
+        """Two downstreams that hardly read ask the relay for its chain many times over; it
+        must keep following the producers and serving the reader."""
+        held, kept, intact = names = (
+            "the relay held unsent data for each slow downstream",
+            "the relay followed the producers and served the reader meanwhile",
+            "the slow downstreams got the blocks that they asked for")
+        self.verdicts.update(dict.fromkeys(names, False))
+        if not self.warm_up():
+            return
+        chain = self.observers["relay"].snapshot()
+        points = [list(chain_point(chain[0])), list(chain_point(chain[-1]))]
+        with reference.Client(RELAY_PORT, self.args.magic) as client:
+            blocks = list(client.fetch(*points))
+        copies = 4_000_000 // sum(map(len, blocks)) + 1
+        # In this private network only: the relay's send buffers for new connections stay
+        # small, so 100 ranges in flight block its writes to a slow downstream.
+        Path("/proc/sys/net/ipv4/tcp_wmem").write_text("4096 16384 65536")
+        readers = [peers.SlowReader(RELAY_PORT, self.args.magic, points, blocks, copies, rate)
+                   for rate in (512, 0)]
+        for reader in readers:
+            reader.start()
+        pid = self.nodes["relay"].process.pid
+        queues, closed = [[] for _ in readers], [None] * len(readers)
+        memory = [rss_mb(pid)]
+        begin = time.monotonic()
+        while time.monotonic() < begin + SLOW_WINDOW:
+            self.check_alive()
+            for i, reader in enumerate(readers):
+                if reader.local_port:
+                    state = peers.send_queue(RELAY_PORT, reader.local_port)
+                    if state and state[0]:
+                        queues[i].append(state[1])
+                    elif closed[i] is None:
+                        closed[i] = round(time.monotonic() - begin, 1)
+            memory.append(rss_mb(pid))
+            time.sleep(0.25)
+        end = time.monotonic()
+        in_window = [(reader.received, reader.batches) for reader in readers]
+        for reader in readers:
+            reader.drain.set()
+        self.wait(lambda: all(r.batches + r.refused >= r.copies or not r.is_alive()
+                              for r in readers), 20)
+        for reader in readers:
+            reader.stopping.set()
+            reader.join(5)
+        relayed, served, missing = self.delays_of(begin, end - 5)
+        self.verdicts[kept] = (len(relayed) >= 3 and not missing
+                               and max(ms for ms, _ in relayed + served) < 5000)
+        downstreams = []
+        for reader, queue, after, (read, answered) in zip(readers, queues, closed, in_window):
+            downstreams.append({**reader.report(), "read_bytes_in_window": read,
+                                "answered_in_window": answered, "relay_closed_after_s": after,
+                                "stuck_s": round(0.25 * sum(q > 0 for q in queue), 1),
+                                "send_queue_max": max(queue, default=0)})
+        self.verdicts[held] = all(
+            d["stuck_s"] >= (0.25 if d["closed_by_relay"] else 10)
+            and d["answered_in_window"] < copies for d in downstreams)
+        self.verdicts[intact] = all(
+            not d["mismatched"] and (d["answered_ranges"] == copies or d["closed_by_relay"])
+            for d in downstreams)
+        self.extra = {"window_s": SLOW_WINDOW, "range_blocks": len(blocks), "ranges": copies,
+                      "range_bytes": sum(map(len, blocks)), "downstreams": downstreams,
+                      "blocks_in_window": len(relayed), "missed_in_window": missing,
+                      "forged_to_relay_in_window_ms": spread(relayed),
+                      "relay_to_reader_in_window_ms": spread(served),
+                      "relay_rss_mb": {"start": memory[0], "peak": max(memory),
+                                       "end": memory[-1]}}
+
+    def delays_of(self, begin, end):
+        """(forged to relay, relay to reader, blocks missing) of the reference chain's blocks
+        forged from `begin` to `end`, delays as (milliseconds, slot) samples."""
+        adopted = {name: observer.adopted for name, observer in self.observers.items()}
+        relayed, served, missing = [], [], 0
+        for facts in self.observers["reference"].snapshot():
+            h, forger = facts["hash"], self.pools.get(facts["issuer"])
+            forged = adopted.get(forger, {}).get(h, [None])[0]
+            if forged is None or not begin <= forged <= end:
+                continue
+            at_relay, at_reader = (adopted[n].get(h, [None])[0] for n in ("relay", "reader"))
+            if at_relay is None or at_reader is None:
+                missing += 1
+            else:
+                relayed.append((1000 * (at_relay - forged), facts["slot"]))
+                served.append((1000 * (at_reader - at_relay), facts["slot"]))
+        return relayed, served, missing
+
+    def forked(self):
+        """Producer chains that extend the relay's chain by different blocks, one of them by
+        more: (relay height, longer producer, its chain, other producer, its chain)."""
+        relay = self.hashes("relay")
+        height = len(relay)
+        chains = {name: self.observers[name].snapshot() for name in self.producers}
+        if not all(len(c) > height and c[height - 1]["hash"] == relay[-1] for c in chains.values()):
+            return None
+        bad, good = sorted(self.producers, key=lambda name: -len(chains[name]))
+        longer, shorter = chains[bad], chains[good]
+        if (not len(shorter) < len(longer) <= height + self.args.k - 2
+                or longer[height]["hash"] == shorter[height]["hash"]):
+            return None
+        return height, bad, longer, good, shorter
+
+    def deliver_held(self, name):
+        for link in self.links[name]:
+            link.release()
+
+    def serves(self, block):
+        """What the relay sends for `block` over BlockFetch, or None."""
+        try:
+            with reference.Client(RELAY_PORT, self.args.magic) as client:
+                return b"".join(client.fetch(chain_point(block), chain_point(block))) or None
+        except (reference.Failure, OSError):
+            return None
+
+    def log_lines(self, offset, port):
+        """Lines of the relay's log after `offset` that tell of a fault, or of fetching from
+        the producer link `port`."""
+        with open(self.nodes["relay"].log, "rb") as log_file:
+            log_file.seek(offset)
+            lines = log_file.read().decode(errors="replace").splitlines()
+        words = ("fail", "invalid", "mismatch", "violat", "reject", "error", "body hash")
+        return [line[:400] for line in lines
+                if any(word in line.lower() for word in words)
+                or f":{port}" in line and "blockfetch" in line.lower()][:12]
+
+    def bad_body(self):
+        """A preferred branch arrives with a changed first block while a shorter valid branch
+        waits; later the preferred branch arrives unchanged."""
+        oracle, refused, alternative, reader_alternative, genuine, reader_genuine = names = (
+            "the delivered body contradicted its authentic header",
+            "the relay did not adopt or serve the altered block",
+            "the relay took the valid alternative without another block",
+            "the reader took the valid alternative",
+            "the relay took the genuine preferred branch afterwards",
+            "the reader took the genuine preferred branch")
+        self.verdicts.update(dict.fromkeys(names, False))
+        if not self.warm_up():
+            return
+        for gate in self.gates.values():
+            gate.headers, gate.bodies = set(), False  # nothing new reaches the relay
+        self.pause(1)  # what was on its way arrives
+        if not (fork := self.wait(self.forked, 40)):
+            self.extra["error"] = "the producers did not fork at the relay's tip in time"
+            return
+        height, bad, longer, good, shorter = fork
+        x, y = self.gates[bad], self.gates[good]
+        first, tip = longer[height]["hash"], shorter[-1]["hash"]
+        self.extra = {"preferred": bad, "alternative": good,
+                      "branch_blocks": {bad: len(longer) - height, good: len(shorter) - height},
+                      "altered_slot": longer[height]["slot"]}
+        # The longer branch first: the relay asks for its blocks, which wait.
+        asked = x.fetches
+        x.headers = {b["hash"] for b in longer}
+        self.deliver_held(bad)
+        if not self.wait(lambda: x.fetches > asked, 15):
+            self.extra["error"] = "the relay did not ask for the longer branch"
+            return
+        y_asked = y.fetches
+        y.headers = {b["hash"] for b in shorter}
+        self.deliver_held(good)
+        self.wait(lambda: {b["hash"] for b in shorter[height:]} <= y.announced, 5)
+        self.pause(1)  # the relay learns of the shorter branch while the longer is in flight
+        self.extra["alternative_requested_before_fault"] = y.fetches > y_asked
+        self.extra["relay_height_before_fault"] = [height, len(self.hashes("relay"))]
+        log_offset = self.nodes["relay"].log.stat().st_size
+        # The fault: the first block of the longer branch arrives with another body.
+        x.alter, x.bodies = first, True
+        self.step(f"the altered block goes to the relay; {bad} has "
+                  f"{len(longer) - height} new blocks, {good} {len(shorter) - height}")
+        self.deliver_held(bad)
+        if not self.wait(lambda: x.altered_at, 10):
+            self.extra["error"] = "the altered block never went to the relay"
+            return
+        self.pause(1)  # the relay rejects it
+        claimed, sent = peers.claimed_body_hash(x.genuine), peers.altered(x.genuine)
+        self.verdicts[oracle] = (claimed == peers.body_hash(x.genuine) != peers.body_hash(sent)
+                                 and peers.block_info(sent)["hash"] == first)
+        self.extra["oracle"] = {"claimed_body_hash": claimed.hex(),
+                                "altered_body_hash": peers.body_hash(sent).hex()}
+        relay, reader = self.observers["relay"], self.observers["reader"]
+        self.verdicts[refused] = (first not in relay.adopted and first not in reader.adopted
+                                  and self.serves(longer[height]) is None)
+        # The shorter branch is now the best valid one. No new block reaches the relay.
+        released = time.monotonic()
+        y.bodies = True
+        self.deliver_held(good)
+        took = self.wait(lambda: self.hashes("relay")[-1:] == [tip], 15)
+        self.step(f"the relay {'took' if took else 'did not take'} the alternative")
+        self.verdicts[reader_alternative] = bool(
+            self.wait(lambda: self.hashes("reader")[-1:] == [tip], 10))
+        self.pause(3)
+        self.verdicts[alternative] = bool(took) and self.hashes("relay")[-1:] == [tip]
+        self.extra["withheld_blocks"] = {name: len(self.hashes(name)) - len(chain)
+                                         for name, chain in ((bad, longer), (good, shorter))}
+        if took:
+            adopted_at = relay.adopted[tip][-1]
+            self.extra.update(
+                alternative_after_altered_ms=round(1000 * (adopted_at - x.altered_at[0])),
+                alternative_after_its_bodies_ms=round(1000 * (adopted_at - released)))
+            if tip in reader.adopted:
+                self.extra["reader_after_relay_ms"] = round(
+                    1000 * (reader.adopted[tip][-1] - adopted_at))
+        # Genuine recovery: the alternative stops; the preferred branch comes unchanged.
+        self.nodes.pop(good).stop()
+        released = time.monotonic()
+        x.headers, x.alter = None, None
+        self.deliver_held(bad)
+        self.step(f"{bad} serves its branch unchanged, {good} is stopped")
+
+        def recovered(name):
+            chain = self.observers[name].snapshot()
+            return (any(b["hash"] == first for b in chain)
+                    and follows(relation(chain, self.observers[bad].snapshot())))
+        alone = bool(self.wait(lambda: recovered("relay"), ALONE))
+        if not alone:  # reset the connections: a new one starts afresh
+            self.step(f"not on the same connections in {ALONE} s: reset them")
+            for link in self.links[bad]:
+                link.down()
+                link.up()
+        self.verdicts[genuine] = alone or bool(self.wait(lambda: recovered("relay"), RECOVERY))
+        relay_s = time.monotonic() - released
+        self.step(f"the relay {'has' if self.verdicts[genuine] else 'has not'} the genuine "
+                  f"branch after {relay_s:.1f} s")
+        self.verdicts[reader_genuine] = bool(self.wait(lambda: recovered("reader"), 30))
+        self.pause(5)
+        to_preferred = self.links[bad][0]  # the relay's own connections to the preferred one
+        self.extra.update(genuine_branch_s=round(relay_s, 2), genuine_branch_needed_reset=not alone,
+                          altered_copies_sent=len(x.altered_at),
+                          relay_connects_after_fault_s=[
+                              round(t - x.altered_at[0], 2)
+                              for t in to_preferred.opened if t > x.altered_at[0]],
+                          relay_log=self.log_lines(log_offset, 4000 + self.producers.index(bad) + 1))
+
+    def served(self):
+        """The relay serves, byte for byte, the blocks that the producers forged: the reference
+        node has them from the producers, over links that nothing changes."""
+        chain = self.observers["relay"].snapshot()
+        forged, sent = self.observers["reference"].wire, []
+        if chain:
+            try:
+                with reference.Client(RELAY_PORT, self.args.magic) as client:
+                    sent = list(client.fetch(chain_point(chain[0]), chain_point(chain[-1])))
+            except (reference.Failure, OSError) as error:
+                self.extra["fetch_error"] = str(error)
+        self.verdicts["the relay serves the stock bytes of its whole chain"] = (
+            0 < len(chain) == len(sent)
+            and all(block == forged.get(facts["hash"]) for facts, block in zip(chain, sent)))
 
     def report(self):
         chains = {name: observer.snapshot() for name, observer in self.observers.items()}
@@ -571,6 +936,9 @@ class Cluster:
             report["tx"] = self.tx
             checks["a stock producer forged the transaction sent to the relay"] = bool(
                 self.tx and "included" in self.tx)
+        if self.args.scenario in STEPPED:
+            report[self.args.scenario] = self.extra
+            checks.update(self.verdicts)
         return report, checks
 
     def quiesce(self):
@@ -619,6 +987,8 @@ class Cluster:
         log(f"{', '.join(self.nodes)} started at slot {max(0, int(time.time() - self.start))}")
         self.drive()
         self.quiesce()
+        if self.args.scenario in STEPPED:
+            self.served()
         report, checks = self.report()
         if self.args.marrow:
             marrow["follow"] = self.follow()
@@ -687,7 +1057,7 @@ def inside(args, run):
     header = {"relay": args.relay, "producers": args.producers, "scenario": args.scenario,
               "k": args.k, "f": args.f, "epoch_slots": args.epoch,
               "conway_epoch": args.conway_epoch, "magic": args.magic,
-              "delay_ms": round(1000 * args.delay), "seconds": args.seconds,
+              "delay_ms": round(1000 * args.delay), "seconds": args.seconds or None,
               "node": f"cardano-node {NODE_RELEASE}"}
     report, checks, status = {}, {}, 125
     try:
@@ -697,9 +1067,11 @@ def inside(args, run):
         log(str(error))
         cluster.log_tails()
         if error.name == "relay" and args.relay == "marrow":
-            checks, status = {"marrow run stays up": False}, 1
+            checks, status = {**cluster.verdicts, "marrow run stays up": False}, 1
             report = {"error": str(error), "relay_log": cluster.nodes["relay"].log.read_text(
                 errors="replace")[-4000:]}
+            if args.scenario in STEPPED:
+                report[args.scenario] = cluster.extra
     except Stop as stop:
         status = 128 + stop.signum
         log(f"stopped by signal {stop.signum}")
@@ -725,9 +1097,10 @@ def parse_args(argv):
     parser.add_argument("--marrow", type=Path, help="marrow binary or release prefix")
     parser.add_argument("--producers", type=int, choices=(1, 2, 3), default=2)
     parser.add_argument("--scenario", default="baseline",
-                        choices=("baseline", "slow-bodies", "silent", "rollback"))
+                        choices=("baseline", "slow-bodies", "silent", "rollback", *STEPPED))
     parser.add_argument("--seconds", type=float,
-                        help="run time after slot 0 (default: 100, or 60 without a transaction)")
+                        help="run time after slot 0 (default: 100, or 60 without a transaction;"
+                        " not for the step-by-step scenarios)")
     parser.add_argument("--k", type=int, help="security parameter (default 10, rollback 5)")
     parser.add_argument("--f", type=float, default=0.5, help="active slots coefficient")
     parser.add_argument("--epoch", type=int,
@@ -748,6 +1121,8 @@ def parse_args(argv):
         parser.error("use a private network magic")
     if args.scenario == "rollback":
         args.producers, args.tx = 3, False
+    elif args.scenario in STEPPED:
+        args.producers, args.tx = 2, False
     args.k = args.k or (5 if args.scenario == "rollback" else 10)
     args.depth = args.depth or args.k
     args.epoch = args.epoch or (200 if args.scenario == "rollback" else round(4 * args.k / args.f))
@@ -757,6 +1132,8 @@ def parse_args(argv):
                                     90 if args.scenario == "rollback" else max(60, conway_at + 30))
     if args.tx and args.seconds <= args.tx_after:
         parser.error(f"a transaction needs --seconds beyond {args.tx_after}")
+    if args.scenario in STEPPED:
+        args.seconds = 0  # each step has its own limit
     return args
 
 

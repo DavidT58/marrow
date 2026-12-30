@@ -1,0 +1,203 @@
+// `DebugNewEpochState` and its parts as cardano-node 11.2 writes them: the encoders of
+// cardano-ledger 8af7a3a9 in `LedgerState/Types.hs`. The node keeps the UTxO outside the ledger
+// state, so its map is empty. From protocol 9 (Conway) on, sets have tag 258 and rationals tag 30.
+namespace epochcodec
+
+// From this local version on the node has the ledger that this encodes.
+priv const VERSION: u16 = 23
+
+@derive(Eq, Show)
+pub enum Error {
+    /// No exact form for this local version: older nodes have an older ledger.
+    Version { version: u16 }
+    /// No exact form for the era: Byron, Dijkstra and later.
+    Era { era: u64 }
+    /// The node answers no query with this tag here.
+    Query { tag: u64 }
+    /// An account without the certificate pointer that the node keeps before Conway.
+    Pointer
+    Ledger { reason: str }
+}
+
+pub fn Error.describe(e: Error) -> str {
+    match e {
+        .Version { version } => "no epoch state form for local version $version",
+        .Era { era } => "no epoch state form for era $era",
+        .Query { tag } => "no epoch state answer to ledger query $tag",
+        .Pointer => "an account has no certificate pointer",
+        .Ledger { reason } => "the ledger state cannot be written: $reason",
+    }
+}
+
+/// Writes the result of the ledger query `tag` at the state `s` in the form of local version
+/// `version`: 8 `DebugEpochState`, 12 `DebugNewEpochState`, and before Conway 24 `GetGovState`,
+/// each one item. On a failure `out` gets nothing.
+pub fn query(s: ledger.State, version: localquery.Version, tag: u64, mut out: cbor.Encoder) fails { Error } {
+    let e = cbor.Encoder.new()
+    match tag {
+        8 => {
+            let era = checked(s, version)?
+            epoch_state(s, era, version, mut e)?
+        },
+        12 => encode(s, version, mut e)?,
+        24 => {
+            let era = checked(s, version)?
+            // Conway's GetGovState is an answer of the governance queries.
+            if era is .Conway { fail .Query { tag } }
+            governance(s.protocol, era, version, mut e)?
+        },
+        _ => fail .Query { tag },
+    }
+    out.raw(e.view_of())
+}
+
+/// Writes the result of `DebugNewEpochState` at the state `s` in the form of local version
+/// `version`: one item. On a failure `out` gets nothing.
+pub fn encode(s: ledger.State, version: localquery.Version, mut out: cbor.Encoder) fails { Error } {
+    let era = checked(s, version)?
+    let conway = era is .Conway
+    let e = cbor.Encoder.new()
+    // NewEpochState
+    e.array(7)
+    e.u64(s.account.epoch())
+    blocks_made(s.account.previous_blocks(), mut e)
+    blocks_made(s.account.current_blocks(), mut e)
+    epoch_state(s, era, version, mut e)?
+    reward_update(s, conway, mut e)?
+    pool_distribution(s.account.leader_snapshot(), conway, mut e)
+    // The stashed AVVM addresses: a UTxO set in Shelley, `()` later.
+    if era is .Shelley { vouchers(s, mut e)? } else { e.null() }
+    out.raw(e.view_of())
+}
+
+priv fn checked(s: ledger.State, version: localquery.Version) -> localquery.Era fails { Error } {
+    if version.number() < VERSION { fail .Version { version: version.number() } }
+    let index = s.time.current_era()
+    match localquery.Era.from_index(index) {
+        .Some(.Shelley) => .Shelley,
+        .Some(.Allegra) => .Allegra,
+        .Some(.Mary) => .Mary,
+        .Some(.Alonzo) => .Alonzo,
+        .Some(.Babbage) => .Babbage,
+        .Some(.Conway) => .Conway,
+        _ => fail .Era { era: index },
+    }
+}
+
+priv fn epoch_state(s: ledger.State, era: localquery.Era, version: localquery.Version, mut out: cbor.Encoder)
+    fails { Error } {
+    let conway = era is .Conway
+    out.array(4)
+    let pots = s.account.pots()
+    out.array(2)
+    out.u64(pots.treasury)
+    out.u64(pots.reserves)
+    // LedgerState, the certificate state first.
+    out.array(2)
+    let accounts = registered(s.stake)
+    if conway {
+        out.array(3)
+        voting_state(s, mut out)
+        pool_state(s.stake, accounts, true, mut out)
+        conway_delegation_state(s.stake, accounts, mut out)
+    } else {
+        out.array(2)
+        pool_state(s.stake, accounts, false, mut out)
+        delegation_state(s.stake, accounts, mut out)?
+    }
+    utxo_state(s, era, version, mut out)?
+    snapshots(s, conway, mut out)
+    non_myopic(s.account.nonmyopic(), mut out)
+}
+
+// The stashed AVVM addresses of Shelley: the unspent vouchers of the Byron chain, which no
+// Shelley transaction can spend and Allegra returns to the reserves.
+pub fn vouchers(s: ledger.State, mut out: cbor.Encoder) fails { Error } {
+    try {
+        let stash = localanswers.Utxos.new(.Shelley, localanswers.Limits {})?
+        s.coins.ordered().for_each { input, cell =>
+            let value = cell.output()?
+            if address.parse(cell.kind, value.address)? is .Byron(bootstrap) && bootstrap.kind == .Redeem {
+                stash.add(input, cell.kind, cell.bytes())?
+            }
+        }
+        stash.finish(mut out)
+    } catch {
+        _ => fail .Ledger { reason: "the stashed AVVM outputs" },
+    }
+}
+
+pub fn blocks_made(blocks: [rewards.Blocks], mut out: cbor.Encoder) {
+    open_map(blocks.len(), mut out)
+    for made in blocks {
+        out.bytes(made.pool)
+        out.u64(made.count)
+    }
+    close(blocks.len(), mut out)
+}
+
+// `encodeMap`, `encodeList` and `encodeSet` of cardano-ledger-binary: definite up to 23 entries.
+priv const DEFINITE: u64 = 23
+
+pub fn open_map(length: u64, mut out: cbor.Encoder) {
+    if length <= DEFINITE { out.map(length) } else { out.begin_map() }
+}
+
+pub fn open_array(length: u64, mut out: cbor.Encoder) {
+    if length <= DEFINITE { out.array(length) } else { out.begin_array() }
+}
+
+pub fn close(length: u64, mut out: cbor.Encoder) {
+    if length > DEFINITE { out.end_indef() }
+}
+
+pub fn put_credential(credential: address.Credential, mut out: cbor.Encoder) {
+    out.array(2)
+    match credential {
+        .Key(hash) => {
+            out.u64(0)
+            out.bytes(hash)
+        },
+        .Script(hash) => {
+            out.u64(1)
+            out.bytes(hash)
+        },
+    }
+}
+
+// A `UnitInterval` or other bounded ratio: tag 30 in every era.
+pub fn bounded(numerator: u64, denominator: u64, mut out: cbor.Encoder) {
+    out.tag(30)
+    pair(numerator, denominator, mut out)
+}
+
+// A `Rational` in lowest terms: untagged before protocol 9.
+pub fn rational(numerator: u64, denominator: u64, tagged: bool, mut out: cbor.Encoder) {
+    if tagged { out.tag(30) }
+    pair(numerator, denominator, mut out)
+}
+
+priv fn pair(numerator: u64, denominator: u64, mut out: cbor.Encoder) {
+    let a = numerator
+    let b = denominator
+    while b != 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    out.array(2)
+    out.u64(numerator / a)
+    out.u64(denominator / a)
+}
+
+// A set: tag 258 from protocol 9 on, then the list.
+pub fn open_set(length: u64, tagged: bool, mut out: cbor.Encoder) {
+    if tagged { out.tag(258) }
+    open_array(length, mut out)
+}
+
+pub fn hashes(list: [[u8; 28]], tagged: bool, mut out: cbor.Encoder) {
+    open_set(list.len(), tagged, mut out)
+    for hash in list { out.bytes(hash) }
+    close(list.len(), mut out)
+}

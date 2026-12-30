@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Paged history of the largest and of the most active address at one chain point, from the chain's
-own blocks and the stock node's ledger state, never from Marrow or Dingo. It adds to values.py,
-which reads only the newest blocks and so leaves out an address whose outputs are older.
+"""Paged history and totals of the largest and of the most active address at one chain point, from
+the chain's own blocks and the stock node's ledger state, never from Marrow or Dingo. It adds to
+values.py, which reads only the newest blocks and so leaves out an address whose outputs are older.
 
     busy.py --state STATE --out DIR [--immutable DIR] [--chunks N] [--count N]
 
@@ -11,7 +11,8 @@ must hold the chain from its first block. One pass reads every block of its firs
 each output from the block that makes it to the block that spends it. Genesis funds are in no block:
 they come from the genesis files, and their addresses are never chosen. The run stops unless every
 spent output was made before and, at the point, the unspent outputs are exactly the node's UTxO set
-(address, coin, assets, datum and script of each).
+(address, coin, assets, datum and script of each), and unless the outputs that a chosen address
+received, less those that it spent, hold exactly the value of its unspent ones.
 
 The chosen addresses:
     largest  the one with the most unspent outputs
@@ -20,12 +21,21 @@ The chosen addresses:
 
 DIR (new) gets blockfrost-busy.draft.json and blockfrost-busy.manifest.json (workload.py, large
 reads only), expected/blockfrost-busy-*.json and sources.json. For each address the manifest has its
-summary, pages of /utxos and /transactions (the first page of both orders, the middle and the last
-page), a page of /txs and from/to ranges of /transactions (/utxos has no from/to). openapi v0.1.93
-and blockfrost-backend-ryo order by block and transaction index, outputs also by output index; from
-and to are block[:index] and inclusive. Memory holds the unspent outputs, one counter for each
-address and, at the end, 51 bytes for each transaction of the chosen addresses; the transactions of
-all addresses go to a temporary file in DIR.
+summary, /extended where the blocks give each of its fields, /total (the sums of each unit of all
+outputs that it received and spent, and its transactions), pages of /utxos, /utxos/lovelace,
+/utxos/{asset} and /transactions (the first page of both orders, the middle and the last page), a
+page of /txs and from/to ranges of /transactions (/utxos has no from/to). openapi v0.1.93 and
+blockfrost-backend-ryo 97ed267 order by block and transaction index, outputs also by output index,
+and the sums by policy and name; from and to are block[:index] and inclusive. As backend-ryo does,
+/utxos/lovelace gives the outputs without native assets. /utxos/{asset} asks for the native asset
+that most unspent outputs hold, or else for one that the address only spent, which gives [].
+/extended has no request where an unspent output holds a native asset (its decimals and metadata
+are not from the blocks) or is the collateral return of a failed transaction (backend-ryo leaves it
+out of the amount, and out of the summary, whose expected value here is the ledger's).
+
+Memory holds the unspent outputs, one counter for each address and, at the end, 51 bytes for each
+transaction of the chosen addresses and the sums of their units. The transactions and the values of
+the made and spent outputs of all addresses go to temporary files in DIR.
 """
 import argparse
 import array
@@ -53,6 +63,9 @@ SCHEMA = "marrow-api-busy/1"
 # One transaction of one address: address number, block number, index in the block, slot, whether
 # it is valid, transaction id.
 RECORD = struct.Struct(">IIHQ?32s")
+# One output made or spent at an address: address number, whether it is spent, the size of the
+# value item of its TxOut (a coin, or [coin, assets]), which follows.
+AMOUNT = struct.Struct(">I?H")
 
 
 def genesis_funds(byron, shelley):
@@ -108,19 +121,25 @@ def blocks(immutable, chunks):
             yield number, slot, digest, block
 
 
-def address_of(output, era):
-    """The address column (tools/state/utxo.py) of a TxOut, without its other columns."""
-    if era < 2:
-        return bytes(utxo.array(output, 2)[0]).hex()
-    first = utxo.array(output, 2, 3)[0] if output[0] >> 5 == 4 else utxo.fields(output)[0]
-    return bytes(utxo.bytestring(first)).hex()
+def output_parts(output):
+    """The address and value items of a TxOut."""
+    if output[0] >> 5 == 4:  # [address, value, ? datum hash]; in Byron [address, coin]
+        return utxo.array(output, 2, 3)[:2]
+    found = utxo.fields(output)
+    return found[0], found[1]
+
+
+def address_of(item, era):
+    """The address column (tools/state/utxo.py) of the address item of a TxOut of era `era`."""
+    return bytes(item if era < 2 else utxo.bytestring(item)).hex()
 
 
 class Walk:
-    """The transactions of each address, written to `spill`, and the outputs not yet spent."""
+    """The transactions of each address, written to `spill`, the values of the outputs that they
+    make and spend there, written to `amounts`, and the outputs not yet spent."""
 
-    def __init__(self, funds, spill):
-        self.spill, self.transactions = spill, 0
+    def __init__(self, funds, spill, amounts):
+        self.spill, self.amounts, self.transactions = spill, amounts, 0
         self.ids, self.counts = {}, []  # address hex: number; transactions of each number
         # (txid, index): (address number, block number, tx index, block hash, era, TxOut), or
         # (address number,) for a genesis output.
@@ -133,6 +152,10 @@ class Walk:
             self.counts.append(0)
         return number
 
+    def amount(self, ident, spent, item):
+        self.amounts.write(AMOUNT.pack(ident, spent, len(item)))
+        self.amounts.write(item)
+
     def add(self, number, slot, digest, block):
         for tx in block.txs:
             touched = set()
@@ -141,10 +164,14 @@ class Walk:
                     raise Bad(f"{tx.id} spends {key[0]}#{key[1]}, which no earlier block or genesis "
                               "made: the chunks do not start at the first block")
                 touched.add(spent[0])
+                if len(spent) > 1:  # not a genesis output, whose address is never chosen
+                    self.amount(spent[0], True, output_parts(spent[5])[1])
             for index, output in tx.creates.items():
-                ident = self.ident(address_of(output, block.era))
+                address, item = output_parts(output)
+                ident = self.ident(address_of(address, block.era))
                 # A copy: a view would keep its whole chunk in memory.
                 self.live[tx.id, index] = ident, number, tx.index, digest, block.era, bytes(output)
+                self.amount(ident, False, item)
                 touched.add(ident)
             txid = bytes.fromhex(tx.id)
             for ident in touched:
@@ -176,6 +203,31 @@ def records(spill, numbers):
             if (data := found.get(int.from_bytes(part[at:at + 4]))) is not None:
                 data += part[at:at + RECORD.size]
     return found
+
+
+def add_value(total, coin, column):
+    """Add the coin and the assets column of an output to `total`, {unit: quantity}."""
+    total["lovelace"] += coin
+    for policy, name, quantity in values.assets(column):
+        total[policy + name] += quantity
+
+
+def totals(amounts, numbers):
+    """{address number: (received, spent)} of the chosen addresses, each {unit: quantity}."""
+    found = {number: (collections.Counter(), collections.Counter()) for number in numbers}
+    amounts.seek(0)
+    while head := amounts.read(AMOUNT.size):
+        number, spent, size = AMOUNT.unpack(head)
+        item = amounts.read(size)
+        if (sums := found.get(number)) is not None:
+            add_value(sums[spent], *utxo.value(item))
+    return found
+
+
+def amount_list(total):
+    """The amounts of `total` as /total lists them: lovelace, then each asset by policy and name."""
+    units = sorted(total.keys() - {"lovelace"})  # one length of policy: the order of the bytes
+    return [{"unit": unit, "quantity": str(total[unit])} for unit in ("lovelace", *units)]
 
 
 class Rows:
@@ -307,8 +359,9 @@ def build(args):
 
     args.out.mkdir(parents=True)
     started, read = time.monotonic(), 0
-    with tempfile.TemporaryFile(dir=args.out) as spill:
-        walk = Walk(funds, spill)
+    with tempfile.TemporaryFile(dir=args.out) as spill, \
+            tempfile.TemporaryFile(dir=args.out) as amounts:
+        walk = Walk(funds, spill, amounts)
         number = digest = None
         for number, at_slot, digest, block in blocks(immutable, chunks):
             read += 1
@@ -330,7 +383,8 @@ def build(args):
             raise Bad("no address outside the genesis funds has an output")
         chosen = {largest: "largest"}
         chosen.setdefault(active, "active")
-        found = records(spill, [walk.ids[address] for address in chosen])
+        numbers = [walk.ids[address] for address in chosen]
+        found, sums = records(spill, numbers), totals(amounts, numbers)
 
     (args.out / "expected").mkdir()
     draft, left_out, subjects = values.Draft("blockfrost", "blockfrost-busy"), [], {}
@@ -346,10 +400,22 @@ def build(args):
               + ", ".join(sorted(values.address_text(a) for a in skipped)))
     mainnet = state.shelley["networkId"] == "Mainnet"
     for address, label in chosen.items():
-        history = Rows(found.pop(walk.ids[address]), chain)
+        number = walk.ids[address]
+        history = Rows(found.pop(number), chain)
+        received, spent = sums.pop(number)
         base = f"/addresses/{values.address_text(address)}"
         # Creation order: block, transaction index, output index.
         outputs = sorted(held.get(address, ()), key=lambda key: (*walk.live[key][1:3], key[1]))
+        balance, holding = collections.Counter(), collections.defaultdict(list)  # unit: outputs
+        for key in outputs:
+            _, coin, column, _, _ = rows[key]
+            add_value(balance, coin, column)
+            for policy, name, _ in values.assets(column):
+                holding[policy + name].append(key)
+        if received != spent + balance:
+            raise Bad(f"{label}: the outputs received less those spent are not the unspent ones")
+        failed = {record[1:3] for record in RECORD.iter_unpack(history.data) if not record[4]}
+        returns = sum(walk.live[key][1:3] in failed for key in outputs)  # collateral returns
         roles = [role for role, subject in (("largest", largest), ("active", active))
                  if subject == address]
         subjects[label] = {
@@ -357,32 +423,69 @@ def build(args):
             "transactions": len(history),
             "failed_transactions": sum(not r[4] for r in RECORD.iter_unpack(history.data)),
             "unspent_outputs": len(outputs),
+            "unspent_collateral_returns": returns,
+            "native_assets_received": len(received.keys() - {"lovelace"}),
+            "native_assets_unspent": len(holding),
             "first_block": history.numbers[0], "last_block": history.numbers[-1],
             "oldest_unspent_block": walk.live[outputs[0]][1] if outputs else None,
             "newest_unspent_block": walk.live[outputs[-1]][1] if outputs else None}
 
         def add(name, path, expected, unordered=()):
+            route = path.partition("?")[0]
             source = ("utxo.cbor, in the order of the blocks that made the outputs"
-                      if "/utxos" in path else "utxo.cbor" if path == base
+                      if "/utxos" in route else "utxo.cbor" if route in (base, f"{base}/extended")
+                      else "each output of the blocks from the first one, checked against utxo.cbor"
+                      if route == f"{base}/total"
                       else "the transactions of every block from the first one")
             draft.add("large", name, source, {"path": path}, expected, unordered=unordered)
 
         view = SimpleNamespace(rows=rows, utxos=state.utxos, mainnet=mainnet,
                                by_address={address: held.get(address, [])})
         if isinstance(epoch.stake_reference(address), tuple):
-            leave(f"{label}-address", "a pointer address: its stake address needs the certificates")
+            for item in ("address", "extended"):
+                leave(f"{label}-{item}", "a pointer address: its stake address needs the "
+                      "certificates")
         else:
-            add(f"{label}-address", base, values.Facts.bf_address(view, address), ["/amount"])
+            summary = values.Facts.bf_address(view, address)
+            add(f"{label}-address", base, summary, ["/amount"])
+            if holding:
+                leave(f"{label}-extended", "an unspent output holds a native asset, whose decimals "
+                      "and metadata are not from the blocks")
+            elif returns:
+                leave(f"{label}-extended", "backend-ryo 97ed267 leaves the unspent collateral "
+                      "returns of failed transactions out of the amount")
+            else:
+                lovelace = summary["amount"][0] | {"decimals": 6, "has_nft_onchain_metadata": False}
+                add(f"{label}-extended", f"{base}/extended", summary | {"amount": [lovelace]})
+        add(f"{label}-total", f"{base}/total", {
+            "address": values.address_text(address), "received_sum": amount_list(received),
+            "sent_sum": amount_list(spent), "tx_count": len(history)})
 
-        def unspent(positions):
-            view.newest = [(SimpleNamespace(hash=walk.live[outputs[at]][3].hex()), outputs[at])
-                           for at in positions]
-            found_utxos = values.Facts.bf_address_utxos(view, address, ascending=False)
-            return found_utxos[1] if found_utxos else []
+        def utxo_pages(item, route, keys):
+            """Pages of the unspent outputs `keys`, which are in creation order."""
 
-        paged(lambda name, path, expected: add(name, path, expected, ["/*/amount"]), leave,
-              f"{label}-utxos", f"{base}/utxos", len(outputs), args.count, unspent)
+            def entries(positions):
+                view.newest = [(SimpleNamespace(hash=walk.live[keys[at]][3].hex()), keys[at])
+                               for at in positions]
+                found_utxos = values.Facts.bf_address_utxos(view, address, ascending=False)
+                return found_utxos[1] if found_utxos else []
+
+            paged(lambda name, path, expected: add(name, path, expected, ["/*/amount"]), leave,
+                  f"{label}-{item}", f"{base}/{route}", len(keys), args.count, entries)
+
+        utxo_pages("utxos", "utxos", outputs)
         history_requests(add, leave, label, base, history, args.count)
+        utxo_pages("utxos-lovelace", "utxos/lovelace",
+                   [key for key in outputs if rows[key][2] == "-"])
+        if holding:
+            unit = min(holding, key=lambda unit: (-len(holding[unit]), unit))
+            utxo_pages("utxos-asset", f"utxos/{unit}", holding[unit])
+        elif gone := sorted(received.keys() - {"lovelace"}):
+            add(f"{label}-utxos-asset", f"{base}/utxos/{gone[0]}", [])
+            leave(f"{label}-utxos-asset pages", "no unspent output holds a native asset; the "
+                  "request asks for one that the address spent")
+        else:
+            leave(f"{label}-utxos-asset", "the address never received a native asset")
 
     source = (f"tools/apilab/busy.py: {state.point['network']} blocks of {chunks} chunks from the "
               f"first to slot {slot} {point['id']}, and the ledger state of cardano-node "
@@ -394,14 +497,18 @@ def build(args):
         "transactions_read": walk.transactions, "addresses": len(walk.ids),
         "unspent_outputs": len(rows), "genesis_outputs": len(funds), "page_count": args.count,
         "checked": "each block against its secondary index and the block before it; the blocks "
-                   "and the genesis funds leave exactly the outputs of utxo.cbor",
+                   "and the genesis funds leave exactly the outputs of utxo.cbor; the outputs "
+                   "that a chosen address received, less those that it spent, are its unspent ones",
         "state_sha256": state.sha256, "subjects": subjects, draft.stem: draft.sources,
         "left_out": left_out})
     print(f"point slot {slot} {point['id']} block {point['height']}; {read} blocks and "
           f"{walk.transactions} transactions read in {time.monotonic() - started:.0f} s")
     for label, subject in subjects.items():
         print(f"{label}: {subject['address']} ({' and '.join(subject['roles'])}): "
-              f"{subject['transactions']} transactions, {subject['unspent_outputs']} unspent outputs")
+              f"{subject['transactions']} transactions, {subject['unspent_outputs']} unspent "
+              f"outputs ({subject['unspent_collateral_returns']} collateral returns), "
+              f"{subject['native_assets_received']} native assets received, "
+              f"{subject['native_assets_unspent']} unspent")
     print(f"{len(draft.requests)} requests; files in {args.out}")
     for entry in left_out:
         print(f"left out {entry['item']}: {entry['reason']}")

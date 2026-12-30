@@ -1,0 +1,238 @@
+// The witnesses that the ledger requires of a transaction, as cardano-ledger
+// 8af7a3a915a28ddfb091948dadc90b5609376a07 derives them: `witsVKeyNeeded` and `getScriptsNeeded` of
+// each era (the `UTxO.hs` of Shelley, Mary, Alonzo and Conway) and the UTXOW checks
+// `validateVerifiedWits`, `validateNeededWitnesses` and `validateMIRInsufficientGenesisSigs`. A
+// required key hash is met by a verification key or by the address root of a bootstrap witness,
+// which is how a Byron input is met. No rule here depends on the protocol version.
+namespace authorise
+
+// The block kinds of the eras, as the chain database numbers them.
+priv const CONWAY: u8 = 7
+
+/// One spent or collateral output, as the UTxO holds it.
+@derive(Copy)
+pub struct Resolved {
+    /// The block kind whose decoder reads `address`: the era of the stored output.
+    pub kind: u8
+    /// The address bytes of the output.
+    pub address: [u8]
+    /// The datum of the output, which a spend with a script needs.
+    pub datum: outputs.Datum
+}
+
+/// Why the ledger refuses the witnesses of a transaction. Its [[std.Show]] text names the reason
+/// and writes the hashes in hex.
+@derive(Eq)
+pub enum Refusal {
+    /// The signature of the verification-key witness with this key hash does not verify.
+    BadSignature { hash: [u8; 28] }
+    /// The signature of the bootstrap witness with this address root does not verify.
+    BadBootstrap { root: [u8; 28] }
+    /// No witness has these required key hashes and Byron address roots, in ascending order.
+    Missing { hashes: Vec<[u8; 28]> }
+    /// A body moves instantaneous rewards with fewer than `quorum` genesis delegate signatures.
+    MirQuorum { signed: u64, quorum: u64 }
+}
+
+impl std.Show for Refusal {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .BadSignature { hash } => {
+                s.push("BadSignature: the key witness of ")
+                s.push(std.enc.hex_str(hash))
+                s.push(" does not verify")
+            },
+            .BadBootstrap { root } => {
+                s.push("BadBootstrap: the bootstrap witness of address root ")
+                s.push(std.enc.hex_str(root))
+                s.push(" does not verify")
+            },
+            .Missing { hashes } => {
+                s.push("Missing: no witness for")
+                for hash in hashes {
+                    s.push(" ")
+                    s.push(std.enc.hex_str(hash))
+                }
+            },
+            .MirQuorum { signed, quorum } => s.push("MirQuorum: $signed of $quorum genesis delegate signatures"),
+        }
+    }
+}
+
+/// Checks the key witnesses that the ledger requires of one transaction and returns the scripts
+/// that it requires, in (purpose, index) order, for `purposes.plan`. It fails with the first
+/// invalid signature, then with every missing witness, then on a missing genesis quorum.
+///
+/// - `body` is `transaction.parse_body` of `data`, the exact body bytes.
+/// - `spent` and `collateral` are the outputs of `body.inputs` and `body.collateral`, in order.
+/// - `signatures` is `witnesses.verify` of the witness set over `data`.
+/// - `delegates` and `quorum` are the genesis delegation of the ledger state and the update quorum;
+///   only Shelley to Babbage use them.
+///
+/// A body field that does not decode fails with `cbor.Error`, a stored address with
+/// `address.Error`.
+pub fn authorise(
+    body: transaction.Body,
+    data: [u8],
+    spent: [Resolved],
+    collateral: [Resolved],
+    signatures: witnesses.Signatures,
+    delegates: [updates.GenesisDelegate],
+    quorum: u64,
+) -> Vec<purposes.Requirement> from { spent } fails { Refusal, cbor.Error, address.Error }
+    requires spent.len() == body.inputs.len() && collateral.len() == body.collateral.len()
+{
+    check_signatures(signatures)?
+    let keys: Vec<[u8; 28]> = []
+    // The purposes are added in the order of their redeemer tags.
+    let scripts: Vec<purposes.Requirement> = []
+    for i in 0..spent.len() {
+        let output = spent[i]
+        match address.parse(output.kind, output.address)?.payment() {
+            .Key { hash } => keys.push(hash),
+            .Script { hash } => scripts.push(purposes.Requirement {
+                purpose: purposes.SPEND, index: i.to_u32(), hash, datum: output.datum,
+            }),
+        }
+    }
+    // The ledger refuses a script address as collateral in another rule; it needs no witness.
+    for output in collateral {
+        if address.parse(output.kind, output.address)?.payment() is .Key { hash } { keys.push(hash) }
+    }
+    if body.mint is .Some(span) {
+        mint_needs(outputs.parse_mint(body.kind, span.of(data))?, mut scripts)
+    }
+    let mir = false
+    if body.certificates is .Some(span) {
+        let entries = certificates.parse(body.kind, span.of(data))?
+        mir = certificate_needs(entries, body.kind == CONWAY, mut keys, mut scripts)
+    }
+    if body.withdrawals is .Some(span) {
+        let withdrawals = staking.parse_withdrawals(body.kind, span.of(data))?
+        for i in 0..withdrawals.len() {
+            need(withdrawals[i].account.credential, purposes.WITHDRAWAL, i, mut keys, mut scripts)
+        }
+    }
+    governance_needs(body, data, mut keys, mut scripts)?
+    if body.update is .Some(span) {
+        let proposal = updates.decode(body.kind, span.of(data))?
+        for hash in updates.Proposal.witnesses(proposal, delegates) { keys.push(hash) }
+    }
+    if body.required_signers is .Some(span) {
+        for hash in witnesses.required_signers(body.kind, span.of(data))? { keys.push(hash) }
+    }
+    check_keys(mut keys, signatures)?
+    if mir { check_quorum(signatures, delegates, quorum)? }
+    scripts
+}
+
+// Adds the need of one item of the body: a key witness, or a script for the item at `index`.
+priv fn need(
+    credential: address.Credential, purpose: u8, index: u64,
+    mut keys: Vec<[u8; 28]>, mut scripts: Vec<purposes.Requirement>,
+) {
+    match credential {
+        .Key { hash } => keys.push(hash),
+        .Script { hash } => scripts.push(purposes.Requirement {
+            purpose, index: index.to_u32(), hash, datum: .None,
+        }),
+    }
+}
+
+// The mint names a script for each policy, in policy order.
+priv fn mint_needs(mint: Vec<outputs.Minted>, mut scripts: Vec<purposes.Requirement>) {
+    let index: u32 = 0
+    for i in 0..mint.len() {
+        let policy = mint[i].id.policy
+        if i == 0 || mint[i - 1].id.policy != policy {
+            scripts.push(purposes.Requirement { purpose: purposes.MINT, index, hash: policy, datum: .None })
+            index += 1
+        }
+    }
+}
+
+// Adds the witnesses of every certificate and tells whether one moves instantaneous rewards.
+priv fn certificate_needs(
+    entries: Vec<certificates.Entry>, conway: bool,
+    mut keys: Vec<[u8; 28]>, mut scripts: Vec<purposes.Requirement>,
+) -> bool {
+    let mir = false
+    let required: Vec<address.Credential> = []
+    for i in 0..entries.len() {
+        if entries[i].certificate is .Mir { .. } { mir = true }
+        required.clear()
+        certificates.Certificate.add_witnesses(entries[i].certificate, mut required)
+        for credential in required {
+            // Before Conway a body can repeat a certificate, and a redeemer names the first one.
+            let index = if conway || credential is .Key { .. } { i } else { first_equal(entries, i) }
+            need(credential, purposes.CERTIFICATE, index, mut keys, mut scripts)
+        }
+    }
+    mir
+}
+
+// The position of the first certificate equal to that at `at` (`addUniqueTxCertPurpose`). The
+// transaction size limit of the protocol bounds the number of certificates.
+priv fn first_equal(entries: Vec<certificates.Entry>, at: u64) -> u64 {
+    for i in 0..at {
+        if entries[i].certificate == entries[at].certificate { return i }
+    }
+    at
+}
+
+// Voters need key or script witnesses; a proposal can name a guardrails script.
+priv fn governance_needs(
+    body: transaction.Body, data: [u8],
+    mut keys: Vec<[u8; 28]>, mut scripts: Vec<purposes.Requirement>,
+) fails { cbor.Error } {
+    let votes: Vec<governance.VoterBallots> = []
+    if body.voting_procedures is .Some(span) { votes = governance.parse_votes(span.of(data))? }
+    let proposals: Vec<governance.Entry> = []
+    if body.proposal_procedures is .Some(span) {
+        proposals = governance.parse_proposals(span.of(data))?
+    }
+    for hash in governance.key_witnesses(votes) { keys.push(hash) }
+    for script in governance.script_needs(votes, proposals) {
+        let index = match script.purpose {
+            .Voting { index } => index,
+            .Proposing { index } => index,
+        }
+        scripts.push(purposes.Requirement {
+            purpose: script.purpose.tag(), index: index.to_u32(), hash: script.hash, datum: .None,
+        })
+    }
+}
+
+priv fn check_signatures(signatures: witnesses.Signatures) fails { Refusal } {
+    for signature in signatures.keys {
+        if !signature.valid { fail .BadSignature { hash: signature.hash } }
+    }
+    for signature in signatures.bootstraps {
+        if !signature.valid { fail .BadBootstrap { root: signature.hash } }
+    }
+}
+
+priv fn check_keys(mut keys: Vec<[u8; 28]>, signatures: witnesses.Signatures) fails { Refusal } {
+    keys.sort_by { a, b => std.bytes.cmp(a, b) }
+    keys.dedup()
+    let verdicts = signatures.check_signers(keys)
+    let missing: Vec<[u8; 28]> = []
+    for i in 0..keys.len() {
+        if verdicts[i] != .Valid { missing.push(keys[i]) }
+    }
+    if !missing.is_empty() { fail .Missing { hashes: missing } }
+}
+
+// The genesis delegates that signed count once each, by key or by bootstrap witness.
+priv fn check_quorum(
+    signatures: witnesses.Signatures, delegates: [updates.GenesisDelegate], quorum: u64,
+) fails { Refusal } {
+    let genesis: Vec<[u8; 28]> = [entry.delegate for entry in delegates]
+    genesis.sort_by { a, b => std.bytes.cmp(a, b) }
+    genesis.dedup()
+    let signed: u64 = 0
+    for verdict in signatures.check_signers(genesis) {
+        if verdict == .Valid { signed += 1 }
+    }
+    if signed < quorum { fail .MirQuorum { signed, quorum } }
+}

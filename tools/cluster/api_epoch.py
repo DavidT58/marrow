@@ -512,7 +512,8 @@ class ApiEpoch(vote_cycle.Lifecycle):
         delegations = {key.hex(): pool.hex() for (_, key), pool in delegations.items()}
         rewards = {key.hex(): coin for (_, key), coin in rewards.items()}
         funds = collections.Counter()  # by stake key hash
-        for output in query("utxo", "--whole-utxo").values():
+        unspent = query("utxo", "--whole-utxo").values()
+        for output in unspent:
             if output["address"].startswith("addr"):
                 data = utxo.bech32(output["address"])[1]
                 if len(data) == 57:  # a base address: payment and stake credential
@@ -532,7 +533,13 @@ class ApiEpoch(vote_cycle.Lifecycle):
         if not self.wait(lambda: self.follower.position() == block.hex(), 30):
             self.missing(label, f"the stock Ogmios chain sync: {self.follower.ended}")
             return None
+        # The CLI's genesis mark elects the first leaders before there is a set snapshot.
+        leaders = "stakeMark" if epoch == 0 else "stakeSet"
+        supply = json.loads(self.genesis["shelley"][0].read_bytes())["maxLovelaceSupply"]
+        circulating = sum(output["value"]["lovelace"] for output in unspent) + sum(rewards.values())
         return {"gov": gov, "epoch": epoch, "hash": block.hex(), "blocks": self.follower.blocks(),
+                "supply": supply, "circulating": circulating,
+                "leader_stake": sum(row[leaders] for row in snapshot["pools"].values()),
                 "delegations": delegations, "rewards": rewards,
                 "live": {key: funds[key] + coin for key, coin in rewards.items()},
                 "active_pools": active}
@@ -828,6 +835,13 @@ class ApiEpoch(vote_cycle.Lifecycle):
             route(f"/governance/committee/{hot}/votes?count=100",
                   [row for row in seats if row["voter_hot_id"] == hot])
 
+        pots = gov["accountState"]
+        route("/network", {
+            "supply": {"max": str(view["supply"]), "total": str(view["supply"] - pots["reserves"]),
+                       "circulating": str(view["circulating"]), "locked": "0",
+                       "treasury": str(pots["treasury"]), "reserves": str(pots["reserves"])},
+            "stake": {"live": str(sum(live[key] for key in view["delegations"])),
+                      "active": str(view["leader_stake"])}})
         for index in range(1, genesis11.POOLS + 1):
             pool = self.hash(f"pool{index}")
             name = identifier("spo", pool)

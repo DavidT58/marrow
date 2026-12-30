@@ -1,0 +1,708 @@
+// pkg/stream/testdata holds consecutive blocks of the public Vector testnet chain, as its
+// immutable database stores them, and the header fields that cardano-node 10.5.3 sends for them
+// over node-to-node ChainSync. A branch is made of the same blocks with one signature byte of
+// each header changed and the parent hash relinked; the runner checks no signature.
+namespace pipeline
+
+priv const EPOCH_SLOTS: u64 = 21_600
+
+priv struct Sample {
+    /// `[kind, block]`, as BlockFetch carries it.
+    block: Vec<u8>
+    /// The ChainSync header field `[era, header]`.
+    header: Vec<u8>
+    at: Marker
+}
+
+priv fn Sample.duplicate(s: Sample) -> Sample { Sample { block: s.block.clone(), header: s.header.clone(), at: s.at } }
+
+priv fn samples(name: str) -> Vec<Sample> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("pkg/stream/testdata/vector-testnet-$name.cbor")?
+    let fields = std.sys.Fs.read("pkg/stream/testdata/vector-testnet-$name.headers.cbor")?
+    let d = cbor.Decoder.standard(data)?
+    let h = cbor.Decoder.standard(fields)?
+    let .Some(count) = d.array(data)? else { fail wire.invalid(0) }
+    let _ = h.array(fields)?
+    let out: Vec<Sample> = []
+    for _ in 0..count {
+        let _ = d.array(data)?
+        let hash = wire.digest(d.bytes_slice(data)?)?
+        let block = wire.raw(mut d, data)?.to_vec()
+        let header = wire.raw(mut h, fields)?.to_vec()
+        let info = blocks.inspect(block, EPOCH_SLOTS)?.header
+        let at = Marker { point: .At { slot: info.slot, hash }, number: info.number, kind: info.kind }
+        out.push(Sample { block, header, at })
+    }
+    out
+}
+
+/// Another branch from the same parent as `chain`.
+priv fn branch(chain: [Sample]) -> Vec<Sample> needs { headers.Native } fails { cbor.Error, headers.NativeFault } {
+    let out: Vec<Sample> = []
+    let relinked: Option<[u8; 32]> = .None
+    for sample in chain {
+        let block = sample.block.clone()
+        let info = blocks.inspect(block, EPOCH_SLOTS)?
+        if relinked is .Some(new) && info.header.previous is .Some(old) {
+            for at in info.start..info.end - 32 {
+                if std.bytes.eq(block.view_of()[at..at + 32], old) {
+                    for i in 0..32u64 { block[at + i] = new[i] }
+                    break
+                }
+            }
+        }
+        block[info.end - 1] = block[info.end - 1] ^ 1
+        let hash = headers.header_hash(info.header.kind, block.view_of()[info.start..info.end])?
+        let changed = blocks.inspect(block, EPOCH_SLOTS)?
+        let header = cbor.Encoder.new()
+        blocks.put_chain_sync(mut header, block.view_of(), changed)
+        let at = Marker {
+            point: .At { slot: changed.header.slot, hash }, number: changed.header.number, kind: changed.header.kind,
+        }
+        relinked = .Some(hash)
+        out.push(Sample { block, header: header.finish(), at })
+    }
+    out
+}
+
+priv fn slot(point: wire.Point) -> str {
+    match point {
+        .Origin => "origin",
+        .At { slot, .. } => "$slot",
+    }
+}
+
+priv fn joined(a: [Sample], b: [Sample]) -> Vec<Sample> {
+    let out: Vec<Sample> = []
+    for sample in a { out.push(sample.duplicate()) }
+    for sample in b { out.push(sample.duplicate()) }
+    out
+}
+
+/// The markers of `chain`, newest first.
+priv fn official(chain: [Sample]) -> Vec<Marker> {
+    let out: Vec<Marker> = []
+    for back in 1..=chain.len() { out.push(chain[chain.len() - back].at) }
+    out
+}
+
+priv fn config(k: u64) -> Config { Config { k, epoch_slots: EPOCH_SLOTS } }
+
+/// A scripted peer. `chain[0]` is the earliest point that it can intersect at, unless it serves
+/// from origin.
+priv struct Server {
+    chain: Vec<Sample>
+    origin: bool
+    next: u64
+    rollback: Option<wire.Point>
+    intersect: Option<Vec<wire.Point>>
+    asked: u64
+    awaiting: bool
+    // Ranges as they were when requested; `.None` for an unknown one.
+    ranges: std.VecDeque<Option<Vec<Vec<u8>>>>
+    stream: Option<Vec<Vec<u8>>>
+    refuse: bool
+}
+
+priv fn Server.new(chain: [Sample], origin: bool = false) -> Server {
+    let out: Vec<Sample> = []
+    for sample in chain { out.push(sample.duplicate()) }
+    Server {
+        chain: out, origin, next: 0, rollback: .None, intersect: .None, asked: 0, awaiting: false,
+        ranges: std.VecDeque.new(), stream: .None, refuse: false,
+    }
+}
+
+priv fn Server.tip(s: Server) -> wire.Tip {
+    if s.chain.is_empty() { return wire.Tip { point: .Origin, number: 0 } }
+    let at = s.chain[s.chain.len() - 1].at
+    wire.Tip { point: at.point, number: at.number }
+}
+
+/// Keeps `keep` blocks and continues with `more`.
+priv fn Server.switch(mut s: Server, keep: u64, more: [Sample]) {
+    s.chain.truncate(keep)
+    for sample in more { s.chain.push(sample.duplicate()) }
+    if s.next > keep {
+        s.next = keep
+        s.rollback = .Some(s.chain[keep - 1].at.point)
+    }
+}
+
+priv fn Server.find(s: Server, point: wire.Point) -> Option<u64> {
+    for i in 0..s.chain.len() {
+        if s.chain[i].at.point == point { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes every request that the runner has ready.
+priv fn Server.pull(mut s: Server, mut p: Pipeline, now: u64) fails { Error, cbor.Error } {
+    s.pull_sync(mut p, now)?
+    s.pull_fetch(mut p, now)?
+}
+
+priv fn Server.pull_sync(mut s: Server, mut p: Pipeline, now: u64) fails { Error, cbor.Error } {
+    let out = cbor.Encoder.new()
+    while p.next_sync(now, mut out)? {
+        match exchange.ChainSync.Request.decode(out.view_of())? {
+            .FindIntersect { points } => s.intersect = .Some(points),
+            .RequestNext => s.asked += 1,
+            .Done => {},
+        }
+        out.clear()
+    }
+}
+
+priv fn Server.pull_fetch(mut s: Server, mut p: Pipeline, now: u64) fails { Error, cbor.Error } {
+    let out = cbor.Encoder.new()
+    while p.next_fetch(now, mut out)? {
+        if exchange.BlockFetch.Request.decode(out.view_of())? is .RequestRange { first, last } {
+            let range: Option<Vec<Vec<u8>>> = .None
+            if s.find(first) is .Some(i) && s.find(last) is .Some(j) && i <= j && !s.refuse {
+                let found: Vec<Vec<u8>> = []
+                for n in i..=j { found.push(s.chain[n].block.clone()) }
+                range = .Some(found)
+            }
+            s.ranges.push_back(move range)
+        }
+        out.clear()
+    }
+}
+
+/// Answers up to `count` ChainSync requests, and requests no blocks.
+priv fn Server.headers(mut s: Server, mut p: Pipeline, count: u64) -> Vec<str>
+    needs { headers.Native } fails { Error, cbor.Error, headers.NativeFault } {
+    let seen: Vec<str> = []
+    for _ in 0..count {
+        s.pull_sync(mut p, 0)?
+        let .Some(label) = s.sync(mut p, 0)? else { break }
+        seen.push(label)
+    }
+    seen
+}
+
+priv fn Server.reply_sync(mut s: Server, mut p: Pipeline, now: u64, reply: exchange.ChainSync.Reply) -> str
+    needs { headers.Native } fails { Error, headers.NativeFault } {
+    let e = cbor.Encoder.new()
+    reply.put(mut e)
+    match p.receive_sync(now, e.view_of())? {
+        .Intersected { point, .. } => "found ${slot(point)}",
+        .Header { link, .. } => "header ${link.slot}",
+        .RolledBack { point, .. } => "back ${slot(point)}",
+        .Awaiting => "await",
+        .Stale => "stale",
+    }
+}
+
+/// Answers the oldest ChainSync request, `.None` when there is nothing to answer.
+priv fn Server.sync(mut s: Server, mut p: Pipeline, now: u64) -> Option<str>
+    needs { headers.Native } fails { Error, headers.NativeFault } {
+    if s.intersect.take() is .Some(points) {
+        for point in points {
+            if point == .Origin && s.origin {
+                s.next = 0
+            } else if s.find(point) is .Some(i) {
+                s.next = i + 1
+            } else {
+                continue
+            }
+            s.rollback = .Some(point)
+            return .Some(s.reply_sync(mut p, now, .IntersectFound { point, tip: s.tip() })?)
+        }
+        return .Some(s.reply_sync(mut p, now, .IntersectNotFound { tip: s.tip() })?)
+    }
+    if s.asked == 0 { return .None }
+    if s.rollback.take() is .Some(point) {
+        s.asked -= 1
+        s.awaiting = false
+        return .Some(s.reply_sync(mut p, now, .RollBackward { point, tip: s.tip() })?)
+    }
+    if s.next < s.chain.len() {
+        let header = s.chain[s.next].header.clone()
+        s.next += 1
+        s.asked -= 1
+        s.awaiting = false
+        return .Some(s.reply_sync(mut p, now, .RollForward { header: header.view_of(), tip: s.tip() })?)
+    }
+    if s.awaiting { return .None }
+    s.awaiting = true
+    .Some(s.reply_sync(mut p, now, .AwaitReply)?)
+}
+
+/// Sends the next BlockFetch message, `.None` when no range is waiting.
+priv fn Server.fetch(mut s: Server, mut p: Pipeline, now: u64) -> Option<str>
+    needs { headers.Native } fails { Error, headers.NativeFault } {
+    let e = cbor.Encoder.new()
+    match s.stream.take() {
+        .Some(blocks) => if blocks.is_empty() {
+            exchange.BlockFetch.Reply.put(.BatchDone, mut e)
+        } else {
+            exchange.BlockFetch.Reply.put(.Block { block: blocks[0].view_of() }, mut e)
+            blocks.drop_front(1)
+            s.stream = .Some(blocks)
+        },
+        .None => {
+            let .Some(range) = s.ranges.pop_front() else { return .None }
+            if range is .Some(found) {
+                exchange.BlockFetch.Reply.put(.StartBatch, mut e)
+                s.stream = .Some(found)
+            } else {
+                exchange.BlockFetch.Reply.put(.NoBlocks, mut e)
+            }
+        },
+    }
+    let label: str = match p.receive_fetch(now, e.view_of())? {
+        .Started => "start",
+        .Block => "block",
+        .Unused => "unused",
+        .Finished => "finished",
+        .Refused { first, last } => "refused ${slot(first)}..${slot(last)}",
+    }
+    .Some(label)
+}
+
+/// Runs the session until nothing moves, adopting every batch in full. Returns the adopted
+/// blocks.
+priv fn Server.run(mut s: Server, mut p: Pipeline) -> Vec<Vec<u8>>
+    needs { headers.Native } fails { Error, cbor.Error, headers.NativeFault } {
+    let adopted: Vec<Vec<u8>> = []
+    loop {
+        s.pull(mut p, 0)?
+        let moved = s.sync(mut p, 0)? is .Some(_)
+        if s.fetch(mut p, 0)? is .Some(_) { moved = true }
+        if p.take_batch() is .Some(batch) {
+            for block in batch.blocks { adopted.push(block.clone()) }
+            let count = batch.blocks.len()
+            let _ = p.commit(move batch, count)
+            moved = true
+        }
+        if !moved { break adopted }
+        continue
+    }
+}
+
+priv fn same(found: [Vec<u8>], expected: [Sample]) -> bool {
+    if found.len() != expected.len() { return false }
+    for i in 0..found.len() {
+        if !std.bytes.eq(found[i].view_of(), expected[i].block.view_of()) { return false }
+    }
+    true
+}
+
+test "a runner takes the stock chain across the Byron to Shelley transition" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let config = Config { k: 2160, epoch_slots: EPOCH_SLOTS, range_blocks: 3, range_window: 2, header_window: 3 }
+        let p = Pipeline.new(move config, [chain[0].at])
+        let s = Server.new(chain)
+        s.pull(mut p, 0)?
+        assert p.deadline() == .Some(10_000)
+        assert s.sync(mut p, 0)? == .Some("found 43197")
+        let seen: Vec<str> = []
+        let adopted: Vec<Vec<u8>> = []
+        loop {
+            s.pull(mut p, 0)?
+            let moved = false
+            if s.sync(mut p, 0)? is .Some(label) {
+                seen.push(label)
+                moved = true
+            }
+            if s.fetch(mut p, 0)? is .Some(_) { moved = true }
+            if p.take_batch() is .Some(batch) {
+                let base = if adopted.is_empty() { chain[0].at.point } else { chain[adopted.len()].at.point }
+                assert batch.base == base
+                for block in batch.blocks { adopted.push(block.clone()) }
+                let count = batch.blocks.len()
+                let _ = p.commit(move batch, count)
+                moved = true
+            }
+            if !moved { break }
+        }
+        assert seen == [
+            "back 43197", "header 43198", "header 43199", "header 43200", "header 43204", "header 43208",
+            "header 43212", "header 43216", "await",
+        ]
+        assert same(adopted, chain.view_of()[1..])
+        assert p.official_tip() == chain[7].at && p.candidate_tip() == .Some(chain[7].at)
+        assert p.buffered() == 0
+        // Only the header stream waits, for the next block.
+        assert p.deadline() == .Some(911_000)
+        assert p.expired(910_999) is .None && p.expired(911_000) == .Some(.ChainSync)
+    }
+}
+
+test "from origin a boundary block and its successor share the slot" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("origin")?
+        let p = Pipeline.new(config(2160), [Marker.origin()])
+        let s = Server.new(chain, true)
+        let adopted = s.run(mut p)?
+        assert same(adopted, chain)
+        assert p.official_tip() == chain[4].at
+    }
+}
+
+test "a rollback with bodies in flight asks for the new branch without another header" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let other = branch(chain.view_of()[3..7])?
+        let config = Config { k: 2160, epoch_slots: EPOCH_SLOTS, range_blocks: 2, range_window: 1 }
+        let p = Pipeline.new(move config, [chain[0].at])
+        let s = Server.new(chain.view_of()[0..6])
+        assert s.headers(mut p, 7)? == [
+            "found 43197", "back 43197", "header 43198", "header 43199", "header 43200", "header 43204",
+            "header 43208",
+        ]
+        s.pull_fetch(mut p, 0)?
+        // One range at a time: [1..2] is in flight.
+        assert s.ranges.len() == 1
+        assert s.fetch(mut p, 0)? == .Some("start")
+        assert s.fetch(mut p, 0)? == .Some("block")
+        assert s.fetch(mut p, 0)? == .Some("block")
+        assert s.fetch(mut p, 0)? == .Some("finished")
+        s.pull_fetch(mut p, 0)?
+        // [3..4] is in flight when the peer leaves it.
+        s.switch(3, other)
+        assert s.headers(mut p, 9)? == [
+            "back 43199", "header 43200", "header 43204", "header 43208", "header 43212", "await",
+        ]
+        s.pull_fetch(mut p, 0)?
+        assert s.ranges.len() == 1
+        assert s.fetch(mut p, 0)? == .Some("start")
+        assert s.fetch(mut p, 0)? == .Some("unused")
+        assert s.fetch(mut p, 0)? == .Some("unused")
+        assert s.fetch(mut p, 0)? == .Some("finished")
+        // The window is free: the new branch is requested with no other header.
+        s.pull_fetch(mut p, 0)?
+        assert s.ranges.len() == 1
+        let adopted = s.run(mut p)?
+        assert same(adopted, joined(chain.view_of()[1..3], other))
+        assert p.official_tip() == other[3].at
+    }
+}
+
+test "a refused range of the abandoned branch is no failure" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let other = branch(chain.view_of()[2..6])?
+        let config = Config { k: 2160, epoch_slots: EPOCH_SLOTS, range_window: 1, refusals: 0 }
+        let p = Pipeline.new(move config, [chain[0].at])
+        let s = Server.new(chain.view_of()[0..5])
+        assert s.headers(mut p, 4)? == ["found 43197", "back 43197", "header 43198", "header 43199"]
+        s.refuse = true
+        // [1..2] is requested and will be refused.
+        s.pull_fetch(mut p, 0)?
+        s.refuse = false
+        s.switch(2, other)
+        assert s.headers(mut p, 9)? == [
+            "back 43198", "header 43199", "header 43200", "header 43204", "header 43208", "await",
+        ]
+        // The end of the range left the peer's chain: no refusal, even with none allowed.
+        assert s.fetch(mut p, 0)? == .Some("finished")
+        let adopted = s.run(mut p)?
+        assert same(adopted, joined(chain.view_of()[1..2], other))
+    }
+}
+
+test "the same headers after a rollback keep the bodies already requested" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let p = Pipeline.new(config(2160), [chain[0].at])
+        let s = Server.new(chain.view_of()[0..5])
+        assert s.headers(mut p, 6)? == [
+            "found 43197", "back 43197", "header 43198", "header 43199", "header 43200", "header 43204",
+        ]
+        s.pull_fetch(mut p, 0)?
+        assert s.ranges.len() == 1
+        // Roll back below the range and forward again while it is in flight.
+        s.switch(2, chain.view_of()[2..5])
+        assert s.headers(mut p, 9)? == ["back 43198", "header 43199", "header 43200", "header 43204", "await"]
+        s.pull_fetch(mut p, 0)?
+        assert s.ranges.len() == 1
+        let adopted = s.run(mut p)?
+        assert same(adopted, chain.view_of()[1..5])
+    }
+}
+
+test "a fork behind the official tip is delivered whole, past the batch and buffer limits" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let other = branch(chain.view_of()[2..8])?
+        let config = Config {
+            k: 2160, epoch_slots: EPOCH_SLOTS, range_blocks: 1, range_window: 2, inflight_bytes: 1,
+            buffer_bytes: 1, batch_blocks: 1,
+        }
+        let p = Pipeline.new(move config, official(chain.view_of()[0..6]))
+        let s = Server.new(joined(chain.view_of()[0..2], other))
+        s.pull(mut p, 0)?
+        assert s.sync(mut p, 0)? == .Some("found 43198")
+        let batch: Option<Batch> = .None
+        while batch is .None {
+            s.pull(mut p, 0)?
+            let _ = s.sync(mut p, 0)?
+            let _ = s.fetch(mut p, 0)?
+            batch = p.take_batch()
+        }
+        // Four blocks reach the official number; three would be a shorter chain.
+        let .Some(first) = move batch else { fail wire.invalid(0) }
+        assert first.base == chain[1].at.point
+        assert same(first.blocks, other.view_of()[0..4])
+        assert p.commit(move first, 0) is .None
+        let batch: Option<Batch> = .None
+        while batch is .None {
+            s.pull(mut p, 0)?
+            let _ = s.sync(mut p, 0)?
+            let _ = s.fetch(mut p, 0)?
+            batch = p.take_batch()
+        }
+        // The declined branch comes back only with more.
+        let .Some(longer) = move batch else { fail wire.invalid(0) }
+        assert longer.base == chain[1].at.point
+        assert same(longer.blocks, other.view_of()[0..5])
+        let .Some(change) = p.commit(move longer, 5) else { fail wire.invalid(0) }
+        assert change.fork == chain[1].at && change.blocks.len() == 5 && p.official_tip() == other[4].at
+        let adopted = s.run(mut p)?
+        assert same(adopted, other.view_of()[5..6])
+    }
+}
+
+test "another runner's adopted blocks are not fetched again" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let fast = Pipeline.new(config(2160), [chain[0].at])
+        let slow = Pipeline.new(config(2160), [chain[0].at])
+        let other = Server.new(chain.view_of()[0..5])
+        assert other.headers(mut slow, 4)? == ["found 43197", "back 43197", "header 43198", "header 43199"]
+        let s = Server.new(chain)
+        assert s.headers(mut fast, 20)?.len() == 10
+        loop {
+            s.pull_fetch(mut fast, 0)?
+            if s.fetch(mut fast, 0)? is .None { break }
+        }
+        let .Some(batch) = fast.take_batch() else { fail wire.invalid(0) }
+        assert batch.blocks.len() == 7
+        let .Some(change) = fast.commit(move batch, 7) else { fail wire.invalid(0) }
+        slow.follow(change)
+        other.switch(5, chain.view_of()[5..8])
+        let adopted = other.run(mut slow)?
+        assert adopted.is_empty()
+        assert slow.official_tip() == chain[7].at && slow.candidate_tip() == .Some(chain[7].at)
+        assert slow.buffered() == 0
+    }
+}
+
+test "a peer behind the official tip has nothing to fetch" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let p = Pipeline.new(config(2160), official(chain))
+        let s = Server.new(chain.view_of()[0..4])
+        let adopted = s.run(mut p)?
+        assert adopted.is_empty() && s.ranges.is_empty() && p.candidate_tip() == .Some(chain[3].at)
+        assert p.peer_tip().number == chain[3].at.number
+    }
+}
+
+test "tight limits still take the whole chain and bound what they hold" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let config = Config {
+            k: 3, epoch_slots: EPOCH_SLOTS, lookahead: 2, header_window: 1, range_window: 1, range_blocks: 1,
+            range_bytes: 1, inflight_bytes: 1, buffer_bytes: 1, batch_blocks: 1, batch_bytes: 1, near: 0,
+        }
+        let p = Pipeline.new(move config, [chain[0].at])
+        let s = Server.new(chain)
+        let largest: u64 = 0
+        for sample in chain { largest = std.num.max(largest, sample.block.len()) }
+        let adopted: Vec<Vec<u8>> = []
+        loop {
+            s.pull(mut p, 0)?
+            let moved = s.sync(mut p, 0)? is .Some(_)
+            if s.fetch(mut p, 0)? is .Some(_) { moved = true }
+            assert p.buffered() <= 2 * largest
+            if p.take_batch() is .Some(batch) {
+                assert batch.blocks.len() == 1
+                adopted.push(batch.blocks[0].clone())
+                let _ = p.commit(move batch, 1)
+                moved = true
+            }
+            if !moved { break }
+        }
+        assert same(adopted, chain.view_of()[1..])
+    }
+}
+
+test "a candidate that the official chain left behind searches again" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let p = Pipeline.new(config(2), [chain[0].at])
+        let s = Server.new(chain.view_of()[0..2])
+        let _ = s.run(mut p)?
+        // Another source adopts four blocks: the candidate's base is now below the rollback limit.
+        let ahead: Vec<Marker> = []
+        for sample in chain.view_of()[2..6] { ahead.push(sample.at) }
+        p.follow(Change { fork: chain[1].at, blocks: ahead })
+        assert p.candidate_tip() is .None
+        s.switch(2, chain.view_of()[2..8])
+        s.rollback = .None
+        let out = cbor.Encoder.new()
+        // The request at the tip is drained first: its header is stale.
+        assert !p.next_sync(0, mut out)?
+        assert s.sync(mut p, 0)? == .Some("stale")
+        s.pull(mut p, 0)?
+        assert s.sync(mut p, 0)? == .Some("found 43208")
+        let adopted = s.run(mut p)?
+        assert same(adopted, chain.view_of()[6..8])
+    }
+}
+
+test "a rollback below the anchor moves to an official block or searches again" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let p = Pipeline.new(config(2160), official(chain.view_of()[0..5]))
+        let s = Server.new(chain)
+        s.pull(mut p, 0)?
+        assert s.sync(mut p, 0)? == .Some("found 43204")
+        s.pull(mut p, 0)?
+        assert s.sync(mut p, 0)? == .Some("back 43204")
+        // To an official block below the intersection: the branch starts there.
+        s.pull(mut p, 0)?
+        assert s.reply_sync(mut p, 0, .RollBackward { point: chain[2].at.point, tip: s.tip() })? == "back 43199"
+        assert p.candidate_tip() == .Some(chain[2].at)
+        // To a block that is neither: a new search.
+        let unknown: [u8; 32] = [9; 32]
+        assert s.reply_sync(mut p, 0, .RollBackward { point: .At { slot: 1, hash: unknown }, tip: s.tip() })? == "back 1"
+        assert p.candidate_tip() is .None
+    }
+}
+
+priv fn failure(e: Error) -> str {
+    match e {
+        .Unoffered => "unoffered",
+        .NoIntersection => "no intersection",
+        .Link { reason } => "link ${reason}",
+        .WrongBlock { slot } => "wrong block $slot",
+        .Unavailable => "unavailable",
+        .Protocol { reason } => "protocol ${reason}",
+        _ => "other",
+    }
+}
+
+priv fn answer(mut s: Server, mut p: Pipeline, reply: exchange.ChainSync.Reply) -> str
+    needs { headers.Native } fails { headers.NativeFault } {
+    try { s.reply_sync(mut p, 0, reply)? } catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        e => failure(e),
+    }
+}
+
+test "a peer that breaks the protocol is refused" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let tip = wire.Tip { point: chain[7].at.point, number: chain[7].at.number }
+        let p = Pipeline.new(config(2160), [chain[0].at])
+        let s = Server.new(chain)
+        s.pull(mut p, 0)?
+        assert answer(mut s, mut p, .IntersectFound { point: chain[1].at.point, tip })? == "unoffered"
+        let p = Pipeline.new(config(2160), [chain[0].at])
+        let s = Server.new(chain)
+        s.pull(mut p, 0)?
+        assert answer(mut s, mut p, .IntersectNotFound { tip })? == "no intersection"
+        let p = Pipeline.new(config(2160), [chain[0].at])
+        let s = Server.new(chain)
+        s.pull(mut p, 0)?
+        assert s.sync(mut p, 0)? == .Some("found 43197")
+        s.pull(mut p, 0)?
+        // A header that skips its parent.
+        assert answer(mut s, mut p, .RollForward { header: chain[2].header.view_of(), tip })? ==
+            "link EnvelopeError.WrongNumber { expected: ${chain[1].at.number}, found: ${chain[2].at.number} }"
+
+        let p = Pipeline.new(config(2160), [chain[0].at])
+        let s = Server.new(chain.view_of()[0..3])
+        s.pull(mut p, 0)?
+        while s.sync(mut p, 0)? is .Some(_) { s.pull(mut p, 0)? }
+        let e = cbor.Encoder.new()
+        exchange.BlockFetch.Reply.put(.StartBatch, mut e)
+        assert p.receive_fetch(0, e.view_of())? is .Started
+        e.clear()
+        exchange.BlockFetch.Reply.put(.Block { block: chain[2].block.view_of() }, mut e)
+        let found = try {
+            let _ = p.receive_fetch(0, e.view_of())?
+            "taken"
+        } catch {
+            headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+            e => failure(e),
+        }
+        assert found == "wrong block ${slot(chain[2].at.point)}"
+        // A body larger than its header declares: the empty auxiliary data becomes 64 bytes.
+        let p = Pipeline.new(config(2160), [chain[0].at])
+        let s = Server.new(chain.view_of()[0..5])
+        assert s.headers(mut p, 6)?.len() == 6
+        s.pull_fetch(mut p, 0)?
+        let padded = chain[3].block.clone()
+        assert padded[padded.len() - 1] == 0xa0
+        padded[padded.len() - 1] = 0xa1
+        padded.push_bytes(b"\x00\x58\x40")
+        padded.push_bytes(Vec.filled(64, 0u8).view_of())
+        let e = cbor.Encoder.new()
+        exchange.BlockFetch.Reply.put(.StartBatch, mut e)
+        assert p.receive_fetch(0, e.view_of())? is .Started
+        let found = try {
+            for block in [chain[1].block.view_of(), chain[2].block.view_of(), padded.view_of()] {
+                e.clear()
+                exchange.BlockFetch.Reply.put(.Block { block }, mut e)
+                let _ = p.receive_fetch(0, e.view_of())?
+            }
+            "taken"
+        } catch {
+            headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+            e => failure(e),
+        }
+        assert found == "wrong block ${slot(chain[3].at.point)}"
+    }
+}
+
+test "a peer that keeps refusing its own blocks fails" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let config = Config { k: 2160, epoch_slots: EPOCH_SLOTS, refusals: 2 }
+        let p = Pipeline.new(move config, [chain[0].at])
+        let s = Server.new(chain.view_of()[0..3])
+        s.refuse = true
+        assert s.headers(mut p, 4)? == ["found 43197", "back 43197", "header 43198", "header 43199"]
+        s.pull(mut p, 0)?
+        assert p.deadline() == .Some(10_000) && p.expired(10_000) == .Some(.ChainSync)
+        assert s.fetch(mut p, 0)? == .Some("refused 43198..43199")
+        let out = cbor.Encoder.new()
+        // No retry until the peer's chain says something new.
+        assert !p.next_fetch(0, mut out)?
+        for round in 0..2u64 {
+            s.switch(s.chain.len(), chain.view_of()[3 + round..4 + round])
+            assert s.sync(mut p, 0)? is .Some(_)
+            s.pull(mut p, 0)?
+            assert p.deadline() == .Some(60_000) || p.deadline() == .Some(10_000)
+            let found = try { s.fetch(mut p, 0)? ?? "nothing" } catch {
+                headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+                e => failure(e),
+            }
+            assert found == if round == 0 { "refused 43198..43200" } else { "unavailable" }
+        }
+    }
+}
+
+test "a refused block in a full candidate is asked again" {
+    provide { std.sys.Host, headers.Native } {
+        let chain = samples("shelley")?
+        let config = Config { k: 1, epoch_slots: EPOCH_SLOTS, lookahead: 2 }
+        let p = Pipeline.new(move config, [chain[0].at])
+        let s = Server.new(chain)
+        assert s.headers(mut p, 10)? == ["found 43197", "back 43197", "header 43198", "header 43199", "header 43200"]
+        s.refuse = true
+        s.pull_fetch(mut p, 0)?
+        s.refuse = false
+        assert s.fetch(mut p, 0)? == .Some("refused 43198..43200")
+        // The candidate is full, but only a ChainSync reply can allow the retry.
+        let adopted = s.run(mut p)?
+        assert same(adopted, chain.view_of()[1..])
+    }
+}

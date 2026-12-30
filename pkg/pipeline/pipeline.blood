@@ -1,0 +1,341 @@
+// One runner per outbound peer. The candidate is the peer's chain from an anchor block of the
+// official chain, the one that the caller's ledger holds. The first `shared` entries of the
+// candidate are official; the rest are the peer's branch, whose bodies the runner asks for in
+// ranges and hands out in order. Each decision reads the current state only, so a rollback, a
+// refused range or an official change takes effect at the next call, with no other header.
+//
+// Time limits are those of the network specification, tables 3.6 and 3.8:
+// https://ouroboros-network.cardano.intersectmbo.org/pdfs/network-spec/network-spec.pdf
+namespace pipeline
+
+/// A block of a chain, as the next header links to it. `kind` is a `blocks` kind code. Origin
+/// has number and kind 0.
+@derive(Copy, Eq, Show)
+pub struct Marker {
+    pub point: wire.Point
+    pub number: u64
+    pub kind: u8
+}
+
+pub fn Marker.origin() -> Marker { Marker { point: .Origin, number: 0, kind: 0 } }
+
+/// Limits of one runner. `k` and `epoch_slots` come from the genesis files of the network.
+pub struct Config {
+    /// The security parameter: the official chain never rolls back more blocks.
+    pub k: u64
+    /// Slots of a Byron epoch.
+    pub epoch_slots: u64
+    /// Headers that the candidate holds beyond `k`, at least 2.
+    pub lookahead: u64 = 1024
+    /// ChainSync requests without a reply.
+    pub header_window: u64 = exchange.CHAINSYNC_WINDOW
+    /// BlockFetch ranges without their end.
+    pub range_window: u64 = 4
+    /// Blocks and declared bytes of one range; a range always holds at least one block.
+    pub range_blocks: u64 = 64
+    pub range_bytes: u64 = 1_048_576
+    /// Declared bytes of the requested blocks that have not arrived, unless one range is in flight.
+    pub inflight_bytes: u64 = 4_194_304
+    /// Bytes of fetched and requested blocks. Blocks that a batch needs to be preferred pass it.
+    pub buffer_bytes: u64 = 67_108_864
+    /// Blocks and bytes of one batch, unless chain selection needs a longer one.
+    pub batch_blocks: u64 = 128
+    pub batch_bytes: u64 = 33_554_432
+    /// A candidate at most this many blocks behind the peer's tip asks for each block at once.
+    pub near: u64 = 4
+    /// Milliseconds for a header, an intersection or an AwaitReply.
+    pub reply_ms: u64 = 10_000
+    /// Milliseconds after AwaitReply. The reference draws 601 to 911 s for each session.
+    pub await_ms: u64 = 911_000
+    /// Milliseconds for each BlockFetch message.
+    pub fetch_ms: u64 = 60_000
+    /// Refused ranges of the peer's own chain in a row that the runner takes.
+    pub refusals: u64 = 4
+}
+
+/// Why the runner stopped. Close the session; a new runner can follow.
+pub enum Error {
+    Malformed { at: u64, fault: cbor.Fault }
+    Protocol { reason: exchange.Error }
+    Header { at: u64, what: str }
+    Link { reason: consensus.EnvelopeError }
+    /// A header of an older era than its parent.
+    OlderEra { slot: u64 }
+    /// IntersectFound named a point that was not offered.
+    Unoffered
+    /// The peer has none of the offered points.
+    NoIntersection
+    /// The peer's chain leaves the official one below the rollback limit.
+    ForkTooDeep
+    /// A block does not hold the header of the requested point, or is larger than it declares.
+    WrongBlock { slot: u64 }
+    /// The peer did not send blocks of its own chain, again and again.
+    Unavailable
+}
+
+/// What a ChainSync reply told.
+pub enum SyncEvent {
+    /// The candidate starts at `point`; its headers follow.
+    Intersected { point: wire.Point, tip: wire.Tip }
+    /// The next header of the candidate, checked against its parent only. `header` borrows the
+    /// header bytes of the message, without the era wrapper.
+    Header { link: consensus.Link, header: [u8], tip: wire.Tip }
+    RolledBack { point: wire.Point, tip: wire.Tip }
+    /// The peer has no other header now.
+    Awaiting
+    /// A reply to a request from before a new intersection search.
+    Stale
+}
+
+/// What a BlockFetch reply told.
+pub enum FetchEvent {
+    Started
+    /// A block of the candidate.
+    Block
+    /// A block that the candidate does not need.
+    Unused
+    /// The end of a range.
+    Finished
+    /// The peer did not send these blocks of its candidate. They are asked again after its next
+    /// ChainSync reply.
+    Refused { first: wire.Point, last: wire.Point }
+}
+
+/// The next blocks of the peer's branch in their BlockFetch form `[kind, block]`, oldest first,
+/// after `base` on the official chain. Each holds the header that ChainSync announced, but no
+/// body is validated, so a refusal by the ledger can be the peer's fault, not the header's.
+pub struct Batch {
+    pub base: wire.Point
+    pub blocks: Vec<Vec<u8>>
+}
+
+/// A change of the official chain: it keeps `fork` and continues with `blocks`.
+pub struct Change {
+    pub fork: Marker
+    pub blocks: Vec<Marker>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stream {
+    ChainSync
+    BlockFetch
+}
+
+// The batch that the caller holds.
+struct Held {
+    base: Marker
+    blocks: Vec<Marker>
+    changes: u64
+}
+
+pub struct Pipeline {
+    priv config: Config
+    priv sync: exchange.ChainSync
+    priv fetch: exchange.BlockFetch
+    priv chain: Candidate
+    // The official chain as the caller told it, oldest first: the tip is last. Never empty.
+    priv official: Vec<Marker>
+    // The points of the FindIntersect without a reply.
+    priv offered: Vec<Marker>
+    // A FindIntersect is due.
+    priv search: bool
+    priv anchored: bool
+    priv remote: wire.Tip
+    // ChainSync replies seen, to retry refused blocks.
+    priv news: u64
+    // A block was refused and no ChainSync reply came since.
+    priv probe: bool
+    priv ranges: std.VecDeque<Range>
+    // Blocks that the oldest range already sent.
+    priv received: u64
+    priv inflight: u64
+    priv ready: u64
+    priv held: Option<Held>
+    // The last block of a declined batch: offered again only with more on the same branch.
+    priv declined: Option<Marker>
+    priv refused: u64
+    // Official changes, to tell whether a batch was declined against the current chain.
+    priv changes: u64
+    priv sync_deadline: Option<u64>
+    priv fetch_deadline: Option<u64>
+}
+
+/// A runner for a session whose handshake is done. `points` are the official chain, newest
+/// first: at least its tip, and for exact forks every block back to the immutable point.
+/// FindIntersect offers a part of them.
+pub fn Pipeline.new(move config: Config, points: [Marker]) -> Pipeline {
+    let p = Pipeline {
+        config,
+        sync: exchange.ChainSync.with_window(config.header_window),
+        fetch: exchange.BlockFetch.with_window(config.range_window),
+        chain: Candidate { anchor: Marker.origin(), entries: [], shared: 0 },
+        official: [],
+        offered: [],
+        search: false,
+        anchored: false,
+        remote: wire.Tip { point: .Origin, number: 0 },
+        news: 0,
+        probe: false,
+        ranges: std.VecDeque.new(),
+        received: 0,
+        inflight: 0,
+        ready: 0,
+        held: .None,
+        declined: .None,
+        refused: 0,
+        changes: 0,
+        sync_deadline: .None,
+        fetch_deadline: .None,
+    }
+    p.intersect(points)
+    p
+}
+
+/// Replaces the official chain, as for [[Pipeline.new]], and searches for a new intersection; the
+/// candidate is dropped. Use it when the caller cannot describe a change with
+/// [[Pipeline.follow]]. Replies to earlier requests are drained first, so at the peer's tip the
+/// search waits for its next header; a caller in a hurry can start a new session instead.
+pub fn Pipeline.intersect(mut p: Pipeline, points: [Marker]) {
+    p.official.clear()
+    for back in 1..=points.len() { p.official.push(points[points.len() - back]) }
+    if p.official.is_empty() { p.official.push(Marker.origin()) }
+    p.trim_official()
+    p.changes += 1
+    p.declined = .None
+    p.search_again()
+}
+
+/// The official chain changed: another peer's batch, or any other source. Call it on every
+/// runner. [[Pipeline.commit]] does it for the runner of an adopted batch.
+pub fn Pipeline.follow(mut p: Pipeline, change: Change) {
+    while !p.official.is_empty() && before(change.fork, p.official[p.official.len() - 1]) {
+        p.official.truncate(p.official.len() - 1)
+    }
+    if p.official.is_empty() || p.official[p.official.len() - 1].point != change.fork.point {
+        p.official.push(change.fork)
+    }
+    for block in change.blocks { p.official.push(block) }
+    p.trim_official()
+    p.changes += 1
+    p.declined = .None
+    if !p.anchored { return }
+    match p.chain.position(change.fork) {
+        .Some(at) => if at < p.chain.shared { p.chain.shared = at } else { p.share(at) },
+        .None => if before(change.fork, p.chain.anchor) {
+            // The official chain left the anchor.
+            if !contains(p.official.view_of(), p.chain.anchor) {
+                p.search_again()
+                return
+            }
+            p.chain.shared = 0
+        },
+    }
+    for block in change.blocks {
+        if p.chain.position(block) is .Some(at) && at > p.chain.shared { p.share(at) }
+    }
+    p.settle()
+}
+
+/// The next batch of the peer's branch, when chain selection can prefer it: it reaches at least
+/// the official block number. One batch is out at a time; give each one back to
+/// [[Pipeline.commit]]. To delay a block, for example one from a future slot, hold the batch.
+pub fn Pipeline.take_batch(mut p: Pipeline) -> Option<Batch> {
+    if p.held is .Some(_) || !p.anchored { return .None }
+    let from = p.chain.shared
+    let required = p.required()
+    let end = from
+    let shortest: Option<u64> = .None
+    while end < p.chain.entries.len() && p.chain.entries[end].body is .Ready { .. } {
+        if shortest is .None && p.chain.entries[end].at.number >= required { shortest = .Some(end + 1) }
+        end += 1
+    }
+    let .Some(least) = shortest else { return .None }
+    let until = from
+    let bytes: u64 = 0
+    while until < end {
+        let size = p.chain.length(until)
+        if until >= least && (until - from >= p.config.batch_blocks || bytes + size > p.config.batch_bytes) { break }
+        bytes += size
+        until += 1
+    }
+    let base = p.chain.base()
+    let blocks: Vec<Vec<u8>> = []
+    let markers: Vec<Marker> = []
+    for i in from..until {
+        let body = std.mem.replace(mut p.chain.entries[i].body, .Taken)
+        if move body is .Ready { bytes: block } {
+            p.ready -= block.len()
+            blocks.push(move block)
+            markers.push(p.chain.entries[i].at)
+        }
+    }
+    p.held = .Some(Held { base, blocks: markers, changes: p.changes })
+    .Some(Batch { base: base.point, blocks })
+}
+
+/// The caller adopted the first `count` blocks of the batch of [[Pipeline.take_batch]], at most
+/// its length; the runner keeps the others. With `count` 0, chain selection declined the batch,
+/// and the runner offers that branch again only when it is longer. Returns the official change
+/// to [[Pipeline.follow]] on the other runners.
+pub fn Pipeline.commit(mut p: Pipeline, move batch: Batch, count: u64) -> Option<Change> {
+    let .Some(held) = p.held.take() else { return .None }
+    let Batch { base: _, blocks } = batch
+    let Held { base, blocks: markers, changes } = held
+    for i in count..markers.len() {
+        if p.chain.position(markers[i]) is .Some(at) && at > p.chain.shared && p.chain.entries[at - 1].body is .Taken {
+            let block = std.mem.take(mut blocks[i])
+            p.ready += block.len()
+            p.chain.entries[at - 1].body = .Ready { bytes: block }
+        }
+    }
+    if count == 0 {
+        if changes == p.changes && !markers.is_empty() { p.declined = .Some(markers[markers.len() - 1]) }
+        return .None
+    }
+    markers.truncate(count)
+    let change = Change { fork: base, blocks: markers }
+    p.follow(change)
+    .Some(change)
+}
+
+pub fn Pipeline.official_tip(p: Pipeline) -> Marker { p.official[p.official.len() - 1] }
+
+/// The last header of the candidate, `.None` before an intersection.
+pub fn Pipeline.candidate_tip(p: Pipeline) -> Option<Marker> {
+    if p.anchored { .Some(p.chain.tip()) } else { .None }
+}
+
+/// The tip that the peer last announced. It is not a validated point.
+pub fn Pipeline.peer_tip(p: Pipeline) -> wire.Tip { p.remote }
+
+/// Bytes of the blocks that the runner holds, plus the declared bytes of the requested ones.
+pub fn Pipeline.buffered(p: Pipeline) -> u64 { p.ready.saturating_add(p.inflight) }
+
+/// The longest BlockFetch message that can arrive now, for partial reassembly. A ChainSync
+/// message is at most `exchange.SMALL_MESSAGE_LIMIT` bytes.
+pub fn Pipeline.fetch_limit(p: Pipeline) -> u64 { p.fetch.reply_limit() }
+
+/// The earliest time, in the caller's milliseconds, at which a stream is overdue.
+pub fn Pipeline.deadline(p: Pipeline) -> Option<u64> {
+    let .Some(sync) = p.sync_deadline else { return p.fetch_deadline }
+    let .Some(fetch) = p.fetch_deadline else { return .Some(sync) }
+    .Some(std.num.min(sync, fetch))
+}
+
+/// The stream whose reply is overdue at `now`.
+pub fn Pipeline.expired(p: Pipeline, now: u64) -> Option<Stream> {
+    if p.sync_deadline is .Some(at) && now >= at { return .Some(.ChainSync) }
+    if p.fetch_deadline is .Some(at) && now >= at { return .Some(.BlockFetch) }
+    .None
+}
+
+// The number that a batch must reach: chain selection never prefers a shorter chain, and a
+// declined branch only when it grew.
+fn Pipeline.required(p: Pipeline) -> u64 {
+    let official = p.official[p.official.len() - 1].number
+    if p.declined is .Some(last) && p.chain.position(last) is .Some(_) {
+        std.num.max(official, last.number.saturating_add(1))
+    } else {
+        official
+    }
+}

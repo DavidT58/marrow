@@ -1,0 +1,156 @@
+// The BlockFetch side: ranges of the peer's branch by declared bytes, matched to the candidate
+// by header hash.
+namespace pipeline
+
+struct Want {
+    at: Marker
+    size: u64
+}
+
+struct Range {
+    wants: Vec<Want>
+}
+
+/// Appends the next BlockFetch request to `out`; false when none is due. Skip it for a peer
+/// whose blocks the caller takes from another runner.
+pub fn Pipeline.next_fetch(mut p: Pipeline, now: u64, mut out: cbor.Encoder) -> bool fails { Error } {
+    // A batch cannot be preferred before the candidate reaches the number that it must reach.
+    if !p.anchored || p.ranges.len() >= p.config.range_window || p.chain.tip().number < p.required() {
+        return false
+    }
+    let length = p.chain.entries.len()
+    let first = p.chain.shared
+    while first < length && !p.missing(first) { first += 1 }
+    if first == length { return false }
+    let end = first + 1
+    let bytes = p.chain.entries[first].size
+    while end < length && end - first < p.config.range_blocks && p.missing(end) &&
+        bytes + p.chain.entries[end].size <= p.config.range_bytes {
+        bytes += p.chain.entries[end].size
+        end += 1
+    }
+    // Needed before any batch of the branch can be preferred.
+    let needed = first == p.chain.shared || p.chain.entries[first].at.number <= p.required()
+    if !p.ranges.is_empty() {
+        if p.inflight + bytes > p.config.inflight_bytes { return false }
+        // While more headers are on the way, a short range at the candidate's tip can grow.
+        let short = end - first < p.config.range_blocks && bytes < p.config.range_bytes
+        if short && end == length && p.sync.pending() > 0 && !p.near_tip() { return false }
+    }
+    if !needed && p.ready + p.inflight + bytes > p.config.buffer_bytes { return false }
+    let request = exchange.BlockFetch.Request.RequestRange {
+        first: p.chain.entries[first].at.point, last: p.chain.entries[end - 1].at.point,
+    }
+    p.fetch = try { p.fetch.request(request)? } catch { reason => fail .Protocol { reason } }
+    let wants: Vec<Want> = []
+    for i in first..end {
+        wants.push(Want { at: p.chain.entries[i].at, size: p.chain.entries[i].size })
+        p.chain.entries[i].body = .Requested
+    }
+    if p.ranges.is_empty() { p.fetch_deadline = .Some(now.saturating_add(p.config.fetch_ms)) }
+    p.ranges.push_back(Range { wants })
+    p.inflight += bytes
+    request.put(mut out)
+    true
+}
+
+/// Takes one complete BlockFetch reply.
+pub fn Pipeline.receive_fetch(mut p: Pipeline, now: u64, message: [u8]) -> FetchEvent
+    needs { headers.Native } fails { Error, headers.NativeFault } {
+    let reply = try { exchange.BlockFetch.Reply.decode(message)? } catch {
+        cbor.Error { at, fault } => fail .Malformed { at, fault },
+    }
+    p.fetch = try { p.fetch.reply(reply)? } catch { reason => fail .Protocol { reason } }
+    let event: FetchEvent = match reply {
+        .StartBatch => .Started,
+        .Block { block } => p.block(block)?,
+        .NoBlocks | .BatchDone => p.finish_range()?,
+    }
+    p.fetch_deadline = if p.fetch.pending() == 0 { .None } else { .Some(now.saturating_add(p.config.fetch_ms)) }
+    event
+}
+
+// The CBOR around a Shelley or later header and body.
+priv const BLOCK_SLACK: u64 = 16
+
+priv fn Pipeline.block(mut p: Pipeline, block: [u8]) -> FetchEvent
+    needs { headers.Native } fails { Error, headers.NativeFault } {
+    // The state machine takes a block only while the oldest range streams.
+    let .Some(range) = p.ranges.front() else { fail .Protocol { reason: .Unexpected } }
+    if p.received >= range.wants.len() { fail .Protocol { reason: .Unexpected } }
+    let at = range.wants[p.received].at
+    let size = range.wants[p.received].size
+    let info = try { blocks.inspect(block, p.config.epoch_slots)? } catch {
+        cbor.Error { at, fault } => fail .Malformed { at, fault },
+    }
+    let h = info.header
+    let hash = headers.header_hash(h.kind, block[info.start..info.end])?
+    let point: wire.Point = .At { slot: h.slot, hash }
+    if at.point != point { fail .WrongBlock { slot: h.slot } }
+    // The ledger refuses a body of another size than the header declares, so its bytes cannot
+    // exceed the window that they were requested in.
+    if h.kind >= blocks.SHELLEY && block.len() > size.saturating_add(BLOCK_SLACK) { fail .WrongBlock { slot: h.slot } }
+    p.received += 1
+    p.inflight -= size
+    p.refused = 0
+    // An equal hash keeps the block even if a rollback and a new roll forward came between.
+    let .Some(position) = p.chain.position(at) else { return .Unused }
+    if position <= p.chain.shared { return .Unused }
+    if p.chain.entries[position - 1].body is .Ready { .. } | .Taken { return .Unused }
+    p.ready += block.len()
+    p.chain.entries[position - 1].body = .Ready { bytes: block.to_vec() }
+    .Block
+}
+
+priv fn Pipeline.finish_range(mut p: Pipeline) -> FetchEvent fails { Error } {
+    let .Some(range) = p.ranges.pop_front() else { fail .Protocol { reason: .Unexpected } }
+    let from = p.received
+    p.received = 0
+    if from == range.wants.len() { return .Finished }
+    // A peer that left the end of a range refuses it for that reason: ask for the rest at once.
+    let left = p.chain.position(range.wants[range.wants.len() - 1].at) is .None
+    let live = false
+    for i in from..range.wants.len() {
+        let at = range.wants[i].at
+        p.inflight -= range.wants[i].size
+        if p.chain.position(at) is .Some(position) && position > p.chain.shared &&
+            p.chain.entries[position - 1].body is .Requested {
+            p.chain.entries[position - 1].body = if left { .Missing } else { .Refused { news: p.news } }
+            live = true
+        }
+    }
+    if left || !live { return .Finished }
+    p.refused += 1
+    if p.refused > p.config.refusals { fail .Unavailable }
+    p.probe = true
+    .Refused { first: range.wants[from].at.point, last: range.wants[range.wants.len() - 1].at.point }
+}
+
+priv fn Pipeline.missing(p: Pipeline, i: u64) -> bool {
+    match p.chain.entries[i].body {
+        .Missing => true,
+        .Refused { news } => p.news > news,
+        _ => false,
+    }
+}
+
+priv fn Pipeline.near_tip(p: Pipeline) -> bool {
+    p.sync.phase() == .MustReply || p.remote.number <= p.chain.tip().number.saturating_add(p.config.near)
+}
+
+// Whether a range that is still in flight holds the block.
+fn Pipeline.requested(p: Pipeline, at: Marker) -> bool {
+    for r in 0..p.ranges.len() {
+        let .Some(range) = p.ranges.get(r) else { continue }
+        let from = if r == 0 { p.received } else { 0 }
+        for i in from..range.wants.len() {
+            if range.wants[i].at.point == at.point { return true }
+        }
+    }
+    false
+}
+
+fn Pipeline.taken(p: Pipeline, at: Marker) -> bool {
+    let .Some(held) = p.held else { return false }
+    held.blocks.contains(at)
+}

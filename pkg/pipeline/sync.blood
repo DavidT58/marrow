@@ -1,0 +1,187 @@
+// The ChainSync side: the intersection, pipelined headers and rollbacks.
+namespace pipeline
+
+/// Appends the next ChainSync message to `out`; false when none is due. `now` is the caller's
+/// monotonic time in milliseconds.
+pub fn Pipeline.next_sync(mut p: Pipeline, now: u64, mut out: cbor.Encoder) -> bool fails { Error } {
+    if p.search {
+        // FindIntersect waits for the replies to every earlier request.
+        if p.sync.phase() != .Idle { return false }
+        p.offered = offer(p.official.view_of())
+        p.search = false
+        let points: Vec<wire.Point> = []
+        for marker in p.offered { points.push(marker.point) }
+        p.send_sync(now, .FindIntersect { points }, mut out)?
+        return true
+    }
+    if !p.anchored || !p.wants_header() { return false }
+    p.send_sync(now, .RequestNext, mut out)?
+    true
+}
+
+/// Takes one complete ChainSync reply.
+pub fn Pipeline.receive_sync(mut p: Pipeline, now: u64, message: [u8]) -> SyncEvent from { message }
+    needs { headers.Native } fails { Error, headers.NativeFault } {
+    let reply = try { exchange.ChainSync.Reply.decode(message)? } catch {
+        cbor.Error { at, fault } => fail .Malformed { at, fault },
+    }
+    p.sync = try { p.sync.reply(reply)? } catch { reason => fail .Protocol { reason } }
+    p.news += 1
+    p.probe = false
+    p.sync_deadline = match p.sync.phase() {
+        .Idle | .Done => .None,
+        .MustReply => .Some(now.saturating_add(p.config.await_ms)),
+        .CanAwait | .Intersect => .Some(now.saturating_add(p.config.reply_ms)),
+    }
+    match reply {
+        .IntersectNotFound { .. } => {
+            if !p.search { fail .NoIntersection }
+            .Stale
+        },
+        _ if p.search => .Stale,
+        .AwaitReply => .Awaiting,
+        .IntersectFound { point, tip } => p.intersected(point, tip)?,
+        .RollForward { header, tip } => p.forward(header, tip)?,
+        .RollBackward { point, tip } => p.backward(point, tip),
+    }
+}
+
+// The reference pipelines only toward the peer's tip; at it, one request waits for the next block.
+// A full candidate with a refused block still asks once, so the peer can tell a switch.
+priv fn Pipeline.wants_header(p: Pipeline) -> bool {
+    let pending = p.sync.pending()
+    let gap = p.remote.number.saturating_sub(p.chain.tip().number)
+    if pending >= std.num.max(1u64, std.num.min(gap, p.config.header_window)) { return false }
+    p.chain.entries.len() + pending < p.config.k.saturating_add(p.config.lookahead) || (p.probe && pending == 0)
+}
+
+priv fn Pipeline.send_sync(mut p: Pipeline, now: u64, request: exchange.ChainSync.Request, mut out: cbor.Encoder)
+    fails { Error } {
+    let idle = p.sync.pending() == 0
+    p.sync = try { p.sync.request(request)? } catch { reason => fail .Protocol { reason } }
+    request.put(mut out)
+    if idle { p.sync_deadline = .Some(now.saturating_add(p.config.reply_ms)) }
+}
+
+priv fn Pipeline.intersected(mut p: Pipeline, point: wire.Point, tip: wire.Tip) -> SyncEvent from {}
+    fails { Error } {
+    let .Some(found) = latest(p.offered.view_of(), point) else { fail .Unoffered }
+    p.offered.clear()
+    p.remote = tip
+    if !contains(p.official.view_of(), found) {
+        // The official chain changed while the search was in flight.
+        p.search = true
+        return .Stale
+    }
+    if found.number.saturating_add(p.config.k) < p.official[p.official.len() - 1].number { fail .ForkTooDeep }
+    p.truncate(0)
+    p.chain.anchor = found
+    p.anchored = true
+    .Intersected { point, tip }
+}
+
+priv fn Pipeline.forward(mut p: Pipeline, header: [u8], tip: wire.Tip) -> SyncEvent from { header }
+    needs { headers.Native } fails { Error, headers.NativeFault } {
+    let info = try { blocks.from_chain_sync(header, p.config.epoch_slots)? } catch {
+        cbor.Error { at, fault } => fail .Malformed { at, fault },
+    }
+    let span = header[info.start..info.end]
+    let h = info.header
+    let hash = headers.header_hash(h.kind, span)?
+    let kind = kind_of(h.kind)
+    let link = consensus.Link { kind, slot: h.slot, number: h.number, hash, previous: h.previous }
+    let parent = p.chain.tip()
+    let tip_link: Option<consensus.Link> = match parent.point {
+        .Origin => .None,
+        .At { slot, hash: parent_hash } => .Some(consensus.Link {
+            kind: kind_of(parent.kind), slot, number: parent.number, hash: parent_hash, previous: .None,
+        }),
+    }
+    // Eras only advance, except for a Byron boundary block after a regular one.
+    if parent.point != .Origin && h.kind < parent.kind && !(h.kind == blocks.BYRON_BOUNDARY && parent.kind == blocks.BYRON_MAIN) {
+        fail .OlderEra { slot: h.slot }
+    }
+    try { consensus.check_link(tip_link, link, p.config.epoch_slots, .None)? } catch {
+        reason => fail .Link { reason },
+    }
+    let at = Marker { point: .At { slot: h.slot, hash }, number: h.number, kind: h.kind }
+    let body: Body = if p.requested(at) { .Requested } else if p.taken(at) { .Taken } else { .Missing }
+    p.chain.entries.push(Entry { at, size: declared_bytes(header, h.kind, span)?, body })
+    p.remote = tip
+    if contains(p.official.view_of(), at) {
+        p.share(p.chain.entries.len())
+        p.settle()
+    }
+    .Header { link, header: span, tip }
+}
+
+priv fn Pipeline.backward(mut p: Pipeline, point: wire.Point, tip: wire.Tip) -> SyncEvent from {} {
+    p.remote = tip
+    if p.chain.find(point) is .Some(position) {
+        p.truncate(position)
+    } else if latest(p.official.view_of(), point) is .Some(found) && before(found, p.chain.anchor) {
+        p.truncate(0)
+        p.chain.anchor = found
+        p.settle()
+    } else {
+        p.search_again()
+    }
+    .RolledBack { point, tip }
+}
+
+// `blocks` accepts only kinds up to Conway.
+priv fn kind_of(code: u8) -> consensus.Kind { consensus.Kind.from_code(code) ?? .Conway }
+
+// The declared size of the block message, for the byte windows. A peer can overstate it, so it
+// never counts more than one BlockFetch message holds.
+priv fn declared_bytes(wrapped: [u8], kind: u8, header: [u8]) -> u64 fails { Error } {
+    let size = if kind <= blocks.BYRON_MAIN {
+        byron_size(wrapped) ?? exchange.LARGE_MESSAGE_LIMIT
+    } else {
+        let body = try {
+            if kind >= blocks.BABBAGE { headers.parse(header)?.body_size }
+            else { headers.parse_tpraos(header)?.header.body_size }
+        } catch {
+            headers.Malformed { at, what } => fail .Header { at, what },
+        }
+        header.len() + body
+    }
+    std.num.min(size, exchange.LARGE_MESSAGE_LIMIT)
+}
+
+// The block size hint of a Byron header `[0, [[code, size], header]]`, which `blocks` checked.
+priv fn byron_size(wrapped: [u8]) -> Option<u64> {
+    try {
+        let d = cbor.Decoder.standard(wrapped)?
+        let _ = d.array(wrapped)?
+        let _ = d.u64(wrapped)?
+        let _ = d.array(wrapped)?
+        let _ = d.array(wrapped)?
+        let _ = d.u64(wrapped)?
+        .Some(d.u64(wrapped)?)
+    } catch {
+        cbor.Error { .. } => .None,
+    }
+}
+
+// The points of a FindIntersect, newest first: all of a short list, else the tip and Fibonacci
+// steps back to the oldest.
+priv fn offer(official: [Marker]) -> Vec<Marker> {
+    let count = official.len()
+    let out: Vec<Marker> = []
+    if count <= 32 {
+        for back in 1..=count { out.push(official[count - back]) }
+        return out
+    }
+    out.push(official[count - 1])
+    let step: u64 = 1
+    let next: u64 = 2
+    while step < count - 1 {
+        out.push(official[count - 1 - step])
+        let following = step + next
+        step = next
+        next = following
+    }
+    out.push(official[0])
+    out
+}

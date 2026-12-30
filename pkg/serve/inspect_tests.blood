@@ -1,0 +1,248 @@
+/// Inspections over a real node socket at the origin of a devnet. A client that reads nothing
+/// fills its own output queue, so no test waits for a timer.
+namespace serve
+
+priv const DEVNET: str = "fixtures/rejecttx/devnet-10.1.4-pv10"
+priv const SECOND: u64 = 1_000_000_000
+
+/// A server at the origin and the hub of its node socket.
+priv linear struct Rig {
+    s: Server
+    h: hub.Hub
+    db: store.Store
+    history: chainstore.History
+    manifest: profiles.Manifest
+    launch: genesis.Launch
+    state: ledger.State
+    pool: mempool.Pool
+    socket: str
+    dir: std.test.TempDir
+}
+
+priv fn Rig.open() -> Rig
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc, store.Native, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error,
+        headers.NativeFault, operator.Refused, store.Error, chainstore.Error, Error } {
+    let manifest = profiles.load(std.sys.Fs.read_text("$DEVNET/manifest.json")?)?
+    let launch = genesis.load(manifest, "$DEVNET/config.json", .Some("reject-devnet"))?
+    let state = ledger.start(launch, manifest.profiles[launch.profile], [7; 16])?
+    let dir = std.test.TempDir.new_in("/tmp", "in")?
+    errdefer std.test.TempDir.close_quiet(move dir)
+    let socket = dir.join("s")?
+    let command = operator.parse(.CardanoNode, ["run", "--config", "$DEVNET/config.json", "--topology",
+        "$DEVNET/topology.json", "--database-path", dir.join("db")?, "--socket-path", socket.clone()])?
+    let .Run(settings) = move command else { fail Error { reason: "not a run command" } }
+    settings.relay = .None
+    let p = launch.parameters
+    let config = Config {
+        magic: p.network_magic, system_start_s: p.system_start, epoch_slots: p.byron.per_epoch,
+        local_version: state.local_version(), modern_clients: false, max_major: state.node.max_major,
+        sharing: false, sharing_seed: 1,
+    }
+    let s = Server.new(settings, config, manifest.profiles[launch.profile], launch, state)?
+    let db = store.open(dir.join("db")?, store.Identity {
+        network: "inspection", magic: p.network_magic, genesis: [p.hashes.byron], rollback_window: p.security_param,
+    }, true)?
+    errdefer db.close()
+    let history = chainstore.Recovery.new(state, p.security_param)?.finish(db, state, { _ => true })?
+    let h = listen_all(settings, config)?
+    let pool = mempool.Pool.new(mempool.Base.from_tip(.Origin),
+        mempool.Cost { bytes: 0, ex_memory: 0, ex_steps: 0, ref_script_bytes: 0, validation_micros: 0 }, [0; 16])
+    Rig { s, h, db, history, manifest, launch, state, pool, socket, dir }
+}
+
+priv fn Rig.close(move r: Rig) needs { store.Native, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let Rig { s, h, db, pool, dir, .. } = move r
+    let _ = s.shutdown(move h, mut db, mut pool, 0)
+    db.close()
+    std.test.TempDir.close_quiet(move dir)
+}
+
+/// One turn of the hub, delivering every notice to the server as the node does. Its closure
+/// captures whole variables, so this takes the parts of a [[Rig]] apart.
+priv fn deliver_turn(mut h: hub.Hub, mut s: Server, mut db: store.Store, mut pool: mempool.Pool, time: eras.Timeline)
+    needs { headers.Native, store.Native, std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    h.turn(.Some(1_000_000)) { notice, mut reply =>
+        s.deliver(mut db, mut pool, time, notice, mut reply, { _ => false })
+    }?
+}
+
+priv fn Rig.turn(mut r: Rig)
+    needs { headers.Native, store.Native, std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    deliver_turn(mut r.h, mut r.s, mut r.db, mut r.pool, r.state.time)?
+}
+
+priv fn Rig.inspect(mut r: Rig) -> bool
+    needs { store.Native, headers.Native, plutus.Native, std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    r.s.inspections(mut r.h, r.db, r.history, r.state, r.launch, r.manifest.profiles[r.launch.profile], [9; 16])?
+}
+
+priv fn Rig.connected(r: Rig, id: u64) -> bool {
+    r.s.clients.find_index({ c => c.id == id }).is_some()
+}
+
+/// Whether the query of client `id` still waits for its answer.
+priv fn Rig.waiting(r: Rig, id: u64) -> bool {
+    r.s.clients.find_index({ c => c.id == id && c.detail.is_some() }).is_some()
+}
+
+/// Connects to the node socket, acquires the tip and asks for DebugEpochState of Conway. Answers
+/// the socket and the client id once the query waits for an inspection.
+priv fn Rig.ask(mut r: Rig) -> (std.os.Fd, u64)
+    needs { headers.Native, store.Native, std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc }
+    fails { std.sys.IoError, cbor.Error, handshake.Error } {
+    let fd = std.sys.Unix.connect(r.socket)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let tx = std.bytes.Bytes.new()
+    let offer = handshake.Offer.local([18], r.launch.parameters.network_magic)?
+    wire.frame(mut tx, 0, 0, false, offer.propose(false).view_of())?
+    wire.frame(mut tx, 0, localquery.PROTOCOL, false, b"\x81\x08")?
+    wire.frame(mut tx, 0, localquery.PROTOCOL, false, b"\x82\x03\x82\x00\x82\x00\x82\x06\x81\x08")?
+    let at: u64 = 0
+    while at < tx.len() { at += std.sys.Net.send_from(fd, tx, at)? }
+    let others = r.s.clients.len()
+    let deadline = std.perf.now_ns() + 10 * SECOND
+    while r.s.clients.len() == others || r.s.clients[others].detail.is_none() {
+        assert std.perf.now_ns() < deadline
+        r.turn()?
+    }
+    (fd, r.s.clients[others].id)
+}
+
+/// Reads what `fd` holds into `into`. `false` once the node has closed the connection.
+priv fn pull(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(fd, mut into, 65_536)) {
+        .Ok(n) => n > 0,
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+/// The LocalStateQuery payloads of the whole SDUs in `got`, joined.
+priv fn replies(got: std.bytes.Bytes) -> Vec<u8> fails { cbor.Error } {
+    let data: Vec<u8> = []
+    let at: u64 = 0
+    while wire.segment(got.view_of()[at..])? is .Some(header) {
+        let start = at + wire.PREFIX
+        at = start + header.length
+        if header.protocol == localquery.PROTOCOL { data.push_bytes(got.view_of()[start..at]) }
+    }
+    data
+}
+
+/// Turns the hub until the LocalStateQuery replies of `fd` are `want`.
+priv fn Rig.receive(mut r: Rig, fd: std.os.Fd, mut got: std.bytes.Bytes, want: [u8])
+    needs { headers.Native, store.Native, std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError, cbor.Error } {
+    let deadline = std.perf.now_ns() + 10 * SECOND
+    loop {
+        let data = replies(got)?
+        if data.len() >= want.len() {
+            assert data.view_of() == want
+            return
+        }
+        assert std.perf.now_ns() < deadline
+        r.turn()?
+        assert pull(fd, mut got)
+    }
+}
+
+/// What a client that reads at once gets for the same query, on a connection that stays open.
+priv fn Rig.reference(mut r: Rig) -> (std.os.Fd, Vec<u8>)
+    needs { headers.Native, store.Native, plutus.Native, std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc }
+    fails { std.sys.IoError, cbor.Error, handshake.Error, Error } {
+    let (fd, id) = r.ask()?
+    errdefer std.sys.Net.close_quiet(move fd)
+    assert r.inspect()? && !r.waiting(id)
+    let got = std.bytes.Bytes.new()
+    loop {
+        r.turn()?
+        while (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) > 0 {}
+        if r.h.pending(id) == 0 { break }
+    }
+    (fd, replies(got)?)
+}
+
+@timeout(ms: 60000)
+test "a queued inspection without room for output is passed over until it has room" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.os.Libc, std.sys.Env.Test,
+        store.Native, headers.Native, plutus.Native } {
+        let r = Rig.open()?
+        defer r.close()
+        let (first, want) = r.reference()?
+        defer std.sys.Net.close_quiet(move first)
+        let (a, a_id) = r.ask()?
+        defer std.sys.Net.close_quiet(move a)
+        let (b, b_id) = r.ask()?
+        defer std.sys.Net.close_quiet(move b)
+        // `a` reads nothing, and more than its queue holds waits for it.
+        assert r.h.send(a_id, localquery.PROTOCOL, false, Vec.filled(1_048_576, 0u8).view_of())? && !r.h.admits(a_id)
+        assert r.inspect()?
+        assert r.waiting(a_id) && !r.waiting(b_id) && r.s.reader.is_none()
+        let got = std.bytes.Bytes.new()
+        r.receive(b, mut got, want.view_of())?
+        // The query of `a` was kept: once it reads, it is served.
+        let unread = std.bytes.Bytes.new()
+        while !r.h.admits(a_id) {
+            r.turn()?
+            assert pull(a, mut unread)
+        }
+        assert r.inspect()? && !r.waiting(a_id)
+    }
+}
+
+@timeout(ms: 60000)
+test "a claimed inspection without room is dropped at BLOCKED_NS and not before, then the next one runs" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.os.Libc, std.sys.Env.Test,
+        store.Native, headers.Native, plutus.Native } {
+        let r = Rig.open()?
+        defer r.close()
+        let (first, want) = r.reference()?
+        defer std.sys.Net.close_quiet(move first)
+        let (a, a_id) = r.ask()?
+        defer std.sys.Net.close_quiet(move a)
+        let (b, b_id) = r.ask()?
+        defer std.sys.Net.close_quiet(move b)
+        // `a` holds the only slot between two pieces of a reply, and reads nothing.
+        assert r.h.send(a_id, localquery.PROTOCOL, false, Vec.filled(1_048_576, 0u8).view_of())? && !r.h.admits(a_id)
+        let body: Vec<u8> = Vec.filled(262_144, 0u8)
+        r.s.reader = .Some(Reader { client: a_id, body: body.clone(), sent: 131_072,
+            progress_ns: std.perf.now_ns() - BLOCKED_NS + 30 * SECOND })
+        assert !r.inspect()? && r.waiting(b_id)
+        r.turn()?
+        assert r.connected(a_id)
+        r.s.reader = .Some(Reader { client: a_id, body: move body, sent: 131_072, progress_ns: std.perf.now_ns() - BLOCKED_NS })
+        assert r.inspect()?
+        r.turn()?
+        assert !r.connected(a_id) && r.s.reader.is_none() && r.waiting(b_id)
+        assert r.inspect()? && !r.waiting(b_id)
+        let got = std.bytes.Bytes.new()
+        r.receive(b, mut got, want.view_of())?
+    }
+}
+
+@timeout(ms: 60000)
+test "a reader that makes room gets its whole reply, with the limit counted from each piece" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.os.Libc, std.sys.Env.Test,
+        store.Native, headers.Native, plutus.Native } {
+        let r = Rig.open()?
+        defer r.close()
+        let (b, b_id) = r.ask()?
+        defer std.sys.Net.close_quiet(move b)
+        // More than the queue and the socket hold together, and a last step long ago.
+        let body: Vec<u8> = Vec.filled(1_048_576, 0x5au8)
+        r.s.reader = .Some(Reader { client: b_id, body: body.clone(), progress_ns: 0 })
+        // Two pieces fill the queue. The reader then has no room, but its last piece is recent.
+        assert r.inspect()? && r.inspect()? && !r.inspect()?
+        let got = std.bytes.Bytes.new()
+        while r.s.reader is .Some(_) {
+            r.turn()?
+            assert pull(b, mut got)
+            let _ = r.inspect()?
+        }
+        assert r.connected(b_id) && !r.waiting(b_id)
+        // MsgAcquired, the head of MsgResult ([4, [result]]) from the query, then every piece.
+        let want = b"\x81\x01\x82\x04\x81".to_vec()
+        want.push_bytes(body.view_of())
+        r.receive(b, mut got, want.view_of())?
+    }
+}

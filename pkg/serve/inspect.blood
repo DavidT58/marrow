@@ -18,17 +18,17 @@ priv struct Reader {
     branch: Option<chainstore.Inspection> = .None
     body: Vec<u8> = []
     sent: u64 = 0
+    /// The end of the latest slice of work or piece of output.
+    progress_ns: u64 = 0
 }
 
 priv fn encode_detail(state: ledger.State, request: Detail, accounts: [[u8; 28]]) -> Vec<u8> fails { QueryError } {
-    let out = cbor.Encoder.new()
     // The negotiated version selects the representation, not the rules used to apply blocks.
     if request.version.number() == 23 {
-        epochcodec.query(state, request.version, request.tag, mut out, accounts) catch { _ => fail QueryError.Close }
+        epochcodec.query(state, request.version, request.tag, accounts) catch { _ => fail QueryError.Close }
     } else {
-        classicepoch.encode(state, request.version, request.tag, mut out) catch { _ => fail QueryError.Close }
+        classicepoch.encode(state, request.version, request.tag) catch { _ => fail QueryError.Close }
     }
-    out.finish()
 }
 
 priv fn build_detail(mut r: Reader, db: store.Store, held: QueryPin, request: Detail, history: chainstore.History,
@@ -67,23 +67,31 @@ priv fn build_detail(mut r: Reader, db: store.Store, held: QueryPin, request: De
 }
 
 /// At most one work slice or 128 KiB of output per turn. A disconnected
-/// client loses both its pin and the work done on its behalf.
+/// client loses both its pin and the work done on its behalf. The hub drops a
+/// client whose socket takes nothing. One that still takes a little, but leaves
+/// no room for more output for [[BLOCKED_NS]], is dropped here.
 pub fn Server.inspections(mut s: Server, mut h: hub.Hub, db: store.Store, history: chainstore.History,
     state: ledger.State, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> bool
     needs { store.Native, headers.Native, plutus.Native, std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
-    if s.clients.is_empty() { return false }
     let i = if s.reader is .Some(reader) {
         let .Some(i) = s.clients.find_index({ c => c.id == reader.client }) else {
             s.reader = .None
             return true
         }
+        if !h.admits(reader.client) {
+            // The hub drops a socket that takes nothing. One that takes too little to leave room
+            // gets the limit of the exclusive pages: the time counts from the last step.
+            if std.perf.now_ns().saturating_sub(reader.progress_ns) < BLOCKED_NS { return false }
+            return h.drop_conn(reader.client)
+        }
         i
     } else {
-        let .Some(i) = s.clients.find_index({ c => c.detail.is_some() }) else { return false }
+        // A queued client without room for output, for example one that did not read its last
+        // reply, holds nothing yet and must not stand before one that can take its answer.
+        let .Some(i) = s.clients.find_index({ c => c.detail.is_some() && h.admits(c.id) }) else { return false }
         i
     }
     let id = s.clients[i].id
-    if !h.admits(id) { return false }
     let .Some(request) = s.clients[i].detail else { fail Error { reason: "missing inspection request" } }
     let .Some(pin) = s.clients[i].server.pin() else { fail Error { reason: "missing inspection pin" } }
     let reader = s.reader.take() ?? Reader { client: id }
@@ -93,7 +101,11 @@ pub fn Server.inspections(mut s: Server, mut h: hub.Hub, db: store.Store, histor
             QueryError.Close => { let _ = h.drop_conn(id); return true },
             QueryError.Stop { detail } => fail Error { reason: detail },
         }
-        if !done { s.reader = .Some(move reader); return true }
+        if !done {
+            reader.progress_ns = std.perf.now_ns()
+            s.reader = .Some(move reader)
+            return true
+        }
         if request.wrappers != 0 { envelopes(request.wrappers, reader.body.len(), mut s.output) }
     }
     let end = std.num.min(reader.sent + 131_072, reader.body.len())
@@ -105,6 +117,7 @@ pub fn Server.inspections(mut s: Server, mut h: hub.Hub, db: store.Store, histor
         finish_query(mut s.queries, mut s.clients[i])
     } else {
         reader.sent = end
+        reader.progress_ns = std.perf.now_ns()
         s.reader = .Some(move reader)
     }
     true

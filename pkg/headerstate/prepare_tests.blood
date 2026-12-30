@@ -1,0 +1,248 @@
+namespace headerstate
+
+// Checks done ahead of their turn (prepare.blood): four lanes verify the real headers of every
+// testnet nonce window at once, then apply uses them in chain order. The verdicts equal those of
+// apply without them, also for broken headers and preparations made in another context.
+
+priv struct Job {
+    data: Vec<u8>
+    kind: consensus.Kind
+    nonce: [u8; 32]
+}
+
+/// Lane `lane` of four prepares jobs `lane`, `lane + 4`, `lane + 8` and so on.
+priv fn prepare_lane(jobs: Vec<Job>, lane: u64, p: Params) -> Vec<Prepared> needs { headers.Native } {
+    let out: Vec<Prepared> = []
+    loop (i: u64 = lane) {
+        if i >= jobs.len() { break }
+        out.push(prepare(jobs[i].data, jobs[i].kind, jobs[i].nonce, p))
+        continue(i + 4)
+    }
+    out
+}
+
+/// Every job prepared on four lanes that run at the same time, in job order.
+priv fn four_lanes(jobs: Vec<Job>, p: Params) -> Vec<Prepared> needs { headers.Native, std.tasks.Tasks } {
+    let lanes: [u64; 4] = [0, 1, 2, 3]
+    let done = std.tasks.par_map(lanes, { lane => prepare_lane(jobs, lane, p) })
+    let out: Vec<Prepared> = []
+    for i in 0..jobs.len() { out.push(done[i % 4][i / 4].clone()) }
+    out
+}
+
+/// The first failed proof that a preparation recorded; `.None` when it prepared nothing.
+priv fn recorded(p: Prepared) -> Option<Option<headers.Refusal>> {
+    match p.work {
+        .Some(work) => .Some(work.proofs.refused),
+        .None => .None,
+    }
+}
+
+/// As [[refusal]], with the checks of `prepared`.
+priv fn refusal_ahead(mut s: State, header: [u8], prepared: Prepared, view: View, params: Params) -> Option<Refusal>
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    let unchanged = before(s)
+    try {
+        let _ = s.apply_prepared(header, prepared, view, params)?
+        .None
+    } catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        refused => {
+            assert same(s, unchanged)
+            .Some(refused)
+        },
+    }
+}
+
+/// Both states refuse `header` the same way, or both apply it and stay equal.
+priv fn both(mut plain: State, mut ahead: State, header: [u8], prepared: Prepared, view: View, params: Params) -> Option<Refusal>
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    let verdict = refusal(mut plain, header, view, params)?
+    assert refusal_ahead(mut ahead, header, prepared, view, params)? == verdict
+    assert same(ahead, before(plain))
+    verdict
+}
+
+priv fn epoch_nonce(s: State, view: View, p: Params) -> [u8; 32]
+    needs { headers.Native } fails { Refusal, headers.NativeFault }
+{
+    match s.tick(view, p)?.epoch_nonce {
+        .Hash { bytes } => bytes,
+        .Neutral => [0; 32],
+    }
+}
+
+/// Another nonce for the epoch of the next header, from a state that differs only in its nonces.
+priv fn with_other_nonce(s: State) -> State {
+    let other = s.nonces().to_owned()
+    other.epoch_nonce = .Hash { bytes: [7; 32] }
+    other.candidate = .Hash { bytes: [7; 32] }
+    State.restore(s.tip().to_owned(), other, s.counters().to_owned())
+}
+
+/// Runs one segment: prepares every block on four lanes (as it is, with a broken KES signature and
+/// with a stale nonce), then applies the blocks to two states, one without and one with them.
+priv fn lockstep(c: Chain, p: Params, start: nonces.State, blocks: Vec<Stored>) -> State
+    needs { std.sys.Fs, headers.Native, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, headers.Malformed, consensus.CounterError, leader.Error, Refusal, headers.NativeFault }
+{
+    // The nonce of each block's epoch, from a dry run.
+    let (dry, pools) = seeded(start, blocks)?
+    let jobs: Vec<Job> = []
+    for block in blocks {
+        let view = block_view(c, block, pools)?
+        let nonce = epoch_nonce(dry, view, p)?
+        let broken = block.header.clone()
+        broken[broken.len() - 100] ^= 1
+        jobs.push(Job { data: block.header.clone(), kind: kind_of(block), nonce })
+        jobs.push(Job { data: broken, kind: kind_of(block), nonce })
+        jobs.push(Job { data: block.header.clone(), kind: kind_of(block), nonce: [7; 32] })
+        let _ = dry.apply(block.header, view, p)?
+    }
+
+    let prepared = four_lanes(jobs, p)
+    for round in 0..3 {
+        let again = four_lanes(jobs, p)
+        for i in 0..jobs.len() {
+            assert recorded(again[i]) == recorded(prepared[i])
+        }
+    }
+    for i in 0..jobs.len() {
+        let kind = jobs[i].kind
+        let praos = kind == .Babbage || kind == .Conway
+        let expected: Option<headers.Refusal> = match i % 3 {
+            0 => .None,
+            1 => .Some(.BadKesSignature),
+            _ => if praos { .Some(.BadVrfProof) } else { .Some(.BadNonceVrfProof) },
+        }
+        assert recorded(prepared[i]) == .Some(expected)
+    }
+
+    let (plain, _) = seeded(start, blocks)?
+    let (ahead, _) = seeded(start, blocks)?
+    let strict = params(c)?
+    strict.max_kes_evolutions = 0
+    for i in 0..blocks.len() {
+        let block = blocks[i]
+        let view = block_view(c, block, pools)?
+        let good = prepared[3 * i]
+        let broken = jobs[3 * i + 1].data
+
+        // A broken header: its own preparation and that of the intact one.
+        let kes = Option.Some(Refusal.Header { refusal: .BadKesSignature })
+        assert both(mut plain, mut ahead, broken, prepared[3 * i + 1], view, p)? == kes
+        assert both(mut plain, mut ahead, broken, good, view, p)? == kes
+        // Another VRF key in the view.
+        let rekeyed = view.clone()
+        for at in 0..rekeyed.genesis.len() { rekeyed.genesis[at].vrf_key_hash[0] ^= 1 }
+        for at in 0..rekeyed.pools.len() { rekeyed.pools[at].vrf_key_hash[0] ^= 1 }
+        assert both(mut plain, mut ahead, block.header, good, rekeyed, p)? ==
+            .Some(.Header { refusal: .WrongVrfKey })
+        // Other KES parameters or another epoch nonce at use: the preparation does not count.
+        assert both(mut plain, mut ahead, block.header, good, view, strict)? ==
+            .Some(.Header { refusal: .KesPeriodOutOfRange })
+        let elsewhere = with_other_nonce(plain)
+        let elsewhere_ahead = with_other_nonce(ahead)
+        let stale = both(mut elsewhere, mut elsewhere_ahead, block.header, good, view, p)?
+        assert stale is .Some(.Header { refusal: .BadNonceVrfProof | .BadVrfProof })
+
+        // The real header, with a good, a stale-nonce or another block's preparation.
+        let other = prepared[3 * ((i + 1) % blocks.len())]
+        let choice = match i % 3 {
+            0 => good,
+            1 => prepared[3 * i + 2],
+            _ => other,
+        }
+        assert both(mut plain, mut ahead, block.header, choice, view, p)? == .None
+    }
+    ahead
+}
+
+test "four lanes verify real headers of every era, and apply gives the same verdicts with them" {
+    provide { std.sys.Host, headers.Native, std.tasks.PoolTasks } {
+        let c = chain("testnet")
+        let p = params(c)?
+        let data = std.sys.Fs.read("fixtures/nonces/vector-testnet.cbor")?
+        let d = cbor.Decoder.new(data, cbor.Options {})?
+        let windows: u64 = 0
+        for _ in 0..d.array(data)? ?? 0 {
+            let _ = d.array(data)?
+            let _ = d.text(data)?
+            let checkpoint = nonces.State.decode(mut d, data)?
+            let freeze = stored(mut d, data)?
+            let boundary = stored(mut d, data)?
+            let frozen = lockstep(c, p, checkpoint, freeze)?
+            let later = frozen.nonces().to_owned()
+            later.slot = .Some(fields(kind_of(boundary[0]), boundary[0].header)?.slot - 1)
+            let crossed = lockstep(c, p, later, boundary)?
+            assert crossed.nonces().epoch == checkpoint.epoch + 1
+            windows += 1
+        }
+        assert windows == 6
+    }
+}
+
+test "checks ahead count only for their bytes, nonce and KES parameters" {
+    provide { std.sys.Host, headers.Native } {
+        let c = chain("testnet")
+        let p = params(c)?
+        let (header, _) = vector(c.first_shelley)?
+        let view = genesis_view(c, .Shelley, c.shelley_epoch)?
+        let context = proof_context(epoch_nonce(start(c)?, view, p)?, p)
+
+        // A forged verdict, which only this package can make, shows whether apply takes it or
+        // verifies again.
+        let work = check_ahead(header, false, context)?
+        assert work.proofs.refused == .None
+        work.proofs.refused = .Some(.BadKesSignature)
+        let forged = Prepared { work: .Some(work) }
+        let state = start(c)?
+        assert refusal_ahead(mut state, header, forged, view, p)? == .Some(.Header { refusal: .BadKesSignature })
+
+        // The same verdict with another nonce, other KES parameters or for other bytes.
+        for change in 0..3 {
+            let work = check_ahead(header, false, context)?
+            work.proofs.refused = .Some(.BadKesSignature)
+            match change {
+                0 => work.proofs.context.epoch_nonce[0] ^= 1,
+                1 => work.proofs.context.max_kes_evolutions += 1,
+                _ => work.hash[0] ^= 1,
+            }
+            let state = start(c)?
+            assert refusal_ahead(mut state, header, Prepared { work: .Some(work) }, view, p)? == .None
+        }
+    }
+}
+
+test "what prepare cannot check, apply checks and reports itself" {
+    provide { std.sys.Host, headers.Native } {
+        let c = chain("testnet")
+        let p = params(c)?
+        let (header, _) = vector(c.first_shelley)?
+        let view = genesis_view(c, .Shelley, c.shelley_epoch)?
+        let nonce = epoch_nonce(start(c)?, view, p)?
+
+        let byron = prepare(header, .Byron, nonce, p)
+        assert recorded(byron) == .None
+        let plain = start(c)?
+        let ahead = start(c)?
+        assert both(mut plain, mut ahead, header, byron, view, p)? == .None
+
+        let short = header[0..header.len() - 1]
+        let truncated = prepare(short, .Shelley, nonce, p)
+        assert recorded(truncated) == .None
+        let plain = start(c)?
+        let ahead = start(c)?
+        assert both(mut plain, mut ahead, short, truncated, view, p)? is .Some(.Malformed { .. })
+
+        // A Praos header prepared as Praos, but in a TPraos epoch.
+        let (praos, expected) = vector("mainnet-babbage-10558501")?
+        let as_praos = prepare(praos, .Babbage, hex32(expected.epoch_nonce)?, p)
+        assert recorded(as_praos) is .Some(_)
+        let plain = start(c)?
+        let ahead = start(c)?
+        assert both(mut plain, mut ahead, praos, as_praos, view, p)? is .Some(.Malformed { .. })
+    }
+}

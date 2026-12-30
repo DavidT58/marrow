@@ -127,7 +127,16 @@ pub fn State.tick(s: State, view: View, params: Params) -> nonces.State
 pub fn State.apply(mut s: State, header: [u8], view: View, params: Params) -> Applied
     needs { headers.Native } fails { Refusal, headers.NativeFault }
 {
-    let checked = s.check(header, view, params)?
+    s.apply_prepared(header, unprepared(), view, params)?
+}
+
+/// [[State.apply]] with the checks that [[prepare]] did ahead: the same checks and the same verdict.
+/// `prepared` counts only for the header bytes, format, epoch nonce and KES parameters that it was
+/// made with; otherwise its checks run again here. The keys always come from `view`.
+pub fn State.apply_prepared(mut s: State, header: [u8], prepared: Prepared, view: View, params: Params) -> Applied
+    needs { headers.Native } fails { Refusal, headers.NativeFault }
+{
+    let checked = s.check(header, prepared, view, params)?
     // The counter change is the last check: from here on nothing fails.
     let Checked { verified, nonces: next, issuer, issue_number } = checked
     let counter = try { s.counters.apply(view.kind, issuer, issue_number)? } catch {
@@ -160,40 +169,42 @@ priv struct Checked {
     issue_number: u64
 }
 
-/// The fields that TPraos and Praos headers share, plus the VRF output that feeds the nonce.
-priv struct Parsed {
-    header: headers.Header
-    nonce_output: [u8; 64]
-}
-
-priv fn parse(praos: bool, data: [u8]) -> Parsed fails { Refusal } {
-    try {
-        if praos {
-            let header = headers.parse(data)?
-            let nonce_output = header.vrf_output
-            Parsed { header, nonce_output }
-        } else {
-            let headers.TPraosHeader { header, nonce_vrf_output, nonce_vrf_proof: _ } = headers.parse_tpraos(data)?
-            Parsed { header, nonce_output: nonce_vrf_output }
-        }
-    } catch {
-        headers.Malformed { at, what } => fail Refusal.Malformed { at, what },
-    }
-}
-
-priv fn State.check(s: State, data: [u8], view: View, params: Params) -> Checked
+priv fn State.check(s: State, data: [u8], prepared: Prepared, view: View, params: Params) -> Checked
     needs { headers.Native } fails { Refusal, headers.NativeFault }
 {
     let is_praos = praos(view.kind)?
-    let Parsed { header, nonce_output } = parse(is_praos, data)?
+    let hash: [u8; 32] = [0; 32]
+    headers.blake2b(data, mut hash)?
+    // Work ahead counts only for the same bytes in the same format.
+    if prepared.work is .Some(work) && work.hash == hash && (work.parsed.form is .Praos { .. }) == is_praos {
+        return s.validate(data.len(), hash, work.parsed, .Some(work.proofs), view, params)?
+    }
+    let parsed = try { parse(is_praos, data)? } catch {
+        headers.Malformed { at, what } => fail Refusal.Malformed { at, what },
+        _ => ?,
+    }
+    s.validate(data.len(), hash, parsed, .None, view, params)?
+}
+
+/// Every check of a parsed header but the counter, in the order of the reference. `proofs` from
+/// [[prepare]] are reused when they were made in the context that the state and view give now.
+priv fn State.validate(
+    s: State, size: u64, hash: [u8; 32], parsed: Parsed, proofs: Option<Proofs>, view: View, params: Params,
+) -> Checked
+    needs { headers.Native } fails { Refusal, headers.NativeFault }
+{
+    let is_praos = parsed.form is .Praos { .. }
+    let header = form_header(parsed.form)
+    let nonce_output: [u8; 64] = match parsed.form {
+        .Praos { header } => header.vrf_output,
+        .TPraos { sealed } => sealed.nonce_vrf_output,
+    }
     let slot = header.slot
     if view.epoch < s.nonces.epoch || slot < view.first_slot || slot >= view.next_first_slot { fail .WrongView }
     if s.nonces.slot is .Some(last) && slot <= last {
         fail .Link { error: .EarlySlot { minimum: last + 1, found: slot } }
     }
 
-    let hash: [u8; 32] = [0; 32]
-    headers.blake2b(data, mut hash)?
     let link = consensus.Link { kind: view.kind, slot, number: header.block_number, hash, previous: header.prev_hash }
     // Only boundary blocks read the Byron epoch length, and no checkpoint applies here.
     try { consensus.check_link(s.tip, link, 1, .None)? } catch {
@@ -201,7 +212,7 @@ priv fn State.check(s: State, data: [u8], view: View, params: Params) -> Checked
     }
     let declared = consensus.Declared {
         protocol_major: header.protocol_major,
-        header_size: data.len(),
+        header_size: size,
         body_size: header.body_size,
     }
     let limits = consensus.ViewLimits {
@@ -213,8 +224,7 @@ priv fn State.check(s: State, data: [u8], view: View, params: Params) -> Checked
         error => fail Refusal.Limits { error },
     }
 
-    let pool: [u8; 28] = [0; 28]
-    headers.blake2b(header.issuer_vkey, mut pool)?
+    let pool = parsed.keys.pool_id
     let (expected, leading) = if is_praos {
         pool_issuer(view, pool)?
     } else {
@@ -228,14 +238,15 @@ priv fn State.check(s: State, data: [u8], view: View, params: Params) -> Checked
         // Every state starts from the hash of a genesis file.
         .Neutral => [0; 32],
     }
-    let public = headers.Context {
-        epoch_nonce,
-        slots_per_kes_period: params.slots_per_kes_period,
-        max_kes_evolutions: params.max_kes_evolutions,
-        pool_id: expected.pool_id,
-        vrf_key_hash: expected.vrf_key_hash,
+    // The keys that the header names must be those that the view authorizes.
+    if pool != expected.pool_id { fail .Header { refusal: .WrongIssuer } }
+    if parsed.keys.vrf_key_hash != expected.vrf_key_hash { fail .Header { refusal: .WrongVrfKey } }
+    let proving = proof_context(epoch_nonce, params)
+    let refused = match proofs {
+        .Some(done) if done.context == proving => done.refused,
+        _ => prove(parsed.form, proving)?,
     }
-    verify_signatures(is_praos, data, public)?
+    if refused is .Some(refusal) { fail .Header { refusal } }
     if leading is .Pool { stake } {
         let protocol: leader.Protocol = if is_praos { .Praos } else { .TPraos }
         let eligible = try { leader.eligible(protocol, header.vrf_output, stake, params.threshold)? } catch {
@@ -277,11 +288,8 @@ priv fn State.check(s: State, data: [u8], view: View, params: Params) -> Checked
 }
 
 priv fn praos(kind: consensus.Kind) -> bool fails { Refusal } {
-    match kind {
-        .Shelley | .Allegra | .Mary | .Alonzo => false,
-        .Babbage | .Conway => true,
-        .Boundary | .Byron => fail .WrongView,
-    }
+    let .Some(is_praos) = praos_format(kind) else { fail .WrongView }
+    is_praos
 }
 
 priv fn context(view: View, params: Params) -> nonces.Context {
@@ -349,20 +357,4 @@ priv fn is_genesis_delegate(genesis: Vec<GenesisDelegate>, pool: [u8; 28]) -> bo
         if g.delegate == pool { return true }
     }
     false
-}
-
-priv fn verify_signatures(praos: bool, data: [u8], context: headers.Context)
-    needs { headers.Native } fails { Refusal, headers.NativeFault }
-{
-    try {
-        if praos {
-            let _ = headers.verify(data, context)?
-        } else {
-            let _ = headers.verify_tpraos(data, context)?
-        }
-    } catch {
-        headers.Malformed { at, what } => fail Refusal.Malformed { at, what },
-        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
-        refusal => fail Refusal.Header { refusal },
-    }
 }

@@ -86,7 +86,8 @@ MEASURES = {
         "recovery_height", "recovery_target", "validated_slot", "blockfrost_slot",
         "blockfrost_current", "blockfrost_gap_slots", "blockfrost_history_stops_total",
         "blockfrost_catchup_seconds_total", "api_seconds_total", "api_max_turn_seconds",
-        "api_queued_bytes", "ogmios_readers", "ogmios_requests_total", "blockfrost_requests_total")},
+        "api_queued_bytes", "ogmios_readers", "blockfrost_readers",
+        "ogmios_requests_total", "blockfrost_requests_total")},
     "dingo": {"dingo_indexer_tip_slot", "dingo_indexer_lag_blocks"},
 }
 POLL = 0.5

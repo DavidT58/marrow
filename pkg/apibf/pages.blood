@@ -1,0 +1,96 @@
+namespace apibf
+
+// A request has one HTTP response, even when finding that page takes many
+// turns. Keep scanning the accepted point, never the new tip of the index.
+priv const MAX_SCANS: u64 = 4
+
+priv enum Scan {
+    Assets(bfaddress.AssetPage)
+    Dreps(bfgov.DrepPage)
+}
+
+priv struct Pending {
+    id: u64
+    at: store.Snapshot
+    scan: Scan
+}
+
+pub fn Service.readers(s: Service) -> u64 { s.pending.len() }
+
+priv fn begin(index: bfhistory.Index, parent: store.Store, route: bfroute.Route, network: u8)
+    -> Option<Scan> needs { store.Native, headers.Native } fails { apitypes.Error } {
+    if !index.current(parent) { fail .NotReady }
+    if route.path == "/governance/dreps" {
+        if bfgov.drep_page(route.query, route.page)? is .Some(rows) { return .Some(.Dreps(rows)) }
+    } else if bfaccounts.asset_page(index.store(), network, route.path, route.page)? is .Some(rows) {
+        return .Some(.Assets(rows))
+    }
+    .None
+}
+
+priv fn schedule(mut s: Service, id: u64, route: bfroute.Route, parent: store.Store, network: u8)
+    -> bool needs { store.Native, headers.Native } fails { apitypes.Error } {
+    if route.path != "/governance/dreps" &&
+        !(route.path.starts_with("/accounts/") && route.path.ends_with("/addresses/assets")) { return false }
+    let .Some(index) = s.index else { fail .NotReady }
+    let .Some(scan) = begin(index, parent, route, network)? else { return false }
+    if s.pending.len() >= MAX_SCANS {
+        fail .Rpc { code: 429, message: "Too many active history scans.", data: "null" }
+    }
+    let .Some(own) = s.index.take() else { fail .NotReady }
+    let pinned = try own.snapshot()
+    close_index(std.mem.replace(mut s.index, .Some(own)))
+    s.pending.push_back(Pending { id, at: pinned?, scan })
+    true
+}
+
+priv fn Service.release(mut s: Service, at: store.Snapshot) needs { store.Native } {
+    // Closing the index drops its snapshots. A rebuilt index ignores old tokens.
+    if s.index.take() is .Some(index) {
+        index.release(at)
+        close_index(std.mem.replace(mut s.index, .Some(index)))
+    }
+}
+
+pub fn Service.disconnect(mut s: Service, id: u64) needs { store.Native } {
+    let count = s.pending.len()
+    for _ in 0..count {
+        let .Some(item) = s.pending.pop_front() else { break }
+        if item.id == id { s.release(item.at) } else { s.pending.push_back(move item) }
+    }
+}
+
+priv fn advance(move scan: Scan, history: store.Store, at: store.Snapshot) -> (Scan, Option<str>)
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    match move scan {
+        .Dreps(rows) => {
+            let body = rows.next(history, .Some(at))?
+            (.Dreps(rows), body)
+        },
+        .Assets(rows) => {
+            let body = rows.next(history, .Some(at))?
+            (.Assets(rows), body)
+        },
+    }
+}
+
+/// Run one slice in round-robin order. A completed request returns its
+/// connection id and either the whole JSON page or a single error.
+pub fn Service.poll(mut s: Service) -> Option<(u64, Result<str, apitypes.Error>)>
+    needs { store.Native, headers.Native } {
+    let .Some(item) = s.pending.pop_front() else { return .None }
+    let Pending { id, at, scan } = move item
+    let step: Result<(Scan, Option<str>), apitypes.Error> = if s.index is .Some(index) {
+        try advance(move scan, index.store(), at)
+    } else { .Err(.NotReady) }
+    let reply: Result<str, apitypes.Error> = match move step {
+        .Ok((more, .None)) => {
+            s.pending.push_back(Pending { id, at, scan: more })
+            return .None
+        },
+        .Ok((_, .Some(body))) => .Ok(body),
+        .Err(error) => .Err(error),
+    }
+    s.release(at)
+    .Some((id, reply))
+}

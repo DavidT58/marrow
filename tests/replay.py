@@ -36,13 +36,15 @@ def check_anchor(point, result, digest):
     print(f'anchor: {result["network"]} at {point["tip"]["hash"]}, UTxO {digest}', flush=True)
 
 
-def exercise(binary, work, epoch, timeout, persist, pinned):
+def exercise(binary, work, epoch, timeout, persist, pinned, governance):
     ref = json.loads(Path(os.environ['REFERENCE_READY']).read_text())
     assert ref['host'] == '127.0.0.1'
+    if governance and ref['tip']['era'].lower() != 'conway':
+        raise ValueError('--governance needs a Conway tip')
     point = anchor(ref) if pinned else None
     data = Path(os.environ['REFERENCE_IMMUTABLE'])
     args = ['replay', data, '--network', ref['profile']]
-    if persist:
+    if persist or governance:
         args.extend(['--database-path', work / 'ledger'])
     first = json.loads(run(binary, *args, '--max-blocks', '1'))
     assert first['height'] == 1 and first['tip']['block'] == 0, first
@@ -102,6 +104,9 @@ def exercise(binary, work, epoch, timeout, persist, pinned):
         subprocess.run([*oracle, 'dump', '--detail', '--utxo', expected, '--out', stock,
                         '--timeout', str(timeout)], check=True)
         subprocess.run([*oracle, 'compare', stock, report, '--show', '20'], check=True)
+    if governance:
+        subprocess.run([sys.executable, 'tools/state/gov_compare.py', 'serve', binary, work / 'ledger',
+                        '--save', work / 'governance', '--timeout', str(timeout)], check=True)
 
 
 if __name__ == '__main__':
@@ -111,10 +116,12 @@ if __name__ == '__main__':
     parser.add_argument('--pinned', action='store_true',
                         help='require a measured ledger point and its output digest; implies --epoch')
     parser.add_argument('--persist', action='store_true', help='exercise resume and storage isolation on a short prefix')
+    parser.add_argument('--governance', action='store_true',
+                        help='also compare Conway governance queries at the replayed tip')
     parser.add_argument('--timeout', type=int, default=300, help='seconds per replay and per reference query')
     parser.add_argument('--results', type=Path, help='retain both state dumps in a new private directory')
     options = parser.parse_args()
-    settings = options.epoch or options.pinned, options.timeout, options.persist, options.pinned
+    settings = options.epoch or options.pinned, options.timeout, options.persist, options.pinned, options.governance
     if options.results:
         options.results.mkdir(parents=True, mode=0o700)
         exercise(options.binary, options.results, *settings)

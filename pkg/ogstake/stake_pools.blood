@@ -1,0 +1,143 @@
+// `queryLedgerState/stakePools` at a pinned height, written a part at a time from the records of
+// the pool index: a part reads at most a page of pools, and no more of them than a page are held.
+// The distribution of `includeStake` is one record, read at the start.
+namespace ogstake
+
+// The pools that one part reads at most.
+priv const POOLS: u64 = 128
+
+// Where the object stands.
+@derive(Copy)
+priv enum Stage {
+    // Its `{` comes next.
+    Start
+    // Its members come next. `any`: one is written.
+    Members { any: bool }
+    Done
+}
+
+/// The result of stakePools in parts: the registered pools, or those that the request names, in
+/// the order of their ids, and with `includeStake` the voting stake of each and the pools that
+/// have stake but are not registered. Each [[StakePools.next]] reads at most a page of pools.
+pub struct StakePools {
+    // The pools that the request names, of which the first `looked` are read; `.None` for all.
+    priv ids: Option<Vec<[u8; 28]>>
+    priv looked: u64 = 0
+    // The last pool that a read of all pools gave.
+    priv after: Option<[u8; 28]> = .None
+    // All pools of the result are read.
+    priv complete: bool = false
+    // The pools of the last read, of which the first `written` are in the result.
+    priv page: Vec<([u8; 28], Vec<u8>)> = []
+    priv written: u64 = 0
+    priv stake: bool
+    // GetSPOStakeDistr of the named pools, or of all, of which the first `merged` are in the
+    // result.
+    priv distribution: Vec<([u8; 28], u64)>
+    priv merged: u64 = 0
+    // `.None` once a part has failed: the object cannot be completed.
+    priv stage: Option<Stage> = .Some(.Start)
+}
+
+/// Starts the result of [[query]] for stakePools at the height that `pin` holds, for a caller
+/// that sends it in parts: call [[StakePools.next]] until it is true. Fails as [[query]] does,
+/// and `.NotReady` at the origin, where the index has no records (see [[origin]]), or once the
+/// pin has expired.
+pub fn stake_pools(db: store.Store, pin: store.Pin, era: localquery.Era, params: str) -> StakePools
+    needs { store.Native } fails { apitypes.Error }
+{
+    // The reference reads the parameters before it looks at the era.
+    let (ids, stake) = pools_request(params)?
+    accept_pools(era, stake)?
+    if !pin.active(db) || pin.tip().point is .Origin { fail .NotReady }
+    poolanswers.check_era(db, pin, era) catch { e => fail pools_error(e) }
+    let distribution: Vec<([u8; 28], u64)> = []
+    // A filter that names nothing asks no distribution: the node reads an empty set as all pools.
+    if stake && !(ids is .Some(wanted) && wanted.is_empty()) {
+        distribution = pool_stakes(ask(db, pin, era, stakes_question(ids))?.view_of())?
+    }
+    StakePools { ids, stake, distribution }
+}
+
+/// Appends the next part of the object to `out`, possibly nothing. True when the object is
+/// complete; a later call appends nothing. Each call takes the `db` and `pin` of
+/// [[stake_pools]]. A part reads at most a page of pools and ends with the first member that
+/// takes it to 64 KiB. After a failure the result cannot be completed: abandon it (a later call
+/// fails `.NotReady`).
+pub fn StakePools.next(mut s: StakePools, db: store.Store, pin: store.Pin, mut out: str) -> bool
+    needs { store.Native } fails { apitypes.Error }
+{
+    let .Some(stage) = s.stage.take() else { fail .NotReady }
+    // A part from memory must not complete the result of a view that is gone.
+    if !pin.active(db) { fail .NotReady }
+    let any = match stage {
+        .Start => false,
+        .Members { any } => any,
+        .Done => {
+            s.stage = .Some(.Done)
+            return true
+        },
+    }
+    if s.written == s.page.len() && !s.complete { s.read(db, pin)? }
+    let part = std.json.Writer.new()
+    part.begin_object()
+    let done = s.write(mut part)?
+    part.end_object()
+    let object = part.finish()
+    let members = object[1..object.len() - 1]
+    if stage is .Start { out.push("{") }
+    if !members.is_empty() {
+        if any { out.push(",") }
+        out.push(members)
+    }
+    if done { out.push("}") }
+    s.stage = .Some(if done { .Done } else { .Members { any: any || !members.is_empty() } })
+    done
+}
+
+// Writes members into the open object of a part, up to its size. True when no member is left.
+priv fn StakePools.write(mut s: StakePools, mut out: std.json.Writer) -> bool fails { apitypes.Error } {
+    while out.len() < PAGE_BYTES {
+        let pool: Option<([u8; 28], [u8])> = if s.written < s.page.len() {
+            .Some((s.page[s.written].0, s.page[s.written].1.view_of()))
+        } else if !s.complete {
+            return false
+        } else if s.merged < s.distribution.len() {
+            .None
+        } else {
+            return true
+        }
+        if write_member(mut out, pool, s.stake, s.distribution.view_of(), mut s.merged)? { s.written += 1 }
+    }
+    false
+}
+
+// Reads the next pools of the result, at most `POOLS` of them or of the named ids.
+priv fn StakePools.read(mut s: StakePools, db: store.Store, pin: store.Pin)
+    needs { store.Native } fails { apitypes.Error }
+{
+    s.written = 0
+    if s.ids is .Some(ids) {
+        s.page.clear()
+        let end = std.num.min(ids.len(), s.looked + POOLS)
+        while s.looked < end {
+            let id = ids[s.looked]
+            let found = poolanswers.pool_params(db, pin, id) catch { e => fail pools_error(e) }
+            if move found is .Some(params) { s.page.push((id, params)) }
+            s.looked += 1
+        }
+        s.complete = end == ids.len()
+    } else {
+        s.page = poolanswers.params_page(db, pin, s.after, POOLS) catch { e => fail pools_error(e) }
+        if !s.page.is_empty() { s.after = .Some(s.page[s.page.len() - 1].0) }
+        s.complete = s.page.len() < POOLS
+    }
+}
+
+// The reads of the pool index fail `.Store` or `.Corrupt`.
+priv fn pools_error(error: poolanswers.Error) -> apitypes.Error {
+    match error {
+        .Store { error: e } => store_error(e),
+        _ => internal(error.describe()),
+    }
+}

@@ -20,7 +20,7 @@ cardano-ledger 8af7a3a9, which cardano-node 11.2.4 links:
   and only if they give the other nonces of the stock node;
 - GetStakeDistribution2 has the lovelace of each fraction of the circulation, GetPoolDistr2 is
   the distribution of the epoch (nesPd), a stake snapshot total is at least 1, the pool state
-  has a deposit of every pool;
+  has a deposit of every pool. Both pool maps use the ledger length rule after filtering;
 - an empty set in GetStakeDelegDeposits and GetFilteredVoteDelegatees means all accounts (the
   keys of the accounts in the stock's DebugNewEpochState). GetDRepDelegations is the inverse of
   the delegatees, or for registered DReps the delegators of their DRepState (peer_oracle.py);
@@ -225,6 +225,9 @@ def chain_state(data, previous):
 
 def stake_snapshots(data):
     pools, *totals = items(data, 4)  # node 11.2.4 keeps the totals NonZero
+    # Node 10 uses a definite map even for hundreds of pools. Node 11
+    # applies the ledger's 23-entry cutoff to this field as well.
+    pools = epoch_oracle.map_of(pairs(pools))
     return array([pools, *(uint(max(1, n2c.decode(total))) for total in totals)])
 
 
@@ -267,9 +270,9 @@ def drep_delegations(delegatees, wanted):
 def pool_distribution(data, wanted):
     """The stock's distribution of the epoch (nesPd) as GetPoolDistr2 of `wanted` (empty: all)."""
     distribution, total = items(data, 2)
-    entries = [pool + value for pool, value in pairs(distribution)
-               if not wanted or n2c.decode(pool) in wanted]
-    return array([as_map(distribution, entries), uint(max(1, n2c.decode(total)))])
+    selected = ((pool, value) for pool, value in pairs(distribution)
+                if not wanted or n2c.decode(pool) in wanted)
+    return array([epoch_oracle.map_of(selected), uint(max(1, n2c.decode(total)))])
 
 
 class Converter:

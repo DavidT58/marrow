@@ -74,6 +74,23 @@ class Conversions(unittest.TestCase):
         origin = modern.chain_state(cbor([1, [[0], [[{}, hashes[0], hashes[1]], *state[1:]]]]), None)
         self.assertEqual(n2c.decode(origin)[1][0], [])
 
+    def test_version_23_sizes_each_pool_map_after_filtering(self):
+        keys = [bytes([i]) * 28 for i in range(24)]
+        stakes = {key: [1, 2, 3] for key in keys}
+        snapshot = modern.stake_snapshots(cbor([stakes, 24, 48, 72]))
+        self.assertEqual(snapshot, b"\x84\xbf" + cbor(stakes)[2:] + b"\xff" + cbor([24, 48, 72])[1:])
+        short = cbor([dict(list(stakes.items())[:23]), 24, 48, 72])
+        self.assertEqual(modern.stake_snapshots(short), short)
+
+        # A selection of 24 keys has only 23 members of this distribution.
+        entries = {key: [[1, 24], 2, bytes(32)] for key in keys}
+        full = b"\x82\xbf" + cbor(entries)[2:] + b"\xff" + cbor(48)
+        requested = set(keys[:23]) | {b"x" * 28}
+        self.assertEqual(modern.pool_distribution(full, requested),
+                         cbor([{k: entries[k] for k in keys[:23]}, 48]))
+        self.assertEqual(modern.pool_distribution(full, {b"x" * 28}), cbor([{}, 48]))
+        self.assertEqual(modern.pool_distribution(full, set()), full)
+
     def test_values_that_only_node_11_has(self):
         pool, other = b"\xaa" * 28, b"\xbb" * 28
         # [fraction of circulation, VRF] gains the lovelace: 3/8 of 800 is 300.

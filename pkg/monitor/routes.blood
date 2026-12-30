@@ -1,0 +1,150 @@
+/// What each listener answers: the paths, statuses and content types of the stock servers, with an
+/// explicit refusal of anything else.
+namespace monitor
+
+/// Served at `/` of the EKG port. The node images serve the EKG page there, and their launch probe
+/// is `curl -f` on it.
+priv const EKG_PAGE: str = "<!DOCTYPE html>\n<title>Marrow metrics</title>\n<p>Request this address with <code>Accept: application/json</code>.</p>\n"
+
+/// The silence after which a slot tick that started counts as a stuck loop, as in Dingo.
+priv const STALL_MS: u64 = 300_000
+
+/// Dingo's liveness and readiness.
+priv struct Verdict {
+    live: bool,
+    ready: bool,
+    /// Why not live or not ready, as Dingo names it.
+    reason: str = "",
+    /// Slots from the tip to the wall clock.
+    gap: Option<u64> = .None,
+}
+
+priv fn verdict(state: State, now: Now, ready_gap_slots: u64) -> Verdict {
+    if state.tick_mono_ms is .Some(tick) && now.mono_ms.saturating_sub(tick) > STALL_MS {
+        return Verdict { live: false, ready: false, reason: "event_loop_unresponsive" }
+    }
+    let starting = Verdict { live: true, ready: false, reason: "node_starting" }
+    if state.tick_mono_ms is .None { return starting }
+    let .Some(tip) = state.tip else { return starting }
+    let .Some(wall) = state.wall_slot else { return starting }
+    let gap = wall.saturating_sub(tip.slot)
+    let reason: str = if gap > ready_gap_slots {
+        "tip_gap_exceeded"
+    } else if !state.database_ok {
+        "database_unavailable"
+    } else {
+        ""
+    }
+    Verdict { live: true, ready: reason.is_empty(), reason, gap: .Some(gap) }
+}
+
+priv fn answer(site: Site, endpoint: Endpoint, request: Request, state: State, now: Now) -> Reply {
+    match endpoint {
+        .Ekg => ekg_reply(site, request, state, now),
+        .Prometheus => prometheus_reply(site, request, state, now),
+        .Metrics => metrics_reply(site, request, state),
+        .Health => health_reply(site, request, state, now),
+    }
+}
+
+priv fn ekg_reply(site: Site, request: Request, state: State, now: Now) -> Reply {
+    if request.method == .Other { return not_allowed() }
+    let body = std.bytes.Bytes.new()
+    if !std.text.ascii_lower_str(request.accept).contains("application/json") {
+        if request.path != "/" { return not_found() }
+        body.push_str(EKG_PAGE)
+        return Reply { content_type: "text/html", body }
+    }
+    let metrics = legacy_metrics(site, state, now)
+    if request.path == "/" {
+        ekg_tree(mut metrics, mut body)
+        return Reply { content_type: "application/json", body }
+    }
+    let tail: str = request.path[1..].clone()
+    let name = tail.replace("/", ".")
+    for metric in metrics {
+        if metric.name == name {
+            ekg_value(metric, mut body)
+            return Reply { content_type: "application/json", body }
+        }
+    }
+    body.push_str("\"Metric not found\"")
+    Reply { status: 404, content_type: "application/json", body }
+}
+
+priv fn prometheus_reply(site: Site, request: Request, state: State, now: Now) -> Reply {
+    match site.style {
+        .Legacy { snap } => {
+            // Node 10.4 answers `/` too.
+            if request.path != "/metrics" && (snap || request.path != "/") { return not_found() }
+            if request.method == .Other { return not_allowed() }
+            let body = std.bytes.Bytes.new()
+            legacy_exposition(legacy_metrics(site, state, now), mut body)
+            Reply { content_type: "text/plain; version=0.0.4; charset=utf-8", body }
+        }
+        .Tracing { suffixes, info_type } => tracing_reply(site, request, suffixes, info_type, state),
+        .Dingo => not_found(),
+    }
+}
+
+/// As `PrometheusSimple` answers.
+priv fn tracing_reply(site: Site, request: Request, suffixes: bool, info_type: bool, state: State) -> Reply {
+    let status: u64 = if request.path != "/metrics" {
+        404
+    } else if request.method == .Other {
+        405
+    } else if !(request.accept.is_empty() || request.accept.contains("*/*") || request.accept.contains("text/")
+        || request.accept.contains("application/openmetrics-text"))
+    {
+        415
+    } else {
+        200
+    }
+    let body = std.bytes.Bytes.new()
+    if status != 200 {
+        body.push_str("$status ${reason_phrase(status)}")
+        return Reply { status, content_type: "text/plain;charset=utf-8", body }
+    }
+    let content_type: str = if request.accept.contains("application/openmetrics-text") {
+        "application/openmetrics-text;version=1.0.0;charset=utf-8"
+    } else if info_type {
+        // Node 10.
+        "text/plain;charset=utf-8"
+    } else {
+        "text/plain;version=0.0.4;charset=utf-8"
+    }
+    tracing_exposition(tracing_metrics(site, suffixes, state), info_type, mut body)
+    Reply { content_type, body }
+}
+
+priv fn metrics_reply(site: Site, request: Request, state: State) -> Reply {
+    if request.path != "/metrics" { return not_found() }
+    if request.method == .Other { return not_allowed() }
+    let body = std.bytes.Bytes.new()
+    dingo_exposition(dingo_metrics(site, state), site.info.network, mut body)
+    Reply { content_type: "text/plain; version=0.0.4; charset=utf-8; escaping=underscores", body }
+}
+
+/// `/health` and `/healthz` answer liveness, `/readyz` readiness, as Dingo does.
+priv fn health_reply(site: Site, request: Request, state: State, now: Now) -> Reply {
+    let readiness: bool = match request.path {
+        "/health" | "/healthz" => false,
+        "/readyz" => true,
+        _ => return not_found(),
+    }
+    if request.method == .Other { return not_allowed() }
+    let v = verdict(state, now, site.ready_gap_slots)
+    let ok = v.live && (!readiness || v.ready)
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"live\":${v.live},\"ready\":${v.ready}")
+    if !v.reason.is_empty() { body.push_str(",\"reason\":\"${v.reason}\"") }
+    if v.gap is .Some(gap) { body.push_str(",\"tipGapSlots\":$gap") }
+    let status: str = if ok { "ok" } else { "unhealthy" }
+    body.push_str(",\"status\":\"$status\"}")
+    Reply {
+        status: if ok { 200 } else { 503 },
+        content_type: "application/json",
+        headers: "Cache-Control: no-store\r\n",
+        body,
+    }
+}

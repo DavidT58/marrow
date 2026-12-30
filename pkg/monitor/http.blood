@@ -1,0 +1,189 @@
+/// HTTP/1.x requests and replies, as far as probes and scrapers need them.
+namespace monitor
+
+/// A longer request head is refused.
+priv const MAX_HEAD: u64 = 8192
+
+@derive(Copy, Eq)
+priv enum Method { Get, Head, Other }
+
+priv struct Request {
+    method: Method,
+    /// The target without its query.
+    path: str,
+    /// The `Accept` header, empty when absent.
+    accept: str = "",
+    /// Answer, then close: the client asks for it, speaks HTTP/1.0 or announces a body.
+    close: bool = false,
+}
+
+priv enum Parsed {
+    /// The head is not complete yet.
+    More,
+    /// Refuse with this status and close.
+    Refused(u64),
+    Whole { request: Request, len: u64 },
+}
+
+priv struct Reply {
+    status: u64 = 200,
+    /// Empty: no `Content-Type`.
+    content_type: str = "",
+    /// Further header lines, each ending in CRLF.
+    headers: str = "",
+    body: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// A plain-text answer, as Go's `http.Error` writes it.
+priv fn plain(status: u64, text: str) -> Reply {
+    let body = std.bytes.Bytes.new()
+    body.push_str(text)
+    Reply {
+        status,
+        content_type: "text/plain; charset=utf-8",
+        headers: "X-Content-Type-Options: nosniff\r\n",
+        body,
+    }
+}
+
+priv fn not_found() -> Reply {
+    plain(404, "404 page not found\n")
+}
+
+priv fn not_allowed() -> Reply {
+    let reply = plain(405, "method not allowed\n")
+    reply.headers.push("Allow: GET, HEAD\r\n")
+    reply
+}
+
+/// Where the head ends: after the first empty line.
+priv fn head_end(input: [u8]) -> Option<u64> {
+    for i in 0..input.len() {
+        if input[i] != '\n' { continue }
+        if i + 1 < input.len() && input[i + 1] == '\n' { return .Some(i + 2) }
+        if i + 2 < input.len() && input[i + 1] == '\r' && input[i + 2] == '\n' { return .Some(i + 3) }
+    }
+    .None
+}
+
+/// The request at the front of `input`.
+priv fn parse(input: [u8]) -> Parsed {
+    let .Some(end) = head_end(input) else {
+        return if input.len() >= MAX_HEAD { .Refused(431) } else { .More }
+    }
+    if end > MAX_HEAD { return .Refused(431) }
+    let text = std.text.from_utf8_slice(input[0..end]) catch { std.Malformed => return .Refused(400) }
+    let lines = text.split("\n")
+    let words = [w.clone() for w in lines[0].trim().split(" ") if !w.is_empty()]
+    if words.len() != 3 || !words[1].starts_with("/") || !words[2].starts_with("HTTP/1.") {
+        return .Refused(400)
+    }
+    let method: Method = match words[0] {
+        "GET" => .Get,
+        "HEAD" => .Head,
+        _ => .Other,
+    }
+    let target = words[1].clone()
+    let path: str = match (try target.find("?")) {
+        .Ok(at) => target[0..at].clone(),
+        .Err(_) => target.clone(),
+    }
+    let accept: str = ""
+    let keep = words[2] != "HTTP/1.0"
+    let body = false
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let colon = line.find(":") catch { NotFound => return .Refused(400) }
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        let value = line[colon + 1..].trim()
+        match name {
+            "accept" => accept = value.clone(),
+            "connection" => {
+                let token = std.text.ascii_lower_str(value)
+                if token.contains("close") { keep = false }
+                if token.contains("keep-alive") { keep = true }
+            }
+            "content-length" => if value != "0" { body = true },
+            "transfer-encoding" => body = true,
+            _ => {},
+        }
+    }
+    .Whole { request: Request { method, path, accept, close: !keep || body }, len: end }
+}
+
+priv fn reason_phrase(status: u64) -> str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+/// Writes `reply`. A `HEAD` request gets the headers alone.
+priv fn write_reply(reply: Reply, head: bool, close: bool, unix_ms: u64, mut out: std.bytes.Bytes) {
+    out.push_str("HTTP/1.1 ${reply.status} ${reason_phrase(reply.status)}\r\n")
+    if !reply.content_type.is_empty() { out.push_str("Content-Type: ${reply.content_type}\r\n") }
+    out.push_str(reply.headers)
+    out.push_str("Content-Length: ${reply.body.len()}\r\nDate: ${http_date(unix_ms)}\r\n")
+    if close { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+    if !head { out.push_bytes(reply.body.view_of()) }
+}
+
+priv fn utc(unix_ms: u64) -> std.time.DateTime {
+    // Past the year 2262 the nanoseconds no longer fit.
+    let ms = std.num.min(unix_ms, 9_000_000_000_000)
+    std.time.utc(std.time.Timestamp { ns: (ms * 1_000_000).to_i64() })
+}
+
+priv fn push_padded(mut out: str, n: u64, width: u64) {
+    let digits = "$n"
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+}
+
+priv fn push_clock(mut out: str, t: std.time.TimeOfDay) {
+    push_padded(mut out, t.hour.to_u64(), 2)
+    out.push(":")
+    push_padded(mut out, t.minute.to_u64(), 2)
+    out.push(":")
+    push_padded(mut out, t.second.to_u64(), 2)
+}
+
+/// An IMF-fixdate: `Sun, 06 Nov 1994 08:49:37 GMT`.
+priv fn http_date(unix_ms: u64) -> str {
+    let t = utc(unix_ms)
+    let out = "${std.time.weekday_short(std.time.weekday(t.date))}, "
+    push_padded(mut out, t.date.day.to_u64(), 2)
+    out.push(" ${std.time.month_short(t.date.month)} ${t.date.year} ")
+    push_clock(mut out, t.time)
+    out.push(" GMT")
+    out
+}
+
+/// The time as Haskell's `show` writes a `UTCTime`: `2026-12-30 00:48:10.898 UTC`, the fraction
+/// without trailing zeros.
+priv fn utc_text(unix_ms: u64) -> str {
+    let t = utc(unix_ms)
+    let out = "${t.date.year}-"
+    push_padded(mut out, t.date.month.to_u64(), 2)
+    out.push("-")
+    push_padded(mut out, t.date.day.to_u64(), 2)
+    out.push(" ")
+    push_clock(mut out, t.time)
+    let fraction = unix_ms % 1000
+    if fraction != 0 {
+        let digits: str = ""
+        push_padded(mut digits, fraction, 3)
+        while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+        out.push(".$digits")
+    }
+    out.push(" UTC")
+    out
+}

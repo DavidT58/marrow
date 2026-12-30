@@ -299,6 +299,7 @@ def exercise(args, work):
                         # acquisition replies as well as the ledger results.
                         print('matrix control: stock downstream from origin', flush=True)
                         subprocess.run([sys.executable, ROOT / 'tools/clients/matrix.py',
+                                        *(['--serve'] if args.mode == 'serve' else []),
                                         '--reference', reader, '--socket', sock, '--json', args.matrix],
                                        check=True, timeout=600)
         if args.clients:
@@ -308,6 +309,7 @@ def exercise(args, work):
                             *(['--only', args.only] if args.only else [])], check=True, timeout=300)
         if args.matrix and not args.downstream:
             subprocess.run([sys.executable, ROOT / 'tools/clients/matrix.py', '--socket', sock,
+                            *(['--serve'] if args.mode == 'serve' else []),
                             '--json', args.matrix], check=True, timeout=600)
     assert not sock.exists(), 'socket leaked at shutdown'
     # The restart has no upstream. It must revalidate the recovered branch, and

@@ -1,0 +1,196 @@
+// `GET /health` and `GET /metrics` of Ogmios v7.0.0 (`Ogmios.Data.Health`, `Ogmios.App.Health`,
+// `Ogmios.App.Server.Http`, `Ogmios.Data.Metrics.Prometheus`).
+namespace ognetwork
+
+/// What `/health` and `/metrics` report of the running process.
+pub struct Health {
+    /// When the process started, in Unix milliseconds.
+    pub started_unix_ms: u64
+    pub now_unix_ms: u64
+    /// Whether the validated chain serves queries: false while the store replays or recovers.
+    pub connected: bool
+    /// The validated tip.
+    pub tip: wire.Tip
+    /// When the tip last changed. `.None` before the first tip is known: the answers then report
+    /// no tip, era or epoch.
+    pub tip_updated_unix_ms: Option<u64>
+    pub metrics: Metrics
+}
+
+/// Runtime measures of the process and its Ogmios connections. The server reports the live and
+/// largest size of its heap; Marrow reports the current and largest resident set in their place.
+/// Marrow has no garbage collector, so the GC time is always 0.
+pub struct Metrics {
+    pub max_resident_kb: u64
+    pub resident_kb: u64
+    pub cpu_ns: u64
+    pub active_connections: u64
+    pub total_connections: u64
+    pub total_messages: u64
+    pub total_unrouted: u64
+    /// Durations of the ended WebSocket sessions in milliseconds; 0 before the first one ends.
+    pub session_mean_ms: f64 = 0.0
+    pub session_min_ms: f64 = 0.0
+    pub session_max_ms: f64 = 0.0
+}
+
+// Full synchronization, in units of 10^-5.
+priv const SYNCHRONIZED: u64 = 100_000
+// Within this many seconds of the wall clock the server counts as synchronized.
+priv const TOLERANCE_S: u64 = 60
+priv const ERA_NAMES: [str; 8] = ["byron", "shelley", "allegra", "mary", "alonzo", "babbage", "conway", "dijkstra"]
+
+// What the tip determines.
+@derive(Copy)
+priv struct Observed {
+    era: u64
+    epoch: u64
+    slot_in_epoch: u64
+    /// In units of 10^-5; `.None` while not connected.
+    synchronization: Option<u64>
+}
+
+/// `GET /health`: status 200 when synchronized, 202 while behind the network, 500 while not
+/// connected. `time` is the timeline of the validated chain that holds `h.tip`.
+pub fn Network.health(n: Network, time: eras.Timeline, h: Health) -> apitypes.Reply fails { apitypes.Error } {
+    let observed = observe(n, time, h)?
+    let tip: str = "\"origin\""
+    let updated: str = "null"
+    let synchronization: str = "null"
+    let era: str = "null"
+    let epoch: str = "null"
+    let slot_in_epoch: str = "null"
+    let network: str = "null"
+    let synchronized = false
+    if observed is .Some(o) {
+        tip = ogchain.tip_json(h.tip)
+        epoch = "${o.epoch}"
+        slot_in_epoch = "${o.slot_in_epoch}"
+        network = std.json.encode(network_name(n.magic))
+        if o.synchronization is .Some(value) {
+            synchronization = "${value / SYNCHRONIZED}."
+            push_padded(mut synchronization, value % SYNCHRONIZED, 5)
+            era = "\"${ERA_NAMES[o.era]}\""
+            synchronized = value == SYNCHRONIZED
+        }
+    }
+    if h.tip_updated_unix_ms is .Some(at) { updated = quoted_time(at) }
+    let status: u16 = if !h.connected { 500 } else if synchronized { 200 } else { 202 }
+    let connection = if h.connected { "connected" } else { "disconnected" }
+
+    let body = "{\"startTime\":${quoted_time(h.started_unix_ms)},\"lastKnownTip\":$tip"
+    body.push(",\"lastTipUpdate\":$updated,\"networkSynchronization\":$synchronization,\"currentEra\":$era")
+    body.push(",\"metrics\":${metrics_json(h.metrics)},\"connectionStatus\":\"$connection\"")
+    body.push(",\"currentEpoch\":$epoch,\"slotInEpoch\":$slot_in_epoch")
+    body.push(",\"version\":${std.json.encode(n.version)},\"network\":$network}")
+    apitypes.Reply { status, content_type: "application/json; charset=utf-8", body }
+}
+
+/// `GET /metrics`: the same facts in the Prometheus text format, in the order of their names.
+pub fn Network.prometheus(n: Network, time: eras.Timeline, h: Health) -> apitypes.Reply fails { apitypes.Error } {
+    let observed = observe(n, time, h)?
+    let m = h.metrics
+    let body = ""
+    gauge(mut body, "active_connections", m.active_connections.to_f64())
+    gauge(mut body, "connected", if h.connected { 1.0 } else { 0.0 })
+    counter(mut body, "cpu_time", m.cpu_ns)
+    if observed is .Some(o) { counter(mut body, "current_epoch", o.epoch) }
+    gauge(mut body, "current_heap_size", m.resident_kb.to_f64())
+    counter(mut body, "gc_cpu_time", 0)
+    gauge(mut body, "max_heap_size", m.max_resident_kb.to_f64())
+    if observed is .Some(o) && o.synchronization is .Some(value) {
+        gauge(mut body, "network_synchronization", value.to_f64() / SYNCHRONIZED.to_f64())
+    }
+    gauge(mut body, "session_duration_max", m.session_max_ms)
+    gauge(mut body, "session_duration_mean", m.session_mean_ms)
+    gauge(mut body, "session_duration_min", m.session_min_ms)
+    if observed is .Some(o) { counter(mut body, "slot_in_epoch", o.slot_in_epoch) }
+    let at_genesis = true
+    if observed is .Some(_) && h.tip.point is .At { slot, .. } {
+        counter(mut body, "tip_block", h.tip.number)
+        counter(mut body, "tip_slot", slot)
+        at_genesis = false
+    }
+    if at_genesis { gauge(mut body, "tip_at_genesis", 1.0) }
+    counter(mut body, "total_connections", m.total_connections)
+    counter(mut body, "total_messages", m.total_messages)
+    counter(mut body, "total_unrouted", m.total_unrouted)
+    apitypes.Reply { content_type: "text/plain; charset=utf-8", body }
+}
+
+priv fn observe(n: Network, time: eras.Timeline, h: Health) -> Option<Observed> fails { apitypes.Error } {
+    if h.tip_updated_unix_ms is .None { return .None }
+    let slot = if h.tip.point is .At { slot, .. } { slot } else { 0 }
+    try {
+        let era = time.era_of(slot)?.index
+        let at = time.epoch_of(slot)?
+        let synchronization: Option<u64> = if h.connected {
+            .Some(synchronization_of(n.start_ms, time.time_of(slot)?, h.now_unix_ms))
+        } else {
+            .None
+        }
+        .Some(Observed { era, epoch: at.epoch, slot_in_epoch: at.slot_in_epoch, synchronization })
+    } catch {
+        eras.Error.PastHorizon => fail apitypes.Error.NotReady,
+        _ => fail internal("no era holds the tip"),
+    }
+}
+
+// `mkNetworkSynchronization`: the time of the tip over the time now, both since the system start
+// and rounded to whole seconds, in units of 10^-5 and at most 1.
+priv fn synchronization_of(start_ms: u64, tip_ms: u64, now_ms: u64) -> u64 {
+    let tip = round_seconds(tip_ms.saturating_sub(start_ms))
+    // Before the system start only a chain at origin exists.
+    if now_ms < start_ms {
+        return if tip + round_seconds(start_ms - now_ms) <= TOLERANCE_S { SYNCHRONIZED } else { 0 }
+    }
+    let now = round_seconds(now_ms - start_ms)
+    if tip.saturating_sub(now) <= TOLERANCE_S && now.saturating_sub(tip) <= TOLERANCE_S { return SYNCHRONIZED }
+    std.num.min(tip * SYNCHRONIZED / std.num.max(now, 1), SYNCHRONIZED)
+}
+
+// Haskell `round`: half to even.
+priv fn round_seconds(ms: u64) -> u64 {
+    let whole = ms / 1000
+    let rest = ms % 1000
+    if rest > 500 || (rest == 500 && whole % 2 == 1) { whole + 1 } else { whole }
+}
+
+// `networkMagicToNetworkName`.
+priv fn network_name(magic: u32) -> str {
+    match magic {
+        764824073 => "mainnet",
+        0 => "mainnet",
+        1097911063 => "catastrophically-broken-testnet",
+        1 => "preprod",
+        2 => "preview",
+        4 => "sanchonet",
+        _ => "unknown ($magic)",
+    }
+}
+
+// The server writes these members in the order of their names.
+priv fn metrics_json(m: Metrics) -> str {
+    let out = "{\"activeConnections\":${m.active_connections},\"runtimeStats\":{\"cpuTime\":${m.cpu_ns}"
+    out.push(",\"currentHeapSize\":${m.resident_kb},\"gcCpuTime\":0,\"maxHeapSize\":${m.max_resident_kb}}")
+    out.push(",\"sessionDurations\":{\"max\":")
+    std.text.push_f64_shortest_compact(mut out, m.session_max_ms)
+    out.push(",\"mean\":")
+    std.text.push_f64_shortest_compact(mut out, m.session_mean_ms)
+    out.push(",\"min\":")
+    std.text.push_f64_shortest_compact(mut out, m.session_min_ms)
+    out.push("},\"totalConnections\":${m.total_connections},\"totalMessages\":${m.total_messages}")
+    out.push(",\"totalUnrouted\":${m.total_unrouted}}")
+    out
+}
+
+// The server puts two spaces between the name and the value of a metric without labels.
+priv fn gauge(mut out: str, name: str, value: f64) {
+    out.push("# TYPE ogmios_$name gauge\nogmios_$name  ")
+    std.text.push_f64_shortest(mut out, value)
+    out.push("\n")
+}
+
+priv fn counter(mut out: str, name: str, value: u64) {
+    out.push("# TYPE ogmios_$name counter\nogmios_$name  $value\n")
+}

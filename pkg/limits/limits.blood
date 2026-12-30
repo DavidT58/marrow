@@ -1,0 +1,311 @@
+// The size and cost rules of cardano-ledger 8af7a3a915a28ddfb091948dadc90b5609376a07: `feesOK`,
+// `validateOutputTooSmallUTxO`, `validateOutputTooBigUTxO`, `validateMaxTxSizeUTxO`,
+// `validateExUnitsTooBigUTxO` and `validateTooManyCollateralInputs` of the `UTXO` rules,
+// `validateRefScriptSize` of the Conway `LEDGER` rule and the block totals of the Alonzo and
+// Conway `BBODY` rules.
+namespace limits
+
+/// `maxRefScriptSizePerTx` and `maxRefScriptSizePerBlock`, constants of Conway.
+pub const MAX_TX_REF_SCRIPT_BYTES: u64 = 204_800
+pub const MAX_BLOCK_REF_SCRIPT_BYTES: u64 = 1_048_576
+
+// Allegra and Mary bound the size of a value by this constant of the rule.
+priv const MARY_MAX_VALUE_BYTES: u64 = 4_000
+
+/// The first failed rule, in the order of the reference's tests, or why a rule could not run.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The parameters lack a value that the era of the transaction has.
+    MissingParams
+    /// An input that a rule reads is not in the state.
+    MissingInput(transaction.Input)
+    /// An output of the body does not decode.
+    Malformed(cbor.Error)
+    /// A cost has no value: an unknown era, a price with a zero denominator, or a result that does
+    /// not fit in 64 bits.
+    Cost(fees.Error)
+    RefScriptsTooBig { bytes: u64, max: u64 }
+    FeeTooSmall { fee: u64, least: u64 }
+    InsufficientCollateral { inputs: u64, returned: u64, required: u64 }
+    /// `output` is the position of the output; the collateral return comes after the last one.
+    OutputTooSmall { output: u64, coin: u64, least: u64 }
+    OutputTooBig { output: u64, bytes: u64, max: u64 }
+    TxTooBig { size: u64, max: u64 }
+    ExUnitsTooBig { units: fees.ExUnits, max: fees.ExUnits }
+    TooManyCollateralInputs { count: u64, max: u64 }
+    BlockExUnitsTooBig { units: fees.ExUnits, max: fees.ExUnits }
+    BlockRefScriptsTooBig { bytes: u64, max: u64 }
+}
+
+/// What a transaction that passed [[check]] takes from the limits.
+@derive(Copy, Eq, Show)
+pub struct Used {
+    /// The size that the fee and `maxTxSize` use.
+    pub size: u64
+    pub min_fee: u64
+    pub ex_units: fees.ExUnits
+    /// The reference scripts of its spending and reference inputs; Conway only.
+    pub ref_script_bytes: u64
+}
+
+/// The totals of one block, for its transactions in block order.
+pub struct Block {
+    // The transactions added so far.
+    priv ids: Vec<[u8; 32]>
+    pub ex_units: fees.ExUnits
+    pub ref_script_bytes: u64
+}
+
+// The script parameters that the rules read.
+priv struct Scripts {
+    prices: fees.Prices
+    max_tx_units: fees.ExUnits
+    max_block_units: fees.ExUnits
+    max_value_bytes: u64
+    collateral_percent: u64
+    max_collateral_inputs: u64
+}
+
+/// [[check]] and [[Block.add]] of the next transaction of a block: call it before
+/// [[utxo.Utxo.apply]] applies the transaction. A failure leaves `block` as it was.
+pub fn charge(
+    mut block: Block, pp: updates.Params, ref_script_per_byte: fees.Price, id: [u8; 32], tx: txseq.Tx,
+    body: transaction.Body, wits: witnesses.Witnesses, s: utxo.Utxo,
+) -> Used fails { Error } {
+    let used = check(pp, ref_script_per_byte, tx, body, wits, s)?
+    block.add(pp, id, body, used, s)?
+    used
+}
+
+/// Checks one transaction of the era `body.kind` against the parameters of its epoch. `pp` is the
+/// parameters; `ref_script_per_byte` is Conway's `minFeeRefScriptCostPerByte`, which `updates`
+/// does not hold (any value before Conway). `tx`, `body` and `wits` are the same transaction; `s`
+/// is the state before it. A rule fails with [[Error.MissingInput]] on an input that it reads and
+/// `s` does not have; [[utxo.Utxo.apply]] tests the other inputs.
+pub fn check(
+    pp: updates.Params, ref_script_per_byte: fees.Price, tx: txseq.Tx, body: transaction.Body,
+    wits: witnesses.Witnesses, s: utxo.Utxo,
+) -> Used fails { Error } {
+    let kind = body.kind
+    let scripts: Option<Scripts> = if kind >= blocks.ALONZO { .Some(script_params(pp)?) } else { .None }
+    let auxiliary: Option<u64> = if tx.auxiliary is .Some(data) { .Some(data.len()) } else { .None }
+    let size = fees.tx_size(tx.body.len(), tx.witnesses.len(), auxiliary) catch { e => fail .Cost(e) }
+    let units = fees.ExUnits { memory: 0, steps: 0 }
+    for redeemer in wits.redeemers {
+        let next = fees.ExUnits { memory: redeemer.memory, steps: redeemer.steps }
+        units = fees.total_ex_units([units, next]) catch { e => fail .Cost(e) }
+    }
+
+    // Conway's `LEDGER` rule bounds the reference scripts of a transaction that it does not mark
+    // as invalid.
+    let ref_bytes: u64 = if kind == blocks.CONWAY { ref_script_bytes(s, body)? } else { 0 }
+    if tx.phase2_valid && ref_bytes > MAX_TX_REF_SCRIPT_BYTES {
+        fail .RefScriptsTooBig { bytes: ref_bytes, max: MAX_TX_REF_SCRIPT_BYTES }
+    }
+
+    let no_prices = fees.Prices { memory: fees.Price.ZERO, steps: fees.Price.ZERO }
+    let params = fees.FeeParams {
+        per_byte: pp.min_fee_a,
+        fixed: pp.min_fee_b,
+        prices: if scripts is .Some(found) { found.prices } else { no_prices },
+        ref_script_per_byte,
+    }
+    let cost = fees.TxCost { size, ex_units: units, ref_script_bytes: ref_bytes }
+    let least = fees.min_fee(kind, params, cost) catch { e => fail .Cost(e) }
+    if body.fee < least { fail .FeeTooSmall { fee: body.fee, least } }
+
+    // Only a transaction that runs scripts needs collateral.
+    if scripts is .Some(found) && !wits.redeemers.is_empty() {
+        check_collateral(s, body, tx.body, found.collateral_percent)?
+    }
+    check_outputs(pp, scripts, body, tx.body)?
+
+    let max_size = pp.max_tx_size.to_u64()
+    if size > max_size { fail .TxTooBig { size, max: max_size } }
+    if scripts is .Some(found) {
+        if over(units, found.max_tx_units) { fail .ExUnitsTooBig { units, max: found.max_tx_units } }
+        // The pinned `UTXO` rule of Alonzo does not test the number of collateral inputs.
+        let count = body.collateral.len()
+        if kind >= blocks.BABBAGE && count > found.max_collateral_inputs {
+            fail .TooManyCollateralInputs { count, max: found.max_collateral_inputs }
+        }
+    }
+    Used { size, min_fee: least, ex_units: units, ref_script_bytes: ref_bytes }
+}
+
+pub fn Block.new() -> Block {
+    Block { ids: [], ex_units: fees.ExUnits { memory: 0, steps: 0 }, ref_script_bytes: 0 }
+}
+
+/// Adds the next transaction of the block: `used` is what [[check]] gave for it and `s` is the
+/// state before it. From Alonzo on the execution units of all transactions are bounded. Conway
+/// also bounds the reference scripts: from protocol version 11 as [[check]] counts them, before
+/// that against the state before the block, so outputs that an earlier transaction of the block
+/// made count nothing. A failure leaves `b` as it was.
+pub fn Block.add(mut b: Block, pp: updates.Params, id: [u8; 32], body: transaction.Body, used: Used, s: utxo.Utxo)
+    fails { Error }
+{
+    if body.kind < blocks.ALONZO { return }
+    let max = script_params(pp)?.max_block_units
+    let units = fees.total_ex_units([b.ex_units, used.ex_units]) catch { e => fail .Cost(e) }
+    if over(units, max) { fail .BlockExUnitsTooBig { units, max } }
+    if body.kind == blocks.CONWAY {
+        let own = if pp.protocol_version.major >= 11 {
+            used.ref_script_bytes
+        } else {
+            script_bytes_of(s, body, b.ids)?
+        }
+        let bytes = b.ref_script_bytes + own
+        if bytes > MAX_BLOCK_REF_SCRIPT_BYTES {
+            fail .BlockRefScriptsTooBig { bytes, max: MAX_BLOCK_REF_SCRIPT_BYTES }
+        }
+        b.ref_script_bytes = bytes
+        b.ids.push(id)
+    }
+    b.ex_units = units
+}
+
+/// The bytes of the reference scripts of the outputs that the spending and reference inputs of
+/// `body` resolve to in `s`, each input once.
+pub fn ref_script_bytes(s: utxo.Utxo, body: transaction.Body) -> u64 fails { Error } {
+    script_bytes_of(s, body, [])?
+}
+
+/// The length of a value as the ledger writes it, which `maxValueSize` bounds: the coin alone, or
+/// `[coin, {policy: {name: quantity}}]` with each map of more than 23 entries of indefinite length.
+pub fn value_size(value: outputs.Value) -> u64 {
+    let count = value.assets.len()
+    if count == 0 { return head_size(value.coin) }
+    // The head of the pair, then the coin.
+    let size = 1 + head_size(value.coin)
+    let policies: u64 = 0
+    let first: u64 = 0
+    for i in 0..count {
+        let asset = value.assets[i]
+        let name = asset.id.name_len.to_u64()
+        size += head_size(name) + name + head_size(asset.quantity)
+        if i + 1 == count || value.assets[i + 1].id.policy != asset.id.policy {
+            // The policy: a 28-byte string and the head of its map.
+            size += 30 + map_size(i + 1 - first)
+            first = i + 1
+            policies += 1
+        }
+    }
+    size + map_size(policies)
+}
+
+priv fn check_collateral(s: utxo.Utxo, body: transaction.Body, raw: [u8], percent: u64) fails { Error } {
+    // `utxo` bounds the supply, so the sum fits.
+    let inputs: u64 = 0
+    for input in body.collateral { inputs += cell(s, input)?.coin }
+    let returned: u64 = if body.collateral_return is .Some(span) {
+        parse_output(body.kind, span.of(raw))?.value.coin
+    } else { 0 }
+    if !fees.collateral_sufficient(inputs, returned, body.fee, percent) {
+        let required = fees.required_collateral(body.fee, percent) catch { e => fail .Cost(e) }
+        fail .InsufficientCollateral { inputs, returned, required }
+    }
+}
+
+// The minimum coin of every output, and then the size of every value, as the reference tests
+// them. Babbage and later also test the collateral return.
+priv fn check_outputs(pp: updates.Params, scripts: Option<Scripts>, body: transaction.Body, raw: [u8])
+    fails { Error }
+{
+    let kind = body.kind
+    let params = coin_params(kind, pp)?
+    let max_value: Option<u64> = if scripts is .Some(found) {
+        .Some(found.max_value_bytes)
+    } else if kind == blocks.SHELLEY {
+        .None
+    } else {
+        .Some(MARY_MAX_VALUE_BYTES)
+    }
+    let too_big: Option<Error> = .None
+    let count = body.outputs.len()
+    for i in 0..count + 1 {
+        let span = if i < count { body.outputs[i] } else if body.collateral_return is .Some(found) { found } else { break }
+        let data = span.of(raw)
+        let output = parse_output(kind, data)?
+        let coin = output.value.coin
+        let least = fees.min_coin(kind, params, fees.output_cost(kind, data, output)) catch { e => fail .Cost(e) }
+        if !fees.coin_sufficient(kind, coin, output.value.assets.len(), least) {
+            fail .OutputTooSmall { output: i, coin, least }
+        }
+        if max_value is .Some(max) && too_big.is_none() {
+            let bytes = value_size(output.value)
+            if bytes > max { too_big = .Some(.OutputTooBig { output: i, bytes, max }) }
+        }
+    }
+    if too_big is .Some(error) { fail error }
+}
+
+// The sizes are of scripts in memory, so their sum fits.
+priv fn script_bytes_of(s: utxo.Utxo, body: transaction.Body, made: [[u8; 32]]) -> u64 fails { Error } {
+    let total: u64 = 0
+    let next: u64 = 0
+    // Both sets are ordered and without repeats.
+    for input in body.reference_inputs {
+        while next < body.inputs.len() && body.inputs[next].cmp(input) == .Less { next += 1 }
+        if next < body.inputs.len() && body.inputs[next] == input { continue }
+        total += script_size(s, input, made)?
+    }
+    for input in body.inputs { total += script_size(s, input, made)? }
+    total
+}
+
+priv fn script_size(s: utxo.Utxo, input: transaction.Input, made: [[u8; 32]]) -> u64 fails { Error } {
+    for id in made { if id == input.id { return 0 } }
+    let held = cell(s, input)?
+    let output = held.output() catch { e => fail .Malformed(e) }
+    if output.script is .Some(found) { found.bytes.len() } else { 0 }
+}
+
+priv fn cell(s: utxo.Utxo, input: transaction.Input) -> view utxo.Cell from { s } fails { Error } {
+    s.lookup(input) catch { _ => fail .MissingInput(input) }
+}
+
+priv fn parse_output(kind: u8, data: [u8]) -> outputs.Output from { data } fails { Error } {
+    outputs.parse(kind, data) catch { e => fail .Malformed(e) }
+}
+
+priv fn script_params(pp: updates.Params) -> Scripts fails { Error } {
+    if pp.scripts is .Some(s) {
+        return Scripts {
+            prices: fees.Prices { memory: price(s.prices.memory), steps: price(s.prices.steps) },
+            max_tx_units: fees.ExUnits { memory: s.max_tx_units.memory, steps: s.max_tx_units.steps },
+            max_block_units: fees.ExUnits { memory: s.max_block_units.memory, steps: s.max_block_units.steps },
+            max_value_bytes: s.max_value_size.to_u64(),
+            collateral_percent: s.collateral_percentage.to_u64(),
+            max_collateral_inputs: s.max_collateral_inputs.to_u64(),
+        }
+    }
+    fail .MissingParams
+}
+
+priv fn coin_params(kind: u8, pp: updates.Params) -> fees.CoinParams fails { Error } {
+    let params = fees.CoinParams { min_utxo_value: 0, coins_per_word: 0, coins_per_byte: 0 }
+    if kind <= blocks.MARY {
+        let .Some(value) = pp.min_utxo_value else { fail .MissingParams }
+        params.min_utxo_value = value
+    } else if kind == blocks.ALONZO {
+        let .Some(value) = pp.coins_per_utxo_word else { fail .MissingParams }
+        params.coins_per_word = value
+    } else {
+        let .Some(value) = pp.coins_per_utxo_byte else { fail .MissingParams }
+        params.coins_per_byte = value
+    }
+    params
+}
+
+priv fn price(ratio: updates.Ratio) -> fees.Price { fees.Price { numerator: ratio.num, denominator: ratio.den } }
+
+priv fn over(units: fees.ExUnits, max: fees.ExUnits) -> bool { units.memory > max.memory || units.steps > max.steps }
+
+// The length of a CBOR head with the argument `n`.
+priv fn head_size(n: u64) -> u64 {
+    if n < 24 { 1 } else if n < 256 { 2 } else if n < 65_536 { 3 } else if n < 4_294_967_296 { 5 } else { 9 }
+}
+
+// The head of a map as the ledger writes it, with the break of an indefinite one.
+priv fn map_size(entries: u64) -> u64 { if entries > 23 { 2 } else { 1 } }

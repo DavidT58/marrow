@@ -283,10 +283,9 @@ def main():
         "utxos": [agreed(releases, v, utxo_row, name, era, address, assets, extra, changes)
                   for name, era, address, assets, extra, changes, v in utxo_cases()],
     }
-    rows = ",\n".join
-    (HERE / "vectors.json").write_text(
-        '{\n"fees": [\n' + rows(json.dumps(r) for r in report["fees"]) +
-        '\n],\n"utxos": [\n' + rows(json.dumps(r) for r in report["utxos"]) + "\n]\n}\n")
+    # One row on a line, so that a changed vector shows as a changed line.
+    lines = {name: ",\n".join(json.dumps(row) for row in rows) for name, rows in report.items()}
+    (HERE / "vectors.json").write_text(f'{{\n"fees": [\n{lines["fees"]}\n],\n"utxos": [\n{lines["utxos"]}\n]\n}}\n')
     print(len(report["fees"]), "fee rows,", len(report["utxos"]), "utxo rows")
 
 

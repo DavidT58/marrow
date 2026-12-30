@@ -1,0 +1,453 @@
+/// One task owns a `Manager` with its resolver and uplink. Each loop: [[Manager.poll]], do its
+/// events, [[Uplink.turn]] with a timeout up to [[Manager.wakeup]], and pass the `.Opened`,
+/// `.Closed` and PeerSharing messages of the turn back to the manager.
+///
+/// `.Active` asks the caller to run the hot protocols on a session; the peer counts as hot from
+/// then on, and a caller that cannot start them drops the connection. After `.Stopped` the caller
+/// ends its protocols on the connection before the next poll, which closes it. A peer demoted to
+/// warm then gets a new connection, so no state of an ended protocol remains.
+namespace discovery
+
+/// While a name is in resolution, the manager is polled this often: the resolver's sockets are
+/// not in the uplink's poller.
+priv const RESOLVE_STEP: u64 = 20
+
+/// What the caller does or reads.
+@derive(Copy, Eq)
+pub enum Event {
+    /// Start ChainSync and TxSubmission2 (its `Init` is due) on this session.
+    Active { peer: uplink.Peer }
+    /// End the hot protocols on this connection; the next poll closes it.
+    Stopped { id: u64 }
+    /// The state of a connection for [[selector.Selector.status]]; `.Cold` when it ends.
+    Status(selector.Status)
+    /// The addresses that [[Manager.candidates]] shares changed.
+    SharingChanged
+}
+
+@derive(Show)
+pub enum Error {
+    /// The resolver's poller failed.
+    Resolver { error: std.sys.IoError }
+}
+
+pub fn Error.describe(e: Error) -> str {
+    match e {
+        .Resolver { error } => "resolver I/O failure: $error",
+    }
+}
+
+/// Why the manager closes a connection.
+@derive(Copy, Eq)
+priv enum Close {
+    No
+    /// The peer stays warm: open a new connection after this one.
+    Redial
+    /// The peer goes cold.
+    Drop
+}
+
+/// The connection of one peer. `peers` keeps at most one per address.
+priv struct Link {
+    address: std.sys.SocketAddr
+    /// `.None` until a connection that replaces a closed one is made.
+    id: Option<u64>
+    open: bool = false
+    /// The negotiated peer sharing of this connection.
+    sharing: bool = false
+    /// The caller runs the hot protocols.
+    active: bool = false
+    /// `peers` asked for hot protocols before the connection opened.
+    wanted: bool = false
+    close: Close = .No
+    /// The amount and time of the PeerSharing request without a reply.
+    asked: Option<(u8, u64)> = .None
+    reported: Option<selector.Status> = .None
+}
+
+pub struct Manager {
+    priv peers: peers.Peers
+    /// Whether ledger relays by SRV record are dialed (node 11.x).
+    priv srv: bool
+    priv links: Vec<Link> = []
+    priv events: Vec<Event> = []
+    /// Connections to close at the next poll, after the caller's turn.
+    priv finishing: Vec<u64> = []
+    /// Names in resolution and the next time to poll the resolver.
+    priv lookups: u64 = 0
+    priv dns_at: Option<u64> = .None
+    /// Something changed since the last decisions.
+    priv dirty: bool = true
+    priv timer: Option<u64> = .None
+    priv now: u64 = 0
+    priv young: bool = false
+    priv bulk: bool = false
+    /// The shareable addresses that the caller knows about.
+    priv shared: Vec<std.sys.SocketAddr> = []
+    priv scratch: Vec<std.sys.SocketAddr> = []
+}
+
+/// `config` is the profile's; its seed must be secret and random.
+pub fn Manager.new(move config: peers.Config, file: topology.Topology) -> Manager fails { peers.Error } {
+    Manager { peers: peers.Peers.new(move config, file)?, srv: file.dialect == .P2pNode11 }
+}
+
+/// Whether to offer PeerSharing in [[uplink.Config]] and to serve it.
+pub fn Manager.shares(m: Manager) -> bool { m.peers.shares() }
+
+pub fn Manager.counts(m: Manager) -> peers.Counts { m.peers.counts() }
+
+/// The known peers for the PeerSharing server.
+pub fn Manager.candidates(m: Manager) -> Vec<sharing.Candidate> { m.peers.candidates() }
+
+/// Bootstrap mode could not drop its untrusted peers within 15 minutes; the reference restarts.
+pub fn Manager.stuck(m: Manager, now: u64) -> bool { m.peers.stuck(now) }
+
+/// The state of the open connection `id`.
+pub fn Manager.status(m: Manager, id: u64) -> Option<selector.Status> {
+    let i = m.index(id)?
+    if !m.links[i].open { return .None }
+    .Some(m.status_of(i, id))
+}
+
+/// A big ledger peer snapshot after its checks.
+pub fn Manager.set_snapshot(mut m: Manager, slot: u64, pools: [topology.Pool]) {
+    m.peers.set_snapshot(slot, pools)
+    m.dirty = true
+}
+
+/// The stake pools of the ledger that ledger and big ledger peers come from.
+pub fn Manager.set_ledger_pools(mut m: Manager, stake: staking.Snapshot) {
+    let pools = ledger_pools(stake, m.srv)
+    m.peers.set_ledger_pools(pools)
+    m.dirty = true
+}
+
+/// A new topology of the same dialect.
+pub fn Manager.reconfigure(mut m: Manager, now: u64, file: topology.Topology) fails { peers.Error } {
+    m.peers.reconfigure(now, file)?
+    m.dirty = true
+}
+
+/// The ledger tip slot, whether the ledger is young enough and whether block fetch is in bulk
+/// sync. Before the first call the ledger counts as too old.
+pub fn Manager.chain(mut m: Manager, now: u64, slot: Option<u64>, young: bool, bulk: bool) {
+    m.peers.handle(now, .Chain { slot, young, bulk_sync: bulk })
+    // The slot alone only matters when a request picks ledger peers.
+    if young != m.young || bulk != m.bulk {
+        m.young = young
+        m.bulk = bulk
+        m.dirty = true
+    }
+}
+
+/// The usefulness of the hot peer of `id`; churn demotes the least useful first.
+pub fn Manager.score(mut m: Manager, now: u64, id: u64, score: u64) {
+    if m.index(id) is .Some(i) { m.peers.handle(now, .Score { address: m.links[i].address, score }) }
+}
+
+/// The handshake of a connection is accepted.
+pub fn Manager.opened(mut m: Manager, now: u64, session: uplink.Session) {
+    let .Some(i) = m.index(session.peer.id) else { return }
+    m.links[i].open = true
+    m.links[i].sharing = session.data.peer_sharing
+    m.dirty = true
+    let address = m.links[i].address
+    match m.peers.status(address) {
+        .Some(.Connecting) => {
+            m.peers.handle(now, .Connected { address, peer_sharing: session.data.peer_sharing })
+        },
+        // A new connection for a peer that stayed warm.
+        .Some(.Warm) | .Some(.Activating) => {},
+        _ => m.close_later(i, .Drop),
+    }
+    let _ = m.promote(i, now)
+}
+
+/// A connection ended; `opened` says whether its handshake was accepted.
+pub fn Manager.closed(mut m: Manager, now: u64, peer: uplink.Peer, opened: bool) {
+    let .Some(i) = m.index(peer.id) else { return }
+    let link = m.links[i]
+    m.dirty = true
+    // The caller has not started anything on it yet.
+    m.events.retain({ e => !(e is .Active { peer: started } && started.id == peer.id) })
+    if link.reported is .Some(last) && last.warmth != .Cold {
+        let cold = last
+        cold.warmth = .Cold
+        m.events.push(.Status(cold))
+    }
+    let address = link.address
+    if link.close == .Redial && (m.peers.status(address) is .Some(.Warm) | .Some(.Activating)) {
+        m.links[i] = Link { address, id: .None, wanted: link.wanted }
+        return
+    }
+    let _ = m.links.try_remove(i)
+    if link.close == .Drop {
+        m.peers.handle(now, .Closed { address })
+    } else {
+        // Unasked, or the replacement of a warm connection that the peer no longer needs.
+        m.peers.handle(now, .Lost { address, error: link.close == .No || !opened })
+    }
+}
+
+/// A PeerSharing message of the connection `id`. `false`: the peer broke the protocol and the
+/// caller drops the connection.
+pub fn Manager.received(mut m: Manager, now: u64, id: u64, message: [u8]) -> bool {
+    let .Some(i) = m.index(id) else { return false }
+    let .Some(request) = m.links[i].asked else { return false }
+    let state: sharing.State = .Busy { amount: request.0 }
+    let reply = sharing.receive(mut state, message) catch {
+        cbor.Error { .. } => return false,
+        sharing.Error.Agency { .. } | sharing.Error.TooMany { .. } | sharing.Error.TooLarge { .. } => return false,
+    }
+    let .Peers { peers } = reply else { return false }
+    m.links[i].asked = .None
+    m.peers.handle(now, .Shared { address: m.links[i].address, peers })
+    m.dirty = true
+    true
+}
+
+/// Reads the resolver, closes what the caller's turn ended, and takes the decisions of `peers`.
+pub fn Manager.poll(mut m: Manager, mut dns: resolver.Resolver, mut links: uplink.Uplink, now: u64) -> Vec<Event>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+    fails { Error }
+{
+    m.now = now
+    if m.lookups > 0 {
+        let answers = dns.poll(now, 0) catch {
+            error => fail Error.Resolver { error },
+        }
+        for answer in move answers {
+            m.lookups -= 1
+            m.peers.handle(now, answer.event())
+            m.dirty = true
+        }
+    }
+    for id in std.mem.take(mut m.finishing) {
+        if m.index(id) is .Some(i) && m.links[i].close != .No { m.close(mut links, i) }
+    }
+    // The protocol's time limit for a reply.
+    for i in 0..m.links.len() {
+        if m.links[i].asked is .Some(request) && now >= request.1 + sharing.REPLY_TIMEOUT_MILLIS
+            && m.links[i].id is .Some(id)
+        {
+            m.links[i].asked = .None
+            let _ = links.drop_conn(id)
+        }
+    }
+    m.redial(mut links, now)
+    if m.dirty || m.timer is .Some(at) && at <= now { m.decide(mut dns, mut links, now) }
+    m.dns_at = if m.lookups > 0 { dns.wakeup() } else { .None }
+    std.mem.take(mut m.events)
+}
+
+/// When to poll again if nothing arrives on the uplink first.
+pub fn Manager.wakeup(m: Manager) -> Option<u64> {
+    if m.dirty || !m.events.is_empty() || !m.finishing.is_empty() { return .Some(m.now) }
+    let next = m.timer
+    for link in m.links {
+        if link.id is .None { return .Some(m.now) }
+        if link.asked is .Some(request) { next = sooner(next, request.1 + sharing.REPLY_TIMEOUT_MILLIS) }
+    }
+    if m.lookups > 0 { next = sooner(next, std.num.min(m.dns_at ?? m.now, m.now + RESOLVE_STEP)) }
+    next
+}
+
+priv fn sooner(at: Option<u64>, other: u64) -> Option<u64> {
+    .Some(std.num.min(at ?? other, other))
+}
+
+priv fn Manager.index(m: Manager, id: u64) -> Option<u64> {
+    m.links.find_index({ l => l.id == .Some(id) })
+}
+
+priv fn Manager.find(m: Manager, address: std.sys.SocketAddr) -> Option<u64> {
+    m.links.find_index({ l => l.address == address })
+}
+
+/// Asks `peers` until it has nothing more to do, then reports the changes.
+priv fn Manager.decide(mut m: Manager, mut dns: resolver.Resolver, mut links: uplink.Uplink, now: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+{
+    m.dirty = true
+    for _ in 0..4 {
+        let again = false
+        for action in m.peers.poll(now) {
+            if m.act(mut dns, mut links, action, now) { again = true }
+        }
+        if !again {
+            m.dirty = false
+            break
+        }
+    }
+    m.timer = m.peers.wakeup()
+    m.report()
+}
+
+/// Does one action. `true` when it gave `peers` a result at once, so that it may act again.
+priv fn Manager.act(mut m: Manager, mut dns: resolver.Resolver, mut links: uplink.Uplink, action: peers.Action, now: u64)
+    -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+{
+    match action {
+        .Resolve { id, query } => {
+            dns.start(id, query, now)
+            m.lookups += 1
+            false
+        },
+        .Connect { address, .. } => {
+            if (try links.connect(address)) is .Ok(.Some(id)) {
+                m.links.push(Link { address, id: .Some(id) })
+                false
+            } else {
+                m.peers.handle(now, .ConnectFailed { address })
+                true
+            }
+        },
+        .Activate { address, .. } => {
+            if m.find(address) is .Some(i) {
+                m.links[i].wanted = true
+                m.promote(i, now)
+            } else {
+                m.peers.handle(now, .ActivateFailed { address })
+                true
+            }
+        },
+        .Deactivate { address } => {
+            if m.find(address) is .Some(i) {
+                m.links[i].wanted = false
+                if m.links[i].active {
+                    m.links[i].active = false
+                    if m.links[i].id is .Some(id) { m.events.push(.Stopped { id }) }
+                    m.close_later(i, .Redial)
+                }
+            }
+            m.peers.handle(now, .Deactivated { address })
+            true
+        },
+        .Disconnect { address } => m.disconnect(mut links, address, now),
+        .RequestPeers { address, amount } => {
+            if m.find(address) is .Some(i) && m.ask(mut links, i, amount, now) {
+                false
+            } else {
+                m.peers.handle(now, .ShareFailed { address })
+                true
+            }
+        },
+    }
+}
+
+/// Gives the caller a session that `peers` wants hot. `true` when it did.
+priv fn Manager.promote(mut m: Manager, i: u64, now: u64) -> bool {
+    let link = m.links[i]
+    let .Some(id) = link.id else { return false }
+    if !link.wanted || !link.open || link.close != .No { return false }
+    m.links[i].wanted = false
+    m.links[i].active = true
+    m.events.push(.Active { peer: uplink.Peer { id, address: link.address } })
+    m.peers.handle(now, .Activated { address: link.address })
+    true
+}
+
+priv fn Manager.close_later(mut m: Manager, i: u64, why: Close) {
+    if m.links[i].close != .Drop { m.links[i].close = why }
+    if m.links[i].id is .Some(id) && !m.finishing.contains(id) { m.finishing.push(id) }
+}
+
+priv fn Manager.disconnect(mut m: Manager, mut links: uplink.Uplink, address: std.sys.SocketAddr, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let .Some(i) = m.find(address) else {
+        m.peers.handle(now, .Closed { address })
+        return true
+    }
+    m.links[i].wanted = false
+    if m.links[i].id is .None {
+        // Its replacement connection was not made yet.
+        let _ = m.links.try_remove(i)
+        m.peers.handle(now, .Closed { address })
+        return true
+    }
+    // A connection that waits for the caller's turn closes at the next poll.
+    let waiting = m.links[i].close != .No
+    m.links[i].close = .Drop
+    if !waiting { m.close(mut links, i) }
+    false
+}
+
+/// Closes the connection of link `i` in order. A later turn reports it.
+priv fn Manager.close(mut m: Manager, mut links: uplink.Uplink, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(id) = m.links[i].id else { return }
+    // A PeerSharing responder that waits for a request is told that there is none.
+    if m.links[i].open && m.links[i].sharing && m.links[i].asked is .None {
+        let state: sharing.State = .Idle
+        if (try sharing.send(mut state, .Done)) is .Ok(done)
+            && (try links.send(id, uplink.PEER_SHARING, done.view_of())) is .Err(_)
+        {
+            let _ = links.drop_conn(id)
+            return
+        }
+    }
+    if (try links.finish(id)) is .Err(_) { let _ = links.drop_conn(id) }
+}
+
+/// Sends a PeerSharing request on link `i`.
+priv fn Manager.ask(mut m: Manager, mut links: uplink.Uplink, i: u64, amount: u8, now: u64) -> bool
+    needs { std.sys.Poll }
+{
+    let link = m.links[i]
+    let .Some(id) = link.id else { return false }
+    if !link.open || !link.sharing || link.asked is .Some(_) || link.close != .No { return false }
+    let state: sharing.State = .Idle
+    let .Ok(request) = try sharing.send(mut state, .Request { amount }) else { return false }
+    if !((try links.send(id, uplink.PEER_SHARING, request.view_of())) is .Ok(true)) { return false }
+    m.links[i].asked = .Some((amount, now))
+    true
+}
+
+/// Opens the replacements of the connections of warm peers.
+priv fn Manager.redial(mut m: Manager, mut links: uplink.Uplink, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    loop (i: u64 = 0) {
+        if i >= m.links.len() { break }
+        if m.links[i].id is .Some(_) { continue(i + 1) }
+        let address = m.links[i].address
+        if (try links.connect(address)) is .Ok(.Some(id)) {
+            m.links[i].id = .Some(id)
+            continue(i + 1)
+        }
+        let _ = m.links.try_remove(i)
+        m.peers.handle(now, .Lost { address, error: true })
+        m.dirty = true
+        continue(i)
+    }
+}
+
+priv fn Manager.status_of(m: Manager, i: u64, id: u64) -> selector.Status {
+    let link = m.links[i]
+    let info = m.peers.info(link.address)
+    selector.Status {
+        peer: id,
+        // A connection that goes away for good already counts as cold.
+        warmth: if link.close == .Drop { .Cold } else if link.active { .Hot } else { .Warm },
+        big_ledger: info is .Some(x) && x.big_ledger,
+        trustable_local_root: info is .Some(x) && x.trustable_local_root,
+        bootstrap: info is .Some(x) && x.bootstrap,
+    }
+}
+
+/// Queues the changes of the open connections and of the shareable peers.
+priv fn Manager.report(mut m: Manager) {
+    for i in 0..m.links.len() {
+        let .Some(id) = m.links[i].id else { continue }
+        if !m.links[i].open { continue }
+        let status = m.status_of(i, id)
+        if m.links[i].reported != .Some(status) {
+            m.links[i].reported = .Some(status)
+            m.events.push(.Status(status))
+        }
+    }
+    m.peers.shareable(mut m.scratch)
+    if m.scratch != m.shared {
+        std.mem.swap(mut m.scratch, mut m.shared)
+        m.events.push(.SharingChanged)
+    }
+}

@@ -1,0 +1,493 @@
+/// The manager over loopback with the real resolver and uplink: a DNS server answers every name
+/// with 127.0.0.1 and a scripted peer answers handshakes, KeepAlive and PeerSharing.
+namespace discovery
+
+priv const MAGIC: u32 = 764824073
+
+priv fn millis() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+priv linear struct Remote {
+    reactor: transport.Reactor,
+    ports: Vec<u16>,
+    conns: Vec<u64>,
+    events: Vec<transport.Event>,
+    /// The reply to every share request.
+    gossip: Vec<std.sys.SocketAddr>,
+    /// Share requests get no reply while this is set.
+    silent: bool,
+    /// Handshake proposals are refused and counted while this is set.
+    refusing: bool,
+    refused: u64,
+}
+
+priv fn Remote.open(listeners: u64) -> Remote needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+    let events: Vec<transport.Event> = []
+    let reactor = transport.Reactor.open(transport.Limits { max_in: 1 << 20 })?
+    errdefer { let _ = reactor.shutdown(0, mut events) }
+    let ports: Vec<u16> = []
+    for _ in 0..listeners { ports.push(reactor.listen_tcp(std.sys.SocketAddr.localhost(0))?) }
+    Remote { reactor, ports, conns: [], events: [], gossip: [], silent: false, refusing: false, refused: 0 }
+}
+
+priv fn Remote.close(move peer: Remote) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let Remote { reactor, events, .. } = move peer
+    let unused = events.clone()
+    let _ = reactor.shutdown(0, mut unused)
+}
+
+priv fn Remote.address(p: Remote, i: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(p.ports[i]) }
+
+/// Drops every connection that is open.
+priv fn Remote.hang_up(mut p: Remote) needs { std.sys.Net, std.sys.Poll } {
+    for conn in std.mem.take(mut p.conns) { let _ = p.reactor.drop_conn(conn, mut p.events) }
+}
+
+priv fn Remote.turn(mut p: Remote) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, cbor.Error, handshake.Error, sharing.Error } {
+    let got: Vec<(u64, u16, Vec<u8>)> = []
+    p.reactor.turn(.Some(0), mut p.events) { conn, input, mut _out =>
+        match (try wire.segment(input)) {
+            .Ok(.Some(header)) => {
+                let end: u64 = wire.PREFIX + header.length
+                got.push((conn, header.protocol, input[wire.PREFIX..end].to_vec()))
+                .Took(end)
+            },
+            .Ok(.None) => .More,
+            .Err(_) => .Reject,
+        }
+    }?
+    for event in p.events {
+        if event is .Accepted(conn) { p.conns.push(conn) }
+    }
+    p.events.clear()
+    for (conn, protocol, payload) in got {
+        if protocol == 0 && p.refusing {
+            p.refused += 1
+            let _ = p.reactor.drop_conn(conn, mut p.events)
+        } else if protocol == 0 {
+            let offer = handshake.Offer.peer([14, 15], MAGIC, false, .Enabled)?
+            p.send(conn, 0, offer.respond(payload)?.message.view_of())?
+        } else if protocol == uplink.KEEP_ALIVE {
+            if (try exchange.KeepAlive.Request.decode(payload)) is .Ok(.Ping { cookie }) {
+                let e = cbor.Encoder.new()
+                exchange.KeepAlive.Reply.Response { cookie }.put(mut e)
+                p.send(conn, protocol, e.view_of())?
+            }
+        } else if protocol == sharing.PROTOCOL && !p.silent {
+            let state: sharing.State = .Idle
+            if sharing.receive(mut state, payload)? is .Request { .. } {
+                let peers = p.gossip.clone()
+                p.send(conn, protocol, sharing.send(mut state, .Peers { peers })?.view_of())?
+            }
+        }
+    }
+}
+
+priv fn Remote.send(mut p: Remote, conn: u64, protocol: u16, payload: [u8]) needs { std.sys.Poll } fails { std.sys.IoError, cbor.Error } {
+    let bytes = std.bytes.Bytes.new()
+    wire.frame(mut bytes, 0, protocol, true, payload)?
+    let _ = p.reactor.send(conn, bytes.view_of())?
+}
+
+/// A name server that answers every A question with 127.0.0.1 and every other one with nothing.
+priv linear struct Names {
+    socket: std.os.Fd,
+    address: std.sys.SocketAddr,
+    asked: u64,
+}
+
+priv fn Names.open() -> Names needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    errdefer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true)?
+    let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(socket)?)
+    Names { socket, address, asked: 0 }
+}
+
+priv fn Names.close(move n: Names) needs { std.sys.Net } {
+    let Names { socket, .. } = move n
+    std.sys.Net.close_quiet(move socket)
+}
+
+priv fn Names.serve(mut n: Names) needs { std.sys.Net } fails { std.sys.IoError } {
+    for _ in 0..8 {
+        let query = std.bytes.Bytes.with_capacity(2_048)
+        let info = match (try std.sys.Net.recv_from(n.socket, mut query, 2_048)) {
+            .Ok(info) => info,
+            .Err(e) => if e.kind is .WouldBlock { return } else { fail e },
+        }
+        n.asked += 1
+        let q = query.view_of()
+        // The header and one question: a name, then type and class.
+        let end: u64 = 12
+        while q[end] != 0 { end += q[end].to_u64() + 1 }
+        end += 5
+        let a = q[end - 4] == 0 && q[end - 3] == 1
+        let reply = std.bytes.Bytes.new()
+        reply.push_bytes(q[0..2])
+        reply.push_bytes([0x81, 0x80, 0, 1, 0, if a { 1 } else { 0 }, 0, 0, 0, 0])
+        reply.push_bytes(q[12..end])
+        if a { reply.push_bytes([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 1, 0x2c, 0, 4, 127, 0, 0, 1]) }
+        let _ = std.sys.Net.send_to(n.socket, info.addr, reply.view_of())?
+    }
+}
+
+/// The manager, the events that its polls gave and how far its clock runs ahead.
+priv struct Run {
+    m: Manager
+    log: Vec<Event> = []
+    ahead: u64 = 0
+    /// PeerSharing replies that the manager accepted.
+    replies: u64 = 0
+}
+
+priv fn Run.now(r: Run) -> u64 { millis() + r.ahead }
+
+/// One loop of the owner: poll, then one uplink turn with its notices.
+priv fn step(mut r: Run, mut dns: resolver.Resolver, mut links: uplink.Uplink, mut peer: Remote, mut names: Names)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, cbor.Error, handshake.Error, sharing.Error, Error }
+{
+    names.serve()?
+    peer.turn()?
+    let now = r.now()
+    for event in r.m.poll(mut dns, mut links, now)? { r.log.push(event) }
+    links.turn(.Some(2_000_000)) { notice, mut _reply => deliver(mut r.m, mut r.replies, now, notice) }?
+}
+
+priv fn deliver(mut m: Manager, mut replies: u64, now: u64, notice: uplink.Notice) -> ingress.Verdict {
+    match notice {
+        .Opened(session) => m.opened(now, session),
+        .Closed { peer, opened, .. } => m.closed(now, peer, opened),
+        .Message { session, protocol, bytes } => if protocol == uplink.PEER_SHARING {
+            if !m.received(now, session.peer.id, bytes) { return .Reject }
+            replies += 1
+        },
+    }
+    .Continue
+}
+
+/// Steps until `done` finds what it waits for in the events after `from`, at most for 5 s.
+priv fn until(
+    mut r: Run, mut dns: resolver.Resolver, mut links: uplink.Uplink, mut peer: Remote, mut names: Names, from: u64,
+    done: Event -> bool,
+) -> Option<Event>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, cbor.Error, handshake.Error, sharing.Error, Error }
+{
+    let limit = millis() + 5_000
+    while millis() < limit {
+        for i in from..r.log.len() {
+            if done(r.log[i]) { return .Some(r.log[i]) }
+        }
+        step(mut r, mut dns, mut links, mut peer, mut names)?
+    }
+    .None
+}
+
+priv fn steps(mut r: Run, mut dns: resolver.Resolver, mut links: uplink.Uplink, mut peer: Remote, mut names: Names, ms: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, cbor.Error, handshake.Error, sharing.Error, Error }
+{
+    let limit = millis() + ms
+    while millis() < limit { step(mut r, mut dns, mut links, mut peer, mut names)? }
+}
+
+priv fn is_active(e: Event) -> bool { e is .Active { .. } }
+
+priv fn active_id(e: Option<Event>) -> u64 {
+    let .Some(.Active { peer }) = e else { assert false }
+    peer.id
+}
+
+priv fn local_root(port: u16) -> str {
+    """
+    {"localRoots": [{"accessPoints": [{"address": "relay.lab", "port": $port}], "valency": 1,
+        "advertise": true, "trustable": true}], "publicRoots": [], "useLedgerAfterSlot": -1}
+    """
+}
+
+priv const NO_ROOTS: str = r#"{"localRoots": [], "publicRoots": [], "useLedgerAfterSlot": -1}"#
+
+priv fn parsed(text: str) -> topology.Topology fails { topology.Error } {
+    topology.parse(text, .P2pNode11)?
+}
+
+/// No global hot peers, so only the local group asks for one.
+priv fn run(text: str) -> Run fails { peers.Error, topology.Error } {
+    let targets = peers.Targets {
+        root: 0, known: 10, established: 5, active: 0, known_big: 0, established_big: 0, active_big: 0,
+    }
+    Run { m: Manager.new(peers.Config { targets, seed: 7 }, parsed(text)?)? }
+}
+
+priv fn open_resolver(server: std.sys.SocketAddr) -> resolver.Resolver
+    needs { std.sys.Fs, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    resolver.Resolver.open(resolver.Config {
+        source: .Static { servers: [server], hosts: "" }, families: .V4, timing: resolver.TIMING,
+    })?
+}
+
+priv fn open_uplink(shares: bool, magic: u32 = MAGIC) -> uplink.Uplink
+    needs { std.sys.Poll } fails { std.sys.IoError, handshake.Error } {
+    uplink.Uplink.open(uplink.Config { magic, sharing: shares })?
+}
+
+priv fn close_resolver(move dns: resolver.Resolver) needs { std.sys.Net, std.sys.Poll } {
+    if (try dns.close()) is .Err(_) {}
+}
+
+priv fn close_uplink(move links: uplink.Uplink) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let _ = links.shutdown(0) { _notice, mut _reply => .Continue }
+}
+
+priv fn status_of(e: Event) -> Option<selector.Status> {
+    if e is .Status(status) { .Some(status) } else { .None }
+}
+
+test "a named local root turns hot, comes back after a loss and stays warm when demoted" {
+    provide { std.sys.Host } {
+        let peer = Remote.open(1)?
+        defer Remote.close(move peer)
+        let names = Names.open()?
+        defer Names.close(move names)
+        let dns = open_resolver(names.address)?
+        defer close_resolver(move dns)
+        let r = run(local_root(peer.ports[0]))?
+        let links = open_uplink(r.m.shares())?
+        defer close_uplink(move links)
+
+        let first = active_id(until(mut r, mut dns, mut links, mut peer, mut names, 0, { e => is_active(e) })?)
+        assert names.asked >= 1
+        let status = r.m.status(first)
+        assert status is .Some(s) && s.warmth == .Hot && s.trustable_local_root && !s.big_ledger && !s.bootstrap
+        assert until(mut r, mut dns, mut links, mut peer, mut names, 0, { e => e is .SharingChanged })? is .Some(_)
+        assert r.m.candidates().len() == 1 && r.m.candidates()[0].shareable()
+
+        // The peer hangs up: the connection goes cold and a new one follows after the error delay.
+        let mark = r.log.len()
+        peer.hang_up()
+        let cold = until(mut r, mut dns, mut links, mut peer, mut names, mark, { e =>
+            status_of(e) is .Some(s) && s.warmth == .Cold
+        })?
+        assert cold is .Some(e) && status_of(e) is .Some(s) && s.peer == first
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        assert peer.conns.is_empty()
+        r.ahead += 15_000
+        let again = r.log.len()
+        let second = active_id(until(mut r, mut dns, mut links, mut peer, mut names, again, { e => is_active(e) })?)
+        assert second != first
+        // The failure is forgiven after 120 s of being hot.
+        r.ahead += 121_000
+        steps(mut r, mut dns, mut links, mut peer, mut names, 100)?
+        assert r.m.candidates()[0].shareable()
+
+        // Without its local root the peer is demoted: stop, close and a warm replacement.
+        r.m.reconfigure(r.now(), parsed(NO_ROOTS)?)?
+        let demoted = r.log.len()
+        let stopped = until(mut r, mut dns, mut links, mut peer, mut names, demoted, { e => e is .Stopped { .. } })?
+        assert stopped == .Some(.Stopped { id: second })
+        let warm = until(mut r, mut dns, mut links, mut peer, mut names, demoted, { e =>
+            status_of(e) is .Some(s) && s.warmth == .Warm && s.peer != second
+        })?
+        assert warm is .Some(e) && status_of(e) is .Some(s) && !s.trustable_local_root
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        for e in r.log[demoted..] { assert !is_active(e) }
+        assert r.m.status(second) is .None
+        // A planned replacement is no failure: the peer is still shared.
+        assert r.m.candidates()[0].shareable()
+    }
+}
+
+test "hot again before the replacement is open: the new connection turns hot" {
+    provide { std.sys.Host } {
+        let peer = Remote.open(1)?
+        defer Remote.close(move peer)
+        let names = Names.open()?
+        defer Names.close(move names)
+        let dns = open_resolver(names.address)?
+        defer close_resolver(move dns)
+        let text = local_root(peer.ports[0])
+        let r = run(text)?
+        let links = open_uplink(r.m.shares())?
+        defer close_uplink(move links)
+
+        let first = active_id(until(mut r, mut dns, mut links, mut peer, mut names, 0, { e => is_active(e) })?)
+        r.m.reconfigure(r.now(), parsed(NO_ROOTS)?)?
+        let mark = r.log.len()
+        assert until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => e is .Stopped { .. } })? is .Some(_)
+        // Back in the local roots before the poll that closes the old connection.
+        r.m.reconfigure(r.now(), parsed(text)?)?
+        let second = active_id(until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => is_active(e) })?)
+        assert second != first
+        // The old connection goes cold before the new one is hot.
+        let cold_at: u64 = r.log.len()
+        let active_at: u64 = 0
+        for i in mark..r.log.len() {
+            if status_of(r.log[i]) is .Some(s) && s.peer == first && s.warmth == .Cold { cold_at = i }
+            if is_active(r.log[i]) { active_at = i }
+        }
+        assert cold_at < active_at
+    }
+}
+
+test "peer sharing asks after 300 s and dials what the reply names" {
+    provide { std.sys.Host } {
+        let peer = Remote.open(2)?
+        defer Remote.close(move peer)
+        peer.gossip = [peer.address(1)]
+        let names = Names.open()?
+        defer Names.close(move names)
+        let dns = open_resolver(names.address)?
+        defer close_resolver(move dns)
+        let r = run(local_root(peer.ports[0]))?
+        let links = open_uplink(r.m.shares())?
+        defer close_uplink(move links)
+
+        let first = active_id(until(mut r, mut dns, mut links, mut peer, mut names, 0, { e => is_active(e) })?)
+        assert r.m.counts().known == 1
+        r.ahead += 301_000
+        let mark = r.log.len()
+        let warm = until(mut r, mut dns, mut links, mut peer, mut names, mark, { e =>
+            status_of(e) is .Some(s) && s.warmth == .Warm && s.peer != first
+        })?
+        assert warm is .Some(_)
+        assert r.m.counts().known == 2 && r.m.counts().established == 2
+        // The discovered peer is now shared too.
+        assert until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => e is .SharingChanged })? is .Some(_)
+        // The share reply's deadline ended: the connection stays past the protocol time limit.
+        steps(mut r, mut dns, mut links, mut peer, mut names, 300)?
+        assert r.m.status(first) is .Some(_)
+    }
+}
+
+test "a share request without a reply ends the connection after 60 s" {
+    provide { std.sys.Host } {
+        let peer = Remote.open(1)?
+        defer Remote.close(move peer)
+        peer.silent = true
+        let names = Names.open()?
+        defer Names.close(move names)
+        let dns = open_resolver(names.address)?
+        defer close_resolver(move dns)
+        let r = run(local_root(peer.ports[0]))?
+        let links = open_uplink(r.m.shares())?
+        defer close_uplink(move links)
+
+        let first = active_id(until(mut r, mut dns, mut links, mut peer, mut names, 0, { e => is_active(e) })?)
+        r.ahead += 301_000
+        steps(mut r, mut dns, mut links, mut peer, mut names, 300)?
+        r.ahead += 30_000
+        steps(mut r, mut dns, mut links, mut peer, mut names, 200)?
+        assert r.m.status(first) is .Some(_)
+        r.ahead += 31_000
+        let mark = r.log.len()
+        let cold = until(mut r, mut dns, mut links, mut peer, mut names, mark, { e =>
+            status_of(e) is .Some(s) && s.warmth == .Cold
+        })?
+        assert cold is .Some(e) && status_of(e) is .Some(s) && s.peer == first
+    }
+}
+
+test "an unasked PeerSharing message drops the connection" {
+    provide { std.sys.Host } {
+        let peer = Remote.open(1)?
+        defer Remote.close(move peer)
+        let names = Names.open()?
+        defer Names.close(move names)
+        let dns = open_resolver(names.address)?
+        defer close_resolver(move dns)
+        let r = run(local_root(peer.ports[0]))?
+        let links = open_uplink(r.m.shares())?
+        defer close_uplink(move links)
+
+        let first = active_id(until(mut r, mut dns, mut links, mut peer, mut names, 0, { e => is_active(e) })?)
+        let state: sharing.State = .Busy { amount: 1 }
+        let reply = sharing.send(mut state, .Peers { peers: [] })?
+        for conn in peer.conns.clone() { peer.send(conn, sharing.PROTOCOL, reply.view_of())? }
+        let cold = until(mut r, mut dns, mut links, mut peer, mut names, 0, { e =>
+            status_of(e) is .Some(s) && s.warmth == .Cold
+        })?
+        assert cold is .Some(e) && status_of(e) is .Some(s) && s.peer == first
+    }
+}
+
+test "a peer that refuses the handshake is dialed again only after its backoff" {
+    provide { std.sys.Host } {
+        let peer = Remote.open(1)?
+        defer Remote.close(move peer)
+        peer.refusing = true
+        let names = Names.open()?
+        defer Names.close(move names)
+        let dns = open_resolver(names.address)?
+        defer close_resolver(move dns)
+        let r = run(local_root(peer.ports[0]))?
+        let links = open_uplink(r.m.shares())?
+        defer close_uplink(move links)
+
+        steps(mut r, mut dns, mut links, mut peer, mut names, 500)?
+        assert peer.refused == 1
+        // The first delay is 5 s, plus or minus 2 s; the second is 10 s.
+        r.ahead += 8_000
+        steps(mut r, mut dns, mut links, mut peer, mut names, 500)?
+        assert peer.refused == 2
+        r.ahead += 5_000
+        steps(mut r, mut dns, mut links, mut peer, mut names, 500)?
+        assert peer.refused == 2
+        for e in r.log { assert !is_active(e) && status_of(e) is .None }
+    }
+}
+
+/// Against a private stock node: run under tools/reference/reference.py, which gives
+/// REFERENCE_PORT and REFERENCE_MAGIC. Without it this test skips. The node is a public root by
+/// name, so churn demotes it; the manager's clock runs ahead to reach each timer.
+test "a stock node is resolved, dialed, redialed, asked for peers and churned" {
+    provide { std.sys.Host } {
+        let found = std.sys.Env.var("REFERENCE_PORT")
+        let network = std.sys.Env.var("REFERENCE_MAGIC")
+        // The harness gives both or neither.
+        assert (found is .Some(_)) == (network is .Some(_))
+        let (.Some(port), .Some(magic)) = (found, network) else {
+            std.sys.Stdio.eprintln("skipped: run under tools/reference/reference.py")
+            return
+        }
+        let text = """
+            {"localRoots": [], "publicRoots": [{"accessPoints": [{"address": "relay.lab", "port": $port}],
+                "advertise": true}], "useLedgerAfterSlot": -1}
+            """
+        let targets = peers.Targets {
+            root: 1, known: 5, established: 1, active: 1, known_big: 0, established_big: 0, active_big: 0,
+        }
+        let peer = Remote.open(0)?
+        defer Remote.close(move peer)
+        let names = Names.open()?
+        defer Names.close(move names)
+        let dns = open_resolver(names.address)?
+        defer close_resolver(move dns)
+        let r = Run { m: Manager.new(peers.Config { targets, seed: 11 }, parsed(text)?)? }
+        let links = open_uplink(r.m.shares(), std.num.parse_u64(magic)?.to_u32())?
+        defer close_uplink(move links)
+
+        let first = active_id(until(mut r, mut dns, mut links, mut peer, mut names, 0, { e => is_active(e) })?)
+        assert names.asked >= 1
+        assert r.m.status(first) is .Some(s) && s.warmth == .Hot && !s.trustable_local_root
+        // The connection is lost and made again after the error delay.
+        assert links.drop_conn(first)
+        steps(mut r, mut dns, mut links, mut peer, mut names, 300)?
+        r.ahead += 15_000
+        let mark = r.log.len()
+        let second = active_id(until(mut r, mut dns, mut links, mut peer, mut names, mark, { e => is_active(e) })?)
+        assert second != first
+        // A share request after the activation delay gets the node's reply.
+        r.ahead += 301_000
+        steps(mut r, mut dns, mut links, mut peer, mut names, 2_000)?
+        assert r.replies == 1 && r.m.status(second) is .Some(_)
+        // Churn demotes the only hot peer, then promotes it again on a new connection.
+        r.ahead += 3_900_000
+        let churn = r.log.len()
+        let stopped = until(mut r, mut dns, mut links, mut peer, mut names, churn, { e => e is .Stopped { .. } })?
+        assert stopped == .Some(.Stopped { id: second })
+        let third = active_id(until(mut r, mut dns, mut links, mut peer, mut names, churn, { e => is_active(e) })?)
+        assert third != second
+        assert r.m.counts().established == 1 && r.m.counts().active == 1
+    }
+}

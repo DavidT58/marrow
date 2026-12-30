@@ -1,0 +1,457 @@
+// The decoding rules follow cardano-ledger 8af7a3a915a28ddfb091948dadc90b5609376a07: the
+// `TxCert` decoders (`Shelley/TxCert.hs`, `Conway/TxCert.hs`), `State/StakePool.hs`, the
+// certificates field of the `TxBody` decoders, and the set, map and rational decoders of
+// `cardano-ledger-binary`. A node decodes a block of an era with the lowest protocol version of
+// that era, so Conway has the version 9 rules and the earlier eras the rules before them.
+//
+// By era:
+//
+// - Shelley to Babbage: tags 0 to 6. The field is a plain array, may be empty and may repeat a
+//   certificate. A repeated pool owner is kept once; a repeated MIR credential keeps its last
+//   amount. URLs and DNS names have at most 64 bytes.
+// - Conway: tags 0 to 4 and 7 to 18. The field and the pool owners may carry the set tag 258
+//   and must not repeat a value, and the field must not be empty. URLs and DNS names have at
+//   most 128 bytes.
+//
+// Differences from the reference. Marrow refuses more here.
+//
+// - A pool margin whose numerator or denominator is above 2^64-1 (as a bignum), also when the
+//   reduced fraction fits.
+// - A MIR amount outside ±(2^63-1). No such amount passes the ledger rules, because it is more
+//   than the money supply.
+namespace certificates
+
+/// The largest certificates field [[parse]] reads: the bound of a transaction body.
+pub const MAX_BYTES: u64 = 1_048_576
+
+// The era of a body uses the numbers of the chain database.
+priv const SHELLEY: u8 = 2
+priv const CONWAY: u8 = 7
+
+priv const SET_TAG: u64 = 258
+priv const URL_BYTES: u64 = 64
+priv const CONWAY_URL_BYTES: u64 = 128
+
+/// A delegation to a representative. The order is the ledger's `Ord DRep`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DRep {
+    Key { hash: [u8; 28] }
+    Script { hash: [u8; 28] }
+    AlwaysAbstain
+    AlwaysNoConfidence
+}
+
+/// A link to off-chain metadata and the hash that the certificate claims for it.
+@derive(Copy, Eq)
+pub struct Anchor {
+    /// UTF-8, at most 128 bytes.
+    pub url: [u8]
+    pub hash: [u8; 32]
+}
+
+/// The pot that pays a move of instantaneous rewards.
+@derive(Copy, Eq, Show)
+pub enum Pot {
+    Reserves
+    Treasury
+}
+
+/// The change of one reward account. Shelley to Mary refuse a negative `delta` as a ledger rule.
+@derive(Copy, Eq, Show)
+pub struct Reward {
+    pub credential: address.Credential
+    pub delta: i64
+}
+
+/// Where a move of instantaneous rewards goes.
+@derive(Eq)
+pub enum Target {
+    /// To reward accounts, in ascending credential order, one entry for each credential.
+    Accounts { rewards: Vec<Reward> }
+    /// To the other pot.
+    OtherPot { amount: u64 }
+}
+
+/// The value of one certificate. A tag number is the first item of its CBOR array.
+@derive(Eq)
+pub enum Certificate {
+    /// Registers a stake credential: tag 0, or tag 7, which states the deposit.
+    Registration { credential: address.Credential, deposit: Option<u64> }
+    /// Removes a stake credential: tag 1, or tag 8, which states the refund.
+    Deregistration { credential: address.Credential, deposit: Option<u64> }
+    /// Delegates to a stake pool, to a DRep or to both: tags 2 and 9 to 13. Tags 11 to 13 also
+    /// register the credential; only they state a `deposit`.
+    Delegation {
+        credential: address.Credential,
+        pool: Option<[u8; 28]>,
+        drep: Option<DRep>,
+        deposit: Option<u64>,
+    }
+    /// Tag 3: registers a stake pool, or changes the parameters of a registered one.
+    PoolRegistration { pool: Pool }
+    /// Tag 4: retires a stake pool at the start of `epoch`.
+    PoolRetirement { pool: [u8; 28], epoch: u64 }
+    /// Tag 5, Shelley to Babbage: a genesis key names a new delegate and its VRF key hash.
+    GenesisDelegation { genesis: [u8; 28], delegate: [u8; 28], vrf: [u8; 32] }
+    /// Tag 6, Shelley to Babbage: moves instantaneous rewards.
+    Mir { pot: Pot, target: Target }
+    /// Tag 14.
+    CommitteeAuthorization { cold: address.Credential, hot: address.Credential }
+    /// Tag 15.
+    CommitteeResignation { cold: address.Credential, anchor: Option<Anchor> }
+    /// Tag 16.
+    DrepRegistration { credential: address.Credential, deposit: u64, anchor: Option<Anchor> }
+    /// Tag 17.
+    DrepDeregistration { credential: address.Credential, refund: u64 }
+    /// Tag 18.
+    DrepUpdate { credential: address.Credential, anchor: Option<Anchor> }
+}
+
+/// One certificate of the field, with the bytes that encode it. Its position in the list is the
+/// index of a certifying redeemer.
+pub struct Entry {
+    pub raw: [u8]
+    pub certificate: Certificate
+}
+
+/// Reads the certificates field of a transaction body of `kind` (2 Shelley to 7 Conway). `data`
+/// must be exactly the field value, as `body.certificates.of(raw)` gives it. It fails on a tag
+/// that the era does not have, a value of the wrong shape, size or range, and, in Conway, on an
+/// empty field or a repeated certificate or pool owner.
+pub fn parse(kind: u8, data: [u8]) -> Vec<Entry> from { data } fails { cbor.Error } {
+    if kind < SHELLEY || kind > CONWAY { fail wire.invalid(0) }
+    let conway = kind == CONWAY
+    let d = cbor.Decoder.new(
+        data,
+        cbor.Options { max_bytes: MAX_BYTES, max_items: data.len() },
+    )?
+    if conway { read_set_tag(mut d, data)? }
+    let at = d.at()
+    let len = d.array(data)?
+    let first = d.at()
+    let entries: Vec<Entry> = []
+    loop (i: u64 = 0) {
+        if at_end(d, data, len, i)? { break }
+        let start = d.at()
+        let certificate = read_certificate(mut d, data, conway)?
+        entries.push(Entry { raw: data[start..d.at()], certificate })
+        continue(i + 1)
+    }
+    if len is .None { d.break_code(data)? }
+    d.expect_end()?
+    if conway {
+        if entries.is_empty() { fail wire.invalid(at) }
+        check_unique(entries, first)?
+    }
+    entries
+}
+
+/// Adds to `out` the credentials that must witness `certificate`, as the ledger requires them: a
+/// key hash needs a key witness, a script hash needs its script and a witness of it. A pool
+/// registration names its operator and each owner, so one credential can occur more than once.
+/// A registration without a deposit and a move of instantaneous rewards need none here; the
+/// latter needs a quorum of genesis delegates, which is a ledger rule.
+pub fn Certificate.add_witnesses(certificate: Certificate, mut out: Vec<address.Credential>) {
+    match certificate {
+        .Registration { credential, deposit } => if deposit.is_some() { out.push(credential) },
+        .Deregistration { credential, .. } => out.push(credential),
+        .Delegation { credential, .. } => out.push(credential),
+        .PoolRegistration { pool } => {
+            out.push(.Key { hash: pool.operator })
+            for owner in pool.owners { out.push(.Key { hash: owner }) }
+        },
+        .PoolRetirement { pool, .. } => out.push(.Key { hash: pool }),
+        .GenesisDelegation { genesis, .. } => out.push(.Key { hash: genesis }),
+        .Mir { .. } => {},
+        .CommitteeAuthorization { cold, .. } => out.push(cold),
+        .CommitteeResignation { cold, .. } => out.push(cold),
+        .DrepRegistration { credential, .. } => out.push(credential),
+        .DrepDeregistration { credential, .. } => out.push(credential),
+        .DrepUpdate { credential, .. } => out.push(credential),
+    }
+}
+
+priv fn read_certificate(
+    mut d: cbor.Decoder, data: [u8], conway: bool,
+) -> Certificate from { data } fails { cbor.Error } {
+    let at = d.at()
+    let len = d.array(data)?
+    let tag = d.u64(data)?
+    let fields: u64 = match tag {
+        0 | 1 | 6 => 2,
+        2 | 4 | 7 | 8 | 9 | 14 | 15 | 17 | 18 => 3,
+        5 | 10 | 11 | 12 | 16 => 4,
+        13 => 5,
+        3 => 10,
+        _ => fail wire.invalid(at),
+    }
+    // Conway replaces genesis delegation and MIR with the certificates from 7 on.
+    let in_era = if tag >= 7 { conway } else { tag < 5 || !conway }
+    if !in_era || (len is .Some(n) && n != fields) { fail wire.invalid(at) }
+    let certificate: Certificate = match tag {
+        0 => .Registration { credential: read_credential(mut d, data)?, deposit: .None },
+        1 => .Deregistration { credential: read_credential(mut d, data)?, deposit: .None },
+        2 => {
+            let credential = read_credential(mut d, data)?
+            let pool = read_hash28(mut d, data)?
+            .Delegation { credential, pool: .Some(pool), drep: .None, deposit: .None }
+        },
+        3 => .PoolRegistration { pool: read_pool(mut d, data, conway)? },
+        4 => {
+            let pool = read_hash28(mut d, data)?
+            .PoolRetirement { pool, epoch: d.u64(data)? }
+        },
+        5 => {
+            let genesis = read_hash28(mut d, data)?
+            let delegate = read_hash28(mut d, data)?
+            .GenesisDelegation { genesis, delegate, vrf: read_hash32(mut d, data)? }
+        },
+        6 => read_mir(mut d, data)?,
+        7 => {
+            let credential = read_credential(mut d, data)?
+            .Registration { credential, deposit: .Some(d.u64(data)?) }
+        },
+        8 => {
+            let credential = read_credential(mut d, data)?
+            .Deregistration { credential, deposit: .Some(d.u64(data)?) }
+        },
+        9 | 10 | 11 | 12 | 13 => read_delegation(mut d, data, tag)?,
+        14 => {
+            let cold = read_credential(mut d, data)?
+            .CommitteeAuthorization { cold, hot: read_credential(mut d, data)? }
+        },
+        15 => {
+            let cold = read_credential(mut d, data)?
+            .CommitteeResignation { cold, anchor: read_anchor(mut d, data)? }
+        },
+        16 => {
+            let credential = read_credential(mut d, data)?
+            let deposit = d.u64(data)?
+            .DrepRegistration { credential, deposit, anchor: read_anchor(mut d, data)? }
+        },
+        17 => {
+            let credential = read_credential(mut d, data)?
+            .DrepDeregistration { credential, refund: d.u64(data)? }
+        },
+        _ => {
+            let credential = read_credential(mut d, data)?
+            .DrepUpdate { credential, anchor: read_anchor(mut d, data)? }
+        },
+    }
+    if len is .None { d.break_code(data)? }
+    certificate
+}
+
+// The fields after the tag of certificates 9 to 13: the credential, then the pool of 10, 11 and
+// 13, the DRep of 9, 10, 12 and 13, and the deposit of 11 to 13.
+priv fn read_delegation(
+    mut d: cbor.Decoder, data: [u8], tag: u64,
+) -> Certificate from { data } fails { cbor.Error } {
+    let credential = read_credential(mut d, data)?
+    let pool: Option<[u8; 28]> = .None
+    if tag == 10 || tag == 11 || tag == 13 { pool = .Some(read_hash28(mut d, data)?) }
+    let drep: Option<DRep> = .None
+    if tag != 11 { drep = .Some(read_drep(mut d, data)?) }
+    let deposit: Option<u64> = .None
+    if tag >= 11 { deposit = .Some(d.u64(data)?) }
+    .Delegation { credential, pool, drep, deposit }
+}
+
+priv fn read_mir(mut d: cbor.Decoder, data: [u8]) -> Certificate from { data } fails { cbor.Error } {
+    let open = open_record(mut d, data, 2)?
+    let at = d.at()
+    let pot: Pot = match d.u64(data)? {
+        0 => .Reserves,
+        1 => .Treasury,
+        _ => fail wire.invalid(at),
+    }
+    let target: Target = if d.peek_kind(data)? is .Map {
+        .Accounts { rewards: read_rewards(mut d, data)? }
+    } else {
+        .OtherPot { amount: d.u64(data)? }
+    }
+    close_record(mut d, data, open)?
+    .Mir { pot, target }
+}
+
+// One pair of the MIR map, with its position, so that the sorted list keeps the last amount.
+@derive(Copy, Eq, Ord)
+priv struct Pending {
+    priv credential: address.Credential
+    priv position: u64
+    priv delta: i64
+}
+
+priv fn read_rewards(mut d: cbor.Decoder, data: [u8]) -> Vec<Reward> fails { cbor.Error } {
+    let len = d.map(data)?
+    let pending: Vec<Pending> = []
+    loop (i: u64 = 0) {
+        if at_end(d, data, len, i)? { break }
+        let credential = read_credential(mut d, data)?
+        pending.push(Pending { credential, position: i, delta: read_delta(mut d, data)? })
+        continue(i + 1)
+    }
+    if len is .None { d.break_code(data)? }
+    pending.sort()
+    let rewards: Vec<Reward> = Vec.with_capacity(pending.len())
+    for i in 0..pending.len() {
+        if i + 1 == pending.len() || pending[i + 1].credential != pending[i].credential {
+            rewards.push(Reward { credential: pending[i].credential, delta: pending[i].delta })
+        }
+    }
+    rewards
+}
+
+priv fn read_delta(mut d: cbor.Decoder, data: [u8]) -> i64 fails { cbor.Error } {
+    let at = d.at()
+    let value = read_integer(mut d, data)?
+    if value.magnitude > std.i64.MAX.to_u64() { fail cbor.Error { at, fault: .IntegerOverflow } }
+    let delta = value.magnitude.to_i64()
+    if value.negative { 0 - delta } else { delta }
+}
+
+priv fn read_credential(mut d: cbor.Decoder, data: [u8]) -> address.Credential fails { cbor.Error } {
+    let at = d.at()
+    let len = d.array(data)?
+    if len is .Some(n) && n != 2 { fail wire.invalid(at) }
+    let tag = d.u64(data)?
+    let hash = read_hash28(mut d, data)?
+    if len is .None { d.break_code(data)? }
+    match tag {
+        0 => .Key { hash },
+        1 => .Script { hash },
+        _ => fail wire.invalid(at),
+    }
+}
+
+priv fn read_drep(mut d: cbor.Decoder, data: [u8]) -> DRep fails { cbor.Error } {
+    let at = d.at()
+    let len = d.array(data)?
+    let tag = d.u64(data)?
+    let fields: u64 = match tag {
+        0 | 1 => 2,
+        2 | 3 => 1,
+        _ => fail wire.invalid(at),
+    }
+    if len is .Some(n) && n != fields { fail wire.invalid(at) }
+    let drep: DRep = match tag {
+        0 => .Key { hash: read_hash28(mut d, data)? },
+        1 => .Script { hash: read_hash28(mut d, data)? },
+        2 => .AlwaysAbstain,
+        _ => .AlwaysNoConfidence,
+    }
+    if len is .None { d.break_code(data)? }
+    drep
+}
+
+// `[url, hash]` or `null`. Only Conway has anchors.
+priv fn read_anchor(mut d: cbor.Decoder, data: [u8]) -> Option<Anchor> from { data } fails { cbor.Error } {
+    if read_null(mut d, data)? { return .None }
+    let open = open_record(mut d, data, 2)?
+    let url = read_text(mut d, data, CONWAY_URL_BYTES)?
+    let hash = read_hash32(mut d, data)?
+    close_record(mut d, data, open)?
+    .Some(Anchor { url, hash })
+}
+
+// Consumes a `null` if the next item is one.
+priv fn read_null(mut d: cbor.Decoder, data: [u8]) -> bool fails { cbor.Error } {
+    if !(d.peek_kind(data)? is .Null) { return false }
+    d.null(data)?
+    true
+}
+
+// A definite UTF-8 text of at most `max` bytes.
+priv fn read_text(mut d: cbor.Decoder, data: [u8], max: u64) -> [u8] from { data } fails { cbor.Error } {
+    let at = d.at()
+    let text = d.str_slice(data)?
+    if text.len() > max {
+        fail cbor.Error { at, fault: .StringTooLarge { size: text.len(), max } }
+    }
+    text
+}
+
+priv fn read_hash28(mut d: cbor.Decoder, data: [u8]) -> [u8; 28] fails { cbor.Error } {
+    let at = d.at()
+    let bytes = d.bytes_slice(data)?
+    if bytes.len() != 28 { fail wire.invalid(at) }
+    hash28(bytes)
+}
+
+priv fn hash28(bytes: [u8]) -> [u8; 28] requires bytes.len() == 28 {
+    let hash: [u8; 28] = [0; 28]
+    for i in 0..28u64 { hash[i] = bytes[i] }
+    hash
+}
+
+priv fn read_hash32(mut d: cbor.Decoder, data: [u8]) -> [u8; 32] fails { cbor.Error } {
+    let at = d.at()
+    let bytes = d.bytes_slice(data)?
+    if bytes.len() != 32 { fail wire.invalid(at) }
+    wire.digest(bytes)?
+}
+
+// An integer of CBOR major type 0 or 1, or a bignum (tag 2 or 3), as `-magnitude` or
+// `+magnitude`.
+@derive(Copy)
+priv struct Integer {
+    priv negative: bool
+    priv magnitude: u64
+}
+
+priv fn read_integer(mut d: cbor.Decoder, data: [u8]) -> Integer fails { cbor.Error } {
+    let at = d.at()
+    let overflow = cbor.Error { at, fault: .IntegerOverflow }
+    match d.peek_kind(data)? {
+        .Negative => {
+            let value = d.neg(data)?
+            if value == std.u64.MAX { fail overflow }
+            Integer { negative: true, magnitude: value + 1 }
+        },
+        .Tag => {
+            let tag = d.tag(data)?
+            let negative = tag == cbor.TAG_NEGATIVE_BIGNUM
+            if !negative && tag != cbor.TAG_UNSIGNED_BIGNUM { fail wire.invalid(at) }
+            let value: u64 = 0
+            for byte in d.bytes_slice(data)? {
+                if value > std.u64.MAX >> 8 { fail overflow }
+                value = (value << 8) | byte.to_u64()
+            }
+            if negative {
+                if value == std.u64.MAX { fail overflow }
+                value += 1
+            }
+            Integer { negative, magnitude: value }
+        },
+        _ => Integer { negative: false, magnitude: d.u64(data)? },
+    }
+}
+
+// Opens an array of `fields` items. True means that a break closes it.
+priv fn open_record(mut d: cbor.Decoder, data: [u8], fields: u64) -> bool fails { cbor.Error } {
+    let at = d.at()
+    let len = d.array(data)?
+    if len is .Some(n) && n != fields { fail wire.invalid(at) }
+    len is .None
+}
+
+priv fn close_record(mut d: cbor.Decoder, data: [u8], open: bool) fails { cbor.Error } {
+    if open { d.break_code(data)? }
+}
+
+priv fn read_set_tag(mut d: cbor.Decoder, data: [u8]) fails { cbor.Error } {
+    if d.peek_kind(data)? is .Tag {
+        let at = d.at()
+        if d.tag(data)? != SET_TAG { fail wire.invalid(at) }
+    }
+}
+
+// Whether a collection of `len` items, or an indefinite one, ends after `count` items.
+priv fn at_end(
+    d: cbor.Decoder, data: [u8], len: Option<u64>, count: u64,
+) -> bool fails { cbor.Error } {
+    match len {
+        .Some(n) => count == n,
+        .None => d.peek_kind(data)? is .Break,
+    }
+}

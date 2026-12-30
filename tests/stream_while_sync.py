@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A large point-bound UTxO answer held by a slow reader while the relay commits further blocks.
 
-    python3 tests/stream_while_sync.py MARROW [--mode run|serve] [--funds N] [--keep DIR]
+    python3 tests/stream_while_sync.py MARROW [--mode run|serve] [--funds N] [--api] [--keep DIR]
 
 MARROW is a binary or a release prefix with bin/marrow. The run is a private Conway network in the
 namespaces and tmpfs of tools/cluster, with the stock cardano-node and CLI of that lab: one block
@@ -19,12 +19,17 @@ in the part that Marrow had not produced yet when they were spent. The second cl
 answers at T and P, which differ by exactly what the transactions spent and made. The slow client
 releases P, which frees the last snapshot of the store, then acquires the tip and reads the stock
 answer there.
+With --api, a WebSocket client holds the same point across the three transactions.
+A new HTTP read must see their outputs before the WebSocket client takes the rest.
+Compare both complete JSON results with the respective stock node socket results.
+
 
 The slow reader takes 64 KiB more every 8 s while it waits, so that Marrow's stall rule (30 s with
 no byte taken) does not end it. stdout: one JSON report. Exit status: 0 all checks pass, 1 a check
 fails, 125 the harness fails.
 """
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -94,6 +99,7 @@ class Held:
 
     def __init__(self, client, expected):
         self.client, self.expected, self.at = client, expected, 0
+        self.api = None
         self.take(governance.FIRST)
 
     def take(self, upto):
@@ -101,6 +107,8 @@ class Held:
         self.taken = time.monotonic()
 
     def keep(self):
+        if self.api:
+            self.api.keep()
         if time.monotonic() - self.taken >= KEEP_S:
             self.take(self.at + BITE)
 
@@ -149,6 +157,9 @@ class HeldReply(cluster.Cluster):
                     '--data-dir', self.run / 'relay/db', '--peer-sharing=false', '--storage-mode', 'core',
                     '--topology', topology, '--socket-path', self.socket('relay'),
                     '--port', str(cluster.RELAY_PORT)]
+        if self.args.api:
+            import builtin_api
+            argv.extend(['--ogmios-port', str(builtin_api.OGMIOS_PORT)])
         self.nodes['relay'] = cluster.Node('relay', self.run / 'relay', argv, self.marrow_env)
         self.stock_node('reader', cluster.READER_PORT, [cluster.RELAY_PORT])
 
@@ -224,13 +235,16 @@ class HeldReply(cluster.Cluster):
     def scenario(self):
         txs, spent, made = self.spending()
         self.first_blocks()
-        with self.session('relay') as slow:
+        with self.session('relay') as slow, contextlib.ExitStack() as stack:
             acquire(slow, [8])
             point, number = place(slow)
             with self.session('producer1', point) as stock:
                 expected = governance.read_reply(stock, WHOLE)[0]
             slow.send(n2c.STATE_QUERY, [3, WHOLE])
             self.slow = Held(slow, expected)
+            if self.args.api:
+                import api_stream
+                self.slow.api = api_stream.Slow(stack, point)
             cluster.log(f'the slow reader holds {len(expected)} bytes at block {number}')
 
             blocks = []
@@ -286,6 +300,8 @@ class HeldReply(cluster.Cluster):
             started = time.monotonic()
             governance.compare(slow, expected, self.slow.at)
             self.evidence['held']['rest_s'] = round(time.monotonic() - started, 3)
+            if self.slow.api:
+                self.evidence['ogmios'] = self.slow.api.verify(expected, current, txs[-1].id)
             self.slow = None
             assert place(slow) == (point, number), 'the old point after the reply'
 
@@ -319,6 +335,7 @@ def main(argv):
     parser.add_argument('marrow', type=Path, help='marrow binary or release prefix')
     parser.add_argument('--mode', choices=('run', 'serve'), default='run')
     parser.add_argument('--funds', type=int, default=30_000, help='genesis outputs (30000)')
+    parser.add_argument('--api', action='store_true', help='hold the same state on the built-in Ogmios')
     parser.add_argument('--keep', type=Path, help='copy configurations, logs and the report to DIR '
                         '(never keys or transaction files)')
     args = parser.parse_args(argv)
@@ -330,7 +347,7 @@ def main(argv):
     if args.keep:
         options += ['--keep', str(args.keep)]
     settings = cluster.parse_args(options)
-    settings.mode, settings.funds = args.mode, args.funds
+    settings.mode, settings.funds, settings.api = args.mode, args.funds, args.api
     cluster.Cluster = HeldReply  # inside() keeps the namespaces, the tmpfs and the cleanup
     if cluster.MOUNT_MARK in os.environ:
         return cluster.inside(settings, Path(os.environ.pop(cluster.MOUNT_MARK)))

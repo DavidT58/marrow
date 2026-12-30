@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Kill or stop a real `marrow run` inside a chosen restart-checkpoint write, then check the
-restart.
+"""Interrupt a real `marrow run` or `marrow replay --resume` checkpoint write, then check
+recovery against the stock ledger.
 
     tools/reference/reference.py --network cardano-preprod --chunks 650 --timeout 1800 \\
         --source "$MARROW_CACHE/reference/immutable/cardano-preprod/immutable" -- \\
@@ -14,8 +14,11 @@ of every answer. All cases take about 45 minutes on 8 cores; --case runs a few o
 
 Two seeds come from `marrow replay`, killed right before a checkpoint write: "first" has no
 checkpoint, and "rotate" two multi-chunk checkpoints, so the next write replaces the older
-one. Each case copies a seed, lets `marrow run` sync from the stock node, and interrupts it
-inside one batch of a checkpoint. Then, on the same database:
+one. Each case copies a seed. The `import` cases continue the archive import, kill it inside a
+checkpoint write, then continue again without first opening the database in a relay. No partial
+state may reach stdout. A peerless relay must then serve the stock state and block samples.
+The other cases let `marrow run` sync from the stock node and interrupt a checkpoint write.
+Then, on the same database:
   1. a restart without a peer recovers. Until it is ready it serves nothing and its metrics
      report the replay. Then it holds the last committed block, and it loaded the newest
      published checkpoint that is immutable (or none), as the batches that reached the disk
@@ -74,6 +77,9 @@ CASES = {
     'first-head-torn': ('first', 1, 'head', 'torn', False, 'immutable', True),
     'first-head-power': ('first', 1, 'head', 'unsynced', True, 'immutable', True),
     'first-head-synced': ('first', 1, 'head', 'synced', False, 'immutable', True),
+    'first-import-torn': ('first', 1, 'head', 'torn', False, 'import', False),
+    'rotate-import-power': ('rotate', 1, 'mid', 'unsynced', True, 'import', False),
+    'rotate-import-synced': ('rotate', 1, 'head', 'synced', False, 'import', False),
 }
 
 
@@ -349,6 +355,28 @@ def resume(lab, db, disk, expected, then):
     return after
 
 
+def import_archive(lab, db, disk, target=None):
+    """Resume at the last committed height, with or without another checkpoint interruption."""
+    env = lab.environment(db, lab.shims)
+    if target:
+        env['CKPT_TARGET'] = target
+    command = [lab.binary, 'replay', lab.immutable, '--network', lab.name, '--database-path', db.dir, '--resume']
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    lab.processes.append(process)
+    out, log = process.communicate(timeout=1800)
+    assert process.returncode == (-signal.SIGKILL if target else 0), log[-2000:]
+    saved = disk.checkpoint() or 0
+    assert (f'resumed import at height {disk.height}; local checkpoint {saved}; '
+            f'replayed {disk.height - saved} blocks') in log, log[-2000:]
+    if target:
+        assert not out, 'an interrupted import printed a result'
+    else:
+        result = json.loads(out)
+        assert result['state'] == 'replayed' and result['height'] == len(lab.chain.blocks), result
+        assert result['tip'] == {key: lab.info['tip'][key] for key in ('block', 'slot', 'hash')}, result
+    return process.pid
+
+
 def exercise(lab, seeds, name, keep):
     seed_name, write, chunk, stage, power, then, full = CASES[name]
     db = lab.copy(seeds[seed_name], name)
@@ -356,12 +384,17 @@ def exercise(lab, seeds, name, keep):
     if chunk == 'mid':
         _, chunks = max(before.slots.values())
         chunk = str(chunks // 2)
-    run = Node(lab, db, upstream=True, target=f'{write} {chunk} {stage}')
-    run.exit(0 if stage == 'term' else -signal.SIGKILL, 900)
+    target = f'{write} {chunk} {stage}'
+    if then == 'import':
+        pid = import_archive(lab, db, before, target)
+    else:
+        run = Node(lab, db, upstream=True, target=target)
+        run.exit(0 if stage == 'term' else -signal.SIGKILL, 900)
+        pid = run.process.pid
     assert not db.control.exists(), 'the armed write or sync did not happen'
     if stage == 'term':  # a graceful stop, between the chunks of the write
         assert run.stopped_at() == Disk(db.report).height and not db.socket.exists()
-    batch, fired = settle(db, run.process.pid, power)
+    batch, fired = settle(db, pid, power)
     assert fired == stage and (batch['header'] >= 0 if chunk == 'head' else batch['chunk'] == int(chunk)), batch
     if seed_name == 'rotate':  # the older checkpoint is replaced first
         assert batch['slot'] == sorted(before.slots, key=before.slots.get)[write - 1], (batch, before.slots)
@@ -373,15 +406,23 @@ def exercise(lab, seeds, name, keep):
           f'{f", power loss dropped {lost}" if lost else ""}', flush=True)
     expected = disk.checkpoint()
 
-    run, recovered = restart(lab, db, disk)
-    run.stop(signal.SIGINT, 60)
-    if full:
-        run, checked = restart(lab, db, disk, '--validate-db')
-        same(checked, recovered, f'{name}: full validation and the checkpoint restart')
+    if then == 'import':
+        import_archive(lab, db, disk)
+        after = Disk(db.report)
+        assert not after.open and after.height == len(lab.chain.blocks), (after.open, after.height)
+        assert (after.checkpoint() or 0) > (expected or 0), after.slots
+    else:
+        run, recovered = restart(lab, db, disk)
         run.stop(signal.SIGINT, 60)
-    after = resume(lab, db, disk, expected, then)
+        if full:
+            run, checked = restart(lab, db, disk, '--validate-db')
+            same(checked, recovered, f'{name}: full validation and the checkpoint restart')
+            run.stop(signal.SIGINT, 60)
+        after = resume(lab, db, disk, expected, then)
     run, last = restart(lab, db, after)
-    if then == 'tip':
+    if then == 'import':
+        relay.check_blocks(lab.info, relay.RELAY_PORT)
+    if then in ('tip', 'import'):
         compare_stock(lab, db, f'{name}: restarted from the checkpoint after the crash')
     elif full:
         run.stop(signal.SIGINT, 60)
@@ -425,7 +466,7 @@ def main():
     print(json.dumps(results))
     print(f'{lab.name}: {len(results)} interrupted checkpoint writes recovered in {time.monotonic() - started:.0f} s; '
           f'{sum(r["power"] for r in results)} power-loss, {sum(r["full"] for r in results)} with full validation, '
-          f'{sum(r["then"] == "tip" for r in results)} compared with stock at the tip')
+          f'{sum(r["then"] in ("tip", "import") for r in results)} compared with stock at the tip')
 
 
 if __name__ == '__main__':

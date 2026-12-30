@@ -2,9 +2,12 @@
 """Lab inputs of the API comparison at one chain point, from the chain's own blocks and the stock
 node's ledger state, never from Marrow or Dingo.
 
+    values.py fetch [--cache DIR]               once, with network: the ledger's names
     values.py record --out STATE                 inside tools/reference/reference.py
     values.py build --state STATE --out DIR [--immutable DIR] [--chunks N] [--window BLOCKS]
+                    [--cache DIR]
 
+fetch puts the ledger's cost model parameter names (NAME_PINS) into the cache of contracts.py.
 record writes the stock node's ledger state at the tip of the lab into the new folder STATE:
 point.json, tip.json and protocol-parameters.json (cardano-cli), utxo.cbor (the node's whole UTxO
 set in its own encoding), epoch.json (tools/state/epoch.py dump --detail), shelley-genesis.json and
@@ -27,7 +30,9 @@ found. The new folder DIR gets:
 What the point has no fact for, or what the blocks read cannot determine exactly, is left out;
 nothing is made up. expect.json needs a recent transaction: its block must be within k of the tip.
 Expected answers follow the Ogmios v7.0.0 encoders and Blockfrost openapi v0.1.93 with the db-sync
-definitions that its server queries. The parameter requests need a Babbage or Conway tip. Reward
+definitions that its server queries. The parameter requests need a Babbage or Conway tip. Their
+named cost_models take the ledger's names; without the fetched names they are left out, never
+guessed. sources.json records where backend-ryo 97ed267 would name them otherwise. Reward
 account answers follow the pinned Ogmios: it omits an account without a delegation and gives no
 rewards to one that delegates only to a DRep.
 
@@ -59,6 +64,7 @@ from decimal import Decimal
 sys.dont_write_bytecode = True  # leave the shared worktree unchanged
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(TOOLS / "state"), str(TOOLS / "reference")]
+import contracts  # noqa: E402  its fetch and SHA-256 check serve NAME_PINS
 import epoch  # noqa: E402  it imports tools/state/n2c before workload adds tools/clients
 import n2c  # noqa: E402
 import reference  # noqa: E402
@@ -107,6 +113,24 @@ CONWAY_PARAMETERS = (  # null before Conway
     "committee_max_term_length", "gov_action_lifetime", "gov_action_deposit", "drep_deposit",
     "drep_activity", "pvtpp_security_group", "pvt_p_p_security_group",
     "min_fee_ref_script_cost_per_byte")
+# Blockfrost names the values of cost_models. The ledger's names are the constructors of the
+# ParamName types of plutus-ledger-api in their order, shown as IsParamName shows them.
+NAME_FILE = "plutus-ledger-api/src/PlutusLedgerApi/{}/ParamName.hs"  # of each version
+NAME_PINS = {"sources": {"plutus": {
+    "repository": "IntersectMBO/plutus",
+    "commit": "261766ad1d582bce8c86bad1af7a3b0e5355b21c",  # as fixtures/plutus pins it
+    "files": {NAME_FILE.format(version): digest for version, digest in (
+        ("V1", "df29c06856672fa769cb7b0ef2d4f47c3ea6d33c772e3dc03078545c2de5eb4f"),
+        ("V2", "5512dfd5ade6c39d6f54800937aaa2cf3241b3fe80e5035d170fbf071a9f7fa7"),
+        ("V3", "5421695ba45f597aec4c29150ebcfd35342259f503745975434aed814d2a1092"))}}}}
+# backend-ryo 97ed267 (v7.0.1, src/utils/cost-models-map.ts) has its own copy of these lists: it
+# ends after 332 (PlutusV1, PlutusV2) and 350 (PlutusV3) names, and its PlutusV3 list lacks
+# quotientInteger-memory-arguments-minimum but has remainderInteger-memory-arguments-minimum, so
+# the ledger's positions 139 to 149 get other names. The expected values keep the ledger's names.
+RYO_LENGTHS = {"PlutusV1": 332, "PlutusV2": 332, "PlutusV3": 350}
+RYO_MISSING = "quotientInteger-memory-arguments-minimum"
+RYO_EXTRA, RYO_BEFORE = ("remainderInteger-memory-arguments-minimum",
+                         "remainderInteger-memory-arguments-slope")
 # Draft load; the parent may change it before it freezes a copy of a draft again.
 LOAD = {"transport": "http", "persistent": True, "concurrency": 4, "timeout_ms": 30000,
         "rounds": 4}
@@ -593,6 +617,52 @@ def amounts(coin, column):
         for policy, name, quantity in assets(column)]
 
 
+# Cost model names
+
+def param_names(source):
+    """The names of the constructors of a plutus ParamName module, in their order, as IsParamName
+    shows them: the first letter lower case and - for '."""
+    code = re.sub(r"\{-.*?-\}|--[^\n]*", "", source, flags=re.S)
+    body = code.partition("data ParamName")[2].partition("deriving")[0]
+    return [name[0].lower() + name[1:].replace("'", "-")
+            for name in re.findall(r"[=|]\s*([A-Z][\w']*)", body)]
+
+
+def ledger_names(cache):
+    """{language: parameter names} of the fetched NAME_PINS files, or {} without them."""
+    folder = contracts.source_folder(cache, NAME_PINS, "plutus")
+    files = NAME_PINS["sources"]["plutus"]["files"]
+    if not all((folder / file).is_file() for file in files):
+        return {}
+    return {"Plutus" + file.split("/")[-2]:
+            param_names(contracts.pinned(cache, NAME_PINS, "plutus", file).decode())
+            for file in files}
+
+
+def named_models(models, names):
+    """cost_models of the raw lists: each value under the name at its position. As the ledger's
+    tagWithParamNames and backend-ryo do, a model ends with the shorter of the two."""
+    return {language: dict(zip(names[language], costs)) for language, costs in models.items()}
+
+
+def ryo_differences(models, names):
+    """{language: {"expected": entries, "backend_ryo": entries}}: the entries of the raw lists
+    that backend-ryo 97ed267 would name otherwise than the ledger."""
+    third = [name for name in names["PlutusV3"] if name != RYO_MISSING]
+    third.insert(third.index(RYO_BEFORE), RYO_EXTRA)
+    copies = {language: found[:RYO_LENGTHS[language]]
+              for language, found in (names | {"PlutusV3": third}).items()}
+    served, differences = named_models(models, copies), {}
+    for language, model in named_models(models, names).items():
+        other = served[language]
+        changed = [name for name in model | other if model.get(name) != other.get(name)]
+        if changed:
+            differences[language] = {
+                "expected": {name: model[name] for name in changed if name in model},
+                "backend_ryo": {name: other[name] for name in changed if name in other}}
+    return differences
+
+
 # The point and its facts
 
 @dataclass
@@ -923,7 +993,7 @@ class Facts:
             "max_val_size": str(cli["maxValueSize"]),
             "collateral_percent": cli["collateralPercentage"],
             "max_collateral_inputs": cli["maxCollateralInputs"], "coins_per_utxo_size": cost,
-            "coins_per_utxo_word": cost}
+            "coins_per_utxo_word": cost, "cost_models_raw": cli["costModels"]}
         if self.era != "Conway":
             return found | dict.fromkeys(CONWAY_PARAMETERS)
         pool, drep = cli["poolVotingThresholds"], cli["dRepVotingThresholds"]
@@ -932,8 +1002,7 @@ class Facts:
         found |= {column: str(cli[name]) for name, column in CONWAY_STRINGS}
         return found | {
             "pvt_p_p_security_group": found["pvtpp_security_group"],
-            "min_fee_ref_script_cost_per_byte": double(cli["minFeeRefScriptCostPerByte"]),
-            "cost_models_raw": cli["costModels"]}
+            "min_fee_ref_script_cost_per_byte": double(cli["minFeeRefScriptCostPerByte"])}
 
     def bf_epoch(self):
         """EpochContent of the tip's epoch, or None where the window does not hold all of it."""
@@ -1115,7 +1184,7 @@ def mixed_accounts(accounts):
     return [name for turn in turns for name in turn if name][:PAGE]
 
 
-def blockfrost_draft(facts, leave):
+def blockfrost_draft(facts, leave, names, notes):
     draft, tip, window = Draft("blockfrost"), facts.tip, facts.window
 
     def get(path):
@@ -1176,10 +1245,20 @@ def blockfrost_draft(facts, leave):
     draft.add("common", "tx-unknown", "no transaction has this hash", get(f"/txs/{'0' * 64}"))
     draft.add("common", "genesis", "shelley-genesis.json", get("/genesis"), facts.bf_genesis())
     if facts.era in PARAMETER_ERAS:
-        # Named cost models need a parameter name table. Babbage ignores the raw lists too.
-        ignored = ["/cost_models"] + ([] if facts.era == "Conway" else ["/cost_models_raw"])
+        parameters = facts.bf_parameters()
+        models, ignored = parameters["cost_models_raw"], []
+        if names.keys() >= models.keys():
+            parameters["cost_models"] = named_models(models, names)
+            ledger = NAME_PINS["sources"]["plutus"]
+            notes["cost_models"] = {
+                "names": f"plutus-ledger-api ParamName, {ledger['repository']} {ledger['commit']}",
+                "backend_ryo_97ed267": ryo_differences(models, names)}
+        else:
+            ignored = ["/cost_models"]
+            leave("blockfrost cost_models", "no ledger names of "
+                  f"{', '.join(sorted(models.keys() - names.keys()))} (values.py fetch)")
         draft.add("common", "parameters", "protocol-parameters.json and the epoch nonce",
-                  get("/epochs/latest/parameters"), facts.bf_parameters(), ignore=ignored)
+                  get("/epochs/latest/parameters"), parameters, ignore=ignored)
     else:
         leave("blockfrost parameters", "the translation covers Babbage and Conway")
     if facts.labelled:
@@ -1274,6 +1353,7 @@ def write(path, content):
 
 def build(args):
     state = load_state(args.state)
+    names = ledger_names(contracts.cache_root(args.cache))
     immutable = args.immutable or os.environ.get("REFERENCE_IMMUTABLE")
     if not immutable:
         raise Bad("give --immutable, or run inside tools/reference/reference.py")
@@ -1330,7 +1410,8 @@ def build(args):
     source = (f"tools/apilab/values.py: {state.point['network']} blocks of {chunks} chunks to slot "
               f"{slot} {point['id']}, and the ledger state of cardano-node {state.point['node']} "
               "there (sources.json); never Marrow or Dingo")
-    drafts = [ogmios_draft(facts, leave), blockfrost_draft(facts, leave)]
+    notes = {}  # further entries of sources.json
+    drafts = [ogmios_draft(facts, leave), blockfrost_draft(facts, leave, names, notes)]
     for draft in drafts:
         draft.write(args.out, state.point["network"], point, source)
     oldest = window[-1]
@@ -1338,7 +1419,7 @@ def build(args):
         "schema": SCHEMA, "network": state.point["network"], "point": point, "chunks": chunks,
         "blocks_read": len(window), "oldest_block": {"slot": oldest.slot, "number": oldest.number},
         "chosen": {"tx": facts.tx.id, "output": facts.output, "block": facts.block.number},
-        "state_sha256": state.sha256, **{draft.api: draft.sources for draft in drafts},
+        "state_sha256": state.sha256, **{draft.api: draft.sources for draft in drafts}, **notes,
         "left_out": left_out})
     print(f"point slot {slot} {point['id']} block {point['height']}; {len(window)} blocks read; "
           f"transaction {facts.tx.id} of block {facts.block.number}")
@@ -1372,6 +1453,11 @@ def genesis_file(config, key):
     if not found:
         raise Bad(f"no {key} in {config}")
     return config.parent / found[1]
+
+
+def fetch(args):
+    contracts.fetch(contracts.cache_root(args.cache), NAME_PINS)
+    return 0
 
 
 def record(args):
@@ -1412,6 +1498,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(required=True, metavar="COMMAND")
+    fetcher = commands.add_parser("fetch", help="get the ledger's cost model names, with network")
+    fetcher.set_defaults(run=fetch)
     command = commands.add_parser("record", help="record the stock ledger state of the lab")
     command.add_argument("--out", type=Path, required=True, help="the new state folder")
     command.add_argument("--timeout", type=float, default=600, help="seconds per query")
@@ -1424,11 +1512,13 @@ def main(argv=None):
     command.add_argument("--window", type=int, default=WINDOW,
                          help=f"blocks to read back from the tip (default: {WINDOW})")
     command.set_defaults(run=build)
+    for named in (fetcher, command):
+        named.add_argument("--cache", help="cache of contracts.py (default: $MARROW_CACHE/apilab)")
     args = parser.parse_args(argv)
     try:
         return args.run(args)
-    except (Bad, reference.Failure, workload.Refused, OSError, ValueError, KeyError,
-            subprocess.SubprocessError) as error:
+    except (Bad, contracts.Failure, reference.Failure, workload.Refused, OSError, ValueError,
+            KeyError, subprocess.SubprocessError) as error:
         print(f"values: {type(error).__name__}: {error}", file=sys.stderr)
         return 2
 

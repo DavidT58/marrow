@@ -332,8 +332,17 @@ else:
 
 def build(state, immutable, out, *args):
     return subprocess.run([sys.executable, HERE / "values.py", "build", "--state", state,
-                           "--immutable", immutable, "--out", out, *args],
+                           "--immutable", immutable, "--out", out,
+                           "--cache", out.parent / "no-names", *args],
                           capture_output=True, text=True, timeout=120)
+
+
+def param_module(names):
+    """A plutus ParamName module of these names, written as the ledger writes them."""
+    constructors = [name[0].upper() + name[1:].replace("-", "'") for name in names]
+    return ("{- | The names, in the ledger's order. -}\ndata ParamName\n  = "
+            + "\n  | -- Plomin\n    ".join(constructors)
+            + "\n  deriving stock (Eq, Ord, Enum, Bounded, Generic)\n").encode()
 
 
 def read(path):
@@ -501,6 +510,8 @@ class Files(Built):
         parameters = self.expected("blockfrost", "parameters")
         self.assertEqual((parameters["a0"], parameters["price_step"], parameters["key_deposit"],
                           parameters["pvt_committee_normal"]), (0.3, 7.21e-05, "2000000", None))
+        self.assertEqual(parameters["cost_models_raw"],
+                         json.loads(PARAMETERS.read_bytes())["costModels"])
 
     def test_a_bounded_window_leaves_out_what_it_cannot_determine(self):
         out = self.folder / "narrow"
@@ -594,8 +605,52 @@ class ConwayFiles(Built):
         self.assertEqual({key: served[key] for key in expected}, expected)
         self.assertEqual([key for key in values.CONWAY_PARAMETERS if served[key] is None], [])
         self.assertEqual(sorted(served["cost_models_raw"]), ["PlutusV1", "PlutusV3"])
+        # Without the fetched ledger names the named models are left out, not guessed.
         self.assertEqual(self.drafts["blockfrost"]["requests"]["parameters"]["ignore"],
                          ["/cost_models"])
+        self.assertNotIn("cost_models", served)
+        self.assertIn("blockfrost cost_models", [entry["item"] for entry in
+                                                 read(self.out / "sources.json")["left_out"]])
+
+    def test_named_cost_models_take_the_ledgers_names_and_record_backend_ryo(self):
+        # 14 names before the ones that backend-ryo lists otherwise, so that the V3 values there
+        # differ from each other. V1 has more names than the model has values.
+        third = [f"v3-{i}" for i in range(14)] + [
+            "quotientInteger-memory-arguments-minimum", "quotientInteger-memory-arguments-slope",
+            "remainderInteger-memory-arguments-intercept",
+            "remainderInteger-memory-arguments-slope"]
+        lists = {"V1": [f"v1-{i}" for i in range(167)], "V2": ["v2-0"], "V3": third}
+        modules = {values.NAME_FILE.format(v): param_module(n) for v, n in lists.items()}
+        pins = {"sources": {"plutus": {
+            "repository": "r", "commit": "0" * 40,
+            "files": {file: contracts.sha256(module) for file, module in modules.items()}}}}
+        cache, out = self.folder / "names", self.folder / "named"
+        with mock.patch.object(values, "NAME_PINS", pins), \
+                mock.patch.object(contracts, "download",
+                                  lambda url: modules[url.partition("0" * 40 + "/")[2]]), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(values.main(["fetch", "--cache", str(cache)]), 0)
+            self.assertEqual(values.main([
+                "build", "--state", str(self.lab.state), "--immutable", str(self.lab.immutable),
+                "--out", str(out), "--cache", str(cache)]), 0)
+        request = read(out / "blockfrost.draft.json")["requests"]["parameters"]
+        self.assertNotIn("ignore", request)
+        served = request["expect"]["value"]
+        raw = served["cost_models_raw"]
+        self.assertEqual(raw, conway_parameters()["costModels"])
+        costs = raw["PlutusV3"]
+        self.assertEqual(served["cost_models"], {
+            "PlutusV1": {f"v1-{i}": cost for i, cost in enumerate(raw["PlutusV1"])},
+            "PlutusV3": dict(zip(third, costs[:18]))})  # the V3 values past the names have none
+        self.assertEqual(read(out / "sources.json")["cost_models"]["backend_ryo_97ed267"], {
+            "PlutusV3": {
+                "expected": {"quotientInteger-memory-arguments-minimum": costs[14],
+                             "quotientInteger-memory-arguments-slope": costs[15],
+                             "remainderInteger-memory-arguments-intercept": costs[16]},
+                "backend_ryo": {"quotientInteger-memory-arguments-slope": costs[14],
+                                "remainderInteger-memory-arguments-intercept": costs[15],
+                                "remainderInteger-memory-arguments-minimum": costs[16]}}})
 
     def test_reward_accounts_follow_the_pinned_ogmios(self):
         lab = self.lab

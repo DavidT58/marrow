@@ -1,0 +1,455 @@
+// Refusals of votes and proposals on the ledger states of the devnet captures, with unsigned
+// transactions that only native scripts witness. No stock node answered these: the expected bytes
+// follow the `GOV` rule and the codecs of the cardano-ledger releases of cardano-node 10.1.4, 10.5.3
+// and 11.2.4.
+namespace rejecttx
+
+// Script hashes: `[1, []]` (the funder and the registered account of the setup), then `all` of 2,
+// 3, 6, 7 and 8 of it: the DRep and the committee member of the setup, a hot key, a new account and
+// a hot key that nobody authorizes.
+priv const GOV_ALWAYS: str = "d441227553a0f1a965fee7d60a0f724b368dd1bddbc208730fccebcf"
+priv const GOV_DREP: str = "d2e1c1f9cec9e72a9140512f9a91ce629290e2266c4b7654538ad724"
+priv const GOV_MEMBER: str = "46784afee9d1bb594a1872f8fc98cb643dd006532b64caf9d24fa7c2"
+priv const GOV_HOT: str = "4c1e218d5bcf6498dc441311e449771a8563ca73b5e3984d52118af6"
+priv const GOV_NEW: str = "930f84e166eac4305cf0f862fe3960899bad55ed4039521501110b1b"
+priv const GOV_STRANGER: str = "f9ab0c4a61e1e7f36f74cdb568f4af0cc83b94f784eb37d81b66ebaa"
+
+// `["https://example.com/a", zero hash]`.
+priv const GOV_ANCHOR: str = "827568747470733a2f2f6578616d706c652e636f6d2f6158200000000000000000000000000000000000000000000000000000000000000000"
+
+priv const GOV_UNKNOWN: str = "825820777777777777777777777777777777777777777777777777777777777777777701"
+
+priv fn gov_hex(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(s)? }
+
+priv fn gov_hash(s: str) -> [u8; 28] fails { std.Malformed } {
+    let bytes = gov_hex(s)?
+    let out: [u8; 28] = [0; 28]
+    for i in 0..28u64 { out[i] = bytes[i] }
+    out
+}
+
+// The native script `[1, []]` (`count` 0), or `[1, [..]]` of `count` times `[1, []]`.
+priv fn gov_native(count: u64, mut e: cbor.Encoder) {
+    e.array(2)
+    e.u64(1)
+    e.array(count)
+    for _ in 0..count { e.raw([0x82, 0x01, 0x80]) }
+}
+
+priv fn gov_action_id(tx: [u8; 32], index: u16) -> str { "825820${std.enc.hex_32(tx)}0$index" }
+
+// A proposal `[deposit, account, action, anchor]` as hex.
+priv fn gov_proposal(deposit: str, account: str, action: str) -> str { "84${deposit}581d$account$action$GOV_ANCHOR" }
+
+priv struct GovOffer {
+    certificates: Vec<str> = []
+    // Each voter with its votes, as entries of the voting procedures map.
+    votes: Vec<str> = []
+    proposals: Vec<str> = []
+    // The native scripts that witness: the numbers of [[gov_native]].
+    scripts: Vec<u64>
+    // What the certificates lock and give back.
+    locked: u64 = 0
+    refunded: u64 = 0
+}
+
+// The transaction of `offer`, which spends the output `input` of the funder back to it.
+priv fn gov_offered(s: ledger.State, input: [u8; 32], offer: GovOffer) -> Vec<u8> fails { std.Malformed, Error } {
+    let found = resolve(s, [transaction.Input { id: input, index: 0 }])?
+    let fee: u64 = 10_000_000
+    let deposits = s.gov.params().action_deposit * offer.proposals.len() + offer.locked
+    let change = found[0].output.value.coin + offer.refunded - fee - deposits
+    let body = cbor.Encoder.new()
+    let fields: u64 = 3
+    for given in [offer.certificates.len(), offer.votes.len(), offer.proposals.len()] { if given != 0 { fields += 1 } }
+    body.map(fields)
+    body.u64(0)
+    body.tag(258)
+    body.array(1)
+    body.array(2)
+    body.bytes(input)
+    body.u64(0)
+    body.u64(1)
+    body.array(1)
+    body.array(2)
+    let address: Vec<u8> = [0x70]
+    address.push_bytes(gov_hex(GOV_ALWAYS)?.view_of())
+    body.bytes(address.view_of())
+    body.u64(change)
+    body.u64(2)
+    body.u64(fee)
+    if !offer.certificates.is_empty() {
+        body.u64(4)
+        body.tag(258)
+        body.array(offer.certificates.len())
+        for item in offer.certificates { body.raw(gov_hex(item)?.view_of()) }
+    }
+    if !offer.votes.is_empty() {
+        body.u64(19)
+        body.map(offer.votes.len())
+        for item in offer.votes { body.raw(gov_hex(item)?.view_of()) }
+    }
+    if !offer.proposals.is_empty() {
+        body.u64(20)
+        body.tag(258)
+        body.array(offer.proposals.len())
+        for item in offer.proposals { body.raw(gov_hex(item)?.view_of()) }
+    }
+    let e = cbor.Encoder.new()
+    e.array(4)
+    e.raw(body.view_of())
+    e.map(1)
+    e.u64(1)
+    e.array(offer.scripts.len())
+    for count in offer.scripts { gov_native(count, mut e) }
+    e.bool(true)
+    e.null()
+    e.finish()
+}
+
+priv struct GovChain {
+    seen: Capture
+    // The last change of the funder.
+    change: [u8; 32]
+}
+
+// The devnet of `folder` with its setup staged.
+priv fn governed(folder: str) -> (ledger.State, GovChain)
+    needs { std.sys.Fs, headers.Native, plutus.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, ledger.Predicate, cbor.Error, headers.NativeFault }
+{
+    let s = devnet(folder)?
+    let seen = capture("fixtures/rejecttx/$folder/cases.json")?
+    let kind = s.begin_pending(seen.slot)?
+    let change: [u8; 32] = [0; 32]
+    for pieces in seen.setup {
+        let raw = unpack(pieces)?
+        change = s.stage(txenvelope.parse(kind, .Required, raw.view_of())?, .Check)?.id
+    }
+    (move s, GovChain { seen: move seen, change })
+}
+
+// Stages the transaction of `offer` and returns its identifier.
+priv fn gov_accepted(mut s: ledger.State, mut chain: GovChain, offer: GovOffer) -> [u8; 32]
+    needs { headers.Native, plutus.Native }
+    fails { std.Malformed, Error, ledger.Error, ledger.Predicate, cbor.Error, headers.NativeFault }
+{
+    let raw = gov_offered(s, chain.change, offer)?
+    let id = s.stage(txenvelope.parse(blocks.CONWAY, .Required, raw.view_of())?, .Check)?.id
+    chain.change = id
+    id
+}
+
+// The `error` of the refusal of `offer` for a client of `release`, as hex.
+priv fn gov_reason(mut s: ledger.State, chain: GovChain, release: rejection.Release, offer: GovOffer) -> str
+    needs { headers.Native, plutus.Native }
+    fails { std.Malformed, ledger.Error, cbor.Error, Error, headers.NativeFault }
+{
+    let raw = gov_offered(s, chain.change, offer)?
+    let tx = txenvelope.parse(blocks.CONWAY, .Required, raw.view_of())?
+    let predicate: Option<ledger.Predicate> = try {
+        let _ = s.stage(tx, .Check)?
+        .None
+    } catch {
+        ledger.Error.Refused { rule, detail } => fail ledger.Error.Refused { rule, detail },
+        ledger.Error.Unsupported { feature } => fail ledger.Error.Unsupported { feature },
+        ledger.Error.Internal { reason } => fail ledger.Error.Internal { reason },
+        ledger.Error.Configuration { reason } => fail ledger.Error.Configuration { reason },
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        e => .Some(e),
+    }
+    let .Some(refused) = predicate else { return "accepted" }
+    let dialect = rejection.Dialect { release, era: .Conway, protocol: s.protocol.current.protocol_version.major }
+    std.enc.hex_str(encode(dialect, s, tx, chain.seen.slot, refused)?)
+}
+
+// A vote `[vote, null]` on the action with this hex.
+priv fn gov_ballot(action: str, vote: u64) -> str { "${action}820${vote}f6" }
+
+priv fn gov_no_confidence(account: str, previous: str) -> str { gov_proposal("1a3b9aca00", account, "8203$previous") }
+
+// The cold credential of the member authorizes the hot one, the DRep deregisters and a new account
+// registers, before proposals and votes that depend on each.
+priv fn gov_certified(named: [u8; 32]) -> GovOffer {
+    let pending = gov_action_id(named, 0)
+    let new_account = "f0$GOV_NEW"
+    GovOffer {
+        certificates: [
+            "82008201581c$GOV_NEW",
+            "830e8201581c${GOV_MEMBER}8201581c$GOV_HOT",
+            "83118201581c${GOV_DREP}1a001e8480",
+        ],
+        votes: [
+            "8201581c${GOV_HOT}a2${gov_ballot(pending, 1)}${gov_ballot(GOV_UNKNOWN, 2)}",
+            "8201581c${GOV_STRANGER}a1${gov_ballot(pending, 0)}",
+            "8203581c${GOV_DREP}a2${gov_ballot(pending, 1)}${gov_ballot(GOV_UNKNOWN, 0)}",
+        ],
+        proposals: [
+            // A fork that skips a version, a wrong deposit and an unknown return account.
+            gov_proposal("1a3b9aca01", "e055555555555555555555555555555555555555555555555555555555", "8301f6820c00"),
+            gov_no_confidence(new_account, GOV_UNKNOWN),
+            // A withdrawal of nothing to an unknown account and to one of the other network.
+            gov_proposal("1a3b9aca00", "f1$GOV_ALWAYS", "8302a2581de05555555555555555555555555555555555555555555555555555555500581df1${GOV_ALWAYS}00f6"),
+        ],
+        scripts: [0, 2, 3, 6, 8],
+        locked: 2_000_000,
+        refunded: 2_000_000,
+    }
+}
+
+// The items of the `GOV` failures of [[certified]], as hex.
+priv struct CertifiedItems {
+    fork: str
+    account: str
+    deposit: str
+    previous: str
+    withdrawals: str
+    network: str
+    other: str
+    zero: str
+    voters: str
+    mempool: str
+}
+
+priv fn gov_certified_items() -> CertifiedItems {
+    let key = "581de055555555555555555555555555555555555555555555555555555555"
+    let mainnet = "581df1$GOV_ALWAYS"
+    CertifiedItems {
+        fork: "8203840a80820c00820a00",
+        account: "82038210$key",
+        deposit: "820383041a3b9aca011a3b9aca00",
+        previous: "82038208841a3b9aca00581df0${GOV_NEW}8203$GOV_UNKNOWN$GOV_ANCHOR",
+        withdrawals: "8203821181$key",
+        network: "82038302${mainnet}00",
+        other: "82038303d9010281${mainnet}00",
+        zero: "8203820f8302a2${key}00${mainnet}00f6",
+        voters: "8203820e828201581c${GOV_STRANGER}8203581c$GOV_DREP",
+        mempool: "820778e8556e656c656374656420636f6d6d6974746565206d656d6265727320617265206e6f7420616c6c6f77656420746f206361737420766f7465733a205b536372697074486173684f626a2028536372697074486173682022346331653231386435626366363439386463343431333131653434393737316138353633636137336235653339383464353231313861663622292c536372697074486173684f626a2028536372697074486173682022663961623063346136316531653766333666373463646235363866346166306363383362393466373834656233376438316236366562616122295d",
+    }
+}
+
+test "Conway states every GOV failure after the certificates, newest first from node 10.5 on" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        for (folder, release) in [("devnet-10.5.3-pv10", rejection.Release.Node10_5), ("devnet-10.1.4-pv10", .Node10_1)] {
+            let (s, chain) = governed(folder)?
+            let named = gov_accepted(mut s, mut chain, GovOffer {
+                proposals: [gov_no_confidence("f0$GOV_ALWAYS", "f6")], scripts: [0],
+            })?
+            let got = gov_reason(mut s, chain, release, gov_certified(named))?
+            let item = gov_certified_items()
+            let pending = gov_action_id(named, 0)
+            let hot = "8201581c$GOV_HOT"
+            let stranger = "8201581c$GOV_STRANGER"
+            if release == .Node10_5 {
+                let actions = "8203820081$GOV_UNKNOWN"
+                let voted = "820382058182$hot$pending"
+                assert got == "8c$voted$actions${item.voters}${item.zero}${item.other}${item.network}${item.withdrawals}${item.previous}${item.deposit}${item.account}${item.fork}${item.mempool}"
+            } else {
+                // Node 10.1 also checks the votes of unknown voters.
+                let actions = "8203820082$GOV_UNKNOWN$GOV_UNKNOWN"
+                let voted = "820382058282$hot${pending}82$stranger$pending"
+                assert got == "8c${item.fork}${item.account}${item.deposit}${item.previous}${item.withdrawals}${item.network}${item.other}${item.zero}${item.voters}$actions$voted${item.mempool}"
+            }
+            s.clear_pending()?
+        }
+    }
+}
+
+test "node 11 states the GOV failures of its own devnets, unelected voters in GOV from protocol 11" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        for folder in ["devnet-11.2.4-pv10", "devnet-11.2.4-pv11"] {
+            let (s, chain) = governed(folder)?
+            let named = gov_accepted(mut s, mut chain, GovOffer {
+                proposals: [gov_proposal("1b000000174876e800", "f0$GOV_ALWAYS", "8203f6")], scripts: [0],
+            })?
+            let pending = gov_action_id(named, 0)
+            // These devnets have other committee members, a constitution script and other deposits.
+            let got = gov_reason(mut s, chain, .Node11_2, GovOffer {
+                certificates: ["83118201581c${GOV_DREP}1a1dcd6500"],
+                votes: [
+                    "8201581c${GOV_HOT}a1${gov_ballot(pending, 1)}",
+                    "8203581c${GOV_DREP}a2${gov_ballot(pending, 1)}${gov_ballot(GOV_UNKNOWN, 0)}",
+                ],
+                proposals: [
+                    gov_proposal("1b000000174876e800", "f0$GOV_ALWAYS", "8400f6a1181f00f6"),
+                    gov_proposal("1b000000174876e800", "f0$GOV_NEW", "8203$GOV_UNKNOWN"),
+                    gov_proposal("1b000000174876e800", "f0$GOV_ALWAYS", "8302a1581df0${GOV_ALWAYS}05f6"),
+                ],
+                scripts: [0, 2, 6],
+                refunded: 500_000_000,
+            })?
+            let malformed = "820382018400f6a1181f00f6"
+            let guardrails = "8203830b8081581cfa24fb305126805cf2164c161d852a0e7330cf988f1fe558cf7d4a64"
+            let account = "82038210581df0$GOV_NEW"
+            let previous = "82038208841b000000174876e800581df0${GOV_NEW}8203$GOV_UNKNOWN$GOV_ANCHOR"
+            let voters = "8203820e828201581c${GOV_HOT}8203581c$GOV_DREP"
+            let rule = "$voters$guardrails$previous$account$guardrails$malformed"
+            if s.protocol.current.protocol_version.major == 10 {
+                let mempool = "82077892556e656c656374656420636f6d6d6974746565206d656d6265727320617265206e6f7420616c6c6f77656420746f206361737420766f7465733a205b536372697074486173684f626a2028536372697074486173682022346331653231386435626366363439386463343431333131653434393737316138353633636137336235653339383464353231313861663622295d"
+                assert got == "87$rule$mempool"
+            } else {
+                assert got == "87${rule}82038212818201581c$GOV_HOT"
+            }
+            s.clear_pending()?
+        }
+    }
+}
+
+test "the bootstrap phase refuses actions and votes, and only node 11 asks then for a positive withdrawal" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let (s, chain) = governed("devnet-10.5.3-pv10")?
+        let named = gov_accepted(mut s, mut chain, GovOffer { proposals: [gov_no_confidence("f0$GOV_ALWAYS", "f6")], scripts: [0] })?
+        s.protocol.current.protocol_version = updates.Version { major: 9, minor: 0 }
+        let withdrawal = "8302a1581df0${GOV_ALWAYS}00f6"
+        let offer = GovOffer {
+            votes: ["8203581c${GOV_DREP}a1${gov_ballot(gov_action_id(named, 0), 1)}"],
+            proposals: [gov_proposal("1a3b9aca00", "f0$GOV_ALWAYS", withdrawal)],
+            scripts: [0, 2],
+        }
+        let proposed = "8203820c841a3b9aca00581df0${GOV_ALWAYS}$withdrawal$GOV_ANCHOR"
+        let voted = "8203820d81828203581c$GOV_DREP${gov_action_id(named, 0)}"
+        let zero = "8203820f$withdrawal"
+        for release in [rejection.Release.Node10_1, .Node10_4, .Node10_5, .Node11_2] {
+            let got = gov_reason(mut s, chain, release, offer)?
+            let want = match release {
+                .Node10_1 => "82$proposed$voted",
+                .Node10_4 | .Node10_5 => "82$voted$proposed",
+                .Node11_2 => "83$voted$zero$proposed",
+            }
+            assert got == want
+        }
+        s.clear_pending()?
+    }
+}
+
+test "before protocol 11 a committee authorization and vote in one transaction pass only in a block" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let (s, chain) = governed("devnet-10.5.3-pv10")?
+        let named = gov_accepted(mut s, mut chain, GovOffer {
+            proposals: [gov_proposal("1a3b9aca00", "f0$GOV_ALWAYS", "8106")], scripts: [0],
+        })?
+        let raw = gov_offered(s, chain.change, GovOffer {
+            certificates: ["830e8201581c${GOV_MEMBER}8201581c$GOV_HOT"],
+            votes: ["8201581c${GOV_HOT}a1${gov_ballot(gov_action_id(named, 0), 1)}"],
+            scripts: [0, 3, 6],
+        })?
+        let tx = txenvelope.parse(blocks.CONWAY, .Required, raw.view_of())?
+        let hot: address.Credential = .Script { hash: gov_hash(GOV_HOT)? }
+        for policy in [ledger.Policy.Check, .Peer] {
+            let refused = try {
+                let _ = s.stage(tx, policy)?
+                false
+            } catch {
+                ledger.Predicate.Governance(.UnelectedCommitteeVoter { hot: voter }) => voter == hot,
+                _ => ?,
+            }
+            assert refused
+            assert !s.voters.hot_authorized(hot)
+        }
+        let _ = s.stage(tx, .Block)?
+        assert s.voters.hot_authorized(hot)
+        s.unstage()?
+        assert !s.voters.hot_authorized(hot)
+        s.clear_pending()?
+    }
+}
+
+test "a pending fork can advance the major version again on node 10 but not node 11" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let (s, chain) = governed("devnet-10.5.3-pv10")?
+        let first = gov_accepted(mut s, mut chain, GovOffer {
+            proposals: [gov_proposal("1a3b9aca00", "f0$GOV_ALWAYS", "8301f6820b00")], scripts: [0],
+        })?
+        // Version 12 follows the pending 11, but skips past the version after the current 10.
+        let skip = gov_proposal("1a3b9aca00", "f0$GOV_ALWAYS", "8301${gov_action_id(first, 0)}820c00")
+        let refused = "8203840a81${gov_action_id(first, 0)}820c00820a00"
+        // With another failure, a release before node 11 states only that.
+        let offer = GovOffer {
+            votes: ["8203581c${GOV_DREP}a1${gov_ballot(GOV_UNKNOWN, 0)}"], proposals: [skip.clone()], scripts: [0, 2],
+        }
+        let unknown = "8203820081$GOV_UNKNOWN"
+        assert gov_reason(mut s, chain, .Node10_5, offer)? == "81$unknown"
+        assert gov_reason(mut s, chain, .Node11_2, offer)? == "82$unknown$refused"
+        let _ = gov_accepted(mut s, mut chain, GovOffer { proposals: [skip], scripts: [0] })?
+        assert s.gov.proposals().len() == 2
+        s.clear_pending()?
+    }
+}
+
+test "GOV states a committee update and pool votes also when another rule refuses the transaction" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        // The pool of the devnet's genesis and one that no certificate registers: neither has a key here.
+        let pool = "581c285610fb308a2060ed023ed0c449cf715eee4408c5953ab3e8bbba2d"
+        let other = "581cd6e7554bf8e691f201d0bcaaea386908b8530621ce6bc1cd1886c8af"
+        for (folder, release) in [("devnet-10.5.3-pv10", rejection.Release.Node10_5), ("devnet-10.1.4-pv10", .Node10_1)] {
+            let (s, chain) = governed(folder)?
+            // It removes the member that it adds, with a term that ended in epoch 0.
+            let update = "8504f6d90102818201581c${GOV_MEMBER}a28201581c${GOV_MEMBER}008200581c666666666666666666666666666666666666666666666666666666661864d81e820102"
+            let got = gov_reason(mut s, chain, release, GovOffer {
+                votes: ["8204${pool}a1${gov_ballot(GOV_UNKNOWN, 1)}", "8204${other}a1${gov_ballot(GOV_UNKNOWN, 0)}"],
+                proposals: [gov_proposal("1a3b9aca00", "f0$GOV_ALWAYS", update)],
+                scripts: [0],
+            })?
+            let conflicting = "82038206d90102818201581c$GOV_MEMBER"
+            let ended = "82038207a18201581c${GOV_MEMBER}00"
+            let voters = "8203820e818204$other"
+            let witness = "82018202d9010282$pool$other"
+            if release == .Node10_5 {
+                assert got == "858203820081$GOV_UNKNOWN$voters$ended$conflicting$witness"
+            } else {
+                assert got == "85$witness$conflicting$ended${voters}8203820082$GOV_UNKNOWN$GOV_UNKNOWN"
+            }
+            s.clear_pending()?
+        }
+    }
+}
+
+test "the last certificate of a credential decides what GOV reads, and an action expires after its epoch" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let (s, chain) = governed("devnet-10.5.3-pv10")?
+        let named = gov_accepted(mut s, mut chain, GovOffer { proposals: [gov_no_confidence("f0$GOV_ALWAYS", "f6")], scripts: [0] })?
+        let drep: address.Credential = .Script { hash: gov_hash(GOV_DREP)? }
+        let register = "84108201581c${GOV_DREP}1a001e8480f6"
+        let deregister = "83118201581c${GOV_DREP}1a001e8480"
+        let both = gov_hex("82$register$deregister")?
+        assert !drep_after(s, certificates.parse(blocks.CONWAY, both.view_of())?, drep)
+        let again = gov_hex("82$deregister$register")?
+        assert drep_after(s, certificates.parse(blocks.CONWAY, again.view_of())?, drep)
+        let member: address.Credential = .Script { hash: gov_hash(GOV_MEMBER)? }
+        let hot: address.Credential = .Script { hash: gov_hash(GOV_HOT)? }
+        let authorized = gov_hex("81830e8201581c${GOV_MEMBER}8201581c$GOV_HOT")?
+        assert hot_after(s, certificates.parse(blocks.CONWAY, authorized.view_of())?, member) == .Some(hot)
+        let resigned = gov_hex("82830e8201581c${GOV_MEMBER}8201581c${GOV_HOT}830f8201581c${GOV_MEMBER}f6")?
+        let after = certificates.parse(blocks.CONWAY, resigned.view_of())?
+        assert hot_after(s, after, member).is_none()
+        assert !authorized_after(s, after, hot)
+
+        // The action was proposed in epoch 0 and takes votes until epoch 10.
+        let votes = gov_hex("a18203581c${GOV_DREP}a1${gov_ballot(gov_action_id(named, 0), 1)}")?
+        let ballots = governance.parse_votes(votes.view_of())?
+        let none: Vec<rejection.GovernanceFailure> = []
+        check_ballots(.Node10_5, s, [], ballots, 10, mut none)
+        assert none.is_empty()
+        let late: Vec<rejection.GovernanceFailure> = []
+        check_ballots(.Node10_5, s, [], ballots, 11, mut late)
+        let pending = governance.ActionId { tx: named, index: 0 }
+        assert late == [.VotesOnExpired { votes: [(.Drep { credential: drep }, pending)] }]
+        s.clear_pending()?
+    }
+}
+
+test "a proposal of the public chain is written again as its transaction holds it" {
+    provide { std.sys.Host } {
+        for name in [
+            "governance/vector-mainnet-hard-fork", "governance/vector-testnet-cost-model",
+            "governance/vector-testnet-drep-deposit", "govstate/vector-testnet-hard-fork",
+        ] {
+            let data = std.sys.Fs.read("fixtures/$name.body")?
+            let body = transaction.parse_body(7, data.view_of())?
+            let .Some(span) = body.proposal_procedures else { assert false
+                return }
+            let entries = governance.parse_proposals(span.of(data.view_of()))?
+            for entry in entries { assert rejection.proposal_item(entry.proposal) == entry.raw.to_vec() }
+        }
+    }
+}

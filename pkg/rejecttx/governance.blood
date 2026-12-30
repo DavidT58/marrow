@@ -1,0 +1,318 @@
+// The `GOV` rule of a refused transaction again (`Conway/Rules/Gov.hs` of the cardano-ledger releases
+// of cardano-node 10.1.4, 10.5.3 and 11.2.4) and the committee check of their mempool before
+// protocol 11. The ledger of this node stops at its first failed check. The reference makes every
+// check, on the certificate state after the certificates of the transaction, also after those that
+// its rules refuse. The state that judged is not changed.
+namespace rejecttx
+
+// Protocol version 9 is the bootstrap phase.
+priv const GOV_BOOTSTRAP: u64 = 9
+
+// Adds the failures of the votes and proposals of a Conway transaction. The mempool makes its
+// check before the ledger, also for a transaction that claims to fail its scripts.
+priv fn check_gov_rule(
+    release: rejection.Release, s: ledger.State, tx: txseq.Tx, body: transaction.Body,
+    certs: [certificates.Entry], proposals: [governance.Entry], slot: u64, mut faults: Vec<rejection.Fault>,
+) fails { Error } {
+    let votes: Vec<governance.VoterBallots> = []
+    if body.voting_procedures is .Some(span) {
+        votes = governance.parse_votes(span.of(tx.body)) catch { e => fail Error.Malformed { reason: "votes: $e" } }
+    }
+    if votes.is_empty() && proposals.is_empty() { return }
+    let protocol = s.protocol.current.protocol_version.major
+    let unelected: Vec<address.Credential> = if protocol < 11 { unelected_voters(s, [], votes) } else { [] }
+    let failures: Vec<rejection.GovernanceFailure> = []
+    if tx.phase2_valid {
+        // The epoch of the slot, as the ledger reads it: the protocol state can be behind it after a
+        // whole epoch without a block.
+        let epoch = (s.time.epoch_of(slot) catch { e => fail Error.Fault { reason: "slot $slot: $e" } }).epoch
+        if protocol >= 11 {
+            let hot = unelected_voters(s, certs, votes)
+            if !hot.is_empty() { failures.push(.UnelectedVoters { hot }) }
+        }
+        check_proposed(release, s, certs, proposals, epoch, mut failures)
+        check_ballots(release, s, certs, votes, epoch, mut failures)
+    }
+    if !failures.is_empty() || !unelected.is_empty() { faults.push(.Governance { failures, unelected }) }
+}
+
+// `processProposal`: the checks of each proposal, in body order.
+priv fn check_proposed(
+    release: rejection.Release, s: ledger.State, certs: [certificates.Entry], proposals: [governance.Entry],
+    epoch: u64, mut failures: Vec<rejection.GovernanceFailure>,
+) {
+    let version = s.protocol.current.protocol_version
+    let bootstrap = version.major == GOV_BOOTSTRAP
+    let deposit = s.gov.params().action_deposit
+    let guardrails = s.gov.constitution().policy
+    let network = s.network
+    for entry in proposals {
+        let proposal = entry.proposal
+        let account = proposal.return_account
+        let action = proposal.action
+        if bootstrap && !action.class().is_bootstrap() {
+            failures.push(.ProposalDuringBootstrap { proposal: rejection.proposal_item(proposal) })
+        }
+        if action is .HardForkInitiation { previous, version: next } {
+            if s.gov.preceding_fork(previous, next, version, release == .Node11_2) is .Some(base) &&
+                !governance.can_follow(base, next) {
+                failures.push(.HardForkCannotFollow { previous, supplied: next, expected: base })
+            }
+        }
+        if action is .ParameterChange { update, .. } && !update.is_well_formed(version.major) {
+            failures.push(.MalformedProposal { action: rejection.action_item(action) })
+        }
+        if !bootstrap {
+            if !account_after(s, certs, account.credential) {
+                failures.push(.ReturnAccountUnknown { account: account.bytes() })
+            }
+            if action is .TreasuryWithdrawals { withdrawals, .. } {
+                let unknown: Vec<[u8; 29]> = []
+                for w in withdrawals {
+                    if !account_after(s, certs, w.account.credential) { unknown.push(w.account.bytes()) }
+                }
+                if !unknown.is_empty() { failures.push(.WithdrawalAccountsUnknown { accounts: unknown }) }
+            }
+        }
+        if proposal.deposit != deposit {
+            failures.push(.DepositIncorrect { supplied: proposal.deposit, expected: deposit })
+        }
+        if account.network != network {
+            failures.push(.ReturnNetworkMismatch { account: account.bytes(), network: network.id() })
+        }
+        match action {
+            .ParameterChange { policy, .. } => check_guardrails(policy, guardrails, mut failures),
+            .TreasuryWithdrawals { withdrawals, policy } => {
+                let other: Vec<[u8; 29]> = []
+                let zero = true
+                for w in withdrawals {
+                    if w.account.network != network { other.push(w.account.bytes()) }
+                    if w.amount != 0 { zero = false }
+                }
+                if !other.is_empty() {
+                    failures.push(.WithdrawalNetworkMismatch { accounts: other, network: network.id() })
+                }
+                check_guardrails(policy, guardrails, mut failures)
+                // The releases before node 11 do not ask for a positive sum in the bootstrap phase.
+                if zero && (!bootstrap || release == .Node11_2) {
+                    failures.push(.ZeroTreasuryWithdrawals { action: rejection.action_item(action) })
+                }
+            },
+            .UpdateCommittee { removed, added, .. } => {
+                let both: Vec<address.Credential> = []
+                let ended: Vec<governance.Member> = []
+                for member in added {
+                    if removed.contains(member.cold) { both.push(member.cold) }
+                    if member.expires <= epoch { ended.push(member) }
+                }
+                if !both.is_empty() { failures.push(.ConflictingCommitteeUpdate { colds: both }) }
+                if !ended.is_empty() { failures.push(.ExpirationTooSmall { members: ended }) }
+            },
+            _ => {},
+        }
+        if action.purpose() is .Some(purpose) && !follows(s, purpose, action.previous()) {
+            failures.push(.PreviousActionInvalid { proposal: rejection.proposal_item(proposal) })
+        }
+    }
+}
+
+priv fn check_guardrails(
+    supplied: Option<[u8; 28]>, expected: Option<[u8; 28]>, mut failures: Vec<rejection.GovernanceFailure>,
+) {
+    if supplied != expected { failures.push(.GuardrailsScriptMismatch { supplied, expected }) }
+}
+
+// `proposalsAddAction`: the previous action is the enacted one of the purpose or a pending one of it.
+// It cannot name one of this transaction, whose identifier hashes the proposals.
+priv fn follows(s: ledger.State, purpose: governance.ActionPurpose, previous: Option<governance.ActionId>) -> bool {
+    if previous == s.gov.roots().get(purpose) { return true }
+    let .Some(id) = previous else { return false }
+    let .Some(pending) = s.gov.proposal(id) else { return false }
+    pending.kind.purpose() == .Some(purpose)
+}
+
+// The checks of the votes, each over the votes in voter and action order.
+priv fn check_ballots(
+    release: rejection.Release, s: ledger.State, certs: [certificates.Entry], votes: [governance.VoterBallots],
+    epoch: u64, mut failures: Vec<rejection.GovernanceFailure>,
+) {
+    let protocol = s.protocol.current.protocol_version.major
+    let unknown_voters: Vec<governance.Voter> = []
+    let unknown_actions: Vec<governance.ActionId> = []
+    let bootstrap: Vec<(governance.Voter, governance.ActionId)> = []
+    let expired: Vec<(governance.Voter, governance.ActionId)> = []
+    let disallowed: Vec<(governance.Voter, governance.ActionId)> = []
+    for entry in votes {
+        if !voter_known(s, certs, entry.voter) {
+            unknown_voters.push(entry.voter)
+            // Node 10.1 checks the votes of an unknown voter too.
+            if release != .Node10_1 { continue }
+        }
+        for ballot in entry.ballots {
+            let .Some(pending) = s.gov.proposal(ballot.action) else {
+                unknown_actions.push(ballot.action)
+                continue
+            }
+            let class = pending.kind.class()
+            let vote = (entry.voter, ballot.action)
+            let checked: Result<(), governance.Reject> = try { governance.check_class_vote(entry.voter, class, protocol)? }
+            if checked is .Err(.VoteDuringBootstrap { .. }) { bootstrap.push(vote) }
+            if epoch > pending.expires_after { expired.push(vote) }
+            if !class.accepts(entry.voter) { disallowed.push(vote) }
+        }
+    }
+    if !unknown_voters.is_empty() { failures.push(.UnknownVoters { voters: unknown_voters }) }
+    if !unknown_actions.is_empty() { failures.push(.UnknownActions { actions: unknown_actions }) }
+    if !bootstrap.is_empty() { failures.push(.VotesDuringBootstrap { votes: bootstrap }) }
+    if !expired.is_empty() { failures.push(.VotesOnExpired { votes: expired }) }
+    if !disallowed.is_empty() { failures.push(.DisallowedVoters { votes: disallowed }) }
+}
+
+// The committee voters that no member of the enacted committee authorized
+// (`unelectedCommitteeVoters`) after `certs`, in credential order as the voters are.
+priv fn unelected_voters(
+    s: ledger.State, certs: [certificates.Entry], votes: [governance.VoterBallots],
+) -> Vec<address.Credential> {
+    let unelected: Vec<address.Credential> = []
+    for entry in votes {
+        if entry.voter is .Committee { hot } {
+            let elected = false
+            if s.gov.committee() is .Some(committee) {
+                for member in committee.members {
+                    if hot_after(s, certs, member.cold) == .Some(hot) { elected = true }
+                }
+            }
+            if !elected { unelected.push(hot) }
+        }
+    }
+    unelected
+}
+
+priv fn voter_known(s: ledger.State, certs: [certificates.Entry], voter: governance.Voter) -> bool {
+    match voter {
+        .Committee { hot } => authorized_after(s, certs, hot),
+        .Drep { credential } => drep_after(s, certs, credential),
+        .StakePool { pool } => pool_after(s, certs, pool),
+    }
+}
+
+// The hot credential of `cold` after `certs`: the last committee certificate of it decides.
+priv fn hot_after(
+    s: ledger.State, certs: [certificates.Entry], cold: address.Credential,
+) -> Option<address.Credential> {
+    let i = certs.len()
+    while i > 0 {
+        i -= 1
+        match certs[i].certificate {
+            .CommitteeAuthorization { cold: member, hot } if member == cold => return .Some(hot),
+            .CommitteeResignation { cold: member, .. } if member == cold => return .None,
+            _ => {},
+        }
+    }
+    s.voters.hot_credential(cold)
+}
+
+// Whether some cold credential has `hot` after `certs` (`authorizedHotCommitteeCredentials`).
+priv fn authorized_after(s: ledger.State, certs: [certificates.Entry], hot: address.Credential) -> bool {
+    let spoke: Vec<address.Credential> = []
+    for entry in certs {
+        match entry.certificate {
+            .CommitteeAuthorization { cold, .. } | .CommitteeResignation { cold, .. } => spoke.push(cold),
+            _ => {},
+        }
+    }
+    if spoke.is_empty() { return s.voters.hot_authorized(hot) }
+    for cold in spoke {
+        if hot_after(s, certs, cold) == .Some(hot) { return true }
+    }
+    for (cold, authorization) in s.voters.authorizations() {
+        if authorization is .Hot { credential } && credential == hot && !spoke.contains(cold) { return true }
+    }
+    false
+}
+
+// Whether `certs` leave a stake credential registered.
+priv fn account_after(s: ledger.State, certs: [certificates.Entry], credential: address.Credential) -> bool {
+    let i = certs.len()
+    while i > 0 {
+        i -= 1
+        match certs[i].certificate {
+            .Registration { credential: named, .. } if named == credential => return true,
+            .Delegation { credential: named, deposit: .Some(_), .. } if named == credential => return true,
+            .Deregistration { credential: named, .. } if named == credential => return false,
+            _ => {},
+        }
+    }
+    s.stake.account(credential).is_some()
+}
+
+priv fn drep_after(s: ledger.State, certs: [certificates.Entry], credential: address.Credential) -> bool {
+    let i = certs.len()
+    while i > 0 {
+        i -= 1
+        match certs[i].certificate {
+            .DrepRegistration { credential: named, .. } if named == credential => return true,
+            .DrepDeregistration { credential: named, .. } if named == credential => return false,
+            _ => {},
+        }
+    }
+    s.voters.drep(credential).is_some()
+}
+
+// A retirement keeps a pool until its epoch.
+priv fn pool_after(s: ledger.State, certs: [certificates.Entry], pool: [u8; 28]) -> bool {
+    for entry in certs {
+        if entry.certificate is .PoolRegistration { pool: registered } && registered.operator == pool { return true }
+    }
+    s.stake.pool(pool).is_some()
+}
+
+// Whether `failure` states the refusal `error` of this node.
+priv fn names_governance(failure: rejection.GovernanceFailure, error: govstate.Error) -> bool {
+    match error {
+        .Rule { reason } => match reason {
+            .ProposalDuringBootstrap { .. } => failure is .ProposalDuringBootstrap { .. },
+            .MalformedProposal { .. } => failure is .MalformedProposal { .. },
+            .DepositIncorrect { declared, expected, .. } => {
+                failure == .DepositIncorrect { supplied: declared, expected }
+            },
+            .ReturnNetworkMismatch { .. } => failure is .ReturnNetworkMismatch { .. },
+            .WithdrawalNetworkMismatch { .. } => failure is .WithdrawalNetworkMismatch { .. },
+            .GuardrailsScriptMismatch { .. } => failure is .GuardrailsScriptMismatch { .. },
+            .ZeroTreasuryWithdrawals { .. } => failure is .ZeroTreasuryWithdrawals { .. },
+            .ConflictingCommitteeUpdate { .. } => failure is .ConflictingCommitteeUpdate { .. },
+            .ExpirationTooSmall { .. } => failure is .ExpirationTooSmall { .. },
+            .VoteDuringBootstrap { voter } => match failure {
+                .VotesDuringBootstrap { votes } => votes.any({ v => v.0 == voter }),
+                _ => false,
+            },
+            .DisallowedVoter { voter } => match failure {
+                .DisallowedVoters { votes } => votes.any({ v => v.0 == voter }),
+                _ => false,
+            },
+            // The ledger checks the treasury value itself, with its own predicate.
+            .TreasuryValueMismatch { .. } => false,
+        },
+        .UnelectedCommitteeVoter { hot } => match failure {
+            .UnelectedVoters { hot: found } => found.contains(hot),
+            _ => false,
+        },
+        .HardForkCannotFollow { .. } => failure is .HardForkCannotFollow { .. },
+        .ReturnAccountUnknown { .. } => failure is .ReturnAccountUnknown { .. },
+        .WithdrawalAccountUnknown { .. } => failure is .WithdrawalAccountsUnknown { .. },
+        .PreviousActionInvalid { .. } => failure is .PreviousActionInvalid { .. },
+        .UnknownVoter { voter } => match failure {
+            .UnknownVoters { voters } => voters.contains(voter),
+            _ => false,
+        },
+        .UnknownAction { action } => match failure {
+            .UnknownActions { actions } => actions.contains(action),
+            _ => false,
+        },
+        .VotingOnExpired { action } => match failure {
+            .VotesOnExpired { votes } => votes.any({ v => v.1 == action }),
+            _ => false,
+        },
+        .Staking { .. } => false,
+    }
+}

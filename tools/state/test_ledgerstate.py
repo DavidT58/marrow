@@ -12,6 +12,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import epoch
+import ledgerstate
 import n2c
 import utxo
 
@@ -80,6 +81,17 @@ class Preprod(unittest.TestCase):
         self.assertEqual(document["snapshots"]["mark"]["stake"], 0)
         self.assertEqual(document["snapshots"]["now"]["stake"], 300_000_000_000_000)
         self.assertIn("check stake-address-info: 3 of 3 accounts", report)
+
+    def test_pending_reward_address_keeps_its_certificate_network(self):
+        current, _, _, _ = Captured(FIXTURES / "preprod-babbage").current("Babbage", n2c.POOL_STATE)
+        pool, registered = next(iter(current.items()))
+        future = list(registered)
+        future[5] = bytes([registered[5][0] ^ 1]) + registered[5][1:]
+        state = ledgerstate.pool_state([current, {pool: future}, {}, {}], 0)[pool.hex()]
+        self.assertEqual(state["poolParams"]["rewardAccount"]["network"], "Testnet")
+        self.assertEqual(state["futurePoolParams"]["rewardAccount"]["network"], "Mainnet")
+        with self.assertRaisesRegex(utxo.Bad, "reward account of the network"):
+            ledgerstate.pool_state([{pool: future}, {}, {}, {}], 0)
 
     def test_another_encoding_is_refused(self):
         class Longer(Captured):

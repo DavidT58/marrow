@@ -96,14 +96,16 @@ def pool_params(pool, vrf, pledge, cost, margin, account, network, owners):
             "owners": [hash_of(owner, 28, "pool owner") for owner in owners]}
 
 
-def stake_pool_params(item, network):
-    """StakePoolParams (registration parameters) with a reward account address."""
+def stake_pool_params(item, network=None):
+    """An active pool reconstructs its network. A future registration keeps its address."""
     pool, vrf, pledge, cost, margin, account, owners, _, _ = record(item, 9, "pool parameters")
-    if not isinstance(account, bytes) or len(account) != 29 or account[0] & 0xEF != 0xE0 | network:
+    if not isinstance(account, bytes) or len(account) != 29 or account[0] not in (0xE0, 0xE1, 0xF0, 0xF1):
+        raise Bad(f"not a reward account: {account!r}")
+    if network is not None and account[0] & 1 != network:
         raise Bad(f"not a reward account of the network: {account!r}")
     holder = (account[0] >> 4 & 1, account[1:])
     return pool_params(pool_id(pool), vrf, pledge, cost, margin, {
-        KINDS[holder[0]]: holder[1].hex()}, NETWORKS[network], owners)
+        KINDS[holder[0]]: holder[1].hex()}, NETWORKS[account[0] & 1], owners)
 
 
 def stake_pool_state(pool, item, network):
@@ -265,7 +267,7 @@ def new_epoch_state(item, network):
                         "stakePoolParams": {pool: params for pool, (params, _) in
                                             registered.items()},
                         "futureStakePoolParams": mapped(
-                            future, pool_id, lambda entry: stake_pool_params(entry, network),
+                            future, pool_id, stake_pool_params,
                             "future pools"),
                         "retiring": mapped(retiring, pool_id, coin, "retiring pools"),
                         "deposits": {pool: deposit for pool, (_, deposit) in registered.items()}}}},
@@ -305,7 +307,7 @@ def pool_state(item, network):
     changes = {pool_id(key): entry for key, entry in future.items()}
     ending = mapped(retiring, pool_id, coin, "retiring pools")
     return {pool: {"poolParams": stake_pool_params(entry, network),
-                   "futurePoolParams": stake_pool_params(changes[pool], network)
+                   "futurePoolParams": stake_pool_params(changes[pool])
                    if pool in changes else None,
                    "retiring": ending.get(pool)} for pool, entry in listed.items()}
 

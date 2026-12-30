@@ -46,7 +46,7 @@ import time
 from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parent / "reference")]
+sys.path[:0] = [str(HERE), str(HERE.parent / "reference"), str(HERE.parent / "state")]
 import chain  # noqa: E402
 import n2c  # noqa: E402
 import ogmios  # noqa: E402

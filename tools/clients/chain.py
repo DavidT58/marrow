@@ -2,6 +2,7 @@
 
 Nothing here is hard-coded, and the check never prints the values.
 """
+import binascii
 from collections import deque
 import hashlib
 from itertools import islice
@@ -9,6 +10,7 @@ import json
 
 import minicbor
 import reference
+import utxo
 
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 B32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
@@ -191,21 +193,54 @@ class Inputs:
         return bytes([kind | self.network]) + digest
 
 
+def indexed_blocks(immutable, chunk):
+    """Give the point, block and first body field. Bind the fast skip to the header hash."""
+    table = (immutable / f"{chunk:05}.secondary").read_bytes()
+    if len(table) % utxo.SECONDARY.size:
+        raise reference.Failure(f"chunk {chunk}: partial secondary entry")
+    entries = list(utxo.SECONDARY.iter_unpack(table))
+    raw = memoryview((immutable / f"{chunk:05}.chunk").read_bytes())
+    if (entries and entries[0][0]) or (not entries and raw):
+        raise reference.Failure(f"chunk {chunk}: unindexed first block")
+    for i, (start, offset, size, crc, digest, marker) in enumerate(entries):
+        end = entries[i + 1][0] if i + 1 < len(entries) else len(raw)
+        block = raw[start:end]
+        after = offset + size
+        if (end > len(raw) or offset != 3 or not size or after >= len(block)
+                or block[0] != 0x82 or block[1] >= 24 or block[2] >> 5 != 4
+                or binascii.crc32(block) != crc):
+            raise reference.Failure(f"chunk {chunk}, block {i}: invalid block or indexed header span")
+        header = hashlib.blake2b(digest_size=32)
+        if block[1] <= 1:  # the Byron header hash also covers [kind, ...]
+            header.update(block[:2])
+        header.update(block[offset:after])
+        if header.digest() != digest:
+            raise reference.Failure(f"chunk {chunk}, block {i}: wrong indexed header")
+        yield (reference.block_slot(chunk, i, marker), digest), block, after
+
+
 def read(immutable, chunks, profile, config_dir, tip_era):
     inputs = Inputs(profile, tip_era)
     recent = deque(maxlen=6)
     inputs.genesis(config_dir, profile["genesis"])
     for chunk in range(chunks):
-        for point, data in reference.chunk_blocks(immutable, chunk):
+        for point, data, after in indexed_blocks(immutable, chunk):
             if len(inputs.points) < 2:
                 inputs.points.append(point)
             else:
                 recent.append(point)
-            tag, block = minicbor.items(data, 0)
-            era = minicbor.value(data, tag[0])
+            # Most Apex blocks have no transactions. Do not traverse the entire header
+            # and body to discover an empty list. Keep every point, including EBBs.
+            era = data[1]
+            if era == 0:
+                continue
+            payload = minicbor.head(data, after)[2] if era == 1 else after
+            if data[payload] == 0x80 or data[payload] == 0x9f and data[payload + 1] == 0xff:
+                continue
+            block = (2, len(data))
             if era == 1:
                 inputs.byron_block(data, block)
-            elif era > 1:
+            else:
                 inputs.shelley_block(data, era, block)
     inputs.points.extend(recent)
     return inputs

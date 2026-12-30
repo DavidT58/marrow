@@ -1,10 +1,12 @@
 """Tests of check.py's ledger dumps: python3 -m unittest discover -s tools/clients"""
 import base64
+import binascii
 import hashlib
 import json
 import re
 import socket
 import sys
+import tempfile
 import threading
 import unittest
 from datetime import datetime, timezone
@@ -53,6 +55,37 @@ def serve(frames):
 
 def reply(result):
     return json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode()
+
+
+class ArchiveInputs(unittest.TestCase):
+    def test_empty_blocks_keep_their_points_and_cannot_hide_a_payment(self):
+        address = b"\x60" + bytes(28)
+        tx = b"\xa1\x01\x81\x82\x58\x1d" + address + b"\x05"
+        digest = chain.blake256(tx)
+        data, table, points = bytearray(), bytearray(), []
+        for slot, bodies in enumerate([b"\x80", b"\x81" + tx, b"\x9f\xff"], start=1):
+            header = bytes((0x81, slot))
+            witnesses = b"\x81\xa0" if slot == 2 else b"\x80"
+            block = b"\x82\x07\x85" + header + bodies + witnesses + b"\xa0\x80"
+            points.append((slot, chain.blake256(header)))
+            table += chain.utxo.SECONDARY.pack(len(data), 3, len(header), binascii.crc32(block), points[-1][1], slot)
+            data += block
+        profile = {"network_id": "Testnet", "genesis": {k: {"path": "empty"} for k in ("byron", "shelley")}}
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "empty").write_text("{}")
+            (folder / "00000.chunk").write_bytes(data)
+            index = folder / "00000.secondary"
+            index.write_bytes(table)
+            inputs = chain.read(folder, 1, profile, folder, "Conway")
+            self.assertEqual(inputs.points, points)
+            self.assertEqual(inputs.unspent_outputs(2), [(digest, 0, address)])
+            self.assertEqual(inputs.transaction, (digest, b"\x84" + tx + b"\xa0\xf5\xf6"))
+            # A bad header length could make the empty invalid-index list look like the body list.
+            table[chain.utxo.SECONDARY.size + 11] += len(tx) + 4
+            index.write_bytes(table)
+            with self.assertRaisesRegex(chain.reference.Failure, "wrong indexed header"):
+                chain.read(folder, 1, profile, folder, "Conway")
 
 
 class Replies(unittest.TestCase):

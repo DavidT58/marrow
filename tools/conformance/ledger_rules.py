@@ -12,7 +12,8 @@ gives all 408 expected results. pkg/ledger/conformance_tests.blood runs the case
 The bundle keeps transaction and UTxO bytes unchanged. It resolves each parameter "$ref" and
 "$override" as the corpus schema defines, and writes the initial state with shorter field names.
 An output with a long run of one byte (the 204,801-byte reference scripts) is written in parts,
-with "01*204800" for the run. The bundle leaves out witness and decoding cases only, and lists them.
+with "01*204800" for the run. The bundle lists the excluded witness cases. The decoding
+checks cover reference script outputs.
 """
 import hashlib
 import io
@@ -72,7 +73,7 @@ def excluded(case):
     predicate = "" if expected == "Pass" else expected.get("predicate", "decoding")
     if case["category"] == "witnesses" or "Witness" in predicate:
         return "witness case"
-    if predicate == "decoding":
+    if predicate == "decoding" and not case["title"].startswith("reference script "):
         return "decoding case"
     return None
 

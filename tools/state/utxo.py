@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -292,19 +293,20 @@ def from_cbor(data):
     return ordered(rows)
 
 
+def input_keys(data):
+    if data[0] >> 5 == 6:
+        data = untag(data, 258)
+    for item in items(data, 4):
+        txid, index = array(item, 2)
+        yield bytestring(txid, 32).hex(), uint(index, 0xFFFF)
+
+
 def block_transactions(data):
     """(txid, inputs, output columns) of each transaction of a stored Shelley to Conway block."""
     _, block = array(data, 2)  # [era, [header, bodies, witnesses, auxiliary, ? invalid]]
     for body in items(array(block, 4, 5)[1], 4):
         found = fields(body)
-        inputs = found[0]
-        if inputs[0] >> 5 == 6:  # the set tag that Conway allows
-            inputs = untag(inputs, 258)
-        spent = []
-        for item in items(inputs, 4):
-            txid, index = array(item, 2)
-            spent.append((bytestring(txid, 32).hex(), uint(index, 0xFFFF)))
-        yield blake2b(body), spent, [tx_out(output) for output in items(found[1], 4)]
+        yield blake2b(body), list(input_keys(found[0])), [tx_out(output) for output in items(found[1], 4)]
 
 
 # Address strings
@@ -562,7 +564,64 @@ def compare(a, b):
     return counts, columns, first
 
 
-def controls(rows, network, tip_slot, genesis, fixtures=FIXTURES):
+def terminal_control(unspent, directory, tip_slot, tip_hash):
+    """When the old known outputs are all spent, walk back from the actual
+    immutable tip. Check the signed commitments before using a recent output."""
+    expected = tip_hash
+    consumed = set()
+    record = struct.Struct(">QHHI32sQ")
+    for index in sorted(Path(directory).glob("*.secondary"), reverse=True):
+        table = index.read_bytes()
+        if len(table) % record.size:
+            raise Bad("partial secondary index")
+        with index.with_suffix(".chunk").open("rb") as chunk:
+            end = chunk.seek(0, os.SEEK_END)
+            for pos in range(len(table) - record.size, -1, -record.size):
+                start, offset, size, crc, digest, slot = record.unpack_from(table, pos)
+                if digest.hex() != expected or slot > tip_slot or not 0 <= start < end:
+                    raise Bad("secondary index does not follow the reference tip")
+                chunk.seek(start)
+                data = chunk.read(end - start)
+                end = start
+                if binascii.crc32(data) != crc or blake2b(data[offset:offset + size]) != expected:
+                    raise Bad("the immutable block does not match its index")
+                kind, block = array(data, 2)
+                parts = array(block, 4, 5)
+                header = items(array(parts[0], 2)[0], 4)
+                proof = b"".join(hashlib.blake2b(p, digest_size=32).digest() for p in parts[1:])
+                if (uint(header[1]) != slot or blake2b(parts[0]) != expected or
+                        blake2b(proof) != bytestring(header[8 if uint(kind) <= 5 else 7], 32).hex()):
+                    raise Bad("the body does not match its header")
+                failed = {uint(i) for i in items(parts[4], 4)} if len(parts) == 5 else set()
+                bodies = items(parts[1], 4)
+                for i in reversed(range(len(bodies))):
+                    body = fields(bodies[i])
+                    outputs = items(body[1], 4)
+                    if i in failed:
+                        spent = input_keys(body[13])
+                        made = [(len(outputs), body[16])] if 16 in body else []
+                    else:
+                        spent = input_keys(body[0])
+                        made = enumerate(outputs)
+                    consumed.update(spent)
+                    txid = blake2b(bodies[i])
+                    checked = 0
+                    for n, output in made:
+                        key = txid, n
+                        if key in consumed:
+                            continue
+                        if key not in unspent or unspent[key][2:] != tx_out(output):
+                            raise Bad(f"recent output differs: {txid}#{n}")
+                        checked += 1
+                    if checked:
+                        if any(key in unspent for key in consumed):
+                            raise Bad("an input of the final transactions is unspent")
+                        return checked, slot
+                expected = bytestring(header[2], 32).hex()
+    raise Bad("the tip has no transaction output to check")
+
+
+def controls(rows, network, tip_slot, genesis, fixtures=FIXTURES, *, archive=None, tip_hash=None):
     """Check outputs whose fate follows from public data; returns the report lines."""
     unspent = {row[:2]: row for row in rows}
     balances = json.loads(Path(genesis).read_bytes())
@@ -610,6 +669,9 @@ def controls(rows, network, tip_slot, genesis, fixtures=FIXTURES):
         matched += found
         report.append(f"control {name}: unspent and equal {found} of {len(created)} outputs; "
                       f"consumed inputs {len(consumed)}")
+    if not matched and archive and tip_hash:
+        matched, slot = terminal_control(unspent, archive, tip_slot, tip_hash)
+        report.append(f"control at slot {slot}: unspent and equal {matched} recent outputs")
     if not matched:
         raise Bad("no known output is in the set: wrong network or wrong decoding")
     return report
@@ -700,7 +762,8 @@ def dump_command(args):
     print("\n".join(summary(rows)))
     if not args.no_controls:
         genesis = Path(config).parent / "genesis/byron/genesis.json"
-        print("\n".join(controls(rows, network, tip["slot"], genesis)))
+        print("\n".join(controls(rows, network, tip["slot"], genesis,
+                                 archive=os.environ.get("REFERENCE_IMMUTABLE"), tip_hash=tip["hash"])))
     return 0
 
 

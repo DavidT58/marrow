@@ -270,6 +270,27 @@ class Controls(unittest.TestCase):
         self.check(43352, self.genesis + [self.created])
         self.check(64796, self.genesis)
 
+    def test_recent_control_checks_the_block_when_all_genesis_balances_are_spent(self):
+        import binascii
+        import struct
+        path = ROOT / "fixtures/txseq/vector-testnet-shelley-43352.cbor"
+        raw = path.read_bytes()
+        _, block = utxo.array(raw, 2)
+        header = bytes(utxo.array(block, 4)[0])
+        digest = json.loads(path.with_suffix(".json").read_bytes())["block_hash"]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "00002.chunk").write_bytes(raw)
+            (folder / "00002.secondary").write_bytes(struct.pack(
+                ">QHHI32sQ", 0, raw.index(header), len(header), binascii.crc32(raw), bytes.fromhex(digest), 43352))
+            args = "vector-testnet", 43352, self.GENESIS, folder
+            result = utxo.controls([self.created], *args, archive=folder, tip_hash=digest)
+            self.assertIn("1 recent outputs", result[-1])
+            with self.assertRaisesRegex(utxo.Bad, "recent output differs"):
+                utxo.controls([], *args, archive=folder, tip_hash=digest)
+            with self.assertRaisesRegex(utxo.Bad, "reference tip"):
+                utxo.controls([self.created], *args, archive=folder, tip_hash="ab" * 32)
+
     def test_rejects_a_wrong_set(self):
         changed = (*self.created[:3], self.created[3] + 1, *self.created[4:])
         for name, tip, rows in (

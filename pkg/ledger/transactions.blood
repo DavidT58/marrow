@@ -1,0 +1,115 @@
+namespace ledger
+
+@derive(Copy)
+priv struct Totals {
+    fees: u64 = 0
+    donations: u64 = 0
+    runs: u64 = 0
+    collateral: u64 = 0
+}
+
+priv fn stake_env(s: State, position: updates.Position) -> staking.Env {
+    let pp = s.protocol.current
+    let pots = s.account.pots()
+    staking.Env {
+        epoch: position.epoch, slot: position.slot,
+        next_epoch_slot: position.cutoff + 2 * s.stability, stability_window: s.stability,
+        protocol_major: pp.protocol_version.major, protocol_minor: pp.protocol_version.minor.to_u64(),
+        network: s.network, key_deposit: pp.key_deposit, pool_deposit: pp.pool_deposit,
+        drep_deposit: s.conway.drep_deposit, min_pool_cost: pp.min_pool_cost, e_max: pp.e_max.to_u64(),
+        reserves: pots.reserves, treasury: pots.treasury,
+    }
+}
+
+priv fn stake_key(cell: utxo.Cell) -> address.StakeRef fails { Error } {
+    let output = cell.output() catch { _ => fail .Internal { reason: "invalid stored output" } }
+    let addr = address.parse(cell.kind, output.address) catch { e => fail .Internal { reason: "stored address: $e" } }
+    addr.stake()
+}
+
+priv fn transfer_stake(mut stake: staking.State, coins: utxo.Utxo, change: utxo.Undo, mut undo: staking.Undo)
+    fails { Error } {
+    for prior in change.spent {
+        let key = stake_key(prior.cell)?
+        stake.remove_stake(key, prior.cell.coin, mut undo) catch { e => fail .Internal { reason: "stake debit: $e" } }
+    }
+    for added in change.created {
+        let cell = coins.lookup(added) catch { _ => fail .Internal { reason: "missing new output" } }
+        let key = stake_key(cell)?
+        stake.add_stake(key, cell.coin, mut undo) catch { e => fail .Internal { reason: "stake credit: $e" } }
+    }
+}
+
+// Invalid scripts do not apply certificates or withdrawals. The balance of the
+// ordinary transaction must still include all of their deposits and refunds.
+priv fn amounts(stake: staking.State, body: transaction.Body, raw: [u8], env: staking.Env) -> staking.Amounts
+    fails { cbor.Error, staking.Error } {
+    let certs: Vec<certificates.Entry> = []
+    if body.certificates is .Some(span) { certs = certificates.parse(body.kind, span.of(raw))? }
+    let rewards: Vec<staking.Withdrawal> = []
+    if body.withdrawals is .Some(span) { rewards = staking.parse_withdrawals(body.kind, span.of(raw))? }
+    stake.amounts(certs, rewards, env)?
+}
+
+priv fn apply_transactions(mut s: State, position: updates.Position, txs: [txseq.Tx], mut j: Journal) -> Totals
+    needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
+    if txs.len() > 65_536 { fail .Refused { rule: "BBODY", detail: "transaction index overflow" } }
+    let meter = limits.Block.new()
+    let env = stake_env(s, position)
+    let delegates = Vec.new<updates.GenesisDelegate>()
+    for pair in s.stake.genesis_delegations() {
+        delegates.push(updates.GenesisDelegate { genesis: pair.genesis, delegate: pair.delegate })
+    }
+    let totals = Totals {}
+    for index in 0..txs.len() {
+        let tx = txs[index]
+        let body = transaction.parse_body(s.protocol.era, tx.body) catch {
+            cbor.Error { at, fault } => fail malformed(at, fault),
+        }
+        let checked = validate(s, tx, body, position.slot, delegates, mut meter) catch {
+            cbor.Error { at, fault } => fail malformed(at, fault),
+            headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+            Error.Refused { rule, detail } => fail .Refused { rule, detail: "transaction $index: $detail" },
+            Error.Unsupported { feature } => fail .Unsupported { feature },
+            Error.Internal { reason } => fail .Internal { reason },
+            Error.Configuration { reason } => fail .Configuration { reason },
+            err => fail .Refused { rule: "inputs", detail: "transaction $index: $err" },
+        }
+        if body.proposal_procedures.is_some() || body.voting_procedures.is_some() {
+            fail .Unsupported { feature: "governance procedures" }
+        }
+        if tx.phase2_valid && body.current_treasury is .Some(value) && value != env.treasury {
+            fail .Refused { rule: "treasury", detail: "expected ${env.treasury}, received $value" }
+        }
+        let paid = try {
+            if tx.phase2_valid {
+                s.stake.apply_body(body, tx.body, index.to_u16(), env, mut j.stake)?
+            } else {
+                amounts(s.stake, body, tx.body, env)?
+            }
+        } catch {
+            cbor.Error { at, fault } => fail malformed(at, fault),
+            staking.Error.Governance => fail .Unsupported { feature: "governance certificate" },
+            e => fail .Refused { rule: "certificates", detail: "transaction $index: $e" },
+        }
+        if tx.phase2_valid && body.update is .Some(span) {
+            remember(s.protocol, mut j)
+            s.protocol.submit(span.of(tx.body), position, delegates) catch {
+                cbor.Error { at, fault } => fail malformed(at, fault),
+                e => fail .Refused { rule: "update", detail: "$e" },
+            }
+        }
+        let accounting = utxo.Accounting { withdrawals: paid.withdrawn, deposits: paid.deposits, refunds: paid.refunds }
+        let applied = s.coins.apply(checked.id, body, tx.body, checked.context, accounting) catch {
+            cbor.Error { at, fault } => fail malformed(at, fault),
+            e => fail .Refused { rule: "balance", detail: "transaction $index: $e" },
+        }
+        let fee = applied.fee
+        j.coins.push(move applied.undo)
+        transfer_stake(mut s.stake, s.coins, j.coins[j.coins.len() - 1], mut j.stake)?
+        totals.fees += fee
+        totals.runs += checked.runs
+        if tx.phase2_valid { totals.donations += body.donation ?? 0 } else { totals.collateral += 1 }
+    }
+    totals
+}

@@ -1,0 +1,69 @@
+namespace ledger
+
+/// Evaluate only the languages the ledger selected. A missing model, undecided
+/// decode or local timeout can never justify consuming a transaction's collateral.
+priv fn run_script(run: purposes.Run, args: [Vec<u8>], version: u32, models: integrity.CostModels, timeout_ms: i64)
+    -> plutus.Outcome needs { plutus.Native } fails { Error } {
+    let .Some(lang) = plutus.Language.from_tag(run.language.to_u32()) else {
+        fail .Refused { rule: "language", detail: "Plutus V${run.language}" }
+    }
+    let model = match lang { .V1 => models.v1, .V2 => models.v2, .V3 => models.v3 }
+    let .Some(costs) = model else {
+        fail .Refused { rule: "cost model", detail: "missing Plutus V${run.language}" }
+    }
+    // In Alonzo, a program that does not deserialize is a phase-2 failure.
+    // Later ledgers check the witness format when accepting it into the ledger.
+    if version < 7 {
+        match plutus.well_formed(lang, version.to_u64(), run.script) {
+            .WellFormed => {},
+            .Malformed => return plutus.Outcome { status: .ScriptFailure, used: plutus.ExUnits { memory: 0, cpu: 0 } },
+            .Undecided => fail .Unsupported { feature: "Plutus program format" },
+        }
+    }
+    let .Some(program) = plutus.flat_program(lang, run.script) else {
+        fail .Refused { rule: "Plutus program", detail: "invalid script wrapper" }
+    }
+    let limit = plutus.ExUnits { cpu: run.redeemer.steps.to_i64(), memory: run.redeemer.memory.to_i64() }
+    let result = plutus.evaluate_bytes(lang, version, program, args, costs, limit, timeout_ms) catch {
+        plutus.MalformedArgument { index } => fail .Internal { reason: "malformed translated argument $index" },
+    }
+    match result.status {
+        .Valid | .BudgetExhausted | .ScriptFailure => result,
+        .Interrupted | .MalformedInput | .EngineFault | .MissingCostModel => {
+            fail .Internal { reason: "Plutus evaluator: ${result.status}" }
+        },
+    }
+}
+
+/// Translate all purposes before executing any script. The block's validity flag
+/// must agree with the conjunction of the script results, including the empty set.
+priv fn execute(time: eras.Timeline, tx: txseq.Tx, body: transaction.Body, id: [u8; 32], w: witnesses.Witnesses,
+    spent: [outputs.Output], refs: [outputs.Output], plan: purposes.Plan, version: u32, models: integrity.CostModels)
+    needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault, cbor.Error } {
+    let arguments = scriptctx.arguments(body, tx.body, id, w, spent, refs, plan.runs, version, time) catch {
+        cbor.Error { at, fault } => fail cbor.Error { at, fault },
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        scriptdata.Error.ByronAddress => fail .Refused { rule: "context", detail: "Byron address" },
+        scriptdata.Error.ReferenceScript => fail .Refused { rule: "context", detail: "reference script" },
+        scriptdata.Error.InlineDatum => fail .Refused { rule: "context", detail: "inline datum" },
+        scriptdata.Error.Address { error } => fail .Refused { rule: "context", detail: "address: $error" },
+        scriptgov.Refusal.CertificateNotSupported | scriptgov.Refusal.PurposeNotSupported |
+        scriptgov.Refusal.VotingProceduresNotSupported | scriptgov.Refusal.ProposalProceduresNotSupported |
+        scriptgov.Refusal.TreasuryDonationNotSupported | scriptgov.Refusal.CurrentTreasuryNotSupported => {
+            fail .Refused { rule: "context", detail: "governance field not available in the script language" }
+        },
+        e => fail .Refused { rule: "context", detail: "$e" },
+    }
+    let passed = true
+    for i in 0..plan.runs.len() {
+        let run = plan.runs[i]
+        let result = run_script(run, arguments[i], version, models, 120_000)?
+        if result.status != .Valid {
+            if tx.phase2_valid {
+                fail .Refused { rule: "phase 2", detail: "${run.purpose}:${run.index} ${result.status}, CPU ${result.used.cpu}, memory ${result.used.memory}" }
+            }
+            passed = false
+        }
+    }
+    if passed != tx.phase2_valid { fail .Refused { rule: "validity", detail: "no script failed" } }
+}

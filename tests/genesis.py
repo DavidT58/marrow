@@ -7,7 +7,8 @@ From the repository root, after `bash scripts/profiles.sh fetch`:
     python3 tests/genesis.py OUT
 
 The harness copies the cached public files of the six profiles into temporary directories, runs
-OUT on them and on altered copies, and compares the parameters with its own reading of the files.
+OUT on them, on altered copies and on the configuration rewrites of the labs, and compares the
+parameters, including those of `parameters.from_genesis`, with its own reading of the files.
 It needs $MARROW_CACHE and no network.
 """
 import datetime
@@ -21,8 +22,10 @@ import tempfile
 from fractions import Fraction
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "fixtures" / "profiles"))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT / "fixtures" / "profiles"), str(ROOT / "tools" / "reference")]
 import pins  # noqa: E402
+import reference  # noqa: E402
 
 # Profiles whose files are swapped with each other. Four of them share network magic 764824073.
 PARTNERS = {
@@ -130,12 +133,84 @@ def expected_files(launch, config, work):
     return files
 
 
+def ratio(value):
+    """A genesis ratio, a decimal or {numerator, denominator}, as n/d in lowest terms."""
+    exact = Fraction(value["numerator"], value["denominator"]) if isinstance(value, dict) else Fraction(str(value))
+    return f"{exact.numerator}/{exact.denominator}"
+
+
+def expected_ledger(launch):
+    """What `parameters.from_genesis` gives, read from the files without it."""
+    shelley, alonzo, conway = (json.loads(launch.genesis(era), parse_float=str)
+                               for era in ("shelley", "alonzo", "conway"))
+    pp = shelley["protocolParams"]
+    names = ("minFeeA", "minFeeB", "maxBlockBodySize", "maxTxSize", "maxBlockHeaderSize", "keyDeposit",
+             "poolDeposit", "eMax", "nOpt", "minPoolCost")
+    keys = ("min_fee_a", "min_fee_b", "max_block_body_size", "max_tx_size", "max_block_header_size",
+            "key_deposit", "pool_deposit", "e_max", "n_opt", "min_pool_cost")
+    nonce = pp["extraEntropy"]
+    # The ledger orders a PlutusV1 map by parameter, which for these names is their byte order.
+    models = {name: values if isinstance(values, list) else [values[key] for key in sorted(values)]
+              for name, values in alonzo["costModels"].items()}
+    units = lambda value: [value["exUnitsMem"], value["exUnitsSteps"]]
+    pool, drep = conway["poolVotingThresholds"], conway["dRepVotingThresholds"]
+    constitution, committee = conway["constitution"], conway["committee"]
+    members = sorted((0 if key.startswith("scriptHash-") else 1, key.split("-", 1)[1], expires)
+                     for key, expires in committee["members"].items())
+    return {
+        "protocol": {
+            **{key: pp[name] for key, name in zip(keys, names)},
+            "a0": ratio(pp["a0"]), "rho": ratio(pp["rho"]), "tau": ratio(pp["tau"]),
+            "protocol_version": [pp["protocolVersion"]["major"], pp["protocolVersion"]["minor"]],
+            "d": ratio(pp["decentralisationParam"]),
+            "extra_entropy": "neutral" if nonce["tag"] == "NeutralNonce" else nonce["contents"],
+            "min_utxo_value": pp["minUTxOValue"],
+        },
+        "update_quorum": shelley["updateQuorum"],
+        "max_lovelace_supply": shelley["maxLovelaceSupply"],
+        "delegates": [[key, value["delegate"], value["vrf"]] for key, value in sorted(shelley["genDelegs"].items())],
+        "alonzo": {
+            "coins_per_utxo_word": alonzo["lovelacePerUTxOWord"],
+            "prices": [ratio(alonzo["executionPrices"]["prMem"]), ratio(alonzo["executionPrices"]["prSteps"])],
+            "max_tx_units": units(alonzo["maxTxExUnits"]),
+            "max_block_units": units(alonzo["maxBlockExUnits"]),
+            "max_value_size": alonzo["maxValueSize"],
+            "collateral_percentage": alonzo["collateralPercentage"],
+            "max_collateral_inputs": alonzo["maxCollateralInputs"],
+            "cost_v1": models["PlutusV1"],
+            "cost_v2": models.get("PlutusV2"),
+        },
+        "conway": {
+            "pool_voting_thresholds": [ratio(pool[name]) for name in (
+                "motionNoConfidence", "committeeNormal", "committeeNoConfidence", "hardForkInitiation",
+                "ppSecurityGroup")],
+            "drep_voting_thresholds": [ratio(drep[name]) for name in (
+                "motionNoConfidence", "committeeNormal", "committeeNoConfidence", "updateToConstitution",
+                "hardForkInitiation", "ppNetworkGroup", "ppEconomicGroup", "ppTechnicalGroup", "ppGovGroup",
+                "treasuryWithdrawal")],
+            "committee_min_size": conway["committeeMinSize"],
+            "committee_max_term_length": conway["committeeMaxTermLength"],
+            "gov_action_lifetime": conway["govActionLifetime"],
+            "gov_action_deposit": conway["govActionDeposit"],
+            "drep_deposit": conway["dRepDeposit"],
+            "drep_activity": conway["dRepActivity"],
+            "min_fee_ref_script_cost_per_byte": ratio(conway["minFeeRefScriptCostPerByte"]),
+            "plutus_v3_cost_model": conway["plutusV3CostModel"],
+            "constitution_url": constitution["anchor"]["url"],
+            "constitution_data_hash": constitution["anchor"]["dataHash"],
+            "constitution_script": constitution.get("script"),
+            "committee": [["script" if kind == 0 else "key", digest, str(expires)]
+                          for kind, digest, expires in members],
+            "committee_threshold": ratio(committee["threshold"]),
+        },
+    }
+
+
 def expected_report(launch):
     """The report of an accepted launch, read from the files without the loader."""
     entry = launch.entry
     byron = json.loads(launch.genesis("byron"))
     shelley = json.loads(launch.genesis("shelley"), parse_float=str)
-    keys = declared(launch.config)
     start = datetime.datetime.fromisoformat(re.sub(r"\.\d+", "", shelley["systemStart"]).replace("Z", "+00:00"))
     k = byron["protocolConsts"]["k"]
     f = Fraction(str(shelley["activeSlotsCoeff"]))
@@ -145,7 +220,7 @@ def expected_report(launch):
         "network_id": shelley["networkId"],
         "requires_network_magic": entry["requires_network_magic"],
         "hard_fork_epochs": {era: entry["hard_fork_epochs"].get(era) for era in pins.FORKS},
-        "consensus_mode": keys.get("ConsensusMode"),
+        "consensus_mode": entry.get("consensus_mode"),
         "system_start": int(start.timestamp()),
         "security_param": shelley["securityParam"],
         "byron_slot_ms": int(byron["blockVersionData"]["slotDuration"]),
@@ -155,6 +230,8 @@ def expected_report(launch):
         "slots_per_kes_period": shelley["slotsPerKESPeriod"],
         "max_kes_evolutions": shelley["maxKESEvolutions"],
         "active_slots_coeff": f"{f.numerator}/{f.denominator}",
+        "pbft_signature_threshold": ratio(entry["pbft_signature_threshold"]),
+        "ledger": expected_ledger(launch),
         **{f"{era}_hash": entry["genesis"][era]["hash"] for era in pins.ERAS},
     }
 
@@ -377,6 +454,47 @@ def formats(harness, launches):
     harness.accepts("upper-case declared hashes", harness.write(upper, harness.fresh()), upper)
 
 
+def consensus_settings(harness, launches):
+    """The consensus mode and the PBFT threshold must be the profile's, after cardano-node's
+    defaults. The lab's rewrites of a configuration change neither."""
+    for name, launch in launches.items():
+        lab = launch.copy()
+        if lab.envelope:
+            tracing = {"TraceOptions": {"": {"backends": ["Stdout HumanFormatUncoloured"], "severity": "Notice"}}}
+            lab.edit_envelope(lambda c: c.__setitem__("HermodTracing", tracing))
+        else:
+            lab.config = reference.lab_config(lab.config.decode()).encode()
+        harness.accepts(f"{name} lab configuration", harness.write(lab, harness.fresh()), lab, name)
+
+        pinned = launch.entry.get("consensus_mode") or "PraosMode"
+        other = launch.copy()
+        other.setting("Consensus", "ConsensusMode", "PraosMode" if pinned == "GenesisMode" else "GenesisMode")
+        harness.refused(f"{name} other consensus mode", other, "conflict field=ConsensusMode")
+        if pinned == "PraosMode":
+            stated = launch.copy()
+            stated.setting("Consensus", "ConsensusMode", "PraosMode")
+            harness.accepts(f"{name} PraosMode stated", harness.write(stated, harness.fresh()), stated, name)
+
+        half = launch.copy()
+        half.setting("Protocol", "PBftSignatureThreshold", 0.5)
+        harness.refused(f"{name} PBFT threshold 0.5", half, "conflict field=PBftSignatureThreshold")
+
+    vector = launches["vector-mainnet"].copy()
+    vector.drop_setting("Consensus", "ConsensusMode")
+    harness.accepts("vector-mainnet without ConsensusMode", harness.write(vector, harness.fresh()), vector)
+    default = launches["prime-mainnet"].copy()
+    default.drop_setting("Protocol", "PBftSignatureThreshold")
+    harness.refused("prime-mainnet default PBFT threshold", default, "conflict field=PBftSignatureThreshold")
+    preprod = launches["cardano-preprod"]
+    downgraded = preprod.copy()
+    downgraded.drop_setting("Consensus", "ConsensusMode")
+    harness.refused("cardano-preprod GenesisMode dropped", downgraded, "conflict field=ConsensusMode")
+    # The envelope format has no threshold: a stated 0.22 is what the node takes anyway.
+    stated = preprod.copy()
+    stated.setting("Protocol", "PBftSignatureThreshold", 0.22)
+    harness.accepts("cardano-preprod envelope threshold 0.22", harness.write(stated, harness.fresh()), stated)
+
+
 def paths(harness, launches):
     """Genesis paths are relative to the configuration file; absolute paths stay absolute."""
     for name in ("vector-testnet", "cardano-preprod"):
@@ -443,6 +561,7 @@ def main(argv):
         overrides(harness, launches)
         duplicates_and_bounds(harness, launches)
         formats(harness, launches)
+        consensus_settings(harness, launches)
         paths(harness, launches)
         conflicts(harness, launches, manifest)
         program(harness, launches)

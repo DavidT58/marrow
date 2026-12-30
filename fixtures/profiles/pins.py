@@ -26,8 +26,9 @@ Reference capture procedure, for a new profile or a new upstream revision:
      tag), source.directory and the path of each file that the node configuration names, and of
      the peer snapshot that the topology names (`peer_snapshot`).
   2. Run `capture NAME` and copy the printed values into the entry.
-  3. Set the magic, network id, network-magic rule, forced hard forks and consensus mode from the
-     Shelley genesis and the node configuration. Pin the node release, CLI and client versions.
+  3. Set the magic, network id, network-magic rule, forced hard forks, consensus mode and PBFT
+     signature threshold from the Shelley genesis and the node configuration. Pin the node
+     release, CLI and client versions.
   4. Run `fetch`, `check` and `reference`. Each genesis hash must agree three times: recomputed
      here, declared by the node configuration (when it declares one) and printed by cardano-cli.
 """
@@ -39,6 +40,7 @@ import subprocess
 import sys
 import tarfile
 import urllib.request
+from fractions import Fraction
 from pathlib import Path
 
 MANIFEST = Path(__file__).resolve().parent / "manifest.json"
@@ -220,6 +222,11 @@ def check(manifest):
                 raise Failure(f"{name}: {field} is {observed[field]} in the files, {entry[field]} in the manifest")
         if keys.get("ConsensusMode") != entry.get("consensus_mode"):
             raise Failure(f"{name}: consensus_mode differs from the configuration")
+        # cardano-node takes 0.22 without the setting.
+        threshold = keys.get("PBftSignatureThreshold", "0.22")
+        if Fraction(str(threshold)) != Fraction(entry["pbft_signature_threshold"]):
+            raise Failure(f"{name}: the PBFT signature threshold is {threshold} in the configuration, "
+                          f"{entry['pbft_signature_threshold']} in the manifest")
         topology = json.loads((root / entry["topology"]["path"]).read_bytes())
         if entry["peers"] != ("legacy-producers" if "Producers" in topology else "p2p"):
             raise Failure(f"{name}: peers differs from the topology format")

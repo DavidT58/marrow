@@ -4,7 +4,7 @@ Marrow, cardano-node and Dingo v0.103.3 (ROADMAP M6, "Genesis sync").
 
     bench.py --network NAME [--source DIR] [--chunks N] [--node NODE]...
              [--runs R] [--tracing quiet|pinned] [--state full|light] [--cores N]
-             [--memory GIB] [--timeout S] [--stall S] [--source-timeout S] [--work DIR]
+             [--memory GIB] [--timeout S] [--stall S] [--source-timeout S] [--retries N] [--work DIR]
              [--report FILE] [--env NODE:NAME=VALUE]... [--keep]
              [--publish LOCAL PEER PORT | --connect LOCAL PEER PORT] [--token-file FILE]
 
@@ -46,6 +46,13 @@ bus, one that the harness makes under its own service: start that system service
 either, the benchmark refuses to run. --runs orders the nodes in a Williams design. A node
 that exits before the end of its run fails it; nothing restarts it.
 
+Separate cores do not stop other work on a host from taking cache, memory bandwidth, clock
+speed and disk time. The report counts, for each sync, the CPU time and disk traffic of both
+hosts outside the lab's own service. A run with more than the small limits of report.py does
+not count for the gate. --retries N measures such a run again at the same place in the order,
+up to N times, whatever its result was; the report keeps each void try, and a failure counts.
+So the gate needs quiet hosts and the delegated service.
+
 The Cardano profiles run Genesis selection, in which a node drops a peer that idles at a tip
 older than 36 h before it has all blocks. There the source serves 7 chunks past the end
 block (more than the header forecast), so that no candidate idles there first, and every
@@ -69,7 +76,9 @@ a memory limit of its own.
 """
 
 import argparse
+import itertools
 import json
+import math
 import os
 import platform
 import shutil
@@ -145,6 +154,8 @@ def parse_args(argv):
     parser.add_argument("--stall", type=float, default=300,
                         help="seconds without a new block that fail a sync")
     parser.add_argument("--source-timeout", type=float, default=600)
+    parser.add_argument("--retries", type=int, default=0,
+                        help="new tries of a run that other work on the hosts disturbed")
     parser.add_argument("--work", type=Path, help="folder of the data volumes and logs")
     parser.add_argument("--report", type=Path, help="JSON report")
     parser.add_argument("--env", type=env_spec, action="append", default=[])
@@ -167,8 +178,8 @@ def parse_args(argv):
         parser.error(f"--env for a node that is not run: {', '.join(sorted(unused))}")
     if args.runs is None:
         args.runs = len(kinds) * -(-report.MIN_RUNS // len(kinds)) if kinds else 1
-    if args.runs < 1 or (args.cores is not None and args.cores < 1) or args.memory < 1:
-        parser.error("--runs, --cores and --memory must be positive")
+    if args.runs < 1 or (args.cores is not None and args.cores < 1) or args.memory < 1 or args.retries < 0:
+        parser.error("--runs, --cores and --memory must be positive, and --retries not negative")
     if args.chunks is not None and args.chunks < 1:
         parser.error("--chunks must be at least 1")
     if not args.connect and args.source is None and args.network not in reference.CARDANO_NETWORKS:
@@ -277,7 +288,7 @@ def prepare(args):
         "published_node": profile["reference"]["node"], "port": NODE_PORT,
         "tracing": args.tracing, "state": args.state, "order": order,
         "cpus": cpus, "source_cpus": others, "memory": args.memory << 30,
-        "timeout": args.timeout, "stall": args.stall, "work": str(work),
+        "timeout": args.timeout, "stall": args.stall, "retries": args.retries, "work": str(work),
         "report": str((args.report or work / "report.json").resolve()), "keep": args.keep,
         "host": host(), "filesystem": filesystem(work),
     }
@@ -401,11 +412,11 @@ class Lab:
         self.plan, self.remote = plan, source
         if source is None:
             self.info, target, self.source_pid = local_source(plan)
-            self.source_cpus = plan["source_cpus"]
+            self.source_cpus, self.source_host = plan["source_cpus"], plan["host"]
         else:
             self.info, target = source.record["info"], source.record["target"]
             self.info["port"] = SOURCE_PORT
-            self.source_cpus = source.record["cpus"]
+            self.source_cpus, self.source_host = source.record["cpus"], source.record["host"]
             plan["available_chunks"] = source.record["available_chunks"]
         self.magic = self.info["magic"]
         self.version = probe.N2C_VERSIONS[plan["network"]]
@@ -422,7 +433,7 @@ class Lab:
         self.answers.update(target["unavailable"])
         if self.answers.keys() != self.requests.keys():
             raise reference.Failure("the reference and the candidates have different query sets")
-        self.unit = nodes.isolation(plan["memory"])
+        self.unit, self.disk = nodes.isolation(plan["memory"]), nodes.disk_of(plan["work"])
         if self.unit:
             say(f"each candidate runs in a cgroup of its own under {self.unit}")
 
@@ -569,33 +580,44 @@ def verify(lab, node, run, record):
 
 
 def counters(lab):
-    """Source work, streams, loopback bytes and busy time on the candidate cores."""
+    """Running totals of the source, the streams, and all other work on the hosts."""
+    others = nodes.other_cpu_seconds(lab.unit)
     if lab.remote:
-        source = lab.remote.sample()
-    else:
-        source = (nodes.cpu_seconds(lab.source_pid), 0, nodes.busy_seconds(lab.source_cpus), 0)
-    return (*source, loopback_bytes(), nodes.busy_seconds(lab.plan["cpus"]))
+        source, relay, source_busy, source_others, streams = lab.remote.sample()
+    else:  # the same host
+        source, relay, streams = nodes.cpu_seconds(lab.source_pid), 0, 0
+        source_busy, source_others = nodes.busy_seconds(lab.source_cpus), others
+    return {"source": source, "relay": relay, "source_busy": source_busy, "streams": streams,
+            "source_others": source_others, "others": others, "lo": loopback_bytes(),
+            "busy": nodes.busy_seconds(lab.plan["cpus"]),
+            "disk": nodes.other_disk_bytes(lab.unit, lab.disk)}
 
 
 def stop_and_measure(lab, process, run, before):
-    """SIGKILL the node; its resources, and the source, loopback and other work on its CPUs
+    """SIGKILL the node; its resources, and what the source, the loopback and other work used
     during the same window."""
     out = process.usage()
     window = process.elapsed()
     process.kill()  # do not leave a candidate running for a remote counter round trip
-    source, relay, used, streams, lo, busy = (end - start for end, start in zip(counters(lab), before))
-    if lab.remote and not streams:
+    spent = {name: total - before[name] for name, total in counters(lab).items()}
+    if lab.remote and not spent["streams"]:
         raise reference.Failure("a candidate reached the tip without a connection to the remote peer")
-    source_window = window * len(lab.source_cpus)
+
+    def share(seconds, cpus):
+        return None if math.isnan(seconds) else round(max(0.0, seconds) / window / cpus, 3)
+
     if lab.remote:
-        out.update(remote_sessions=streams, source_forward_cpu_s=round(relay, 3))
-    foreign = max(0.0, busy - out["cpu_s"]) / window / len(lab.plan["cpus"])
+        out.update(remote_sessions=spent["streams"], source_forward_cpu_s=round(spent["relay"], 3))
     out.update(window_s=window, data_bytes=nodes.tree_bytes(run / "db"),
-               log_bytes=(run / "node.log").stat().st_size, lo_bytes=lo,
-               source_cpu_s=round(source, 3),
-               source_cpu_fraction=round((source + relay) / source_window, 3),
-               source_busy_fraction=round(used / source_window, 3),
-               foreign_cpu_fraction=round(foreign, 3), load_average=os.getloadavg()[0])
+               log_bytes=(run / "node.log").stat().st_size, lo_bytes=spent["lo"],
+               source_cpu_s=round(spent["source"], 3),
+               source_cpu_fraction=share(spent["source"] + spent["relay"], len(lab.source_cpus)),
+               source_busy_fraction=share(spent["source_busy"], len(lab.source_cpus)),
+               foreign_cpu_fraction=share(spent["busy"] - out["cpu_s"], len(lab.plan["cpus"])),
+               host_foreign_cpu_fraction=share(spent["others"], lab.plan["host"]["cpus"]),
+               source_host_foreign_cpu_fraction=share(spent["source_others"], lab.source_host["cpus"]),
+               foreign_disk_mb_s=share(spent["disk"], 1e6),
+               load_average=os.getloadavg()[0])
     return out
 
 
@@ -676,7 +698,7 @@ def save(document, path):
 def inside(plan, source=None):
     lab = Lab(plan, source)
     document = {
-        "schema": "marrow-sync-bench/1", "network": plan["network"], "chunks": plan["chunks"],
+        "schema": "marrow-sync-bench/2", "network": plan["network"], "chunks": plan["chunks"],
         "harness": plan["harness"],
         "source": {"node": lab.info["node"], "tip": lab.end, "prefix_sha256": lab.digest,
                    "served_chunks": plan["served_chunks"], "served_tip": lab.info["tip"],
@@ -688,25 +710,36 @@ def inside(plan, source=None):
                    "memory_bytes": plan["memory"], "filesystem": plan["filesystem"],
                    "timeout_s": plan["timeout"], "stall_s": plan["stall"]},
         "tracing": plan["tracing"], "state_check": plan["state"], "nodes": plan["nodes"],
-        "order": plan["order"], "runs": [], "notes": notes(lab),
+        "order": plan["order"], "runs": [], "void": [], "notes": notes(lab),
     }
     if "UTxO" in lab.answers:
         document["source"]["utxo"] = lab.answers["UTxO"]
     if source:
-        document["source"]["host"] = source.record["host"]
+        document["source"]["host"] = lab.source_host
     planned = sum(map(len, plan["order"]))
     path = Path(plan["report"])
+    tries = itertools.count()
     try:
         for turn, order in enumerate(plan["order"]):
             for position, node in enumerate(order):
                 sequence = len(document["runs"])
-                say(f"run {sequence + 1}/{planned}: {node}")
-                record = {"sequence": sequence, "round": turn,
-                          "position": position, **run_once(lab, node, sequence)}
+                place = {"sequence": sequence, "round": turn, "position": position}
+
+                def once():
+                    say(f"run {sequence + 1}/{planned}: {node}")
+                    return {**place, **run_once(lab, node, next(tries))}
+
+                def keep(record, why):
+                    say(f"run {sequence + 1}/{planned}: {node} ready in {record['times']['ready_s']:.2f} s, "
+                        f"void: {'; '.join(why)}")
+                    document["void"].append({**record, "void": why})
+                    save(report.evaluate(document, planned), path)
+
+                record = report.settled(once, plan["retries"], keep)
                 if record["ok"]:
                     say(f"run {sequence + 1}/{planned}: {node} ready in "
                         f"{record['times']['ready_s']:.2f} s, recovered in "
-                        f"{record['times']['recovered_s']:.2f} s")
+                        f"{record['times']['recovered_s']:.2f} s; other work: {report.other_work([record])}")
                 else:
                     say(f"run {sequence + 1}/{planned}: {node} FAILED: "
                         f"{record['failure'][:2000]}")

@@ -18,7 +18,8 @@ def run(node, ready, ok=True):
                           "data_bytes": 1, "memory_limit": True, "source_cpu_fraction": 0.1,
                           "memory_max_bytes": 16 << 30, "swap_max_bytes": 0,
                           "cpus_allowed": "0", "source_busy_fraction": 0.1,
-                          "foreign_cpu_fraction": 0.02}}
+                          "foreign_cpu_fraction": 0.02, "host_foreign_cpu_fraction": 0.01,
+                          "source_host_foreign_cpu_fraction": 0.01, "foreign_disk_mb_s": 0.2}}
 
 
 def document(seconds, network="vector-mainnet", rounds=3, names=NODES):
@@ -95,9 +96,6 @@ class Gate(unittest.TestCase):
         def busy(value):
             value["runs"][0]["resources"]["source_cpu_fraction"] = 0.95
 
-        def contended(value):
-            value["runs"][0]["resources"]["foreign_cpu_fraction"] = 0.3
-
         def unlimited(value):
             value["runs"][0]["resources"]["memory_limit"] = False
 
@@ -113,10 +111,18 @@ class Gate(unittest.TestCase):
         def short(value):
             value.update(document(dict.fromkeys(NODES, 10.0)))
 
-        for change in (busy, contended, unlimited, shared, two_rounds, traced, short):
+        for change in (busy, unlimited, shared, two_rounds, traced, short):
             value = document(self.seconds)
             change(value)
             self.assertEqual(gate(value)["verdict"], "unproven", change.__name__)
+
+    def test_other_work_on_either_host_is_measured_and_small(self):
+        for key, (most, _) in report.QUIET.items():
+            for value, verdict in ((most, "pass"), (most * 1.1, "unproven"), (None, "unproven")):
+                with self.subTest(key=key, value=value):
+                    measured = document(self.seconds)
+                    measured["runs"][4]["resources"][key] = value
+                    self.assertEqual(gate(measured)["verdict"], verdict)
 
     def test_measurements_must_cover_both_cpu_sets(self):
         value = document(self.seconds)
@@ -139,6 +145,34 @@ class Gate(unittest.TestCase):
             self.assertEqual(gate(value)["verdict"], "unproven")
             del resources[key]
             self.assertEqual(gate(value)["verdict"], "unproven")
+
+
+class Void(unittest.TestCase):
+    """Only other work on the hosts gives a run a new try, never its result."""
+
+    def measure(self, tries, retries):
+        """(the run that counts, the void ones) when the runs end as `tries`, in turn."""
+        void, left = [], iter(tries)
+        return report.settled(lambda: next(left), retries, lambda run, why: void.append(run)), void
+
+    def shared(self, ready):
+        value = run("marrow", ready)
+        value["resources"]["host_foreign_cpu_fraction"] = 0.4
+        return value
+
+    def test_a_disturbed_run_is_measured_again_even_when_it_was_fast(self):
+        fast, quiet = self.shared(100.0), run("marrow", 300.0)
+        self.assertEqual(self.measure([fast, quiet], 3), (quiet, [fast]))
+
+    def test_a_slow_or_failed_run_on_quiet_hosts_counts(self):
+        for first in (run("marrow", 9000.0), run("marrow", 0, ok=False)):
+            self.assertEqual(self.measure([first, run("marrow", 300.0)], 3), (first, []))
+
+    def test_the_last_try_counts_and_still_shows_its_disturbance(self):
+        tries = [self.shared(seconds) for seconds in (100.0, 200.0, 300.0)]
+        last, void = self.measure(tries, 2)
+        self.assertEqual((last, void), (tries[2], tries[:2]))
+        self.assertTrue(report.disturbance(last))
 
 
 class Order(unittest.TestCase):

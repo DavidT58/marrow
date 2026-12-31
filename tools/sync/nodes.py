@@ -4,6 +4,7 @@ CPU set, and the resources it used."""
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -146,12 +147,21 @@ def cgroup_of(pid):
     return CGROUPS / path.strip().lstrip("/")
 
 
-def delegated_unit(own, memory):
-    """The unit cgroup in which each candidate gets `memory` bytes of its own, beside the
-    harness's cgroup `own`, a subgroup of a delegated service. Failure if there is none."""
+def lab_unit(own):
+    """The delegated service that holds this lab and nothing else: the parent of the harness's
+    cgroup `own`, or None when that is not a subgroup of a service."""
     unit = own.parent
     if own.name.endswith((".service", ".scope", ".slice")) or not unit.name.endswith(
             (".service", ".scope")):
+        return None
+    return unit
+
+
+def delegated_unit(own, memory):
+    """The unit cgroup in which each candidate gets `memory` bytes of its own, beside the
+    harness's cgroup `own`, a subgroup of a delegated service. Failure if there is none."""
+    unit = lab_unit(own)
+    if unit is None:
         raise reference.Failure(f"{own} is not a subgroup of a delegated service "
                                 "(-p Delegate=yes -p DelegateSubgroup=harness)")
     check_parent_limits(unit, memory)
@@ -173,15 +183,15 @@ def check_parent_limits(unit, memory):
 
 
 def isolation(memory):
-    """Where each candidate gets `memory` bytes and no swap of its own: None for a user systemd
-    scope, else the delegated unit cgroup to make its cgroup in. Failure if neither."""
-    if scopes_available():
+    """Where each candidate gets `memory` bytes and no swap of its own: the delegated unit of this
+    lab, or None for a user systemd scope. Failure if neither."""
+    own = cgroup_of("self")
+    if lab_unit(own) is None and scopes_available():
         return None
     try:
-        return delegated_unit(cgroup_of("self"), memory)
+        return delegated_unit(own, memory)
     except reference.Failure as error:
-        raise reference.Failure("no candidate can have a memory limit of its own: there is no "
-                                f"user systemd scope, and {error}")
+        raise reference.Failure(f"no candidate can have a memory limit of its own: {error}")
 
 
 def fields(path):
@@ -208,6 +218,39 @@ def busy_seconds(cpus):
         if name in wanted:  # user nice system idle iowait irq softirq steal
             total += sum(int(ticks[i]) for i in (0, 1, 2, 5, 6, 7))
     return total / os.sysconf("SC_CLK_TCK")
+
+
+def other_cpu_seconds(unit):
+    """CPU time that this host spent outside the lab's `unit` so far; NaN without a unit."""
+    if unit is None:
+        return math.nan
+    return busy_seconds(range(os.cpu_count())) - int(fields(unit / "cpu.stat")["usage_usec"]) / 1e6
+
+
+def disk_of(folder):
+    """"major:minor" of the whole disk that holds `folder`; None for a file system without one."""
+    device = os.stat(folder).st_dev
+    block = Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}").resolve()
+    if (block / "partition").is_file():
+        block = block.parent
+    return (block / "dev").read_text().strip() if (block / "dev").is_file() else None
+
+
+def other_disk_bytes(unit, disk):
+    """Bytes read and written on `disk` outside the lab's `unit` so far; NaN if unknown."""
+    if unit is None or disk is None or not (unit / "io.stat").is_file():
+        return math.nan
+    total = own = 0
+    for line in Path("/proc/diskstats").read_text().splitlines():
+        major, minor, _, *counts = line.split()
+        if f"{major}:{minor}" == disk:
+            total = (int(counts[2]) + int(counts[6])) * 512  # sectors read, sectors written
+    for line in (unit / "io.stat").read_text().splitlines():
+        name, *pairs = line.split()
+        if name == disk:
+            counts = dict(pair.split("=") for pair in pairs)
+            own = int(counts["rbytes"]) + int(counts["wbytes"])
+    return total - own
 
 
 def tree_bytes(folder):

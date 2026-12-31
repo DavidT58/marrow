@@ -17,11 +17,11 @@ import bridge
 import nodes
 import reference
 
-SCHEMA = "marrow-frozen-peer/3"
+SCHEMA = "marrow-frozen-peer/4"
 MAX_RECORD = 256 << 20
 MAX_CHANNELS = 4
 CONNECT_SECONDS = 15
-STATS = struct.Struct("!dddQ")  # node CPU s, copy CPU s, busy CPU s, stream count
+STATS = struct.Struct("!ddddQ")  # CPU s of the node, the copy, the source CPUs and other work; streams
 
 
 def identity(plan):
@@ -122,7 +122,7 @@ class Streams:
 def publish(path, plan, info, target, source_pid):
     """Service exactly one client. A dropped control channel ends the lab."""
     streams = Streams()
-    cpus = plan["source_cpus"]
+    cpus, unit = plan["source_cpus"], nodes.lab_unit(nodes.cgroup_of("self"))
     metadata = {key: info[key] for key in ("node", "profile", "magic", "chunks", "tip")}
     print("sync: frozen source ready for a private benchmark", flush=True)
     with bridge.accept(path, plan["source_timeout"]) as control:
@@ -134,7 +134,8 @@ def publish(path, plan, info, target, source_pid):
             while command := control.recv(1):
                 if command == b"S":
                     control.sendall(STATS.pack(nodes.cpu_seconds(source_pid), time.process_time(),
-                                               nodes.busy_seconds(cpus), streams.count))
+                                               nodes.busy_seconds(cpus), nodes.other_cpu_seconds(unit),
+                                               streams.count))
                 elif command == b"P":
                     peer = bridge.accept(path, CONNECT_SECONDS)
                     try:

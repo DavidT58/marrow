@@ -7,7 +7,14 @@ CONTROLS = ("cardano-node", "dingo")
 MIN_RUNS = 3
 MIN_CONTROL_SECONDS = 60  # below this, start-up costs and noise decide the ratio
 BUSY_SOURCE = 0.8  # of the source peer's CPUs
-FOREIGN_WORK = 0.1  # of a candidate's CPUs, used by something else
+# What other work may take during a run, at most. It shares the cores, caches, memory bandwidth,
+# clock speed or disk of the candidate or of its source.
+QUIET = {
+    "foreign_cpu_fraction": (0.05, "{:.1%} of the candidate's CPUs"),
+    "host_foreign_cpu_fraction": (0.05, "{:.1%} of all CPUs of the candidate's host"),
+    "source_host_foreign_cpu_fraction": (0.05, "{:.1%} of all CPUs of the source's host"),
+    "foreign_disk_mb_s": (20, "{:.1f} MB/s of the candidate's disk"),
+}
 # ROADMAP "Genesis sync": Marrow's median time over the faster eligible control's, at most
 # this; and the aim.
 THRESHOLDS = {"vector-mainnet": (2 / 3, 0.5)}
@@ -84,6 +91,31 @@ def cpu_list(cpus):
     return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
 
 
+def disturbance(run):
+    """What other work took from a run beyond the limits; empty when the run may count."""
+    return ["other work used " + text.format(run["resources"][key]) for key, (most, text) in QUIET.items()
+            if (run["resources"].get(key) or 0) > most]
+
+
+def other_work(runs):
+    """The most that other work used during one of these runs, as text."""
+    return ", ".join(text.format(max(run["resources"][key] for run in runs))
+                     for key, (_, text) in QUIET.items()
+                     if runs and all(run["resources"].get(key) is not None for run in runs)) or "not measured"
+
+
+def settled(once, retries, keep):
+    """The run of once() that counts. Other work on the hosts voids a try: keep(run, why) gets it
+    and once() runs again, up to `retries` times. No result voids a try, and a failure counts."""
+    while True:
+        run = once()
+        why = disturbance(run) if run["ok"] else []
+        if not why or not retries:
+            return run
+        keep(run, why)
+        retries -= 1
+
+
 def lab_gate(report):
     """The verdict of the comparison measured here: pass, fail or unproven."""
     names, runs, limits = list(report["nodes"]), report["runs"], report["limits"]
@@ -122,10 +154,11 @@ def lab_gate(report):
     elif any(max(run["resources"]["source_cpu_fraction"], run["resources"]["source_busy_fraction"])
              > BUSY_SOURCE for run in done):
         reasons.append("the source peer was busy: it may have limited a candidate")
-    if foreign := max((run["resources"]["foreign_cpu_fraction"] for run in done), default=0):
-        if foreign > FOREIGN_WORK:
-            reasons.append(f"other work used up to {foreign:.0%} of a candidate's CPUs: "
-                           "run on an idle host")
+    if any(run["resources"].get(key) is None for run in done for key in QUIET):
+        reasons.append("no measurement of other work on the hosts: run the lab as a delegated service")
+    if shared := [why for why in map(disturbance, done) if why]:
+        reasons.append(f"{len(shared)} of {len(done)} runs did not have quiet hosts: "
+                       f"{'; '.join(shared[0])}")
     if report["source"]["tip"]["era"] == "Byron":
         reasons.append("the prefix ends in Byron: no ledger state to compare")
     elif report["state_check"] != "full":
@@ -223,7 +256,10 @@ def render(report):
         if not run["ok"]:
             lines.append(f"failed: run {run['sequence']} {run['node']}: "
                          f"{run['failure'].splitlines()[0][:300]}")
-    lines.append("")
+    lines += ["", f"other work, at most: {other_work([run for run in report['runs'] if run['ok']])}"]
+    for run in report["void"]:
+        lines.append(f"void: {run['node']} ready in {run['times']['ready_s']:.2f} s, measured again: "
+                     f"{'; '.join(run['void'])}")
     for control, entry in gate["controls"].items():
         why = "eligible" if entry["eligible"] else "excluded: " + "; ".join(entry["reasons"])
         lines.append(f"control {control}: {why}")

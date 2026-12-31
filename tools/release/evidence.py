@@ -65,7 +65,7 @@ import report  # noqa: E402  the lab gate
 POINTS = ROOT / "tools/state/points.json"
 SCHEMA = "marrow-release-evidence/2"
 BUILD_SCHEMA = "marrow-build-record/2"
-SYNC_SCHEMA = "marrow-sync-bench/1"
+SYNC_SCHEMA = "marrow-sync-bench/2"
 BUILD = ["make", "image"]
 # The offline steps of `make image` and its pinned inputs; the bundle holds the network pins.
 INPUTS = ("Makefile", "scripts/build.sh", "tools/isolate/isolate.py",  # the offline steps

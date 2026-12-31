@@ -34,8 +34,9 @@ With --stock-peer a stock node of the profile is the direct other side, on P2P p
 sees the target dial from its listening port, also directly after a restart of the target. A
 node 11 peer matches the target as a behindFirewall local root and syncs from it over the
 target's dial. When both sides dial at once (iptables holds the SYNs in a nested network
-namespace until both are sent), the two dials make one connection that both use. The stock
-nodes run in PraosMode, since the chain is old.
+namespace until both are sent), the two dials make one connection that both use. An
+InitiatorOnly local root of the target can still dial it: the producer whose only upstream is
+the target. The stock nodes run in PraosMode, since the chain is old.
 """
 import argparse
 import collections
@@ -661,10 +662,15 @@ def direct(args, work):
             assert seen() == {relay.RELAY_PORT}, f'the stock peer sees source ports {seen()}'
         print(f'{info["profile"]}: the stock peer matched the target as its behindFirewall root and syncs from it '
               f'over the dial of the target', flush=True)
-    crossing = work / 'cross'
-    crossing.mkdir()
-    subprocess.run(['unshare', '--user', '--map-current-user', '--keep-caps', '--net', '--', sys.executable,
-                    os.path.abspath(__file__), *sys.argv[1:], '--cross', str(crossing)], check=True)
+    for case in NESTED:
+        # cardano-node 10.1.4 binds its listening port for every dial, so that no producer can dial
+        # it back: the control of that case is node 11.
+        if case == 'one-way' and args.stock and not cardano:
+            continue
+        folder = work / case
+        folder.mkdir()
+        subprocess.run(['unshare', '--user', '--map-current-user', '--keep-caps', '--net', '--', sys.executable,
+                        os.path.abspath(__file__), *sys.argv[1:], '--nested', case, str(folder)], check=True)
 
 
 def crossed(args, work):
@@ -697,6 +703,41 @@ def crossed(args, work):
         assert link() == dials, f'the connections changed to {link()}'
     print(f'{info["profile"]}: both sides dialed at once: one connection, the target synced to block '
           f'{info["tip"]["block"]} over it, and it stayed for {QUIET} s', flush=True)
+
+
+def one_way(args, work):
+    """An InitiatorOnly local root, as an operator's block producer whose only upstream is the
+    target: the target's dial takes another port, so that the producer can dial the listening one.
+    The producer's dials are refused until the target's dial is up. Runs in its own network
+    namespace."""
+    info, _, env, chain = direct_setup(work)
+    subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
+    refused = ['INPUT', '-p', 'tcp', '--syn', '--dport', str(relay.RELAY_PORT), '-j', 'REJECT',
+               '--reject-with', 'tcp-reset']
+    subprocess.run(['iptables', '-A', *refused], check=True)
+    other = work / 'other'
+    seed(other / 'producer/db', info)
+    config = peer_config(work, args.sharing) if args.stock else configure(work, False, args.sharing)
+    topology, sock = work / 'topology.json', work / 'node.socket'
+    write_roots(topology, [group(PEER_PORT, diffusionMode='InitiatorOnly')])
+    link = lambda: {(local, remote) for local, remote, state in sockets()
+                    if state == ESTABLISHED and {local, remote} & {relay.RELAY_PORT, PEER_PORT}}
+    with stock_peer(other / 'producer', peer_config(other), [group(relay.RELAY_PORT)]) as peer, \
+            running(args, work, config, topology, sock, env) as process:
+        wait_for(lambda: any(remote == PEER_PORT for _, remote in link()), 'dial of the target', [peer, process],
+                 max(args.timeout, 600))
+        subprocess.run(['iptables', '-D', *refused], check=True)
+        wait_for(lambda: at_point(sock, *chain), 'target tip over its InitiatorOnly dial', [peer, process],
+                 max(args.timeout, 600))
+        # Two connections, two ends each: the dial of the producer beside the one of the target.
+        # The producer retries its refused dial after a back-off.
+        wait_for(lambda: (PEER_PORT, relay.RELAY_PORT) in link() and len(link()) == 4,
+                 'connection that the producer dialed beside the one of the target', [peer, process], 200)
+    print(f'{info["profile"]}: the target dialed its InitiatorOnly root from another port, and that '
+          f'producer dialed the listening port', flush=True)
+
+
+NESTED = {'cross': crossed, 'one-way': one_way}  # each needs a network namespace of its own
 
 
 def table(sent, sender, mode):
@@ -794,14 +835,14 @@ if __name__ == '__main__':
     parser.add_argument('--no-peer-sharing', dest='sharing', action='store_false')
     parser.add_argument('--timeout', type=int, default=60, help='seconds for each reply or step')
     parser.add_argument('--stock-peer', action='store_true', help='a stock node is the direct other side')
-    parser.add_argument('--cross', type=Path, help=argparse.SUPPRESS)  # the dial in its own namespace
+    parser.add_argument('--nested', nargs=2, metavar=('CASE', 'DIR'), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.stock == bool(args.binary) or args.stock and args.mode != 'run':
         parser.error('give a Marrow executable, or --stock without --mode serve')
     if args.initiator_only and args.mode == 'serve':
         parser.error('--initiator-only sets DiffusionMode of the run mode')
-    if args.cross:
-        crossed(args, args.cross)
+    if args.nested:
+        NESTED[args.nested[0]](args, Path(args.nested[1]))
         sys.exit()
     with tempfile.TemporaryDirectory(prefix='marrow-duplex-') as directory:
         (direct if args.stock_peer else exercise)(args, Path(directory))

@@ -9,6 +9,8 @@ files must already be in the reference cache. `serve` builds any missing history
 clean stop, `run` reopens both stores without a peer. Both APIs must serve the specified
 point before and after the reads in each mode. This is a correctness check, not a sync or
 performance measurement. NEW holds the indexed copy, logs and report.json.
+Add --members FILE to compare every page of active stake and live delegations against the
+stock `epoch.py dump --detail` file of this network and point, in both launch modes.
 """
 import argparse
 import contextlib
@@ -26,6 +28,7 @@ import paired
 from paired import nodes, reference, workload
 sys.path.insert(0, str(paired.HERE.parents[1] / 'tests'))
 import relay  # noqa: E402
+import members  # noqa: E402
 
 PORTS = paired.PORTS['marrow']
 
@@ -111,6 +114,7 @@ def run(args):
     profile = next((p for p in pins['profiles'] if p['name'] == network), None)
     if profile is None:
         raise reference.Failure(f'no profile for {network}')
+    reader = members.Members(args.members, network, point) if args.members else None
     root = Path(os.environ.get('MARROW_CACHE') or Path.home() / '.cache/marrow/m0')
     exe = args.marrow.resolve()
     specs = {'marrow': {'binary': str(exe), 'env': {}}}
@@ -134,6 +138,8 @@ def run(args):
             elapsed = wait_ready(proc, mode, point, args.timeout)
             print(f'{mode}: both APIs serve slot {point["slot"]} after {elapsed} s', flush=True)
             checks = [probe(*item) for item in manifests]
+            if reader:
+                checks.append({'api': 'blockfrost-members', **reader.check(PORTS['blockfrost'])})
             if problem := point_error(point):
                 raise reference.Failure(f'{mode} left the point: {problem}')
             relay.check_running(proc)
@@ -148,6 +154,7 @@ def main():
     parser.add_argument('--database', type=Path, required=True)
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--manifest', type=Path, action='append', required=True)
+    parser.add_argument('--members', type=Path, help='the stock epoch report with detailed rows')
     parser.add_argument('--timeout', type=int, default=3600, help='seconds to open or build the index, per mode')
     args = parser.parse_args()
     try:

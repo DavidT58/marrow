@@ -82,7 +82,7 @@ def span(b, i):
 # The JSON of db-sync, as cardano-api's metadataValueToJsonNoSchema writes it.
 
 def nesting(v):
-    """db-sync keeps no JSON past 6 structured keys nested in one another."""
+    """This node keeps no JSON past 8 structured keys nested in one another; db-sync does."""
     if isinstance(v, Map):
         return max([0] + [max(1 + nesting(k) if isinstance(k, list) else 0, nesting(val)) for k, val in v])
     if isinstance(v, list):
@@ -123,7 +123,7 @@ def key(k):
 
 
 def value_json(v):
-    return "null" if nesting(v) > 6 else text(v, False)
+    return "null" if nesting(v) > 8 else text(v, False)
 
 
 # The canonical CBOR of the ledger's metadata.

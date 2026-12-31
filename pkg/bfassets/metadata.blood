@@ -7,6 +7,14 @@ namespace bfassets
 // Metadata nests without limit; an asset description needs a few levels.
 priv const MAX_DEPTH: u64 = 128
 priv const SAFE_INTEGER: u64 = 9_007_199_254_740_991
+// The most JSON that the CIP-25 entries of one block take. A list or map that is a key is its own
+// JSON as text, which each key above it escapes once more: the text of nested keys doubles at each
+// level, and 40 levels in a small transaction would take a terabyte. db-sync keeps it and
+// Blockfrost shows it; this holds any transaction of 32 KiB with such keys nested 8 deep.
+const MAX_BLOCK_JSON: u64 = 33_554_432
+// A key that an asset name can equal is JSON of at most its 32 bytes, which the measure of
+// [[extent]] counts as far less than this.
+priv const MAX_NAME_JSON: u64 = 1024
 
 // CIP-67 asset name labels: the label number and its CRC-8.
 const REFERENCE_LABEL: [u8; 4] = [0x00, 0x06, 0x43, 0xb0] // 100
@@ -203,6 +211,93 @@ priv fn node_of(data: [u8]) -> Node fails { cbor.Error } {
     metadatum(mut d, data, 1)?
 }
 
+/// The length of the JSON that [[metadatum]] writes for a value, or more, with the `"` and `\` in
+/// it, which a string of that text escapes.
+@derive(Copy)
+priv struct Extent {
+    len: u64 = 0
+    quotes: u64 = 0
+    slashes: u64 = 0
+}
+
+// The JSON string of a text of the extent `e`.
+priv fn Extent.quoted(e: Extent) -> Extent {
+    Extent { len: e.len + e.quotes + e.slashes + 2, quotes: e.quotes + 2, slashes: 2 * e.slashes + e.quotes }
+}
+
+priv fn Extent.add(mut to: Extent, e: Extent) {
+    to.len += e.len
+    to.quotes += e.quotes
+    to.slashes += e.slashes
+}
+
+// The JSON string of the bytes of a text. A byte that is not ASCII counts as U+FFFD, which a
+// lossy reading can make of it.
+priv fn string_extent(text: [u8]) -> Extent {
+    let out = Extent { len: 2, quotes: 2 }
+    for byte in text {
+        if byte == '"' {
+            out.len += 2
+            out.quotes += 1
+            out.slashes += 1
+        } else if byte == '\\' {
+            out.len += 2
+            out.slashes += 2
+        } else if byte < 0x20 {
+            out.len += 6
+            out.slashes += 1
+        } else {
+            out.len += if byte < 0x80 { 1 } else { 3 }
+        }
+    }
+    out
+}
+
+/// The extent of the value at `d`, without building its text. Fails as [[metadatum]] does past
+/// MAX_DEPTH, and when the text would be longer than `max`.
+priv fn extent(mut d: cbor.Decoder, data: [u8], depth: u64, max: u64) -> Extent fails { cbor.Error } {
+    if depth > MAX_DEPTH { fail cbor.Error { at: d.at(), fault: .DepthLimit { max: MAX_DEPTH } } }
+    let at = d.at()
+    let kind = d.peek_kind(data)?
+    let out = Extent { len: 2 }
+    if kind is .Array || kind is .Map {
+        let map = kind is .Map
+        let length = if map { d.map(data)? } else { d.array(data)? }
+        let read: u64 = 0
+        while more(mut d, data, length, read)? {
+            if map {
+                // A key is a string. That of a text or byte string key is the value's.
+                let key_kind = d.peek_kind(data)?
+                let key = extent(mut d, data, depth + 1, max)?
+                let number = key_kind is .Unsigned || key_kind is .Negative
+                out.add(if number || key_kind is .Array || key_kind is .Map { key.quoted() } else { key })
+                out.len += 1
+            }
+            out.add(extent(mut d, data, depth + 1, max)?)
+            out.len += 1
+            read += 1
+            if out.len > max { fail cbor.Error { at, fault: .BufferTooLarge { size: out.len, max } } }
+        }
+    } else {
+        out = match d.next(data)? {
+            .Unsigned { .. } | .Negative { .. } => Extent { len: 21 },
+            .Bytes { len, .. } => Extent { len: 2 * len + 4, quotes: 2 },
+            .BytesIndef => Extent { len: 2 * chunks(mut d, data)?.len() + 4, quotes: 2 },
+            .Text { start, len } => string_extent(data[start..start + len]),
+            .TextIndef => string_extent(chunks(mut d, data)?.view_of()),
+            _ => fail wire.invalid(at),
+        }
+    }
+    if out.len > max { fail cbor.Error { at, fault: .BufferTooLarge { size: out.len, max } } }
+    out
+}
+
+// The length that [[extent]] gives for the one metadatum `data`.
+priv fn measure(data: [u8], max: u64) -> u64 fails { cbor.Error } {
+    let d = decoder(data)?
+    extent(mut d, data, 1, max)?.len
+}
+
 /// An entry of a metadata map, its value still CBOR.
 priv struct Pair {
     key: str
@@ -211,19 +306,46 @@ priv struct Pair {
     value: Vec<u8>
 }
 
-priv fn pairs(data: [u8]) -> Option<Vec<Pair>> fails { cbor.Error } {
+// The entries of a map that a lookup can match. A list or map key is its JSON, which starts with
+// `[` or `{`, so only an asset name `wanted` of that form needs it.
+priv fn pairs(data: [u8], wanted: str = "") -> Option<Vec<Pair>> fails { cbor.Error } {
     let d = decoder(data)?
     if !(d.peek_kind(data)? is .Map) { return .None }
     let length = d.map(data)?
     let out: Vec<Pair> = []
-    while more(mut d, data, length, out.len())? {
-        let bytes = d.peek_kind(data)? is .Bytes
-        let key = key_text(mut d, data, 1)?
+    let read: u64 = 0
+    let structured = wanted.starts_with("[") || wanted.starts_with("{")
+    while more(mut d, data, length, read)? {
+        let kind = d.peek_kind(data)?
+        let key: Option<str> = if !(kind is .Array || kind is .Map) {
+            .Some(key_text(mut d, data, 1)?)
+        } else {
+            let at = d.at()
+            d.skip(data)?
+            if structured && name_sized(data[at..d.at()]) {
+                .Some(node_of(data[at..d.at()])?.json.clone())
+            } else {
+                .None
+            }
+        }
         let start = d.at()
         d.skip(data)?
-        out.push(Pair { key: move key, bytes, value: data[start..d.at()].to_vec() })
+        read += 1
+        if move key is .Some(text) {
+            out.push(Pair { key: move text, bytes: kind is .Bytes, value: data[start..d.at()].to_vec() })
+        }
     }
     .Some(out)
+}
+
+// Whether the JSON of the key `data` can be as short as an asset name.
+priv fn name_sized(data: [u8]) -> bool {
+    try {
+        let _ = measure(data, MAX_NAME_JSON)?
+        true
+    } catch {
+        cbor.Error { .. } => false,
+    }
 }
 
 /// The value of the last entry with this key: the one that a JSON reader keeps.
@@ -236,9 +358,9 @@ priv fn last(list: [Pair], key: str) -> Option<Vec<u8>> {
     }
 }
 
-priv fn child(list: [Pair], key: str) -> Option<Vec<Pair>> fails { cbor.Error } {
+priv fn child(list: [Pair], key: str, wanted: str = "") -> Option<Vec<Pair>> fails { cbor.Error } {
     let .Some(value) = last(list, key) else { return .None }
-    pairs(value.view_of())?
+    pairs(value.view_of(), wanted)?
 }
 
 /// Whether JavaScript takes the value as true.
@@ -301,17 +423,19 @@ priv fn keyed_by_bytes(root: [Pair], policy_key: str, name_key: str) -> bool fai
 
 /// The entry of an asset in the value of label 721, by `getOnchainMetadata`: the standard (1 or 2,
 /// or 0 when the entry fails the schema) and the entry's JSON, empty when the entry is not an
-/// object. `.None`: the value has no entry for the asset.
-fn cip25(metadata: [u8], policy: [u8], name: [u8]) -> Option<(u8, str)> fails { cbor.Error } {
+/// object. `.None`: the value has no entry for the asset. `left` is the JSON that the block may
+/// still take, less that of this entry: a longer one fails with `.BufferTooLarge`.
+fn cip25(metadata: [u8], policy: [u8], name: [u8], mut left: u64) -> Option<(u8, str)> fails { cbor.Error } {
     let .Some(root) = pairs(metadata)? else { return .None }
     let standard = version(root.view_of())?
     let policy_hex = std.enc.hex_str(policy)
+    let text = std.text.from_utf8_lossy(name)
     let found: Option<Vec<u8>> = .None
     let exact = false
     if standard == 1 {
-        let .Some(assets) = child(root.view_of(), policy_hex)? else { return .None }
+        let .Some(assets) = child(root.view_of(), policy_hex, text)? else { return .None }
         // The asset name as text, or its hex when the name was not written as text.
-        found = last(assets.view_of(), std.text.from_utf8_lossy(name))
+        found = last(assets.view_of(), text)
         if found is .None { found = truthy_value(assets.view_of(), std.enc.hex_str(name))? }
         exact = found.is_some()
     } else if standard == 2 {
@@ -324,11 +448,13 @@ fn cip25(metadata: [u8], policy: [u8], name: [u8]) -> Option<(u8, str)> fails { 
         }
         if !exact {
             // A version 2 entry with the text keys of version 1 is shown, but is not valid.
-            let .Some(assets) = child(root.view_of(), policy_hex)? else { return .None }
-            found = truthy_value(assets.view_of(), std.text.from_utf8_lossy(name))?
+            let .Some(assets) = child(root.view_of(), policy_hex, text)? else { return .None }
+            found = truthy_value(assets.view_of(), text)?
         }
     }
     let .Some(data) = found else { return .None }
+    // Measured before it is built: nested keys can make the text far longer than the transaction.
+    left -= measure(data.view_of(), left)?
     let entry = node_of(data.view_of())?
     let accepted: u8 = if exact && entry.shape.cip25 { standard } else { 0 }
     let json: str = if entry.shape.object { entry.json.clone() } else { "" }

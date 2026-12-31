@@ -31,9 +31,9 @@ NAMESPACE = ("unshare", "--user", "--map-root-user", "--pid", "--fork", "--mount
 class Check:
     """One run of lifecyclecheck in a fresh directory."""
 
-    def __init__(self, binary, grace, costs=None, prefix=()):
+    def __init__(self, binary, costs=None, prefix=()):
         self.dir = tempfile.mkdtemp(prefix="marrow-lifecycle-")
-        argv = [*prefix, binary, self.dir, str(grace)] + ([costs] if costs else [])
+        argv = [*prefix, binary, self.dir] + ([costs] if costs else [])
         self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         self.nested = bool(prefix)
         self.pid = None
@@ -117,7 +117,7 @@ def umask():
 
 
 def graceful(binary, prefix=()):
-    with Check(binary, 30, prefix=prefix) as run:
+    with Check(binary, prefix=prefix) as run:
         mode, child = run.ready()
         found = threads(run.pid)
         with open(f"/proc/{run.pid}/maps") as maps:
@@ -138,7 +138,7 @@ def graceful(binary, prefix=()):
 
 
 def second_signal(binary, costs, first, second, prefix=()):
-    with Check(binary, 30, costs, prefix) as run:
+    with Check(binary, costs, prefix) as run:
         run.ready()
         run.kill(first)
         run.expect("stop")
@@ -149,20 +149,6 @@ def second_signal(binary, costs, first, second, prefix=()):
         code, err = run.finish()
         assert code == 128 + second and "second stop signal" in err, (code, err)
         return time.monotonic() - sent
-
-
-def deadline(binary, costs, prefix=()):
-    with Check(binary, 1, costs, prefix) as run:
-        run.ready()
-        sent = time.monotonic()
-        run.kill(signal.SIGTERM)
-        run.expect("stop")
-        run.expect("stuck")
-        code, err = run.finish()
-        seconds = time.monotonic() - sent
-        assert code == 128 + signal.SIGALRM and "deadline passed" in err, (code, err)
-        assert 0.9 <= seconds < 10, seconds
-        return seconds
 
 
 def main():
@@ -177,16 +163,12 @@ def main():
         print(f"ok graceful: reload, stop, drain, exit 0; {count} threads keep the signals blocked")
         took = second_signal(binary, costs.name, signal.SIGINT, signal.SIGTERM)
         print(f"ok second signal while stuck in Go: exit 143 after {took:.3f} s")
-        took = deadline(binary, costs.name)
-        print(f"ok deadline while stuck in Go: exit 142 after {took:.3f} s")
         if subprocess.run([*NAMESPACE, "true"], capture_output=True).returncode != 0:
             print("skip pid 1: no unprivileged user namespace")
             return
         graceful(binary, NAMESPACE)
         took = second_signal(binary, costs.name, signal.SIGINT, signal.SIGINT, NAMESPACE)
         print(f"ok pid 1: graceful stop, and a second SIGINT while stuck exits 130 after {took:.3f} s")
-        took = deadline(binary, costs.name, NAMESPACE)
-        print(f"ok pid 1: deadline while stuck exits 142 after {took:.3f} s")
 
 
 if __name__ == "__main__":

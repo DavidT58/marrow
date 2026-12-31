@@ -6,20 +6,22 @@
 /// so the Go evaluator and RocksDB never take them. The service loop calls [[Guard.poll]] between
 /// its turns. Bound each turn: a blocked signal does not end a wait.
 ///
-/// The first SIGINT or SIGTERM starts a drain with a deadline. The second one, or the deadline, ends
-/// the process at once with `128 + signal`, also when the loop is stuck and when the process is
-/// PID 1. SIGHUP asks for a reload; during a drain it is dropped. After [[Guard.watch_parent]], the
-/// end of the parent's pipe starts the same drain.
+/// The first SIGINT or SIGTERM starts a drain. The drain has no deadline of its own, as in
+/// cardano-node: the supervisor's deadline applies. The second signal ends the process at once with
+/// `128 + signal`, also when the drain is stuck and when the process is PID 1. SIGHUP asks for a
+/// reload; during a drain it is dropped. After [[Guard.watch_parent]], the end of the parent's pipe
+/// starts the same drain.
 ///
 /// A child that `std.sys` starts gets none of this: the block is lifted and no handler survives
-/// `exec`. SIGPIPE keeps its default action: sockets send with `MSG_NOSIGNAL`. Do not ignore it for
-/// the whole process, or each child inherits the ignore unless `SpawnOptions.reset_sigpipe` is set.
+/// `exec`. SIGPIPE keeps its default action: sockets send with `MSG_NOSIGNAL`, and the log writes
+/// with `write_out_no_sigpipe`. Do not ignore it for the whole process, or each child inherits the
+/// ignore unless `SpawnOptions.reset_sigpipe` is set.
 namespace lifecycle
 
-/// The C side: the hard stop of `stop.c`, the pipe of the parent of `parent.c`, the file system
-/// sizes of `space.c` and the descriptor limit of `limits.c`.
+/// The C side: the signals of a stop in `stop.c`, the pipe of the parent of `parent.c`, the file
+/// system sizes of `space.c` and the descriptor limit of `limits.c`.
 pub extern service Native {
-    priv fn stop(seconds: u32, signals: i32) = "marrow_lifecycle_stop"
+    priv fn stop(signals: i32) = "marrow_lifecycle_stop"
     priv fn disarm() = "marrow_lifecycle_disarm"
     priv fn parent_open(fd: i32) -> i32 = "marrow_lifecycle_parent_open"
     priv fn parent_read(fd: i32) -> i32 = "marrow_lifecycle_parent_read"
@@ -36,9 +38,8 @@ pub fn raise_descriptors() -> u64 needs { Native } { Native.descriptors() }
 pub enum Request {
     /// SIGHUP: read the reloadable configuration again.
     Reload,
-    /// Drain, then return from `main` before `deadline_ns` on the clock of `std.perf.now_ns`.
-    /// Reported once.
-    Stop { deadline_ns: u64 },
+    /// Drain, then return from `main`. Reported once.
+    Stop,
 }
 
 /// Why [[Guard.open]] refused.
@@ -50,11 +51,10 @@ pub enum Refused {
 
 pub linear struct Guard {
     priv watcher: std.sys.SignalWatcher,
-    priv grace_s: u32,
     /// Set by the first stop.
-    priv deadline: Option<u64>,
+    priv stopped: bool = false,
     /// The stop that [[Guard.poll]] has not reported yet.
-    priv pending: bool,
+    priv pending: bool = false,
     priv reload: bool = false,
     /// The descriptor of `--shutdown-ipc`, which stays the caller's: the guard does not close it.
     priv parent: Option<i32> = .None,
@@ -62,17 +62,16 @@ pub linear struct Guard {
     priv unexpected: bool = false,
 }
 
-/// Blocks SIGINT, SIGTERM and SIGHUP. A stop gives the node `grace_s` seconds to drain.
-pub fn Guard.open(grace_s: u32) -> Guard
+/// Blocks SIGINT, SIGTERM and SIGHUP.
+pub fn Guard.open() -> Guard
     needs { std.sys.Fs, std.sys.Signals } fails { std.sys.IoError, Refused }
-    requires grace_s > 0
 {
     let count: u64 = std.sys.Fs.list("/proc/self/task")?.len()
     if count != 1 {
         fail Refused.Threads { count }
     }
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
-    Guard { watcher, grace_s, deadline: .None, pending: false }
+    Guard { watcher }
 }
 
 /// Check for a stop while starting the node. Keep SIGHUP until the service
@@ -84,7 +83,7 @@ pub fn Guard.stopping(mut g: Guard) -> bool
     while std.sys.Signals.try_recv(g.watcher)? is .Some(signal) {
         if signal != .Hup {
             g.stop(1)
-        } else if g.deadline is .None {
+        } else if !g.stopped {
             g.reload = true
         }
     }
@@ -92,7 +91,7 @@ pub fn Guard.stopping(mut g: Guard) -> bool
     if g.parent is .Some(fd) {
         g.read_parent(fd)?
     }
-    g.deadline.is_some()
+    g.stopped
 }
 
 /// Watches `fd`, the inherited descriptor of `--shutdown-ipc`: the read end of a pipe whose write end
@@ -116,7 +115,7 @@ pub fn Guard.unexpected_input(g: Guard) -> bool {
 
 /// Looks at the pipe without waiting; its end or data starts the drain. Reads nothing after a stop.
 priv fn Guard.read_parent(mut g: Guard, fd: i32) needs { Native } fails { std.sys.IoError } {
-    if g.deadline is .Some(_) {
+    if g.stopped {
         return
     }
     let got: i32 = Native.parent_read(fd)
@@ -137,9 +136,9 @@ pub fn Guard.poll(mut g: Guard) -> Option<Request>
         g.reload = false
         return .Some(.Reload)
     }
-    if g.pending && g.deadline is .Some(deadline_ns) {
+    if g.pending {
         g.pending = false
-        return .Some(.Stop { deadline_ns })
+        return .Some(.Stop)
     }
     .None
 }
@@ -150,12 +149,7 @@ pub fn Guard.request_stop(mut g: Guard) needs { Native } {
     g.stop(0)
 }
 
-/// The deadline of the stop, on the clock of `std.perf.now_ns`, once one started.
-pub fn Guard.deadline(g: Guard) -> Option<u64> {
-    g.deadline
-}
-
-/// Cancels the deadline and restores the signals. Call it last.
+/// Restores the signals. Call it last.
 pub fn Guard.close(move g: Guard) needs { Native, std.sys.Signals } fails { std.sys.IoError } {
     let Guard { watcher, .. } = move g
     Native.disarm()
@@ -164,9 +158,9 @@ pub fn Guard.close(move g: Guard) needs { Native, std.sys.Signals } fails { std.
 
 /// Starts the drain after `signals` stop signals; the first stop wins.
 priv fn Guard.stop(mut g: Guard, signals: i32) needs { Native } {
-    if g.deadline is .None {
-        Native.stop(g.grace_s, signals)
-        g.deadline = .Some(std.perf.now_ns() + g.grace_s.to_u64() * 1_000_000_000)
+    if !g.stopped {
+        Native.stop(signals)
+        g.stopped = true
         g.pending = true
     }
 }

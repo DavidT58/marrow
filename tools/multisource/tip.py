@@ -281,7 +281,7 @@ def run(args, scenario, stall, system, work):
     log = folder / "relay/node.log"
     if log.exists():
         warnings = [line for line in log.read_text(errors="replace").splitlines()
-                    if line.startswith(("marrow warn", "marrow error"))]
+                    if line.partition(" ")[2].startswith(("marrow warn", "marrow error"))]
         facts["warnings"], facts["warning_lines"] = len(warnings), warnings[:5]
         if args.logs:
             (args.logs / f"{scenario}-{system.name}.log").write_bytes(log.read_bytes())

@@ -611,10 +611,11 @@ class Side:
         if self.marrow:
             stop_process(self.marrow.process, signal.SIGTERM, 180)
             self.result["marrow_warnings"] = dict(collections.Counter(
-                re.sub(r"\d+", "N", line)[:300]
+                re.sub(r"\d+", "N", message)[:300]
                 for path in self.marrow.folder.glob("node*.log")
                 for line in path.read_text(errors="replace").splitlines()
-                if line.startswith(("marrow warn", "marrow error"))).most_common(30))
+                # After the time of the line.
+                if (message := line.partition(" ")[2]).startswith(("marrow warn", "marrow error"))).most_common(30))
         if self.upstream:
             self.upstream.stop()
         if self.postgres:

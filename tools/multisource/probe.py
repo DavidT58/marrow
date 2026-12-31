@@ -242,7 +242,7 @@ def scenario_run(args, name, system, chain, info, version, work, prefix, clock):
     log = folder / "node.log"
     if log.exists():
         warnings = [line for line in log.read_text(errors="replace").splitlines()
-                    if line.startswith(("marrow warn", "marrow error"))]
+                    if line.partition(" ")[2].startswith(("marrow warn", "marrow error"))]
         facts["warnings"], facts["warning_lines"] = len(warnings), warnings[:5]
         if args.logs:
             shutil.copyfile(log, args.logs / f"{name}-{system.name}.log")

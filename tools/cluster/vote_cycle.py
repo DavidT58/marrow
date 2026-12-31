@@ -869,8 +869,9 @@ class Lifecycle(genesis11.Lab):
         found = {}
         for path in sorted(self.run.glob("relay/node*.log")):
             for line in path.read_text(errors="replace").splitlines():
-                if line.startswith(("marrow warn", "marrow error")):
-                    found[line[:300]] = found.get(line[:300], 0) + 1
+                message = line.partition(" ")[2]  # after the time of the line
+                if message.startswith(("marrow warn", "marrow error")):
+                    found[message[:300]] = found.get(message[:300], 0) + 1
         return dict(list(found.items())[:12])
 
     def keep(self, target, report):

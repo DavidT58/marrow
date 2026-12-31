@@ -1275,6 +1275,25 @@ def recovery_completes(lab):
     check_exit(process, launch)
 
 
+@check('startup:run:clean-stop-mark', needs='immutable')
+def clean_stop_mark(lab):
+    """A stop at --shutdown-on-block-synced is a clean stop, and a start that ends early keeps the
+    mark: the next start trusts the store."""
+    store, _ = store_of(lab)  # a replay leaves no mark
+    launch = lab.node('vector-testnet', '--shutdown-on-block-synced', '0')
+    shutil.copytree(store, launch.database)
+    limit = lab.start(launch)
+    assert limit.exit(600) == 0, limit.context()
+    launch = lab.node('vector-testnet')
+    with listener(RELAY_PORT):
+        early = lab.start(launch, 'early.log')
+        assert early.exit(600) == 1, early.context()
+    again = lab.start(launch, 'restart.log')
+    socket_ready(again, launch, 600)
+    assert 'the last stop was clean' in again.output(), again.context()
+    check_exit(again, launch)
+
+
 # A sync against the private stock peer of tools/reference/reference.py.
 
 def peer_info():

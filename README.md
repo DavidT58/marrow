@@ -48,6 +48,8 @@ In `serve` mode, `plugins.mempool.config.evictionWatermark` and `rejectionWaterm
 
 In `serve` mode, `localStateQueryViewMaxLifetime` limits each database view. The default is five minutes. A later query can reopen the same block only while it is available. The node never substitutes its current tip. At origin or after the block leaves the acquisition window, use an explicit reacquisition instead.
 
+In `serve` mode, `--active-peers-topology-quota`, `--active-peers-gossip-quota` and `--active-peers-ledger-quota` limit active peers by source. Zero selects the Dingo default of 20 per source. A negative value removes that source limit. Local and bootstrap roots count toward the topology limit, but only public roots lose their active slot to enforce it. Keep the ledger limit high enough for the Genesis peer minimum.
+
 Marrow saves local checkpoints after it validates and commits blocks. On restart it checks the original block bytes and points against the last immutable checkpoint, then replays the rest. Without a checkpoint it starts from genesis. Use `run --validate-db` for a full replay. Do not import a checkpoint from another node.
 
 Use the same node release and network profile on restart. The development database records the validation rules and the index format. `ledger/9` stores live votes and frozen proposals in pages. A database from an earlier build can have an incompatible index or older withdrawal rules. Keep the old directory and replay the original blocks into a new directory. Neither `--resume` nor `--validate-db` converts a database.

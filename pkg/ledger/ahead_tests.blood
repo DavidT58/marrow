@@ -1,0 +1,156 @@
+namespace ledger
+
+// [[Ahead]] over recorded blocks, and a run of admitted corpus transactions whose verdicts it made.
+
+priv fn recorded() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = [
+        "witnesses/vector-testnet-babbage-redeemers-1834663", "witnesses/vector-testnet-babbage-data-12644992",
+        "witnesses/vector-testnet-conway-redeemer-list-20142138", "witnesses/vector-testnet-conway-data-21215242",
+        "witnesses/vector-testnet-conway-plutus-v2-21824202", "txseq/vector-testnet-shelley-43352",
+        "txseq/vector-testnet-allegra-160836", "txseq/vector-testnet-mary-216084", "txseq/vector-testnet-alonzo-307784",
+        "txseq/vector-testnet-babbage-13223208", "txseq/vector-testnet-conway-38586337", "txseq/preview-conway-4821137",
+    ]
+    let blocks: Vec<Vec<u8>> = []
+    for file in files { blocks.push(std.sys.Fs.read("fixtures/$file.cbor")?) }
+    blocks
+}
+
+// Checks the witnesses of each transaction of `run` with and without the verdicts of `ready`, as the
+// ledger does. Gives the number of witnesses.
+priv fn check_run(run: [[u8]], mut ready: Ready) -> u64
+    needs { headers.Native } fails { cbor.Error, headers.Malformed, txseq.Malformed, txseq.Mismatch, headers.NativeFault } {
+    let count: u64 = 0
+    for raw in run {
+        let info = blocks.inspect(raw, 21_600)?
+        let bytes = raw[info.start..info.end]
+        let header = if info.header.kind >= blocks.BABBAGE { headers.parse(bytes)? } else { headers.parse_tpraos(bytes)?.header }
+        for tx in txseq.parse(raw, info.header.kind, info.end, header.body_size, header.body_hash)? {
+            let w = witnesses.parse(info.header.kind, tx.witnesses)?
+            let plain = witnesses.verify(w, tx.body)?
+            let early = witnesses.verify_ready(w, tx.body, mut ready.verdicts)?
+            assert early.id == plain.id && early.keys == plain.keys && early.bootstraps == plain.bootstraps
+            count += plain.keys.len() + plain.bootstraps.len()
+        }
+    }
+    count
+}
+
+test "the producer makes a verdict for each witness of a run in order, and stops with the run" {
+    provide { std.sys.Host, headers.Native, std.tasks.PoolTasks } {
+        let files = recorded()?
+        // More witnesses than the channel holds, so that the producer waits for the ledger.
+        let run: Vec<[u8]> = []
+        for _ in 0..100 {
+            for i in 0..files.len() { run.push(files[i].view_of()) }
+        }
+        let ahead = Ahead { chunks: std.sync.Channel.new<Vec<witnesses.Verdict>>(CHUNKS_AHEAD), byron_slots: 21_600 }
+        defer ahead.release()
+        scope {
+            let verifying = fork { ahead.verify(run.view_of()) }
+            defer verifying.join_ok()
+            defer ahead.stop()
+            let ready = ahead.ready()
+            let count = check_run(run.view_of(), mut ready)?
+            assert count > CLAIMS_AHEAD * CHUNKS_AHEAD
+            if std.tasks.Tasks.width() >= 2 { assert ready.verdicts.used() == count }
+        }
+        // A run that ends early stops the producer, which waits with more to send.
+        let stopped = Ahead { chunks: std.sync.Channel.new<Vec<witnesses.Verdict>>(CHUNKS_AHEAD), byron_slots: 21_600 }
+        defer stopped.release()
+        scope {
+            let verifying = fork { stopped.verify(run.view_of()) }
+            defer verifying.join_ok()
+            defer stopped.stop()
+            let ready = stopped.ready()
+            let _ = check_run(run.view_of()[..1], mut ready)?
+        }
+    }
+}
+
+// The answer of a case in a block of its slot, with the verdicts of `ready`.
+priv fn answer_ahead(mut s: State, raw: [u8], mut ready: witnesses.Ready) -> str
+    needs { headers.Native, plutus.Native } fails { cbor.Error, headers.NativeFault } {
+    let tx = txenvelope.parse(blocks.CONWAY, .Required, raw)?
+    let .Some(pending) = s.pending else { return "no ledger view of the case" }
+    let .Some(position) = pending.position else { return "no ledger view of the case" }
+    let env = stake_env(s, position)
+    let delegates = genesis_delegates(s.stake)
+    let meter = limits.Block.new()
+    let changed = Effects {}
+    try {
+        let _ = transact(mut s, position, env, delegates, tx, 0, .Block, .Validate, mut ready, mut meter, mut changed)?
+        "Pass"
+    } catch {
+        Error.Refused { rule, detail } => corpus_refused(rule, detail),
+        Error.Unsupported { feature } => "unsupported: $feature",
+        Error.Internal { reason } => "internal: $reason",
+        Error.Configuration { reason } => "configuration: $reason",
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        e => corpus_names(e),
+    }
+}
+
+// `raw` with one bit of its first key witness's signature flipped.
+priv fn wrong_signature(raw: [u8]) -> Vec<u8> fails { cbor.Error } {
+    let tx = txenvelope.parse(blocks.CONWAY, .Required, raw)?
+    let w = witnesses.parse(blocks.CONWAY, tx.witnesses)?
+    let at = std.bytes.find(raw, 0, raw.len(), w.keys[0].signature)
+    let out: Vec<u8> = []
+    out.push_bytes(raw)
+    out[at] ^= 1
+    out
+}
+
+priv fn verdicts_of(run: Vec<Vec<u8>>) -> std.sync.Channel<Vec<witnesses.Verdict>>
+    needs { headers.Native } fails { cbor.Error, headers.NativeFault } {
+    let claims: Vec<witnesses.Claim> = []
+    for raw in run {
+        let tx = txenvelope.parse(blocks.CONWAY, .Required, raw.view_of())?
+        witnesses.claims(witnesses.parse(blocks.CONWAY, tx.witnesses)?, tx.body, mut claims)?
+    }
+    let chunks = std.sync.Channel.new<Vec<witnesses.Verdict>>(0)
+    let made: Vec<witnesses.Verdict> = []
+    for claim in claims {
+        if claim.verify() is .Some(verdict) { made.push(verdict) }
+    }
+    assert chunks.send(move made).is_ok()
+    chunks.close()
+    chunks
+}
+
+test "a run with verdicts made ahead refuses a wrong signature at its first, middle or last place as without them" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let corpus = std.json.decode<Corpus>(std.sys.Fs.read_text(CORPUS)?)?
+        // The first admitted transactions with a key witness.
+        let cases: Vec<u64> = []
+        for i in 0..corpus.cases.len() {
+            if cases.len() == 12 || corpus.cases[i].expected != "Pass" { continue }
+            let raw = corpus_bytes(corpus.cases[i].tx)?
+            let tx = txenvelope.parse(blocks.CONWAY, .Required, raw.view_of())?
+            if !witnesses.parse(blocks.CONWAY, tx.witnesses)?.keys.is_empty() { cases.push(i) }
+        }
+        assert cases.len() == 12
+        for place in [0u64, 6, 11] {
+            let run: Vec<Vec<u8>> = []
+            for k in 0..cases.len() {
+                let raw = corpus_bytes(corpus.cases[cases[k]].tx)?
+                run.push(if k == place { wrong_signature(raw.view_of())? } else { raw })
+            }
+            let chunks = verdicts_of(run)?
+            defer std.sync.Channel.release(move chunks)
+            let ready = witnesses.Ready.over(chunks)
+            for k in 0..cases.len() {
+                let c = corpus.cases[cases[k]]
+                let none = witnesses.Ready.none()
+                let plain = corpus_state(c, corpus.parameters[c.params])?
+                let early = corpus_state(c, corpus.parameters[c.params])?
+                let without = answer_ahead(mut plain, run[k].view_of(), mut none)?
+                let with = answer_ahead(mut early, run[k].view_of(), mut ready)?
+                std.test.assert_eq("${c.id} at place $place", with, without)
+                assert if k == place { with.contains("BadSignature") } else { with == "Pass" }
+            }
+            // Each case took its verdicts: the refusal came from the one made ahead.
+            assert ready.used() >= cases.len()
+        }
+    }
+}

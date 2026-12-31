@@ -220,6 +220,97 @@ pub fn State.prepare(s: State, header: [u8]) -> forecast.Prepared needs { header
     .Praos { proof: headerstate.prepare(header, view.kind, nonce, s.header_params) }
 }
 
+/// How many signatures the workers verify before they send the verdicts.
+priv const CLAIMS_AHEAD: u64 = 128
+/// How many such chunks of verdicts may wait for the ledger, which bounds their memory.
+priv const CHUNKS_AHEAD: u64 = 16
+
+/// The witness signatures of a run of blocks, verified on other threads while the ledger applies the
+/// blocks in order. In a scope, fork [[Ahead.verify]] with the blocks, apply them with
+/// [[State.apply_ahead]] and [[Ahead.ready]], and call [[Ahead.stop]] before the scope joins the fork.
+pub struct Ahead {
+    priv chunks: std.sync.Channel<Vec<witnesses.Verdict>>
+    priv byron_slots: u64
+}
+
+pub fn Ahead.new(s: State) -> Ahead {
+    Ahead { chunks: std.sync.Channel.new<Vec<witnesses.Verdict>>(CHUNKS_AHEAD), byron_slots: s.byron_slots }
+}
+
+/// Verifies the signatures of `blocks`, the blocks of the run in their order, on the threads of the
+/// pool. It reads no ledger state. A block that it cannot read gets no verdict: the ledger reads it
+/// and says why.
+pub fn Ahead.verify(a: Ahead, blocks: [[u8]]) needs { headers.Native, std.tasks.Tasks } {
+    defer a.chunks.close()
+    // With one thread, nobody works ahead of the ledger.
+    if std.tasks.Tasks.width() < 2 { return }
+    let claims: Vec<witnesses.Claim> = []
+    for i in 0..blocks.len() {
+        let _ = collect(blocks[i], a.byron_slots, mut claims)
+        if claims.len() >= CLAIMS_AHEAD || i + 1 == blocks.len() {
+            if !a.send(claims.view_of()) { return }
+            claims.clear()
+        }
+    }
+}
+
+// Adds the signature claims of one Shelley to Conway block, in the order in which the ledger checks
+// them. `false` for a block that does not read; the ledger reads it again and says why.
+priv fn collect(raw: [u8], byron_slots: u64, mut claims: Vec<witnesses.Claim>) -> bool needs { headers.Native } {
+    try {
+        let info = blocks.inspect(raw, byron_slots)?
+        let kind = info.header.kind
+        if kind < blocks.SHELLEY { return true }
+        let bytes = raw[info.start..info.end]
+        let header = if kind >= blocks.BABBAGE { headers.parse(bytes)? } else { headers.parse_tpraos(bytes)?.header }
+        for tx in txseq.parse(raw, kind, info.end, header.body_size, header.body_hash)? {
+            witnesses.claims(witnesses.parse(kind, tx.witnesses)?, tx.body, mut claims)?
+        }
+        true
+    } catch {
+        cbor.Error { .. } => false,
+        headers.Malformed { .. } => false,
+        headers.NativeFault { .. } => false,
+        txseq.Malformed { .. } => false,
+        txseq.Mismatch.BodySize { .. } => false,
+        txseq.Mismatch.BodyHash => false,
+    }
+}
+
+// Sends the verdicts of `claims` in chunks. `false` once the run has stopped.
+priv fn Ahead.send(a: Ahead, claims: [witnesses.Claim]) -> bool needs { headers.Native, std.tasks.Tasks } {
+    let at: u64 = 0
+    while at < claims.len() {
+        let end = std.num.min(claims.len(), at + CLAIMS_AHEAD)
+        let checked = std.tasks.par_map_dynamic(claims[at..end], 4, { claim => claim.verify() })
+        let verdicts = Vec.with_capacity<witnesses.Verdict>(checked.len())
+        for verdict in checked {
+            if verdict is .Some(known) { verdicts.push(known) }
+        }
+        if a.chunks.send(move verdicts).is_err() { return false }
+        at = end
+    }
+    true
+}
+
+/// The verdicts of one run, from its [[Ahead]], for [[State.apply_ahead]].
+pub struct Ready {
+    priv verdicts: witnesses.Ready
+}
+
+/// The verdicts for [[State.apply_ahead]] on the run's blocks, in their order.
+pub fn Ahead.ready(a: Ahead) -> Ready from { a } needs { std.tasks.Tasks } {
+    Ready { verdicts: if std.tasks.Tasks.width() < 2 { witnesses.Ready.none() } else { witnesses.Ready.over(a.chunks) } }
+}
+
+/// Ends the run: the workers stop after the chunk that they verify.
+pub fn Ahead.stop(a: Ahead) { a.chunks.close() }
+
+pub fn Ahead.release(move a: Ahead) {
+    let Ahead { chunks, .. } = move a
+    std.sync.Channel.release(move chunks)
+}
+
 /// Which checks a block needs. Only [[State.reapply]] makes `Reapply`: the type is private.
 @derive(Copy)
 priv enum Mode {
@@ -239,7 +330,15 @@ pub fn State.apply(mut s: State, raw: [u8]) -> Change
 /// Prepared data for another block, era or nonce cannot authorize this block.
 pub fn State.apply_prepared(mut s: State, raw: [u8], prepared: forecast.Prepared) -> Change
     needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
-    s.transition(raw, prepared, .Validate)?
+    let none = witnesses.Ready.none()
+    s.transition(raw, prepared, .Validate, mut none)?
+}
+
+/// [[State.apply_prepared]] with the witness verdicts of a run ([[Ahead]]): the same rules, verdicts and
+/// errors.
+pub fn State.apply_ahead(mut s: State, raw: [u8], prepared: forecast.Prepared, mut ready: Ready) -> Change
+    needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
+    s.transition(raw, prepared, .Validate, mut ready.verdicts)?
 }
 
 /// [[State.apply]] for a block that this node validated and committed (the reference's reapply).
@@ -251,10 +350,12 @@ pub fn State.apply_prepared(mut s: State, raw: [u8], prepared: forecast.Prepared
 /// `--validate-db` takes [[State.apply]].
 pub fn State.reapply(mut s: State, raw: [u8], expected_hash: [u8; 32]) -> Change
     needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
-    s.transition(raw, .Direct, .Reapply { expected: expected_hash })?
+    let none = witnesses.Ready.none()
+    s.transition(raw, .Direct, .Reapply { expected: expected_hash }, mut none)?
 }
 
-priv fn State.transition(mut s: State, raw: [u8], prepared: forecast.Prepared, mode: Mode) -> Change
+priv fn State.transition(mut s: State, raw: [u8], prepared: forecast.Prepared, mode: Mode,
+    mut ready: witnesses.Ready) -> Change
     needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
     if s.pending.is_some() { fail .Internal { reason: "clear pending transactions before applying a block" } }
     let info = blocks.inspect(raw, s.byron_slots) catch { cbor.Error { at, fault } => fail malformed(at, fault) }
@@ -262,7 +363,7 @@ priv fn State.transition(mut s: State, raw: [u8], prepared: forecast.Prepared, m
     let epoch = s.account.epoch()
     let j = journal(mut s)
     let link = try {
-        advance(mut s, info, raw, prior, mut j, prepared, mode)?
+        advance(mut s, info, raw, prior, mut j, prepared, mode, mut ready)?
     } catch {
         problem => {
             rollback(mut s, move j)?
@@ -286,7 +387,7 @@ priv fn check_committed(mode: Mode, hash: [u8; 32]) fails { Error } {
 }
 
 priv fn advance(mut s: State, info: blocks.Block, raw: [u8], prior: u64, mut j: Journal, prepared: forecast.Prepared,
-    mode: Mode) -> consensus.Link
+    mode: Mode, mut ready: witnesses.Ready) -> consensus.Link
     needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
     let h = info.header
     s.time.advance(h.slot) catch { e => fail .Refused { rule: "clock", detail: "$e" } }
@@ -323,7 +424,7 @@ priv fn advance(mut s: State, info: blocks.Block, raw: [u8], prior: u64, mut j: 
         e => fail .Refused { rule: "TxSeq", detail: "$e" },
     }
     let total = if transactions.is_empty() { Totals {} } else {
-        apply_transactions(mut s, position, transactions, mode, mut j.effects)?
+        apply_transactions(mut s, position, transactions, mode, mut j.effects, mut ready)?
     }
     let producer: Option<[u8; 28]> = if header.leader is .Pool { .. } { .Some(header.pool) } else { .None }
     s.account.record(producer, total.fees, total.donations, mut j.account) catch {

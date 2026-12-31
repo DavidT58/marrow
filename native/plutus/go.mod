@@ -2,7 +2,10 @@ module github.com/DavidT58/marrow/native/plutus
 
 go 1.27.5
 
-require github.com/blinklabs-io/plutigo v0.13.5
+require (
+	github.com/blinklabs-io/plutigo v0.13.5
+	github.com/supranational/blst v0.3.14
+)
 
 require (
 	github.com/bits-and-blooms/bitset v1.25.0 // indirect
@@ -17,3 +20,6 @@ require (
 	golang.org/x/crypto v0.62.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 )
+
+// scripts/plutus.sh writes .plutigo: the pinned plutigo, checked against go.sum, with plutigo.patch.
+replace github.com/blinklabs-io/plutigo v0.13.5 => ./.plutigo

@@ -238,7 +238,8 @@ def install_notices(bundle, version, manifest, packages):
         if file.is_file():
             copy(file, root / "plutus-go" / file.relative_to(modules))
     rows.append(("plutus-go", "one per module",
-                 "native/plutus: the Plutus evaluator, Go and its modules. The Blockfrost cost model "
+                 "native/plutus: the Plutus evaluator, Go, its modules (plutigo with "
+                 "native/plutus/plutigo.patch, blst) and libsecp256k1. The Blockfrost cost model "
                  "parameter names also use github.com/blinklabs-io/plutigo (Apache-2.0)."))
 
     rust = Path(run("rustc", "--print", "sysroot").strip()) / "share/doc/rust"

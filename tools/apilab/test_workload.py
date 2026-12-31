@@ -26,13 +26,13 @@ def run_of(name, turn, target, latency, **changes):
     ok = sum(value >= 0 for value in latency)
     return {"workload": name, "round": turn, "target": target, "rate": 100, "count": len(latency),
             "latency_us": latency, "outcomes": {"ok": ok}, "lag_p99_ms": 0.1, "client_cpu": 0.1,
-            "cpu_s": None, "process_lost": False, **changes}
+            "cpu_s": None, "process_lost": False, "foreign_cpu_fraction": 0.01, **changes}
 
 
 def limit_of(name, turn, target, highest, lowest):
     return {"workload": name, "round": turn, "target": target, "highest_pass": highest,
             "lowest_fail": lowest, "sustained_rps": float(highest or 0),
-            "steps": [{"count": 1000}]}
+            "steps": [{"count": 1000, "outcomes": {"ok": 1000}, "foreign_cpu_fraction": 0.01}]}
 
 
 def report(marrow=1000, dingo=2000, marrow_limit=(300, 320), dingo_limit=(200, 210), rounds=4):
@@ -46,7 +46,9 @@ def report(marrow=1000, dingo=2000, marrow_limit=(300, 320), dingo_limit=(200, 2
              for target in workload.TARGETS]
     return {
         "schema": workload.REPORT_SCHEMA,
-        "manifest": {"sha256": "0" * 64, "api": "blockfrost", "network": "test", "point": POINT},
+        "manifest": {"sha256": "0" * 64, "api": "blockfrost", "network": "vector-mainnet", "point": POINT},
+        "targets": {name: {"cpus": [0, 1]} for name in workload.TARGETS},
+        "host": {"cpus": [2, 3]},
         "load": {"transport": "http", "persistent": True, "acquire": False, "concurrency": 4,
                  "rounds": rounds, "max_lag_ms": 5},
         "workloads": {name: dict(spec) for name in workload.CLASSES},
@@ -88,9 +90,52 @@ class Scores(unittest.TestCase):
                                    "dingo: 6 of 100")
         self.assertIsNone(grade["workloads"]["large"]["p95_ratio"])
 
+    def test_a_nonfinite_reference_percentile_cannot_hide_slow_responses(self):
+        for errors in (2, 6):
+            measured = report(marrow=10_000, dingo=[-1] * errors + [2000] * (100 - errors))
+            for spec in measured["workloads"].values():
+                spec["limits"]["error_ratio"] = 0.1
+            common = self.assertVerdict(measured, "unproven", "finite positive p99")["workloads"]["common"]
+            self.assertIsNone(common["p95_ratio"])
+
+    def test_bad_data_or_a_restart_above_capacity_invalidates_a_search(self):
+        for target, verdict in (("marrow", "fail"), ("dingo", "unproven")):
+            for problem in ("wrong", "protocol", "unavailable", "status", "restart"):
+                with self.subTest(target=target, problem=problem):
+                    measured = report()
+                    entry = next(item for item in measured["ladders"] if item["target"] == target)
+                    last = dict(entry["steps"][0], verdict="fail", rate=entry["lowest_fail"])
+                    if problem == "restart":
+                        last["process_lost"] = True
+                    else:
+                        last["outcomes"] = {"ok": 999, problem: 1}
+                    entry["steps"].append(last)
+                    result = self.assertVerdict(measured, verdict, "throughput search")["workloads"]["common"]
+                    self.assertIsNone(result["sustained_ratio"])
+                    self.assertIsNone(result["p95_ratio"])
+
+    def test_a_busy_reply_can_bound_the_rate_but_never_counts_as_a_success(self):
+        measured = report()
+        entry = measured["ladders"][0]
+        entry["steps"].append(dict(entry["steps"][0], verdict="fail", rate=entry["lowest_fail"],
+                                   outcomes={"ok": 999, "busy": 1}))
+        self.assertVerdict(measured, "pass")
+        run = measured["latency_runs"][0]
+        run.update(outcomes={"ok": 99, "busy": 1}, latency_us=[-1] + [1000] * 99)
+        self.assertVerdict(measured, "fail", "1 of 100 requests had no correct answer")
+
+    def test_one_wrong_value_is_not_a_permitted_timeout(self):
+        measured = report()
+        measured["workloads"]["common"]["limits"]["error_ratio"] = 0.01
+        run = measured["latency_runs"][0]
+        run.update(outcomes={"ok": 99, "wrong": 1}, latency_us=[-1] + [1000] * 99)
+        self.assertVerdict(measured, "fail", "incorrect replies")
+
     def test_throughput_needs_bounded_limits(self):
         for marrow, dingo, verdict in (
                 ((220, 230), (200, 210), "fail"),  # 1.1 times
+                ((238, 245), (200, 210), "unproven"),  # the next rate could cross 1.20
+                ((245, 255), (200, 210), "unproven"),  # the control could be faster
                 ((300, None), (200, 210), "pass"),  # at least 1.5 times
                 ((220, None), (200, 210), "unproven"),  # marrow's limit not reached
                 ((300, 320), (200, None), "unproven"),  # dingo never failed
@@ -162,8 +207,6 @@ class Scores(unittest.TestCase):
 
     def test_cpu_pressure_in_a_rate_step_or_a_latency_run_prevents_a_pass(self):
         measured = report()
-        measured["targets"] = {name: {"cpus": [0, 1]} for name in workload.TARGETS}
-        measured["host"] = {"cpus": [2, 3]}
         step = measured["ladders"][0]["steps"][0]
         step["foreign_cpu_fraction"] = 0.1
         self.assertVerdict(measured, "pass")
@@ -174,6 +217,27 @@ class Scores(unittest.TestCase):
         self.assertVerdict(measured, "unproven", "21.0% of the server CPUs")
         measured["preflight"]["b"]["marrow"]["outcome"] = "wrong"
         self.assertVerdict(measured, "fail", "marrow answers b wrongly")
+
+    def test_unfair_timings_cannot_establish_a_speed_failure_either(self):
+        for fault in ("shared", "unequal", "unknown", "missing", "contention", "testnet"):
+            with self.subTest(fault=fault):
+                measured = report(marrow=1700, marrow_limit=(220, 230))
+                if fault == "shared":
+                    measured["host"]["cpus"] = [0]
+                elif fault == "unequal":
+                    measured["targets"]["dingo"]["cpus"] = [1]
+                elif fault == "unknown":
+                    measured.pop("targets")
+                elif fault == "missing":
+                    for run in measured["latency_runs"]:
+                        run.pop("foreign_cpu_fraction")
+                elif fault == "contention":
+                    for search in measured["ladders"]:
+                        search["steps"][0]["foreign_cpu_fraction"] = 0.30
+                else:
+                    measured["manifest"]["network"] = "vector-testnet"
+                grade = self.assertVerdict(measured, "unproven")
+                self.assertEqual(grade["workloads"]["common"]["verdict"], "unproven")
 
     def test_the_compared_servers_need_the_same_cores_apart_from_the_clients(self):
         measured = report()

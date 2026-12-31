@@ -24,9 +24,10 @@ load processes, each with one connection and one request in flight; the latency 
 the due time if no connection was free). Then a search of the highest offered rate within the
 limits (the ladder, then bisection). The servers must stay at the point; run checks their tip
 before the load and after each part.
-With server PIDs, the driver also records their CPU sets and the fraction of each
-measurement window used by other work. A speed pass needs separate client CPUs,
-the same server CPUs and at most 10% competing work, as in the sync lab.
+For a speed verdict, use Vector mainnet data and give both server PIDs. The servers need
+the same CPUs, separate from the client, with at most 10% competing work. A busy response
+can bound a rate. An incorrect response or a restart invalidates the comparison, even in
+a step above the sustained rate.
 
 The grade follows ROADMAP "Data APIs", for common and for large reads: median p95 at most 80%
 of Dingo's, sustained correct responses per second at least 120%, no p99 regression. A wrong,
@@ -71,7 +72,7 @@ P95_MOST = 0.80
 SUSTAINED_LEAST = 1.20
 MIN_ROUNDS = 4  # and even, so that each server runs first equally often
 MIN_SAMPLES = 100  # below this a p99 is a single request
-RESOLUTION = 1.1  # default largest gap between the highest passing and the lowest failing rate
+RESOLUTION = 1.025  # default largest gap between the highest passing and the lowest failing rate
 BUSY_CLIENT = 0.8  # of one CPU for one load process, or of all of the driver's CPUs
 FOREIGN_WORK = 0.10  # fraction of a server's assigned CPUs used by other processes
 EXIT = {"pass": 0, "fail": 1, "unproven": 2}
@@ -660,6 +661,10 @@ def drive(connect, workers, order, requests, rate, timeout, judge_one, warmup=0,
                 labels[measured] = answer, "-"
                 continue
             outcome, label, _ = judge_one(order[n], *answer)
+            # Count a temporary refusal against the error and latency limits.
+            # It is not a wrong value, even when a search goes past capacity.
+            if outcome == "status" and label in ("429", "503", "rpc:-32000"):
+                outcome = "busy"
             labels[measured] = outcome, label
             if outcome == "ok":
                 latency[measured] = round(elapsed * 1e6)
@@ -873,7 +878,7 @@ def decide(failed, unproven):
     return "fail" if failed else "unproven" if unproven else "pass"
 
 
-def grade_workload(report, name, spec):
+def grade_workload(report, name, spec, comparable):
     load, limits = report["load"], spec["limits"]
     failed, unproven = [], []
     runs = [run for run in report["latency_runs"] if run["workload"] == name]
@@ -883,8 +888,31 @@ def grade_workload(report, name, spec):
                  if run.get("foreign_cpu_fraction") is not None), default=None)
     if worst is not None and worst > FOREIGN_WORK:
         unproven.append(f"other work used up to {worst:.1%} of the server CPUs")
-    if any(step.get("process_lost") for entry in ladders for step in entry["steps"]):
-        unproven.append("a server exited or restarted during the throughput search")
+    if any(run.get("foreign_cpu_fraction") is None for run in windows):
+        unproven.append("missing measurements of competing CPU use")
+    fair = comparable and not unproven
+
+    # The failing step is evidence too: a server that returns bad data
+    # above some rate has not established a latency-limited capacity.
+    incorrect = False
+    for group in (runs, ladders):
+        for entry in group:
+            target = entry["target"]
+            where = f"round {entry['round']} {target}"
+            if "steps" in entry:
+                where += " throughput search"
+                parts = entry["steps"]
+            else:
+                parts = (entry,)
+            bad = sum(part["outcomes"].get(kind, 0) for part in parts
+                      for kind in ("wrong", "protocol", "unavailable", "status"))
+            stopped = any(part.get("process_lost") for part in parts)
+            reasons = failed if target == "marrow" else unproven
+            if bad:
+                reasons.append(f"{where}: {bad} incorrect replies")
+            if stopped:
+                reasons.append(f"{where}: a server process exited or restarted")
+            incorrect |= bool(bad or stopped)
     replayed = spec.get("replayed", [])
     planned = sorted((turn, target) for turn in range(load["rounds"]) for target in TARGETS)
 
@@ -894,10 +922,9 @@ def grade_workload(report, name, spec):
     if not complete:
         unproven.append("latency runs are missing")
     # Weak evidence makes a slow ratio unproven, not a failure. A wrong answer fails.
-    enough_rounds = load["rounds"] >= MIN_ROUNDS and load["rounds"] % 2 == 0
-    sound = complete and all(run["count"] >= MIN_SAMPLES and not client_limited(run, load)
-                             for run in runs)
-    reference_failed = False
+    sound = fair and complete and all(run["count"] >= MIN_SAMPLES and not client_limited(run, load)
+                                      for run in runs)
+    reference_failed = incorrect
     for run in runs:
         where = f"round {run['round']} {run['target']}"
         marrow, limited = run["target"] == "marrow", client_limited(run, load)
@@ -911,16 +938,17 @@ def grade_workload(report, name, spec):
         if lost:  # the server's fault only if the load generator kept up
             (failed if marrow and not limited else unproven).append(
                 f"{where}: {errors} of {run['count']} requests had no correct answer")
-        if run["process_lost"]:
-            (failed if marrow else unproven).append(
-                f"{where}: a server process exited or restarted")
-        reference_failed |= not marrow and (lost or run["process_lost"])
+        reference_failed |= not marrow and lost
     result = {"mix": len(spec["mix"]), "replayed": sum(item in replayed for item in spec["mix"])}
     result["max_foreign_cpu_fraction"] = worst
     percentiles = {
         percent: {target: [percentile(run["latency_us"], percent)
                            for run in runs if run["target"] == target] for target in TARGETS}
         for percent in (95, 99)}
+    for percent, values in percentiles.items():
+        if values["dingo"] and statistics.median(values["dingo"]) in (0, math.inf):
+            reference_failed = True
+            unproven.append(f"dingo has no finite positive p{percent}")
     for percent, values in percentiles.items():
         result[f"p{percent}_ms"] = {target: spread(values[target]) for target in TARGETS}
         result[f"p{percent}_ratio"] = None if reference_failed else ratio(values)
@@ -931,7 +959,7 @@ def grade_workload(report, name, spec):
         ours, theirs = (statistics.median(percentiles[99][target]) for target in TARGETS)
         if ours > theirs:
             slow.append(f"p99 regression: {ours:.3f} ms against {theirs:.3f} ms")
-        (failed if enough_rounds and sound else unproven).extend(slow)
+        (failed if sound else unproven).extend(slow)
 
     sustained = {target: [entry["sustained_rps"] for entry in ladders
                           if entry["target"] == target] for target in TARGETS}
@@ -962,22 +990,27 @@ def grade_workload(report, name, spec):
                                 f"failed {high} requests/s): "
                                 + ("the load generator was the limit" if limited
                                    else "adjust the ladder"))
-        if dingo_known:
+        if dingo_known and not reference_failed:
             result["marrow_limit_reached"] = marrow_known  # else the ratio is a lower bound
             result["sustained_ratio"] = measured = ratio(sustained)
             if measured is not None and measured < SUSTAINED_LEAST:
                 short = f"sustains {measured:.3f} of dingo's rate, below {SUSTAINED_LEAST}"
-                if marrow_known:
-                    slow.append(short)
-                else:
+                if not marrow_known:
                     unproven.append(f"{short}, but marrow's own limit was not reached")
-        (failed if enough_rounds and enough_steps else unproven).extend(slow)
+                elif ceiling("marrow", ladders) > SUSTAINED_LEAST * statistics.median(sustained["dingo"]):
+                    unproven.append(f"{short}, but the rate search straddles the threshold")
+                else:
+                    slow.append(short)
+            elif (measured is not None and statistics.median(sustained["marrow"])
+                  < SUSTAINED_LEAST * ceiling("dingo", ladders)):
+                unproven.append("the rate search straddles the threshold")
+        (failed if fair and enough_steps and not reference_failed else unproven).extend(slow)
 
     cpu = {target: [run["cpu_s"] * 1000 / run["outcomes"]["ok"] for run in runs
                     if run["target"] == target and run["cpu_s"] is not None
                     and run["outcomes"].get("ok")] for target in TARGETS}
     result["cpu_ms_per_correct"] = {target: spread(cpu[target]) for target in TARGETS}
-    result["cpu_ratio"] = ratio(cpu)
+    result["cpu_ratio"] = None if reference_failed else ratio(cpu)
 
     samples = {target: {} for target in TARGETS}
     for run in runs:
@@ -992,9 +1025,14 @@ def grade_workload(report, name, spec):
         for request, pair in by_request.items() if pair}
     result["slower"] = [request for request, pair in by_request.items()
                         if len(pair) == 2 and pair["marrow"] > pair["dingo"]]
-    result["verdict"] = decide(failed, unproven)
+    result["verdict"] = decide(failed, unproven or not comparable)
     result.update(failed=failed, unproven=unproven)
     return result
+
+
+def ceiling(target, ladders):
+    """Median of the first failing rates, only for a bounded search in every round."""
+    return statistics.median(entry["lowest_fail"] for entry in ladders if entry["target"] == target)
 
 
 def grade(report):
@@ -1008,10 +1046,14 @@ def grade(report):
             unproven.append(f"no tip {where}")
     targets = report.get("targets", {})
     sets = [set(targets.get(name, {}).get("cpus", ())) for name in TARGETS]
-    if any(sets) and report["latency_runs"]:
-        if sets[0] != sets[1]:
+    if report["latency_runs"] or report["ladders"]:
+        if report["manifest"].get("network") != "vector-mainnet":
+            unproven.append("the speed comparison needs Vector mainnet data")
+        if not all(sets):
+            unproven.append("missing server CPU sets: give both server PIDs")
+        elif sets[0] != sets[1]:
             unproven.append("the two servers did not have the same CPU set")
-        if any(cpus.intersection(report["host"]["cpus"]) for cpus in sets):
+        if any(cpus.intersection(report["host"]["cpus"]) for cpus in sets if cpus):
             unproven.append("the load driver shares CPUs with a server")
     rounds = report["load"]["rounds"]
     if rounds < MIN_ROUNDS or rounds % 2:
@@ -1021,8 +1063,9 @@ def grade(report):
         if answer["outcome"] != "ok":
             failed.append(f"marrow answers {name} wrongly: {answer['outcome']} "
                           f"({answer['status']})")
+    comparable = not (moved or unproven)
     unproven += [f"no {name} workload" for name in CLASSES if name not in report["workloads"]]
-    workloads = {name: grade_workload(report, name, spec)
+    workloads = {name: grade_workload(report, name, spec, comparable)
                  for name, spec in report["workloads"].items()}
     for name, entry in workloads.items():
         for reasons, kind in ((failed, "failed"), (unproven, "unproven")):

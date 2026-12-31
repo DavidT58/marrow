@@ -5,33 +5,39 @@ namespace bfepochs
 
 /// Adds `block` and its decoded Shelley or later transactions to the epoch and pool history.
 /// `state` is the ledger after the block and `change` records the transition. The live stake rows
-/// come from the returned [[Live]]: call [[Live.step]] until it returns true, then write the batch.
+/// come from the returned [[Live]] and the active stake rows of a new epoch from the returned
+/// [[Stakes]]: call [[Live.step]] and [[Stakes.step]] until they return true, then write the batch.
 pub fn project(
     history: store.Store, block: bfrows.Block, txs: [bfrows.Decoded], state: ledger.State, change: ledger.Change,
     mut batch: bfrows.Batch,
-) -> Live needs { store.Native } fails { apitypes.Error } {
+) -> (Live, Stakes) needs { store.Native } fails { apitypes.Error } {
     // A Byron boundary block has an epoch but no slot number in db-sync.
     // It opens the epoch and contributes one hash, no fees or transactions.
-    let first = record(history, block, txs, state, mut batch)?
+    let (first, stakes) = record(history, block, txs, state, mut batch)?
     // Byron changes no stake. The first block of the chain also takes the genesis delegations.
     if first || block.kind >= blocks.SHELLEY {
         let changed = changed_accounts(block, state, change, first)?
-        return update_live(history, move changed, state.stake, state.protocol.era, batch)?
+        return (update_live(history, move changed, state.stake, state.protocol.era, batch)?, move stakes)
     }
-    no_live_rows()
+    (no_live_rows(), move stakes)
 }
 
 // All of a block but the live stake, which needs the ledger's change of the block. It tells whether
-// the block is the first one of the history.
+// the block is the first one of the history, and gives the active stake rows of a new epoch.
 priv fn record(
     history: store.Store, block: bfrows.Block, txs: [bfrows.Decoded], state: ledger.State, mut batch: bfrows.Batch,
-) -> bool needs { store.Native } fails { apitypes.Error } {
+) -> (bool, Stakes) needs { store.Native } fails { apitypes.Error } {
     let tip = read_tip(history)?
     if tip is .None { genesis(history, state, mut batch)? }
     let key = epoch_key(block.epoch)
+    let stakes = no_stake_rows()
     let epoch = match batch.get(history, key.view_of())? {
         .Some(data) => read_epoch(data.view_of())?,
-        .None => open_epoch(history, block, state, tip ?? block.epoch, mut batch)?,
+        .None => {
+            let (opened, rows) = open_epoch(history, block, state, tip ?? block.epoch, mut batch)?
+            stakes = move rows
+            opened
+        },
     }
     // The epoch of the block before this one.
     let before = if block.height == epoch.first_height { epoch.previous } else { block.epoch }
@@ -49,16 +55,16 @@ priv fn record(
     epoch.transactions = add(epoch.transactions, block.effects.len())?
     batch.put(move key, epoch_value(epoch))
     batch.put(tip_key(), bfrows.number(block.epoch))
-    tip is .None
+    (tip is .None, stakes)
 }
 
 // The first block of an epoch: the pools that retired at its boundary and its active stake.
 priv fn open_epoch(
     history: store.Store, block: bfrows.Block, state: ledger.State, previous: u64, mut batch: bfrows.Batch,
-) -> Epoch needs { store.Native } fails { apitypes.Error } {
+) -> (Epoch, Stakes) needs { store.Native } fails { apitypes.Error } {
     reap(history, previous, block.epoch, mut batch)?
-    let (stake, stakers) = active_stake(block.epoch, state, mut batch)?
-    Epoch {
+    let (stake, stakers, rows) = active_stake(block.epoch, state)?
+    let epoch = Epoch {
         first_height: block.height,
         last_height: block.height,
         first_slot: block.slot,
@@ -73,6 +79,7 @@ priv fn open_epoch(
         circulation: state.max_supply.saturating_sub(state.account.pots().reserves),
         rewarded: false,
     }
+    (epoch, rows)
 }
 
 // The fees, the outputs and the certificates of the transactions.
@@ -320,13 +327,12 @@ priv fn reap(history: store.Store, previous: u64, epoch: u64, mut batch: bfrows.
 
 // The active stake of this epoch is the `set` snapshot. It was `mark` when
 // db-sync wrote the rows in the previous epoch.
-priv fn active_stake(epoch: u64, state: ledger.State, mut batch: bfrows.Batch) -> (Option<u64>, u64)
-    fails { apitypes.Error } {
+priv fn active_stake(epoch: u64, state: ledger.State) -> (Option<u64>, u64, Stakes) fails { apitypes.Error } {
     // Node 11 can seed `set` at genesis, but no earlier epoch wrote its rows.
-    if epoch == 0 || state.account.epoch() != epoch { return (.None, 0) }
+    if epoch == 0 || state.account.epoch() != epoch { return (.None, 0, no_stake_rows()) }
     let held = state.account.snapshots().set
     let width = if state.node.max_major >= 11 { slice_size(held.stakers.len(), state.security_param()) } else { 0 }
-    index_stakes(epoch, held, width, mut batch)?
+    index_stakes(epoch, held, width)?
 }
 
 // StakeDist.hs (db-sync 13.9): max 2000 (1 + 5 * n `div` (10 * k)).
@@ -381,32 +387,58 @@ priv fn StakeRows.push(mut rows: StakeRows, epoch: u64, staker: staking.Staker, 
     if rows.count % STAKE_PAGE == 0 { rows.flush(epoch, mut batch) }
 }
 
-priv fn index_stakes(epoch: u64, held: staking.Snapshot, width: u64, mut batch: bfrows.Batch)
-    -> (Option<u64>, u64) fails { apitypes.Error } {
-    let count = held.stakers.len() + if width == 0 { held.idle.len() } else { 0 }
-    if count == 0 { return (.None, 0) }
-    let members: Vec<StakeRows> = Vec.with_capacity(held.pools.len())
-    for pool in held.pools { members.push(StakeRows { pool: .Some(pool.id) }) }
-    let all = StakeRows {}
-    let order = StakeOrder { width }
+/// The active stake rows of a new epoch that are not staged yet: the pages of the stake of its
+/// delegators and, with the last of them, the record of each pool.
+pub struct Stakes {
+    priv epoch: u64 = 0
+    priv order: StakeOrder = StakeOrder { width: 0 }
+    priv left: u64 = 0
+    priv all: StakeRows = StakeRows {}
+    // The rows of each pool of the snapshot.
+    priv pools: Vec<StakeRows> = []
+}
+
+priv fn no_stake_rows() -> Stakes { Stakes {} }
+
+/// Stages the rows of at most `limit` more delegators into `batch`, the batch of the block, from
+/// `set`, the `set` snapshot of the ledger in the epoch of that block. True once all are staged.
+pub fn Stakes.step(mut s: Stakes, set: staking.Snapshot, mut batch: bfrows.Batch, limit: u64) -> bool
+    fails { apitypes.Error } {
+    if s.left == 0 { return true }
+    let count = std.num.min(s.left, limit)
     for _ in 0..count {
-        let staker = order.next(held)
-        all.push(epoch, staker, mut batch)?
-        if pool_position(held.pools.view_of(), staker.pool) is .Some(i) {
-            members[i].push(epoch, staker, mut batch)?
+        let staker = s.order.next(set)
+        s.all.push(s.epoch, staker, mut batch)?
+        if pool_position(set.pools.view_of(), staker.pool) is .Some(i) {
+            s.pools[i].push(s.epoch, staker, mut batch)?
         }
     }
-    all.flush(epoch, mut batch)
-    for i in 0..members.len() {
-        if members[i].count == 0 { continue }
-        members[i].flush(epoch, mut batch)
+    s.left -= count
+    if s.left > 0 { return false }
+    s.all.flush(s.epoch, mut batch)
+    for i in 0..s.pools.len() {
+        if s.pools[i].count == 0 { continue }
+        s.pools[i].flush(s.epoch, mut batch)
         let record = PoolEpoch {
-            stake: members[i].total, delegators: members[i].count, rewards: 0, cost: 0,
+            stake: s.pools[i].total, delegators: s.pools[i].count, rewards: 0, cost: 0,
             margin: certificates.Ratio { numerator: 0, denominator: 1 },
         }
-        batch.put(history_key(held.pools[i].id, epoch), pool_epoch_value(record))
+        batch.put(history_key(set.pools[i].id, s.epoch), pool_epoch_value(record))
     }
-    (.Some(all.total), all.count)
+    true
+}
+
+// The sum and count of the active stake of `epoch`, and its rows, not staged yet. A delegator
+// without stake counts in the list and adds nothing to the sum.
+priv fn index_stakes(epoch: u64, held: staking.Snapshot, width: u64) -> (Option<u64>, u64, Stakes)
+    fails { apitypes.Error } {
+    let count = held.stakers.len() + if width == 0 { held.idle.len() } else { 0 }
+    if count == 0 { return (.None, 0, no_stake_rows()) }
+    let total: u64 = 0
+    for staker in held.stakers { total = add(total, staker.stake)? }
+    let pools: Vec<StakeRows> = Vec.with_capacity(held.pools.len())
+    for pool in held.pools { pools.push(StakeRows { pool: .Some(pool.id) }) }
+    (.Some(total), count, Stakes { epoch, order: StakeOrder { width }, left: count, pools })
 }
 
 priv fn pool_position(pools: [staking.PoolSnapshot], id: [u8; 28]) -> Option<u64> {

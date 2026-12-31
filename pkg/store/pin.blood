@@ -1,14 +1,8 @@
 namespace store
 
 // A pin is a snapshot of the current state plus the values that the blocks above the pinned
-// height replaced, taken from their undo records. It shows the ledger state at that height.
-
-/// A state entry as it was at a pinned height: `old` is `.None` when it did not exist.
-priv struct Past {
-    // As stored, with the kind prefix.
-    key: Vec<u8>
-    old: Option<Vec<u8>>
-}
+// height replaced, which it reads from the shared index (pinindex.blood). It shows the ledger
+// state at that height.
 
 /// A read view of the ledger state at one height of the retained window. It keeps showing that
 /// height of that branch, whatever is committed or rolled back later, until it is released or
@@ -23,25 +17,19 @@ pub struct Pin {
     priv height: u64
 }
 
-/// Pins the ledger state after the first `height` blocks, at or above the immutable height.
-/// A full store fails `SnapshotLimit` before any history is read. So does an overlay beyond
-/// `SnapshotLimits.bytes`; one that does not fit beside those of the other pins frees old kept
-/// ones, see [[SnapshotLimits]], or fails the same.
+/// Pins the ledger state after the first `height` blocks, at or above the immutable height, at
+/// once: [[Store.request_pin]] does the same work in steps. A full store fails `SnapshotLimit`
+/// before any history is read. So does a pin that needs more history than `SnapshotLimits.bytes`;
+/// one that does not fit beside what the other pins read frees old views, see [[SnapshotLimits]],
+/// or fails the same.
 pub fn Store.pin(mut s: Store, height: u64) -> Pin needs { Native } fails { Error } {
     s.settle()?
-    if height == s.height {
-        let view = s.snapshot()?
-        return Pin { view, tip: view.tip, height }
-    }
-    if height < s.immutable { fail .BeyondRollback }
-    if height > s.height { fail .UnknownPoint }
-    let slot = reserve(mut s)?
-    // The store is borrowed exclusively, so these reads and the snapshot see one state.
-    let tip = tip_at(s.db, s.read, height)?
-    let (past, held) = past_above(s, height, s.limits.bytes)?
-    make_room(mut s, held)?
-    let view = register(mut s, slot, past, held)
-    Pin { view, tip, height }
+    let request = s.request_pin(height)?
+    errdefer s.cancel_pin(request)
+    if s.poll_pin(request)? is .Some(pin) { return pin }
+    let _ = s.work_pins(std.u64.MAX)?
+    let .Some(pin) = s.poll_pin(request)? else { fail corrupt("a pin could not be built") }
+    pin
 }
 
 pub fn Store.unpin(mut s: Store, move pin: Pin) needs { Native } { s.release(pin.view) }
@@ -64,8 +52,9 @@ pub fn Pin.active(p: Pin, db: Store) -> bool { live(db, p.view).is_some() }
 pub fn Pin.get(p: Pin, db: Store, key: [u8]) -> Option<Vec<u8>> needs { Native } fails { Error } {
     let full = prefixed_key(KIND_STATE, key)
     if live(db, p.view) is .Some(slot) && db.views[slot] is .Some(pinned) {
-        let at = std.slice.partition_point(pinned.past, { entry => std.bytes.cmp(entry.key, full) is .Less })
-        if at < pinned.past.len() && std.bytes.eq(pinned.past[at].key, full) { return pinned.past[at].old.clone() }
+        if PinIndex.find(db.index, pinned.parts.view_of(), p.height, full.view_of()) is .Some(old) {
+            return if old is .Some(value) { .Some(value.to_vec()) } else { .None }
+        }
         return db_get(db.db, pinned.read, full)?
     }
     fail .SnapshotGone
@@ -95,16 +84,31 @@ priv fn in_range(end: ScanEnd, from: [u8], key: [u8]) -> bool {
 pub fn Pin.scan(p: Pin, db: Store, from: [u8], limit: u64, end: ScanEnd = .All)
     -> Vec<Entry> needs { Native } fails { Error } {
     if live(db, p.view) is .Some(slot) && db.views[slot] is .Some(pinned) {
-        return merged(db.db, pinned.read, pinned.past, from, limit, end)?
+        return merged(db.db, pinned.read, pinned.parts.view_of(), from, limit, end, .Some(db.index), p.height)?
     }
     fail .SnapshotGone
 }
 
-/// The snapshot's state entries from `from`, with those of `past` in place of the newer ones.
-priv fn merged(db: DbRef, read: ReadRef, past: [Past], from: [u8], limit: u64, end: ScanEnd)
-    -> Vec<Entry> needs { Native } fails { Error } {
+/// One place in a run of the index during a scan.
+@derive(Copy)
+priv struct Cursor {
+    part: Part
+    at: u64
+}
+
+/// The snapshot's state entries from `from`, with the values of `index` in place of those that
+/// blocks above height `after` changed, as the runs of `parts` have them.
+priv fn merged(db: DbRef, read: ReadRef, parts: [Part], from: [u8], limit: u64, end: ScanEnd,
+    index: Option<view PinIndex> = .None, after: u64 = 0) -> Vec<Entry> needs { Native } fails { Error } {
     let full = prefixed_key(KIND_STATE, from)
-    let at = std.slice.partition_point(past, { entry => std.bytes.cmp(entry.key, full) is .Less })
+    let head = key_head(full.view_of())
+    let cursors: Vec<Cursor> = []
+    if index is .Some(x) {
+        for part in parts {
+            if std.num.min(x.runs[part.run].high, part.cap) <= after { continue }
+            cursors.push(Cursor { part, at: PinIndex.seek(x, part.run, head, full.view_of()) })
+        }
+    }
     let iter = Native.iter_create(db, read)
     defer Native.iter_destroy(iter)
     Native.iter_seek(iter, full)
@@ -113,13 +117,21 @@ priv fn merged(db: DbRef, read: ReadRef, past: [Past], from: [u8], limit: u64, e
     let stored = state_key_at(iter, mut buffer)
     let out: Vec<Entry> = []
     while out.len() < limit {
-        let order: std.Ordering = if at == past.len() {
+        // The lowest key that a run shows.
+        let lowest: Option<Slot> = .None
+        if index is .Some(x) {
+            for c in cursors {
+                if c.at >= x.runs[c.part.run].slots.len() { continue }
+                let slot = x.runs[c.part.run].slots[c.at]
+                if lowest is .Some(best) && !(PinIndex.key_order(x, slot, best) is .Less) { continue }
+                lowest = .Some(slot)
+            }
+        }
+        let order: std.Ordering = if lowest is .Some(slot) && index is .Some(x) {
+            if stored is .Some(len) { std.bytes.cmp(PinIndex.key(x, slot), buffer.view_range(0, len)) } else { .Less }
+        } else {
             if stored.is_none() { break }
             .Greater
-        } else if stored is .Some(len) {
-            std.bytes.cmp(past[at].key, buffer.view_range(0, len))
-        } else {
-            .Less
         }
         if order is .Greater {
             let .Some(len) = stored else { break }
@@ -127,12 +139,32 @@ priv fn merged(db: DbRef, read: ReadRef, past: [Past], from: [u8], limit: u64, e
             if !in_range(end, from, key) { break }
             out.push(Entry { key: key.to_vec(), value: iter_value(iter) })
         } else {
-            let key = past[at].key.view_of()[1..]
-            if !in_range(end, from, key) { break }
-            if past[at].old is .Some(value) {
-                out.push(Entry { key: key.to_vec(), value: value.clone() })
+            let .Some(slot) = lowest else { break }
+            let .Some(x) = index else { break }
+            let key = PinIndex.key(x, slot)
+            if !in_range(end, from, key[1..key.len()]) { break }
+            // The first value after `after`, from the lowest run up; every cursor passes the key.
+            let found: Option<Option<[u8]>> = .None
+            for i in 0..cursors.len() {
+                let part = cursors[i].part
+                while cursors[i].at < x.runs[part.run].slots.len() {
+                    let next = x.runs[part.run].slots[cursors[i].at]
+                    if next.head != slot.head || !std.bytes.eq(PinIndex.key(x, next), key) { break }
+                    cursors[i].at += 1
+                    let record = next.record.to_u64()
+                    let height = x.records[record].height
+                    if found is .None && height > after && height <= part.cap {
+                        found = .Some(entry_old(x.records[record].bytes.view_of(), next.at))
+                    }
+                }
             }
-            at += 1
+            if found is .Some(old) {
+                if old is .Some(value) {
+                    out.push(Entry { key: key[1..key.len()].to_vec(), value: value.to_vec() })
+                }
+            } else if order is .Equal {
+                out.push(Entry { key: key[1..key.len()].to_vec(), value: iter_value(iter) })
+            }
         }
         // A full page does not read on: the next record can be in a large block.
         if out.len() < limit && (order is .Greater || order is .Equal) {
@@ -155,52 +187,4 @@ priv fn state_key_at(iter: IterRef, mut buffer: std.bytes.Bytes) -> Option<u64> 
     }
     if len == 0 || buffer.byte(0) != KIND_STATE { return .None }
     .Some(len)
-}
-
-/// The entries that the blocks above `height` changed, as they were at `height`, sorted by key,
-/// and their size. Fails `SnapshotLimit` as soon as the size passes `room`. Besides what it
-/// returns, it holds one undo record and the map that collects the entries.
-priv fn past_above(s: Store, height: u64, room: u64) -> (Vec<Past>, u64) needs { Native } fails { Error } {
-    let changed = std.BTreeMap.new<ByteKey, Option<Vec<u8>>>()
-    let held: u64 = 0
-    // The undo records follow each other, so one iterator reads their places.
-    let iter = Native.iter_create(s.db, s.read)
-    defer Native.iter_destroy(iter)
-    Native.iter_seek(iter, height_key(KIND_UNDO, height + 1))
-    // Both are reused: only the entries that are kept get copies of their own.
-    let value = std.bytes.Bytes.new()
-    let key = ByteKey.new([])
-    let files = Records { kind: FILE_UNDO }
-    defer Records.close(mut files)
-    for at in height + 1..=s.height {
-        if Native.iter_valid(iter) == 0 || !std.bytes.eq(iter_key(iter), height_key(KIND_UNDO, at)) {
-            check_iter(iter)?
-            fail corrupt("undo record is missing")
-        }
-        let bytes = read_undo(s, mut files, iter_value_into(iter, mut value))?
-        let cursor: u64 = 0
-        for _ in 0..undo_count(bytes, mut cursor)? {
-            let entry = undo_entry(bytes, mut cursor)?
-            ByteKey.set(mut key, entry.key)
-            // Blocks rise and writes keep their order, so the first change of a key holds its
-            // value at `height`.
-            if changed.contains(key) { continue }
-            held += 64 + entry.key.len()
-            if entry.old is .Some(value) { held += value.len() }
-            if held > room { fail .SnapshotLimit }
-            let old: Option<Vec<u8>> = if entry.old is .Some(value) { .Some(value.to_vec()) } else { .None }
-            changed.insert(ByteKey.new(key.bytes.clone()), old)
-        }
-        undo_end(bytes, cursor)?
-        // Past the last record lie only the tombstones of rolled back blocks.
-        if at < s.height { Native.iter_next(iter) }
-    }
-    check_iter(iter)?
-    // The entries move out of the map in key order, without copies.
-    let past: Vec<Past> = Vec.with_capacity(changed.len())
-    while changed.pop_first() is .Some((key, old)) {
-        let ByteKey { bytes, .. } = move key
-        past.push(Past { key: bytes, old })
-    }
-    (past, held)
 }

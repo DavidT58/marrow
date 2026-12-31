@@ -18,11 +18,17 @@ priv const WAITING_BYTES: u64 = 1_048_576
 // its peers do not wait. One message runs to its end, however long it takes.
 priv const QUERY_TURN_NS: u64 = 5_000_000
 
+// Of it, the ledger states that clients wait for are built first, for about this long.
+priv const PIN_TURN_NS: u64 = 3_000_000
+
 /// The query work of this turn, and the client that the next one starts with.
 priv struct Turn {
     budget_ns: u64 = QUERY_TURN_NS
     spent_ns: u64 = 0
     next: u64 = 0
+    pin_budget_ns: u64 = PIN_TURN_NS
+    /// The ledger states got their share of this turn.
+    built: bool = false
 }
 
 // Origin has no block and all of its answers come from the immutable
@@ -40,6 +46,15 @@ priv fn unpin(mut db: store.Store, move pin: QueryPin) needs { store.Native } {
     if move pin is .Stored(block) { db.unpin(move block) }
 }
 
+/// A ledger state that the store builds for a client: for its acquisition, or to reopen an
+/// expired view (`reopen`).
+@derive(Copy)
+priv struct Acquiring {
+    request: store.PinRequest
+    target: localquery.Target
+    reopen: bool
+}
+
 pub struct Client {
     priv id: u64
     priv trusted: bool
@@ -48,6 +63,7 @@ pub struct Client {
     priv server: acquire.Server<QueryPin>
     priv paged: Option<Paged> = .None
     priv detail: Option<Detail> = .None
+    priv acquiring: Option<Acquiring> = .None
     priv started_ns: Option<u64> = .None
     priv view_ns: u64
     priv expires_ns: u64 = 0
@@ -57,7 +73,7 @@ pub struct Client {
 }
 
 // Whether an answer takes more turns: the messages behind it wait.
-priv fn Client.busy(c: Client) -> bool { c.paged.is_some() || c.detail.is_some() }
+priv fn Client.busy(c: Client) -> bool { c.paged.is_some() || c.detail.is_some() || c.acquiring.is_some() }
 
 priv fn Client.backlogged(c: Client) -> bool {
     c.waiting.len() > WAITING_MESSAGES || c.waiting_bytes > WAITING_BYTES
@@ -81,7 +97,7 @@ priv fn finish_query(mut totals: Queries, mut c: Client) {
 priv fn stop(e: store.Error) -> QueryError {
     match e {
         .SnapshotLimit => .Limit { reason: "the store has no room for another ledger state" },
-        .SnapshotGone => .Limit { reason: "the acquired ledger state was released" },
+        .SnapshotGone | .UnknownPoint | .BeyondRollback => .Limit { reason: "the acquired ledger state was released" },
         _ => .Stop { detail: e.describe() },
     }
 }
@@ -99,11 +115,12 @@ priv fn select_height(db: store.Store, target: localquery.Target) -> Result<u64,
     needs { store.Native } fails { QueryError } {
     match target {
         .VolatileTip => .Ok(db.height()),
-        .ImmutableTip => .Ok(db.immutable_height()),
+        // Not the immutable height: a commit that runs can have raised it already.
+        .ImmutableTip => .Ok(db.pin_floor()),
         .SpecificPoint { point } => {
             let height = db.height_of(point) catch { e => fail stop(e) }
-            if height is .Some(h) && h >= db.immutable_height() { return .Ok(h) }
-            let head = db.point_at(db.immutable_height()) catch { e => fail stop(e) }
+            if height is .Some(h) && h >= db.pin_floor() { return .Ok(h) }
+            let head = db.point_at(db.pin_floor()) catch { e => fail stop(e) }
             let .Some(anchor) = head else { fail .Stop { detail: "missing immutable point" } }
             .Err(acquire.failure(point, anchor))
         },
@@ -119,23 +136,33 @@ fn Client.expire_view(mut c: Client, mut db: store.Store, now: u64) needs { stor
     c.expires_ns = 0
 }
 
-priv fn Client.refresh(mut c: Client, mut db: store.Store, now: u64, message: [u8])
-    needs { store.Native } fails { QueryError, cbor.Error } {
+// Reopens an expired view before a query reads it. False while the store builds it: the query
+// waits.
+priv fn Client.refresh(mut c: Client, mut db: store.Store, time: eras.Timeline, start: localquery.SystemStart,
+    now: u64, message: [u8], mut out: cbor.Encoder) -> bool needs { store.Native } fails { QueryError, cbor.Error } {
     if c.view_ns != 0 { c.expire_view(mut db, now) }
-    let .Some(old) = c.server.pin() else { return }
+    let .Some(old) = c.server.pin() else { return true }
     let active = old is .Genesis || old is .Stored(block) && block.active(db)
     // A view of `serve` also expires. One of `run` lasts until the store releases it.
-    if active && (c.view_ns == 0 || c.expires_ns != 0) { return }
+    if active && (c.view_ns == 0 || c.expires_ns != 0) { return true }
     // Only inspect the request here after expiry. Release and ReAcquire
     // must still work when there is no way to reopen the old view.
-    if !(localquery.Request.decode(message)? is .Query { .. }) { return }
+    if !(localquery.Request.decode(message)? is .Query { .. }) { return true }
     let point = old.tip().point
     // Reopening origin or substituting a different block is not legal.
     if point == .Origin { fail .Close }
     let .Ok(height) = select_height(db, .SpecificPoint { point })? else {
         fail .Limit { reason: "the acquired ledger state was released" }
     }
-    let fresh = db.pin(height) catch { e => fail stop(e) }
+    let request = db.request_pin(height) catch { e => fail stop(e) }
+    c.acquiring = .Some(Acquiring { request, target: .SpecificPoint { point }, reopen: true })
+    let _ = resume(mut c, mut db, time, start, mut out)?
+    c.acquiring.is_none()
+}
+
+// Takes the reopened pin of an expired view.
+priv fn Client.reopen(mut c: Client, mut db: store.Store, move fresh: store.Pin) needs { store.Native }
+    fails { QueryError } {
     if c.view_ns == 0 { db.keep(fresh.snapshot()) }
     let tip = fresh.tip()
     match move c.server.repin(tip, QueryPin.Stored(move fresh)) {
@@ -147,7 +174,6 @@ priv fn Client.refresh(mut c: Client, mut db: store.Store, now: u64, message: [u
 
 priv fn select(mut c: Client, mut db: store.Store, time: eras.Timeline, start: localquery.SystemStart,
     target: localquery.Target, mut out: cbor.Encoder) needs { store.Native } fails { QueryError } {
-    let volatile = target is .VolatileTip
     let height = match select_height(db, target)? {
         .Ok(h) => h,
         .Err(reason) => {
@@ -155,24 +181,26 @@ priv fn select(mut c: Client, mut db: store.Store, time: eras.Timeline, start: l
             return
         },
     }
-    let pin: QueryPin = if height == 0 { .Genesis } else {
-        let found = try db.pin(height)
-        match move found {
-            .Ok(block) => {
-                // As in the reference, a view of `run` lasts until the client gives it up.
-                if c.view_ns == 0 { db.keep(block.snapshot()) }
-                .Stored(move block)
-            },
-            // In `run` a failed acquisition is a better answer than the end of the session. The
-            // protocol has none for the volatile tip.
-            .Err(.SnapshotLimit) => {
-                if c.view_ns != 0 || volatile { fail stop(store.Error.SnapshotLimit) }
-                c.server.unavailable(.PointTooOld, mut out) catch { _ => fail QueryError.Close }
-                return
-            },
-            .Err(e) => fail stop(e),
-        }
+    if height == 0 {
+        c.hold(mut db, time, start, .Genesis, mut out)?
+        return
     }
+    let requested = try db.request_pin(height)
+    match move requested {
+        .Ok(request) => c.acquiring = .Some(Acquiring { request, target, reopen: false }),
+        .Err(.SnapshotLimit) => {
+            c.refuse_full(target, mut out)?
+            return
+        },
+        .Err(e) => fail stop(e),
+    }
+    // A state that the store has already is answered at once.
+    let _ = resume(mut c, mut db, time, start, mut out)?
+}
+
+// MsgAcquired for `pin`.
+priv fn Client.hold(mut c: Client, mut db: store.Store, time: eras.Timeline, start: localquery.SystemStart,
+    move pin: QueryPin, mut out: cbor.Encoder) needs { store.Native } fails { QueryError } {
     let view = acquire.view_at(time, pin.tip(), start) catch {
         _ => {
             unpin(mut db, move pin)
@@ -184,6 +212,63 @@ priv fn select(mut c: Client, mut db: store.Store, time: eras.Timeline, start: l
         fail .Close
     }
     if c.view_ns != 0 { c.expires_ns = std.perf.now_ns().saturating_add(c.view_ns) }
+}
+
+// No room for one more ledger state. In `run` a failed acquisition is a better answer than the end
+// of the session. The protocol has none for the volatile tip.
+priv fn Client.refuse_full(mut c: Client, target: localquery.Target, mut out: cbor.Encoder) fails { QueryError } {
+    if c.view_ns != 0 || target is .VolatileTip { fail stop(store.Error.SnapshotLimit) }
+    c.server.unavailable(.PointTooOld, mut out) catch { _ => fail QueryError.Close }
+}
+
+// Takes the ledger state that the client waits for, if the store has it, and answers what waits for
+// it. False while it is built.
+priv fn resume(mut c: Client, mut db: store.Store, time: eras.Timeline, start: localquery.SystemStart,
+    mut out: cbor.Encoder) -> bool needs { store.Native } fails { QueryError } {
+    let .Some(acquiring) = c.acquiring else { return false }
+    let found = try db.poll_pin(acquiring.request)
+    match move found {
+        .Ok(.None) => return false,
+        .Ok(.Some(block)) => {
+            c.acquiring = .None
+            if acquiring.reopen {
+                c.reopen(mut db, move block)?
+                return true
+            }
+            // As in the reference, a view of `run` lasts until the client gives it up.
+            if c.view_ns == 0 { db.keep(block.snapshot()) }
+            c.hold(mut db, time, start, .Stored(move block), mut out)?
+        },
+        .Err(.SnapshotLimit) => {
+            c.acquiring = .None
+            if acquiring.reopen { fail stop(store.Error.SnapshotLimit) }
+            c.refuse_full(acquiring.target, mut out)?
+        },
+        // The commits passed the point while it was built. The immutable tip is the new one.
+        .Err(.BeyondRollback) => {
+            if acquiring.target is .ImmutableTip {
+                let request = db.request_pin(db.pin_floor()) catch { e => fail stop(e) }
+                c.acquiring = .Some(Acquiring { request, ..acquiring })
+                return false
+            }
+            c.acquiring = .None
+            if acquiring.reopen || !(acquiring.target is .SpecificPoint { .. }) { fail stop(store.Error.SnapshotGone) }
+            c.server.unavailable(.PointTooOld, mut out) catch { _ => fail QueryError.Close }
+        },
+        // A rollback took the point away while it was built. The volatile tip is the new one.
+        .Err(.UnknownPoint) => {
+            if acquiring.target is .VolatileTip {
+                let request = db.request_pin(db.height()) catch { e => fail stop(e) }
+                c.acquiring = .Some(Acquiring { request, ..acquiring })
+                return false
+            }
+            c.acquiring = .None
+            if acquiring.reopen || !(acquiring.target is .SpecificPoint { .. }) { fail stop(store.Error.SnapshotGone) }
+            c.server.unavailable(.PointNotOnChain, mut out) catch { _ => fail QueryError.Close }
+        },
+        .Err(e) => fail stop(e),
+    }
+    true
 }
 
 // Answers `request`. GetCBOR writes the result of the inner query at the highest supported
@@ -275,7 +360,12 @@ priv fn consume(mut c: Client, mut db: store.Store, time: eras.Timeline, start: 
     origin: Origin, message: [u8], mut out: cbor.Encoder)
     needs { store.Native } fails { QueryError, cbor.Error, localquery.Error, acquire.Error } {
     let start_ns = std.perf.now_ns()
-    c.refresh(mut db, start_ns, message)?
+    if !c.refresh(mut db, time, start, start_ns, message, mut out)? {
+        // The query waits for its view; it is taken again once that is reopened.
+        c.waiting_bytes += message.len()
+        c.waiting.push_front(message.to_vec())
+        return
+    }
     let step = c.server.receive(message, mut out)?
     if step is .Reply | .Config | .Ledger { .. } { c.started_ns = .Some(start_ns) }
     else { c.expires_ns = 0 }
@@ -345,6 +435,7 @@ priv fn release(mut clients: Vec<Client>, mut db: store.Store, id: u64) needs { 
     for i in 0..clients.len() {
         if clients[i].id != id { continue }
         let .Some(c) = (try clients.swap_remove(i)).ok() else { return }
+        if c.acquiring is .Some(acquiring) { db.cancel_pin(acquiring.request) }
         if move c.server.close() is .Some(pin) { unpin(mut db, move pin) }
         return
     }
@@ -391,6 +482,45 @@ fn Server.hold_inputs(mut s: Server, mut h: hub.Hub) needs { std.sys.Poll } fail
         h.hold(id, still)?
         if still { i += 1 } else { let _ = (try s.held.swap_remove(i)).ok() }
     }
+}
+
+/// Builds the ledger states that clients wait for, once a turn; the queries of the turn get what
+/// is left of their share. True while more of that work waits.
+fn Server.build_pins(mut s: Server, mut db: store.Store) -> bool needs { store.Native } fails { Error } {
+    if s.turn.built { return false }
+    s.turn.built = true
+    let before = std.perf.now_ns()
+    let more = db.work_pins(s.turn.pin_budget_ns) catch { e => fail Error { reason: e.describe() } }
+    s.turn.spent_ns += std.perf.now_ns() - before
+    more
+}
+
+// Answers the clients whose ledger state the store built, or cannot. True when it answered one.
+fn Server.answer_acquisitions(mut s: Server, mut h: hub.Hub, mut db: store.Store, time: eras.Timeline)
+    -> bool needs { store.Native, std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let answered = false
+    for i in 0..s.clients.len() {
+        if s.clients[i].acquiring.is_none() { continue }
+        let id = s.clients[i].id
+        if !h.admits(id) { continue }
+        s.output.clear()
+        let before = std.perf.now_ns()
+        let resumed = try resume(mut s.clients[i], mut db, time, s.start, mut s.output)
+        s.turn.spent_ns += std.perf.now_ns() - before
+        match move resumed {
+            .Ok(done) => if !done { continue },
+            .Err(.Stop { detail }) => fail Error { reason: detail },
+            .Err(.Limit { reason }) => { s.note(reason); let _ = h.drop_conn(id); continue },
+            .Err(.Close) => { let _ = h.drop_conn(id); continue },
+        }
+        if !s.output.is_empty() && !h.send(id, localquery.PROTOCOL, false, s.output.view_of())? {
+            let _ = h.drop_conn(id)
+            continue
+        }
+        if !s.clients[i].busy() { finish_query(mut s.queries, mut s.clients[i]) }
+        answered = true
+    }
+    answered
 }
 
 // The waiting messages of the clients whose answers are sent, one a client in turn, as the

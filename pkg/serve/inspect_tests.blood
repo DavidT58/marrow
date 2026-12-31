@@ -337,3 +337,138 @@ test "the local state queries of one turn share their time, client after client"
         r.receive(b, mut std.bytes.Bytes.new(), b"\x81\x01\x81\x01\x81\x01")?
     }
 }
+
+/// Ten blocks above the origin, one change of one key each, and the timeline that reaches them.
+priv fn Rig.extend(mut r: Rig) -> eras.Timeline needs { store.Native } fails { store.Error, eras.Error } {
+    let params = eras.Params { epoch_length: 100, slot_length_ms: 1000, safe_zone: .Some(10), genesis_window: 10 }
+    let time = eras.Timeline.new(0, [params])?
+    let parent: [u8; 32] = [0; 32]
+    let blocks: Vec<store.Block> = []
+    for i in 1..=10u64 {
+        let hash: [u8; 32] = [i.to_u8(); 32]
+        blocks.push(store.Block {
+            slot: i, number: i, hash, parent, bytes: [1],
+            writes: [.Put { key: std.bytes.of_str("k"), value: [i.to_u8()] }],
+        })
+        parent = hash
+        time.advance(i)?
+    }
+    let _ = r.db.commit(.Origin, .Origin, blocks)?
+    time
+}
+
+@timeout(ms: 60000)
+test "clients that wait for one deep state share its build, and one that leaves stops nothing" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.os.Libc, std.sys.Env.Test,
+        store.Native, headers.Native, plutus.Native } {
+        let r = Rig.open()?
+        defer r.close()
+        let (a, _) = r.holder()?
+        defer std.sys.Net.close_quiet(move a)
+        let (b, _) = r.holder()?
+        defer std.sys.Net.close_quiet(move b)
+        let (c, leaving) = r.holder()?
+        defer std.sys.Net.close_quiet(move c)
+        let time = r.extend()?
+        r.s.turn.pin_budget_ns = 0
+        // MsgReAcquire of the point of block 2 from each.
+        let message = cbor.Encoder.new()
+        message.array(2)
+        message.u64(6)
+        wire.put_point(mut message, .At { slot: 2, hash: [2; 32] })
+        let tx = std.bytes.Bytes.new()
+        wire.frame(mut tx, 0, localquery.PROTOCOL, false, message.view_of())?
+        assert std.sys.Net.send_from(a, tx, 0)? == tx.len()
+        assert std.sys.Net.send_from(b, tx, 0)? == tx.len()
+        assert std.sys.Net.send_from(c, tx, 0)? == tx.len()
+        let deadline = std.perf.now_ns() + 10 * SECOND
+        while r.s.clients.count({ client => client.acquiring.is_some() }) < 3 {
+            assert std.perf.now_ns() < deadline
+            deliver_turn(mut r.h, mut r.s, mut r.db, mut r.pool, time)?
+        }
+        // One leaves in the middle of the build.
+        for _ in 0..3 {
+            r.s.turn.built = false
+            assert r.s.build_pins(mut r.db)?
+        }
+        assert r.h.drop_conn(leaving)
+        while r.s.clients.len() == 3 {
+            assert std.perf.now_ns() < deadline
+            deliver_turn(mut r.h, mut r.s, mut r.db, mut r.pool, time)?
+        }
+        // The build goes on over several turns, then one call answers both.
+        let turns: u64 = 0
+        while !r.s.answer_acquisitions(mut r.h, mut r.db, time)? {
+            r.s.turn.built = false
+            assert r.s.build_pins(mut r.db)?
+            turns += 1
+            assert turns < 100
+        }
+        assert turns > 1
+        assert r.s.clients.count({ client => client.acquiring.is_some() }) == 0
+        assert r.db.pin_stats().active == 2
+        // The record of each of the blocks 3 to 10 once: 4 + 4 + 2 + 1 + 8 + 1 bytes and a slot.
+        assert r.db.pin_stats().overlay_bytes == 8 * 36
+        r.receive(a, mut std.bytes.Bytes.new(), b"\x81\x01")?
+        r.receive(b, mut std.bytes.Bytes.new(), b"\x81\x01")?
+    }
+}
+
+priv fn numbered(n: u64) -> store.Block {
+    let hash: [u8; 32] = [0; 32]
+    std.bytes.store_u64_be_slice(mut hash, 0, n)
+    let parent: [u8; 32] = [0; 32]
+    std.bytes.store_u64_be_slice(mut parent, 0, n - 1)
+    store.Block { slot: n, number: n, hash, parent, bytes: [1, 2, 3], writes: [] }
+}
+
+@timeout(ms: 60000)
+test "an acquisition while a commit raises the immutable height takes the new one, and no error" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.os.Libc, std.sys.Env.Test,
+        store.Native, headers.Native, plutus.Native } {
+        let r = Rig.open()?
+        defer r.close()
+        let (a, _) = r.holder()?
+        defer std.sys.Net.close_quiet(move a)
+        let (b, _) = r.holder()?
+        defer std.sys.Net.close_quiet(move b)
+        let k = r.launch.parameters.security_param
+        let blocks: Vec<store.Block> = []
+        for n in 1..=k + 5 { blocks.push(numbered(n)) }
+        let _ = r.db.commit(.Origin, .Origin, blocks)?
+        let params = eras.Params { epoch_length: 100, slot_length_ms: 1000, safe_zone: .Some(10), genesis_window: 10 }
+        let time = eras.Timeline.new(0, [params])?
+        time.advance(k + 6)?
+        r.db.commit_in_background()?
+        let base = r.db.tip().point
+        let _ = r.db.commit_soon(base, base, [numbered(k + 6)])?
+        assert r.db.immutable_height() == 5 && r.db.pin_floor() == 6
+        // MsgReAcquire of the immutable tip, and of the point that was it until now.
+        let tx = std.bytes.Bytes.new()
+        wire.frame(mut tx, 0, localquery.PROTOCOL, false, b"\x81\x0b")?
+        assert std.sys.Net.send_from(a, tx, 0)? == tx.len()
+        let message = cbor.Encoder.new()
+        message.array(2)
+        message.u64(6)
+        wire.put_point(mut message, .At { slot: 5, hash: numbered(5).hash })
+        let old = std.bytes.Bytes.new()
+        wire.frame(mut old, 0, localquery.PROTOCOL, false, message.view_of())?
+        assert std.sys.Net.send_from(b, old, 0)? == old.len()
+        let got = std.bytes.Bytes.new()
+        let deadline = std.perf.now_ns() + 10 * SECOND
+        while replies(got)?.is_empty() {
+            assert std.perf.now_ns() < deadline
+            deliver_turn(mut r.h, mut r.s, mut r.db, mut r.pool, time)?
+            r.s.turn.built = false
+            let _ = r.s.build_pins(mut r.db)?
+            let _ = r.s.answer_acquisitions(mut r.h, mut r.db, time)?
+            assert r.s.fault == .None
+            assert pull(a, mut got)
+        }
+        assert replies(got)?.view_of() == b"\x81\x01"
+        // MsgFailure: the point is too old now.
+        r.receive(b, mut std.bytes.Bytes.new(), b"\x82\x02\x00")?
+        r.db.settle()?
+        assert r.db.immutable_height() == 6 && r.s.fault == .None
+    }
+}

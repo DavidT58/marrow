@@ -14,11 +14,12 @@ pub struct Snapshot {
 }
 
 /// Bounds on live snapshots and pins. RocksDB keeps every value that one can still see, so one
-/// expires when its overlay plus the changes committed since exceed `bytes`, or `lease_ms`
-/// after it was taken. The overlays of all pins together also stay within `bytes`. A view that
-/// [[Store.keep]] keeps has neither bound: [[Store.check_kept]] releases it once the store
-/// committed `retained` bytes after it was taken, and warns at half of that. One older than
-/// `lease_ms` also goes when the overlay of a new pin needs its bytes.
+/// expires when its overlay (the history above its height that it reads from the index) plus the
+/// changes committed since exceed `bytes`, or `lease_ms` after it was taken. The index that all
+/// pins share also stays within `bytes`. A view that [[Store.keep]] keeps has neither bound:
+/// [[Store.check_kept]] releases it once the store committed `retained` bytes after it was taken,
+/// and warns at half of that. One older than `lease_ms` also goes when the index needs the room
+/// that it holds.
 @derive(Copy)
 pub struct SnapshotLimits {
     pub count: u64 = 32
@@ -27,8 +28,7 @@ pub struct SnapshotLimits {
     pub retained: u64 = 4_294_967_296
 }
 
-/// The native handles of a live snapshot and, for a pin, the state entries that differ at the
-/// pinned height.
+/// The native handles of a live snapshot and, for a pin, the runs of the index that it reads.
 priv struct Pinned {
     generation: u64
     native: SnapshotRef
@@ -36,7 +36,7 @@ priv struct Pinned {
     height: u64
     written: u64
     taken_ns: u64
-    past: Vec<Past>
+    parts: Vec<Part>
     held: u64
     kept: bool = false
     warned: bool = false
@@ -57,9 +57,9 @@ pub fn Store.release(mut s: Store, snapshot: Snapshot) needs { Native } {
     if ours { s.drop_view(snapshot.slot) }
 }
 
-/// The live snapshots and pins, for a sample: their number, the overlay bytes that count against
-/// `SnapshotLimits.bytes`, and the age of the oldest. A lapsed one does not count, though its
-/// memory stays until its release or the next commit, snapshot or pin.
+/// The live snapshots and pins, for a sample: their number, the bytes of the index that count
+/// against `SnapshotLimits.bytes`, and the age of the oldest. A lapsed view does not count. The
+/// index keeps what no view reads until a pin needs the room or the lease passes.
 @derive(Copy)
 pub struct PinStats {
     pub active: u64
@@ -70,63 +70,36 @@ pub struct PinStats {
 
 pub fn Store.pin_stats(s: Store) -> PinStats {
     let now: u64 = std.perf.now_ns()
-    let stats = PinStats { active: 0, overlay_bytes: 0, oldest_ms: 0 }
+    let stats = PinStats { active: 0, overlay_bytes: s.index.held, oldest_ms: 0 }
     for view in s.views {
         if view is .Some(pinned) && !lapsed(s.limits, pinned) {
             stats.active += 1
-            stats.overlay_bytes += pinned.held
             stats.oldest_ms = std.num.max(stats.oldest_ms, now.saturating_sub(pinned.taken_ns) / 1_000_000)
         }
     }
     stats
 }
 
-/// Frees the lapsed views, then fails `SnapshotLimit` unless there is a place for one more.
-/// Returns that place.
+/// Frees the lapsed views, then fails `SnapshotLimit` unless there is a place for one more beside
+/// the views and the pins that wait. Returns that place.
 priv fn reserve(mut s: Store) -> u64 needs { Native } fails { Error } {
     for slot in 0..s.views.len() {
         let gone = s.views[slot] is .Some(pinned) && lapsed(s.limits, pinned)
         if gone { s.drop_view(slot) }
     }
-    let slot: u64 = 0
-    while slot < s.views.len() && s.views[slot].is_some() { slot += 1 }
-    if slot >= s.limits.count { fail .SnapshotLimit }
-    slot
+    let taken = s.index.requests.len()
+    let free: Option<u64> = .None
+    for slot in 0..s.views.len() {
+        if s.views[slot].is_some() { taken += 1 }
+        else if free.is_none() { free = .Some(slot) }
+    }
+    if taken >= s.limits.count { fail .SnapshotLimit }
+    free ?? s.views.len()
 }
 
-/// Makes room for a new overlay of `held` bytes, at most `bytes`: releases the oldest kept views
-/// that are older than `lease_ms` while their overlays are in the way. Fails `SnapshotLimit`, and
-/// releases nothing, if the others leave no room.
-priv fn make_room(mut s: Store, held: u64) needs { Native } fails { Error } {
-    let used: u64 = 0
-    let freeable: u64 = 0
-    let age = s.limits.lease_ms.saturating_mul(1_000_000)
-    let now: u64 = std.perf.now_ns()
-    for view in s.views {
-        if view is .Some(pinned) {
-            used += pinned.held
-            if pinned.kept && now.saturating_sub(pinned.taken_ns) >= age { freeable += pinned.held }
-        }
-    }
-    if held > s.limits.bytes.saturating_sub(used - freeable) { fail .SnapshotLimit }
-    while held > s.limits.bytes.saturating_sub(used) {
-        let oldest: Option<(u64, u64, u64)> = .None
-        for slot in 0..s.views.len() {
-            if s.views[slot] is .Some(pinned) && pinned.kept && pinned.held > 0 &&
-                now.saturating_sub(pinned.taken_ns) >= age {
-                if oldest is .Some(found) && found.0 <= pinned.taken_ns { continue }
-                oldest = .Some((pinned.taken_ns, slot, pinned.held))
-            }
-        }
-        let .Some((_, slot, freed)) = oldest else { fail .SnapshotLimit }
-        s.drop_view(slot)
-        used -= freed
-    }
-}
-
-/// Takes a snapshot of the current state into `slot`, from [[reserve]], with `past` of `held`
-/// bytes as its overlay.
-priv fn register(mut s: Store, slot: u64, move past: Vec<Past>, held: u64) -> Snapshot needs { Native } {
+/// Takes a snapshot of the current state into `slot`, from [[reserve]], with `parts` of the index,
+/// which hold `held` bytes above its height, as its overlay.
+priv fn register(mut s: Store, slot: u64, move parts: Vec<Part>, held: u64) -> Snapshot needs { Native } {
     if slot == s.views.len() { s.views.push(.None) }
     s.taken += 1
     let native = Native.snapshot_create(s.db)
@@ -143,7 +116,7 @@ priv fn register(mut s: Store, slot: u64, move past: Vec<Past>, held: u64) -> Sn
         height: s.height,
         written: held,
         taken_ns,
-        past,
+        parts,
         held,
     })
     Snapshot {
@@ -157,7 +130,11 @@ priv fn register(mut s: Store, slot: u64, move past: Vec<Past>, held: u64) -> Sn
 }
 
 priv fn Store.drop_view(mut s: Store, slot: u64) needs { Native } {
-    if s.views[slot].take() is .Some(pinned) { free_native(s.db, pinned) }
+    if s.views[slot].take() is .Some(pinned) {
+        let indexed = !pinned.parts.is_empty()
+        free_native(s.db, pinned)
+        if indexed { PinIndex.sweep(mut s.index, s.views) }
+    }
 }
 
 priv fn lapsed(limits: SnapshotLimits, pinned: Pinned) -> bool {
@@ -192,6 +169,7 @@ pub fn Store.check_kept(mut s: Store) -> Option<str> needs { Native } {
             }
         }
     }
+    if released != 0 { PinIndex.sweep(mut s.index, s.views) }
     if warned == 0 && released == 0 { return .None }
     let limit = s.limits.retained >> 20
     .Some("acquired ledger states keep old versions on disk: warned about $warned, released $released; one is released once the store committed $limit MiB after it was taken")
@@ -223,14 +201,17 @@ priv fn free_native(db: DbRef, pinned: Pinned) needs { Native } {
 /// Counts a committed change of `bytes` against every live snapshot and expires the ones
 /// that are now past their bounds. [[Store.check_kept]] releases the kept ones.
 priv fn age_snapshots(mut s: Store, bytes: u64) needs { Native } {
+    let freed = false
     for slot in 0..s.views.len() {
         if s.views[slot].take() is .Some(pinned) {
             let written = pinned.written.saturating_add(bytes)
             if !pinned.kept && (written > s.limits.bytes || lapsed(s.limits, pinned)) {
+                freed = freed || !pinned.parts.is_empty()
                 free_native(s.db, pinned)
             } else {
                 s.views[slot] = .Some(Pinned { written, ..pinned })
             }
         }
     }
+    if freed { PinIndex.sweep(mut s.index, s.views) }
 }

@@ -1,0 +1,829 @@
+namespace store
+
+// The index that pins read (pin.blood). It holds the undo records of the blocks above the lowest
+// pinned height, and sorted slots that find the first old value of a key above a height. The slots
+// of one range of heights form a run. A pin keeps the list of runs that it reads, so later commits
+// and rollbacks do not change what it shows, and all pins share the runs.
+//
+// The runs of the current chain grow up, with new blocks, and down, for a deeper pin. A pin that
+// needs more than they hold waits for [[Store.work_pins]], which does the work in steps.
+
+/// The slots that one step takes from records or merges.
+priv const STEP: u64 = 8_192
+/// The slots that one step sorts: about a millisecond.
+priv const SORT_STEP: u64 = 4_096
+/// A build ends once it has this many slots, so that a pin that needs less waits less.
+priv const RUN_SLOTS: u64 = 131_072
+/// The most new blocks that one upward build reads.
+priv const NEW_BLOCKS: u64 = 64
+/// More runs of the current chain than this are merged, the smallest neighbours first.
+priv const MOST_RUNS: u64 = 8
+/// What one slot takes in memory.
+priv const SLOT_BYTES: u64 = 16
+
+/// One change of a key by a block.
+@derive(Copy)
+priv struct Slot {
+    /// The first eight bytes of the key, so that most comparisons read no record.
+    head: u64
+    /// Its place in `PinIndex.records`.
+    record: u32
+    /// Where the entry starts in the record.
+    at: u32
+}
+
+/// The undo record of one block.
+priv struct Record {
+    height: u64
+    hash: [u8; 32]
+    entries: u64
+    /// Empty once the record is free.
+    bytes: Vec<u8>
+}
+
+/// The changes of the blocks above height `low` up to `high`.
+priv struct Run {
+    low: u64
+    high: u64
+    /// The records of those blocks, by height. Empty once the run is free.
+    records: Vec<u32>
+    /// Sorted by key, then height, then place in the record.
+    slots: Vec<Slot>
+}
+
+/// A run as a list of runs reads it: its blocks up to height `cap`. A rollback lowers the caps of
+/// the current runs; the pins keep their own lists.
+@derive(Copy, Eq)
+priv struct Part {
+    run: u64
+    cap: u64
+}
+
+/// A pin that waits.
+priv struct Request {
+    id: u64
+    height: u64
+    /// The block at `height`: the pin fails once it left the chain.
+    point: wire.Point
+    /// Why the pin cannot be built.
+    failed: Option<Error>
+}
+
+/// The snapshot that downward builds read, so that the blocks a waiting pin needs stay readable
+/// while the immutable height passes them. Undo segments stay while it is held.
+@derive(Copy)
+priv struct Reading {
+    native: SnapshotRef
+    read: ReadRef
+    height: u64
+}
+
+/// Records being read and sorted into a new run: above the current runs (`up`) or below them.
+priv struct Build {
+    up: bool
+    /// Where the new run joins the current ones: its low end upward, its high end downward.
+    edge: u64
+    /// The hash of the block at `edge`, which must stay on the chain.
+    hash: [u8; 32]
+    /// The next height to read.
+    next: u64
+    /// In the order that they were read.
+    records: Vec<u32>
+    slots: Vec<Slot>
+    /// The record whose entries become slots: its place, the next entry and how many are left.
+    parsing: Option<(u32, u64, u64)>
+    sort: Option<Sort>
+}
+
+/// A merge sort of slots in steps: first sorted pieces of [[SORT_STEP]], then passes that merge
+/// neighbouring pieces into `spare`.
+priv struct Sort {
+    slots: Vec<Slot>
+    spare: Vec<Slot>
+    /// The length of the sorted pieces; 0 while they are made.
+    width: u64
+    /// Where the next piece, or the current pair, starts.
+    at: u64
+    i: u64
+    j: u64
+}
+
+/// Two neighbouring runs of the current chain that become one.
+priv struct Merge {
+    low: Part
+    high: Part
+    i: u64
+    j: u64
+    slots: Vec<Slot>
+}
+
+priv struct PinIndex {
+    records: Vec<Record>
+    free_records: Vec<u64>
+    runs: Vec<Run>
+    free_runs: Vec<u64>
+    /// The runs of the current chain, from the lowest height: each starts where the one before ends.
+    parts: Vec<Part>
+    /// The bytes of the records and slots that are held.
+    held: u64
+    requests: Vec<Request>
+    issued: u64
+    build: Option<Build>
+    merge: Option<Merge>
+    reading: Option<Reading>
+    /// The last time that a pin asked for the index.
+    used_ns: u64
+}
+
+fn PinIndex.new() -> PinIndex {
+    PinIndex {
+        records: [], free_records: [], runs: [], free_runs: [], parts: [], held: 0, requests: [], issued: 0,
+        build: .None, merge: .None, reading: .None, used_ns: 0,
+    }
+}
+
+/// Releases the reading snapshot. Call it before the database closes.
+fn PinIndex.close(mut x: PinIndex, db: DbRef) needs { Native } {
+    if x.reading.take() is .Some(reading) {
+        Native.read_options_destroy(reading.read)
+        Native.snapshot_release(db, reading.native)
+    }
+}
+
+// The entries of the records, checked when their slots were made.
+
+priv fn entry_key(record: [u8], at: u32) -> [u8] from { record } {
+    let start = at.to_u64()
+    let len = std.bytes.load_u32_be(record, start).to_u64()
+    record[start + 4..start + 4 + len]
+}
+
+/// The value before the block; `.None` when the key did not exist.
+priv fn entry_old(record: [u8], at: u32) -> Option<[u8]> from { record } {
+    let start = at.to_u64()
+    let tag = start + 4 + std.bytes.load_u32_be(record, start).to_u64()
+    if record[tag] == 0 { return .None }
+    let len = std.bytes.load_u64_be(record, tag + 1)
+    .Some(record[tag + 9..tag + 9 + len])
+}
+
+/// The order of slots: key, then height, then place in the record.
+priv fn slot_order(records: Vec<Record>, a: Slot, b: Slot) -> std.Ordering {
+    if a.head != b.head { return if a.head < b.head { .Less } else { .Greater } }
+    let left = a.record.to_u64()
+    let right = b.record.to_u64()
+    let keys = std.bytes.cmp(entry_key(records[left].bytes.view_of(), a.at), entry_key(records[right].bytes.view_of(), b.at))
+    if !(keys is .Equal) { return keys }
+    let before = records[left].height
+    let after = records[right].height
+    if before != after { return if before < after { .Less } else { .Greater } }
+    if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal }
+}
+
+fn PinIndex.key(x: PinIndex, slot: Slot) -> [u8] from { x } {
+    entry_key(x.records[slot.record.to_u64()].bytes.view_of(), slot.at)
+}
+
+/// Whether `slot` comes before `key`, whose head is `head`.
+priv fn PinIndex.before(x: PinIndex, slot: Slot, head: u64, key: [u8]) -> bool {
+    if slot.head != head { return slot.head < head }
+    std.bytes.cmp(x.key(slot), key) is .Less
+}
+
+/// The order of the keys of two slots.
+fn PinIndex.key_order(x: PinIndex, a: Slot, b: Slot) -> std.Ordering {
+    if a.head != b.head { return if a.head < b.head { .Less } else { .Greater } }
+    std.bytes.cmp(x.key(a), x.key(b))
+}
+
+/// The first slot of run `run` with a key at or after `key`.
+fn PinIndex.seek(x: PinIndex, run: u64, head: u64, key: [u8]) -> u64 {
+    std.slice.partition_point(x.runs[run].slots.view_of(), { slot => x.before(slot, head, key) })
+}
+
+/// The value of `key` after the first `after` blocks as the runs of `parts` have it: `.None` when
+/// no block above changed it.
+fn PinIndex.find(x: PinIndex, parts: [Part], after: u64, key: [u8]) -> Option<Option<[u8]>> from { x } {
+    let head = key_head(key)
+    for part in parts {
+        if std.num.min(x.runs[part.run].high, part.cap) <= after { continue }
+        for i in x.seek(part.run, head, key)..x.runs[part.run].slots.len() {
+            let slot = x.runs[part.run].slots[i]
+            if slot.head != head || !std.bytes.eq(x.key(slot), key) { break }
+            let record = slot.record.to_u64()
+            let height = x.records[record].height
+            if height > part.cap { break }
+            if height > after { return .Some(entry_old(x.records[record].bytes.view_of(), slot.at)) }
+        }
+    }
+    .None
+}
+
+/// The height below the current runs, and the height that they reach.
+priv fn PinIndex.low(x: PinIndex) -> Option<u64> {
+    if x.parts.is_empty() { return .None }
+    .Some(x.runs[x.parts[0].run].low)
+}
+
+priv fn PinIndex.top(x: PinIndex) -> Option<u64> {
+    if x.parts.is_empty() { return .None }
+    let part = x.parts[x.parts.len() - 1]
+    .Some(std.num.min(x.runs[part.run].high, part.cap))
+}
+
+/// The hash of the block at `height` of the current runs.
+priv fn PinIndex.hash_at(x: PinIndex, height: u64) -> Option<[u8; 32]> {
+    for part in x.parts {
+        let low = x.runs[part.run].low
+        if height > low && height <= std.num.min(x.runs[part.run].high, part.cap) {
+            return .Some(x.records[x.runs[part.run].records[height - low - 1].to_u64()].hash)
+        }
+    }
+    .None
+}
+
+/// Drops the blocks above `height` from the current runs, after a rollback removed them.
+priv fn PinIndex.cut(mut x: PinIndex, height: u64) {
+    while !x.parts.is_empty() && x.runs[x.parts[x.parts.len() - 1].run].low >= height { let _ = x.parts.try_pop() }
+    if !x.parts.is_empty() {
+        let last = x.parts.len() - 1
+        x.parts[last].cap = std.num.min(x.parts[last].cap, height)
+    }
+}
+
+priv fn PinIndex.add_record(mut x: PinIndex, move record: Record) -> u64 {
+    x.held += record.bytes.len()
+    if x.free_records.try_pop() is .Some(id) {
+        x.records[id] = move record
+        return id
+    }
+    x.records.push(move record)
+    x.records.len() - 1
+}
+
+/// Adds a run whose slots are counted in `held` already.
+priv fn PinIndex.add_run(mut x: PinIndex, move run: Run) -> u64 {
+    if x.free_runs.try_pop() is .Some(id) {
+        x.runs[id] = move run
+        return id
+    }
+    x.runs.push(move run)
+    x.runs.len() - 1
+}
+
+/// The runs and records that the current runs, the merge, the build (or its records in `extra`)
+/// and the views that `keeps` chooses read.
+priv fn PinIndex.mark(x: PinIndex, views: Vec<Option<Pinned>>, extra: [u32], keeps: (u64) -> bool)
+    -> (Vec<bool>, Vec<bool>) {
+    let runs = Vec.filled(x.runs.len(), false)
+    for part in x.parts { runs[part.run] = true }
+    if x.merge is .Some(merge) {
+        runs[merge.low.run] = true
+        runs[merge.high.run] = true
+    }
+    for slot in 0..views.len() {
+        if views[slot] is .Some(pinned) && keeps(slot) {
+            for part in pinned.parts { runs[part.run] = true }
+        }
+    }
+    let records = Vec.filled(x.records.len(), false)
+    for id in extra { records[id.to_u64()] = true }
+    if x.build is .Some(build) {
+        for id in build.records { records[id.to_u64()] = true }
+    }
+    for id in 0..x.runs.len() {
+        if !runs[id] { continue }
+        for record in x.runs[id].records { records[record.to_u64()] = true }
+    }
+    (runs, records)
+}
+
+/// Frees the runs and records that nothing reads.
+fn PinIndex.sweep(mut x: PinIndex, views: Vec<Option<Pinned>>, extra: [u32] = []) {
+    let (runs, records) = x.mark(views, extra, { _ => true })
+    for id in 0..x.runs.len() {
+        if runs[id] || x.runs[id].records.is_empty() { continue }
+        x.held -= x.runs[id].slots.len() * SLOT_BYTES
+        x.runs[id].slots = []
+        x.runs[id].records = []
+        x.free_runs.push(id)
+    }
+    for id in 0..x.records.len() {
+        if records[id] || x.records[id].bytes.is_empty() { continue }
+        x.held -= x.records[id].bytes.len()
+        x.records[id].bytes = []
+        x.free_records.push(id)
+    }
+}
+
+priv fn Sort.new(move slots: Vec<Slot>) -> Sort { Sort { slots, spare: [], width: 0, at: 0, i: 0, j: 0 } }
+
+/// One step; true once `slots` is sorted.
+priv fn Sort.step(mut s: Sort, records: Vec<Record>) -> bool {
+    let n = s.slots.len()
+    if s.width == 0 {
+        let end = std.num.min(s.at + SORT_STEP, n)
+        std.slice.sort_unstable_by(mut s.slots.slice_mut(s.at, end), { a, b => slot_order(records, a, b) })
+        s.at = end
+        if end < n { return false }
+        if n <= SORT_STEP { return true }
+        s.spare = Vec.with_capacity(n)
+        s.width = SORT_STEP
+        s.at = 0
+        s.i = 0
+        s.j = SORT_STEP
+        return false
+    }
+    let middle = std.num.min(s.at + s.width, n)
+    let end = std.num.min(middle + s.width, n)
+    for _ in 0..STEP {
+        if s.i < middle && (s.j >= end || !(slot_order(records, s.slots[s.j], s.slots[s.i]) is .Less)) {
+            s.spare.push(s.slots[s.i])
+            s.i += 1
+        } else if s.j < end {
+            s.spare.push(s.slots[s.j])
+            s.j += 1
+        } else {
+            break
+        }
+    }
+    if s.i < middle || s.j < end { return false }
+    s.at = end
+    if end == n {
+        std.mem.swap(mut s.slots, mut s.spare)
+        s.spare.clear()
+        s.width *= 2
+        s.at = 0
+        if s.width >= n { return true }
+    }
+    s.i = s.at
+    s.j = std.num.min(s.at + s.width, n)
+    false
+}
+
+/// Merges up to [[STEP]] slots of the two runs; true once both are done.
+priv fn Merge.step(mut m: Merge, x: PinIndex) -> bool {
+    let a = x.runs[m.low.run].slots.view_of()
+    let b = x.runs[m.high.run].slots.view_of()
+    for _ in 0..STEP {
+        // A rollback can have capped a run: leave out its slots above the cap.
+        while m.i < a.len() && x.records[a[m.i].record.to_u64()].height > m.low.cap { m.i += 1 }
+        while m.j < b.len() && x.records[b[m.j].record.to_u64()].height > m.high.cap { m.j += 1 }
+        if m.i < a.len() && (m.j >= b.len() || !(slot_order(x.records, b[m.j], a[m.i]) is .Less)) {
+            m.slots.push(a[m.i])
+            m.i += 1
+        } else if m.j < b.len() {
+            m.slots.push(b[m.j])
+            m.j += 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+// The work of the store on its index.
+
+/// A pin that was asked for: poll it until it gives the pin or fails, or cancel it.
+@derive(Copy)
+pub struct PinRequest { priv id: u64 }
+
+/// The lowest height that a new pin can take: the immutable height once the commit that runs has
+/// landed. The worker can already have dropped the undo records up to there.
+pub fn Store.pin_floor(s: Store) -> u64 {
+    if s.flight is .Some(flight) { return std.num.max(s.immutable, flight.change.immutable) }
+    s.immutable
+}
+
+/// Asks for a pin of the ledger state after the first `height` blocks, at or above
+/// [[Store.pin_floor]]: [[Store.poll_pin]] gives it once [[Store.work_pins]] built what it needs.
+/// A full store fails `SnapshotLimit` before any history is read.
+pub fn Store.request_pin(mut s: Store, height: u64) -> PinRequest needs { Native } fails { Error } {
+    if height < s.pin_floor() { fail .BeyondRollback }
+    if height > s.height() { fail .UnknownPoint }
+    let _ = reserve(mut s)?
+    let .Some(point) = s.point_at(height)? else { fail .UnknownPoint }
+    // A build below the index reads a snapshot of now: later commits drop records.
+    if height < (s.index.low() ?? s.height) && s.index.reading.is_none() { s.hold_records() }
+    s.index.issued += 1
+    let id = s.index.issued
+    s.index.requests.push(Request { id, height, point, failed: .None })
+    s.index.used_ns = std.perf.now_ns()
+    PinRequest { id }
+}
+
+/// The pin of `request`, or `.None` while it waits for [[Store.work_pins]]. It fails `UnknownPoint`
+/// once the block at its height left the chain, and `SnapshotLimit` when the pin cannot be held.
+/// A pin or a failure ends the request.
+pub fn Store.poll_pin(mut s: Store, request: PinRequest) -> Option<Pin> needs { Native } fails { Error } {
+    let .Some(i) = s.index.requests.find_index({ r => r.id == request.id }) else { fail .SnapshotGone }
+    let height = s.index.requests[i].height
+    if s.index.requests[i].failed.take() is .Some(reason) {
+        s.forget_request(i)
+        fail reason
+    }
+    if s.point_at(height)? != .Some(s.index.requests[i].point) {
+        s.forget_request(i)
+        fail .UnknownPoint
+    }
+    // A block that is offered waits for its commit.
+    if height > s.height { return .None }
+    s.reconcile()?
+    if !s.covers(height) { return .None }
+    // A commit that runs may have written its blocks already, and the base state of the pin would
+    // hold them: wait for it, as [[Store.snapshot]] does, and take their records.
+    if s.flight.is_some() {
+        s.settle()?
+        s.reconcile()?
+        while !s.covers(height) && s.step()? {}
+        if !s.covers(height) { return .None }
+    }
+    s.forget_request(i)
+    .Some(s.register_pin(height)?)
+}
+
+/// Ends a request that no one waits for any more, with the work that only it needs.
+pub fn Store.cancel_pin(mut s: Store, request: PinRequest) needs { Native } {
+    if s.index.requests.find_index({ r => r.id == request.id }) is .Some(i) { s.forget_request(i) }
+}
+
+/// Builds what the waiting pins need, in steps, for about `budget_ns`: at least one step. True
+/// while more work waits. Call it in each turn of the node.
+pub fn Store.work_pins(mut s: Store, budget_ns: u64) -> bool needs { Native } fails { Error } {
+    s.expire_index()
+    if s.index.requests.is_empty() && s.index.merge.is_none() && s.index.parts.len() <= MOST_RUNS { return false }
+    let until = std.perf.now_ns().saturating_add(budget_ns)
+    s.reconcile()?
+    while s.step()? {
+        if std.perf.now_ns() >= until { return true }
+    }
+    false
+}
+
+// Whether the current runs hold every block above `height`.
+priv fn Store.covers(s: Store, height: u64) -> bool {
+    height == s.height || s.index.top() == .Some(s.height) && (s.index.low() ?? 0) <= height
+}
+
+// One step of the work; false when none is left.
+priv fn Store.step(mut s: Store) -> bool needs { Native } fails { Error } {
+    if s.index.build.is_some() {
+        s.build_step()?
+        return true
+    }
+    if s.wants_newer() {
+        s.build_up()
+        return true
+    }
+    let edge = s.down_edge()?
+    if s.wants_below(edge) {
+        s.build_down(edge)?
+        return true
+    }
+    s.index.close(s.db)
+    if s.index.merge.is_some() || s.index.parts.len() > MOST_RUNS {
+        s.merge_step()
+        return true
+    }
+    false
+}
+
+/// Whether a waiting pin needs a block below height `edge`.
+priv fn Store.wants_below(s: Store, edge: u64) -> bool {
+    s.index.requests.find_index({ r => r.failed is .None && r.height < edge }) is .Some(_)
+}
+
+/// Whether a waiting pin needs the blocks above the current runs.
+priv fn Store.wants_newer(s: Store) -> bool {
+    s.index.top() is .Some(top) && top < s.height && s.wants_below(s.height)
+}
+
+/// Drops request `i`, and the work that no other request needs.
+priv fn Store.forget_request(mut s: Store, i: u64) needs { Native } {
+    let _ = (try s.index.requests.swap_remove(i)).ok()
+    let stale = if s.index.build is .Some(build) {
+        !(if build.up { s.wants_newer() } else { s.wants_below(build.edge) })
+    } else {
+        false
+    }
+    if stale { s.abort_build() }
+    if !s.wants_below(s.index.low() ?? s.height) { s.index.close(s.db) }
+}
+
+priv fn Store.register_pin(mut s: Store, height: u64) -> Pin needs { Native } fails { Error } {
+    let slot = reserve(mut s)?
+    let parts: Vec<Part> = []
+    let held: u64 = 0
+    if height < s.height {
+        for part in s.index.parts {
+            let low = s.index.runs[part.run].low
+            let high = std.num.min(s.index.runs[part.run].high, part.cap)
+            if high <= height { continue }
+            parts.push(part)
+            for i in std.num.max(height, low) - low..high - low {
+                let record = s.index.runs[part.run].records[i].to_u64()
+                held += s.index.records[record].bytes.len() + s.index.records[record].entries * SLOT_BYTES
+            }
+        }
+    }
+    let tip = tip_at(s.db, s.read, height)?
+    let view = register(mut s, slot, move parts, held)
+    s.index.used_ns = std.perf.now_ns()
+    Pin { view, tip, height }
+}
+
+/// Frees the runs of an index that no view read and no pin asked for during the lease.
+priv fn Store.expire_index(mut s: Store) {
+    if s.index.parts.is_empty() || !s.index.requests.is_empty() { return }
+    let lease = s.limits.lease_ms.saturating_mul(1_000_000)
+    if std.perf.now_ns().saturating_sub(s.index.used_ns) < lease { return }
+    for view in s.views {
+        if view is .Some(pinned) && !pinned.parts.is_empty() { return }
+    }
+    s.index.parts.clear()
+    s.index.merge = .None
+    s.index.sweep(s.views)
+}
+
+/// Follows the chain: the current runs and the build keep only blocks of the chain, and what can
+// no longer be built goes.
+priv fn Store.reconcile(mut s: Store) needs { Native } fails { Error } {
+    // The records up to the pin floor are dropped, or can be at any moment. A pin below it needs
+    // them from the runs or from the snapshot that requests took, when one of them reaches the floor.
+    let floor = s.pin_floor()
+    let snapshot = if s.index.reading is .Some(reading) { reading.height } else { 0 }
+    if std.num.max(s.index.top() ?? 0, snapshot) < floor {
+        for r in mut s.index.requests {
+            if r.height < floor && r.failed is .None { r.failed = .Some(.BeyondRollback) }
+        }
+    }
+    // A run below the floor cannot grow to the tip.
+    if s.index.top() is .Some(top) && top < floor {
+        s.index.parts.clear()
+        s.index.merge = .None
+        s.index.sweep(s.views)
+    }
+    if s.index.top() is .Some(top) {
+        if top > s.height || chain_at(s.db, s.read, top)?.hash != (s.index.hash_at(top) ?? [0; 32]) {
+            let low = s.index.low() ?? 0
+            let height = std.num.min(top, s.height)
+            while height > low && chain_at(s.db, s.read, height)?.hash != (s.index.hash_at(height) ?? [0; 32]) {
+                height -= 1
+            }
+            s.index.cut(height)
+            s.index.sweep(s.views)
+        }
+    }
+    let stale = if s.index.build is .Some(build) {
+        build.edge > s.height ||
+            build.edge > 0 && chain_at(s.db, s.read, build.edge)?.hash != build.hash ||
+            build.up && s.index.top() != .Some(build.edge) ||
+            !build.up && (s.index.low() ?? build.edge) != build.edge ||
+            build.up && !build.records.is_empty() && !s.on_chain(build.records[build.records.len() - 1])?
+    } else {
+        false
+    }
+    if stale { s.abort_build() }
+}
+
+priv fn Store.on_chain(s: Store, record: u32) -> bool needs { Native } fails { Error } {
+    let height = s.index.records[record.to_u64()].height
+    height <= s.height && chain_at(s.db, s.read, height)?.hash == s.index.records[record.to_u64()].hash
+}
+
+priv fn Store.build_up(mut s: Store) {
+    let .Some(top) = s.index.top() else { return }
+    let .Some(hash) = s.index.hash_at(top) else { return }
+    s.index.build = .Some(Build {
+        up: true, edge: top, hash, next: top + 1, records: [], slots: [], parsing: .None, sort: .None,
+    })
+}
+
+// Where a downward build starts: below the current runs. Without runs, at the height of the
+// snapshot that a request took, when one waits below it and the blocks above it are still there:
+// those come after.
+priv fn Store.down_edge(s: Store) -> u64 needs { Native } fails { Error } {
+    if s.index.low() is .Some(low) { return low }
+    if s.index.reading is .Some(reading) && reading.height < s.height && reading.height >= s.pin_floor() &&
+        s.wants_below(reading.height) &&
+        std.bytes.eq(chain_at(s.db, reading.read, reading.height)?.hash, chain_at(s.db, s.read, reading.height)?.hash) {
+        return reading.height
+    }
+    s.height
+}
+
+priv fn Store.hold_records(mut s: Store) needs { Native } {
+    let native = Native.snapshot_create(s.db)
+    let read = Native.read_options_create()
+    Native.read_options_set_verify_checksums(read, 1)
+    Native.read_options_set_snapshot(read, native)
+    s.index.reading = .Some(Reading { native, read, height: s.height })
+}
+
+// The wanted block is below `edge`, so `edge` is at least 1.
+priv fn Store.build_down(mut s: Store, edge: u64) needs { Native } fails { Error } {
+    let hash = chain_at(s.db, s.read, edge)?.hash
+    // The records up to `edge` must be those of the current chain.
+    if s.index.reading is .Some(reading) &&
+        (reading.height < edge || !std.bytes.eq(chain_at(s.db, reading.read, edge)?.hash, hash)) {
+        s.index.close(s.db)
+    }
+    if s.index.reading.is_none() { s.hold_records() }
+    s.index.build = .Some(Build {
+        up: false, edge, hash, next: edge, records: [], slots: [], parsing: .None, sort: .None,
+    })
+}
+
+// One step of the build: takes entries of a record, sorts, reads the next record, or ends it.
+priv fn Store.build_step(mut s: Store) needs { Native } fails { Error } {
+    let .Some(build) = s.index.build.take() else { return }
+    if build.parsing is .Some((record, from, left)) {
+        let bytes = s.index.records[record.to_u64()].bytes.view_of()
+        let cursor = from
+        let count = std.num.min(left, STEP)
+        for _ in 0..count {
+            let at = cursor.to_u32()
+            let entry = undo_entry(bytes, mut cursor)?
+            build.slots.push(Slot { head: key_head(entry.key), record, at })
+        }
+        s.index.held += count * SLOT_BYTES
+        if count < left {
+            build.parsing = .Some((record, cursor, left - count))
+        } else {
+            undo_end(bytes, cursor)?
+            build.parsing = .None
+        }
+    } else if build.sort.is_some() {
+        let .Some(sort) = build.sort.take() else { return }
+        if sort.step(s.index.records) {
+            s.finish_build(move build, move sort)
+            return
+        }
+        build.sort = .Some(move sort)
+    } else if s.read_enough(build) {
+        build.sort = .Some(Sort.new(std.mem.replace(mut build.slots, [])))
+    } else if !s.read_record(mut build)? {
+        // The index cannot hold the blocks that these pins need.
+        let edge = if build.up { s.height } else { build.edge }
+        for r in mut s.index.requests {
+            if r.height < edge && r.failed is .None { r.failed = .Some(.SnapshotLimit) }
+        }
+        s.index.held -= build.slots.len() * SLOT_BYTES
+        s.index.sweep(s.views)
+        return
+    }
+    s.index.build = .Some(move build)
+}
+
+/// Whether the build read all that its run takes: up to the tip or [[NEW_BLOCKS]], down to the
+/// highest block that a pin waits for, and at most about [[RUN_SLOTS]] changes.
+priv fn Store.read_enough(s: Store, build: Build) -> bool {
+    if build.slots.len() >= RUN_SLOTS { return true }
+    if build.up { return build.next > s.height || build.next > build.edge + NEW_BLOCKS }
+    if build.next == build.edge { return false }
+    let wanted: u64 = 0
+    for r in s.index.requests {
+        if r.failed is .None && r.height < build.edge { wanted = std.num.max(wanted, r.height) }
+    }
+    build.next <= wanted
+}
+
+/// Reads the record of the block at `build.next`. False when the index cannot hold it.
+priv fn Store.read_record(mut s: Store, mut build: Build) -> bool needs { Native } fails { Error } {
+    let height = build.next
+    let read = if build.up {
+        s.read
+    } else if s.index.reading is .Some(reading) {
+        reading.read
+    } else {
+        fail corrupt("no snapshot to read undo records from")
+    }
+    let .Some(value) = db_get(s.db, read, height_key(KIND_UNDO, height))? else {
+        // A commit can have dropped it: its height is below the pin floor then.
+        if height <= s.pin_floor() { return false }
+        fail corrupt("undo record is missing")
+    }
+    let length = if s.derived { value.len() } else { decode_undo_place(value.view_of())?.len.to_u64() }
+    if !s.has_room(length, build.records.view_of()) { return false }
+    let files = Records { kind: FILE_UNDO }
+    defer Records.close(mut files)
+    let bytes = read_undo(s, mut files, value.view_of())?
+    let hash = chain_at(s.db, read, height)?.hash
+    let cursor: u64 = 0
+    let entries = undo_count(bytes.view_of(), mut cursor)?.to_u64()
+    if !s.has_room(length + entries * SLOT_BYTES, build.records.view_of()) { return false }
+    let record = s.index.add_record(Record { height, hash, entries, bytes }).to_u32()
+    build.records.push(record)
+    build.parsing = .Some((record, cursor, entries))
+    build.next = if build.up { height + 1 } else { height - 1 }
+    true
+}
+
+/// Makes room for `bytes` more: drops the runs below what waiting pins need, then releases the
+/// views older than the lease, oldest first. It releases none unless that makes enough room.
+priv fn Store.has_room(mut s: Store, bytes: u64, extra: [u32]) -> bool needs { Native } {
+    let limit = s.limits.bytes
+    if bytes <= limit.saturating_sub(s.index.held) { return true }
+    s.drop_unwanted(extra)
+    if bytes <= limit.saturating_sub(s.index.held) { return true }
+    let age = s.limits.lease_ms.saturating_mul(1_000_000)
+    let now = std.perf.now_ns()
+    // What would stay if every view older than the lease went.
+    let (all_runs, all_records) = s.index.mark(s.views, extra, { _ => true })
+    let (runs, records) = s.index.mark(s.views, extra, { slot =>
+        s.views[slot] is .Some(pinned) && now.saturating_sub(pinned.taken_ns) < age
+    })
+    let freed: u64 = 0
+    for id in 0..s.index.runs.len() {
+        if all_runs[id] && !runs[id] { freed += s.index.runs[id].slots.len() * SLOT_BYTES }
+    }
+    for id in 0..s.index.records.len() {
+        if all_records[id] && !records[id] { freed += s.index.records[id].bytes.len() }
+    }
+    if bytes > limit.saturating_sub(s.index.held - freed) { return false }
+    while bytes > limit.saturating_sub(s.index.held) {
+        let oldest: Option<(u64, u64)> = .None
+        for slot in 0..s.views.len() {
+            if s.views[slot] is .Some(pinned) && !pinned.parts.is_empty() && now.saturating_sub(pinned.taken_ns) >= age {
+                if oldest is .Some((taken, _)) && taken <= pinned.taken_ns { continue }
+                oldest = .Some((pinned.taken_ns, slot))
+            }
+        }
+        let .Some((_, slot)) = oldest else { return false }
+        if s.views[slot].take() is .Some(pinned) { free_native(s.db, pinned) }
+        s.index.sweep(s.views, extra)
+    }
+    true
+}
+
+/// Drops the current runs that lie below every block that a waiting pin needs.
+priv fn Store.drop_unwanted(mut s: Store, extra: [u32]) {
+    let floor = s.height
+    for r in s.index.requests {
+        if r.failed is .None { floor = std.num.min(floor, r.height) }
+    }
+    s.index.parts.retain({ part => std.num.min(s.index.runs[part.run].high, part.cap) > floor })
+    s.index.merge = .None
+    s.index.sweep(s.views, extra)
+}
+
+priv fn Store.finish_build(mut s: Store, move build: Build, move sort: Sort) {
+    let Build { up, edge, next, records, .. } = move build
+    let Sort { slots, .. } = move sort
+    if !up { records.reverse() }
+    let low = if up { edge } else { next }
+    let high = if up { next - 1 } else { edge }
+    let part = Part { run: s.index.add_run(Run { low, high, records, slots }), cap: std.u64.MAX }
+    if up || s.index.parts.is_empty() {
+        s.index.parts.push(part)
+    } else {
+        let _ = (try s.index.parts.insert(0, part)).ok()
+    }
+}
+
+priv fn Store.abort_build(mut s: Store) {
+    if s.index.build.take() is .Some(build) {
+        let sorting = if build.sort is .Some(sort) { sort.slots.len() } else { 0 }
+        s.index.held -= (build.slots.len() + sorting) * SLOT_BYTES
+        s.index.sweep(s.views)
+    }
+}
+
+// Merges the two smallest neighbouring runs, step by step.
+priv fn Store.merge_step(mut s: Store) {
+    let .Some(merge) = s.index.merge.take() else {
+        let best: u64 = 0
+        let size: u64 = std.u64.MAX
+        for i in 0..s.index.parts.len() - 1 {
+            let pair = s.index.runs[s.index.parts[i].run].slots.len() + s.index.runs[s.index.parts[i + 1].run].slots.len()
+            if pair < size {
+                best = i
+                size = pair
+            }
+        }
+        s.index.merge = .Some(Merge {
+            low: s.index.parts[best], high: s.index.parts[best + 1], i: 0, j: 0, slots: Vec.with_capacity(size),
+        })
+        return
+    }
+    if !merge.step(s.index) {
+        s.index.merge = .Some(move merge)
+        return
+    }
+    let Merge { low, high, slots, .. } = move merge
+    let .Some(at) = s.index.parts.find_index({ part => part == low }) else { return }
+    if at + 1 >= s.index.parts.len() || s.index.parts[at + 1] != high { return }
+    let top = std.num.min(s.index.runs[high.run].high, high.cap)
+    let bottom = s.index.runs[low.run].low
+    let records: Vec<u32> = Vec.with_capacity(top - bottom)
+    for part in [low, high] {
+        for record in s.index.runs[part.run].records {
+            if s.index.records[record.to_u64()].height <= part.cap { records.push(record) }
+        }
+    }
+    s.index.held += slots.len() * SLOT_BYTES
+    let run = s.index.add_run(Run { low: bottom, high: top, records, slots })
+    s.index.parts[at] = Part { run, cap: std.u64.MAX }
+    let _ = (try s.index.parts.remove(at + 1)).ok()
+    s.index.sweep(s.views)
+}

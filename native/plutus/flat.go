@@ -70,12 +70,13 @@ type decoder struct {
 	chunks  []byte // the content of the last byte string
 	groups  []byte // the 7-bit groups of the last integer
 
-	// A pair value of at most 64 bits is built once: a few kilobytes can declare a thousand
-	// pair levels and thousands of values of that type, which would take gigabytes.
+	// Pairs with an empty side take no input of their own: a few kilobytes can declare thousands
+	// of such levels and thousands of values of the type, which would take gigabytes. So a chain
+	// of them around a value of at most 64 bits is built once.
 	memo    map[element]syn.IConstant
-	probe   *decoder // reads ahead over such a value
-	memoAt  int      // len(values) below the pair that is being memoized, -1 for none
-	memoKey element
+	marks   []mark   // the chains that value builds now
+	probe   *decoder // reads ahead over the value inside a chain
+	probing bool     // this is a probe: give up after 64 pending pairs
 
 	delays    arena[syn.Delay[syn.DeBruijn]]
 	forces    arena[syn.Force[syn.DeBruijn]]
@@ -84,6 +85,7 @@ type decoder struct {
 	variables arena[syn.Var[syn.DeBruijn]]
 	constants arena[syn.Constant]
 	integers  arena[integer]
+	pairs     arena[syn.ProtoPair]
 }
 
 // integer is a decoded integer constant with its value, and room for a magnitude of one word
@@ -441,7 +443,7 @@ func (d *decoder) constant() (syn.IConstant, bool) {
 	}
 	// The tags are a tree in prefix notation: reading them backwards builds it from the leaves.
 	d.types, d.pending = append(d.types[:0], typeNode{}), d.pending[:0]
-	d.memoAt = -1
+	d.marks = d.marks[:0]
 	clear(d.memo)
 	for i := len(d.tags) - 1; i >= 0; i-- {
 		node, ok := d.typeOf(d.tags[i])
@@ -578,11 +580,15 @@ func (d *decoder) value(root int32) (syn.IConstant, bool) {
 				node = t.only
 				continue
 			}
-			if d.build && d.memoAt < 0 {
-				if found, ok := d.recall(node); ok {
+			// Only the outermost pair of a chain can recall it.
+			if d.build && t.only != 0 && (len(d.values) == 0 || d.types[d.values[len(d.values)-1].node].only != t.only) {
+				if found, ok := d.recall(node, t.only); ok {
 					value = found
 					break
 				}
+			}
+			if d.probing && len(d.values) == 64 {
+				return nil, false // each pending pair takes a bit, so the value takes more than 64
 			}
 			d.values = append(d.values, pendingValue{node: node})
 			node = t.a
@@ -634,8 +640,9 @@ func (d *decoder) value(root int32) (syn.IConstant, bool) {
 				if f.second {
 					value = d.pair(p, f.first, value)
 					d.values = d.values[:len(d.values)-1]
-					if len(d.values) == d.memoAt {
-						d.memo[d.memoKey], d.memoAt = value, -1
+					if n := len(d.marks); n > 0 && d.marks[n-1].depth == len(d.values) {
+						d.memo[d.marks[n-1].key] = value
+						d.marks = d.marks[:n-1]
 					}
 					continue
 				}
@@ -678,22 +685,30 @@ func (d *decoder) value(root int32) (syn.IConstant, bool) {
 	}
 }
 
-// element is the encoding of a value of the type d.types[node].
+// element is a value of the type d.types[node] by the bits of the value inside its chain.
 type element struct {
 	node int32
 	size uint8 // in bits
 	bits uint64
 }
 
-// recall returns the pair of d.types[node] that the next bits encode, if they did so before.
-// Otherwise it notes the pair that value builds now.
-func (d *decoder) recall(node int32) (syn.IConstant, bool) {
+// mark is a chain that value builds: the pending values below it and its key.
+type mark struct {
+	depth int
+	key   element
+}
+
+// recall returns the value of the chain d.types[node] around d.types[inner] that the next
+// bits encode, if they did so before. Otherwise it notes the chain that value builds now.
+func (d *decoder) recall(node, inner int32) (syn.IConstant, bool) {
 	if d.probe == nil {
-		d.probe, d.memo = &decoder{rules: d.rules, data: d.data, memoAt: -1}, map[element]syn.IConstant{}
+		d.probe = &decoder{rules: d.rules, probing: true}
+		d.memo = map[element]syn.IConstant{}
 	}
 	p := d.probe
-	p.at, p.types = d.at, d.types
-	if _, ok := p.value(node); !ok || p.at-d.at > 64 {
+	// The probe sees at least the 64 bits of a key and no more than 80.
+	p.data, p.at, p.types = d.data[:min(len(d.data), d.at>>3+10)], d.at, d.types
+	if _, ok := p.value(inner); !ok || p.at-d.at > 64 {
 		return nil, false
 	}
 	key := element{node: node, size: uint8(p.at - d.at)}
@@ -704,7 +719,7 @@ func (d *decoder) recall(node int32) (syn.IConstant, bool) {
 		d.at = p.at
 		return value, true
 	}
-	d.memoAt, d.memoKey = len(d.values), key
+	d.marks = append(d.marks, mark{depth: len(d.values), key: key})
 	return nil, false
 }
 
@@ -723,9 +738,9 @@ func (d *decoder) pair(t *typeNode, first, second syn.IConstant) syn.IConstant {
 	if !d.build {
 		return nil
 	}
-	return &syn.ProtoPair{
-		FstType: d.types[t.a].typ, SndType: d.types[t.b].typ, First: first, Second: second,
-	}
+	pair := d.pairs.new()
+	*pair = syn.ProtoPair{FstType: d.types[t.a].typ, SndType: d.types[t.b].typ, First: first, Second: second}
+	return pair
 }
 
 func (d *decoder) atom(tag uint8) (syn.IConstant, bool) {

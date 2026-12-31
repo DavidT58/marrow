@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/rand/v2"
 	"os"
 	"runtime"
 	"slices"
@@ -439,46 +440,192 @@ func TestCostingOfSharedDataStaysWithinBudget(t *testing.T) {
 	}
 }
 
-// Ten thousand values of a type of a thousand pair levels take a few hundred kilobytes of
-// input, and must not take memory with levels times values.
-func TestNestedPairValuesTakeMemoryWithTheInput(t *testing.T) {
-	var no, yes syn.IConstant = &syn.Bool{}, &syn.Bool{Inner: true}
-	var typ syn.Typ = &syn.TBool{}
-	for range 1000 {
-		no = &syn.ProtoPair{FstType: typ, SndType: &syn.TUnit{}, First: no, Second: &syn.Unit{}}
-		yes = &syn.ProtoPair{FstType: typ, SndType: &syn.TUnit{}, First: yes, Second: &syn.Unit{}}
-		typ = &syn.TPair{First: typ, Second: &syn.TUnit{}}
+// flatBits writes FLAT, which plutigo's encoder does too slowly for deep types.
+type flatBits struct {
+	out []byte
+	n   int
+}
+
+func (w *flatBits) add(value uint64, width int) {
+	for i := width - 1; i >= 0; i-- {
+		if w.n%8 == 0 {
+			w.out = append(w.out, 0)
+		}
+		w.out[w.n/8] |= byte(value>>i&1) << (7 - w.n%8)
+		w.n++
 	}
-	values := make([]syn.IConstant, 10_000)
-	for i := range values {
-		values[i] = no
-		if i%3 == 0 {
-			values[i] = yes
+}
+
+func (w *flatBits) filler() { w.add(1, 8-w.n%8) }
+
+// pairLeaf is a constant of a pair shape: its FLAT type tag and value.
+type pairLeaf struct {
+	tag   uint64
+	value func(*flatBits)
+}
+
+var (
+	leafUnit    = pairLeaf{3, nil} // takes no bits
+	leafNo      = pairLeaf{4, func(w *flatBits) { w.add(0, 1) }}
+	leafYes     = pairLeaf{4, func(w *flatBits) { w.add(1, 1) }}
+	leafInteger = pairLeaf{0, func(w *flatBits) { w.add(2, 8) }} // 1
+	leafEmpty   = pairLeaf{1, func(w *flatBits) { w.filler(); w.add(0, 8) }}
+)
+
+// pairList is (program 1.1.0 (con (list T) [...])): T has depth pair levels around the type
+// of the leaves, with beside as the other side of each level; the list takes the leaves in
+// turn until the program has size bytes. With twice, the leaf is pair(bool, bool).
+func pairList(size int, twice bool, beside pairLeaf, leaves ...pairLeaf) []byte {
+	w := &flatBits{out: []byte{1, 1, 0}, n: 24}
+	tag := func(t uint64) { w.add(1, 1); w.add(t, 4) }
+	pair := func() { tag(7); tag(7); tag(6) }
+	w.add(4, 4) // constant
+	tag(7)
+	tag(5)            // list of
+	depth := size / 5 // a level of the type takes 20 bits: half the program
+	for range depth {
+		pair()
+	}
+	if twice {
+		pair()
+		tag(4)
+	}
+	tag(leaves[0].tag)
+	for range depth {
+		tag(beside.tag)
+	}
+	w.add(0, 1)
+	for i := 0; len(w.out) < size; i++ {
+		w.add(1, 1)
+		leaf := leaves[i%len(leaves)]
+		leaf.value(w)
+		if twice {
+			leaves[(i+1)%len(leaves)].value(w)
+		}
+		for range depth {
+			if beside.value == nil {
+				break
+			}
+			beside.value(w)
 		}
 	}
-	version := lang.LanguageVersion{1, 1, 0}
+	w.add(0, 1)
+	w.filler()
+	return w.out
+}
+
+func pairShapes(size int) map[string][]byte {
+	return map[string][]byte{
+		"chain of bool":              pairList(size, false, leafUnit, leafNo, leafYes),
+		"chain of a pair":            pairList(size, true, leafUnit, leafNo, leafYes),
+		"chain of empty bytestring":  pairList(size, false, leafUnit, leafEmpty),
+		"levels of bool":             pairList(size, false, leafYes, leafNo, leafYes),
+		"levels of integer":          pairList(size, false, leafInteger, leafInteger),
+		"levels of empty bytestring": pairList(size, false, leafEmpty, leafEmpty),
+	}
+}
+
+// Decoding takes time and memory with the size of a script, also for the shapes that would
+// take them with the square of it: a type of thousands of pair levels and a list of its values.
+func TestDecodingPairValuesIsLinear(t *testing.T) {
+	r, _ := newRules(release145, 3, 10)
+	for _, kib := range []int{4, 8, 16, 64} {
+		for name, program := range pairShapes(kib << 10) {
+			d := decoder{rules: r, data: program, build: true}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			start := time.Now()
+			_, term, ok := d.script()
+			elapsed := time.Since(start)
+			runtime.ReadMemStats(&after)
+			used := after.TotalAlloc - before.TotalAlloc
+			t.Logf("%2d KiB %-26s %8v %7d KB", kib, name, elapsed, used>>10)
+			if !ok {
+				t.Fatalf("%d KiB, %s: not decoded", kib, name)
+			}
+			if used > uint64(len(program))*1000 {
+				t.Errorf("%d KiB, %s: allocated %d KB", kib, name, used>>10)
+			}
+			if elapsed > time.Duration(kib)*10*time.Millisecond {
+				t.Errorf("%d KiB, %s: took %v", kib, name, elapsed)
+			}
+			if name == "chain of bool" {
+				checkAlternates(t, term, kib<<10/5)
+			}
+		}
+	}
+}
+
+// checkAlternates checks that the values of "chain of bool" are False, True, False, ... at
+// the bottom of depth levels: a shared value must be the value that the bits encode.
+func checkAlternates(t *testing.T, term syn.Term[syn.DeBruijn], depth int) {
+	t.Helper()
+	items := term.(*syn.Constant).Con.(*syn.ProtoList).List()
+	for i, item := range items[:min(len(items), 64)] {
+		for range depth {
+			item = item.(*syn.ProtoPair).First
+		}
+		if item.(*syn.Bool).Inner != (i%2 == 1) {
+			t.Fatalf("value %d is %v", i, item.(*syn.Bool).Inner)
+		}
+	}
+}
+
+// Random constants of nested pair, list and leaf types, many of them equal, decode to what
+// their encoding says.
+func TestDecodedConstantsReencode(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	var randomType func(depth int) syn.Typ
+	randomType = func(depth int) syn.Typ {
+		if depth > 0 && r.IntN(4) != 0 {
+			if r.IntN(4) == 0 {
+				return &syn.TList{Typ: randomType(depth - 1)}
+			}
+			return &syn.TPair{First: randomType(depth - 1), Second: randomType(depth - 1)}
+		}
+		return []syn.Typ{&syn.TUnit{}, &syn.TUnit{}, &syn.TBool{}, &syn.TInteger{}, &syn.TByteString{}}[r.IntN(5)]
+	}
+	var value func(syn.Typ) syn.IConstant
+	value = func(typ syn.Typ) syn.IConstant {
+		switch typ := typ.(type) {
+		case *syn.TPair:
+			return &syn.ProtoPair{FstType: typ.First, SndType: typ.Second, First: value(typ.First), Second: value(typ.Second)}
+		case *syn.TList:
+			items := make([]syn.IConstant, r.IntN(3))
+			for i := range items {
+				items[i] = value(typ.Typ)
+			}
+			return syn.WrapProtoList(typ.Typ, items)
+		case *syn.TBool:
+			return &syn.Bool{Inner: r.IntN(2) == 0}
+		case *syn.TInteger:
+			n := &syn.Integer{}
+			n.SetInner(big.NewInt(int64(r.IntN(3))))
+			return n
+		case *syn.TByteString:
+			return &syn.ByteString{Inner: make([]byte, r.IntN(2))}
+		}
+		return &syn.Unit{}
+	}
 	encode := func(term syn.Term[syn.DeBruijn]) []byte {
-		program, err := syn.Encode[syn.DeBruijn](&syn.Program[syn.DeBruijn]{Version: version, Term: term})
+		program, err := syn.Encode[syn.DeBruijn](&syn.Program[syn.DeBruijn]{Version: lang.LanguageVersion{1, 1, 0}, Term: term})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return program
 	}
-	program := encode(&syn.Constant{Con: syn.WrapProtoList(typ, values)})
-	r, _ := newRules(release145, 3, 10)
-	d := decoder{rules: r, data: program, build: true}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	_, term, ok := d.script()
-	runtime.ReadMemStats(&after)
-	if !ok {
-		t.Fatal("not decoded")
-	}
-	if used := after.TotalAlloc - before.TotalAlloc; used > 50<<20 {
-		t.Errorf("decoding allocated %d MB", used>>20)
-	}
-	if !bytes.Equal(encode(term), program) {
-		t.Error("the decoded values differ from the input")
+	rules, _ := newRules(release145, 3, 10)
+	for range 3000 {
+		element := randomType(7)
+		items := make([]syn.IConstant, r.IntN(12))
+		for i := range items {
+			items[i] = value(element)
+		}
+		program := encode(&syn.Constant{Con: syn.WrapProtoList(element, items)})
+		d := decoder{rules: rules, data: program, build: true}
+		if _, term, ok := d.script(); !ok || !bytes.Equal(encode(term), program) {
+			t.Fatalf("decoded %v, not to what %x says", ok, program)
+		}
 	}
 }
 

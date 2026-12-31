@@ -102,6 +102,10 @@ Use `ws://127.0.0.1:1337/` for Ogmios chain sync, acquired ledger states and mem
 
 Blockfrost builds its history under `blockfrost/` in the Marrow database. It follows the blocks that the relay commits. A new index format starts a separate history and keeps the old one. Allow space for both. The first build can take longer than sync. A history request returns HTTP 503 while the index is behind or on a different branch. The relay can still serve peers. Check the log if the index stops.
 
+Format 4 includes the initial funds, pool registrations and delegations. Their records have no signed transaction bytes. For epoch 0 the stake lists are empty, even if the network starts with delegated funds. The `/network` route reports the ledger stake.
+
+For `POST /api/v0/utils/txs/evaluate/utxos`, use one value format per output. Marrow accepts `coins` with an `assets` map, `ada.lovelace` with policy maps (Lucid), or `coins` with policy maps (Mesh). Do not mix an `assets` map with policy maps.
+
 The Blockfrost listener can hold four long history reads at once. Another long read can get HTTP 429. Wait for a reader to finish before you try again. A scan reads one snapshot, even if a new block arrives. A later HTTP request, including a request for the next page, can read another point.
 
 These experimental interfaces target [Ogmios v7 and Blockfrost v0](ROADMAP.md#optional-apis-and-block-production). They do not provide the Ogmios dashboard, server-side file dumps, wallet key derivation or hosted services. Use the [contract checker](tools/apilab/contracts.py) to distinguish tested answers from untested routes.
@@ -147,6 +151,8 @@ tools/isolate/isolate.py offline -- python3 tools/apilab/reopen.py \
 ```
 
 Use new directories for `CASES` and `WORK`. Stop the node before you copy its database. The [restart test](tools/apilab/reopen.py) copies `CLOSED_DB` into `WORK`. It starts `serve` without a peer and waits for the index. It then starts `run` on the same copy. Both modes must give the expected answers at the same point. Allow space for the copy and the index.
+
+To check every page of epoch stake and live pool delegations, add `--members "$EPOCH"` to `reopen.py`. Use the stock `epoch.py dump --detail` file from the same point. On node 10 profiles, the file can omit delegators with no stake. In that case, use the [reference lab](#reference-lab) at that point to run `python3 tools/apilab/members.py --record "$EPOCH" --out "$COMPLETE"`. Pass the new file to `--members`.
 
 ## Follow and replay
 

@@ -1,0 +1,457 @@
+namespace producer
+
+// When the pool forges, after `forge` of Ouroboros.Consensus.NodeKernel (ouroboros-consensus
+// 88ae3dbc): once per slot, at its start, on the block before it, with the transactions of the
+// mempool. The signer evaluates the VRF of the slots ahead and signs one header body per slot;
+// the caller adopts the block as it adopts a block from a peer. This file does no input or output
+// and holds no key: [[Forger]] carries its requests to the signer.
+
+/// Slots after the current one whose VRF value the producer asks for ahead.
+priv const AHEAD: u64 = 5
+/// How long the signer may take for one reply. A signer that takes longer is not used again.
+pub const REPLY_MS: u64 = 5_000
+/// How long into its slot a leader waits for the mempool to validate its list again.
+priv const POOL_WAIT_MS: u64 = 250
+
+/// The two clocks of a turn: Unix time for the slots, monotonic time for the signer's deadlines.
+@derive(Copy, Eq, Show)
+pub struct Now {
+    pub unix_ms: u64
+    pub mono_ms: u64
+}
+
+/// The times of one forged block, in Unix milliseconds.
+@derive(Copy, Eq, Show)
+pub struct Steps {
+    /// The start of its slot.
+    pub slot_ms: u64
+    /// The leader check passed.
+    pub decided_ms: u64
+    /// The body and the header body are built and the signature is asked.
+    pub body_ms: u64
+    /// The block is assembled.
+    pub signed_ms: u64
+}
+
+/// A block that the pool forged. The caller validates, stores and announces it as a block from a
+/// peer, on `parent`: it is not trusted because it is ours.
+pub struct Forged {
+    pub slot: u64
+    pub number: u64
+    /// The block that it follows, `.Origin` for the first block of the chain.
+    pub parent: wire.Point
+    pub hash: [u8; 32]
+    /// `[kind, [header, bodies, witnesses, auxiliary, invalid]]`.
+    pub block: Vec<u8>
+    pub transactions: u64
+    pub steps: Steps
+}
+
+/// What the node expects of its signer.
+@derive(Copy, Eq, Show)
+pub struct Expected {
+    pub network_magic: u32
+    /// The Shelley genesis hash.
+    pub genesis_hash: [u8; 32]
+    /// The pool of the operator's certificate.
+    pub pool: [u8; 28]
+}
+
+/// Why the producer does not take a signer.
+@derive(Copy, Eq, Show)
+pub enum Mismatch {
+    Network { found: u32 }
+    Genesis
+    Pool
+    /// The certificate of its `Hello` has another cold key than its pool id.
+    Certificate
+}
+
+/// The state of one producer between turns.
+pub struct Core {
+    priv rules: forge.Rules
+    priv producer: forge.Producer
+    priv issuer_vkey: [u8; 32]
+    priv vrf_vkey: [u8; 32]
+    /// The protocol version that the headers state, as the node release: its highest major.
+    priv protocol_major: u64
+    /// VRF values of the current slot and of those ahead.
+    priv values: Vec<Value> = []
+    /// The one request that the signer has not answered yet.
+    priv asked: Option<Asked> = .None
+    priv signing: Option<Signing> = .None
+    /// The newest slot that the producer has decided: it never takes it, or an earlier one, again.
+    priv done: Option<u64> = .None
+    /// The VRF values of the slots ahead are complete for this slot and tip.
+    priv ahead: Option<(u64, wire.Point)> = .None
+    /// The causes and epochs that have a line.
+    priv logged: Vec<(u64, u64)> = []
+    priv lines: Vec<str> = []
+    priv stopped: bool = false
+}
+
+priv struct Value {
+    slot: u64
+    nonce: [u8; 32]
+    output: [u8; 64]
+    proof: [u8; 80]
+}
+
+@derive(Copy)
+priv struct Asked {
+    /// The monotonic time of the request.
+    at: u64
+    what: Reply
+}
+
+/// The reply that the producer waits for.
+@derive(Copy)
+priv enum Reply {
+    Evaluate { slot: u64, nonce: [u8; 32] }
+    Sign
+}
+
+/// The block that waits for its signature.
+priv struct Signing {
+    slot: u64
+    number: u64
+    epoch: u64
+    parent: wire.Point
+    kind: u8
+    header_body: Vec<u8>
+    body: forgebody.Body
+    slot_ms: u64
+    decided_ms: u64
+    body_ms: u64
+}
+
+/// What one look at the current slot gives.
+priv enum Next {
+    Ask(signerframe.Request)
+    /// The slot stays open.
+    Wait
+    Done
+}
+
+// The causes of the lines, one per cause and epoch.
+priv const NO_SLOT: u64 = 1
+priv const NOT_CAUGHT_UP: u64 = 2
+priv const TIP_LATER: u64 = 3
+priv const NO_PARENT: u64 = 4
+priv const HORIZON: u64 = 5
+priv const NO_VIEW: u64 = 6
+priv const ERA: u64 = 7
+priv const PROTOCOL: u64 = 8
+priv const KES_PERIOD: u64 = 9
+priv const NO_STAKE: u64 = 10
+priv const EMPTY_PARENT: u64 = 11
+priv const EMPTY_EPOCH: u64 = 12
+priv const EMPTY_BODY: u64 = 13
+priv const LATE: u64 = 14
+priv const FAILED: u64 = 15
+/// Plus the code of the signer's refusal.
+priv const REFUSED: u64 = 256
+
+/// A producer of the pool of `hello`, when the signer serves `expected`. `protocol_major` is the
+/// highest major protocol version of the node release, which its headers state.
+pub fn Core.new(hello: signerframe.Hello, expected: Expected, move rules: forge.Rules, protocol_major: u64) -> Core
+    needs { headers.Native } fails { Mismatch, headers.NativeFault }
+{
+    if hello.network_magic != expected.network_magic { fail Mismatch.Network { found: hello.network_magic } }
+    if hello.genesis_hash != expected.genesis_hash { fail Mismatch.Genesis }
+    if hello.pool_id != expected.pool { fail Mismatch.Pool }
+    let certificate = hello.certificate.clone()
+    let pool: [u8; 28] = [0; 28]
+    headers.blake2b(certificate.cold_vkey, mut pool)?
+    if pool != hello.pool_id { fail Mismatch.Certificate }
+    let opcert = forge.OpCert {
+        hot_vkey: certificate.hot_vkey,
+        counter: certificate.counter,
+        kes_period: certificate.kes_period,
+        signature: certificate.signature,
+    }
+    Core {
+        rules,
+        producer: forge.Producer { pool, opcert },
+        issuer_vkey: certificate.cold_vkey,
+        vrf_vkey: hello.vrf_vkey,
+        protocol_major,
+    }
+}
+
+/// One turn of the caller's loop. `time` is the era history of the ledger at its tip and `tip` the
+/// header state after the tip of the selected chain. `before_tip` gives the state after the block
+/// before the tip, which only a tip in the current slot needs. `views` are those of a forecast of
+/// the ledger at the tip, `limits` those of its current parameters (`.None` before the Alonzo
+/// parameters) and `pool` its mempool. Returns the next request for the signer: give its reply to
+/// [[Core.reply]] before the next call.
+pub fn Core.turn(
+    mut c: Core,
+    clock: () -> Now,
+    caught_up: bool,
+    time: eras.Timeline,
+    tip: headerstate.State,
+    before_tip: () -> Option<headerstate.State>,
+    views: [forecast.EpochView],
+    limits: Option<forgebody.Limits>,
+    pool: mempool.Pool,
+) -> Option<signerframe.Request>
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    if c.stopped { return .None }
+    let now = clock()
+    if c.asked is .Some(asked) {
+        if now.mono_ms.saturating_sub(asked.at) > REPLY_MS { c.stop("no reply within $REPLY_MS ms") }
+        // The signer answers one request at a time.
+        return .None
+    }
+    let current = match try time.slot_at(now.unix_ms) {
+        .Ok(at) => at,
+        .Err(e) => {
+            if e != .BeforeSystemStart { c.say(NO_SLOT, 0, "not forging: the clock gives no slot: $e") }
+            return .None
+        },
+    }
+    c.values.retain { value => value.slot >= current.slot }
+    if !(c.done is .Some(done) && done >= current.slot) {
+        match move c.look(current, clock, caught_up, time, tip, before_tip, views, limits, pool)? {
+            .Ask(request) => return .Some(c.send(move request, now)),
+            .Wait => return .None,
+            .Done => {},
+        }
+    }
+    c.look_ahead(current.slot, now, tip, views)?
+}
+
+/// Decides the current slot: asks for its VRF value or its signature, or settles it.
+priv fn Core.look(
+    mut c: Core,
+    current: eras.SlotTime,
+    clock: () -> Now,
+    caught_up: bool,
+    time: eras.Timeline,
+    tip: headerstate.State,
+    before_tip: () -> Option<headerstate.State>,
+    views: [forecast.EpochView],
+    limits: Option<forgebody.Limits>,
+    pool: mempool.Pool,
+) -> Next
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    let slot = current.slot
+    let epoch = epoch_of(time, slot)
+    let before: Option<headerstate.State> = if tip.tip() is .Some(link) && link.slot == slot { before_tip() } else { .None }
+    let decided = try { forge.decide(.Some(slot), caught_up, tip, before, views, c.producer, c.rules)? } catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        refusal => {
+            c.done = .Some(slot)
+            let (cause, why) = describe(refusal)
+            c.say(cause, epoch, "not forging in slot $slot: $why")
+            return .Done
+        },
+    }
+    let plan = move decided
+    let .Some(i) = c.value(slot, plan.epoch_nonce) else {
+        return .Ask(.Evaluate { slot, epoch_nonce: plan.epoch_nonce })
+    }
+    let output = c.values[i].output
+    let leads = try { plan.leads(output, c.rules)? } catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        e => {
+            c.done = .Some(slot)
+            c.say(FAILED, epoch, "not forging in slot $slot: leader check: $e")
+            return .Done
+        },
+    }
+    if !leads {
+        c.done = .Some(slot)
+        return .Done
+    }
+    // A short wait for the mempool keeps its transactions in the block.
+    if pool.backlog() != 0 && pool.base().point == plan.parent && current.elapsed_ms < POOL_WAIT_MS { return .Wait }
+    c.done = .Some(slot)
+    let slot_ms = time.time_of(slot) ?? 0
+    let decided_ms = clock().unix_ms
+    let chosen = try { choose(plan, time, limits, pool)? } catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        e => {
+            c.say(FAILED, epoch, "missed slot $slot: no block body: $e")
+            return .Done
+        },
+    }
+    let (body, empty) = move chosen
+    if empty is .Some((cause, why)) && pool.len() + pool.backlog() != 0 {
+        c.say(cause, epoch, "forging an empty block in slot $slot: $why")
+    }
+    let value = c.values[i]
+    let header_body = forge.header_body(forge.HeaderBody {
+        block_number: plan.number,
+        slot,
+        prev_hash: plan.prev_hash(),
+        issuer_vkey: c.issuer_vkey,
+        vrf_vkey: c.vrf_vkey,
+        vrf: forge.Vrf { output, proof: value.proof },
+        body_size: body.size,
+        body_hash: body.hash,
+        opcert: c.producer.opcert.clone(),
+        protocol_major: c.protocol_major,
+        protocol_minor: 0,
+    })
+    let body_ms = clock().unix_ms
+    if slot_at(time, body_ms) is .Some(at) && at.slot != slot {
+        c.say(LATE, epoch, "missed slot $slot: it ended before its block was built")
+        return .Done
+    }
+    let request = signerframe.Request.Sign {
+        slot, number: plan.number, parent: plan.prev_hash(), body: header_body.clone(),
+    }
+    c.signing = .Some(Signing {
+        slot, number: plan.number, epoch, parent: plan.parent, kind: plan.kind, header_body, body: move body,
+        slot_ms, decided_ms, body_ms,
+    })
+    .Ask(move request)
+}
+
+/// Asks for the next VRF value that is missing among the slots ahead of `slot`. The epoch nonce of
+/// each is the one on this tip: a later tip can give another, and then asks again.
+priv fn Core.look_ahead(mut c: Core, slot: u64, now: Now, tip: headerstate.State, views: [forecast.EpochView])
+    -> Option<signerframe.Request>
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    let point = tip.point()
+    if c.ahead == .Some((slot, point)) { return .None }
+    for next in slot + 1..=slot + AHEAD {
+        let .Some(nonce) = c.nonce_on(next, tip, views)? else { continue }
+        if c.value(next, nonce) is .None { return .Some(c.send(.Evaluate { slot: next, epoch_nonce: nonce }, now)) }
+    }
+    c.ahead = .Some((slot, point))
+    .None
+}
+
+/// The epoch nonce of `slot` on `tip`, or `.None` while the producer would not forge there.
+priv fn Core.nonce_on(c: Core, slot: u64, tip: headerstate.State, views: [forecast.EpochView]) -> Option<[u8; 32]>
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    try { .Some(forge.decide(.Some(slot), true, tip, .None, views, c.producer, c.rules)?.epoch_nonce) } catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        forge.Refusal.UnknownSlot | forge.Refusal.NotCaughtUp | forge.Refusal.TipLater { .. } |
+            forge.Refusal.NoParentState | forge.Refusal.Horizon { .. } | forge.Refusal.NoView |
+            forge.Refusal.Era { .. } | forge.Refusal.ProtocolVersion { .. } | forge.Refusal.KesPeriod { .. } |
+            forge.Refusal.NoStake => .None,
+    }
+}
+
+priv fn Core.send(mut c: Core, move request: signerframe.Request, now: Now) -> signerframe.Request {
+    let what: Reply = match request {
+        .Evaluate { slot, epoch_nonce } => .Evaluate { slot, nonce: epoch_nonce },
+        _ => .Sign,
+    }
+    c.asked = .Some(Asked { at: now.mono_ms, what })
+    move request
+}
+
+/// The signer's reply to the request of the last [[Core.turn]]. A signature gives the block, also
+/// when its slot is over or the tip changed meanwhile: chain selection decides then.
+pub fn Core.reply(mut c: Core, move reply: signerframe.Reply, clock: () -> Now) -> Option<Forged>
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    if c.stopped { return .None }
+    let .Some(asked) = c.asked.take() else {
+        c.stop("a reply without a request")
+        return .None
+    }
+    match (asked.what, move reply) {
+        (.Evaluate { slot, nonce }, .Evaluate { vrf_output, vrf_proof }) => {
+            c.values.retain { value => value.slot != slot }
+            c.values.push(Value { slot, nonce, output: vrf_output, proof: vrf_proof })
+        },
+        (.Sign, .Sign { kes_signature }) => {
+            let .Some(s) = c.signing.take() else {
+                c.stop("a signature that nothing waits for")
+                return .None
+            }
+            let Signing { slot, number, parent, kind, header_body, body, slot_ms, decided_ms, body_ms, .. } = move s
+            let header = forge.header(header_body.view_of(), kes_signature)
+            let hash: [u8; 32] = [0; 32]
+            headers.blake2b(header.view_of(), mut hash)?
+            let block = forge.block(kind, header.view_of(), body)
+            let steps = Steps { slot_ms, decided_ms, body_ms, signed_ms: clock().unix_ms }
+            return .Some(Forged { slot, number, parent, hash, block, transactions: body.count, steps })
+        },
+        (.Sign, .Refused { code, journal_floor }) => {
+            if c.signing.take() is .Some(s) {
+                let why = signerframe.refusal_reason(code)
+                c.say(REFUSED + code.to_u64(), s.epoch,
+                    "missed slot ${s.slot}: the signer refused to sign it: $why (journal floor $journal_floor)")
+            }
+            if code == signerframe.JOURNAL_FAILED { c.stop("its journal failed") }
+        },
+        _ => c.stop("an unexpected reply"),
+    }
+    .None
+}
+
+/// The signer is gone: the node forges no more until its next start.
+pub fn Core.stop(mut c: Core, reason: str) {
+    if c.stopped { return }
+    c.stopped = true
+    c.asked = .None
+    c.signing = .None
+    c.lines.push("the signer failed ($reason): the node forges no more blocks and stays a relay")
+}
+
+pub fn Core.stopped(c: Core) -> bool { c.stopped }
+
+/// The lines for the log since the last call.
+pub fn Core.take_lines(mut c: Core) -> Vec<str> { std.mem.take(mut c.lines) }
+
+/// How long the caller may wait before the next turn: until the next slot, or 1 ms for a reply.
+pub fn Core.wait_ms(c: Core, time: eras.Timeline, unix_ms: u64) -> u64 {
+    if c.stopped { return std.u64.MAX }
+    if c.asked.is_some() { return 1 }
+    if slot_at(time, unix_ms) is .Some(at) { return std.num.max(1, at.remaining_ms) }
+    // Before the system start, until slot 0.
+    let start = time.time_of(0) ?? 0
+    if unix_ms < start { std.num.min(100, start - unix_ms) } else { 100 }
+}
+
+priv fn Core.value(c: Core, slot: u64, nonce: [u8; 32]) -> Option<u64> {
+    for i in 0..c.values.len() {
+        if c.values[i].slot == slot && c.values[i].nonce == nonce { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Core.say(mut c: Core, cause: u64, epoch: u64, line: str) {
+    let key = (cause, epoch)
+    for seen in c.logged {
+        if seen == key { return }
+    }
+    c.logged.retain { seen => seen.1 >= epoch }
+    c.logged.push(key)
+    c.lines.push(line.clone())
+}
+
+priv fn describe(refusal: forge.Refusal) -> (u64, str) {
+    match refusal {
+        .UnknownSlot => (NO_SLOT, "the clock gives no slot"),
+        .NotCaughtUp => (NOT_CAUGHT_UP, "the node is not caught up"),
+        .TipLater { slot } => (TIP_LATER, "the clock is behind the tip, which is in slot $slot"),
+        .NoParentState => (NO_PARENT, "no state of the block before the tip"),
+        .Horizon { limit } => (HORIZON, "the forecast from the tip ends at slot $limit"),
+        .NoView => (NO_VIEW, "no ledger view covers the slot"),
+        .Era { kind } => (ERA, "no block of the $kind era"),
+        .ProtocolVersion { major, max } => (PROTOCOL, "protocol version $major, above the $max of the node"),
+        .KesPeriod { period, first, evolutions } =>
+            (KES_PERIOD, "KES period $period, outside the $evolutions periods of the certificate from $first"),
+        .NoStake => (NO_STAKE, "the pool has no stake in this epoch"),
+    }
+}
+
+priv fn slot_at(time: eras.Timeline, unix_ms: u64) -> Option<eras.SlotTime> {
+    match try time.slot_at(unix_ms) { .Ok(at) => .Some(at), .Err(_) => .None }
+}
+
+priv fn epoch_of(time: eras.Timeline, slot: u64) -> u64 {
+    match try time.epoch_of(slot) { .Ok(at) => at.epoch, .Err(_) => std.u64.MAX }
+}

@@ -1,0 +1,212 @@
+namespace producer
+
+// A producer as the node runs it: the signer process and the [[Core]] that decides. The node
+// calls [[Forger.turn]] in each turn of its loop, which never waits for the signer. A signer that
+// ends, or misses a deadline, is not started again: the node then only relays.
+
+/// The files of a producer and its signer. The node reads only the certificate; the key files are
+/// the signer's.
+@derive(Eq, Show)
+pub struct Config {
+    /// The signer program.
+    pub signer: str
+    /// The Shelley genesis file.
+    pub genesis: str
+    pub certificate: str
+    pub kes_key: str
+    pub vrf_key: str
+    /// The directory of the signer's journal of signed slots, which a first start creates.
+    pub journal: str
+    /// The name of this producer instance in the journal.
+    pub instance: str
+}
+
+/// Why the node cannot start its producer.
+@derive(Eq, Show)
+pub struct Refused {
+    pub reason: str
+}
+
+pub linear struct Forger {
+    priv core: Core
+    priv link: Link
+}
+
+/// The chain of a producer, from its genesis files and the node release.
+pub struct Chain {
+    pub network_magic: u32
+    /// The Shelley genesis hash.
+    pub genesis_hash: [u8; 32]
+    pub security_param: u64
+    pub active_slots: headers.Ratio
+    pub slots_per_kes_period: u64
+    pub max_kes_evolutions: u64
+    pub node: consensus.NodeRules
+}
+
+/// How long a start waits for the signer to create its journal and to answer `Hello`.
+priv const START_MS: u64 = 10_000
+/// Above an operational certificate file.
+priv const MAX_CERTIFICATE_FILE: u64 = 4096
+
+/// Starts the signer of `config` and checks its `Hello`: the network magic, the genesis hash and
+/// the pool of the certificate file. A journal that does not exist is created first, from the slot
+/// after the current one of `time` at `unix_ms`: no signer of these keys may have signed a later
+/// slot.
+pub fn Forger.start(config: Config, chain: Chain, time: eras.Timeline, unix_ms: u64) -> Forger
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.os.Libc, headers.Native, Native }
+    fails { Refused, headers.NativeFault }
+{
+    let rules = try {
+        forge.Rules.new(chain.security_param, chain.active_slots, chain.slots_per_kes_period, chain.max_kes_evolutions,
+            chain.node)?
+    } catch {
+        e => fail Refused { reason: "the active slots coefficient: $e" },
+    }
+    let pool = certificate_pool(config.certificate)?
+    let journal = "${config.journal}/journal"
+    let present = std.sys.Fs.exists(journal) catch {
+        std.sys.IoError { kind, .. } => fail Refused { reason: "$journal: ${kind.message()}" },
+    }
+    if !present {
+        let now = time.monitor_slot(unix_ms) catch { e => fail Refused { reason: "the current slot: $e" } }
+        let floor = if now is .Some(slot) { slot + 1 } else { 0 }
+        create_journal(config, floor)?
+    }
+    let link = try { Link.spawn(config.signer, serve_args(config).view_of())? } catch {
+        e => fail Refused { reason: "cannot start the signer ${config.signer}: ${fault(e)}" },
+    }
+    errdefer Link.close(move link)
+    let hello = greet(mut link)?
+    let expected = Expected { network_magic: chain.network_magic, genesis_hash: chain.genesis_hash, pool }
+    let core = try { Core.new(hello, expected, move rules, chain.node.max_major)? } catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        e => fail Refused { reason: "the signer is not the one of this producer: $e" },
+    }
+    Forger { core, link: move link }
+}
+
+priv fn serve_args(config: Config) -> Vec<str> {
+    [
+        "serve", "--journal", config.journal.clone(), "--instance", config.instance.clone(),
+        "--shelley-genesis", config.genesis.clone(), "--shelley-vrf-key", config.vrf_key.clone(),
+        "--shelley-kes-key", config.kes_key.clone(), "--shelley-operational-certificate", config.certificate.clone(),
+    ]
+}
+
+priv fn create_journal(config: Config, floor: u64) needs { std.sys.Clock, Native } fails { Refused } {
+    let args: Vec<str> = [
+        "init", "--journal", config.journal.clone(), "--instance", config.instance.clone(), "--floor", "$floor",
+        "--shelley-genesis", config.genesis.clone(), "--shelley-operational-certificate", config.certificate.clone(),
+    ]
+    let pid = try { start(config.signer, args.view_of(), -1)? } catch {
+        e => fail Refused { reason: "cannot start the signer ${config.signer}: ${fault(e)}" },
+    }
+    let status = finish(pid, START_MS)
+    if status != .Some(0) {
+        fail Refused { reason: "the signer did not create its journal in ${config.journal} (status $status)" }
+    }
+}
+
+priv fn greet(mut link: Link) -> signerframe.Hello needs { std.os.Libc, std.sys.Clock } fails { Refused } {
+    try { link.send(.Hello)? } catch { e => fail Refused { reason: "the signer: ${fault(e)}" } }
+    let deadline = std.perf.now_ns() + START_MS * 1_000_000
+    loop {
+        let reply = try { link.poll()? } catch { e => fail Refused { reason: "the signer: ${fault(e)}" } }
+        match move reply {
+            .Some(.Hello(hello)) => return hello,
+            .Some(_) => fail Refused { reason: "the signer did not answer Hello" },
+            .None => {},
+        }
+        if std.perf.now_ns() >= deadline { fail Refused { reason: "no Hello from the signer in $START_MS ms" } }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// The pool of the operational certificate at `path`: BLAKE2b-224 of its cold key.
+pub fn certificate_pool(path: str) -> [u8; 28]
+    needs { std.sys.Fs, headers.Native } fails { Refused, headers.NativeFault }
+{
+    let text = std.sys.Fs.read_regular_bounded(path, MAX_CERTIFICATE_FILE) catch {
+        std.sys.IoError { kind, .. } => fail Refused { reason: "$path: ${kind.message()}" },
+    }
+    let hex = try { std.json.Cursor.new(text.view_of()).field("cborHex")?.as_str()? } catch {
+        std.json.Bad { .. } => fail Refused { reason: "$path: not a text envelope" },
+    }
+    let data = std.enc.hex_decode_vec(hex) catch {
+        std.Malformed { .. } => fail Refused { reason: "$path: the cborHex is not hex" },
+    }
+    let decoded = try { signerframe.Certificate.decode(data.view_of())? } catch { cbor.Error { .. } => .None }
+    let .Some(certificate) = move decoded else { fail Refused { reason: "$path: not an operational certificate" } }
+    let pool: [u8; 28] = [0; 28]
+    headers.blake2b(certificate.cold_vkey, mut pool)?
+    pool
+}
+
+/// One turn: takes the signer's replies, sends the next request, and gives the block that a reply
+/// completed. The arguments are those of [[Core.turn]].
+pub fn Forger.turn(
+    mut f: Forger,
+    clock: () -> Now,
+    caught_up: bool,
+    time: eras.Timeline,
+    tip: headerstate.State,
+    before_tip: () -> Option<headerstate.State>,
+    views: [forecast.EpochView],
+    limits: Option<forgebody.Limits>,
+    pool: mempool.Pool,
+) -> Option<Forged>
+    needs { std.os.Libc, headers.Native, Native }
+{
+    if f.core.stopped() { return .None }
+    let forged: Option<Forged> = .None
+    loop {
+        let reply = try { f.link.poll()? } catch {
+            e => {
+                f.core.stop(fault(e))
+                break
+            },
+        }
+        let .Some(found) = move reply else { break }
+        let block = try { f.core.reply(move found, clock)? } catch {
+            headers.NativeFault { call, code } => {
+                f.core.stop("$call failed with $code")
+                break
+            },
+        }
+        if block is .Some(_) { forged = move block }
+        if f.core.stopped() { break }
+    }
+    let request = try { f.core.turn(clock, caught_up, time, tip, before_tip, views, limits, pool)? } catch {
+        headers.NativeFault { call, code } => {
+            f.core.stop("$call failed with $code")
+            .None
+        },
+    }
+    if request is .Some(next) {
+        try { f.link.send(next)? } catch { e => f.core.stop(fault(e)) }
+    }
+    if f.core.stopped() { f.link.kill() }
+    forged
+}
+
+/// The lines for the log since the last call.
+pub fn Forger.take_lines(mut f: Forger) -> Vec<str> { f.core.take_lines() }
+
+/// How long the node may wait before the next turn.
+pub fn Forger.wait_ms(f: Forger, time: eras.Timeline, unix_ms: u64) -> u64 { f.core.wait_ms(time, unix_ms) }
+
+/// Ends the signer.
+pub fn Forger.close(move f: Forger) needs { std.os.Libc, std.sys.Clock, Native } {
+    let Forger { link, .. } = move f
+    link.close()
+}
+
+priv fn fault(e: LinkError) -> str {
+    match e {
+        .Start { code } => "errno $code",
+        .Socket { code } => "socket error $code",
+        .Closed => "it ended",
+        .BadReply => "it sent bytes that are no reply",
+    }
+}

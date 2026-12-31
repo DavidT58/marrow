@@ -1,0 +1,202 @@
+namespace signerframe
+
+// The frames on the signer's socket. Each frame is `length:u32 type:u8 fields`, big-endian; the
+// length counts the type and the fields. The producer sends one request and reads its reply before
+// the next one. A frame that is none of these ends the signer, and so does the end of the stream.
+//
+//   request   type  fields
+//   Hello     0x00  none
+//   Evaluate  0x01  slot:u64 epoch_nonce:32
+//   Sign      0x02  slot:u64 block_number:u64 has_previous:u8 previous_hash:32 header_body:1..4096
+//
+// `has_previous` 1 goes with the hash of the parent block. 0 goes with 32 zero bytes, for the
+// first block of a chain without Byron history: its number is 0, and its body has no previous
+// hash.
+//
+//   reply     type  fields
+//   Hello     0x80  network_magic:u32 genesis_hash:32 pool_id:28 vrf_vkey:32
+//                   first_kes_period:u64 last_kes_period:u64 certificate_cbor:rest
+//   Evaluate  0x81  vrf_output:64 vrf_proof:80
+//   Sign      0x82  kes_signature:448
+//   Refused   0xff  code:u8 journal_floor:u64          only for Sign
+//
+// Codes of Refused: [[refusal_reason]].
+
+pub const HELLO: u8 = 0x00
+pub const EVALUATE: u8 = 0x01
+pub const SIGN: u8 = 0x02
+/// A reply's type is its request's type with this bit.
+pub const REPLY: u8 = 0x80
+pub const REFUSED: u8 = 0xff
+/// The most bytes of a header body; a Praos one takes about 500.
+pub const MAX_BODY: u64 = 4096
+/// A `Sign` request before its body: type, slot, block number, flag and previous hash.
+pub const SIGN_HEAD: u64 = 50
+pub const MAX_REQUEST: u64 = SIGN_HEAD + MAX_BODY
+/// Above each reply: a `Sign` one takes 449 bytes, a `Hello` one about 370.
+pub const MAX_REPLY: u64 = 1024
+/// The code of a journal that cannot keep a slot. The signer ends after it.
+pub const JOURNAL_FAILED: u8 = 12
+
+/// A request of the producer.
+pub enum Request {
+    Hello
+    Evaluate { slot: u64, epoch_nonce: [u8; 32] }
+    /// The KES signature of `body`, the header body of block `number` in `slot` on `parent`.
+    Sign { slot: u64, number: u64, parent: Option<[u8; 32]>, body: Vec<u8> }
+}
+
+/// Writes the frame of `r`, with its length, into `out`, which it empties first.
+pub fn Request.put(r: Request, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_u32_be(0)
+    match r {
+        .Hello => out.push_byte(HELLO),
+        .Evaluate { slot, epoch_nonce } => {
+            out.push_byte(EVALUATE)
+            out.push_u64_be(slot)
+            out.push_bytes(epoch_nonce)
+        },
+        .Sign { slot, number, parent, body } => {
+            out.push_byte(SIGN)
+            out.push_u64_be(slot)
+            out.push_u64_be(number)
+            out.push_byte(if parent is .Some(_) { 1 } else { 0 })
+            out.push_bytes(parent ?? [0; 32])
+            out.push_bytes(body.view_of())
+        },
+    }
+    out.put_u32_be(0, (out.len() - 4).to_u32())
+}
+
+/// The operational certificate, `[[hot key, counter, first KES period, cold signature], cold key]`.
+@derive(Eq, Show)
+pub struct Certificate {
+    pub hot_vkey: [u8; 32]
+    pub counter: u64
+    /// The first KES period of the hot key.
+    pub kes_period: u64
+    pub signature: [u8; 64]
+    pub cold_vkey: [u8; 32]
+}
+
+/// Reads the CBOR of a certificate, without a check of its signature. `.None` for other items.
+pub fn Certificate.decode(data: [u8]) -> Option<Certificate> fails { cbor.Error } {
+    let d = cbor.Decoder.standard(data)?
+    if d.array(data)? != .Some(2) || d.array(data)? != .Some(4) { return .None }
+    let hot_vkey: [u8; 32] = [0; 32]
+    if !fixed(mut d, data, mut hot_vkey)? { return .None }
+    let counter = d.u64(data)?
+    let kes_period = d.u64(data)?
+    let signature: [u8; 64] = [0; 64]
+    let cold_vkey: [u8; 32] = [0; 32]
+    if !fixed(mut d, data, mut signature)? || !fixed(mut d, data, mut cold_vkey)? { return .None }
+    d.expect_end()?
+    .Some(Certificate { hot_vkey, counter, kes_period, signature, cold_vkey })
+}
+
+/// Reads a byte string of exactly `out.len()` bytes into `out`.
+priv fn fixed(mut d: cbor.Decoder, data: [u8], mut out: [u8]) -> bool fails { cbor.Error } {
+    let found = d.bytes_slice(data)?
+    if found.len() != out.len() { return false }
+    let _ = std.slice.copy_bytes(mut out, found)
+    true
+}
+
+/// What the signer states about itself in its `Hello` reply.
+pub struct Hello {
+    pub network_magic: u32
+    /// BLAKE2b-256 of its Shelley genesis file.
+    pub genesis_hash: [u8; 32]
+    /// BLAKE2b-224 of the cold key of its certificate.
+    pub pool_id: [u8; 28]
+    pub vrf_vkey: [u8; 32]
+    pub first_kes_period: u64
+    pub last_kes_period: u64
+    pub certificate: Certificate
+}
+
+/// A reply of the signer.
+pub enum Reply {
+    Hello(Hello)
+    Evaluate { vrf_output: [u8; 64], vrf_proof: [u8; 80] }
+    Sign { kes_signature: [u8; 448] }
+    Refused { code: u8, journal_floor: u64 }
+}
+
+/// The reply of one frame without its length. `.None` for bytes that are no reply.
+pub fn Reply.decode(frame: [u8]) -> Option<Reply> {
+    if frame.is_empty() { return .None }
+    let size = frame.len()
+    let kind = frame[0]
+    if kind == REPLY | HELLO && size > 113 { return hello(frame) }
+    if kind == REPLY | EVALUATE && size == 145 {
+        let vrf_output: [u8; 64] = [0; 64]
+        let vrf_proof: [u8; 80] = [0; 80]
+        let _ = std.slice.copy_bytes(mut vrf_output, frame[1..65])
+        let _ = std.slice.copy_bytes(mut vrf_proof, frame[65..145])
+        return .Some(.Evaluate { vrf_output, vrf_proof })
+    }
+    if kind == REPLY | SIGN && size == 449 {
+        let kes_signature: [u8; 448] = [0; 448]
+        let _ = std.slice.copy_bytes(mut kes_signature, frame[1..449])
+        return .Some(.Sign { kes_signature })
+    }
+    if kind == REFUSED && size == 10 {
+        return .Some(.Refused { code: frame[1], journal_floor: std.bytes.load_u64_be(frame, 2) })
+    }
+    .None
+}
+
+priv fn hello(frame: [u8]) -> Option<Reply> {
+    let genesis_hash: [u8; 32] = [0; 32]
+    let pool_id: [u8; 28] = [0; 28]
+    let vrf_vkey: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut genesis_hash, frame[5..37])
+    let _ = std.slice.copy_bytes(mut pool_id, frame[37..65])
+    let _ = std.slice.copy_bytes(mut vrf_vkey, frame[65..97])
+    let found = try { Certificate.decode(frame[113..])? } catch { cbor.Error { .. } => .None }
+    let .Some(certificate) = move found else { return .None }
+    .Some(.Hello(Hello {
+        network_magic: std.bytes.load_u32_be(frame, 1),
+        genesis_hash,
+        pool_id,
+        vrf_vkey,
+        first_kes_period: std.bytes.load_u64_be(frame, 97),
+        last_kes_period: std.bytes.load_u64_be(frame, 105),
+        certificate,
+    }))
+}
+
+/// What a code of `Refused` says.
+pub fn refusal_reason(code: u8) -> str {
+    match code {
+        1 => "the slot is below the journal floor",
+        2 => "the slot holds another body",
+        3 => "the KES period is not usable",
+        4 => "the header body is not canonical",
+        5 => "the header body has another slot",
+        6 => "the header body has another block number",
+        7 => "the header body has another previous hash",
+        8 => "the header body has another issuer key",
+        9 => "the header body has another VRF key",
+        10 => "the header body has another certificate",
+        11 => "the journal's grant does not give the slot",
+        12 => "the journal failed",
+        _ => "unknown code $code",
+    }
+}
+
+/// The public profile with this Shelley genesis hash, as fixtures/profiles/manifest.json pins it.
+/// A production or public test network is no place for the signer or for a producer.
+pub fn public_profile(genesis: [u8; 32]) -> Option<str> {
+    match std.enc.hex_str(genesis) {
+        "e0cee684c016ea3bb360b48878f48c2cc5961939bca0943be9e5162b186c039c" => .Some("vector-testnet"),
+        "2dc036ec7f13994762414806fd83efe6e04086b8b978d0f8093cfa33e5668eea" => .Some("vector-mainnet"),
+        "0b67b0cb16e973478888efb1c7f69fca8e80489369afed94624a588e94a94f2b" => .Some("prime-testnet"),
+        "4fad52e08057e9cbfe71411719205c14c2e61e4dd4123541d0b6fa92971c89b0" => .Some("prime-mainnet"),
+        "162d29c4e1cf6b8a84f2d692e67a3ac6bc7851bc3e6e4afe64d15778bed8bd86" => .Some("cardano-preprod"),
+        "1a3be38bcbb7911969283716ad7aa550250226b76a61fc51cc9a9a35d9276d81" => .Some("cardano-mainnet"),
+        _ => .None,
+    }
+}

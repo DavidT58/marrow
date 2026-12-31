@@ -1,0 +1,139 @@
+namespace producer
+
+// The signer program runs as a child of this process. It gets one end of a new socket as its
+// descriptor 3 and no other descriptor of the node, and this end does not block: only the start
+// and the end wait for the child.
+
+/// The process calls of `spawn.c`.
+pub extern service Native {
+    priv fn spawn(args: [u8], fd: i32, mut pid: i32) -> i32 = "marrow_producer_spawn"
+    priv fn reap(pid: i32, block: i32, mut status: i32) -> i32 = "marrow_producer_reap"
+    priv fn kill(pid: i32) -> i32 = "marrow_producer_kill"
+}
+
+/// Why the link to the signer does not work.
+@derive(Copy, Eq, Show)
+pub enum LinkError {
+    /// The program did not start, with its errno value.
+    Start { code: i32 }
+    /// A socket call failed.
+    Socket { code: i32 }
+    /// The signer closed the socket: it ended.
+    Closed
+    /// Bytes that are no reply.
+    BadReply
+}
+
+/// A signer process and this end of its socket.
+pub linear struct Link {
+    priv socket: std.os.Fd
+    priv pid: i32
+    priv inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// How long [[Link.close]] waits for the signer to end.
+priv const CLOSE_MS: u64 = 2_000
+
+/// Starts `program` with `args`, followed by `--fd 3` of a new socket.
+pub fn Link.spawn(program: str, args: [str]) -> Link needs { std.sys.Unix, std.os.Libc, Native } fails { LinkError } {
+    let (ours, theirs) = std.sys.Unix.pair() catch { std.sys.IoError { .. } => fail LinkError.Socket { code: 0 } }
+    defer std.os.close_quiet(move theirs)
+    errdefer std.os.close_quiet(move ours)
+    std.os.fcntl_nonblocking(ours.borrow().raw_fd(), true) catch {
+        std.os.Errno { code } => fail LinkError.Socket { code },
+    }
+    let argv: Vec<str> = [a.clone() for a in args]
+    argv.push("--fd")
+    argv.push("3")
+    let pid = start(program, argv.view_of(), theirs.borrow().raw_fd())?
+    Link { socket: move ours, pid }
+}
+
+/// Starts `program` with `args` and the socket `fd`, none below 0.
+priv fn start(program: str, args: [str], fd: i32) -> i32 needs { Native } fails { LinkError } {
+    let line = std.bytes.Bytes.new()
+    line.push_bytes(program)
+    line.push_byte(0)
+    for a in args {
+        line.push_bytes(a)
+        line.push_byte(0)
+    }
+    let pid: i32 = -1
+    let code = Native.spawn(line.view_of(), fd, mut pid)
+    if code != 0 { fail LinkError.Start { code } }
+    pid
+}
+
+/// Sends one request. Call [[Link.poll]] for its reply before the next one.
+pub fn Link.send(mut l: Link, request: signerframe.Request) needs { std.os.Libc } fails { LinkError } {
+    request.put(mut l.outbox)
+    std.os.send_all(l.socket, l.outbox.view_of()) catch {
+        std.os.Errno { code } => fail LinkError.Socket { code },
+    }
+}
+
+/// The next reply that has arrived, without waiting.
+pub fn Link.poll(mut l: Link) -> Option<signerframe.Reply> needs { std.os.Libc } fails { LinkError } {
+    loop {
+        if l.inbox.len() >= 4 {
+            let length = std.bytes.load_u32_be(l.inbox.view_of(), 0).to_u64()
+            if length == 0 || length > signerframe.MAX_REPLY { fail .BadReply }
+            if l.inbox.len() >= 4 + length {
+                let decoded = signerframe.Reply.decode(l.inbox.view_of()[4..4 + length])
+                l.inbox.consume(4 + length)
+                let .Some(reply) = move decoded else { fail .BadReply }
+                return .Some(reply)
+            }
+        }
+        let got = l.inbox.read_from_fd_upto(l.socket, signerframe.MAX_REPLY) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN { return .None }
+                fail LinkError.Socket { code }
+            },
+        }
+        if got == 0 { fail .Closed }
+    }
+}
+
+/// Ends the signer: it reads the end of the stream after the request that it answers, and this end
+/// takes that reply before it closes. Waits for the process; a signer that runs on is killed.
+pub fn Link.close(move l: Link) needs { std.os.Libc, std.sys.Clock, Native } {
+    std.os.shutdown_write(l.socket) ?? ()
+    let deadline = std.perf.now_ns() + CLOSE_MS * 1_000_000
+    while std.perf.now_ns() < deadline {
+        l.inbox.clear()
+        match try l.inbox.read_from_fd_upto(l.socket, signerframe.MAX_REPLY) {
+            .Ok(got) => if got == 0 { break },
+            .Err(e) => if e.code != std.os.EAGAIN { break },
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    let Link { socket, pid, .. } = move l
+    std.os.close_quiet(move socket)
+    let _ = finish(pid, deadline.saturating_sub(std.perf.now_ns()) / 1_000_000)
+}
+
+/// Ends a signer that failed, without waiting for it: the node does not stop for it. Call
+/// [[Link.close]] later.
+pub fn Link.kill(mut l: Link) needs { Native } {
+    let _ = Native.kill(l.pid)
+    let status: i32 = 0
+    // A reaped process id can name another process.
+    if Native.reap(l.pid, 0, mut status) != 0 { l.pid = -1 }
+}
+
+/// The exit status of the child `pid`, which is killed when it runs for `ms` more.
+priv fn finish(pid: i32, ms: u64) -> Option<i32> needs { std.sys.Clock, Native } {
+    let deadline = std.perf.now_ns() + ms * 1_000_000
+    let status: i32 = 0
+    loop {
+        let found = Native.reap(pid, 0, mut status)
+        if found != 0 { return if found == 1 { .Some(status) } else { .None } }
+        if std.perf.now_ns() >= deadline { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    let _ = Native.kill(pid)
+    let _ = Native.reap(pid, 1, mut status)
+    .None
+}

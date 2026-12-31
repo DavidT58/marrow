@@ -1,0 +1,210 @@
+/// The producer with the real `marrow-signer` and Marrow's own ledger of a private chain, whose
+/// pool has disposable keys of `cardano-cli` (testdata/lab.py). It needs MARROW_PRODUCER_LAB (the
+/// folder that lab.py wrote), MARROW_SIGNER and MARROW_HEADERCHECK, and skips without them. Slot
+/// times are the test's: only the signer's deadlines read the real clock.
+namespace producer
+
+priv const BLOCKS: u64 = 100
+
+/// Turns `f` in slot `slot` on `tip` until it has decided it: the block, or `.None`.
+priv fn slot_block(
+    mut f: Forger,
+    slot: u64,
+    time: eras.Timeline,
+    tip: headerstate.State,
+    views: [forecast.EpochView],
+    limits: forgebody.Limits,
+    pool: mempool.Pool,
+) -> Option<Forged>
+    needs { std.os.Libc, std.sys.Clock, headers.Native, Native } fails { eras.Error }
+{
+    let now = time.time_of(slot)? + 1
+    let deadline = std.perf.now_ns() + 10_000_000_000
+    loop {
+        let block = f.turn({ => Now { unix_ms: now, mono_ms: std.perf.now_ns() / 1_000_000 } }, true, time, tip,
+            { => .None }, views, .Some(limits), pool)
+        if block is .Some(_) { return move block }
+        if f.core.stopped() || (f.core.done is .Some(done) && done >= slot && f.core.signing.is_none()) { return .None }
+        assert std.perf.now_ns() < deadline
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Runs `headercheck` on the header of `block` with the context that the ledger gives for it.
+priv fn check_header(
+    headercheck: str,
+    folder: std.test.TempDir,
+    block: [u8],
+    nonce: [u8; 32],
+    params: genesis.Parameters,
+    pool: [u8; 28],
+    vrf_key_hash: [u8; 32],
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, cbor.Error } {
+    let info = blocks.inspect(block, 86_400)?
+    let header: str = folder.join("header")?
+    std.sys.Fs.write(header, block[info.start..info.end].to_vec())?
+    let context: str = folder.join("context.json")?
+    std.sys.write_text(context, "{\"epoch_nonce\":\"${std.enc.hex_str(nonce)}\",\"slots_per_kes_period\":${params.slots_per_kes_period},\"max_kes_evolutions\":${params.max_kes_evolutions},\"pool_id\":\"${std.enc.hex_str(pool)}\",\"vrf_key_hash\":\"${std.enc.hex_str(vrf_key_hash)}\"}")?
+    let command = std.sys.command(headercheck)
+    std.sys.arg(mut command, header)
+    std.sys.arg(mut command, context)
+    let output = std.sys.Process.run(command)?
+    assert output.stdout.starts_with("accepted ")
+}
+
+/// Starts the producer of `config` on the chain of `p`.
+priv fn started(config: Config, p: genesis.Parameters, node: consensus.NodeRules, time: eras.Timeline) -> Forger
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.os.Libc, headers.Native, Native }
+    fails { Refused, eras.Error, headers.NativeFault }
+{
+    let coeff = p.active_slots_coeff
+    let chain = Chain {
+        network_magic: p.network_magic,
+        genesis_hash: p.hashes.shelley,
+        security_param: p.security_param,
+        active_slots: headers.Ratio { num: coeff.numerator, den: coeff.denominator },
+        slots_per_kes_period: p.slots_per_kes_period,
+        max_kes_evolutions: p.max_kes_evolutions,
+        node,
+    }
+    Forger.start(config, chain, time, time.time_of(0)? - 1)?
+}
+
+/// The last blocks of a run: the header states before the last two and the last block.
+priv struct Tail {
+    earlier: headerstate.State
+    before: headerstate.State
+    slot: u64
+    block: Vec<u8>
+}
+
+@timeout(ms: 600000)
+test "the real signer forges a hundred blocks that the ledger adopts and headercheck accepts" {
+    provide { std.sys.Host, std.os.Libc, headers.Native, plutus.Native, store.Native, std.tasks.PoolTasks } {
+        provide { Native } {
+            let lab = std.sys.Env.var_non_empty("MARROW_PRODUCER_LAB")
+            let signer = std.sys.Env.var_non_empty("MARROW_SIGNER")
+            let headercheck = std.sys.Env.var_non_empty("MARROW_HEADERCHECK")
+            if lab.is_none() || signer.is_none() || headercheck.is_none() {
+                std.test.skip("set MARROW_PRODUCER_LAB, MARROW_SIGNER and MARROW_HEADERCHECK: see testdata/lab.py")
+            }
+            let folder: str = lab ?? ""
+            let manifest = profiles.load(std.sys.Fs.read_text("$folder/manifest.json")?)?
+            let launch = genesis.load(manifest, "$folder/config/relay.json", .Some("private-cluster"))?
+            let profile = manifest.profiles[launch.profile]
+            let state = ledger.start(launch, profile, [7; 16])?
+            let p = launch.parameters
+            let node = consensus.NodeRules.of(profile.reference.node) ?? consensus.NodeRules { max_major: 0, limit_header_version: false }
+            let tmp = std.test.TempDir.with_prefix("producer")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let db = store.open(tmp.join("db")?, store.Identity {
+                network: "producer-test", magic: p.network_magic, genesis: [p.hashes.shelley],
+                rollback_window: p.security_param,
+            }, true)?
+            defer db.close()
+            let recovery = chainstore.Recovery.new(state, p.security_param)?
+            while !recovery.advance(db, mut state)? {}
+            let history = recovery.finish(db, state, { _ => true })?
+            let keys = "$folder/testnet/pools-keys/pool1"
+            let config = Config {
+                signer: signer ?? "",
+                genesis: launch.files.shelley.path.clone(),
+                certificate: "$keys/opcert.cert",
+                kes_key: "$keys/kes.skey",
+                vrf_key: "$keys/vrf.skey",
+                journal: tmp.join("journal")?,
+                instance: "producer-test",
+            }
+            let id = certificate_pool(config.certificate)?
+            let pool = mempool.Pool.new(mempool.Base.from_tip(.Origin), wide(), [7; 16])
+            let limits = forgebody.Limits.of(state.protocol.era, state.protocol.current)?
+            let views = forecast.Forecast { time: state.time.clone() }
+            state.forecast(mut views)?
+
+            let tail = Tail {
+                earlier: state.header_state().to_owned(), before: state.header_state().to_owned(), slot: 0, block: [],
+            }
+            {
+                let forger = started(config, p, node, state.time)?
+                defer Forger.close(move forger)
+                let made = 0u64
+                let slot = 0u64
+                let nonces: Vec<[u8; 32]> = []
+                while made < BLOCKS {
+                    assert slot < 1_000
+                    let forged = slot_block(mut forger, slot, state.time, state.header_state(), views.views.view_of(),
+                        limits, pool)?
+                    assert !forger.core.stopped()
+                    if move forged is .Some(found) {
+                        assert found.slot == slot && found.number == made && found.parent == state.point().point
+                        let parent = state.header_state().to_owned()
+                        let block = found.block.clone()
+                        let parent_point = found.parent
+                        let hash = found.hash
+                        let outcome = history.adopt(mut db, mut state, history.head(), parent_point, [block.clone()])?
+                        let .Adopted { applied, rolled_back } = outcome else { assert false; return }
+                        assert applied == 1 && rolled_back == 0
+                        assert state.point().point == wire.Point.At { slot, hash }
+                        state.forecast(mut views)?
+                        let .Some(nonce) = state.epoch_nonce() else { assert false; return }
+                        if !nonces.contains(nonce) { nonces.push(nonce) }
+                        let .Some(vrf_key_hash) = registered(views.views.view_of(), slot, id) else { assert false; return }
+                        check_header(headercheck ?? "", tmp, block.view_of(), nonce, p, id, vrf_key_hash)?
+                        tail.earlier = std.mem.replace(mut tail.before, move parent)
+                        tail.slot = slot
+                        tail.block = move block
+                        made += 1
+                    }
+                    slot += 1
+                }
+                // Several epochs and KES periods.
+                assert nonces.len() >= 2 && tail.slot / p.slots_per_kes_period >= 2
+                std.sys.Stdio.eprintln("forged $made blocks up to slot ${tail.slot}: ${nonces.len()} epoch nonces, KES period ${tail.slot / p.slots_per_kes_period}")
+                assert forger.take_lines().is_empty()
+            }
+
+            // A restart in the slot of the last block, on another parent: the signer keeps to the
+            // block that it signed.
+            {
+                let forger = started(config, p, node, state.time)?
+                defer Forger.close(move forger)
+                let other = slot_block(mut forger, tail.slot, state.time, tail.earlier, views.views.view_of(), limits, pool)?
+                assert other.is_none() && !forger.core.stopped()
+                let lines = forger.take_lines()
+                assert lines.len() == 1 && lines[0].contains("the slot holds another body")
+            }
+            // The same block again gets the same signature.
+            let forger = started(config, p, node, state.time)?
+            defer Forger.close(move forger)
+            let again = slot_block(mut forger, tail.slot, state.time, tail.before, views.views.view_of(), limits, pool)?
+            let .Some(same) = move again else { assert false; return }
+            assert std.bytes.eq(same.block.view_of(), tail.block.view_of())
+
+            // A signer that dies mid-run leaves one line and no more blocks.
+            forger.link.kill()
+            for slot in tail.slot + 1..tail.slot + 4 {
+                assert slot_block(mut forger, slot, state.time, state.header_state(), views.views.view_of(), limits, pool)?
+                    .is_none()
+            }
+            let lines = forger.take_lines()
+            assert forger.core.stopped() && lines.len() == 1 && lines[0].contains("stays a relay")
+        }
+    }
+}
+
+priv fn wide() -> mempool.Cost {
+    mempool.Cost { bytes: 1_000_000, ex_memory: 1_000_000_000, ex_steps: 1_000_000_000_000,
+        ref_script_bytes: 1_000_000, validation_micros: 1_000_000 }
+}
+
+/// The VRF key that the view of `slot` has for `pool`.
+priv fn registered(views: [forecast.EpochView], slot: u64, pool: [u8; 28]) -> Option<[u8; 32]> {
+    for entry in views {
+        if entry.view.first_slot <= slot && slot < entry.until_slot {
+            for p in entry.view.pools {
+                if p.id == pool { return .Some(p.vrf_key_hash) }
+            }
+        }
+    }
+    .None
+}

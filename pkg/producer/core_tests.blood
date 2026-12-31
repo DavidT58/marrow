@@ -1,0 +1,538 @@
+/// The producer against a scripted signer: the test reads each request and gives the reply. The
+/// ledger is a header state and ledger views of a Conway chain with 100 slots per epoch and one
+/// pool, and slot `s` starts at `s` seconds. The mempool holds real transactions of Apex Vector
+/// testnet blocks, as `forgebody` tests admit them: it checks no ledger rule.
+namespace producer
+
+priv const EPOCH: u64 = 100
+priv const COLD: [u8; 32] = [1; 32]
+priv const OUTPUT: [u8; 64] = [9; 64]
+
+priv fn pool_id() -> [u8; 28] needs { headers.Native } fails { headers.NativeFault } {
+    let id: [u8; 28] = [0; 28]
+    headers.blake2b(COLD, mut id)?
+    id
+}
+
+priv fn hello() -> signerframe.Hello needs { headers.Native } fails { headers.NativeFault } {
+    signerframe.Hello {
+        network_magic: 42,
+        genesis_hash: [3; 32],
+        pool_id: pool_id()?,
+        vrf_vkey: [4; 32],
+        first_kes_period: 0,
+        last_kes_period: 61,
+        certificate: signerframe.Certificate {
+            hot_vkey: [5; 32], counter: 0, kes_period: 0, signature: [6; 64], cold_vkey: COLD,
+        },
+    }
+}
+
+priv fn expected() -> Expected needs { headers.Native } fails { headers.NativeFault } {
+    Expected { network_magic: 42, genesis_hash: [3; 32], pool: pool_id()? }
+}
+
+/// Rules with the active slot coefficient `num`/`den` and KES periods of `kes_slots` slots.
+priv fn rules(num: u64, den: u64, kes_slots: u64) -> forge.Rules fails { leader.Error } {
+    let node = consensus.NodeRules.of("10.5.3") ?? consensus.NodeRules { max_major: 0, limit_header_version: false }
+    forge.Rules.new(10, headers.Ratio { num, den }, kes_slots, 62, node)?
+}
+
+/// A producer that leads each of its slots: with f = 1 the threshold passes every value.
+priv fn leading() -> Core needs { headers.Native } fails { Mismatch, leader.Error, headers.NativeFault } {
+    Core.new(hello()?, expected()?, rules(1, 1, 1_000_000_000)?, 10)?
+}
+
+priv fn timeline(epoch_length: u64) -> eras.Timeline fails { eras.Error } {
+    let shape: Vec<eras.Params> = [eras.Params { epoch_length, slot_length_ms: 1_000, safe_zone: .None, genesis_window: 1 }]
+    eras.Timeline.new(0, move shape)?
+}
+
+/// One view per epoch, up to `epochs`, in which `id` holds all the stake, or `num`/`den` of it.
+priv fn views(id: [u8; 28], epochs: u64, length: u64, num: u64, den: u64, major: u64) -> Vec<forecast.EpochView> {
+    let out: Vec<forecast.EpochView> = []
+    for epoch in 0..epochs {
+        let pools: Vec<headerstate.Pool> = [headerstate.Pool { id, vrf_key_hash: [9; 32], stake: headers.Ratio { num, den } }]
+        let view = headerstate.View {
+            kind: .Conway,
+            epoch,
+            first_slot: epoch * length,
+            next_first_slot: (epoch + 1) * length,
+            protocol_major: major,
+            max_header_size: 1_100,
+            max_body_size: 90_112,
+            pools,
+        }
+        out.push(forecast.EpochView { until_slot: view.next_first_slot, view })
+    }
+    out
+}
+
+/// The header state after block `number` in `slot`, whose hash is `hash` repeated, of epoch 0 with
+/// the nonce `nonce` repeated. The next epoch takes `next`, when it is given.
+priv fn state(slot: u64, number: u64, hash: u8, nonce: u8, next: Option<u8> = .None) -> headerstate.State {
+    let link = consensus.Link { kind: .Conway, slot, number, hash: [hash; 32], previous: .None }
+    let nonces = nonces.State.initial([nonce; 32], 0)
+    if next is .Some(byte) { nonces.candidate = .Hash { bytes: [byte; 32] } }
+    headerstate.State.restore(.Some(link), nonces, consensus.Counters.new())
+}
+
+priv const ROOMY: forgebody.Limits = forgebody.Limits {
+    body_bytes: std.u64.MAX,
+    ex_units: updates.ExUnits { memory: std.u64.MAX, steps: std.u64.MAX },
+    ref_script_bytes: std.u64.MAX,
+}
+
+priv fn capacity() -> mempool.Cost {
+    mempool.Cost { bytes: 1_000_000, ex_memory: 1_000_000, ex_steps: 1_000_000, ref_script_bytes: 1_000_000,
+        validation_micros: 1_000_000 }
+}
+
+/// An empty pool on the tip of `tip`, as the node keeps it: at the slot after the tip's.
+priv fn empty_pool(tip: headerstate.State) -> mempool.Pool {
+    mempool.Pool.new(mempool.Base.from_tip(tip.point()), capacity(), [7; 16])
+}
+
+/// The time `ms` into slot `slot`, on both clocks.
+priv fn at(slot: u64, ms: u64) -> Now { Now { unix_ms: slot * 1_000 + ms, mono_ms: slot * 1_000 + ms } }
+
+/// What a turn of the test reads besides the tip and the pool.
+priv struct Setup {
+    before: Option<headerstate.State> = .None
+    caught_up: bool = true
+    /// The pool's share of the stake is `num` of `den`.
+    num: u64 = 1
+    den: u64 = 1
+    major: u64 = 8
+    limits: forgebody.Limits = ROOMY
+    length: u64 = EPOCH
+}
+
+priv fn turn_with(mut c: Core, now: Now, tip: headerstate.State, pool: mempool.Pool, setup: Setup)
+    -> Option<signerframe.Request>
+    needs { headers.Native } fails { eras.Error, headers.NativeFault }
+{
+    let time = timeline(setup.length)?
+    let v = views(pool_id()?, 3, setup.length, setup.num, setup.den, setup.major)
+    c.turn({ => now }, setup.caught_up, time, tip, { => setup.before.clone() }, v.view_of(), .Some(setup.limits), pool)?
+}
+
+priv fn turn(mut c: Core, now: Now, tip: headerstate.State, pool: mempool.Pool) -> Option<signerframe.Request>
+    needs { headers.Native } fails { eras.Error, headers.NativeFault }
+{
+    turn_with(mut c, now, tip, pool, Setup {})?
+}
+
+/// What a request asks, in short: the slot, and for a signature the number and the first byte of
+/// the previous hash.
+priv fn asks(request: Option<signerframe.Request>) -> str {
+    match request {
+        .None => "nothing",
+        .Some(.Hello) => "hello",
+        .Some(.Evaluate { slot, .. }) => "evaluate $slot",
+        .Some(.Sign { slot, number, parent, .. }) => {
+            let first = if parent is .Some(hash) { "${hash[0]}" } else { "none" }
+            "sign $slot, block $number on $first"
+        },
+    }
+}
+
+priv fn evaluated(mut c: Core, now: Now) -> Option<Forged> needs { headers.Native } fails { headers.NativeFault } {
+    c.reply(.Evaluate { vrf_output: OUTPUT, vrf_proof: [8; 80] }, { => now })?
+}
+
+priv fn signed(mut c: Core, now: Now) -> Option<Forged> needs { headers.Native } fails { headers.NativeFault } {
+    c.reply(.Sign { kes_signature: [2; 448] }, { => now })?
+}
+
+/// Answers VRF requests until the producer asks something else.
+priv fn settle(mut c: Core, now: Now, tip: headerstate.State, pool: mempool.Pool) -> str
+    needs { headers.Native } fails { eras.Error, headers.NativeFault }
+{
+    loop {
+        let request = turn(mut c, now, tip, pool)?
+        if !(request is .Some(.Evaluate { .. })) { return asks(request) }
+        let _ = evaluated(mut c, now)?
+    }
+}
+
+/// The nonce of a VRF request.
+priv fn nonce_of(request: Option<signerframe.Request>) -> Option<[u8; 32]> {
+    if request is .Some(.Evaluate { epoch_nonce, .. }) { .Some(epoch_nonce) } else { .None }
+}
+
+/// The body of a signature request.
+priv fn body_of(request: Option<signerframe.Request>) -> Vec<u8> {
+    if request is .Some(.Sign { body, .. }) { body.clone() } else { [] }
+}
+
+/// What a forged block holds: its header, and the number of transactions that its body has as the
+/// header commits to it.
+priv fn read_block(block: [u8]) -> (headers.Header, u64)
+    needs { headers.Native }
+    fails { cbor.Error, headers.Malformed, txseq.Malformed, txseq.Mismatch, headers.NativeFault }
+{
+    let info = blocks.inspect(block, 86_400)?
+    let header = headers.parse(block[info.start..info.end])?
+    let txs = txseq.parse(block, info.header.kind, info.end, header.body_size, header.body_hash)?
+    (header, txs.len())
+}
+
+// Transaction `i` of the block at `path` as the mempool holds it, and whether it passed phase 2.
+priv fn real(path: str, i: u64) -> (Vec<u8>, u8, bool)
+    needs { std.sys.Fs, headers.Native }
+    fails { std.sys.IoError, cbor.Error, headers.Malformed, txseq.Malformed, txseq.Mismatch, headers.NativeFault }
+{
+    let data = std.sys.Fs.read(path)?
+    let info = blocks.inspect(data.view_of(), 86_400)?
+    let header = headers.parse(data[info.start..info.end])?
+    let kind = info.header.kind
+    let txs = txseq.parse(data.view_of(), kind, info.end, header.body_size, header.body_hash)?
+    (txenvelope.wire_item(kind, txs[i])?, kind, txs[i].phase2_valid)
+}
+
+/// A pool on the tip of `tip` with the transactions `txs`, each of 300 bytes for the pool.
+priv fn stocked(tip: headerstate.State, txs: [(str, u64)]) -> mempool.Pool
+    needs { std.sys.Fs, headers.Native }
+    fails {
+        std.sys.IoError, cbor.Error, headers.Malformed, txseq.Malformed, txseq.Mismatch, mempool.Refused,
+        headers.NativeFault,
+    }
+{
+    let pool = empty_pool(tip)
+    let cost = mempool.Cost { bytes: 300, ex_memory: 10, ex_steps: 1_000, ref_script_bytes: 1_000,
+        validation_micros: 1 }
+    for (path, i) in txs {
+        let (item, kind, valid) = real(path, i)?
+        let tx = txwire.Tx.parse(item.view_of())?
+        let id: [u8; 32] = [0; 32]
+        headers.blake2b(txenvelope.parse(kind, .Optional, tx.payload)?.body, mut id)?
+        let revision = pool.revision()
+        let _ = pool.admit(revision, txwire.TxId { era: tx.era, kind: 0, hash: id }, tx,
+            mempool.Effects.from_tx(tx, valid)?, cost)?
+    }
+    pool
+}
+
+priv const SMALL: str = "fixtures/txseq/vector-testnet-conway-21244087.cbor"
+/// Two transactions that are valid up to slot 38,586,819.
+priv const DATED: str = "fixtures/txseq/vector-testnet-conway-38586337.cbor"
+
+test "a leader asks for one signature at the start of its slot, and the reply gives its block" {
+    provide { std.sys.Host, headers.Native } {
+        let c = leading()?
+        let tip = state(10, 5, 2, 7)
+        let pool = empty_pool(tip)
+        assert asks(turn(mut c, at(12, 3), tip, pool)?) == "evaluate 12"
+        // One request at a time.
+        assert asks(turn(mut c, at(12, 4), tip, pool)?) == "nothing"
+        assert evaluated(mut c, at(12, 5))?.is_none()
+        let request = turn(mut c, at(12, 6), tip, pool)?
+        assert asks(request) == "sign 12, block 6 on 2"
+        let .Some(block) = signed(mut c, at(12, 9))? else { assert false; return }
+        assert block.slot == 12 && block.number == 6 && block.parent == tip.point() && block.transactions == 0
+        assert block.steps == Steps { slot_ms: 12_000, decided_ms: 12_006, body_ms: 12_006, signed_ms: 12_009 }
+        // The block holds the signed header body, and its body is the one that the header commits to.
+        let (header, count) = read_block(block.block.view_of())?
+        assert count == 0 && header.slot == 12 && header.block_number == 6 && header.prev_hash == .Some([2; 32])
+        assert header.issuer_vkey == COLD && header.vrf_vkey == [4; 32] && header.vrf_output == OUTPUT
+        assert header.protocol_major == 10 && header.protocol_minor == 0 && header.kes_signature == [2; 448]
+        assert std.bytes.eq(headers.signed_body(header).view_of(), body_of(request).view_of())
+        let hash: [u8; 32] = [0; 32]
+        let info = blocks.inspect(block.block.view_of(), 86_400)?
+        headers.blake2b(block.block.view_of()[info.start..info.end], mut hash)?
+        assert hash == block.hash
+        // The VRF values of the next five slots, once each, and no second signature for slot 12.
+        for slot in 13..=17 {
+            assert asks(turn(mut c, at(12, 20), tip, pool)?) == "evaluate $slot"
+            let _ = evaluated(mut c, at(12, 20))?
+        }
+        assert asks(turn(mut c, at(12, 900), tip, pool)?) == "nothing"
+        // The next slot has its value: the signature is asked at once, then slot 18 is asked.
+        let next = state(12, 6, 3, 7)
+        assert asks(turn(mut c, at(13, 1), next, empty_pool(next))?) == "sign 13, block 7 on 3"
+        let _ = signed(mut c, at(13, 2))?
+        assert asks(turn(mut c, at(13, 3), next, empty_pool(next))?) == "evaluate 18"
+        assert c.take_lines().is_empty()
+    }
+}
+
+test "a pool that does not lead a slot asks for no signature in it" {
+    provide { std.sys.Host, headers.Native } {
+        // f = 1/20 and one billionth of the stake: no value passes.
+        let c = Core.new(hello()?, expected()?, rules(1, 20, 1_000_000_000)?, 10)?
+        let tip = state(10, 5, 2, 7)
+        let pool = empty_pool(tip)
+        assert asks(turn_with(mut c, at(12, 0), tip, pool, Setup { den: 1_000_000_000 })?) == "evaluate 12"
+        let _ = evaluated(mut c, at(12, 1))?
+        assert asks(turn_with(mut c, at(12, 2), tip, pool, Setup { den: 1_000_000_000 })?) == "evaluate 13"
+        let _ = evaluated(mut c, at(12, 3))?
+        assert asks(turn_with(mut c, at(12, 4), tip, pool, Setup { den: 1_000_000_000 })?) == "evaluate 14"
+        assert c.take_lines().is_empty()
+    }
+}
+
+test "a late signature still gives its block, and a signer that is too slow is not used again" {
+    provide { std.sys.Host, headers.Native } {
+        let tip = state(10, 5, 2, 7)
+        let pool = empty_pool(tip)
+        let late = leading()?
+        assert settle(mut late, at(12, 0), tip, pool)? == "sign 12, block 6 on 2"
+        // Two slots later the block is still assembled: chain selection decides then.
+        let .Some(block) = signed(mut late, at(14, 0))? else { assert false; return }
+        assert block.steps.slot_ms == 12_000 && block.steps.signed_ms == 14_000 && !late.stopped()
+
+        let slow = leading()?
+        assert settle(mut slow, at(12, 0), tip, pool)? == "sign 12, block 6 on 2"
+        assert asks(turn(mut slow, at(12, REPLY_MS), tip, pool)?) == "nothing" && !slow.stopped()
+        assert asks(turn(mut slow, at(12, REPLY_MS + 1), tip, pool)?) == "nothing" && slow.stopped()
+        assert signed(mut slow, at(18, 0))?.is_none()
+        assert asks(turn(mut slow, at(30, 0), tip, pool)?) == "nothing"
+        let lines = slow.take_lines()
+        assert lines.len() == 1 && lines[0].contains("no reply within 5000 ms")
+    }
+}
+
+test "a signer that ends leaves a relay, with one line" {
+    provide { std.sys.Host, headers.Native } {
+        let c = leading()?
+        let tip = state(10, 5, 2, 7)
+        let pool = empty_pool(tip)
+        assert settle(mut c, at(12, 0), tip, pool)? == "sign 12, block 6 on 2"
+        c.stop("it ended")
+        c.stop("it ended")
+        assert asks(turn(mut c, at(13, 0), tip, pool)?) == "nothing"
+        assert signed(mut c, at(13, 1))?.is_none()
+        assert c.wait_ms(timeline(EPOCH)?, 13_000) == std.u64.MAX
+        let lines = c.take_lines()
+        assert lines.len() == 1 && lines[0].contains("(it ended)") && lines[0].contains("stays a relay")
+    }
+}
+
+test "a refused signature misses its slot with one line per code and epoch, and a journal fault ends the signer" {
+    provide { std.sys.Host, headers.Native } {
+        let c = leading()?
+        let tip = state(10, 5, 2, 7)
+        let pool = empty_pool(tip)
+        assert settle(mut c, at(12, 0), tip, pool)? == "sign 12, block 6 on 2"
+        assert c.reply(.Refused { code: 2, journal_floor: 13 }, { => at(12, 1) })?.is_none()
+        let lines = c.take_lines()
+        assert lines.len() == 1 && lines[0] ==
+            "missed slot 12: the signer refused to sign it: the slot holds another body (journal floor 13)"
+        // The same code in the same epoch: no second line. The next slot is asked as usual.
+        assert settle(mut c, at(13, 0), tip, pool)? == "sign 13, block 6 on 2"
+        assert c.reply(.Refused { code: 2, journal_floor: 14 }, { => at(13, 1) })?.is_none()
+        assert c.take_lines().is_empty() && !c.stopped()
+        assert settle(mut c, at(14, 0), tip, pool)? == "sign 14, block 6 on 2"
+        assert c.reply(.Refused { code: 1, journal_floor: 15 }, { => at(14, 1) })?.is_none()
+        assert c.take_lines().len() == 1
+        assert settle(mut c, at(15, 0), tip, pool)? == "sign 15, block 6 on 2"
+        assert c.reply(.Refused { code: signerframe.JOURNAL_FAILED, journal_floor: 0 }, { => at(15, 1) })?.is_none()
+        assert c.stopped() && c.take_lines().len() == 2
+    }
+}
+
+test "a tip that changes after the decision keeps the parent of the block, with no second signature" {
+    provide { std.sys.Host, headers.Native } {
+        let c = leading()?
+        let tip = state(10, 5, 2, 7)
+        assert settle(mut c, at(12, 0), tip, empty_pool(tip))? == "sign 12, block 6 on 2"
+        // A peer's block for slot 12 arrives before the signature.
+        let other = state(12, 6, 8, 7)
+        assert asks(turn(mut c, at(12, 100), other, empty_pool(other))?) == "nothing"
+        let .Some(block) = signed(mut c, at(12, 200))? else { assert false; return }
+        assert block.parent == tip.point() && block.number == 6
+        assert settle(mut c, at(12, 300), other, empty_pool(other))? == "nothing"
+    }
+}
+
+test "a tip in the current slot gets an alternative on its parent, with an empty body" {
+    provide { std.sys.Host, headers.Native } {
+        let c = leading()?
+        let parent = state(10, 5, 2, 7)
+        let tip = state(12, 6, 8, 7)
+        let pool = stocked(tip, [(SMALL, 0), (SMALL, 1)])?
+        assert asks(turn_with(mut c, at(12, 400), tip, pool, Setup { before: .Some(parent.clone()) })?) == "evaluate 12"
+        let _ = evaluated(mut c, at(12, 401))?
+        assert asks(turn_with(mut c, at(12, 402), tip, pool, Setup { before: .Some(parent.clone()) })?) == "sign 12, block 6 on 2"
+        let .Some(block) = signed(mut c, at(12, 403))? else { assert false; return }
+        assert block.parent == parent.point() && block.transactions == 0
+        let (_, count) = read_block(block.block.view_of())?
+        assert count == 0
+        let lines = c.take_lines()
+        assert lines.len() == 1 && lines[0] ==
+            "forging an empty block in slot 12: the mempool is validated on another block than the parent"
+        // Without the state before the tip there is no alternative.
+        let blind = leading()?
+        assert asks(turn(mut blind, at(12, 0), tip, pool)?) == "evaluate 13"
+        assert blind.take_lines() == ["not forging in slot 12: no state of the block before the tip"]
+    }
+}
+
+test "a new epoch nonce throws the VRF values of the old one away" {
+    provide { std.sys.Host, headers.Native } {
+        let c = leading()?
+        let tip = state(10, 5, 2, 7)
+        let pool = empty_pool(tip)
+        assert settle(mut c, at(12, 0), tip, pool)? == "sign 12, block 6 on 2"
+        let _ = signed(mut c, at(12, 1))?
+        let request = turn(mut c, at(12, 2), tip, pool)?
+        let first = nonce_of(request)
+        assert asks(request) == "evaluate 13" && first == .Some([7; 32])
+        let _ = evaluated(mut c, at(12, 3))?
+        // Another tip with another nonce: the value of slot 13 counts no more.
+        let other = state(12, 6, 3, 8)
+        let again = turn(mut c, at(13, 0), other, empty_pool(other))?
+        assert asks(again) == "evaluate 13" && nonce_of(again) == .Some([8; 32])
+        // The slots of the next epoch have the nonce that the state ticks to.
+        let edge = state(96, 40, 4, 7, .Some(9))
+        let e = leading()?
+        assert settle(mut e, at(98, 0), edge, empty_pool(edge))? == "sign 98, block 41 on 4"
+        let _ = signed(mut e, at(98, 1))?
+        let ahead: Vec<(u64, [u8; 32])> = []
+        loop {
+            let request = turn(mut e, at(98, 2), edge, empty_pool(edge))?
+            let .Some(.Evaluate { slot, epoch_nonce }) = request else { break }
+            ahead.push((slot, epoch_nonce))
+            let _ = evaluated(mut e, at(98, 3))?
+        }
+        assert ahead.len() == 5 && ahead[0] == (99, [7; 32])
+        assert ahead[1] == (100, [9; 32]) && ahead[4] == (103, [9; 32])
+    }
+}
+
+test "the producer does not start a slot that is over" {
+    provide { std.sys.Host, headers.Native } {
+        let c = leading()?
+        let tip = state(10, 5, 2, 7)
+        let pool = empty_pool(tip)
+        assert asks(turn(mut c, at(12, 999), tip, pool)?) == "evaluate 12"
+        let _ = evaluated(mut c, at(14, 0))?
+        assert asks(turn(mut c, at(14, 1), tip, pool)?) == "evaluate 14"
+    }
+}
+
+test "each cause that stops forging gives one line per epoch and no request" {
+    provide { std.sys.Host, headers.Native } {
+        let tip = state(10, 5, 2, 7)
+        let pool = empty_pool(tip)
+        let behind = leading()?
+        let later = state(50, 20, 2, 7)
+        for slot in 12..15 {
+            assert asks(turn_with(mut behind, at(slot, 0), later, empty_pool(later), Setup { caught_up: false })?) == "nothing"
+        }
+        assert behind.take_lines() == ["not forging in slot 12: the node is not caught up"]
+        assert asks(turn(mut behind, at(15, 0), later, empty_pool(later))?) == "nothing"
+        assert behind.take_lines() ==
+            ["not forging in slot 15: the clock is behind the tip, which is in slot 50"]
+        assert asks(turn_with(mut behind, at(112, 0), later, empty_pool(later), Setup { caught_up: false })?) == "nothing"
+        assert behind.take_lines() == ["not forging in slot 112: the node is not caught up"]
+
+        // One KES period per slot: slot 62 is past the 62 periods of the certificate.
+        let expired = Core.new(hello()?, expected()?, rules(1, 1, 1)?, 10)?
+        let near = state(60, 30, 2, 7)
+        for slot in 62..66 { assert asks(turn(mut expired, at(slot, 0), near, empty_pool(near))?) == "nothing" }
+        assert expired.take_lines() ==
+            ["not forging in slot 62: KES period 62, outside the 62 periods of the certificate from 0"]
+
+        let newer = leading()?
+        for slot in 12..15 { assert asks(turn_with(mut newer, at(slot, 0), tip, pool, Setup { major: 11 })?) == "nothing" }
+        assert newer.take_lines() == ["not forging in slot 12: protocol version 11, above the 10 of the node"]
+
+        let poor = leading()?
+        let time = timeline(EPOCH)?
+        let other = views([0xaa; 28], 1, EPOCH, 1, 1, 8)
+        for slot in 12..15 {
+            let now = at(slot, 0)
+            assert poor.turn({ => now }, true, time, tip, { => .None }, other.view_of(), .Some(ROOMY), pool)?
+                .is_none()
+        }
+        assert poor.take_lines() == ["not forging in slot 12: the pool has no stake in this epoch"]
+    }
+}
+
+test "Hello must give the network, genesis and pool of the node" {
+    provide { std.sys.Host, headers.Native } {
+        let r = rules(1, 1, 100)?
+        let base = expected()?
+        let cases = [
+            (Expected { network_magic: 41, ..base }, "magic"),
+            (Expected { genesis_hash: [0; 32], ..base }, "genesis"),
+            (Expected { pool: [0; 28], ..base }, "pool"),
+        ]
+        for (want, name) in cases {
+            let refused = try { let _ = Core.new(hello()?, want, forge_rules()?, 10)?; "" } catch {
+                Mismatch.Network { found } => if found == 42 { "magic" } else { "" },
+                Mismatch.Genesis => "genesis",
+                Mismatch.Pool => "pool",
+                Mismatch.Certificate => "certificate",
+                e => fail e,
+            }
+            assert refused == name
+        }
+        // A certificate of another cold key than the pool id of the reply.
+        let other = hello()?
+        other.certificate.cold_vkey = [2; 32]
+        let refused = try { let _ = Core.new(other, base, move r, 10)?; false } catch {
+            Mismatch.Certificate => true,
+            e => fail e,
+        }
+        assert refused
+    }
+}
+
+priv fn forge_rules() -> forge.Rules fails { leader.Error } { rules(1, 1, 100)? }
+
+test "the block takes the transactions of the mempool in their order, as many as fit" {
+    provide { std.sys.Host, headers.Native } {
+        let tip = state(10, 5, 2, 7)
+        let all: Vec<(str, u64)> = [(SMALL.clone(), i) for i in 0..25]
+        let pool = stocked(tip, all.view_of())?
+        // 300 bytes of the pool each, and 1,024 bytes of the block stay free: 10 transactions.
+        let limits = forgebody.Limits { body_bytes: 1_024 + 3_000, ..ROOMY }
+        let c = leading()?
+        assert asks(turn_with(mut c, at(11, 0), tip, pool, Setup { limits })?) == "evaluate 11"
+        let _ = evaluated(mut c, at(11, 1))?
+        assert asks(turn_with(mut c, at(11, 2), tip, pool, Setup { limits })?) == "sign 11, block 6 on 2"
+        let .Some(block) = signed(mut c, at(11, 3))? else { assert false; return }
+        let (header, count) = read_block(block.block.view_of())?
+        assert block.transactions == 10 && count == 10
+        let body = forgebody.from_pool(pool, pool.base(), blocks.CONWAY, limits)?
+        assert header.body_hash == body.hash && header.body_size == body.size
+        assert c.take_lines().is_empty()
+    }
+}
+
+test "a transaction that is not valid at the slot of the block ends the list" {
+    provide { std.sys.Host, headers.Native } {
+        let length = 100_000_000u64
+        let tip = state(38_586_810, 5, 2, 7)
+        let pool = stocked(tip, [(SMALL, 0), (DATED, 0), (SMALL, 1)])?
+        // The pool holds them at slot 38,586,811, where all three are valid.
+        for (slot, kept) in [(38_586_819u64, 3u64), (38_586_820, 1)] {
+            let c = leading()?
+            assert asks(turn_with(mut c, at(slot, 0), tip, pool, Setup { length })?) == "evaluate $slot"
+            let _ = evaluated(mut c, at(slot, 1))?
+            assert asks(turn_with(mut c, at(slot, 2), tip, pool, Setup { length })?) == "sign $slot, block 6 on 2"
+            let .Some(block) = signed(mut c, at(slot, 3))? else { assert false; return }
+            let (_, count) = read_block(block.block.view_of())?
+            assert block.transactions == kept && count == kept
+        }
+    }
+}
+
+test "a leader waits a short time for the mempool to validate its list, then forges an empty block" {
+    provide { std.sys.Host, headers.Native } {
+        let tip = state(10, 5, 2, 7)
+        let pool = stocked(tip, [(SMALL, 0), (SMALL, 1)])?
+        let _ = pool.restart()
+        let c = leading()?
+        assert asks(turn(mut c, at(11, 0), tip, pool)?) == "evaluate 11"
+        let _ = evaluated(mut c, at(11, 1))?
+        assert asks(turn(mut c, at(11, 2), tip, pool)?) == "nothing"
+        assert asks(turn(mut c, at(11, 250), tip, pool)?) == "sign 11, block 6 on 2"
+        let .Some(block) = signed(mut c, at(11, 251))? else { assert false; return }
+        assert block.transactions == 0
+        assert c.take_lines() == ["forging an empty block in slot 11: the mempool validates its list again"]
+    }
+}

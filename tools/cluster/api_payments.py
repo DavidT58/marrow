@@ -30,12 +30,11 @@ CLI builds and signs every transaction; each one goes to Marrow through its own 
 The pinned contracts of tools/apilab/contracts.py (`contracts.py fetch` once) judge the
 answers to the evaluations with additional UTxO.
 
---paired-values also asks evaluate/utxos as Lucid Evolution 0.4.8 does (@lucid-evolution/provider):
-no version, and in each [TxIn, TxOut] pair of additionalUtxoSet the value as Ogmios 7 writes it,
-{"ada": {"lovelace": n}, policy: {name: quantity}}. It gives the CLI's units; a given token that
-the chain's output does not hold overlaps the chain; a value that mixes the two notations is a 400.
-The published schema writes these values with coins and assets: the pinned contracts do not judge
-the answers to this extension, and --samples does not record them.
+--paired-values checks the extra outputs of @lucid-evolution/provider 0.4.8 and
+@meshsdk/provider 1.9.2. Both use evaluate/utxos without a version and put the policy maps
+beside the base amount. Lucid writes ada.lovelace. Mesh writes coins. A policy must affect
+the overlap check. Mixing these maps with flat assets must fail. The published schema uses
+coins and assets. The contract checker and --samples omit the two client extensions.
 
 --samples DIR writes the Ogmios HTTP submitTransaction and evaluateTransaction calls and the
 Blockfrost POST /tx/submit, evaluations and pending GET /mempool/{hash}, each with its raw
@@ -254,11 +253,16 @@ def blockfrost_output(ref, entry):
             {"address": entry["address"], "value": {"coins": coins, "assets": assets}}]
 
 
-def paired_output(ref, entry):
-    """The pair of `blockfrost_output` with the value of `ogmios_output`, as Lucid Evolution
-    0.4.8 (@lucid-evolution/provider) writes it into `additionalUtxoSet`."""
-    txin, txout = blockfrost_output(ref, entry)
-    return [txin, {**txout, "value": ogmios_output(ref, entry)["value"]}]
+def paired_output(ref, entry, provider):
+    """A pair with policy maps in the provider's wire format."""
+    txid, index = ref.split("#")
+    value = dict(entry["value"])
+    coins = value.pop("lovelace")
+    if provider == "Mesh":
+        value["coins"] = coins
+    else:
+        value["ada"] = {"lovelace": coins}
+    return [{"txId": txid, "index": int(index)}, {"address": entry["address"], "value": value}]
 
 
 def listeners(port):
@@ -592,8 +596,7 @@ class Payments(clients_flow.Flow):
     # do not judge these answers, and --samples does not record them.
 
     def evaluate_paired(self, label, tx, pairs):
-        """(status, reply) of evaluate/utxos of `tx` with the [TxIn, TxOut] `pairs`, called as
-        Lucid Evolution 0.4.8 calls it: without a version, so version 5 answers."""
+        """Call without a version, as both providers do; the version 5 envelope answers."""
         body = json.dumps({"cbor": tx["cbor"], "additionalUtxoSet": pairs}).encode()
         status, reply = blockfrost("/utils/txs/evaluate/utxos", body, "application/json")
         self.results.setdefault("paired_values", {})[label] = [status, reply]
@@ -602,10 +605,12 @@ class Payments(clients_flow.Flow):
     def paired_units(self, label, tx, given):
         """With `given` as paired values, evaluate/utxos gives the CLI's execution units."""
         wanted = {"mint:0": (tx["units"][0]["memory"], tx["units"][0]["steps"])}
-        status, reply = self.evaluate_paired(
-            label, tx, [paired_output(*item) for item in given.items()])
-        self.check(f"{label}: evaluate/utxos with paired values gives the stock CLI's execution "
-                   "units", status == 200 and budgets(reply, 5) == wanted, [status, reply])
+        for provider in ("Lucid", "Mesh"):
+            name = f"{provider}: {label}"
+            status, reply = self.evaluate_paired(
+                name, tx, [paired_output(ref, entry, provider) for ref, entry in given.items()])
+            self.check(f"{name}: evaluate/utxos with paired values gives the stock CLI's execution "
+                       "units", status == 200 and budgets(reply, 5) == wanted, [status, reply])
 
     def paired_refusals(self, tx, ref, entry):
         """The policies of a paired value count, and a value in both notations is refused."""
@@ -615,14 +620,15 @@ class Payments(clients_flow.Flow):
         def ask(label, value):
             return self.evaluate_paired(label, tx, [[txin, {**txout, "value": value}]])
 
-        label = f"{tx['name']} with a paired value that adds a token to the chain's output"
-        status, reply = ask(label, {"ada": {"lovelace": lovelace}, self.policy: token})
-        self.check(f"{label}: evaluate/utxos refuses it as overlapping the chain",
-                   status == 200 and shaped(lambda: reply["result"] == {
-                       "EvaluationFailure": {"AdditionalUtxoOverlap": [txin]}}), [status, reply])
+        for provider, base in (("Lucid", {"ada": {"lovelace": lovelace}}), ("Mesh", {"coins": lovelace})):
+            label = f"{provider}: {tx['name']} with a paired value that adds a token to the chain's output"
+            status, reply = ask(label, {**base, self.policy: token})
+            self.check(f"{label}: evaluate/utxos refuses it as overlapping the chain",
+                       status == 200 and shaped(lambda: reply["result"] == {
+                           "EvaluationFailure": {"AdditionalUtxoOverlap": [txin]}}), [status, reply])
         for notations, value in (
                 ("coins and ada", {"coins": lovelace, "ada": {"lovelace": lovelace}}),
-                ("coins and a policy", {"coins": lovelace, self.policy: token}),
+                ("assets and a policy", {"coins": lovelace, "assets": {}, self.policy: token}),
                 ("ada and assets", {"ada": {"lovelace": lovelace},
                                     "assets": {f"{self.policy}.{TOKEN}": 1}})):
             label = f"{tx['name']} with a given value of {notations}"

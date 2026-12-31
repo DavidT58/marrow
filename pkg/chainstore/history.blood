@@ -92,6 +92,18 @@ pub struct History {
     priv recorder: Recorder
     // Set while the ledger may differ from the stored branch.
     priv unusable: bool
+    // The writes of the newest block, which the store offers without them until they are built.
+    priv rows: Option<Rows> = .None
+}
+
+// How far the writes of an offered block are ([[History.write_rows]]).
+priv enum Rows {
+    // The index records, built part by part from the ledger.
+    Build(ledgerindex.Builder)
+    // Built; the store stages them once the blocks before are durable.
+    Ready(Vec<store.Write>)
+    // Their old values are read for the undo record. True once all are.
+    Stage(store.Staging, bool)
 }
 
 /// Only `finish` can release a recovered history. Dropping a recovery
@@ -236,6 +248,7 @@ pub fn History.adopt(
     proofs: [forecast.Prepared] = [],
 ) -> Outcome needs { store.Native, headers.Native, plutus.Native, std.tasks.Tasks } fails { Error } {
     if h.unusable { fail .Unusable }
+    h.finish_rows(mut db, state)?
     if expected != h.head { fail .StaleTip }
     if db.tip() != h.head || db.height() != h.base + h.journals.len() {
         fail .Diverged { reason: "the store is not where the history left it" }
@@ -267,8 +280,11 @@ pub fn History.adopt(
     let applied: std.VecDeque<ledger.Change> = std.VecDeque.new()
     let writes: std.VecDeque<Vec<store.Write>> = std.VecDeque.new()
     let checking = std.perf.now_ns()
+    // At the tip, a block that crosses an epoch goes to the store before its index records, so
+    // that it reaches the peers first: [[History.write_rows]] builds them in the turns after.
+    let may_defer = db.in_background() && !forks && fork == h.head.point
     let refused = try {
-        judge(mut state, ours, candidate, proofs, mut applied, mut writes)?
+        judge(mut state, ours, candidate, proofs, mut applied, mut writes, may_defer)?
     } catch {
         e => {
             h.restore(db, mut state, mut applied, old_height)?
@@ -294,7 +310,8 @@ pub fn History.adopt(
         let .Some(records) = writes.pop_front() else { break }
         blocks.push(stored_block(candidate[i], change, move records))
     }
-    let head = try { db.commit_soon(h.head.point, fork, blocks)? } catch {
+    let later = may_defer && applied.back() is .Some(last) && last.epoch_changed()
+    let head = try { db.commit_soon(h.head.point, fork, blocks, later)? } catch {
         e => {
             // The write is not acknowledged. The history stays unusable: the store decides on
             // reopening which branch it holds.
@@ -311,9 +328,82 @@ pub fn History.adopt(
         keep(mut h, move change, raw.view_of())?
     }
     h.trim(head.number, db.immutable_height())
-    h.recorder.begin_paged(mut db, state)?
+    if later {
+        // The checkpoint can start with the next block: this one still waits for its index records.
+        h.rows = .Some(.Build(ledgerindex.Builder.new()))
+    } else {
+        h.recorder.begin_paged(mut db, state)?
+    }
     h.unusable = false
     .Adopted { rolled_back: old_height - target, applied: candidate.len() }
+}
+
+// The time of one call of [[History.write_rows]] before it returns after the part at hand, and the
+// rows that one step stages.
+priv const ROWS_TURN_NS: u64 = 5_000_000
+priv const ROWS_PER_STEP: u64 = 4_096
+
+/// Whether the newest block still waits for its writes: the ledger must stay as that block left it,
+/// so admit no transaction meanwhile.
+pub fn History.writes_pending(h: History) -> bool { h.rows.is_some() }
+
+/// The next parts of the writes of a block that [[History.adopt]] offered without them: its index
+/// records, their staging in the store, then its commit. Call it in each turn of the loop. True
+/// while it can do more at once.
+pub fn History.write_rows(mut h: History, mut db: store.Store, state: ledger.State) -> bool
+    needs { store.Native } fails { Error } {
+    if h.rows.is_none() { return false }
+    if h.unusable { fail .Unusable }
+    // A failure leaves a block without its records.
+    h.unusable = true
+    let started = std.perf.now_ns()
+    let more = true
+    while more && std.perf.now_ns().saturating_sub(started) < ROWS_TURN_NS { more = h.rows_step(mut db, state)? }
+    h.unusable = false
+    more
+}
+
+/// [[History.write_rows]] to its end: before another change of the ledger or of the store.
+pub fn History.finish_rows(mut h: History, mut db: store.Store, state: ledger.State)
+    needs { store.Native } fails { Error } {
+    while h.rows.is_some() {
+        try { db.settle_before_writes()? } catch { e => fail .Store { error: e } }
+        let _ = h.write_rows(mut db, state)?
+    }
+}
+
+// One part of the writes. True when the next one can follow at once: not after the last, nor
+// while the store waits for the blocks before.
+priv fn History.rows_step(mut h: History, mut db: store.Store, state: ledger.State) -> bool
+    needs { store.Native } fails { Error } {
+    let .Some(rows) = std.mem.replace(mut h.rows, .None) else { return false }
+    match move rows {
+        .Build(builder) => {
+            let .Some(last) = h.journals.back() else { fail .Unusable }
+            let done = builder.step(state, last.change) catch { e => fail .Index { error: e } }
+            h.rows = .Some(if done { .Ready(builder.finish()) } else { .Build(builder) })
+        },
+        .Ready(writes) => {
+            if !db.ready_for_writes() {
+                h.rows = .Some(.Ready(writes))
+                return false
+            }
+            let staged = try { db.stage_writes(move writes)? } catch { e => fail .Store { error: e } }
+            h.rows = .Some(.Stage(staged, false))
+        },
+        .Stage(staged, complete) => {
+            if !complete {
+                complete = try { staged.step(db, ROWS_PER_STEP)? } catch { e => fail .Store { error: e } }
+            }
+            if !complete || !db.ready_for_writes() {
+                h.rows = .Some(.Stage(staged, complete))
+                return !complete
+            }
+            try { db.write_staged(move staged)? } catch { e => fail .Store { error: e } }
+            return false
+        },
+    }
+    true
 }
 
 /// [[apply_candidate]] with the witness signatures of `candidate` verified ahead on other threads.
@@ -324,6 +414,7 @@ priv fn judge(
     proofs: [forecast.Prepared],
     mut applied: std.VecDeque<ledger.Change>,
     mut writes: std.VecDeque<Vec<store.Write>>,
+    may_defer: bool,
 ) -> Option<Outcome> needs { headers.Native, plutus.Native, std.tasks.Tasks } fails { Error } {
     let ahead = ledger.Ahead.new(state)
     defer ahead.release()
@@ -333,13 +424,14 @@ priv fn judge(
         defer verifying.join_ok()
         defer ahead.stop()
         let ready = ahead.ready()
-        apply_candidate(mut state, ours, candidate, proofs, mut applied, mut writes, mut ready)?
+        apply_candidate(mut state, ours, candidate, proofs, mut applied, mut writes, may_defer, mut ready)?
     }
 }
 
 /// Applies `candidate` to the forked ledger, keeping the journals in `applied` and the index
-/// records of each block in `writes`. `.None` when chain selection prefers the result to `ours`,
-/// otherwise why the store keeps its branch.
+/// records of each block in `writes`; with `may_defer`, none for a last block that crosses an
+/// epoch. `.None` when chain selection prefers the result to `ours`, otherwise why the store keeps
+/// its branch.
 priv fn apply_candidate(
     mut state: ledger.State,
     ours: Option<consensus.SelectView>,
@@ -347,6 +439,7 @@ priv fn apply_candidate(
     proofs: [forecast.Prepared],
     mut applied: std.VecDeque<ledger.Change>,
     mut writes: std.VecDeque<Vec<store.Write>>,
+    may_defer: bool,
     mut ready: ledger.Ready,
 ) -> Option<Outcome> needs { headers.Native, plutus.Native } fails { Error } {
     for i in 0..candidate.len() {
@@ -366,9 +459,12 @@ priv fn apply_candidate(
         // must restore this block too.
         applied.push_back(move next)
         if applied.back() is .Some(change) {
-            writes.push_back(try { ledgerindex.writes(state, change)? } catch {
-                e => return .Some(.Undecided { index: i, reason: e.describe() }),
-            })
+            let records = if may_defer && i + 1 == candidate.len() && change.epoch_changed() { [] } else {
+                try { ledgerindex.writes(state, change)? } catch {
+                    e => return .Some(.Undecided { index: i, reason: e.describe() }),
+                }
+            }
+            writes.push_back(move records)
         }
     }
     let theirs = state.selection()

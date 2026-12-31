@@ -30,12 +30,18 @@ pub fn Store.commit_in_background(mut s: Store) needs { Native } fails { Error }
 
 /// Like [[Store.commit]], but once [[Store.commit_in_background]] started the worker, an extension
 /// of the tip returns before it is durable: its blocks are offered. See [[Store.settle]].
-pub fn Store.commit_soon(mut s: Store, base: wire.Point, rollback_to: wire.Point, move blocks: Vec<Block>)
-    -> wire.Tip needs { Native } fails { Error } {
+///
+/// With `later`, which needs such an extension, the writes of the last block come after it: the
+/// chain shows the block at once, and [[Store.write_staged]] starts its commit. Until then the
+/// store takes no other change.
+pub fn Store.commit_soon(mut s: Store, base: wire.Point, rollback_to: wire.Point, move blocks: Vec<Block>,
+    later: bool = false) -> wire.Tip needs { Native } fails { Error } {
     if s.worker.is_none() || rollback_to != base || blocks.is_empty() {
+        if later { fail .Foreign { reason: "only an extension in the background can wait for its writes" } }
         return s.commit(base, rollback_to, blocks)?
     }
     if s.unusable { fail .Unusable }
+    if s.unwritten { fail .Foreign { reason: "a block waits for its writes" } }
     let tip = s.tip()
     if base != tip.point { fail .StaleTip }
     let height = s.height()
@@ -44,7 +50,8 @@ pub fn Store.commit_soon(mut s: Store, base: wire.Point, rollback_to: wire.Point
         tip = block_tip(blocks[i])
     }
     for block in move blocks { s.queued.push(move block) }
-    s.pump()?
+    s.unwritten = later
+    s.advance()?
     tip
 }
 
@@ -63,24 +70,90 @@ pub fn Store.append_history_soon(mut s: Store, base: wire.Point, move block: Blo
     s.start(worker, parent_immutable)?
 }
 
-/// Takes over a commit that ended and starts one for the blocks that wait. Call it in each turn of
-/// the loop. A failed commit makes the store unusable.
+/// Takes over a commit that ended and starts one for the blocks that wait. Call it once in each
+/// turn of the loop. A failed commit makes the store unusable.
+///
+/// When a reader waits for the commit that ended ([[Store.free_to_read]]), no commit starts before
+/// the next call: the reader takes its state first, and a commit waits one turn at most.
 pub fn Store.pump(mut s: Store) needs { Native } fails { Error } {
+    s.held = false
+    s.advance()?
+}
+
+// [[Store.pump]] without the end of a turn.
+priv fn Store.advance(mut s: Store) needs { Native } fails { Error } {
     let .Some(worker) = s.worker else { return }
     if s.flight.is_some() {
         if Native.worker_busy(worker) != 0 { return }
+        let commit = s.commit_flies()
         s.land(worker)?
+        if commit && s.waits {
+            s.waits = false
+            s.held = true
+        }
     }
-    if !s.queued.is_empty() { s.start(worker)? }
+    if !s.held && s.startable() { s.start(worker)? }
+}
+
+// Whether the queued blocks make a commit now: a block that waits for its writes does not.
+priv fn Store.startable(s: Store) -> bool { s.queued.len() > if s.unwritten { 1 } else { 0 } }
+
+// Whether a commit of blocks runs on the worker.
+fn Store.commit_flies(s: Store) -> bool { s.flight is .Some(flight) && flight.change.is_some() }
+
+/// Whether the state at the tip must wait: a commit runs on the worker, so that the database can
+/// hold its blocks already, or the newest block waits for its writes.
+pub fn Store.commit_runs(s: Store) -> bool { s.unwritten || s.commit_flies() }
+
+/// Whether a state can be read without a wait ([[Store.commit_runs]]). While one does, ask again
+/// in a later turn of the loop; [[Store.pump]] then holds its end for the caller.
+pub fn Store.free_to_read(mut s: Store) -> bool {
+    if !s.commit_runs() { return true }
+    s.waits = true
+    false
+}
+
+/// Whether the newest block waits for its writes ([[Store.commit_soon]] with `later`).
+pub fn Store.awaits_writes(s: Store) -> bool { s.unwritten }
+
+/// Whether the blocks before the waiting one are durable and the worker is idle:
+/// [[Store.stage_writes]] can start, and [[Store.write_staged]] can commit.
+pub fn Store.ready_for_writes(s: Store) -> bool { s.unwritten && s.flight.is_none() && s.queued.len() == 1 }
+
+/// Waits until the blocks before the waiting one are durable.
+pub fn Store.settle_before_writes(mut s: Store) needs { Native } fails { Error } {
+    let .Some(worker) = s.worker else { return }
+    while s.unwritten && !s.ready_for_writes() { s.commit_step(worker)? }
+}
+
+// Takes over the running job, or starts the next commit.
+priv fn Store.commit_step(mut s: Store, worker: WorkerRef) needs { Native } fails { Error } {
+    if s.unusable { fail .Unusable }
+    if s.flight.is_some() {
+        s.land(worker)?
+    } else if s.startable() {
+        s.start(worker)?
+    } else {
+        fail .Foreign { reason: "a block waits for its writes" }
+    }
+}
+
+// Waits until every offered block is durable, for a read. A record of a checkpoint that the worker
+// writes does not delay it.
+fn Store.settle_blocks(mut s: Store) needs { Native } fails { Error } {
+    let .Some(worker) = s.worker else { return }
+    while !s.settled() { s.commit_step(worker)? }
+}
+
+// Waits for the running job: the database then holds no block above the durable ones.
+fn Store.settle_flight(mut s: Store) needs { Native } fails { Error } {
+    if s.worker is .Some(worker) && s.flight.is_some() { s.land(worker)? }
 }
 
 /// Waits until every offered block is durable and the worker is idle.
 pub fn Store.settle(mut s: Store) needs { Native } fails { Error } {
     let .Some(worker) = s.worker else { return }
-    while s.flight.is_some() || !s.settled() {
-        if s.unusable { fail .Unusable }
-        if s.flight.is_some() { s.land(worker)? } else { s.start(worker)? }
-    }
+    while s.flight.is_some() || !s.settled() { s.commit_step(worker)? }
 }
 
 /// Whether the worker still writes a record of a checkpoint: [[CheckpointWrite.advance]] waits for it.
@@ -92,9 +165,10 @@ pub fn Store.checkpoint_busy(s: Store) -> bool needs { Native } {
 /// Whether every block that the store shows is durable.
 pub fn Store.settled(s: Store) -> bool { s.flying.is_empty() && s.queued.is_empty() }
 
-/// Whether enough blocks wait for the running commit: give no more until it ends.
+/// Whether the store takes no more blocks for now: enough of them wait for the running commit, or
+/// one waits for its writes.
 pub fn Store.full(s: Store) -> bool {
-    if s.queued.len() >= QUEUE_BLOCKS { return true }
+    if s.unwritten || s.queued.len() >= QUEUE_BLOCKS { return true }
     let bytes: u64 = 0
     for i in 0..s.queued.len() { bytes += s.queued[i].bytes.len() }
     bytes >= QUEUE_BYTES
@@ -169,12 +243,18 @@ fn Store.land(mut s: Store, worker: WorkerRef) needs { Native } fails { Error } 
     }
 }
 
-/// Prepares the waiting blocks as one commit and gives it to the worker.
+/// Prepares the waiting blocks as one commit and gives it to the worker. A block that waits for its
+/// writes stays queued.
 fn Store.start(mut s: Store, worker: WorkerRef, parent_immutable: u64 = 0, move head: Head = Head {})
     needs { Native } fails { Error } {
     if s.unusable { fail .Unusable }
     let started = std.perf.now_ns()
-    s.flying = std.mem.replace(mut s.queued, [])
+    let waiting: Vec<Block> = []
+    if s.unwritten {
+        let .Some(last) = s.queued.try_pop() else { fail .Unusable }
+        waiting.push(move last)
+    }
+    s.flying = std.mem.replace(mut s.queued, move waiting)
     let batch = Native.batch_create()
     errdefer Native.batch_destroy(batch)
     let files = s.files()

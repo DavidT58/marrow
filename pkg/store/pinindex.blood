@@ -65,6 +65,8 @@ priv struct Request {
     height: u64
     /// The block at `height`: the pin fails once it left the chain.
     point: wire.Point
+    /// The pin of the tip: `height` is the lowest that it may take.
+    newest: bool
     /// Why the pin cannot be built.
     failed: Option<Error>
 }
@@ -399,22 +401,40 @@ pub fn Store.pin_floor(s: Store) -> u64 {
 /// [[Store.pin_floor]]: [[Store.poll_pin]] gives it once [[Store.work_pins]] built what it needs.
 /// A full store fails `SnapshotLimit` before any history is read.
 pub fn Store.request_pin(mut s: Store, height: u64) -> PinRequest needs { Native } fails { Error } {
+    s.add_request(height, false)?
+}
+
+/// Asks for a pin of the tip: [[Store.poll_pin]] gives the pin of the durable tip once the blocks
+/// that are offered now are durable. It reads no history.
+pub fn Store.request_tip_pin(mut s: Store) -> PinRequest needs { Native } fails { Error } {
+    s.add_request(s.height(), true)?
+}
+
+/// Pins the durable tip at once: it reads no history, so commits cannot fail it. It waits only for
+/// a commit that runs, see [[Store.free_to_read]].
+pub fn Store.pin_tip(mut s: Store) -> Pin needs { Native } fails { Error } {
+    if s.commit_flies() { s.settle_flight()? }
+    s.register_pin(s.height)?
+}
+
+priv fn Store.add_request(mut s: Store, height: u64, newest: bool) -> PinRequest needs { Native } fails { Error } {
     if height < s.pin_floor() { fail .BeyondRollback }
     if height > s.height() { fail .UnknownPoint }
     let _ = reserve(mut s)?
     let .Some(point) = s.point_at(height)? else { fail .UnknownPoint }
     // A build below the index reads a snapshot of now: later commits drop records.
-    if height < (s.index.low() ?? s.height) && s.index.reading.is_none() { s.hold_records() }
+    if !newest && height < (s.index.low() ?? s.height) && s.index.reading.is_none() { s.hold_records() }
     s.index.issued += 1
     let id = s.index.issued
-    s.index.requests.push(Request { id, height, point, failed: .None })
+    s.index.requests.push(Request { id, height, point, newest, failed: .None })
     s.index.used_ns = std.perf.now_ns()
     PinRequest { id }
 }
 
-/// The pin of `request`, or `.None` while it waits for [[Store.work_pins]]. It fails `UnknownPoint`
-/// once the block at its height left the chain, and `SnapshotLimit` when the pin cannot be held.
-/// A pin or a failure ends the request.
+/// The pin of `request`, or `.None` while it waits for [[Store.work_pins]], for its blocks to be
+/// durable, or for the end of the running commit: it never waits for the disk. It fails
+/// `UnknownPoint` once the block at its height left the chain, and `SnapshotLimit` when the pin
+/// cannot be held. A pin or a failure ends the request.
 pub fn Store.poll_pin(mut s: Store, request: PinRequest) -> Option<Pin> needs { Native } fails { Error } {
     let .Some(i) = s.index.requests.find_index({ r => r.id == request.id }) else { fail .SnapshotGone }
     let height = s.index.requests[i].height
@@ -423,23 +443,31 @@ pub fn Store.poll_pin(mut s: Store, request: PinRequest) -> Option<Pin> needs { 
         fail reason
     }
     if s.point_at(height)? != .Some(s.index.requests[i].point) {
-        s.forget_request(i)
-        fail .UnknownPoint
+        if !s.index.requests[i].newest {
+            s.forget_request(i)
+            fail .UnknownPoint
+        }
+        // A rollback replaced the tip that was asked for: the new one does as well.
+        let now = s.height()
+        let .Some(point) = s.point_at(now)? else { fail .UnknownPoint }
+        s.index.requests[i].height = now
+        s.index.requests[i].point = point
     }
     // A block that is offered waits for its commit.
-    if height > s.height { return .None }
+    if s.index.requests[i].height > s.height { return .None }
+    let newest = s.index.requests[i].newest
     s.reconcile()?
-    if !s.covers(height) { return .None }
+    let target = if newest { s.height } else { height }
+    if !s.covers(target) && !s.lags(target) { return .None }
     // A commit that runs may have written its blocks already, and the base state of the pin would
-    // hold them: wait for it, as [[Store.snapshot]] does, and take their records.
-    if s.flight is .Some(flight) && flight.change.is_some() {
-        s.settle()?
-        s.reconcile()?
-        while !s.covers(height) && s.step()? {}
-        if !s.covers(height) { return .None }
+    // hold them: its end is held for this pin.
+    if !s.free_to_read() { return .None }
+    if !s.covers(target) {
+        s.catch_up()?
+        if !s.covers(target) { return .None }
     }
     s.forget_request(i)
-    .Some(s.register_pin(height)?)
+    .Some(s.register_pin(target)?)
 }
 
 /// Ends a request that no one waits for any more, with the work that only it needs.
@@ -463,6 +491,24 @@ pub fn Store.work_pins(mut s: Store, budget_ns: u64) -> bool needs { Native } fa
 // Whether the current runs hold every block above `height`.
 priv fn Store.covers(s: Store, height: u64) -> bool {
     height == s.height || s.index.top() == .Some(s.height) && (s.index.low() ?? 0) <= height
+}
+
+// Whether the current runs hold every block above `height` but those of the last commits.
+priv fn Store.lags(s: Store, height: u64) -> bool {
+    s.index.top() is .Some(top) && top >= s.pin_floor() && (s.index.low() ?? 0) <= height
+}
+
+// Takes the records of the blocks that the last commits added, at once: reading them costs less
+// than preparing those commits did. A build downwards goes on first.
+priv fn Store.catch_up(mut s: Store) needs { Native } fails { Error } {
+    if s.index.build is .Some(build) && !build.up { return }
+    loop {
+        if s.index.build.is_none() {
+            if !s.wants_newer() { return }
+            s.build_up()
+        }
+        while s.index.build.is_some() { s.build_step()? }
+    }
 }
 
 // One step of the work; false when none is left.
@@ -490,7 +536,7 @@ priv fn Store.step(mut s: Store) -> bool needs { Native } fails { Error } {
 
 /// Whether a waiting pin needs a block below height `edge`.
 priv fn Store.wants_below(s: Store, edge: u64) -> bool {
-    s.index.requests.find_index({ r => r.failed is .None && r.height < edge }) is .Some(_)
+    s.index.requests.find_index({ r => !r.newest && r.failed is .None && r.height < edge }) is .Some(_)
 }
 
 /// Whether a waiting pin needs the blocks above the current runs.
@@ -554,7 +600,7 @@ priv fn Store.reconcile(mut s: Store) needs { Native } fails { Error } {
     let snapshot = if s.index.reading is .Some(reading) { reading.height } else { 0 }
     if std.num.max(s.index.top() ?? 0, snapshot) < floor {
         for r in mut s.index.requests {
-            if r.height < floor && r.failed is .None { r.failed = .Some(.BeyondRollback) }
+            if !r.newest && r.height < floor && r.failed is .None { r.failed = .Some(.BeyondRollback) }
         }
     }
     // A run below the floor cannot grow to the tip.
@@ -666,7 +712,7 @@ priv fn Store.build_step(mut s: Store) needs { Native } fails { Error } {
         // The index cannot hold the blocks that these pins need.
         let edge = if build.up { s.height } else { build.edge }
         for r in mut s.index.requests {
-            if r.height < edge && r.failed is .None { r.failed = .Some(.SnapshotLimit) }
+            if !r.newest && r.height < edge && r.failed is .None { r.failed = .Some(.SnapshotLimit) }
         }
         s.index.held -= build.slots.len() * SLOT_BYTES
         s.index.sweep(s.views)
@@ -683,7 +729,7 @@ priv fn Store.read_enough(s: Store, build: Build) -> bool {
     if build.next == build.edge { return false }
     let wanted: u64 = 0
     for r in s.index.requests {
-        if r.failed is .None && r.height < build.edge { wanted = std.num.max(wanted, r.height) }
+        if !r.newest && r.failed is .None && r.height < build.edge { wanted = std.num.max(wanted, r.height) }
     }
     build.next <= wanted
 }
@@ -760,7 +806,7 @@ priv fn Store.has_room(mut s: Store, bytes: u64, extra: [u32]) -> bool needs { N
 priv fn Store.drop_unwanted(mut s: Store, extra: [u32]) {
     let floor = s.height
     for r in s.index.requests {
-        if r.failed is .None { floor = std.num.min(floor, r.height) }
+        if !r.newest && r.failed is .None { floor = std.num.min(floor, r.height) }
     }
     s.index.parts.retain({ part => std.num.min(s.index.runs[part.run].high, part.cap) > floor })
     s.index.merge = .None

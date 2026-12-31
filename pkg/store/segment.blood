@@ -1,0 +1,191 @@
+namespace store
+
+// Block bytes and the undo records of ledger states go to segment files beside the RocksDB files,
+// each written once. A record of the chain or of the undo window names its place and a CRC-32C.
+// A file is appended to and synced before the write batch that names its records, so a durable
+// record always finds its bytes. Bytes that no record names, as those of a commit that stopped,
+// are overwritten by later ones. Block segments are never removed; an undo segment goes once no
+// record above the immutable height lies in it.
+
+/// The sizes at which a new segment file starts. A larger record gets a file of its own.
+@derive(Copy)
+pub struct Segments {
+    pub blocks: u64 = 268_435_456
+    pub undo: u64 = 67_108_864
+}
+
+priv const FILE_BLOCKS: u8 = 0
+priv const FILE_UNDO: u8 = 1
+
+priv const ENOENT: i64 = 2
+priv const ENODATA: i64 = 61
+
+priv const OPEN_READ: u8 = 0
+priv const OPEN_WRITE: u8 = 1
+priv const OPEN_EMPTY: u8 = 2
+
+/// Where a record lies in the segment files of one kind.
+@derive(Copy)
+priv struct Place {
+    segment: u32
+    offset: u32
+    len: u32
+}
+
+/// The end of the records of one kind, where the next one goes.
+@derive(Copy)
+priv struct Tail {
+    segment: u32 = 0
+    offset: u32 = 0
+}
+
+/// The result of a file call, which is negative when it failed.
+priv fn file_result(code: i64, op: str) -> i64 needs { Native } fails { Error } {
+    if code < 0 {
+        let buffer = std.bytes.Bytes.zeroed(128)
+        let len = Native.errno_text((0 - code).to_i32(), mut buffer.slice_mut(0, 128))
+        fail .Io { op: op.clone(), message: std.text.from_utf8_lossy(buffer.view_range(0, len)) }
+    }
+    code
+}
+
+/// The database directory, in which the segment files are.
+priv fn open_dir(path: str) -> i32 needs { Native } fails { Error } {
+    let code = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch {
+            std.Malformed => fail .Io { op: "open", message: "path contains a NUL byte" }
+        }
+        Native.dir_open(c_path)
+    }
+    file_result(code, "open directory")?.to_i32()
+}
+
+/// Makes the name of the database folder durable: RocksDB syncs only inside a folder that it makes.
+priv fn sync_parent(path: str) needs { Native } fails { Error } {
+    let parent = std.path.parent(path) ?? ""
+    let dir = open_dir(if parent == "" { "." } else { parent })?
+    defer Native.file_close(dir)
+    let _ = file_result(Native.dir_sync(dir), "sync directory")?
+}
+
+/// The appends of one change to the files of one kind. [[Appender.sync]] makes them durable.
+priv struct Appender {
+    kind: u8
+    limit: u64
+    tail: Tail
+    // The file of the tail segment, or -1 while none is open.
+    fd: i32 = -1
+    // A new file needs its name made durable.
+    created: bool = false
+    // A file call failed, so the disk is in an unknown state.
+    failed: bool = false
+}
+
+/// Writes `bytes` at the tail and returns their place.
+fn Appender.append(mut a: Appender, dir: i32, bytes: [u8]) -> Place needs { Native } fails { Error } {
+    if bytes.len() > std.u32.MAX.to_u64() { fail .Io { op: "append", message: "a record of ${bytes.len()} bytes" } }
+    let len = bytes.len().to_u32()
+    if a.tail.offset > 0 && a.tail.offset.to_u64() + bytes.len() > a.limit {
+        if a.fd >= 0 {
+            a.check(Native.file_sync(a.fd), "sync segment")?
+            a.close()
+        }
+        a.tail = Tail { segment: a.tail.segment + 1 }
+    }
+    if a.fd < 0 {
+        // A segment starts empty: a commit that stopped can have left the file.
+        let mode = if a.tail.offset == 0 { OPEN_EMPTY } else { OPEN_WRITE }
+        a.fd = a.check(Native.file_open(dir, a.kind, a.tail.segment, mode), "open segment")?.to_i32()
+        a.created = a.created || mode == OPEN_EMPTY
+    }
+    let _ = a.check(Native.file_write(a.fd, a.tail.offset.to_u64(), bytes), "write segment")?
+    let place = Place { segment: a.tail.segment, offset: a.tail.offset, len }
+    a.tail = Tail { segment: a.tail.segment, offset: a.tail.offset + len }
+    place
+}
+
+priv fn Appender.check(mut a: Appender, code: i64, op: str) -> i64 needs { Native } fails { Error } {
+    if code < 0 { a.failed = true }
+    file_result(code, op)?
+}
+
+/// Makes every append durable, with the names of new files.
+fn Appender.sync(mut a: Appender, dir: i32) needs { Native } fails { Error } {
+    if a.fd >= 0 {
+        let _ = file_result(Native.file_sync(a.fd), "sync segment")?
+    }
+    if a.created {
+        let _ = file_result(Native.dir_sync(dir), "sync directory")?
+        a.created = false
+    }
+}
+
+fn Appender.close(mut a: Appender) needs { Native } {
+    if a.fd >= 0 { Native.file_close(a.fd) }
+    a.fd = -1
+}
+
+/// The appends of one change.
+priv struct Files {
+    blocks: Appender
+    undo: Appender
+}
+
+fn Files.sync(mut f: Files, dir: i32) needs { Native } fails { Error } {
+    f.blocks.sync(dir)?
+    f.undo.sync(dir)?
+}
+
+fn Files.close(mut f: Files) needs { Native } {
+    f.blocks.close()
+    f.undo.close()
+}
+
+/// Reads records of one kind. It keeps the last file open; close it after use.
+priv struct Records {
+    kind: u8
+    segment: u32 = 0
+    fd: i32 = -1
+}
+
+/// Opens a file that a record names. A missing one is corruption; another failure, such as too few
+/// file descriptors, is not.
+priv fn open_named(dir: i32, kind: u8, number: u32, label: str) -> i32 needs { Native } fails { Error } {
+    let code = Native.file_open(dir, kind, number, OPEN_READ)
+    if code == 0 - ENOENT { fail corrupt("$label $number is missing") }
+    file_result(code, "open $label $number")?.to_i32()
+}
+
+/// Fills `out` from `offset` of an open file that a record names.
+priv fn read_named(fd: i32, offset: u64, mut out: [u8], label: str) needs { Native } fails { Error } {
+    let code = Native.file_read(fd, offset, mut out)
+    if code == 0 - ENODATA { fail corrupt("$label is cut short") }
+    let _ = file_result(code, "read $label")?
+}
+
+/// Fills `out` with the bytes at `offset` of segment `segment`.
+fn Records.read(mut r: Records, dir: i32, segment: u32, offset: u32, mut out: [u8]) needs { Native } fails { Error } {
+    if r.fd < 0 || r.segment != segment {
+        r.close()
+        r.fd = open_named(dir, r.kind, segment, segment_label(r.kind))?
+        r.segment = segment
+    }
+    read_named(r.fd, offset.to_u64(), mut out, segment_label(r.kind))?
+}
+
+priv fn segment_label(kind: u8) -> str { if kind == FILE_BLOCKS { "block segment" } else { "undo segment" } }
+
+fn Records.close(mut r: Records) needs { Native } {
+    if r.fd >= 0 { Native.file_close(r.fd) }
+    r.fd = -1
+}
+
+/// Removes the undo segments below `end`, from the highest down to the first one that is gone.
+priv fn drop_undo_segments(dir: i32, end: u32) needs { Native } {
+    let n = end
+    while n > 0 {
+        n -= 1
+        // A file that stays is removed by a later call: it holds nothing that is read.
+        if Native.file_unlink(dir, FILE_UNDO, n) != 0 { break }
+    }
+}

@@ -1,23 +1,28 @@
 namespace store
 
-// Schema 1. One RocksDB column family; the first key byte names the record kind.
+// Schema 2. One RocksDB column family; the first key byte names the record kind.
 // Integers are big-endian, so keys of one kind sort by height.
 //   mschema          u32 schema version
 //   midentity        the encoded Identity, compared byte for byte
 //   mhead            u64 height, u64 immutable height
-//   c<u64 height>    chain entry: u64 slot, u64 block number, [32] hash
-//   b<u64 height>    exact block bytes
+//   mclean           empty; present after a clean stop until the next open or commit
+//   mtail            u32 segment, u32 offset of the next block bytes, then of the next undo record
+//   c<u64 height>    chain entry: u64 slot, u64 block number, [32] hash, and the place of the block
+//                    bytes: u32 segment, u32 offset, u32 length, u32 CRC-32C
 //   h<[32] hash>     u64 height
-//   u<u64 height>    undo record for heights above the immutable height
+//   u<u64 height>    for heights above the immutable height, the place of the undo record: u32
+//                    segment, u32 offset, u32 stored length, u32 length, u32 CRC-32C. It is stored
+//                    as raw deflate when the stored length is smaller. A derived store keeps the
+//                    record here.
 //   s<state key>     ledger state value
 //   k<u8 slot>       header of a restart checkpoint (resume.blood)
 //   k<u8 slot><u32 index>  its chunks
+// Files beside the RocksDB files (segment.blood): blocks-<number>.seg and undo-<number>.seg.
 
-pub const SCHEMA_VERSION: u32 = 1
+pub const SCHEMA_VERSION: u32 = 2
 
 priv const KIND_META: u8 = 'm'
 priv const KIND_CHAIN: u8 = 'c'
-priv const KIND_BLOCK: u8 = 'b'
 priv const KIND_HASH: u8 = 'h'
 priv const KIND_UNDO: u8 = 'u'
 priv const KIND_STATE: u8 = 's'
@@ -26,14 +31,21 @@ priv const KIND_CHECKPOINT: u8 = 'k'
 priv const KEY_SCHEMA: str = "mschema"
 priv const KEY_IDENTITY: str = "midentity"
 priv const KEY_HEAD: str = "mhead"
+priv const KEY_CLEAN: str = "mclean"
+priv const KEY_TAIL: str = "mtail"
 
 priv const IDENTITY_TAG: str = "marrow.identity.1"
+
+priv const CHAIN_BYTES: u64 = 64
 
 @derive(Copy)
 priv struct ChainEntry {
     slot: u64
     number: u64
     hash: [u8; 32]
+    // The block bytes and their CRC-32C.
+    place: Place
+    crc: u32
 }
 
 /// A stored key in a map. It orders as its bytes do: the first eight bytes, kept apart, decide
@@ -141,22 +153,79 @@ priv fn describe_identity(bytes: [u8]) -> str {
 }
 
 priv fn chain_value(entry: ChainEntry) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(48)
+    let out = std.bytes.Bytes.with_capacity(CHAIN_BYTES)
     out.push_u64_be(entry.slot)
     out.push_u64_be(entry.number)
     out.push_bytes(entry.hash)
+    push_place(mut out, entry.place)
+    out.push_u32_be(entry.crc)
     out.into_vec()
 }
 
 priv fn decode_chain(bytes: [u8]) -> ChainEntry fails { Error } {
-    let r = std.bytes.Reader.new(bytes)
-    let .Some(slot) = r.u64_be() else { fail corrupt("chain entry is truncated") }
-    let .Some(number) = r.u64_be() else { fail corrupt("chain entry is truncated") }
-    let .Some(raw) = r.take(32) else { fail corrupt("chain entry is truncated") }
-    if !r.is_empty() { fail corrupt("chain entry has extra bytes") }
+    if bytes.len() != CHAIN_BYTES { fail corrupt("chain entry has the wrong size") }
     let hash: [u8; 32] = [0; 32]
-    for i in 0..32u64 { hash[i] = raw[i] }
-    ChainEntry { slot, number, hash }
+    for i in 0..32u64 { hash[i] = bytes[16 + i] }
+    ChainEntry {
+        slot: std.bytes.load_u64_be(bytes, 0),
+        number: std.bytes.load_u64_be(bytes, 8),
+        hash,
+        place: place_at(bytes, 48),
+        crc: std.bytes.load_u32_be(bytes, 60),
+    }
+}
+
+priv fn push_place(mut out: std.bytes.Bytes, place: Place) {
+    out.push_u32_be(place.segment)
+    out.push_u32_be(place.offset)
+    out.push_u32_be(place.len)
+}
+
+priv fn place_at(bytes: [u8], at: u64) -> Place {
+    Place {
+        segment: std.bytes.load_u32_be(bytes, at),
+        offset: std.bytes.load_u32_be(bytes, at + 4),
+        len: std.bytes.load_u32_be(bytes, at + 8),
+    }
+}
+
+/// An undo record in a segment: its stored bytes, and the record that they hold.
+@derive(Copy)
+priv struct UndoPlace {
+    place: Place
+    len: u32
+    crc: u32
+}
+
+priv const UNDO_PLACE_BYTES: u64 = 20
+
+priv fn undo_value(undo: UndoPlace) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(UNDO_PLACE_BYTES)
+    push_place(mut out, undo.place)
+    out.push_u32_be(undo.len)
+    out.push_u32_be(undo.crc)
+    out.into_vec()
+}
+
+priv fn decode_undo_place(bytes: [u8]) -> UndoPlace fails { Error } {
+    if bytes.len() != UNDO_PLACE_BYTES { fail corrupt("undo place has the wrong size") }
+    UndoPlace { place: place_at(bytes, 0), len: std.bytes.load_u32_be(bytes, 12), crc: std.bytes.load_u32_be(bytes, 16) }
+}
+
+priv fn tail_value(blocks: Tail, undo: Tail) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    for tail in [blocks, undo] {
+        out.push_u32_be(tail.segment)
+        out.push_u32_be(tail.offset)
+    }
+    out.into_vec()
+}
+
+priv fn decode_tail(bytes: [u8]) -> (Tail, Tail) fails { Error } {
+    if bytes.len() != 16 { fail corrupt("tail record has the wrong size") }
+    let blocks = Tail { segment: std.bytes.load_u32_be(bytes, 0), offset: std.bytes.load_u32_be(bytes, 4) }
+    let undo = Tail { segment: std.bytes.load_u32_be(bytes, 8), offset: std.bytes.load_u32_be(bytes, 12) }
+    (blocks, undo)
 }
 
 priv fn decode_head(bytes: [u8]) -> (u64, u64) fails { Error } {

@@ -4,8 +4,23 @@ namespace chainstore
 // at a volatile tip, but is never *read* until its block is immutable. The
 // ordinary ledger replay reconstructs the complete rollback window above it.
 // A process can stop between writes without exposing an incomplete record.
+//
+// A record holds the block prefix and then the ledger record, in one of two forms:
+//   whole  [32] digest of the rest, prefix, ledger
+//   paged  [32] zero, prefix, ledger, [32] chain of the digests of the DIGEST_BYTES
+//          blocks of prefix and ledger
+// The relay writes the paged one in parts, so that no turn holds its loop; an
+// import and the replay of a restart write the whole one.
 priv const INTERVAL: u64 = 32_768
 priv const CHECK_BYTES: u64 = 8_388_608
+priv const DIGEST_BYTES: u64 = 2_097_152
+// One turn of a paged capture reads this many outputs.
+priv const PAGE_OUTPUTS: u64 = 4_096
+// The relay's schedule starts a checkpoint no sooner than this after the last one, and no sooner
+// than COST_SHARE times the time that one took, so that a sync spends at most 3% on them. A
+// restart reapplies what a sync validated in half of the spacing on average, about 60 s.
+priv const SPACING_NS: u64 = 120_000_000_000
+priv const COST_SHARE: u64 = 33
 
 /// The digest before each change lets a switch discard exactly the replaced suffix.
 priv struct Journal {
@@ -42,16 +57,38 @@ pub struct Recorder {
     priv interval: u64
     priv next: u64
     priv writing: Option<store.CheckpointWrite> = .None
+    priv paged: Option<Paged> = .None
+    // The relay's schedule: k, the height of the last checkpoint, and when the last one of this
+    // run started (0 for none) and what it cost.
+    priv k: u64
+    priv last: u64 = 0
+    priv started_ns: u64 = 0
+    priv cost_ns: u64 = 0
     // The largest record that a capture builds: what the store keeps.
     priv limit: u64 = store.MAX_CHECKPOINT_BYTES
 }
 
+// The outputs that a paged record still needs, read from the index at `view`.
+priv struct Paged {
+    view: store.Snapshot
+    // The index key after the last output read.
+    from: Vec<u8> = []
+    left: u64
+    chain: [u8; 32] = [0; 32]
+    // The bytes of the current digest block.
+    block: Vec<u8> = []
+}
+
+@derive(Copy)
+priv enum Progress { More, Closed, Gone }
+
 /// Short rollback windows can mature a checkpoint long before the usual
 /// 32,768-block interval. Use at most 40 windows as the base spacing, with
 /// a 2,048-block floor to limit write amplification on very short windows.
+/// The relay's own schedule is [[Recorder.begin_paged]].
 pub fn Recorder.new(k: u64) -> Recorder {
     let interval = std.num.max(2_048u64, std.num.min(INTERVAL, k.saturating_mul(40)))
-    Recorder { interval, next: interval }
+    Recorder { interval, next: interval, k }
 }
 
 pub fn Recorder.observe(mut s: Recorder, tip: wire.Tip, raw: [u8]) needs { headers.Native } fails { Error } {
@@ -113,17 +150,124 @@ fn Recorder.stage(mut s: Recorder, db: store.Store, state: ledger.State)
     for i in 0..32u64 { data[i] = check[i] }
     let pending = db.begin_checkpoint(state.height, state.point(), move data) catch { error => fail Error.Store { error } }
     s.writing = .Some(move pending)
+    s.last = state.height
 }
 
-/// Write one chunk. Returns true when the writer has more work.
-pub fn Recorder.write_part(mut s: Recorder, mut db: store.Store) -> bool needs { store.Native } fails { Error } {
+/// The relay's schedule, after each adoption: a checkpoint each k blocks at most, but spaced by
+/// SPACING_NS and COST_SHARE; the first one of a run is due as soon as k blocks follow the last
+/// checkpoint. The head of the record is built now, at a committed point without pending
+/// transactions. The outputs come from the index at a view of this tip, in pages over later turns
+/// ([[Recorder.write_part]]), so that blocks go on meanwhile.
+fn Recorder.begin_paged(mut s: Recorder, mut db: store.Store, state: ledger.State)
+    needs { headers.Native, store.Native } fails { Error } {
+    if s.writing.is_some() || state.height < s.last.saturating_add(s.k) { return }
+    let now: u64 = std.perf.now_ns()
+    let spacing = std.num.max(SPACING_NS, s.cost_ns.saturating_mul(COST_SHARE))
+    if s.started_ns != 0 && now.saturating_sub(s.started_ns) < spacing { return }
+    if state.height != db.height() || state.point() != db.tip() { fail .StaleTip }
+    if !(db.checkpoint_due() catch { error => fail Error.Store { error } }) { return }
+    let w = checkpoint.Writer.bounded(s.limit, 65_536)
+    w.fixed([0; 32])
+    w.fixed(s.prefix)
+    state.save_resume_head(mut w) catch { error => fail Error.Ledger { error } }
+    let .Some(head) = w.complete() else { return }
+    // With every view in use, a later block tries again.
+    let view = try { db.snapshot()? } catch {
+        store.Error.SnapshotLimit => return,
+        e => fail Error.Store { error: e },
+    }
+    db.keep(view)
+    let pending = db.open_checkpoint(state.height, state.point()) catch { error => fail Error.Store { error } }
+    pending.append(head.view_of()) catch { error => fail Error.Store { error } }
+    let paged = Paged { view, left: state.coins.len() }
+    paged.hash(head.view_of()[32..])?
+    s.writing = .Some(move pending)
+    s.paged = .Some(move paged)
+    s.last = state.height
+    s.started_ns = now
+    s.cost_ns = std.perf.now_ns() - now
+}
+
+priv fn chain_digest(chain: [u8; 32], block: [u8]) -> [u8; 32] needs { headers.Native } fails { Error } {
+    let row: [u8; 64] = [0; 64]
+    let inner = digest(block)?
+    for i in 0..32u64 {
+        row[i] = chain[i]
+        row[32 + i] = inner[i]
+    }
+    digest(row)?
+}
+
+priv fn Paged.hash(mut p: Paged, bytes: [u8]) needs { headers.Native } fails { Error } {
+    p.block.push_bytes(bytes)
+    while p.block.len() >= DIGEST_BYTES {
+        p.chain = chain_digest(p.chain, p.block.view_of()[..DIGEST_BYTES])?
+        p.block = p.block.view_of()[DIGEST_BYTES..].to_vec()
+    }
+}
+
+/// Adds the next page of outputs to the record, and at the end its checksum.
+priv fn Paged.add_page(mut p: Paged, db: store.Store, mut pending: store.CheckpointWrite, height: u64) -> Progress
+    needs { headers.Native, store.Native } fails { Error } {
+    let page = try { ledgerindex.output_page(db, p.view, p.from.view_of(), PAGE_OUTPUTS)? } catch {
+        store.Error.SnapshotGone => return .Gone,
+        e => fail Error.Store { error: e },
+    }
+    if page.is_empty() {
+        if p.left != 0 { fail bad_record(height, "the index lacks outputs of the ledger") }
+        if !p.block.is_empty() { p.chain = chain_digest(p.chain, p.block.view_of())? }
+        pending.append(p.chain) catch { error => fail Error.Store { error } }
+        pending.close()
+        return .Closed
+    }
+    let w = checkpoint.Writer.new()
+    for i in 0..page.len() {
+        let value = page[i].value.view_of()
+        let .Some(input) = ledgerindex.output_key_input(page[i].key.view_of()) else {
+            fail bad_record(height, "a bad output record in the index")
+        }
+        if value.is_empty() || p.left == 0 { fail bad_record(height, "the index has outputs that the ledger lacks") }
+        utxo.save_entry(mut w, input, value[0], value[1..value.len()])
+        p.left -= 1
+    }
+    let bytes = w.finish()
+    pending.append(bytes.view_of()) catch { error => fail Error.Store { error } }
+    p.hash(bytes.view_of())?
+    p.from = page[page.len() - 1].key.clone()
+    p.from.push(0)
+    .More
+}
+
+/// Write one chunk, after the next page of a paged capture. Returns true when the writer has more
+/// work.
+pub fn Recorder.write_part(mut s: Recorder, mut db: store.Store) -> bool
+    needs { headers.Native, store.Native } fails { Error } {
     let .Some(pending) = s.writing.take() else { return false }
+    let started: u64 = std.perf.now_ns()
+    if s.paged.take() is .Some(paged) {
+        match paged.add_page(db, mut pending, s.last)? {
+            .More => s.paged = .Some(move paged),
+            .Closed => db.release(paged.view),
+            // The view was released after too many writes: the next capture starts over.
+            .Gone => {
+                db.release(paged.view)
+                return false
+            },
+        }
+    }
     let done = pending.advance(mut db) catch { error => fail Error.Store { error } }
-    if !done { s.writing = .Some(move pending) }
+    s.cost_ns += std.perf.now_ns() - started
+    if done {
+        // The chain replaced the block, or a later write took over.
+        if s.paged.take() is .Some(paged) { db.release(paged.view) }
+    } else {
+        s.writing = .Some(move pending)
+    }
     !done
 }
 
-pub fn History.write_part(mut h: History, mut db: store.Store) -> bool needs { store.Native } fails { Error } {
+pub fn History.write_part(mut h: History, mut db: store.Store) -> bool
+    needs { headers.Native, store.Native } fails { Error } {
     if h.unusable { fail .Unusable }
     h.recorder.write_part(mut db)?
 }
@@ -135,10 +279,17 @@ priv struct Restore {
     target: u64
     tip: wire.Tip
     input: Option<store.CheckpointRead>
+    // After a clean stop: the blocks below the checkpoint are not read.
+    trusted: bool
     checked: u64 = 0
     page: store.HistoryPage = store.HistoryPage.new(CHECK_BYTES)
     record: Vec<u8> = []
+    // The next byte of the record: of a checksum block, then of the prefix and the ledger,
+    // which end at `end`.
     at: u64 = 0
+    end: u64 = 0
+    // The digest chain of a paged record while it is checked.
+    chain: Option<[u8; 32]> = .None
     outputs: Option<ledger.Loading> = .None
 }
 
@@ -150,9 +301,33 @@ pub fn Recovery.use_local(mut r: Recovery, db: store.Store) needs { store.Native
     if move found is .Some(reader) {
         let target = reader.height
         if target == 0 || target > db.immutable_height() { fail .Corrupt { height: target, reason: "mutable checkpoint" } }
-        r.restore = .Some(Restore { target, tip: reader.tip, input: .Some(move reader) })
+        r.restore = .Some(Restore { target, tip: reader.tip, input: .Some(move reader), trusted: r.trusted })
     }
     r.refresh = true
+}
+
+/// For a private ledger at or below `height` on the branch of `view`: loads the newest checkpoint
+/// that fits, whose block prefix stands for the blocks below it, as after a clean stop. False
+/// without one.
+fn Recovery.use_checkpoint(mut r: Recovery, db: store.Store, height: u64, view: store.Snapshot) -> bool
+    needs { store.Native } fails { Error } {
+    if r.history.base > 0 || !r.history.journals.is_empty() || r.restore.is_some() { fail .Unusable }
+    let found = db.checkpoint_at_most(height, view) catch { error => fail Error.Store { error } }
+    let .Some(reader) = move found else { return false }
+    r.restore = .Some(Restore { target: reader.height, tip: reader.tip, input: .Some(move reader), trusted: true })
+    true
+}
+
+/// After a clean stop ([[store.Store.was_clean]]), as the reference node does: the checkpoint's
+/// block prefix stands for the blocks below it, which are not read again, and
+/// [[Recovery.finish]] does not compare the index with the ledger. The replay above the
+/// checkpoint still checks each block.
+pub fn Recovery.trust_clean(mut r: Recovery) {
+    r.trusted = true
+    if r.restore.take() is .Some(load) {
+        load.trusted = true
+        r.restore = .Some(move load)
+    }
 }
 
 pub fn Recovery.checked(r: Recovery) -> u64 {
@@ -169,6 +344,10 @@ priv fn restore_page(mut load: Restore, db: store.Store, mut state: ledger.State
     needs { store.Native, headers.Native } fails { Error } {
     let height = load.target
     if load.checked < height {
+        if load.trusted {
+            load.checked = height
+            return false
+        }
         let until = std.num.min(height, load.checked.saturating_add(RUN_BLOCKS))
         load.page.read(db, load.checked + 1, until) catch { error => fail Error.Store { error } }
         for i in 0..load.page.len() {
@@ -181,29 +360,55 @@ priv fn restore_page(mut load: Restore, db: store.Store, mut state: ledger.State
         let done = input.advance(db) catch { error => fail Error.Store { error } }
         if !done { load.input = .Some(move input); return false }
         let data = input.finish() catch { error => fail Error.Store { error } }
-        if data.len() < 64 || !std.bytes.eq(data.view_of()[..32], digest(data.view_of()[32..])?) {
-            fail bad_record(height, "checkpoint checksum differs")
-        }
-        if !std.bytes.eq(data.view_of()[32..64], h.recorder.prefix) {
-            fail bad_record(height, "checkpoint block prefix differs")
+        let zero: [u8; 32] = [0; 32]
+        if data.len() >= 96 && std.bytes.eq(data.view_of()[..32], zero) {
+            load.chain = .Some(zero)
+            load.end = data.len() - 32
+        } else {
+            if data.len() < 64 || !std.bytes.eq(data.view_of()[..32], digest(data.view_of()[32..])?) {
+                fail bad_record(height, "checkpoint checksum differs")
+            }
+            load.end = data.len()
         }
         load.record = move data
-        load.at = 64
+        load.at = 32
         return false
     }
-    let r = checkpoint.Reader.new(load.record.view_of()[load.at..])
+    // One checksum block of a paged record per turn.
+    if load.chain.take() is .Some(chain) {
+        let to = std.num.min(load.at.saturating_add(DIGEST_BYTES), load.end)
+        let next = chain_digest(chain, load.record.view_of()[load.at..to])?
+        if to < load.end {
+            load.chain = .Some(next)
+            load.at = to
+            return false
+        }
+        if !std.bytes.eq(next, load.record.view_of()[load.end..]) { fail bad_record(height, "checkpoint checksum differs") }
+        load.at = 32
+    }
+    if load.at == 32 {
+        let prefix = load.record.view_of()[32..64]
+        if load.trusted {
+            let _ = std.slice.copy_bytes(mut h.recorder.prefix, prefix)
+        } else if !std.bytes.eq(prefix, h.recorder.prefix) {
+            fail bad_record(height, "checkpoint block prefix differs")
+        }
+        load.at = 64
+    }
+    let r = checkpoint.Reader.new(load.record.view_of()[load.at..load.end])
     let done = try {
         let outputs = if load.outputs.take() is .Some(loading) { loading } else { state.begin_resume(mut r)? }
         let end = outputs.advance(mut state, mut r)?
         if end { r.end()? } else { load.outputs = .Some(outputs) }
         end
     } catch { _ => fail bad_record(height, "invalid ledger checkpoint") }
-    load.at = load.record.len() - r.remaining()
+    load.at = load.end - r.remaining()
     if !done { return false }
     if state.height != height || state.point() != load.tip { fail bad_record(height, "checkpoint names another block") }
     h.base = height
     h.base_point = load.tip.point
     h.base_number = load.tip.number
     h.recorder.next = height.saturating_add(h.recorder.interval)
+    h.recorder.last = height
     true
 }

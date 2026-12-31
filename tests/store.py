@@ -79,8 +79,9 @@ def install_filter():
 class Fault:
     """One fault in the change that follows the first line on standard output.
 
-    Points: "write" and "sync" are calls on the write-ahead log (*.log); "ack" is the first
-    output after a log sync. `action` is "kill", an errno, or None to observe only.
+    Points: "write" and "sync" are calls on the write-ahead log (*.log), "segwrite" and "segsync"
+    calls on a segment file; "ack" is the first output after a log sync. `action` is "kill", an
+    errno, or None to observe only.
     """
 
     def __init__(self, point=None, action=None):
@@ -92,8 +93,10 @@ class Fault:
         if not self.armed:
             self.armed = fd == 1
             return None
-        if path.endswith(".log") and call in LOG_CALLS:
+        if path.endswith((".log", ".seg")) and call in LOG_CALLS:
             point = "sync" if call.endswith("sync") else "write"
+            if path.endswith(".seg"):
+                point = "seg" + point
         elif fd == 1:
             point = "ack"
         else:
@@ -457,6 +460,8 @@ def sync_precedes_acknowledgment(h, switch):
     first = trace.index("sync")
     expect("write" in trace[:first] and first < trace.index("ack") and "write" not in trace[first:],
            f"the log was not synced before the acknowledgment: {trace}")
+    expect("segsync" in trace and max(i for i, p in enumerate(trace) if p == "segsync") < trace.index("write"),
+           f"a segment was not synced before the log write: {trace}")
     expect(h.dump(db) == switch.after, "the traced switch did not apply")
 
 
@@ -595,6 +600,61 @@ def full_filesystem(h):
     return "ENOSPC from a 16 MiB tmpfs, recovered after space was freed"
 
 
+def flip(path, offset):
+    with open(path, "r+b") as handle:
+        handle.seek(offset)
+        byte = handle.read(1)[0]
+        handle.seek(offset)
+        handle.write(bytes([byte ^ 0x01]))
+
+
+def segments(db, kind):
+    return sorted(name for name in os.listdir(db) if name.startswith(f"{kind}-"))
+
+
+def segment_rotation(h):
+    """Blocks of 3,000 bytes fill a lab block segment of 4 KiB; undo segments hold 128 bytes, and
+    with a window of 4 the older ones are removed."""
+    db = h.fresh("segments", "A1:3000", "A2:3000", "A3:3000", "A4:3000", "A5", "A6", "A7", "A8", "A9")
+    blocks, undo = segments(db, "blocks"), segments(db, "undo")
+    expect(len(blocks) == 4, f"no rotation: {blocks}")
+    expect(undo and "undo-000000.seg" not in undo, f"dead undo segments stay: {undo}")
+    h.check(db)
+    return f"{len(blocks)} block segments, undo {', '.join(undo)}"
+
+
+def crash_during_rotation(h):
+    """A change that starts new segments of both kinds and removes old undo segments."""
+    base = h.fresh("rotating", "A1:3000", "A2:3000")
+    change = "A3:3000 A4:3000 A5 A6 A7"
+    states = {"old": h.dump(base), "new": h.dump(h.fresh("rotated", "A1:3000", "A2:3000", change))}
+    return crash_at_every_call(h, base, change, h.dump, states)
+
+
+def damaged_segments_refused(h):
+    db = h.fresh("damaged-segments", "A1:3000", "A2:3000", "A3", "A4")
+    flipped = h.copy(db, "flipped")
+    flip(os.path.join(flipped, "blocks-000000.seg"), 10)
+    code, out, err = h.run(flipped, "check", "lab-a")
+    expect(code == 6 and "checksum" in err, f"a damaged block was accepted: {code} {out}{err}")
+    for damage in ("removed", "cut"):
+        copy = h.copy(db, damage)
+        last = os.path.join(copy, segments(copy, "blocks")[-1])
+        if damage == "removed":
+            os.remove(last)
+        else:
+            os.truncate(last, os.path.getsize(last) - 1)
+        code, out, err = h.run(copy, "open", "lab-a")
+        expect(code == 6 and "tip block is missing" in err, f"tip segment {damage}: {code} {out}{err}")
+    undone = h.copy(db, "undo-flipped")
+    flip(os.path.join(undone, segments(undone, "undo")[-1]), 4)
+    for args in (["check", "lab-a"], ["apply", "lab-a", "~A1", "B2"]):
+        code, out, err = h.run(undone, *args)
+        expect(code == 6 and "undo record" in out + err, f"a damaged undo record was used: {code} {out}{err}")
+    h.check(db)
+    return "damaged, removed and cut segments refused"
+
+
 def main():
     arguments = [a for a in sys.argv[1:] if a != "--keep"]
     if len(arguments) != 1:
@@ -632,9 +692,14 @@ def main():
         step("torn last log record recovers the old state", torn_log_record, switch)
         step("fdatasync EIO", injected_failure, switch, "sync", errno.EIO, "Input/output error")
         step("log write ENOSPC", injected_failure, switch, "write", errno.ENOSPC, "No space left")
+        step("segment fdatasync EIO", injected_failure, switch, "segsync", errno.EIO, "Input/output error")
+        step("segment write ENOSPC", injected_failure, switch, "segwrite", errno.ENOSPC, "No space left")
         step("crash at every file-changing call of a branch switch", crash_during_switch, switch)
         step("crash at every file-changing call of database creation", crash_during_creation)
         step("real full disk", full_filesystem)
+        step("segment rotation and undo segment removal", segment_rotation)
+        step("crash at every file-changing call of a segment rotation", crash_during_rotation)
+        step("damaged and missing segments refused", damaged_segments_refused)
         step("damaged acknowledged record refused", damaged_record_refused)
     finally:
         if "--keep" in sys.argv:

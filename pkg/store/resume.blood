@@ -1,11 +1,12 @@
 namespace store
 
 // Restart checkpoints: opaque bytes that the ledger saves, so that a restart need not replay the
-// chain from origin. Two slots take turns. A write stores one chunk per call and publishes the
-// header in a synced batch with the last one; a slot without a header holds no checkpoint. The
-// newest immutable checkpoint stays until a newer one is immutable, and a volatile one is left to
-// mature, so that frequent writes cannot keep both slots volatile. The caller vouches for the
-// bytes; the store only binds them to the database and the block they follow. Records:
+// chain from origin. Two slots take turns. A write stores at most one chunk per call, from bytes
+// that come at once or in parts, and publishes the header in a synced batch with the last one; a
+// slot without a header holds no checkpoint. The newest immutable checkpoint stays until a newer
+// one is immutable, and a volatile one is left to mature, so that frequent writes cannot keep both
+// slots volatile. The caller vouches for the bytes; the store only binds them to the database and
+// the block they follow. Records:
 //   k<u8 slot>             header: tag, u64 sequence, u64 height, tip (u64 slot, [32] hash,
 //                          u64 number; zeros at origin), u64 total size, the identity
 //   k<u8 slot><u32 index>  chunk of CHUNK_BYTES bytes; the last one holds the rest
@@ -32,13 +33,18 @@ pub struct CheckpointWrite {
     priv instance: u64
     priv height: u64
     priv tip: wire.Tip
+    // The bytes not yet stored, from `sent` on, and the number stored before them.
     priv bytes: Vec<u8>
+    priv sent: u64 = 0
+    priv stored: u64 = 0
+    // Set while more bytes may come.
+    priv open: bool
     // The store's number of this write once it has a slot, 0 before.
-    priv writer: u64
-    priv slot: u64
-    priv sequence: u64
-    priv chunks: u64
-    priv done: bool
+    priv writer: u64 = 0
+    priv slot: u64 = 0
+    priv sequence: u64 = 0
+    priv chunks: u64 = 0
+    priv done: bool = false
 }
 
 /// A published checkpoint being read back; see [[Store.latest_checkpoint]].
@@ -73,12 +79,41 @@ pub fn Store.checkpoint_due(s: Store) -> bool needs { Native } fails { Error } {
 /// another block at `height`, and `Io` for more than `MAX_CHECKPOINT_BYTES`.
 pub fn Store.begin_checkpoint(s: Store, height: u64, tip: wire.Tip, move bytes: Vec<u8>) -> CheckpointWrite
     needs { Native } fails { Error } {
+    let w = s.open_checkpoint(height, tip)?
+    check_size(bytes.len())?
+    w.bytes = move bytes
+    w.open = false
+    w
+}
+
+/// As [[Store.begin_checkpoint]], for bytes that come in parts: [[CheckpointWrite.append]] adds
+/// each and [[CheckpointWrite.close]] ends them. [[CheckpointWrite.advance]] stores a full chunk
+/// as soon as it has one.
+pub fn Store.open_checkpoint(s: Store, height: u64, tip: wire.Tip) -> CheckpointWrite needs { Native } fails { Error } {
     if s.unusable { fail .Unusable }
-    if bytes.len() > MAX_CHECKPOINT_BYTES {
-        fail .Io { op: "checkpoint", message: "${bytes.len()} bytes exceed the limit of $MAX_CHECKPOINT_BYTES" }
-    }
     if !on_chain(s, height, tip)? { fail .StaleTip }
-    CheckpointWrite { instance: s.instance, height, tip, bytes, writer: 0, slot: 0, sequence: 0, chunks: 0, done: false }
+    CheckpointWrite { instance: s.instance, height, tip, bytes: [], open: true }
+}
+
+/// Adds the next bytes of an open checkpoint. Fails `Io` for more than `MAX_CHECKPOINT_BYTES`.
+pub fn CheckpointWrite.append(mut w: CheckpointWrite, bytes: [u8]) fails { Error } {
+    if !w.open { fail .Io { op: "checkpoint", message: "the checkpoint is closed" } }
+    if w.done { return }
+    check_size(w.stored.saturating_add(w.bytes.len() - w.sent).saturating_add(bytes.len()))?
+    if w.sent > 0 {
+        w.bytes = w.bytes.view_of()[w.sent..w.bytes.len()].to_vec()
+        w.sent = 0
+    }
+    w.bytes.push_bytes(bytes)
+}
+
+/// Ends the bytes of an open checkpoint.
+pub fn CheckpointWrite.close(mut w: CheckpointWrite) { w.open = false }
+
+priv fn check_size(bytes: u64) fails { Error } {
+    if bytes > MAX_CHECKPOINT_BYTES {
+        fail .Io { op: "checkpoint", message: "$bytes bytes exceed the limit of $MAX_CHECKPOINT_BYTES" }
+    }
 }
 
 /// Stores the next chunk. True when nothing is left to do: the checkpoint is published, its block
@@ -90,13 +125,17 @@ pub fn CheckpointWrite.advance(mut w: CheckpointWrite, mut s: Store) -> bool nee
     if w.instance != s.instance { fail .SnapshotGone }
     if s.unusable { fail .Unusable }
     let current = on_chain(s, w.height, w.tip)?
+    // The slot keeps its old checkpoint until the first chunk replaces it, in one batch.
+    if w.writer == 0 && current && w.open && w.bytes.len() - w.sent < CHUNK_BYTES { return false }
     let batch = Native.batch_create()
     defer Native.batch_destroy(batch)
+    let changes = false
     if w.writer == 0 {
         let target: Option<(u64, u64)> = if current { choose_slot(s, w.height, w.tip)? } else { .None }
         let .Some((slot, sequence)) = target else { return w.stop() }
         // Drops the slot's old checkpoint, or the chunks of an unfinished write.
         clear_slot(batch, slot)
+        changes = true
         s.writer += 1
         w.writer = s.writer
         w.slot = slot
@@ -108,20 +147,23 @@ pub fn CheckpointWrite.advance(mut w: CheckpointWrite, mut s: Store) -> bool nee
         write_checkpoint(mut s, batch)?
         return w.stop()
     }
-    let total = w.bytes.len()
-    if w.chunks < chunk_count(total) {
-        let start = w.chunks * CHUNK_BYTES
-        let end = start + chunk_len(total, w.chunks)
-        Native.batch_put(batch, chunk_key(w.slot, w.chunks), w.bytes.view_of()[start..end])
+    let waiting = w.bytes.len() - w.sent
+    if waiting >= CHUNK_BYTES || (!w.open && waiting > 0) {
+        let len = std.num.min(CHUNK_BYTES, waiting)
+        Native.batch_put(batch, chunk_key(w.slot, w.chunks), w.bytes.view_of()[w.sent..w.sent + len])
+        changes = true
+        w.sent += len
+        w.stored += len
         w.chunks += 1
     }
-    // The header goes with the last chunk, so it never names a missing one.
-    let last = w.chunks == chunk_count(total)
+    // The header goes with the last chunk, or after it, so it never names a missing one.
+    let last = !w.open && w.sent == w.bytes.len()
     if last {
-        let kept = Kept { sequence: w.sequence, height: w.height, tip: w.tip, total }
+        let kept = Kept { sequence: w.sequence, height: w.height, tip: w.tip, total: w.stored }
         Native.batch_put(batch, header_key(w.slot), encode_header(kept, s.identity))
+        changes = true
     }
-    write_checkpoint(mut s, batch)?
+    if changes { write_checkpoint(mut s, batch)? }
     if last { return w.stop() }
     false
 }
@@ -130,6 +172,7 @@ pub fn CheckpointWrite.advance(mut w: CheckpointWrite, mut s: Store) -> bool nee
 priv fn CheckpointWrite.stop(mut w: CheckpointWrite) -> bool {
     w.done = true
     w.bytes = []
+    w.sent = 0
     true
 }
 
@@ -143,7 +186,25 @@ pub fn Store.latest_checkpoint(s: Store) -> Option<CheckpointRead> needs { Nativ
         if newer { best = .Some((slot, kept)) }
     }
     let .Some((slot, kept)) = best else { return .None }
-    .Some(CheckpointRead {
+    .Some(read_slot(s, slot, kept))
+}
+
+/// The newest checkpoint at or below `height` whose block is on the chain at `at`, if any.
+pub fn Store.checkpoint_at_most(s: Store, height: u64, at: Snapshot) -> Option<CheckpointRead>
+    needs { Native } fails { Error } {
+    let best: Option<(u64, Kept)> = .None
+    for slot in 0..SLOTS {
+        let .Some(kept) = read_header(s.db, s.read, slot, s.identity)? else { continue }
+        if kept.height > height || s.point_at(kept.height, .Some(at))? != .Some(kept.tip.point) { continue }
+        let newer = if best is .Some((_, other)) { later(kept, other) } else { true }
+        if newer { best = .Some((slot, kept)) }
+    }
+    let .Some((slot, kept)) = best else { return .None }
+    .Some(read_slot(s, slot, kept))
+}
+
+priv fn read_slot(s: Store, slot: u64, move kept: Kept) -> CheckpointRead {
+    CheckpointRead {
         height: kept.height,
         tip: kept.tip,
         instance: s.instance,
@@ -151,7 +212,18 @@ pub fn Store.latest_checkpoint(s: Store) -> Option<CheckpointRead> needs { Nativ
         kept,
         bytes: std.bytes.Bytes.new(),
         chunks: 0,
-    })
+    }
+}
+
+/// A switch to a branch from `height` removes the blocks above it: their checkpoints go in the
+/// same write. Otherwise a chain that returns to such a block with other envelope bytes would
+/// keep a checkpoint that no replay of the stored bytes can match.
+priv fn drop_checkpoints_above(s: Store, batch: BatchRef, height: u64) needs { Native } fails { Error } {
+    for slot in 0..SLOTS {
+        if read_header(s.db, s.read, slot, s.identity)? is .Some(kept) && kept.height > height {
+            clear_slot(batch, slot)
+        }
+    }
 }
 
 /// Reads the next chunk; true once all are in. Fails `SnapshotGone` when the slot was written

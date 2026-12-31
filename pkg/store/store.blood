@@ -109,19 +109,32 @@ pub linear struct Store {
     priv taken: u64
     // Numbers the checkpoint writes: only the latest one stores chunks.
     priv writer: u64
+    // The mark of a clean stop: found at open, and written by this opening.
+    priv clean: bool
+    priv marked: bool
+    // The database directory, for the segment files.
+    priv dir: i32
+    priv segments: Segments
+    // Where the next block bytes and the next undo record go.
+    priv blocks_tail: Tail
+    priv undo_tail: Tail
+    // No undo segment below this one exists.
+    priv undo_first: u32
 }
 
 /// Opens the database at `path` for `identity`; `create` allows a new one. A database of
 /// another network, or a directory holding other files, is refused and left unmodified.
-pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits = .{}) -> Store
+pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits = .{}, segments: Segments = .{}) -> Store
     needs { Native, std.sys.Fs } fails { Error } {
     let expected = encode_identity(identity)
+    // A derived store can be built again, and keeps its undo records in its tables.
+    let derived = identity.network.starts_with("history/")
     let present = exists("$path/CURRENT")?
     if !present && !create { fail .Missing }
     // Check an existing database read-only first: a read-write open changes its files.
     if present { check_existing(path, expected, create)? } else { check_unused(path)? }
 
-    let options = new_options(create)
+    let options = new_options(create, !derived)
     defer Native.options_destroy(options)
     let db = open_db(options, path, false)?
     errdefer Native.close(db)
@@ -143,16 +156,28 @@ pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits 
     let .Some(head) = db_get(db, read, KEY_HEAD)? else { fail corrupt("head record is missing") }
     let (height, immutable) = decode_head(head)?
     let tip = tip_at(db, read, height)?
-    if height > 0 {
-        if !db_has(db, read, height_key(KIND_BLOCK, height))? { fail corrupt("tip block is missing") }
-    }
+    let .Some(tail) = db_get(db, read, KEY_TAIL)? else { fail corrupt("tail record is missing") }
+    let (blocks_tail, undo_tail) = decode_tail(tail)?
+    // A clean stop left its mark. It goes before any other write, so it cannot outlive a
+    // later crash. It counts only while it names this head, so no program can leave it stale.
+    let clean = if db_get(db, read, KEY_CLEAN)? is .Some(mark) {
+        write_mark(db, write, .None)?
+        std.bytes.eq(mark.view_of(), mark_value(height, immutable, tip).view_of())
+    } else { false }
+    let dir = open_dir(path)?
+    errdefer Native.file_close(dir)
+    // At height 0 no commit is acknowledged yet, so a creation that stopped early ends here too.
+    if height == 0 { sync_parent(path)? }
+    if height > 0 { check_tip_block(db, read, dir, height)? }
+    let undo_first = if derived { 0u32 } else { oldest_undo(db, read, height, immutable, undo_tail)? }
+    drop_undo_segments(dir, undo_first)
     Store {
         db,
         read,
         states,
         write,
         identity: expected,
-        derived: identity.network.starts_with("history/"),
+        derived,
         window: identity.rollback_window,
         height,
         immutable,
@@ -163,13 +188,61 @@ pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits 
         views: [],
         taken: 0,
         writer: 0,
+        clean,
+        marked: false,
+        dir,
+        segments,
+        blocks_tail,
+        undo_tail,
+        undo_first,
     }
+}
+
+/// Fails unless the bytes of the block at `height`, the tip, are all in their segment.
+priv fn check_tip_block(db: DbRef, read: ReadRef, dir: i32, height: u64) needs { Native } fails { Error } {
+    let place = chain_at(db, read, height)?.place
+    if place.len == 0 { return }
+    let code = Native.file_open(dir, FILE_BLOCKS, place.segment, OPEN_READ)
+    if code == 0 - ENOENT { fail corrupt("tip block is missing: block segment ${place.segment}") }
+    let fd = file_result(code, "open block segment")?.to_i32()
+    defer Native.file_close(fd)
+    if file_result(Native.file_size(fd), "size block segment")? < place.offset.to_i64() + place.len.to_i64() {
+        fail corrupt("tip block is missing: block segment ${place.segment} is cut short")
+    }
+}
+
+/// The first undo segment in which a record above the immutable height lies, or the one where the
+/// next goes. Live records lie in the order of their heights: a rollback removes all above its
+/// target before new ones are appended.
+priv fn oldest_undo(db: DbRef, read: ReadRef, height: u64, immutable: u64, tail: Tail) -> u32
+    needs { Native } fails { Error } {
+    if immutable == height { return tail.segment }
+    let .Some(value) = db_get(db, read, height_key(KIND_UNDO, immutable + 1))? else {
+        fail corrupt("undo record is missing")
+    }
+    decode_undo_place(value)?.place.segment
+}
+
+/// Whether the last opening that wrote ended with [[Store.mark_clean]].
+pub fn Store.was_clean(s: Store) -> bool { s.clean }
+
+/// Records a clean stop: call it after the last commit. The next open reports it once
+/// ([[Store.was_clean]]) and removes it; a later commit removes it too. The write is synced.
+pub fn Store.mark_clean(mut s: Store) needs { Native } fails { Error } {
+    if s.unusable { fail .Unusable }
+    write_mark(s.db, s.write, .Some(mark_value(s.height, s.immutable, s.tip))) catch {
+        e => {
+            s.unusable = true
+            fail e
+        },
+    }
+    s.marked = true
 }
 
 /// Closes the store. Unless a write failed, the memtable goes to a table file first, so that
 /// the next opening has no log to replay.
 pub fn Store.close(move s: Store) needs { Native } {
-    let Store { db, read, states, write, views, unusable, .. } = move s
+    let Store { db, read, states, write, views, unusable, dir, .. } = move s
     for view in views {
         if view is .Some(pinned) { free_native(db, pinned) }
     }
@@ -178,6 +251,7 @@ pub fn Store.close(move s: Store) needs { Native } {
     Native.read_options_destroy(read)
     Native.read_options_destroy(states)
     Native.write_options_destroy(write)
+    Native.file_close(dir)
 }
 
 pub fn Store.tip(s: Store) -> wire.Tip { s.tip }
@@ -235,13 +309,42 @@ priv fn write_change(mut s: Store, base: wire.Point, rollback_to: wire.Point, bl
     defer Native.batch_destroy(batch)
     let pending = Pending { batch, staged: std.BTreeMap.new() }
     undo_above(s, mut pending, target)?
+    if target < s.height { drop_checkpoints_above(s, batch, target)? }
     // Records at or below the new immutable height are no longer needed.
     for h in s.immutable + 1..=std.num.min(immutable, target) {
         Native.batch_delete(batch, height_key(KIND_UNDO, h))
     }
-    let tip = apply(s, mut pending, target, blocks, immutable)?
+    // A refused or failed change leaves its appends beyond the committed tails, where later
+    // appends overwrite them.
+    let files = Files {
+        blocks: Appender { kind: FILE_BLOCKS, limit: s.segments.blocks, tail: s.blocks_tail },
+        undo: Appender { kind: FILE_UNDO, limit: s.segments.undo, tail: s.undo_tail },
+    }
+    defer Files.close(mut files)
+    // A failed write of a segment leaves the disk in an unknown state, as a failed batch write does.
+    let (tip, appended) = apply(s, mut pending, mut files, target, blocks, immutable) catch {
+        e => {
+            if files.blocks.failed || files.undo.failed { s.unusable = true }
+            fail e
+        },
+    }
     pending.put_staged(blocks)
     Native.batch_put(batch, KEY_HEAD, head_value(height, immutable))
+    if !s.derived { Native.batch_put(batch, KEY_TAIL, tail_value(files.blocks.tail, files.undo.tail)) }
+    if s.marked { Native.batch_delete(batch, KEY_CLEAN) }
+    // The first undo segment that a record above the new immutable height lies in.
+    let undo_first = if !s.derived && immutable < target {
+        oldest_undo(s.db, s.read, target, immutable, files.undo.tail)?
+    } else {
+        appended ?? files.undo.tail.segment
+    }
+    // A record must not reach the disk before the bytes that it names.
+    Files.sync(mut files, s.dir) catch {
+        e => {
+            s.unusable = true
+            fail e
+        },
+    }
 
     let written: u64 = 0
     Native.batch_data(batch, mut written)
@@ -254,9 +357,17 @@ priv fn write_change(mut s: Store, base: wire.Point, rollback_to: wire.Point, bl
         check(error, "commit")?
     }
     age_snapshots(mut s, written)
+    s.marked = false
     s.height = height
     s.immutable = immutable
     s.tip = tip
+    s.blocks_tail = files.blocks.tail
+    s.undo_tail = files.undo.tail
+    // The write of a ledger store is synced, so no record names these files any more.
+    while !s.derived && s.undo_first < undo_first {
+        let _ = Native.file_unlink(s.dir, FILE_UNDO, s.undo_first)
+        s.undo_first += 1
+    }
     tip
 }
 
@@ -288,10 +399,19 @@ pub fn Store.block_at(s: Store, height: u64, at: Option<Snapshot> = .None) -> Op
     needs { Native } fails { Error } {
     let (read, tip) = view(s, at)?
     if height == 0 || height > tip { return .None }
-    let .Some(bytes) = db_get(s.db, read, height_key(KIND_BLOCK, height))? else {
-        fail corrupt("block is missing")
-    }
-    .Some(bytes)
+    let entry = chain_at(s.db, read, height)?
+    let bytes = std.bytes.Bytes.zeroed(entry.place.len.to_u64())
+    let files = Records { kind: FILE_BLOCKS }
+    defer Records.close(mut files)
+    read_block(s, mut files, entry, mut bytes.slice_mut(0, bytes.len()))?
+    .Some(bytes.into_vec())
+}
+
+/// Fills `out`, of the block's length, with the block bytes of `entry`, checked.
+priv fn read_block(s: Store, mut files: Records, entry: ChainEntry, mut out: [u8]) needs { Native } fails { Error } {
+    if out.is_empty() { return }
+    Records.read(mut files, s.dir, entry.place.segment, entry.place.offset, mut out)?
+    if Native.crc32c(out) != entry.crc { fail corrupt("block bytes differ from their checksum") }
 }
 
 pub fn Store.state(s: Store, key: [u8], at: Option<Snapshot> = .None) -> Option<Vec<u8>>
@@ -324,17 +444,21 @@ pub fn Store.verify_while(s: Store, progress: (u64) -> bool) -> Report needs { N
     let (height, immutable) = decode_head(head)?
     if height != s.height || immutable != s.immutable { fail corrupt("head record changed") }
     let chain: u64 = 0
-    let blocks: u64 = 0
     let hashes: u64 = 0
     let undo: u64 = 0
     let state: u64 = 0
     let previous: Option<u64> = .None
     let chunks: [u64; 2] = [0, 0]
+    let block = std.bytes.Bytes.new()
+    let block_files = Records { kind: FILE_BLOCKS }
+    defer Records.close(mut block_files)
+    let undo_files = Records { kind: FILE_UNDO }
+    defer Records.close(mut undo_files)
     let from: Vec<u8> = []
     loop {
-        if !progress(chain + blocks + hashes + undo + state + chunks[0] + chunks[1]) { fail .Interrupted }
-        // Only the keys of blocks, checkpoints and state enter this check.
-        let page = raw_scan(s.db, s.read, from, .None, 64, [KIND_BLOCK, KIND_CHECKPOINT, KIND_STATE])?
+        if !progress(chain + hashes + undo + state + chunks[0] + chunks[1]) { fail .Interrupted }
+        // Only the keys of checkpoints and state enter this check.
+        let page = raw_scan(s.db, s.read, from, .None, 64, [KIND_CHECKPOINT, KIND_STATE])?
         let count = page.len()
         if count == 0 { break }
         for entry in page {
@@ -343,7 +467,8 @@ pub fn Store.verify_while(s: Store, progress: (u64) -> bool) -> Report needs { N
             match entry.key[0] {
                 KIND_META => {
                     let key = entry.key.view_of()
-                    if !std.bytes.eq(key, KEY_SCHEMA) && !std.bytes.eq(key, KEY_IDENTITY) && !std.bytes.eq(key, KEY_HEAD) {
+                    if !std.bytes.eq(key, KEY_SCHEMA) && !std.bytes.eq(key, KEY_IDENTITY) && !std.bytes.eq(key, KEY_HEAD) &&
+                        !std.bytes.eq(key, KEY_CLEAN) && !std.bytes.eq(key, KEY_TAIL) {
                         fail corrupt("unknown meta record")
                     }
                 },
@@ -355,16 +480,14 @@ pub fn Store.verify_while(s: Store, progress: (u64) -> bool) -> Report needs { N
                         fail corrupt("chain entry without hash index")
                     }
                     if decode_height(index)? != at { fail corrupt("hash index points elsewhere") }
+                    let len = chained.place.len.to_u64()
+                    block.resize(len, 0)
+                    read_block(s, mut block_files, chained, mut block.slice_mut(0, len))?
                     chain += 1
                     if previous is .Some(number) && chained.number != number && chained.number != number.saturating_add(1) {
                         fail corrupt("block numbers do not follow")
                     }
                     previous = .Some(chained.number)
-                },
-                KIND_BLOCK => {
-                    let at = decode_height(suffix)?
-                    if at == 0 || at > height { fail corrupt("block above the tip") }
-                    blocks += 1
                 },
                 KIND_HASH => {
                     let at = decode_height(entry.value)?
@@ -377,7 +500,7 @@ pub fn Store.verify_while(s: Store, progress: (u64) -> bool) -> Report needs { N
                 KIND_UNDO => {
                     let at = decode_height(suffix)?
                     if at <= immutable || at > height { fail corrupt("undo record outside the window") }
-                    check_undo(entry.value)?
+                    check_undo(read_undo(s, mut undo_files, entry.value.view_of())?.view_of())?
                     undo += 1
                 },
                 KIND_STATE => state += 1,
@@ -394,7 +517,7 @@ pub fn Store.verify_while(s: Store, progress: (u64) -> bool) -> Report needs { N
         from = page[count - 1].key.clone()
         from.push(0)
     }
-    if chain != height || blocks != height || hashes != height { fail corrupt("chain records are incomplete") }
+    if chain != height || hashes != height { fail corrupt("chain records are incomplete") }
     if undo != height - immutable { fail corrupt("undo records are incomplete") }
     for slot in 0..SLOTS {
         if check_slot(s, slot)? != chunks[slot] { fail corrupt("checkpoint chunks are not in order") }
@@ -433,7 +556,7 @@ priv fn binding(db: DbRef, read: ReadRef, expected: [u8]) -> Binding needs { Nat
 }
 
 priv fn check_existing(path: str, expected: [u8], create: bool) needs { Native } fails { Error } {
-    let options = new_options(false)
+    let options = new_options(false, false)
     defer Native.options_destroy(options)
     // A read-write open of a database with other column families fails only after writing to it.
     if family_count(options, path)? > 1 { fail .Foreign { reason: "not a Marrow store" } }
@@ -474,13 +597,31 @@ priv fn initialize(db: DbRef, write: WriteRef, identity: [u8]) needs { Native } 
     Native.batch_put(batch, KEY_SCHEMA, u32_value(SCHEMA_VERSION))
     Native.batch_put(batch, KEY_IDENTITY, identity)
     Native.batch_put(batch, KEY_HEAD, head_value(0, 0))
+    Native.batch_put(batch, KEY_TAIL, tail_value(Tail {}, Tail {}))
     let error: u64 = 0
     Native.batch_write(db, write, batch, mut error)
     check(error, "initialize")?
 }
 
+/// The value of the clean mark: the head record and the tip hash, so it names one chain.
+priv fn mark_value(height: u64, immutable: u64, tip: wire.Tip) -> Vec<u8> {
+    let out = head_value(height, immutable)
+    if tip.point is .At { hash, .. } { for i in 0..32u64 { out.push(hash[i]) } }
+    out
+}
+
+/// Writes the clean mark with `value`, or removes it, synced.
+priv fn write_mark(db: DbRef, write: WriteRef, value: Option<Vec<u8>>) needs { Native } fails { Error } {
+    let batch = Native.batch_create()
+    defer Native.batch_destroy(batch)
+    if value is .Some(bytes) { Native.batch_put(batch, KEY_CLEAN, bytes) } else { Native.batch_delete(batch, KEY_CLEAN) }
+    let error: u64 = 0
+    Native.batch_write(db, write, batch, mut error)
+    check(error, "clean mark")?
+}
+
 priv fn chain_at(db: DbRef, read: ReadRef, height: u64) -> ChainEntry needs { Native } fails { Error } {
-    let record: [u8; 48] = [0; 48]
+    let record: [u8; 64] = [0; 64]
     if !db_read(db, read, height_key(KIND_CHAIN, height), mut record)? {
         fail corrupt("chain entry is missing")
     }
@@ -589,15 +730,42 @@ priv fn Pending.put_staged(p: Pending, blocks: Vec<Block>) needs { Native } {
     }
 }
 
+/// Undo records of a change of more blocks than this are stored compressed. At the tip, where a
+/// pin reads the records, they stay raw.
+priv const RAW_UNDO_BLOCKS: u64 = 8
+
+/// The undo record of the `u` record `value`: the value itself in a derived store, else the record
+/// that it names in a segment, checked.
+priv fn read_undo(s: Store, mut files: Records, value: [u8]) -> Vec<u8> needs { Native } fails { Error } {
+    if s.derived { return value.to_vec() }
+    let undo = decode_undo_place(value)?
+    let stored = std.bytes.Bytes.zeroed(undo.place.len.to_u64())
+    Records.read(mut files, s.dir, undo.place.segment, undo.place.offset, mut stored.slice_mut(0, stored.len()))?
+    let record = if undo.place.len == undo.len {
+        stored.into_vec()
+    } else {
+        std.compress.deflate.inflate_raw(stored.view_of(), undo.len.to_u64()) catch {
+            _ => fail corrupt("undo record does not inflate")
+        }
+    }
+    if record.len() != undo.len.to_u64() || Native.crc32c(record.view_of()) != undo.crc {
+        fail corrupt("undo record differs from its checksum")
+    }
+    record
+}
+
 /// Stages the state as it was after `target` blocks, and drops the records of the blocks above.
 priv fn undo_above(s: Store, mut pending: Pending, target: u64) needs { Native } fails { Error } {
     // Oldest first: the first entry of a key holds its value after `target` blocks, so each
     // restored value is copied once, however often the blocks above changed it.
     let key = ByteKey.new([])
+    let files = Records { kind: FILE_UNDO }
+    defer Records.close(mut files)
     for height in target + 1..=s.height {
-        let .Some(record) = db_get(s.db, s.read, height_key(KIND_UNDO, height))? else {
+        let .Some(value) = db_get(s.db, s.read, height_key(KIND_UNDO, height))? else {
             fail corrupt("undo record is missing")
         }
+        let record = read_undo(s, mut files, value.view_of())?
         let at: u64 = 0
         for _ in 0..undo_count(record, mut at)? {
             let entry = undo_entry(record, mut at)?
@@ -610,22 +778,29 @@ priv fn undo_above(s: Store, mut pending: Pending, target: u64) needs { Native }
         let hash = chain_at(s.db, s.read, height)?.hash
         pending.staged.insert(ByteKey.new(prefixed_key(KIND_HASH, hash)), .Gone)
         Native.batch_delete(pending.batch, height_key(KIND_CHAIN, height))
-        Native.batch_delete(pending.batch, height_key(KIND_BLOCK, height))
         Native.batch_delete(pending.batch, height_key(KIND_UNDO, height))
     }
 }
 
-/// Adds `blocks` above `target` to the change and returns the new tip.
+/// Adds `blocks` above `target` to the change: their bytes and undo records go to the segment
+/// files, the records that name them to the batch. Returns the new tip, and the segment of the
+/// first undo record that the change appended.
 priv fn apply(
     s: Store,
     mut pending: Pending,
+    mut files: Files,
     target: u64,
     blocks: Vec<Block>,
     immutable: u64,
-) -> wire.Tip needs { Native } fails { Error } {
+) -> (wire.Tip, Option<u32>) needs { Native } fails { Error } {
     let tip = if target == s.height { s.tip } else { tip_at(s.db, s.read, target)? }
-    // One undo record at a time, built here and copied into the batch.
+    // One undo record at a time, built here.
     let record = std.bytes.Bytes.new()
+    let compress = !s.derived && blocks.len() > RAW_UNDO_BLOCKS
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let packed: Vec<u8> = []
+    let chain: Vec<ChainEntry> = Vec.with_capacity(blocks.len())
+    let appended: Option<u32> = .None
     for i in 0..blocks.len() {
         let height = target + i + 1
         if tip.point is .At { hash, .. } {
@@ -648,20 +823,32 @@ priv fn apply(
             }
             pending.staged.insert(move key, .Write { block: i, write, fresh })
         }
-        if kept { Native.batch_put(pending.batch, height_key(KIND_UNDO, height), record.view_of()) }
+        if kept && s.derived {
+            Native.batch_put(pending.batch, height_key(KIND_UNDO, height), record.view_of())
+        } else if kept {
+            if compress {
+                packed.clear()
+                let _ = std.compress.deflate.deflate_level_with_scratch_into(record.view_of(), 1, mut scratch, mut packed)
+            }
+            let smaller = compress && packed.len() < record.len()
+            let place = Appender.append(mut files.undo, s.dir, if smaller { packed.view_of() } else { record.view_of() })?
+            let undo = UndoPlace { place, len: record.len().to_u32(), crc: Native.crc32c(record.view_of()) }
+            Native.batch_put(pending.batch, height_key(KIND_UNDO, height), undo_value(undo))
+            if appended is .None { appended = .Some(place.segment) }
+        }
+        let bytes = blocks[i].bytes.view_of()
+        let place = if bytes.is_empty() { Place { segment: 0, offset: 0, len: 0 } } else { Appender.append(mut files.blocks, s.dir, bytes)? }
+        let hash = blocks[i].hash
+        chain.push(ChainEntry { slot: blocks[i].slot, number: blocks[i].number, hash, place, crc: Native.crc32c(bytes) })
         pending.staged.insert(move index, .Value(u64_value(height)))
-        tip = wire.Tip { point: .At { slot: blocks[i].slot, hash: blocks[i].hash }, number: blocks[i].number }
+        tip = wire.Tip { point: .At { slot: blocks[i].slot, hash }, number: blocks[i].number }
     }
     // The keys of these records rise with the height. Put in one kind at a time, each lands next
     // to the one before it, which spares the memtable a search.
-    for i in 0..blocks.len() {
-        let entry = ChainEntry { slot: blocks[i].slot, number: blocks[i].number, hash: blocks[i].hash }
-        Native.batch_put(pending.batch, height_key(KIND_CHAIN, target + i + 1), chain_value(entry))
+    for i in 0..chain.len() {
+        Native.batch_put(pending.batch, height_key(KIND_CHAIN, target + i + 1), chain_value(chain[i]))
     }
-    for i in 0..blocks.len() {
-        Native.batch_put(pending.batch, height_key(KIND_BLOCK, target + i + 1), blocks[i].bytes)
-    }
-    tip
+    (tip, appended)
 }
 
 priv fn is_empty(db: DbRef, read: ReadRef) -> bool needs { Native } fails { Error } {

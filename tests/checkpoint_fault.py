@@ -12,9 +12,10 @@ SIGTERM while it syncs. The prefix must reach checkpoints of several 2 MiB chunk
 does from about 230,000 blocks. The stock node is the only peer of the relay and the control
 of every answer. All cases take about 45 minutes on 8 cores; --case runs a few of them.
 
-Two seeds come from `marrow replay`, killed right before a checkpoint write: "first" has no
-checkpoint, and "rotate" two multi-chunk checkpoints, so the next write replaces the older
-one. Each case copies a seed. The `import` cases continue the archive import, kill it inside a
+Three seeds come from `marrow replay`, killed right before a checkpoint write: "first" has no
+checkpoint, and "rotate" and "rotate3" two multi-chunk checkpoints, so the next write replaces
+the older one, in one slot or the other. The relay writes its own at most every k blocks and
+every two minutes, so one process writes only one here. Each case copies a seed. The `import` cases continue the archive import, kill it inside a
 checkpoint write, then continue again without first opening the database in a relay. No partial
 state may reach stdout. A peerless relay must then serve the stock state and block samples.
 The other cases let `marrow run` sync from the stock node and interrupt a checkpoint write.
@@ -35,6 +36,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -57,8 +59,8 @@ ERA_QUERIES = [[0], [1], [3], [7], [8], [11], [12], [13], [16], [19, []], [20, [
                [9, [13]], [9, [7]]]
 
 # name: (seed, write, chunk, stage, power loss, then, full). `write` counts the checkpoint
-# writes of the process: in "rotate" write 1 replaces the older of two immutable
-# checkpoints, write 2 the other one. Chunk "mid" is the middle one of the newest seed
+# writes of the process: from "rotate" write 1 replaces the older of two immutable
+# checkpoints, from "rotate3" the one in the other slot. Chunk "mid" is the middle one of the newest seed
 # checkpoint, chunk "head" the last one, with the header.
 CASES = {
     'rotate-before': ('rotate', 1, '0', 'before', False, 'tip', False),
@@ -72,8 +74,8 @@ CASES = {
     'rotate-head-power': ('rotate', 1, 'head', 'unsynced', True, 'tip', False),
     'rotate-head-unsynced': ('rotate', 1, 'head', 'unsynced', False, 'tip', False),
     'rotate-head-synced': ('rotate', 1, 'head', 'synced', True, 'tip', False),
-    'next-cleared': ('rotate', 2, '0', 'synced', False, 'tip', False),
-    'next-head-torn': ('rotate', 2, 'head', 'torn', False, 'tip', False),
+    'next-cleared': ('rotate3', 1, '0', 'synced', False, 'tip', False),
+    'next-head-torn': ('rotate3', 1, 'head', 'torn', False, 'tip', False),
     'first-head-torn': ('first', 1, 'head', 'torn', False, 'immutable', True),
     'first-head-power': ('first', 1, 'head', 'unsynced', True, 'immutable', True),
     'first-head-synced': ('first', 1, 'head', 'synced', False, 'immutable', True),
@@ -146,7 +148,7 @@ class Lab:
         assert settle(db, process.pid, False)[1] == 'before'
         disk = Disk(db.report)
         published = sorted(disk.slots.values())
-        assert len(published) == after and all(chunks > 1 and h <= disk.immutable for h, chunks in published), \
+        assert len(published) == min(after, 2) and all(chunks > 1 and h <= disk.immutable for h, chunks in published), \
             (published, disk.immutable)
         print(f'{self.name}: seed "{name}": height {disk.height}, immutable {disk.immutable}, checkpoints '
               f'(height, chunks) {published}, killed before the next write, {time.monotonic() - started:.0f} s',
@@ -303,14 +305,16 @@ def ready(lab, db, run, height, expected, validate):
     log = run.log.read_text()
     if expected is None:
         doing, done = ('validating', 'validated') if validate else ('replaying', 'replayed')
-        assert f'{doing} {height} stored blocks from genesis' in log and 'checkpoint' not in log, log[-600:]
+        assert f'{doing} {height} stored blocks from genesis' in log and 'local checkpoint' not in log, log[-600:]
         assert f'{done} {height} stored blocks from genesis in ' in log, log[-600:]
         replayed = height
     else:
         replayed = height - expected
         assert f'replaying {height} stored blocks against local checkpoint at height {expected}' in log, log[-600:]
         assert f'recovered from local checkpoint at height {expected}; replayed {replayed} blocks in ' in log, log[-600:]
-    assert run.listening() == height and recovering > 0, (run.listening(), recovering)
+    # A recovery of a few blocks can end between two samples of the metrics.
+    took = int(re.search(r'(?:replayed|validated) \d+ [a-z ]+ in (\d+) ms', log)[1])
+    assert run.listening() == height and (recovering > 0 or took < 200), (run.listening(), height, recovering, took)
     with lab.client(db) as client:
         found = answers(client)
     assert n2c.decode(found['[3]']) == wanted
@@ -400,7 +404,7 @@ def exercise(lab, seeds, name, keep):
         assert run.stopped_at() == Disk(db.report).height and not db.socket.exists()
     batch, fired = settle(db, pid, power)
     assert fired == stage and (batch['header'] >= 0 if chunk == 'head' else batch['chunk'] == int(chunk)), batch
-    if seed_name == 'rotate':  # the older checkpoint is replaced first
+    if seed_name.startswith('rotate'):  # the older checkpoint is replaced first
         assert batch['slot'] == sorted(before.slots, key=before.slots.get)[write - 1], (batch, before.slots)
     lost = db.power_off() if power else []
     disk = Disk(db.report)
@@ -455,6 +459,9 @@ def main():
                 seeds['first'] = lab.seed('first', 0)
             if any(CASES[name][0] == 'rotate' for name in names):
                 seeds['rotate'] = lab.seed('rotate', 2)
+            if any(CASES[name][0] == 'rotate3' for name in names):
+                # One write later, so that the next one takes the other slot.
+                seeds['rotate3'] = lab.seed('rotate3', 3)
             results = [exercise(lab, seeds, name, args.keep) for name in names]
         except BaseException:
             for log in sorted(lab.work.glob('*.log'), key=lambda p: p.stat().st_mtime)[-3:]:

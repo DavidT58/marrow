@@ -8,6 +8,8 @@ pub struct Inspection {
     priv snapshot: store.Snapshot
     priv target: u64
     priv expected: wire.Tip
+    // The checkpoint that [[History.inspect]] found, while it loads.
+    priv loading: Option<Recovery> = .None
 }
 
 /// The highest retained journal at which both branches agree. Hash equality
@@ -27,7 +29,8 @@ priv fn shared(h: History, db: store.Store, snapshot: store.Snapshot, target: u6
 /// Use this only if the requested state cannot be borrowed directly. Do not
 /// copy the writer's ledger on every acquisition, admission or block. Rewind
 /// a private copy to the intersection. If that point has since left the
-/// volatile window, the pinned history still suffices to rebuild from origin.
+/// volatile window, start from a local checkpoint at or below it. Without one
+/// the state is gone (`SnapshotGone`): never rebuild it from origin.
 pub fn History.inspect(h: History, db: store.Store, live: ledger.State, pin: store.Pin,
     launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> Inspection
     needs { store.Native, headers.Native } fails { Error } {
@@ -41,11 +44,18 @@ pub fn History.inspect(h: History, db: store.Store, live: ledger.State, pin: sto
     let at = if h.fork_height(expected.point) == .Some(target) { target } else {
         shared(h, db, snapshot, target) catch { e => fail Error.Store { error: e } }
     }
+    let loading: Option<Recovery> = .None
     let state = if at == 0 {
-        ledger.start(launch, profile, seed) catch {
+        let fresh = ledger.start(launch, profile, seed) catch {
             headers.NativeFault { call, code } => fail Error.Native { call, code },
             e => fail Error.Ledger { error: e },
         }
+        if target > 0 {
+            let recovery = Recovery.new(fresh, h.k)?
+            if !recovery.use_checkpoint(db, target, snapshot)? { fail Error.Store { error: .SnapshotGone } }
+            loading = .Some(move recovery)
+        }
+        fresh
     } else {
         let old = live.clone()
         old.clear_pending() catch { e => fail Error.Ledger { error: e } }
@@ -55,21 +65,32 @@ pub fn History.inspect(h: History, db: store.Store, live: ledger.State, pin: sto
         }
         old
     }
-    Inspection { state, snapshot, target, expected }
+    Inspection { state, snapshot, target, expected, loading }
 }
 
 /// Work in bounded turns. Never follow the current branch to fill a gap in
-/// the acquired one. The snapshot lease applies even during a long replay.
+/// the acquired one. The blocks of the acquired branch were validated when
+/// this node committed them, so they are only reapplied.
 pub fn Inspection.advance(mut r: Inspection, db: store.Store) -> bool
     needs { store.Native, headers.Native, plutus.Native } fails { Error } {
+    if r.loading.take() is .Some(recovery) {
+        if !recovery.restore(db, mut r.state)? {
+            r.loading = .Some(move recovery)
+            return false
+        }
+    }
     let deadline = std.perf.now_ns() + 2_000_000
     while r.state.height < r.target {
         let height = r.state.height + 1
         let block = db.block_at(height, .Some(r.snapshot)) catch { e => fail Error.Store { error: e } }
+        let point = db.point_at(height, .Some(r.snapshot)) catch { e => fail Error.Store { error: e } }
         let .Some(raw) = block else {
             fail Error.Corrupt { height, reason: "missing acquired block" }
         }
-        let _ = r.state.apply(raw.view_of()) catch {
+        let .Some(.At { hash, .. }) = point else {
+            fail Error.Corrupt { height, reason: "missing acquired point" }
+        }
+        let _ = r.state.reapply(raw.view_of(), hash) catch {
             headers.NativeFault { call, code } => fail Error.Native { call, code },
             e => fail Error.Ledger { error: e },
         }

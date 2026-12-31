@@ -83,15 +83,34 @@ pub struct Request {
     pub clock: Clock
 }
 
-/// The one intent of a slot.
-@derive(Eq, Show)
+/// The one intent of a slot: the four values of its candidate that a signer reads from the header
+/// body, and the producer's evidence when `Guard.reserve` made it.
+@derive(Eq)
 pub struct Reservation {
     pub slot: u64
-    pub era: u64
     pub number: u64
-    pub parent_slot: u64
-    pub parent_hash: [u8; 32]
+    /// `.None` only for the first block of a chain without Byron history, which `reserve` does
+    /// not take.
+    pub parent_hash: Option<[u8; 32]>
     pub digest: [u8; 32]
+    /// `.None` for `Guard.record`, which has no producer evidence.
+    pub evidence: Option<Evidence>
+}
+
+// Written by hand: `Option<[u8; 32]>` has no `Show`.
+impl std.Show for Reservation {
+    fn show(x: Self, mut s: str) {
+        let parent = if x.parent_hash is .Some(hash) { std.enc.hex_str(hash) } else { "none" }
+        s.push("Reservation { slot: ${x.slot}, number: ${x.number}, parent_hash: $parent")
+        s.push(", digest: ${std.enc.hex_str(x.digest)}, evidence: ${x.evidence} }")
+    }
+}
+
+/// What a producer knows about its candidate that a signer does not.
+@derive(Copy, Eq, Show)
+pub struct Evidence {
+    pub era: u64
+    pub parent_slot: u64
     /// The grant generation of the first reservation.
     pub generation: u64
 }
@@ -239,46 +258,86 @@ priv fn decide(mut s: State, limits: Limits, r: Request, tip: wire.Tip, time: er
     let c = r.candidate
     if c.binding != s.binding { fail .WrongBinding }
     learn(mut s, r.grant)?
-    let replay: Option<Reservation> = match s.held {
-        .Some(h) if h.slot == c.slot => {
-            if !same_intent(h, c) { fail .Conflict { held: h.clone() } }
-            .Some(h.clone())
-        },
-        _ => {
-            if c.slot < s.floor { fail .Closed { floor: s.floor } }
-            .None
-        },
+    let .At { slot: parent_slot, hash: parent_hash } = c.parent else { fail .StaleParent }
+    let intent = Reservation {
+        slot: c.slot, number: c.number, parent_hash: .Some(parent_hash), digest: c.digest,
+        evidence: .Some(Evidence { era: c.era, parent_slot, generation: r.grant.generation }),
     }
+    let replay = held_for(s, intent)?
     owns(s, r.grant, c.slot)?
     on_time(limits, r.clock, c, time)?
     extends(c, tip)?
     if !proves(r.receipt, c) { fail .BadReceipt }
     match move replay {
-        .Some(h) => return h,
-        .None => (),
+        .Some(h) => h,
+        // `owns` holds the slot below the end of the grant, so the floor cannot overflow.
+        .None => keep(mut s, move intent),
     }
-    let .At { slot: parent_slot, hash: parent_hash } = c.parent else { fail .StaleParent }
-    let intent = Reservation {
-        slot: c.slot, era: c.era, number: c.number, parent_slot, parent_hash, digest: c.digest,
-        generation: r.grant.generation,
+}
+
+/// The decision of [[Guard.record]]: the conflict and floor rules of [[decide]], the slots of
+/// other holders, and the journal's grant when it has one.
+priv fn claim(mut s: State, move intent: Reservation) -> Reservation fails { Error } {
+    if s.conflicted && s.grant is .Some(g) { fail .ConflictingGrant { generation: g.generation } }
+    let replay = held_for(s, intent)?
+    match s.grant {
+        .Some(g) => owns(s, g, intent.slot)?,
+        .None => {
+            // A grant ends before the last slot of u64, so none can hold it. This also keeps the
+            // floor below the overflow.
+            if intent.slot == std.u64.MAX { fail .OutsideGrant }
+            uncontested(s, intent.slot)?
+        },
     }
+    match move replay {
+        .Some(h) => h,
+        .None => keep(mut s, move intent),
+    }
+}
+
+/// The held intent when `intent` repeats it. Another intent for the held slot fails, and so does
+/// one for another slot below the floor.
+priv fn held_for(s: State, intent: Reservation) -> Option<Reservation> fails { Error } {
+    match s.held {
+        .Some(h) if h.slot == intent.slot => {
+            if !same_intent(h, intent) { fail .Conflict { held: h.clone() } }
+            .Some(h.clone())
+        },
+        _ => {
+            if intent.slot < s.floor { fail .Closed { floor: s.floor } }
+            .None
+        },
+    }
+}
+
+/// Two intents for one slot are the same when the candidate is. Evidence compares only when both
+/// have it.
+priv fn same_intent(h: Reservation, other: Reservation) -> bool {
+    let same = h.number == other.number && h.parent_hash == other.parent_hash && h.digest == other.digest
+    match (h.evidence, other.evidence) {
+        (.Some(a), .Some(b)) => same && a.era == b.era && a.parent_slot == b.parent_slot,
+        _ => same,
+    }
+}
+
+/// Keeps a new intent and moves the floor past its slot, which is below `std.u64.MAX`.
+priv fn keep(mut s: State, move intent: Reservation) -> Reservation {
     s.held = .Some(intent.clone())
-    // `owns` holds the slot below the end of the grant, so this cannot overflow.
-    s.floor = c.slot + 1
+    s.floor = intent.slot + 1
     s.changed = true
     intent
 }
 
-priv fn same_intent(h: Reservation, c: Candidate) -> bool {
-    h.slot == c.slot && h.era == c.era && h.number == c.number && h.digest == c.digest
-        && c.parent == wire.Point.At { slot: h.parent_slot, hash: h.parent_hash }
-}
-
-/// `learn` has made `g` the current grant. It must name this holder and cover the slot, and no
+/// `g` is the current grant of the journal. It must name this holder and cover the slot, and no
 /// grant may have given the slot to another holder.
 priv fn owns(s: State, g: Grant, slot: u64) fails { Error } {
     if g.holder != s.holder { fail .NotOwner { holder: g.holder } }
     if slot < g.from || slot >= g.until { fail .OutsideGrant }
+    uncontested(s, slot)?
+}
+
+/// No grant gave the slot to another holder.
+priv fn uncontested(s: State, slot: u64) fails { Error } {
     for r in s.others {
         if r.from <= slot && slot < r.until { fail .Contested }
     }

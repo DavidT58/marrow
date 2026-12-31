@@ -20,6 +20,9 @@ case ${1-} in
                 packages=(pkg/{profiles,parameters,genesis,topology,wire,blocks,eras,handshake,offercheck,exchange,txwire,localtx,localquery,txseq,transaction,outputs,peer,download})
             else
                 packages=(pkg/*)
+                # pkg/signer links it. The relay does not.
+                bash native/signer/build.sh build
+                bash native/signer/build.sh check
             fi
             blood --frozen check "${packages[@]}"
             blood --frozen lint "${packages[@]}"
@@ -33,6 +36,13 @@ case ${1-} in
                 python3 tests/operator_contract.py "$bin/marrow"
             fi
         fi
+        ;;
+    signer)
+        # The signer for private networks. The relay and its release bundle do not contain it.
+        bash scripts/headers.sh build
+        bash native/signer/build.sh build
+        bash native/signer/build.sh check
+        blood --frozen build signer.main -o "$bin/marrow-signer"
         ;;
     m0)
         # Do not let a cached pass count as a new execution of a native proof.
@@ -66,5 +76,5 @@ case ${1-} in
         "$iso" run -- "$bin/storecheck"
         echo 'M0: offline build and acceptance checks passed'
         ;;
-    *) echo 'usage: make build | make m0 | make m1 | make check' >&2; exit 2 ;;
+    *) echo 'usage: make build | make signer | make m0 | make m1 | make check' >&2; exit 2 ;;
 esac

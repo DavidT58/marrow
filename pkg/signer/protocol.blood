@@ -1,0 +1,149 @@
+namespace signer
+
+// The frames on the signer's socket. Each frame is `length:u32 type:u8 fields`, big-endian; the
+// length counts the type and the fields. The producer sends one request and reads its reply before
+// the next one. A frame that is none of these ends the signer, and so does the end of the stream.
+//
+//   request   type  fields
+//   Hello     0x00  none
+//   Evaluate  0x01  slot:u64 epoch_nonce:32
+//   Sign      0x02  slot:u64 block_number:u64 has_previous:u8 previous_hash:32 header_body:1..4096
+//
+// `has_previous` 1 goes with the hash of the parent block. 0 goes with 32 zero bytes, for the
+// first block of a chain without Byron history: its number is 0, and its body has no previous
+// hash.
+//
+//   reply     type  fields
+//   Hello     0x80  network_magic:u32 genesis_hash:32 pool_id:28 vrf_vkey:32
+//                   first_kes_period:u64 last_kes_period:u64 certificate_cbor:rest
+//   Evaluate  0x81  vrf_output:64 vrf_proof:80
+//   Sign      0x82  kes_signature:448
+//   Refused   0xff  code:u8 journal_floor:u64          only for Sign
+//
+// Codes of Refused (`Refusal.code`): 1 the slot is below the journal floor, 2 the slot holds
+// another body, 3 KES period not usable, 4 not a canonical header body, 5 slot, 6 block number,
+// 7 previous hash, 8 issuer key, 9 VRF key, 10 certificate, 11 the journal's grant does not give
+// the slot, 12 the journal failed (the signer ends).
+
+priv const HELLO: u8 = 0x00
+priv const EVALUATE: u8 = 0x01
+priv const SIGN: u8 = 0x02
+/// A reply's type is its request's type with this bit.
+priv const REPLY: u8 = 0x80
+priv const REFUSED: u8 = 0xff
+/// The most bytes of a header body; a Praos one takes about 500.
+pub const MAX_BODY: u64 = 4096
+/// A `Sign` request before its body: type, slot, block number, flag and previous hash.
+priv const SIGN_HEAD: u64 = 50
+priv const MAX_REQUEST: u64 = SIGN_HEAD + MAX_BODY
+
+/// Bytes from the producer that are no request.
+@derive(Eq, Show)
+pub struct BadFrame {
+    pub what: str
+}
+
+/// Answers one request (its type and fields) with one reply frame in `reply`. False after a
+/// journal failure: the signer must then end.
+fn Signer.answer(mut s: Signer, request: [u8], mut reply: std.bytes.Bytes) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, Native, headers.Native } fails { BadFrame, headers.NativeFault }
+{
+    let size = request.len()
+    if size == 0 { fail BadFrame { what: "an empty request" } }
+    let kind = request[0]
+    reply.clear()
+    reply.push_u32_be(0)
+    let keep = true
+    if kind == HELLO && size == 1 {
+        reply.push_byte(REPLY | HELLO)
+        reply.push_u32_be(s.network.magic)
+        reply.push_bytes(s.network.genesis)
+        reply.push_bytes(s.pool)
+        reply.push_bytes(s.keys.vrf_vkey)
+        reply.push_u64_be(s.certificate.kes_period)
+        reply.push_u64_be(s.last_period())
+        reply.push_bytes(s.certificate.bytes)
+    } else if kind == EVALUATE && size == 41 {
+        let output: [u8; 64] = [0; 64]
+        let proof: [u8; 80] = [0; 80]
+        s.evaluate(std.bytes.load_u64_be(request, 1), request[9..], mut output, mut proof)?
+        reply.push_byte(REPLY | EVALUATE)
+        reply.push_bytes(output)
+        reply.push_bytes(proof)
+    } else if kind == SIGN && size > SIGN_HEAD && size <= MAX_REQUEST {
+        let slot = std.bytes.load_u64_be(request, 1)
+        let number = std.bytes.load_u64_be(request, 9)
+        let parent = previous(request[17], request[18..SIGN_HEAD])?
+        let signature: [u8; 448] = [0; 448]
+        match s.sign(slot, number, parent, request[SIGN_HEAD..], mut signature)? {
+            .None => {
+                reply.push_byte(REPLY | SIGN)
+                reply.push_bytes(signature)
+                std.sys.Stdio.eprintln("marrow-signer: signed slot $slot, block $number")
+            },
+            .Some(refusal) => {
+                reply.push_byte(REFUSED)
+                reply.push_byte(refusal.code())
+                reply.push_u64_be(s.guard.floor())
+                std.sys.Stdio.eprintln("marrow-signer: refused slot $slot, block $number: $refusal")
+                keep = refusal.code() != JOURNAL_FAILED
+            },
+        }
+    } else {
+        fail BadFrame { what: "a request of type $kind with $size bytes" }
+    }
+    reply.put_u32_be(0, (reply.len() - 4).to_u32())
+    keep
+}
+
+/// The previous hash of a `Sign` request, from its flag and 32 bytes.
+priv fn previous(flag: u8, bytes: [u8]) -> Option<[u8; 32]> fails { BadFrame } {
+    let hash: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut hash, bytes)
+    if flag == 1 { return .Some(hash) }
+    if flag != 0 || hash != [0; 32] {
+        fail BadFrame { what: "a previous hash that does not fit its flag $flag" }
+    }
+    .None
+}
+
+/// Serves the requests of `socket` until the producer closes it between two requests (true) or the
+/// journal fails (false).
+pub fn Signer.serve(mut s: Signer, socket: std.os.Fd) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, Native, headers.Native }
+    fails { BadFrame, std.os.Errno, headers.NativeFault }
+{
+    let frame = std.bytes.Bytes.with_capacity(4 + MAX_REQUEST)
+    let reply = std.bytes.Bytes.with_capacity(512)
+    while receive(socket, mut frame)? {
+        let keep = s.answer(frame.view_of()[4..], mut reply)?
+        std.os.send_all(socket, reply.view_of())?
+        if !keep { return false }
+    }
+    true
+}
+
+/// Reads the next frame into `frame`. False when the producer closed the socket between two frames.
+priv fn receive(socket: std.os.Fd, mut frame: std.bytes.Bytes) -> bool
+    needs { std.os.Libc } fails { BadFrame, std.os.Errno }
+{
+    frame.clear()
+    if !fill(socket, mut frame, 4)? {
+        if frame.is_empty() { return false }
+        fail BadFrame { what: "the stream ends inside a frame" }
+    }
+    let length = std.bytes.load_u32_be(frame.view_of(), 0).to_u64()
+    if length == 0 || length > MAX_REQUEST { fail BadFrame { what: "a frame of $length bytes" } }
+    if !fill(socket, mut frame, 4 + length)? { fail BadFrame { what: "the stream ends inside a frame" } }
+    true
+}
+
+/// Reads until `frame` holds `want` bytes. False at the end of the stream.
+priv fn fill(socket: std.os.Fd, mut frame: std.bytes.Bytes, want: u64) -> bool
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    while frame.len() < want {
+        if frame.read_from_fd_upto(socket, want - frame.len())? == 0 { return false }
+    }
+    true
+}

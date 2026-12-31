@@ -14,6 +14,7 @@ make build                 # build .build/bin/marrow offline
 make m0                    # run native checks, recovery tests and clean runtime checks
 make m1                    # check six configurations and replay protocol traces
 make check                 # check and test the workspace
+make signer                # build the test signer for private networks, not part of a release
 make image                 # build and check the Linux bundle and both OCI entrypoints
 source "$HOME/.cache/marrow/m0/env"
 export LD_LIBRARY_PATH="$PWD/pkg/plutus/lib:$LD_LIBRARY_PATH"

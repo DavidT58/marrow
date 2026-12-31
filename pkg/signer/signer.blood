@@ -1,0 +1,191 @@
+namespace signer
+
+// The decisions of the signer. A KES signature leaves it only for a canonical Praos header body of
+// its own pool, keys and certificate, whose slot, block number and previous hash are those of the
+// request, after the journal of `forgeguard` holds that body for the slot. Only block 0 has no
+// previous hash.
+
+/// The public files of one producer and the directory of its journal.
+@derive(Eq, Show)
+pub struct Identity {
+    pub genesis: str
+    pub certificate: str
+    pub journal: str
+}
+
+/// The files of one signer.
+@derive(Eq, Show)
+pub struct Files {
+    pub identity: Identity
+    pub vrf_key: str
+    pub kes_key: str
+}
+
+/// Why a `Sign` request gets no signature.
+@derive(Eq, Show)
+pub enum Refusal {
+    /// The journal does not take the slot, or could not keep it.
+    Journal { error: forgeguard.Error }
+    /// The KES period of the slot is outside the certificate's, or the key is past it.
+    Period
+    /// The body is not a canonical Praos header body.
+    Header
+    Slot
+    Number
+    Parent
+    Pool
+    VrfKey
+    Certificate
+}
+
+/// The code of the refusal in its `Refused` frame.
+pub fn Refusal.code(r: Refusal) -> u8 {
+    match r {
+        .Journal { error } => match error {
+            .Closed { .. } => 1,
+            .Conflict { .. } => 2,
+            .NotOwner { .. } | .OutsideGrant | .Contested | .ConflictingGrant { .. } => 11,
+            _ => JOURNAL_FAILED,
+        },
+        .Period => 3,
+        .Header => 4,
+        .Slot => 5,
+        .Number => 6,
+        .Parent => 7,
+        .Pool => 8,
+        .VrfKey => 9,
+        .Certificate => 10,
+    }
+}
+
+/// The code of a journal that cannot keep a slot. The signer ends after it.
+priv const JOURNAL_FAILED: u8 = 12
+
+/// One signer: its identity, its hot keys and the journal of its slots.
+pub linear struct Signer {
+    priv network: Network
+    priv certificate: Certificate
+    /// BLAKE2b-224 of the cold key.
+    priv pool: [u8; 28]
+    priv keys: Keys
+    priv guard: forgeguard.Guard
+}
+
+/// Creates the journal of the producer for the instance `instance`. `floor` is the first slot that
+/// it may sign: after the last slot that another signer of these keys may have signed. An operator
+/// does this once. A journal is never created over another one.
+pub fn create_journal(identity: Identity, instance: str, floor: u64)
+    needs { std.sys.Fs, headers.Native } fails { BadFile, forgeguard.Error, headers.NativeFault }
+{
+    let network = Network.read(identity.genesis)?
+    let certificate = Certificate.read(identity.certificate)?
+    let pool = pool_id(certificate)?
+    forgeguard.Guard.create(identity.journal, binding(network, pool), instance_id(instance)?, floor)?
+}
+
+/// Reads and checks the network, the certificate and the keys, and opens the journal of
+/// `instance`.
+pub fn Signer.open(files: Files, instance: str) -> Signer
+    needs { std.sys.Fs, Native, headers.Native } fails { BadFile, forgeguard.Error, headers.NativeFault }
+{
+    let network = Network.read(files.identity.genesis)?
+    let certificate = Certificate.read(files.identity.certificate)?
+    let pool = pool_id(certificate)?
+    let keys = Keys.load(files.vrf_key, files.kes_key, certificate)?
+    errdefer Keys.wipe(move keys)
+    // The signer only records intents. The limits serve `reserve`, and zeros refuse it.
+    let limits = forgeguard.Limits { deadline_ms: 0, max_error_ms: 0 }
+    let guard = forgeguard.Guard.open(files.identity.journal, binding(network, pool), instance_id(instance)?, limits)?
+    Signer { network, certificate, pool, keys: move keys, guard: move guard }
+}
+
+/// Wipes the keys and releases the journal.
+pub fn Signer.close(move s: Signer) needs { std.sys.Fs, Native } {
+    let Signer { keys, guard, .. } = move s
+    keys.wipe()
+    guard.close()
+}
+
+/// The last KES period in which the ledger accepts the certificate and the key can sign.
+fn Signer.last_period(s: Signer) -> u64 {
+    s.certificate.kes_period.saturating_add(std.num.min(s.network.max_kes_evolutions, 64) - 1)
+}
+
+/// The certified VRF value of `slot`: the Praos input is BLAKE2b-256 of the slot (8 bytes,
+/// big-endian) and the epoch nonce, as `headers` checks it.
+fn Signer.evaluate(s: Signer, slot: u64, nonce: [u8], mut output: [u8], mut proof: [u8])
+    needs { Native, headers.Native } fails { headers.NativeFault }
+{
+    let seed = std.bytes.Bytes.with_capacity(40)
+    seed.push_u64_be(slot)
+    seed.push_bytes(nonce)
+    let input: [u8; 32] = [0; 32]
+    headers.blake2b(seed, mut input)?
+    checked(Native.vrf_prove(s.keys.vrf, input, mut proof, mut output), "marrow_signer_vrf_prove")?
+}
+
+/// The KES signature of the header body `body` for `slot`, `number` and `parent`, or why there is
+/// none. The journal holds the body before the key signs.
+fn Signer.sign(mut s: Signer, slot: u64, number: u64, parent: Option<[u8; 32]>, body: [u8],
+    mut signature: [u8])
+    -> Option<Refusal>
+    needs { std.sys.Fs, Native, headers.Native } fails { headers.NativeFault }
+{
+    let parsed = try decode_body(body)
+    let .Ok(header) = move parsed else { return .Some(.Header) }
+    if !std.bytes.eq(headers.signed_body(header), body) { return .Some(.Header) }
+    if header.slot != slot { return .Some(.Slot) }
+    if header.block_number != number { return .Some(.Number) }
+    // Only the first block of a chain without Byron history has no previous hash.
+    if header.prev_hash != parent || parent is .None && number != 0 { return .Some(.Parent) }
+    if header.issuer_vkey != s.certificate.cold_vkey { return .Some(.Pool) }
+    if header.vrf_vkey != s.keys.vrf_vkey { return .Some(.VrfKey) }
+    if header.hot_vkey != s.certificate.hot_vkey || header.opcert_counter != s.certificate.counter ||
+        header.opcert_kes_period != s.certificate.kes_period || header.opcert_signature != s.certificate.signature {
+        return .Some(.Certificate)
+    }
+    let period = slot / s.network.slots_per_kes_period
+    if period < s.certificate.kes_period || period > s.last_period() { return .Some(.Period) }
+    let digest: [u8; 32] = [0; 32]
+    headers.blake2b(body, mut digest)?
+    if (try s.guard.record(slot, number, parent, digest)) is .Err(error) {
+        return .Some(.Journal { error: error.clone() })
+    }
+    // The intent is durable. Evolve the key to the period, which forgets the older ones, and sign.
+    // The journal gives no slot of an older period, so the key is never behind here.
+    let target = period - s.certificate.kes_period
+    let current = std.bytes.load_u32_be(s.keys.kes, KES_KEY_BYTES).to_u64()
+    if target < current { return .Some(.Period) }
+    for _ in current..target {
+        checked(Native.kes_update(mut s.keys.kes), "marrow_signer_kes_update")?
+    }
+    checked(Native.kes_sign(mut s.keys.kes, body, mut signature), "marrow_signer_kes_sign")?
+    .None
+}
+
+/// Reads a Praos header body with the decoder of whole headers, which takes it with a signature.
+priv fn decode_body(body: [u8]) -> headers.Header fails { headers.Malformed } {
+    let whole = std.bytes.Bytes.with_capacity(body.len() + 452)
+    whole.push_byte(0x82)
+    whole.push_bytes(body)
+    whole.push_bytes(b"\x59\x01\xc0")
+    whole.resize(whole.len() + 448, 0)
+    headers.parse(whole)?
+}
+
+priv fn pool_id(certificate: Certificate) -> [u8; 28] needs { headers.Native } fails { headers.NativeFault } {
+    let pool: [u8; 28] = [0; 28]
+    headers.blake2b(certificate.cold_vkey, mut pool)?
+    pool
+}
+
+priv fn binding(network: Network, pool: [u8; 28]) -> forgeguard.Binding {
+    forgeguard.Binding { chain: forgeguard.Chain { magic: network.magic, genesis: network.genesis }, pool }
+}
+
+/// The journal instance that the operator names: BLAKE2b-128 of the name.
+priv fn instance_id(name: str) -> [u8; 16] needs { headers.Native } fails { headers.NativeFault } {
+    let id: [u8; 16] = [0; 16]
+    headers.blake2b(name, mut id)?
+    id
+}

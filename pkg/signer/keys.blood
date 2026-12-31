@@ -1,0 +1,124 @@
+namespace signer
+
+// The hot keys and the operational certificate that binds them to the pool. The keys stay in two
+// buffers that `Keys.wipe` zeroes; every other copy is wiped as soon as it was read.
+
+priv const VRF_KEY_BYTES: u64 = 64
+priv const KES_KEY_BYTES: u64 = 608
+/// The KES key and its evolution (u32, big-endian), which the key file does not store.
+priv const KES_STATE_BYTES: u64 = 612
+/// Above an operational certificate, which takes about 150 bytes.
+priv const MAX_CERTIFICATE: u64 = 256
+
+/// The operational certificate, `[[hot key, counter, first KES period, cold signature], cold key]`,
+/// as `cardano-cli node issue-op-cert` writes it.
+@derive(Eq, Show)
+pub struct Certificate {
+    pub hot_vkey: [u8; 32]
+    pub counter: u64
+    /// The first KES period of the hot key.
+    pub kes_period: u64
+    pub signature: [u8; 64]
+    pub cold_vkey: [u8; 32]
+    /// The CBOR of the file.
+    pub bytes: Vec<u8>
+}
+
+/// Reads the certificate and checks the cold key's signature on it.
+pub fn Certificate.read(path: str) -> Certificate
+    needs { std.sys.Fs, headers.Native } fails { BadFile, headers.NativeFault }
+{
+    let data: Vec<u8> = Vec.filled(MAX_CERTIFICATE, 0)
+    let len = read_envelope(path, "NodeOperationalCertificate", false, mut data)?
+    let parsed = try { parse_certificate(data[..len])? } catch { cbor.Error { .. } => .None }
+    let .Some(certificate) = move parsed else {
+        fail BadFile { path: path.clone(), what: "not an operational certificate" }
+    }
+    let signed = std.bytes.Bytes.with_capacity(48)
+    signed.push_bytes(certificate.hot_vkey)
+    signed.push_u64_be(certificate.counter)
+    signed.push_u64_be(certificate.kes_period)
+    if !headers.ed25519_verify(certificate.cold_vkey, certificate.signature, signed)? {
+        fail BadFile { path: path.clone(), what: "the cold signature does not verify" }
+    }
+    certificate
+}
+
+priv fn parse_certificate(data: [u8]) -> Option<Certificate> fails { cbor.Error } {
+    let d = cbor.Decoder.standard(data)?
+    if d.array(data)? != .Some(2) || d.array(data)? != .Some(4) { return .None }
+    let hot_vkey: [u8; 32] = [0; 32]
+    if !fixed(mut d, data, mut hot_vkey)? { return .None }
+    let counter = d.u64(data)?
+    let kes_period = d.u64(data)?
+    let signature: [u8; 64] = [0; 64]
+    let cold_vkey: [u8; 32] = [0; 32]
+    if !fixed(mut d, data, mut signature)? || !fixed(mut d, data, mut cold_vkey)? { return .None }
+    d.expect_end()?
+    .Some(Certificate { hot_vkey, counter, kes_period, signature, cold_vkey, bytes: data.to_vec() })
+}
+
+/// Reads a byte string of exactly `out.len()` bytes into `out`.
+priv fn fixed(mut d: cbor.Decoder, data: [u8], mut out: [u8]) -> bool fails { cbor.Error } {
+    let found = d.bytes_slice(data)?
+    if found.len() != out.len() { return false }
+    let _ = std.slice.copy_bytes(mut out, found)
+    true
+}
+
+/// The hot keys of the producer.
+pub linear struct Keys {
+    priv vrf: Vec<u8>
+    priv kes: Vec<u8>
+    pub vrf_vkey: [u8; 32]
+}
+
+/// Reads the VRF and KES signing keys and checks them: each file is private and of the right type
+/// and length, each key is whole, and the KES key is the one of the certificate.
+pub fn Keys.load(vrf_path: str, kes_path: str, certificate: Certificate) -> Keys
+    needs { std.sys.Fs, Native } fails { BadFile, headers.NativeFault }
+{
+    let keys = Keys { vrf: Vec.filled(VRF_KEY_BYTES, 0), kes: Vec.filled(KES_STATE_BYTES, 0), vrf_vkey: [0; 32] }
+    errdefer Keys.wipe(move keys)
+    read_key(vrf_path, "VrfSigningKey_PraosVRF", mut keys.vrf)?
+    match Native.vrf_public_key(keys.vrf, mut keys.vrf_vkey) {
+        1 => (),
+        0 => fail BadFile { path: vrf_path.clone(), what: "its public key does not fit its secret seed" },
+        code => fail headers.NativeFault { call: "marrow_signer_vrf_public_key", code },
+    }
+    read_key(kes_path, "KesSigningKey_ed25519_kes_2^6", mut keys.kes[..KES_KEY_BYTES])?
+    let hot_vkey: [u8; 32] = [0; 32]
+    match Native.kes_public_key(mut keys.kes, mut hot_vkey) {
+        1 => (),
+        0 => fail BadFile { path: kes_path.clone(), what: "the key does not sign: damaged or already evolved" },
+        code => fail headers.NativeFault { call: "marrow_signer_kes_public_key", code },
+    }
+    if hot_vkey != certificate.hot_vkey {
+        fail BadFile { path: kes_path.clone(), what: "the certificate names another KES key" }
+    }
+    move keys
+}
+
+/// Zeroes the keys.
+pub fn Keys.wipe(move k: Keys) needs { Native } {
+    let Keys { vrf, kes, .. } = move k
+    wipe(mut vrf)
+    wipe(mut kes)
+}
+
+/// Reads the signing key of an envelope, one CBOR byte string of `out.len()` bytes, into `out`.
+priv fn read_key(path: str, kind: str, mut out: [u8]) needs { std.sys.Fs, Native } fails { BadFile } {
+    // The CBOR head of the byte string takes at most 3 bytes for these lengths.
+    let encoded: Vec<u8> = Vec.filled(out.len() + 3, 0)
+    defer wipe(mut encoded)
+    let len = read_envelope(path, kind, true, mut encoded)?
+    let whole = try {
+        let d = cbor.Decoder.standard(encoded[..len])?
+        let found = d.bytes_slice(encoded[..len])?
+        d.expect_end()?
+        found.len() == out.len() && std.slice.copy_bytes(mut out, found) == out.len()
+    } catch {
+        cbor.Error { .. } => false,
+    }
+    if !whole { fail BadFile { path: path.clone(), what: "not a key of ${out.len()} bytes" } }
+}

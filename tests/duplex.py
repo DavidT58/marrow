@@ -28,7 +28,14 @@ control of a prime profile skips the demotion: its cardano-node 10.1.4 does not 
 
 A target that offers InitiatorOnly fails at the handshake. With --initiator-only, or on a
 legacy topology profile, it has to offer InitiatorOnly, and the lab peer starts nothing in
-the reverse direction.
+the reverse direction. A duplex target dials from its listening port.
+
+With --stock-peer a stock node of the profile is the direct other side, on P2P profiles. It
+sees the target dial from its listening port, also directly after a restart of the target. A
+node 11 peer matches the target as a behindFirewall local root and syncs from it over the
+target's dial. When both sides dial at once (iptables holds the SYNs in a nested network
+namespace until both are sent), the two dials make one connection that both use. The stock
+nodes run in PraosMode, since the chain is old.
 """
 import argparse
 import collections
@@ -41,6 +48,7 @@ import shutil
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -53,6 +61,8 @@ import reference
 import relay
 
 LAB_PORT = 24653
+PEER_PORT = 24655  # --stock-peer
+ESTABLISHED, SYN_SENT = '01', '02'
 CHAIN_SYNC, BLOCK_FETCH, TX_SUBMISSION, KEEP_ALIVE, PEER_SHARING = 2, 3, 4, 8, 10
 NAMES = {0: 'handshake', CHAIN_SYNC: 'chainsync', BLOCK_FETCH: 'blockfetch',
          TX_SUBMISSION: 'txsubmission', KEEP_ALIVE: 'keepalive', PEER_SHARING: 'peersharing'}
@@ -216,6 +226,9 @@ class Lab:
         assert self.target is None, 'the target opened a second connection'
         sock, _ = self.listener.accept()
         sock.settimeout(self.timeout)
+        port = sock.getpeername()[1]
+        assert not self.duplex or port == relay.RELAY_PORT, \
+            f'the target dialed from port {port}, not its listening port {relay.RELAY_PORT}'
         self.target = Stream('the target', sock)
         proposal, sdu = self.target.handshake(0)
         self.note('target', 0, 0, sdu)
@@ -520,6 +533,172 @@ def running(args, work, config, topology, sock, env):
             yield process
 
 
+def sockets():
+    """(local port, remote port, state) of each IPv4 TCP socket of this namespace."""
+    for line in Path('/proc/net/tcp').read_text().splitlines()[1:]:
+        fields = line.split()
+        yield int(fields[1].split(':')[1], 16), int(fields[2].split(':')[1], 16), fields[3]
+
+
+def group(port, **extra):
+    """A local root at `port` of loopback."""
+    return {'accessPoints': [{'address': '127.0.0.1', 'port': port}], 'advertise': False, 'trustable': True,
+            'hotValency': 1, 'warmValency': 1, **extra}
+
+
+def write_roots(path, groups):
+    path.write_text(json.dumps({'localRoots': groups, 'publicRoots': [], 'bootstrapPeers': None,
+                                'useLedgerAfterSlot': -1}))
+
+
+def peer_config(folder, sharing=False):
+    """The configuration of a stock node that reads the real time: PraosMode, since in Genesis mode
+    it disconnects from a peer whose AwaitReply names a tip as old as the ones of this chain."""
+    path = configure(folder, False, sharing)
+    text = path.read_text()
+    if text.lstrip().startswith('{'):
+        settings = consensus = json.loads(text)
+        if 'Configuration' in settings:  # the envelope format of node 11
+            consensus = settings['Configuration'].setdefault('Consensus', {})
+            consensus.pop('LowLevelGenesisOptions', None)  # only for GenesisMode
+        consensus['ConsensusMode'] = 'PraosMode'
+        path.write_text(json.dumps(settings))
+    return path
+
+
+def seed(database, info):
+    """A database of a stock node with the chain of the reference."""
+    (database / 'immutable').mkdir(parents=True)
+    source = Path(os.environ['REFERENCE_IMMUTABLE'])
+    for number in range(info['chunks']):
+        for suffix in ('chunk', 'primary', 'secondary'):
+            shutil.copy(source / f'{number:05}.{suffix}', database / 'immutable')
+    (database / 'protocolMagicId').write_text(str(info['magic']))
+
+
+def synced_from(log, port):
+    """Whether the ChainSync client of the stock node whose log this is follows the peer at `port`."""
+    return any('ChainSync.Client' in line and f'remoteAddress = 127.0.0.1:{port}' in line
+               for line in log.read_text(errors='replace').splitlines())
+
+
+@contextlib.contextmanager
+def stock_peer(folder, config, groups):
+    """The stock node of the profile at PEER_PORT with the local roots `groups`."""
+    folder.mkdir(exist_ok=True)
+    topology = folder / 'topology.json'
+    write_roots(topology, groups)
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, 'rb') as read, os.fdopen(write_fd, 'wb') as write:
+        command = [Path(os.environ['REFERENCE_CLI']).with_name('cardano-node'), 'run', '--config', config,
+                   '--topology', topology, '--database-path', folder / 'db', '--socket-path',
+                   folder / 'node.socket', '--host-addr', '127.0.0.1', '--port', str(PEER_PORT),
+                   '--shutdown-ipc', str(read_fd)]
+        with relay.running(command, folder, 'peer', ipc=(read, write)) as process:
+            yield process
+
+
+def wait_for(done, what, processes, timeout):
+    deadline = time.monotonic() + timeout
+    while not (value := done()):
+        for process in processes:
+            relay.check_running(process)
+        assert time.monotonic() < deadline, f'no {what} within {timeout} s'
+        time.sleep(0.1)
+    return value
+
+
+def at_point(sock, magic, version, wanted):
+    try:
+        with n2c.Client(sock, magic, timeout=10, version=version) as client:
+            return relay.point(client) == wanted
+    except (OSError, n2c.Bad):
+        return False
+
+
+def direct_setup(work):
+    info = json.loads(Path(os.environ['REFERENCE_READY']).read_text())
+    name = info['profile']
+    assert not name.startswith('vector-'), 'a node with a legacy topology dials from any port'
+    cardano = name.startswith('cardano-')
+    env = relay.historical_clock(info, work) if cardano else None
+    wanted = [info['tip']['slot'], bytes.fromhex(info['tip']['hash'])]
+    return info, cardano, env, (info['magic'], 23 if cardano else 18, wanted)
+
+
+def direct(args, work):
+    """The source port that a stock peer sees, also after a restart; a behindFirewall root (node
+    11); and, in a namespace of its own, a simultaneous dial."""
+    info, cardano, env, chain = direct_setup(work)
+    config = peer_config(work, args.sharing) if args.stock else configure(work, False, args.sharing)
+    topology, sock = work / 'topology.json', work / 'node.socket'
+    other = work / 'other'
+    other.mkdir()
+    settings, timeout = peer_config(other), max(args.timeout, 600)
+    write_roots(topology, [group(PEER_PORT)])
+    seen = lambda: {remote for local, remote, state in sockets()  # the peer dials the reference itself
+                    if local == PEER_PORT and state == ESTABLISHED and remote != info['port']}
+    with stock_peer(other / 'peer', settings, [group(info['port'])]) as peer:
+        wait_for(lambda: at_point(other / 'peer/node.socket', *chain), 'chain in the stock peer', [peer], timeout)
+        for start in ('first', 'second'):
+            with running(args, work, config, topology, sock, env) as process:
+                ports = wait_for(seen, 'link to the stock peer', [peer, process], timeout)
+                assert ports == {relay.RELAY_PORT}, f'{start} start: the stock peer sees source ports {ports}'
+                wait_for(lambda: at_point(sock, *chain), 'target tip', [peer, process], timeout)
+                assert seen() == {relay.RELAY_PORT}, f'{start} start: the stock peer sees source ports {seen()}'
+            left = sorted({state for local, remote, state in sockets()
+                           if (local, remote) == (relay.RELAY_PORT, PEER_PORT)})
+            print(f'{info["profile"]}: {start} start: the stock peer sees the source port {relay.RELAY_PORT}; '
+                  f'kernel states of that connection after the stop: {left}', flush=True)
+    if cardano:  # only node 11 reads behindFirewall
+        write_roots(topology, [group(PEER_PORT), group(info['port'])])
+        folder = other / 'firewall'
+        seed(folder / 'db', info)
+        with stock_peer(folder, settings, [group(relay.RELAY_PORT, behindFirewall=True)]) as peer, \
+                running(args, work, config, topology, sock, env) as process:
+            wait_for(lambda: synced_from(folder / 'peer.log', relay.RELAY_PORT),
+                     'ChainSync of the stock peer from its behindFirewall root', [peer, process], timeout)
+            assert seen() == {relay.RELAY_PORT}, f'the stock peer sees source ports {seen()}'
+        print(f'{info["profile"]}: the stock peer matched the target as its behindFirewall root and syncs from it '
+              f'over the dial of the target', flush=True)
+    crossing = work / 'cross'
+    crossing.mkdir()
+    subprocess.run(['unshare', '--user', '--map-current-user', '--keep-caps', '--net', '--', sys.executable,
+                    os.path.abspath(__file__), *sys.argv[1:], '--cross', str(crossing)], check=True)
+
+
+def crossed(args, work):
+    """Both sides dial at once: the SYNs wait until both are sent, so that the kernel makes one
+    connection of the two dials (TCP simultaneous open). Runs in its own network namespace."""
+    info, _, env, chain = direct_setup(work)
+    subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
+    rules = [['INPUT', '-p', 'tcp', '--syn', '--dport', str(port), '-j', 'DROP']
+             for port in (relay.RELAY_PORT, PEER_PORT)]
+    for rule in rules:
+        subprocess.run(['iptables', '-A', *rule], check=True)
+    other = work / 'other'
+    seed(other / 'peer/db', info)
+    config = peer_config(work, args.sharing) if args.stock else configure(work, False, args.sharing)
+    topology, sock = work / 'topology.json', work / 'node.socket'
+    write_roots(topology, [group(PEER_PORT)])
+    dials = {(relay.RELAY_PORT, PEER_PORT), (PEER_PORT, relay.RELAY_PORT)}
+    link = lambda: {(local, remote) for local, remote, state in sockets()
+                    if state == ESTABLISHED and {local, remote} & {relay.RELAY_PORT, PEER_PORT}}
+    timeout = max(args.timeout, 600)
+    with stock_peer(other / 'peer', peer_config(other), [group(relay.RELAY_PORT)]) as peer, \
+            running(args, work, config, topology, sock, env) as process:
+        wait_for(lambda: dials <= {(local, remote) for local, remote, state in sockets() if state == SYN_SENT},
+                 'dials of both sides', [peer, process], timeout)
+        for rule in rules:
+            subprocess.run(['iptables', '-D', *rule], check=True)
+        wait_for(lambda: link() == dials, 'one connection from the two dials', [peer, process], 60)
+        wait_for(lambda: at_point(sock, *chain), 'target tip over the crossed connection', [peer, process], timeout)
+        time.sleep(QUIET)
+        assert link() == dials, f'the connections changed to {link()}'
+    print(f'{info["profile"]}: both sides dialed at once: one connection, the target synced to block '
+          f'{info["tip"]["block"]} over it, and it stayed for {QUIET} s', flush=True)
+
+
 def table(sent, sender, mode):
     return ', '.join(f'{NAMES[protocol]} {count}' for (who, bit, protocol), count in sorted(sent.items())
                      if (who, bit) == (sender, mode)) or 'none'
@@ -614,10 +793,15 @@ if __name__ == '__main__':
                         help='restrict the local root, but not the node, to InitiatorOnly')
     parser.add_argument('--no-peer-sharing', dest='sharing', action='store_false')
     parser.add_argument('--timeout', type=int, default=60, help='seconds for each reply or step')
+    parser.add_argument('--stock-peer', action='store_true', help='a stock node is the direct other side')
+    parser.add_argument('--cross', type=Path, help=argparse.SUPPRESS)  # the dial in its own namespace
     args = parser.parse_args()
     if args.stock == bool(args.binary) or args.stock and args.mode != 'run':
         parser.error('give a Marrow executable, or --stock without --mode serve')
     if args.initiator_only and args.mode == 'serve':
         parser.error('--initiator-only sets DiffusionMode of the run mode')
+    if args.cross:
+        crossed(args, args.cross)
+        sys.exit()
     with tempfile.TemporaryDirectory(prefix='marrow-duplex-') as directory:
-        exercise(args, Path(directory))
+        (direct if args.stock_peer else exercise)(args, Path(directory))

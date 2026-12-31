@@ -22,6 +22,16 @@ what the stock peer sent: it delays each segment by --delay-ms, paces, holds or 
                  fetches for the deadline. Not for stock, which is linked statically.
     control      every link keeps the tail back: the run must stall. Not run by default.
 
+Near the tip both nodes must fetch for the deadline, which a historical chain cannot give the
+stock node. These scenarios run alone, without tools/reference: a stock producer forges on a
+private network (tip.py), with 12 links unless --peers says otherwise.
+
+    python3 tools/multisource/probe.py --scenarios near-tip,near-tip-stall [NAME=]BINARY... stock
+
+    near-tip         the bodies asked for each block, and the time from header to adoption
+    near-tip-stall   the first link asked for every --stall-every'th block sends half of it and
+                     holds the rest for --stall-seconds
+
 A scenario passes when the system reaches the stock tip, answers as the stock node does and
 serves stock blocks, and the fault applied. A stall is --stall seconds without a block that the
 system did not have and without a new tip. The limit of a BlockFetch message is 60 s, so a node
@@ -55,6 +65,7 @@ import links  # noqa: E402
 import n2c  # noqa: E402
 import reference  # noqa: E402
 import relay  # noqa: E402
+import tip as neartip  # noqa: E402
 
 
 @dataclasses.dataclass(frozen=True)
@@ -63,6 +74,7 @@ class Scenario:
     tail: bool = False  # the system has all but the last --tail blocks
     near: bool = False  # its wall clock is just after the tip
     every: bool = False  # each link has the fault, so the run must stall
+    live: bool = False  # a producer forges new blocks, see tip.py
 
 
 SCENARIOS = {
@@ -74,6 +86,8 @@ SCENARIOS = {
     "tail-close": Scenario("close", tail=True),
     "tip-silent": Scenario("silent", tail=True, near=True),
     "control": Scenario("silent", tail=True, every=True),
+    "near-tip": Scenario(live=True),
+    "near-tip-stall": Scenario("stall", live=True),
 }
 STALLED = "stalled: "
 
@@ -90,7 +104,8 @@ class System:
         self.name, self.stock = name, path == "stock"
         self.env = dict(os.environ)
         if self.stock:
-            self.binary = Path(os.environ["REFERENCE_CLI"]).with_name("cardano-node")
+            cli = os.environ.get("REFERENCE_CLI")  # near the tip, tip.py picks the release
+            self.binary = cli and Path(cli).with_name("cardano-node")
             return
         self.binary = Path(path).resolve(strict=True)
         library = self.binary.parent.parent / "lib"
@@ -297,8 +312,18 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("systems", nargs="+", metavar="[NAME=]BINARY|stock")
-    parser.add_argument("--scenarios", default=",".join(n for n in SCENARIOS if n != "control"))
-    parser.add_argument("--peers", type=int, default=3)
+    parser.add_argument("--scenarios", default=",".join(n for n, s in SCENARIOS.items()
+                                                        if n != "control" and not s.live))
+    parser.add_argument("--peers", type=int, help="links (default 3, near the tip 12)")
+    parser.add_argument("--blocks", type=int, default=60, help="near the tip: measured blocks")
+    parser.add_argument("--max-concurrency-deadline", type=int, default=2,
+                        help="near the tip: in the node configuration, as Prime and Vector set it")
+    parser.add_argument("--stall-every", type=int, default=4)
+    parser.add_argument("--stall-seconds", type=float, default=10)
+    parser.add_argument("--stock-release", default="10.1.4", help="near the tip: the stock node")
+    parser.add_argument("--require-max-lag-ms", type=float, metavar="M",
+                        help="near the tip: fail the last system when its p95 delay, or its "
+                             "longest delay of a stalled block, is over M ms above stock")
     parser.add_argument("--tail", type=int, default=32)
     parser.add_argument("--delay-ms", type=float, default=5)
     parser.add_argument("--slow-kib", type=float, default=256, help="KiB/s of the slow link")
@@ -316,6 +341,10 @@ def parse_args(argv):
     args.scenarios = args.scenarios.split(",")
     if unknown := [name for name in args.scenarios if name not in SCENARIOS]:
         parser.error(f"unknown scenarios {unknown}; choose from {', '.join(SCENARIOS)}")
+    live = {SCENARIOS[name].live for name in args.scenarios}
+    if len(live) > 1:
+        parser.error("the near-tip scenarios run alone: they need no tools/reference")
+    args.peers = args.peers or (12 if True in live else 3)
     if args.peers < 2 or args.tail < 1:
         parser.error("--peers must be at least 2 and --tail at least 1")
     if args.require_max_slowdown is not None and "clean" not in args.scenarios:
@@ -327,8 +356,35 @@ def parse_args(argv):
     return args
 
 
+def near_tip(args, argv):
+    """The scenarios with a producer, in private namespaces of their own."""
+    if (status := neartip.namespaced(argv, args.stock_release)) is not None:
+        return status
+    if args.logs:
+        args.logs.mkdir(parents=True, exist_ok=True)
+    results = []
+    with tempfile.TemporaryDirectory(prefix="tip-") as directory:
+        for scenario in args.scenarios:
+            for system in args.systems:
+                print(f"== {scenario}: {system.name}", flush=True)
+                facts = neartip.run(args, scenario, SCENARIOS[scenario].fault == "stall", system,
+                                    Path(directory))
+                results.append(facts)
+                print(neartip.table([facts]), *facts["problems"], sep="\n", flush=True)
+    neartip.judge(args, results)
+    print(neartip.table(results), flush=True)
+    for facts in results:
+        for problem in facts["problems"]:
+            print(f"FAIL {facts['scenario']} {facts['system']}: {problem}", flush=True)
+    if args.report:
+        args.report.write_text(json.dumps(results, indent=1) + "\n")
+    return 1 if any(facts["problems"] for facts in results) else 0
+
+
 def main(argv):
     args = parse_args(argv)
+    if SCENARIOS[args.scenarios[0]].live:
+        return near_tip(args, argv)
     info = json.loads(Path(os.environ["REFERENCE_READY"]).read_text())
     if info["host"] != "127.0.0.1" or {name for _, name in socket.if_nameindex()} != {"lo"}:
         raise SystemExit("run the probe under tools/reference/reference.py, in its private network")

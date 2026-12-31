@@ -16,7 +16,9 @@ import, fixtures/dingowire), so only probe.CORE is required from it; all answers
 While Marrow serves Dingo, three more peers each offer it a Byron transaction of the capture:
 one in the forms of cardano-node, which both modes must take, and two with the forms of Dingo
 0.103.3 (an id without its kind, a body in tag 24), which `serve` must take as Dingo does and
-`run` must refuse as cardano-node does. A capture without Byron transactions skips this.
+`run` must refuse as cardano-node does. In `serve`, Dingo is also Marrow's upstream after the
+restart, and a redemption from the second half, offered while the source is cut, must reach
+Dingo's mempool through Marrow. A capture without Byron transactions skips these.
 
 No public network, keys, transactions or submissions.
 """
@@ -40,6 +42,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'tools' / part) for part in ('reference', 'state', 'cluster', 'clients', 'sync')]
 import minicbor
+import n2c
 import nodes
 import peers
 import probe
@@ -50,25 +53,43 @@ SOURCE_LINK = 24650  # Marrow's only upstream: the stock node behind a link that
 # Blocks of one BlockFetch range, as Dingo's own client asks. Dingo 0.103.3 answers NoBlocks
 # to a range of more than max(3 k, 5000) blocks (ouroboros/blockfetch.go).
 RANGE = 500
-TX_SUBMISSION = 4
+TX_SUBMISSION, TX_MONITOR = 4, 9
 # Whether the id goes without its kind, and whether the body goes in tag 24 (Dingo's forms).
 BYRON_FORMS = {'cardano-node': (False, False), 'dingo': (True, True), 'dingo body': (False, True)}
 
 
-def byron_txs(immutable, chunks, count):
-    """The first `count` Byron transactions [tx, witnesses] of the capture."""
-    found = []
+def byron_txs(immutable, chunks):
+    """(slot, [tx, witnesses]) of each Byron transaction of the capture, in chain order."""
     for chunk in range(chunks):
-        for _, block in reference.chunk_blocks(immutable, chunk):
+        for (slot, _), block in reference.chunk_blocks(immutable, chunk):
             (era_at, _), (body_at, _) = minicbor.items(block, 0)
             if minicbor.value(block, era_at) != 1:
                 continue
             body = minicbor.items(block, body_at)[1][0]
             for start, end in minicbor.items(block, minicbor.items(block, body)[0][0]):
-                found.append(block[start:end])
-                if len(found) == count:
-                    return found
-    return found
+                yield slot, block[start:end]
+
+
+def redeems(txaux):
+    """Whether each witness of `txaux` is a redemption (type 2): it spends only genesis vouchers."""
+    witnesses = minicbor.items(txaux, 0)[1][0]
+    return all(minicbor.value(txaux, minicbor.items(txaux, at)[0][0]) == 2
+               for at, _ in minicbor.items(txaux, witnesses))
+
+
+def mempool_holds(path, magic, version, txaux):
+    """Whether the mempool of the node at `path` holds `txaux` (LocalTxMonitor)."""
+    with n2c.Client(path, magic, timeout=30, version=version) as client:
+        client.received[TX_MONITOR] = bytearray()
+        client.send(TX_MONITOR, [1])  # MsgAcquire
+        client.receive(TX_MONITOR)
+        while True:
+            client.send(TX_MONITOR, [5])  # MsgNextTx
+            reply = client.receive(TX_MONITOR)
+            if reply == b'\x81\x06':  # no more
+                return False
+            if txaux in reply:
+                return True
 
 
 def byron_offer(port, magic, form, txaux, outcomes):
@@ -220,9 +241,19 @@ def exercise(args, work):
         link.down()
     print(f'{name}: {args.mode}: empty Marrow has {split} of {count} blocks from the stock node '
           f'after {time.monotonic() - started:.1f} s; the source is cut and Marrow restarts', flush=True)
+    new = None
+    if args.mode == 'serve':
+        new = next((txaux for slot, txaux in byron_txs(immutable, chunks) if slot > half[0] and redeems(txaux)), None)
+    if new:  # a Byron capture is one of cardano-node's topology format
+        topology = relay.topology(name, SOURCE_LINK)
+        root = topology['localRoots'][0]
+        root['accessPoints'].append({'address': '127.0.0.1', 'port': relay.DOWNSTREAM_PORT})
+        root['hotValency'] = root['warmValency'] = 2
+        upstream.write_text(json.dumps(topology))
     with relay.running(node, work, 'restart', signal.SIGTERM, env=env) as marrow:
         wait_point('restarted marrow', relay_tip, [marrow], half, args.timeout)
-        txs, outcomes = byron_txs(immutable, chunks, len(BYRON_FORMS)), {}
+        txs = [txaux for _, txaux in itertools.islice(byron_txs(immutable, chunks), len(BYRON_FORMS))]
+        outcomes = {}
         forms = list(BYRON_FORMS) if len(txs) == len(BYRON_FORMS) else []
         offers = [threading.Thread(target=byron_offer, args=(relay.RELAY_PORT, magic, form, txaux, outcomes),
                                    daemon=True) for form, txaux in zip(forms, txs)]
@@ -233,6 +264,17 @@ def exercise(args, work):
             wait_point('dingo', dingo_tip, [marrow, down], half, args.timeout)
             print(f'{name}: empty {release.stdout.strip()} has the same block from the cut-off Marrow '
                   f'after {time.monotonic() - started:.1f} s', flush=True)
+            if new:
+                offered = {}
+                byron_offer(relay.RELAY_PORT, magic, 'dingo', new, offered)
+                assert offered == {'dingo': 'taken'}, offered
+                deadline = time.monotonic() + args.timeout
+                while not mempool_holds(dingo_socket, magic, version, new):
+                    relay.check_running(marrow)
+                    relay.check_running(down)
+                    assert time.monotonic() < deadline, 'Dingo did not get the new Byron transaction'
+                    time.sleep(0.5)
+                print(f'{name}: {args.mode}: Dingo took a new Byron transaction from Marrow', flush=True)
             barrier = None
             link.up()
             started = time.monotonic()

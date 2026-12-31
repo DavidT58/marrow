@@ -17,6 +17,10 @@ it (hot). The subjects are Marrow `run`, Marrow `serve` and the stock node (--mo
   c  as g without bootstrap peers, which SIGHUP then adds and removes
   h  a chain: a relay as g, and a second one whose only roots lead to the first; (b) counts the
      seconds to the new tip and the connections that each closes after the stall (with --recovery)
+  r  a ring: two relays with each other and the silent upstream of crowd.py as local roots, the
+     first one with a public root too. (e) The producers stop, SIGHUP adds bootstrap peers, so both
+     quiesce with waits for each other, and the producers go on.
+     seconds to the new tip and the connections that each closes after the stall (with --recovery)
 
 (d) The first sync of g and p ends in "caught up". (a) They restart at the tip and are read again
 after 180 s. (c) SIGHUP changes the bootstrap peers of c (not caught up) and g (caught up).
@@ -52,6 +56,7 @@ sys.path.insert(0, str(HERE.parent / "reference"))
 import cluster  # noqa: E402
 import peers  # noqa: E402
 import reference  # noqa: E402
+import crowd  # noqa: E402
 
 MOUNT_MARK = "MARROW_CAUGHT_UP_RUN"  # inside the namespaces: the folder for the run's tmpfs
 RELEASE = "10.1.4"  # --node; the default is Prime mainnet, the Praos network with bootstrap peers
@@ -60,6 +65,8 @@ K, F = 100, 0.1
 EPOCH = round(10 * K / F)
 UPSTREAM, PRODUCERS = 3000, (3001, 3002)  # ports of the stock nodes of the chain
 SUBJECT_PORT, METRICS_PORT = 3100, 12800  # the first ports of the subjects
+SILENT_PORT = 3900
+QUIET = 60  # seconds of (e) without a block before SIGHUP, so that waits after AwaitReply run
 PRIME = "prime-mainnet"
 # Lab names, their addresses and ports, the kind of peer and the node behind them.
 PUBLIC = [f"pub{i}.lab" for i in range(1, 5)]
@@ -72,6 +79,7 @@ ENDPOINTS += [(name, 3001, "ledger", UPSTREAM) for pool in POOL_RELAYS for name 
 ENDPOINTS += [("bootstrap.prime.mainnet.apexfusion.org", 5521, "boot", UPSTREAM),
               ("relay-g1.prime.mainnet.apexfusion.org", 5521, "public", UPSTREAM),
               ("relay-g2.prime.mainnet.apexfusion.org", 5521, "public", UPSTREAM)]
+ENDPOINTS += [("silent.lab", 3001, "local", SILENT_PORT)]
 ADDRESSES = {name: f"127.1.{i // 250}.{i % 250 + 1}" for i, (name, *_) in enumerate(ENDPOINTS)}
 KINDS = ("boot", "public", "local", "trusted", "ledger")
 CHAIN_SYNC = 2
@@ -108,8 +116,23 @@ class Zone(threading.Thread):
 
 
 def chain_groups(groups):
-    """The groups of the subjects: group h is the chain h, h2."""
-    return [g for group in groups for g in (("h", "h2") if group == "h" else (group,))]
+    """The groups of the subjects: group h is the chain h, h2; group r is the ring r, r2."""
+    pairs = {"h": ("h", "h2"), "r": ("r", "r2")}
+    return [g for group in groups for g in pairs.get(group, (group,))]
+
+
+def silent_upstream(height):
+    """crowd.py's upstream that answers and never sends a header."""
+    crowd.MAGIC = MAGIC
+    server = socket.create_server(("127.0.0.1", SILENT_PORT), backlog=64)
+
+    def accept():
+        while True:
+            connection, (address, _) = server.accept()
+            entry = [address, time.time(), None, None]
+            threading.Thread(target=crowd.answer, args=(connection, entry, height), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
 
 
 def proc_address(address):
@@ -399,19 +422,33 @@ class Lab(cluster.Cluster):
         return json.loads(path.read_bytes())
 
     def make_subjects(self):
-        """One subject per group and mode; group h is a chain of two, the second behind the first."""
+        """One subject per group and mode; groups h and r are pairs of relays."""
         wanted = [(g, m) for g in chain_groups(self.lab_args.groups) for m in self.lab_args.modes]
-        for number, (group, mode) in enumerate(wanted):
-            subject = Subject(self, group, mode, number)
+        self.subjects = [Subject(self, group, mode, number) for number, (group, mode) in enumerate(wanted)]
+        for subject in self.subjects:
             self.subject_config(subject)
-            if group == "p":
+            if subject.group == "p":
                 value = self.prime()
-            elif group == "h2":
-                value = self.behind(mode)
+            elif subject.group == "h2":
+                value = self.behind(subject.mode)
+            elif subject.group in ("r", "r2"):
+                value = self.ring_roots(subject)
             else:
-                value = self.generic(group in ("g", "h"))
+                value = self.generic(subject.group in ("g", "h"))
             subject.write_topology(value)
-            self.subjects.append(subject)
+
+    def ring_roots(self, subject):
+        """The topology of a relay of the ring: the other one and the silent upstream as local
+        roots; only the first relay has a public root."""
+        other = f"{'r2' if subject.group == 'r' else 'r'}-{subject.mode}"
+        name = f"ring-{other}.lab"
+        ADDRESSES[name] = f"127.3.0.{len(ADDRESSES) % 250 + 1}"
+        ENDPOINTS.append((name, 3001, "local", next(s.port for s in self.subjects if s.name == other)))
+        local = [{"accessPoints": [{"address": n, "port": 3001}], "advertise": False, "valency": 1}
+                 for n in (name, "silent.lab")]
+        public = [{"accessPoints": [{"address": PUBLIC[0], "port": 3001}], "advertise": False}]
+        return {"localRoots": local, "publicRoots": public if subject.group == "r" else [],
+                "useLedgerAfterSlot": -1, "bootstrapPeers": None}
 
     def behind(self, mode):
         """The topology of the second relay of the chain: its only roots lead to the first one."""
@@ -473,16 +510,48 @@ class Lab(cluster.Cluster):
         caught = {}
 
         def done(states):
-            for subject in self.group("g", "p", "h", "h2"):
+            for subject in self.group("g", "p", "h", "h2", "r", "r2"):
                 state = states[subject.name]
                 at_tip = state["slot"] is not None and self.upstream_tip - state["slot"] <= 60
                 if at_tip and state["fetch"] == "deadline" and subject.name not in caught:
                     caught[subject.name] = round(time.monotonic() - began)
-            return len(caught) == len(self.group("g", "p", "h", "h2"))
+            return len(caught) == len(self.group("g", "p", "h", "h2", "r", "r2"))
 
         self.watch(self.lab_args.first_sync, done)
-        self.points["d caught up after s"] = {s.name: caught.get(s.name) for s in self.group("g", "p", "h", "h2")}
+        self.points["d caught up after s"] = {
+            s.name: caught.get(s.name) for s in self.group("g", "p", "h", "h2", "r", "r2")}
         log(f"first sync: {self.points['d caught up after s']}")
+
+    def ring(self):
+        """(e): the ring quiesces while no block comes: SIGHUP adds bootstrap peers, then blocks
+        come again."""
+        watched = self.group("r", "r2")
+        self.watch(self.lab_args.settle)
+        self.checkpoint("e before", ["r", "r2"])
+        self.forging(False)
+        last_slot = self.observers["upstream"].snapshot()[-1]["slot"]
+        self.watch(QUIET)
+        for subject in watched:
+            value = json.loads(subject.topology.read_bytes())
+            value["bootstrapPeers"] = [{"address": "boot.lab", "port": 3001}]
+            subject.reload(value)
+        self.watch(10)
+        self.checkpoint("e quiescing", ["r", "r2"])
+        forged_at = time.monotonic()
+        self.forging(True)
+        arrived = {}
+
+        def at_tip(states):
+            for subject in watched:
+                slot = states[subject.name]["slot"]
+                if slot is not None and slot > last_slot:
+                    arrived.setdefault(subject.name, round(time.monotonic() - forged_at))
+            return len(arrived) == len(watched)
+
+        self.watch(self.lab_args.recovery, at_tip)
+        self.checkpoint("e after", ["r", "r2"])
+        self.points["e seconds to the new tip"] = {s.name: arrived.get(s.name) for s in watched}
+        log(f"ring: {self.points['e seconds to the new tip']}")
 
     def reload_bootstrap(self, groups, bootstrap, label):
         for subject in self.group(*groups):
@@ -579,13 +648,15 @@ class Lab(cluster.Cluster):
         self.setup()
         self.make_subjects()
         self.forwarders = Forwarders(self.owner)
+        if self.group("r"):
+            silent_upstream(lambda: len(self.observers["upstream"].snapshot()))
         # Warm up: a chain of some blocks before the subjects start.
         self.wait(lambda: len(self.observers["upstream"].snapshot()) >= self.lab_args.warm_blocks, 600)
         log("subjects start")
         self.began, self.began_unix = time.monotonic(), time.time()
         for subject in self.subjects:
             subject.start()
-        if self.group("g", "p", "h", "h2"):
+        if self.group("g", "p", "h", "h2", "r", "r2"):
             self.first_sync()
         if self.group("c"):
             self.watch(self.lab_args.settle)
@@ -602,6 +673,8 @@ class Lab(cluster.Cluster):
             self.reload_bootstrap(["g"], True, "g caught up, bootstrap added")
         if self.group("g", "p", "h", "h2") and self.lab_args.stall:
             self.stall()
+        if self.group("r"):
+            self.ring()
 
     def owner(self, client):
         """The subject whose process holds the other end of `client`."""
@@ -677,6 +750,11 @@ class Lab(cluster.Cluster):
                             and a["seconds to the new tip"] <= max(b["seconds to the new tip"], 30) + 30)
                         out[f"b: {mine} closes no more connections than stock"] = (
                             a["closes after resume"] <= b["closes after resume"] + 2)
+                arrived = self.points.get("e seconds to the new tip", {})
+                if theirs in arrived:
+                    out[f"e: {mine} reaches the new tip as stock"] = (
+                        arrived[mine] is not None and arrived[theirs] is not None
+                        and arrived[mine] <= max(arrived[theirs], 30) + 30)
         return out
 
     def gsm_events(self):
@@ -757,7 +835,7 @@ def parse_args(argv):
     parser.add_argument("--marrow", type=Path, required=True, help="marrow binary or release prefix")
     parser.add_argument("--node", choices=("10.1.4", "10.5.3"), default=RELEASE,
                         help="release of the stock nodes and of Marrow's profile")
-    parser.add_argument("--groups", type=chosen("gpch"), default=["g", "p", "c"])
+    parser.add_argument("--groups", type=chosen("gpchr"), default=["g", "p", "c"])
     parser.add_argument("--modes", type=chosen(("stock", "run", "serve")), default=["stock", "run", "serve"])
     parser.add_argument("--stall", type=float, default=1560, help="seconds without a block (0: skip (b))")
     parser.add_argument("--warm-blocks", type=int, default=8, help="blocks before the subjects start")

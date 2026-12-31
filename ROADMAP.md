@@ -122,6 +122,17 @@ The [two-mode check](tools/qualification/qualify.py) ran `run` and `serve` for a
 
 The [db-sync test](tools/cluster/dbsync.py) paired `cardano-db-sync` 13.6.0.4 with node 10.5.3 and 13.9.0.1 with node 11.2.4. Each pair passed 48 checks in each Marrow mode (`965a10ddbe7e`). The clients used ChainSync at local versions 18 and 23, respectively. The selected PostgreSQL rows matched from genesis, after separate restarts of db-sync and Marrow, and after a fork replaced governance records. This was a short private Conway chain at protocol 10. It did not test nonempty reward tables, era changes or production configurations.
 
+A second test ran `cardano-db-sync` 13.5.0.2, the release of the Apex setup, over [public history](tools/cluster/dbsync_history.py). It built one database from the stock node and one from Marrow (`230b814053c2`), with restarts of db-sync and of the node in between:
+
+| Network | Blocks | Tables with the same rows |
+| --- | ---: | ---: |
+| Vector mainnet, with the change to Conway | 6,351,818 | 74 of 74 |
+| Vector testnet | 5,461,408 | 74 of 74 |
+| Prime mainnet, up to the end point | 3,040,312 | 73 of 74 |
+| Prime testnet, up to the end point | 3,060,562 | 73 of 74 |
+
+The table that differs on Prime lists failed downloads of pool metadata. db-sync takes a random sample of them, and two databases from the stock node differ in the same way. One more table holds only the times of the db-sync run. The test had no fork, and PostgreSQL was 16.15 instead of 14.10. A long restart of that Marrow build made db-sync reconnect several times.
+
 The [Kupo test](tools/cluster/kupo.py) compared four sources: the two node sockets, Ogmios 7.0.0 on the stock node and built-in Ogmios. Kupo 2.12.0 passed 257 checks in `run` across a branch switch and forced restarts. A reference script spend passed another 93 checks. A separate `serve` test passed 10 checks on a Prime testnet archive through block 69,423. These tests exclude Byron and pruned stores.
 
 With the [2026-12-29 wallet](https://github.com/cardano-foundation/cardano-wallet/tree/520e67ffb9a20665911231e6e4689eefeb2bf253), the [wallet test](tools/cluster/cardano_wallet.py) passed 60 checks in each mode (`c8419e956c18`). Node 11.2.4 and Marrow accepted local version 23. The checks include pool rewards, DRep voting power, restarts of the nodes and wallets, and a clock past the forecast horizon. No user wallet or balance was involved.

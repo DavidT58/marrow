@@ -1,7 +1,8 @@
 /// The listeners of the two data APIs on one `transport` reactor, which the caller turns without
-/// waiting. Each iteration of the caller's loop calls [[Server.turn]], then takes requests with
-/// [[Server.next]] and closed ids with [[Server.closed]], and answers each request with
-/// [[Server.respond]], or with [[Server.start]], [[Server.append]] and [[Server.finish]].
+/// waiting. Each iteration of the caller's loop calls [[Server.turn]], then takes session changes
+/// with [[Server.session_change]], closed ids with [[Server.closed]] and requests with
+/// [[Server.next]], and answers each request with [[Server.respond]], or with [[Server.start]],
+/// [[Server.append]] and [[Server.finish]].
 namespace apisocket
 
 /// Bounds of a server. Each listener has `conns` connections of its own.
@@ -46,6 +47,17 @@ priv const SHARED_AFTER: u64 = 262_144
 priv const EVICT_MS: u64 = 1_000
 priv const CLOSE_NS: u64 = 200_000_000
 
+/// A change of the sessions of the Ogmios listener, for their counts.
+@derive(Copy)
+pub enum SessionChange {
+    /// A WebSocket handshake succeeded, or the head of a `POST /` arrived.
+    Opened,
+    /// An upgrade was refused.
+    Refused,
+    /// An opened session ended after `ms`: its `POST /` has the reply, or its connection is closing.
+    Ended { ms: u64 },
+}
+
 pub linear struct Server {
     priv reactor: transport.Reactor,
     priv limits: Limits,
@@ -53,8 +65,8 @@ pub linear struct Server {
     priv listeners: Vec<(apitypes.Endpoint, u16)>,
     priv conns: Vec<Conn>,
     priv events: Vec<transport.Event>,
-    /// WebSockets whose handshake succeeded, not yet reported.
-    priv upgrades: Vec<u64>,
+    /// Changes of the sessions, not yet reported.
+    priv changes: std.VecDeque<SessionChange>,
     /// Closed connections whose id the caller has seen.
     priv gone: std.VecDeque<u64>,
     priv now: u64,
@@ -89,7 +101,7 @@ priv fn open_with(ogmios: Option<operator.Listen>, blockfrost: Option<operator.L
         listeners: [],
         conns: [],
         events: [],
-        upgrades: [],
+        changes: std.VecDeque.new<SessionChange>(),
         gone: std.VecDeque.new<u64>(),
         now: 0,
         handed: 0,
@@ -174,13 +186,12 @@ pub fn Server.next(mut s: Server) -> Option<apitypes.Request> {
     .None
 }
 
-/// The id of the next WebSocket whose handshake succeeded, for counts of sessions. Its id comes
-/// back from [[Server.closed]].
-pub fn Server.upgraded(mut s: Server) -> Option<u64> {
-    (try s.upgrades.remove(0)).ok()
+/// The next change of the sessions, in the order of the changes. Each `Opened` gets one `Ended`.
+pub fn Server.session_change(mut s: Server) -> Option<SessionChange> {
+    s.changes.pop_front()
 }
 
-/// The next ended session reported by [[Server.next]] or [[Server.upgraded]].
+/// The next closed connection that the caller has seen, as a WebSocket or through [[Server.next]].
 /// Release its state even if the transport still has to drain a close frame.
 pub fn Server.closed(mut s: Server) -> Option<u64> {
     s.gone.pop_front()
@@ -309,18 +320,37 @@ priv fn Server.takes(s: Server, i: u64) -> bool {
 priv fn Server.answered(mut s: Server, i: u64) {
     s.conns[i].waiting -= 1
     s.conns[i].active = s.now
-    // Parsing of HTTP waited for this reply: the next request's timer starts now.
-    if !s.conns[i].websocket { s.conns[i].since = .None }
+    // Parsing of HTTP waited for this reply: the next request's timer starts now. The session of a
+    // `POST /` ends with its reply.
+    if !s.conns[i].websocket {
+        s.conns[i].since = .None
+        s.count_end(i)
+    }
     s.parse(i)
 }
 
-/// Parses connection `i` on, and notes its upgrade.
+/// Parses connection `i` on, and notes what its session did.
 priv fn Server.parse(mut s: Server, i: u64) {
     s.conns[i].advance(s.limits, s.now)
-    if s.conns[i].upgraded {
-        s.conns[i].upgraded = false
-        s.conns[i].seen = true
-        s.upgrades.push(s.conns[i].id)
+    while s.conns[i].refusals > 0 {
+        s.conns[i].refusals -= 1
+        s.changes.push_back(.Refused)
+    }
+    if s.conns[i].opening {
+        s.conns[i].opening = false
+        s.conns[i].session = .Some(s.now)
+        // A WebSocket that closes before its first request also releases its state.
+        if s.conns[i].websocket { s.conns[i].seen = true }
+        s.changes.push_back(.Opened)
+    }
+    // A closing connection gets no further reply.
+    if !(s.conns[i].closing is .Open) { s.count_end(i) }
+}
+
+/// Ends the counted session of connection `i`, if it has one.
+priv fn Server.count_end(mut s: Server, i: u64) {
+    if s.conns[i].session.take() is .Some(since) {
+        s.changes.push_back(.Ended { ms: s.now.saturating_sub(since) })
     }
 }
 
@@ -429,6 +459,7 @@ priv fn Server.end_session(mut s: Server, i: u64) {
 
 priv fn Server.forget(mut s: Server, id: u64) {
     let .Some(i) = s.find(id) else { return }
+    s.count_end(i)
     s.end_session(i)
     s.conns.retain { c => c.id != id }
 }
@@ -446,9 +477,12 @@ priv fn Server.pump(mut s: Server) -> bool needs { std.sys.Net, std.sys.Poll } {
 
 priv fn Server.push_output(mut s: Server, i: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
     let id = s.conns[i].id
-    // A WebSocket close cancels the unfinished reply. A full TCP send
-    // buffer may delay the close echo, but must not keep a ledger pin.
-    if s.conns[i].websocket && !(s.conns[i].closing is .Open) { s.end_session(i) }
+    // A closing connection sends no further reply: a WebSocket close cancels the unfinished one. A
+    // full TCP send buffer may delay the close echo, but must not keep a ledger pin.
+    if !(s.conns[i].closing is .Open) {
+        s.count_end(i)
+        if s.conns[i].websocket { s.end_session(i) }
+    }
     // A client far behind with its replies gets more of them, so that the reactor stops reading it.
     let fill = if s.conns[i].input.len() - s.conns[i].at > FILL { OUT_HIGH } else { FILL }
     let moved = false

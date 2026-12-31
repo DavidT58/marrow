@@ -276,6 +276,20 @@ priv fn closed_id(mut s: Server, now: u64) -> u64
     found ?? 0
 }
 
+/// Turns the server until it reports a change of the sessions.
+priv fn next_change(mut s: Server, now: u64) -> SessionChange
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError }
+{
+    let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+    let found: Option<SessionChange> = .None
+    while found is .None {
+        assert std.perf.now_ns() < deadline
+        s.turn(now)?
+        found = s.session_change()
+    }
+    found ?? .Refused
+}
+
 @timeout(ms: 30000)
 test "one client of each API gets its own replies, and a gone client frees its parked request" {
     provide { std.sys.Host, std.os.Libc } {
@@ -306,7 +320,7 @@ test "one client of each API gets its own replies, and a gone client frees its p
             }
         }
         assert messages.len() == 2 && messages[0].contains("nextBlock") && messages[1].contains("queryNetwork/tip")
-        assert chain_id != rest_id && server.upgraded() == .Some(chain_id) && server.upgraded() is .None
+        assert chain_id != rest_id && server.session_change() is .Some(.Opened) && server.session_change() is .None
 
         let healthy = "{\"is_healthy\":true}"
         server.respond(rest_id, apitypes.Reply { body: healthy.clone() })
@@ -504,6 +518,75 @@ test "an HTTP/1.0 client gets 505 instead of a stream, and its connection closes
         }
         assert std.bytes.eq(reply.view_of(), "HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 31\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n505 HTTP Version Not Supported\n")
         assert closed_id(mut server, now)? == id
+        server.close()
+    }
+}
+
+@timeout(ms: 30000)
+test "each session of the Ogmios listener opens and ends once, however its connection ends" {
+    provide { std.sys.Host, std.os.Libc } {
+        let server = Server.open(.Some(local()), .None, .None)?
+        errdefer { server.close() }
+        let port: u16 = server.port(.Ogmios) ?? 0
+        let post = "POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}"
+
+        // A `POST /` whose body stops opens with its head and ends with its connection.
+        let broken = dial(port)?
+        defer std.sys.Net.close_quiet(move broken)
+        std.sys.Net.send(broken, "POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nab")?
+        assert next_change(mut server, 1_000)? is .Opened
+        std.sys.Net.shutdown_write(broken)?
+        assert next_change(mut server, 3_000)? is .Ended { ms } && ms == 2_000
+
+        // A body over the limit is refused, and its session ends at once.
+        let oversized = dial(port)?
+        defer std.sys.Net.close_quiet(move oversized)
+        std.sys.Net.send(oversized, "POST / HTTP/1.1\r\nContent-Length: 999999999\r\n\r\n")?
+        assert next_change(mut server, 3_000)? is .Opened
+        assert next_change(mut server, 3_000)? is .Ended { .. }
+
+        // The reply of a pipelined request ends its session and starts that of the next.
+        let pipeline = dial(port)?
+        defer std.sys.Net.close_quiet(move pipeline)
+        std.sys.Net.send(pipeline, "$post$post")?
+        let first = requests(mut server, 4_000, 1)?
+        assert next_change(mut server, 4_000)? is .Opened
+        server.respond(first[0].id, apitypes.Reply { body: "{}" })
+        assert server.session_change() is .Some(.Ended { .. })
+        assert server.session_change() is .Some(.Opened)
+        let second = requests(mut server, 5_000, 1)?
+        server.respond(second[0].id, apitypes.Reply { body: "{}" })
+        assert server.session_change() is .Some(.Ended { ms }) && ms == 1_000
+
+        // A client that goes away while its reply streams.
+        let reader = dial(port)?
+        defer std.sys.Net.close_quiet(move reader)
+        std.sys.Net.send(reader, post)?
+        let long = requests(mut server, 6_000, 1)?
+        assert next_change(mut server, 6_000)? is .Opened
+        assert server.start(long[0].id, 200, "application/json") && server.append(long[0].id, "[")
+        std.sys.Net.shutdown_write(reader)?
+        assert next_change(mut server, 8_000)? is .Ended { ms } && ms == 2_000
+
+        // A refused upgrade is a session of its own, without an end.
+        let old = dial(port)?
+        defer std.sys.Net.close_quiet(move old)
+        std.sys.Net.send(old, HANDSHAKE.replace("Version: 13", "Version: 8"))?
+        assert next_change(mut server, 8_000)? is .Refused
+
+        let socket = dial(port)?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.send(socket, HANDSHAKE)?
+        assert next_change(mut server, 9_000)? is .Opened
+        std.sys.Net.send(socket, frame(0x88, [0x03u8, 0xe8]))?
+        assert next_change(mut server, 9_500)? is .Ended { ms } && ms == 500
+
+        // A read of the health is no session.
+        let health = dial(port)?
+        defer std.sys.Net.close_quiet(move health)
+        std.sys.Net.send(health, "GET /health HTTP/1.1\r\n\r\n")?
+        let _ = requests(mut server, 10_000, 1)?
+        assert server.session_change() is .None
         server.close()
     }
 }

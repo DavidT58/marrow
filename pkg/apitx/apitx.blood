@@ -13,6 +13,9 @@ pub enum Method {
     Result(str)
     /// The scripts of an evaluation run: [[Pending.result]] gives the answer.
     Running(Pending)
+    /// The scripts of a submitted transaction run: call again once `job` is done, and end it. The
+    /// pool watches `id` until [[mempool.Pool.unwatch]].
+    Waiting { job: plutus.Job, id: txwire.TxId }
     /// Too many evaluations wait for a worker.
     Busy
 }
@@ -22,6 +25,8 @@ pub enum Route {
     Reply(apitypes.Reply)
     /// The scripts of an evaluation run: [[Pending.reply]] gives the reply.
     Running(Pending)
+    /// As [[Method.Waiting]].
+    Waiting { job: plutus.Job, id: txwire.TxId }
     Busy
 }
 
@@ -30,13 +35,14 @@ pub enum Route {
 /// is a pin of the ledger's tip: an evaluation reads from it the committed outputs that pending
 /// transactions spend. A refusal fails `.Rpc` with the code and data of Ogmios. `.NotReady` means
 /// that nothing was judged: try again after the pool changes. After a change of `pool.revision()`,
-/// call `respond.Responder.pool_changed`.
+/// call `respond.Responder.pool_changed`. With `defer`, the large scripts of a submission run on a
+/// worker ([[Method.Waiting]]).
 pub fn ogmios(method: str, params: str, db: store.Store, pin: store.Pin, mut state: ledger.State,
-    mut pool: mempool.Pool, node: rejection.Release) -> Option<Method>
+    mut pool: mempool.Pool, node: rejection.Release, defer: bool = true) -> Option<Method>
     needs { headers.Native, plutus.Native, store.Native }
     fails { apitypes.Error, admit.Error, headers.NativeFault } {
     match method {
-        "submitTransaction" => .Some(.Result(ogmios_submit(params, mut state, mut pool, node)?)),
+        "submitTransaction" => .Some(ogmios_submit(params, mut state, mut pool, node, defer)?),
         "evaluateTransaction" => .Some(ogmios_evaluate(params, db, pin, state, pool, node)?),
         _ => .None,
     }
@@ -47,17 +53,23 @@ pub fn ogmios(method: str, params: str, db: store.Store, pin: store.Pin, mut sta
 /// as `bfroute.parse` gives them after it checked the media type and size of the body. The errors
 /// and `pool.revision()` behave as in [[ogmios]].
 pub fn blockfrost(method: str, path: str, query: str, _content_type: str, body: [u8], db: store.Store,
-    pin: store.Pin, mut state: ledger.State, mut pool: mempool.Pool, node: rejection.Release)
+    pin: store.Pin, mut state: ledger.State, mut pool: mempool.Pool, node: rejection.Release, defer: bool = true)
     -> Option<Route> needs { headers.Native, plutus.Native, store.Native }
     fails { apitypes.Error, admit.Error, headers.NativeFault } {
     if path != SUBMIT && path != EVALUATE && path != EVALUATE_UTXOS { return .None }
     if method != "POST" { fail .Invalid { reason: "Invalid path. Please check https://docs.blockfrost.io/" } }
-    if path == SUBMIT { return .Some(.Reply(blockfrost_submit(body, mut state, mut pool, node)?)) }
+    if path == SUBMIT { return .Some(blockfrost_submit(body, mut state, mut pool, node, defer)?) }
     .Some(blockfrost_evaluate(path == EVALUATE_UTXOS, query, body, db, pin, state, pool, node)?)
 }
 
-priv fn ogmios_submit(params: str, mut state: ledger.State, mut pool: mempool.Pool, node: rejection.Release)
-    -> str needs { headers.Native, plutus.Native } fails { apitypes.Error, admit.Error, headers.NativeFault } {
+/// The result of `submitTransaction` for an accepted transaction.
+pub fn ogmios_accepted(id: txwire.TxId) -> str { "{\"transaction\":{\"id\":\"${std.enc.hex_32(id.hash)}\"}}" }
+
+/// The reply of `POST /tx/submit` for an accepted transaction.
+pub fn blockfrost_accepted(id: txwire.TxId) -> apitypes.Reply { bfroute.ok("\"${std.enc.hex_32(id.hash)}\"") }
+
+priv fn ogmios_submit(params: str, mut state: ledger.State, mut pool: mempool.Pool, node: rejection.Release,
+    defer: bool) -> Method needs { headers.Native, plutus.Native } fails { apitypes.Error, admit.Error, headers.NativeFault } {
     let data: [u8] = params
     let doc = parse_object(data)?
     let raw = ogmios_transaction(doc.root())?
@@ -66,8 +78,9 @@ priv fn ogmios_submit(params: str, mut state: ledger.State, mut pool: mempool.Po
         .Era(found) => found,
         .Unreadable(why) => fail undecodable(why),
     }
-    match offered(current, found, raw.view_of(), mut state, mut pool, node)? {
-        .Accepted { id } => "{\"transaction\":{\"id\":\"${std.enc.hex_32(id.hash)}\"}}",
+    match offered(current, found, raw.view_of(), mut state, mut pool, node, defer)? {
+        .Accepted { id } => .Result(ogmios_accepted(id)),
+        .Waits { job, id } => .Waiting { job, id },
         .Refused { era, failures } => fail ogmios_refusal(failures.view_of(), block_kind(era)),
         .EraMismatch { tx, ledger } => fail .Rpc {
             code: 3005,
@@ -121,26 +134,27 @@ priv fn block_kind(era: localtx.Era) -> u8 { era.index().to_u8() + 1 }
 
 // Offers a transaction of the block kind `found` to a ledger of the block kind `current`.
 priv fn offered(current: u8, found: u8, raw: [u8], mut state: ledger.State, mut pool: mempool.Pool,
-    node: rejection.Release) -> admit.Submitted needs { headers.Native, plutus.Native }
+    node: rejection.Release, defer: bool) -> admit.Submitted needs { headers.Native, plutus.Native }
     fails { apitypes.Error, admit.Error, headers.NativeFault } {
     let tx = localtx_era(found)?
     // A Byron ledger takes no transaction of this path, and only a hard fork changes that: the
     // client hears of the mismatch at once, not after a wait.
     if current < SHELLEY { return .EraMismatch { tx, ledger: .Byron } }
-    admit.submit_local(mut state, mut pool, node, localtx.Tx { era: tx, payload: raw })?
+    admit.submit_local(mut state, mut pool, node, localtx.Tx { era: tx, payload: raw }, defer)?
 }
 
-priv fn blockfrost_submit(body: [u8], mut state: ledger.State, mut pool: mempool.Pool, node: rejection.Release)
-    -> apitypes.Reply needs { headers.Native, plutus.Native }
+priv fn blockfrost_submit(body: [u8], mut state: ledger.State, mut pool: mempool.Pool, node: rejection.Release,
+    defer: bool) -> Route needs { headers.Native, plutus.Native }
     fails { apitypes.Error, admit.Error, headers.NativeFault } {
     let raw = submitted_bytes(body)?
     let current = ledger_kind(state)
     let found = match read_era(current, admit.validity_flag(node), raw.view_of()) {
         .Era(found) => found,
-        .Unreadable(why) => return unreadable_submission(why.conway),
+        .Unreadable(why) => return .Reply(unreadable_submission(why.conway)),
     }
-    match offered(current, found, raw.view_of(), mut state, mut pool, node)? {
-        .Accepted { id } => bfroute.ok("\"${std.enc.hex_32(id.hash)}\""),
+    let reply: apitypes.Reply = match offered(current, found, raw.view_of(), mut state, mut pool, node, defer)? {
+        .Accepted { id } => blockfrost_accepted(id),
+        .Waits { job, id } => return .Waiting { job, id },
         .Refused { era, failures } => {
             let errors: Vec<str> = []
             let stated = all_failures(failures.view_of(), block_kind(era))
@@ -156,6 +170,7 @@ priv fn blockfrost_submit(body: [u8], mut state: ledger.State, mut pool: mempool
         .Full => bfroute.refusal(425, "Mempool is full, please try resubmitting again later."),
         .Busy => fail .NotReady,
     }
+    .Reply(reply)
 }
 
 priv fn localtx_era(kind: u8) -> localtx.Era fails { apitypes.Error } {

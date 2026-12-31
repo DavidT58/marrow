@@ -2,21 +2,34 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/blinklabs-io/plutigo/cek"
 	"github.com/fxamacker/cbor/v2"
 )
 
-// An estimate runs its scripts on a worker goroutine, so that the loop of the caller stays
-// free. The caller polls the job and ends it.
+// A job runs scripts on a worker goroutine, so that the loop of the caller stays free. The
+// caller polls it and ends it. Each queue has its own workers: a flood of estimates does not
+// delay the scripts of pending transactions.
 
 const (
-	estimateWorkers  = 2
-	waitingEstimates = 32
-	scriptTimeoutMs  = 120_000 // the wall-clock bound of one script, as the ledger's
+	estimateQueue uint32 = 0
+	pendingQueue  uint32 = 1
 )
+
+var queueLimits = [...]struct{ workers, waiting int }{
+	estimateQueue: {workers: 2, waiting: 32},
+	pendingQueue:  {workers: 2, waiting: 256},
+}
+
+// The verdicts of the last batches of the pending queue are kept, by the digest of their bytes:
+// the ledger validates a transaction again after its job, and after each new block.
+const keptBatches = 4096
+
+const scriptTimeoutMs = 120_000 // the wall-clock bound of one script, as the ledger's
 
 // jobRun is one script of a job, as the caller encodes it.
 type jobRun struct {
@@ -27,63 +40,152 @@ type jobRun struct {
 }
 
 type job struct {
+	queue  uint32
+	digest [sha256.Size]byte // of the batch
 	runs   []jobRun
 	full   int64 // the full budgets that the scripts may take together
 	ctx    context.Context
 	cancel context.CancelFunc
-	// Written by the worker before it closes done.
+	// Written before done is closed.
 	results []verdict
+	micros  int64 // how long the scripts ran outside the calls of the caller
 	over    bool
 	done    chan struct{}
 }
 
 var jobs struct {
 	sync.Mutex
-	queued sync.Cond // signals a job in queue
-	queue  []*job    // the jobs that wait for a worker, oldest first
-	live   map[uint64]*job
-	last   uint64
+	started bool
+	queued  [len(queueLimits)]sync.Cond // signals a job in the queue
+	queues  [len(queueLimits)][]*job    // the jobs that wait for a worker, oldest first
+	live    map[uint64]*job
+	last    uint64
+	// The kept verdicts, and their digests in the order they were kept, as a ring.
+	kept  map[[sha256.Size]byte]keptBatch
+	ring  [keptBatches][sha256.Size]byte
+	newer int
 }
 
-// startJob queues the runs of the CBOR batch. 0 means a bad batch or a full queue.
-func startJob(batch []byte, full uint64) uint64 {
-	var runs []jobRun
-	if err := cbor.Unmarshal(batch, &runs); err != nil {
-		return 0
+// keptBatch is what a later job with the same batch takes.
+type keptBatch struct {
+	results []verdict
+	micros  int64
+}
+
+// startWorkers makes the workers on the first job. The caller holds the lock.
+func startWorkers() {
+	if jobs.started {
+		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	j := &job{runs: runs, full: int64(min(full, 1<<32)), ctx: ctx, cancel: cancel, done: make(chan struct{})}
-	jobs.Lock()
-	defer jobs.Unlock()
-	if jobs.live == nil {
-		jobs.queued.L, jobs.live = &jobs.Mutex, map[uint64]*job{}
-		for range estimateWorkers {
-			go work()
+	jobs.started = true
+	jobs.live, jobs.kept = map[uint64]*job{}, map[[sha256.Size]byte]keptBatch{}
+	for queue, limits := range queueLimits {
+		jobs.queued[queue].L = &jobs.Mutex
+		for range limits.workers {
+			go work(uint32(queue))
 		}
 	}
-	if len(jobs.queue) >= waitingEstimates {
-		cancel()
+}
+
+// startJob queues the runs of the batch, a CBOR sequence. A job of the pending queue is done at
+// once with the kept verdicts of its batch, or when its scripts run in this call within quick ms;
+// else a worker runs them from the start. 0 means a bad batch or queue, or a full queue.
+func startJob(batch []byte, full uint64, queue, quick uint32) uint64 {
+	if queue >= uint32(len(queueLimits)) {
 		return 0
 	}
-	jobs.queue = append(jobs.queue, j)
-	jobs.queued.Signal()
+	var runs []jobRun
+	for rest := batch; len(rest) > 0; {
+		var r jobRun
+		var err error
+		if rest, err = cbor.UnmarshalFirst(rest, &r); err != nil {
+			return 0
+		}
+		runs = append(runs, r)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	j := &job{queue: queue, digest: sha256.Sum256(batch), runs: runs, full: int64(min(full, 1<<32)),
+		ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	jobs.Lock()
+	startWorkers()
+	known, kept := jobs.kept[j.digest]
+	jobs.Unlock()
+	if queue == pendingQueue && kept {
+		j.results, j.micros = known.results, known.micros
+		close(j.done)
+	} else if queue == pendingQueue && quick > 0 && j.quickly(time.Duration(quick)*time.Millisecond) {
+		close(j.done)
+	}
+	jobs.Lock()
+	defer jobs.Unlock()
+	select {
+	case <-j.done:
+	default:
+		if len(jobs.queues[queue]) >= queueLimits[queue].waiting {
+			cancel()
+			return 0
+		}
+		jobs.queues[queue] = append(jobs.queues[queue], j)
+		jobs.queued[queue].Signal()
+	}
 	jobs.last++
 	jobs.live[jobs.last] = j
 	return jobs.last
 }
 
-func work() {
+// quickly runs the scripts in the calling goroutine, which spares a worker's thread switches. It
+// keeps nothing and returns false when they do not end within limit.
+func (j *job) quickly(limit time.Duration) bool {
+	ctx, cancel := context.WithTimeout(j.ctx, limit)
+	defer cancel()
+	try := *j
+	try.ctx = ctx
+	began := time.Now()
+	try.run()
+	if ctx.Err() != nil {
+		return false
+	}
+	j.results, j.over = try.results, try.over
+	if !j.over {
+		keep(j.digest, keptBatch{j.results, time.Since(began).Microseconds()})
+	}
+	return true
+}
+
+func work(queue uint32) {
 	for {
 		jobs.Lock()
-		for len(jobs.queue) == 0 {
-			jobs.queued.Wait()
+		for len(jobs.queues[queue]) == 0 {
+			jobs.queued[queue].Wait()
 		}
-		j := jobs.queue[0]
-		jobs.queue = slices.Delete(jobs.queue, 0, 1)
+		j := jobs.queues[queue][0]
+		jobs.queues[queue] = slices.Delete(jobs.queues[queue], 0, 1)
 		jobs.Unlock()
+		began := time.Now()
 		j.run()
+		j.micros = time.Since(began).Microseconds()
+		if queue == pendingQueue && j.ctx.Err() == nil && !j.over {
+			keep(j.digest, keptBatch{j.results, j.micros})
+		}
 		close(j.done)
 	}
+}
+
+// keep remembers the verdicts of a batch, unless one is a fault or a timeout.
+func keep(digest [sha256.Size]byte, batch keptBatch) {
+	for _, r := range batch.results {
+		if r.status != statusOK && r.status != statusBudgetExhausted && r.status != statusScriptFailure {
+			return
+		}
+	}
+	jobs.Lock()
+	defer jobs.Unlock()
+	if _, ok := jobs.kept[digest]; ok {
+		return
+	}
+	delete(jobs.kept, jobs.ring[jobs.newer])
+	jobs.ring[jobs.newer], jobs.newer = digest, (jobs.newer+1)%keptBatches
+	jobs.kept[digest] = batch
 }
 
 // run evaluates the scripts in order, until the job is canceled or the scripts take more than
@@ -150,6 +252,21 @@ func jobResult(id, i uint64) (verdict, bool) {
 	return verdict{}, false
 }
 
+// jobMicros is how long the scripts of a finished job ran, but not in the call that started it:
+// by a worker, or earlier for kept verdicts.
+func jobMicros(id uint64) int64 {
+	j := liveJob(id)
+	if j == nil {
+		return 0
+	}
+	select {
+	case <-j.done:
+		return j.micros
+	default:
+		return 0
+	}
+}
+
 // endJob cancels a job and forgets it. A waiting job leaves the queue.
 func endJob(id uint64) {
 	jobs.Lock()
@@ -157,8 +274,8 @@ func endJob(id uint64) {
 	if j := jobs.live[id]; j != nil {
 		j.cancel()
 		delete(jobs.live, id)
-		if i := slices.Index(jobs.queue, j); i >= 0 {
-			jobs.queue = slices.Delete(jobs.queue, i, i+1)
+		if i := slices.Index(jobs.queues[j.queue], j); i >= 0 {
+			jobs.queues[j.queue] = slices.Delete(jobs.queues[j.queue], i, i+1)
 		}
 	}
 }

@@ -131,6 +131,8 @@ These are **candidates to prove**, not approved dependencies:
 
 Blood builds the script context from the transaction, resolved outputs, era and time rules. Pass the active language, protocol major, cost model, script bytes, arguments and **each redeemer's declared budget**. Compare success, failure class, CPU and memory with [restricted evaluation](https://github.com/IntersectMBO/plutus/blob/261766ad1d582bce8c86bad1af7a3b0e5355b21c/plutus-ledger-api/src/PlutusLedgerApi/Common/Eval.hs#L247-L306). Transaction cost estimation is not validation. Missing models must not select defaults. An interrupted or failed engine is a local fault, not proof of an invalid script.
 
+The scripts of a pending transaction run in the loop for at most 10 ms. Slower ones run on two worker threads, and the transaction keeps its place in the queue meanwhile. The library keeps the verdicts of the last batches by the digest of all their inputs. A block that brings a transaction whose scripts already ran here takes these verdicts. All other scripts of a block run when the node validates it.
+
 ## Operator contract
 
 Supply one Linux x86-64 build with distinct invocation modes. Preserve each supported entrypoint, argument meaning and precedence. An existing service must not need a new translation script. Use the command, executable name or image entrypoint to select the mode, not guesses about YAML. Identify the program as Marrow in version output. Name the source commit in each artifact and in the version output. The same commit and the same system packages give the same bytes. The build needs x86-64-v3, glibc 2.38 and `GLIBCXX_3.4.32`, or later versions.

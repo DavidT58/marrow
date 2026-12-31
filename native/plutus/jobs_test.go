@@ -18,17 +18,48 @@ func endlessRun(t *testing.T, budget int64) jobRun {
 	}
 }
 
+func batchOf(t *testing.T, runs ...jobRun) []byte {
+	t.Helper()
+	var batch []byte
+	for _, r := range runs {
+		item, err := cbor.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch = append(batch, item...)
+	}
+	return batch
+}
+
 func start(t *testing.T, full uint64, runs ...jobRun) uint64 {
 	t.Helper()
-	batch, err := cbor.Marshal(runs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	id := startJob(batch, full)
+	id := startJob(batchOf(t, runs...), full, estimateQueue, 0)
 	if id == 0 {
 		t.Fatal("not queued")
 	}
 	return id
+}
+
+// The scripts of a pending batch run in the call that starts it when they end in time, and then
+// its verdicts are kept; else a worker runs them.
+func TestPendingJobRunsAQuickBatchInTheCall(t *testing.T) {
+	quick := batchOf(t, endlessRun(t, 3_456_789))
+	first := startJob(quick, 16, pendingQueue, 5_000)
+	defer endJob(first)
+	if got := pollJob(first, false); got != jobDone || jobMicros(first) != 0 {
+		t.Fatalf("state %d after %d µs elsewhere", got, jobMicros(first))
+	}
+	again := startJob(quick, 16, pendingQueue, 0)
+	defer endJob(again)
+	want, _ := jobResult(first, 0)
+	if got, ok := jobResult(again, 0); pollJob(again, false) != jobDone || !ok || got != want || jobMicros(again) <= 0 {
+		t.Fatalf("kept verdict %+v, not %+v, of %d µs", got, want, jobMicros(again))
+	}
+	slow := startJob(batchOf(t, endlessRun(t, math.MaxInt64)), 16, pendingQueue, 20)
+	defer endJob(slow)
+	if got := pollJob(slow, false); got != jobRunning {
+		t.Fatalf("state %d of a slow batch", got)
+	}
 }
 
 // A job gives the verdicts of its scripts in order, and stops when they take too much.
@@ -65,7 +96,7 @@ func TestJobRunsScriptsUpToItsBound(t *testing.T) {
 // Ending a job stops its script, so that the workers take the next jobs at once.
 func TestEndedJobStops(t *testing.T) {
 	long := endlessRun(t, math.MaxInt64)
-	for range estimateWorkers {
+	for range queueLimits[estimateQueue].workers {
 		id := start(t, 16, long)
 		time.Sleep(50 * time.Millisecond)
 		if got := pollJob(id, false); got != jobRunning {
@@ -94,24 +125,36 @@ func TestEndedWaitingJobFreesItsPlace(t *testing.T) {
 			endJob(id)
 		}
 	}()
-	for range estimateWorkers {
+	limits := queueLimits[estimateQueue]
+	for range limits.workers {
 		ids = append(ids, start(t, 16, long))
 	}
 	for waiting := -1; waiting != 0; time.Sleep(time.Millisecond) {
 		jobs.Lock()
-		waiting = len(jobs.queue)
+		waiting = len(jobs.queues[estimateQueue])
 		jobs.Unlock()
 	}
-	for range waitingEstimates {
+	for range limits.waiting {
 		ids = append(ids, start(t, 16, long))
 	}
-	batch, err := cbor.Marshal([]jobRun{long})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if startJob(batch, 16) != 0 {
+	if startJob(batchOf(t, long), 16, estimateQueue, 0) != 0 {
 		t.Fatal("queued past the bound")
 	}
 	endJob(ids[len(ids)-1])
 	ids = append(ids, start(t, 16, long))
+
+	// The busy and full queue of the estimates does not delay a pending transaction.
+	pending := startJob(batchOf(t, endlessRun(t, 1_000_000)), 16, pendingQueue, 0)
+	defer endJob(pending)
+	if got := pollWithin(pending, 5*time.Second); got != jobDone {
+		t.Fatalf("state %d of the pending job", got)
+	}
+}
+
+func pollWithin(id uint64, limit time.Duration) int32 {
+	for end := time.Now().Add(limit); ; time.Sleep(time.Millisecond) {
+		if got := pollJob(id, false); got != jobRunning || time.Now().After(end) {
+			return got
+		}
+	}
 }

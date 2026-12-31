@@ -98,7 +98,7 @@ int32_t marrow_plutus_well_formed(
     uint64_t protocol_major,
     const uint8_t *program, size_t program_len);
 
-/* Results of marrow_plutus_estimate_poll. */
+/* Results of marrow_plutus_job_poll. */
 enum {
     MARROW_PLUTUS_JOB_RUNNING = 0,
     MARROW_PLUTUS_JOB_DONE = 1,
@@ -106,33 +106,49 @@ enum {
     MARROW_PLUTUS_JOB_UNKNOWN = 3,
 };
 
+/* The queues of jobs. Each has its own two worker threads. */
+enum {
+    MARROW_PLUTUS_QUEUE_ESTIMATE = 0, /* at most 32 jobs wait */
+    MARROW_PLUTUS_QUEUE_PENDING = 1,  /* the scripts of pending transactions */
+};
+
 /*
- * The scripts of one estimate, run in order on a worker thread of the library,
- * so that the caller does not wait. At most two jobs run at once, the next
- * ones in the order of arrival.
+ * Scripts that run in order on a worker thread of the library, so that the
+ * caller does not wait. The jobs of one queue start in the order of arrival.
  *
- * batch           CBOR array of one array per script: release, language,
+ * batch           CBOR sequence of one array per script: release, language,
  *                 protocol_major, cpu, memory (the budget), program, arguments
  *                 and costs, as marrow_plutus_eval takes them
  * full_budgets    the scripts stop when together they take more than this many
  *                 times the budget of one
+ * queue           a MARROW_PLUTUS_QUEUE_* value. A job of the pending queue
+ *                 whose batch has the bytes of a recent finished one is done at
+ *                 once, with its verdicts.
+ * quick_ms        a job of the pending queue first runs its scripts in this
+ *                 call, for at most quick_ms, and is done at once if they end;
+ *                 else a worker runs them from the start
  *
  * The result is a job handle for the calls below, or 0 when too many jobs wait
  * or the batch does not read. End each job once.
  */
-uint64_t marrow_plutus_estimate_start(const uint8_t *batch, size_t batch_len,
-                                      uint64_t full_budgets);
+uint64_t marrow_plutus_job_start(const uint8_t *batch, size_t batch_len,
+                                 uint64_t full_budgets, uint32_t queue,
+                                 uint32_t quick_ms);
 
 /* A MARROW_PLUTUS_JOB_* value; with wait != 0 the call first blocks until the
  * job is done. */
-int32_t marrow_plutus_estimate_poll(uint64_t job, int32_t wait);
+int32_t marrow_plutus_job_poll(uint64_t job, int32_t wait);
 
 /* The verdict and units of script `index` of a done job, as
  * marrow_plutus_eval returns them. */
-int32_t marrow_plutus_estimate_result(uint64_t job, uint64_t index,
-                                      int64_t *used_cpu, int64_t *used_memory);
+int32_t marrow_plutus_job_result(uint64_t job, uint64_t index,
+                                 int64_t *used_cpu, int64_t *used_memory);
+
+/* How long the scripts of a done job ran, in microseconds, but not in the call
+ * that started it: by a worker, or in an earlier job whose verdicts it has. */
+uint64_t marrow_plutus_job_micros(uint64_t job);
 
 /* Stops the job and forgets it. */
-void marrow_plutus_estimate_end(uint64_t job);
+void marrow_plutus_job_end(uint64_t job);
 
 #endif

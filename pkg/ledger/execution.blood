@@ -3,18 +3,49 @@ namespace ledger
 /// The wall-clock bound of one script evaluation.
 priv const EVALUATION_MS: i64 = 120_000
 
+// A pending transaction runs its scripts in the call when its redeemers declare at most these
+// steps together and its scripts are at most these bytes: the slowest script found takes about
+// 2 ms for 1e8 steps (`rotateByteString` of 7 kB).
+priv const INLINE_STEPS: u64 = 100_000_000
+priv const INLINE_BYTES: u64 = 16_384
+// Larger scripts still run in the call for this long, so that an ordinary script transaction is
+// validated once, as before. A slower batch costs the loop this much, then runs on a worker.
+priv const QUICK_MS: u32 = 10
+
+/// The scripts of a pending transaction on a worker thread of the plutus library. With
+/// `allowed`, [[State.stage_deferred]] gives large scripts to a job of the pending queue: it takes
+/// the verdicts of one that has them at once, else it changes nothing and keeps the job here.
+pub struct Deferral {
+    pub allowed: bool = false
+    /// For a transaction of a block: take the verdicts of an earlier job on the same bytes, as when
+    /// it was pending here, else run its scripts in the call.
+    pub recall: bool = false
+    /// Scripts that declare at most this many steps together run in the call.
+    pub quick_steps: u64 = INLINE_STEPS
+    /// How long their job first runs them in the call.
+    pub quick_ms: u32 = QUICK_MS
+    /// The job that it started, whose scripts have not run yet.
+    pub job: Option<plutus.Job> = .None
+    /// How long the scripts ran in an earlier job whose verdicts this call took.
+    pub micros: u64 = 0
+}
+
+priv fn declared(run: purposes.Run) -> plutus.ExUnits {
+    plutus.ExUnits { cpu: run.redeemer.steps.to_i64(), memory: run.redeemer.memory.to_i64() }
+}
+
 /// The ledger's verdict on a script under the budget that its redeemer declares. Validation has
-/// no other budget.
+/// no other budget. `computed` is the verdict of a worker on the same script.
 priv fn run_script(run: purposes.Run, args: [Vec<u8>], kind: u8, release: plutus.Release, version: u32,
-    models: integrity.CostModels, timeout_ms: i64) -> plutus.Outcome needs { plutus.Native } fails { Error } {
-    let declared = plutus.ExUnits { cpu: run.redeemer.steps.to_i64(), memory: run.redeemer.memory.to_i64() }
-    evaluate_run(run, args, kind, release, version, models, declared, timeout_ms)?
+    models: integrity.CostModels, timeout_ms: i64, computed: Option<plutus.Outcome> = .None)
+    -> plutus.Outcome needs { plutus.Native } fails { Error } {
+    evaluate_run(run, args, kind, release, version, models, declared(run), timeout_ms, computed)?
 }
 
 /// Evaluate only the languages the ledger selected. A missing model, undecided
 /// decode or local timeout can never justify consuming a transaction's collateral.
 priv fn evaluate_run(run: purposes.Run, args: [Vec<u8>], kind: u8, release: plutus.Release, version: u32,
-    models: integrity.CostModels, limit: plutus.ExUnits, timeout_ms: i64)
+    models: integrity.CostModels, limit: plutus.ExUnits, timeout_ms: i64, computed: Option<plutus.Outcome> = .None)
     -> plutus.Outcome needs { plutus.Native } fails { Error } {
     let .Some(lang) = plutus.Language.from_tag(run.language.to_u32()) else {
         fail .Refused { rule: "language", detail: "Plutus V${run.language}" }
@@ -34,8 +65,11 @@ priv fn evaluate_run(run: purposes.Run, args: [Vec<u8>], kind: u8, release: plut
     let .Some(program) = plutus.flat_program(lang, run.script) else {
         fail .Refused { rule: "Plutus program", detail: "invalid script wrapper" }
     }
-    let result = plutus.evaluate_bytes(release, lang, version, program, args, .Some(costs), limit, timeout_ms) catch {
-        plutus.MalformedArgument { index } => fail .Internal { reason: "malformed translated argument $index" },
+    let result = match computed {
+        .Some(known) => known,
+        .None => plutus.evaluate_bytes(release, lang, version, program, args, .Some(costs), limit, timeout_ms) catch {
+            plutus.MalformedArgument { index } => fail .Internal { reason: "malformed translated argument $index" },
+        },
     }
     match result.status {
         .Valid | .BudgetExhausted | .ScriptFailure => result,
@@ -147,11 +181,67 @@ priv fn script_arguments(time: eras.Timeline, tx: txseq.Tx, body: transaction.Bo
     }
 }
 
+// Whether the scripts of a pending transaction run in the call.
+priv fn quick(runs: [purposes.Run], quick_steps: u64) -> bool {
+    let steps: u64 = 0
+    let bytes: u64 = 0
+    for run in runs {
+        steps = steps.saturating_add(run.redeemer.steps)
+        bytes += run.script.len()
+    }
+    steps <= quick_steps && bytes <= INLINE_BYTES
+}
+
+// The verdicts of a job on the scripts that [[evaluate_run]] gives to the evaluator, aligned
+// with `runs`: `.None` while it runs, and `deferral` holds it. An empty list lets all of them run
+// in the call, as when too many jobs wait.
+priv fn worker_verdicts(runs: [purposes.Run], args: [Vec<Vec<u8>>], kind: u8, release: plutus.Release,
+    version: u32, models: integrity.CostModels, mut deferral: Deferral) -> Option<Vec<Option<plutus.Outcome>>>
+    needs { plutus.Native } fails { Error } {
+    let batch = plutus.Batch.new()
+    let batched: Vec<u64> = []
+    for i in 0..runs.len() {
+        // A run that fails before its evaluation fails in [[evaluate_run]], in its turn.
+        let .Some(lang) = plutus.Language.from_tag(runs[i].language.to_u32()) else { continue }
+        let .Some(costs) = models.model(runs[i].language) else { continue }
+        if kind == blocks.ALONZO && plutus.well_formed(release, lang, version.to_u64(), runs[i].script) != .WellFormed {
+            continue
+        }
+        let .Some(program) = plutus.flat_program(lang, runs[i].script) else { continue }
+        batch.add(release, lang, version, program, args[i].view_of(), costs, declared(runs[i])) catch {
+            plutus.MalformedArgument { index } => fail .Internal { reason: "malformed translated argument $index" },
+        }
+        batched.push(i)
+    }
+    if batch.len() == 0 { return .Some([]) }
+    let here = if deferral.allowed { deferral.quick_ms } else { EVALUATION_MS.to_u32() }
+    let .Some(job) = plutus.Job.start(batch, std.u64.MAX, .Pending, here) else { return .Some([]) }
+    match job.poll(!deferral.allowed) {
+        .Running => {
+            deferral.job = .Some(job)
+            .None
+        },
+        .Done(outcomes) => {
+            deferral.micros = job.micros()
+            job.end()
+            let verdicts = Vec.with_capacity<Option<plutus.Outcome>>(runs.len())
+            for _ in 0..runs.len() { verdicts.push(.None) }
+            for k in 0..batched.len() { verdicts[batched[k]] = .Some(outcomes[k]) }
+            .Some(verdicts)
+        },
+        .OverBound => {
+            job.end()
+            .Some([])
+        },
+    }
+}
+
 /// Blocks and local submissions must state the real verdict. For a peer, use
 /// the verdict we compute, never a claim about whether to debit collateral.
+/// `.None` while a worker runs the scripts: see [[Deferral]].
 priv fn execute(s: State, tx: txseq.Tx, body: transaction.Body, id: [u8; 32], w: witnesses.Witnesses,
     spent: [outputs.Output], refs: [outputs.Output], plan: purposes.Plan, version: u32, models: integrity.CostModels,
-    policy: Policy) -> bool
+    policy: Policy, mut deferral: Deferral) -> Option<bool>
     needs { headers.Native, plutus.Native } fails { Error, Predicate, headers.NativeFault, cbor.Error } {
     // Collect all required prices before any script runs. A phase-2 failure
     // of an earlier script cannot authorize consuming collateral if a later
@@ -170,12 +260,20 @@ priv fn execute(s: State, tx: txseq.Tx, body: transaction.Body, id: [u8; 32], w:
         },
         e => fail e,
     }
+    let computed: Vec<Option<plutus.Outcome>> = []
+    if (deferral.allowed || deferral.recall) && !quick(plan.runs.view_of(), deferral.quick_steps) {
+        let found = worker_verdicts(plan.runs.view_of(), arguments.view_of(), body.kind, s.plutus_release, version,
+            models, mut deferral)?
+        let .Some(verdicts) = move found else { return .None }
+        computed = verdicts
+    }
     let failures: Vec<ScriptFailure> = []
     for i in 0..plan.runs.len() {
         let run = plan.runs[i]
-        let result = run_script(run, arguments[i], body.kind, s.plutus_release, version, models, EVALUATION_MS)?
+        let known: Option<plutus.Outcome> = if computed.is_empty() { .None } else { computed[i] }
+        let result = run_script(run, arguments[i], body.kind, s.plutus_release, version, models, EVALUATION_MS, known)?
         if result.status == .Valid { continue }
-        if policy == .Peer || !tx.phase2_valid { return false }
+        if policy == .Peer || !tx.phase2_valid { return .Some(false) }
         let message = "${run.purpose}:${run.index} ${result.status}, CPU ${result.used.cpu}, memory ${result.used.memory}"
         if policy == .Block { fail .Refused { rule: "phase 2", detail: message } }
         let context = phase2detail.PlutusWithContext.new(run, std.mem.take(mut arguments[i]), version, models) catch {
@@ -194,5 +292,5 @@ priv fn execute(s: State, tx: txseq.Tx, body: transaction.Body, id: [u8; 32], w:
         fail Predicate.ScriptsFailed { failures }
     }
     if policy != .Peer && !tx.phase2_valid { fail Predicate.ScriptsPassed }
-    true
+    .Some(true)
 }

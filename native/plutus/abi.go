@@ -100,22 +100,22 @@ const (
 	jobUnknown int32 = C.MARROW_PLUTUS_JOB_UNKNOWN
 )
 
-//export marrow_plutus_go_estimate_start
-func marrow_plutus_go_estimate_start(batch *C.marrow_plutus_byte, batchLen C.size_t, full C.uint64_t) C.uint64_t {
+//export marrow_plutus_go_job_start
+func marrow_plutus_go_job_start(batch *C.marrow_plutus_byte, batchLen C.size_t, full C.uint64_t, queue, quick C.uint32_t) C.uint64_t {
 	bytes, ok := copyBytes(batch, batchLen)
 	if !ok {
 		return 0
 	}
-	return C.uint64_t(startJob(bytes, uint64(full)))
+	return C.uint64_t(startJob(bytes, uint64(full), uint32(queue), uint32(quick)))
 }
 
-//export marrow_plutus_go_estimate_poll
-func marrow_plutus_go_estimate_poll(job C.uint64_t, wait C.int32_t) C.int32_t {
+//export marrow_plutus_go_job_poll
+func marrow_plutus_go_job_poll(job C.uint64_t, wait C.int32_t) C.int32_t {
 	return C.int32_t(pollJob(uint64(job), wait != 0))
 }
 
-//export marrow_plutus_go_estimate_result
-func marrow_plutus_go_estimate_result(job, index C.uint64_t, usedCPU, usedMemory *C.int64_t) C.int32_t {
+//export marrow_plutus_go_job_result
+func marrow_plutus_go_job_result(job, index C.uint64_t, usedCPU, usedMemory *C.int64_t) C.int32_t {
 	if usedCPU == nil || usedMemory == nil {
 		return C.int32_t(statusMalformedInput)
 	}
@@ -127,8 +127,13 @@ func marrow_plutus_go_estimate_result(job, index C.uint64_t, usedCPU, usedMemory
 	return C.int32_t(res.status)
 }
 
-//export marrow_plutus_go_estimate_end
-func marrow_plutus_go_estimate_end(job C.uint64_t) {
+//export marrow_plutus_go_job_micros
+func marrow_plutus_go_job_micros(job C.uint64_t) C.uint64_t {
+	return C.uint64_t(jobMicros(uint64(job)))
+}
+
+//export marrow_plutus_go_job_end
+func marrow_plutus_go_job_end(job C.uint64_t) {
 	endJob(uint64(job))
 }
 

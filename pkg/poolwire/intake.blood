@@ -1,6 +1,7 @@
 // The one queue to the ledger: first the pending transactions of a new ledger state, then one new
 // transaction of each submitter, local clients and peers, in the order of the two FIFOs of the
-// reference mempool (`mempool.Turns`).
+// reference mempool (`mempool.Turns`). A transaction whose scripts run on a worker waits in its
+// place: the pending ones behind it wait too, but new ones of other classes go on.
 namespace poolwire
 
 /// A transaction that the ledger must judge against `mempool.Pool.base`, resolving its inputs and
@@ -12,6 +13,8 @@ pub struct Job {
     pub source: Source
     /// The turn stays with this session for an entire eviction trial.
     pub submitter: Option<u64> = .None
+    /// Whether the ledger may give its scripts to a worker ([[Verdict.Wait]]).
+    pub defer: bool = true
 }
 
 @derive(Copy, Eq, Show)
@@ -45,6 +48,9 @@ pub enum Verdict {
     /// No well-formed ledger reply (for example, malformed transaction bytes).
     /// Terminate the local session rather than acknowledge or invent a reason.
     Discard
+    /// Its scripts run on a worker, and the ledger staged nothing: judge it again once `job` is
+    /// done.
+    Wait { job: plutus.Job }
 }
 
 /// What [[Intake.judge]] did.
@@ -58,6 +64,8 @@ pub enum Judged {
     Retry
     /// Rebuild the prospective ledger on a smaller inventory and judge this turn again.
     Rebuild
+    /// It waits for its scripts: [[Intake.next]] gives it again after [[Intake.wake]].
+    Waiting
 }
 
 /// The new transactions of the sessions, waiting for the ledger.
@@ -67,7 +75,27 @@ pub struct Intake {
     /// The answers of local clients until their sessions take them.
     priv answers: Vec<Answer>
     priv issued: Option<Issued>
+    /// The pending transaction whose scripts run.
+    priv rerun: Option<Rerun>
+    /// Jobs of transactions that left, for [[Intake.wake]] to end.
+    priv gone: Vec<Gone>
 }
+
+@derive(Copy)
+priv struct Rerun {
+    id: txwire.TxId
+    job: Option<plutus.Job>
+    jobs: u8
+}
+
+@derive(Copy)
+priv struct Gone {
+    job: plutus.Job
+    watched: Option<txwire.TxId>
+}
+
+// A transaction whose scripts change what they read this often runs them in the call.
+priv const JOBS: u8 = 2
 
 priv struct Waiting {
     submitter: u64
@@ -83,6 +111,10 @@ priv struct Held {
     payload_at: u64
     /// Known once the pool had no room for it.
     cost: Option<mempool.Cost>
+    /// The job that runs its scripts.
+    job: Option<plutus.Job> = .None
+    /// The jobs that ran for it.
+    jobs: u8 = 0
 }
 
 @derive(Copy)
@@ -107,7 +139,9 @@ priv enum Outcome {
     Broken
 }
 
-pub fn Intake.new() -> Intake { Intake { turns: mempool.Turns.new(), waiting: [], answers: [], issued: .None } }
+pub fn Intake.new() -> Intake {
+    Intake { turns: mempool.Turns.new(), waiting: [], answers: [], issued: .None, rerun: .None, gone: [] }
+}
 
 /// The number of new transactions of `submitter` that wait for the ledger.
 pub fn Intake.pending(intake: Intake, submitter: u64) -> u64 {
@@ -119,10 +153,21 @@ pub fn Intake.pending(intake: Intake, submitter: u64) -> u64 {
 /// turn it is, once the pool has room for it. `.None` when the ledger has nothing to do now.
 pub fn Intake.next(mut intake: Intake, pool: mempool.Pool) -> Option<Job> from { intake, pool } {
     intake.issued = .None
+    let jobs: u8 = 0
+    if intake.rerun is .Some(rerun) {
+        if pool.queued() is .Some(queued) && queued.id == rerun.id {
+            if rerun.job.is_some() { return .None }
+            jobs = rerun.jobs
+        } else {
+            // The pool gives another one now.
+            if rerun.job is .Some(job) { intake.gone.push(Gone { job, watched: .None }) }
+            intake.rerun = .None
+        }
+    }
     if pool.queued() is .Some(queued) {
         intake.issued = .Some(Issued { submitter: .None, revision: pool.revision() })
         let source: Source = if queued.returned { .Returned } else { .Pending { phase2_valid: queued.phase2_valid } }
-        return .Some(Job { tx: queued.tx, id: .Some(queued.id), source })
+        return .Some(Job { tx: queued.tx, id: .Some(queued.id), source, defer: jobs < JOBS })
     }
     loop {
         let .Some(submitter) = intake.turns.current() else { return .None }
@@ -137,14 +182,64 @@ pub fn Intake.next(mut intake: Intake, pool: mempool.Pool) -> Option<Job> from {
         if intake.waiting[at].queue[0].cost is .Some(cost) && !pool.has_room(cost) { return .None }
         intake.issued = .Some(Issued { submitter: .Some(submitter), revision: pool.revision() })
         let source: Source = if local { .Local } else { .Peer }
-        return .Some(Job { tx: held_tx(intake.waiting[at].queue[0]), id, source, submitter: .Some(submitter) })
+        let defer = intake.waiting[at].queue[0].jobs < JOBS
+        return .Some(Job { tx: held_tx(intake.waiting[at].queue[0]), id, source, submitter: .Some(submitter), defer })
     }
+}
+
+/// Ends the jobs of transactions that left, and lets [[Intake.next]] give again those whose scripts
+/// ran. A new one that the pool or a block took meanwhile, as another node may have relayed it,
+/// is done: its sender hears that the pool took it. Whether anything changed.
+pub fn Intake.wake(mut intake: Intake, mut pool: mempool.Pool) -> bool needs { plutus.Native } {
+    while intake.gone.try_pop() is .Some(gone) {
+        gone.job.end()
+        if gone.watched is .Some(id) { let _ = pool.unwatch(id) }
+    }
+    let changed = false
+    if intake.rerun is .Some(rerun) && rerun.job is .Some(job) && job.done() {
+        job.end()
+        intake.rerun = .Some(Rerun { id: rerun.id, job: .None, jobs: rerun.jobs })
+        changed = true
+    }
+    let at: u64 = 0
+    while at < intake.waiting.len() {
+        let .Some(job) = intake.waiting[at].queue[0].job else { at += 1; continue }
+        if !job.done() { at += 1; continue }
+        job.end()
+        intake.waiting[at].queue[0].job = .None
+        changed = true
+        if intake.waiting[at].queue[0].id is .Some(id) && (pool.unwatch(id) || pool.knows(id)) {
+            // The entry of this place now is another submitter's, or the next one of this one.
+            finish(mut intake, at, .Accepted)
+            continue
+        }
+        intake.turns.unpark(intake.waiting[at].submitter)
+        at += 1
+    }
+    changed
+}
+
+/// Whether [[Intake.wake]] has a job to watch or to end.
+pub fn Intake.waits(intake: Intake) -> bool {
+    if !intake.gone.is_empty() { return true }
+    if intake.rerun is .Some(rerun) && rerun.job.is_some() { return true }
+    for waiting in intake.waiting {
+        if waiting.queue[0].job.is_some() { return true }
+    }
+    false
 }
 
 /// Applies the ledger's verdict to the job of the last [[Intake.next]].
 pub fn Intake.judge(mut intake: Intake, mut pool: mempool.Pool, move verdict: Verdict) -> Judged fails { Error } {
     let .Some(issued) = std.mem.replace(mut intake.issued, .None) else { fail .Verdict }
-    if issued.revision != pool.revision() { return .Retry }
+    if issued.revision != pool.revision() {
+        if verdict is .Wait { job } { intake.gone.push(Gone { job, watched: .None }) }
+        return .Retry
+    }
+    if verdict is .Wait { job } {
+        park(mut intake, mut pool, issued.submitter, job)?
+        return .Waiting
+    }
     if issued.submitter is .Some(submitter) {
         return judge_new(mut intake, mut pool, submitter, issued.revision, verdict)?
     }
@@ -157,6 +252,26 @@ priv fn measured(pool: mempool.Pool, tx: txwire.Tx, effects: mempool.Effects, co
     if pool.capacity().retained_bytes == 0 { return cost }
     let bytes = if tx.era == .Byron { cost.bytes } else { tx.payload.len() }
     mempool.Cost { retained_bytes: effects.retained(bytes), ..cost }
+}
+
+// The transaction of the last job waits for `job` in its place.
+priv fn park(mut intake: Intake, mut pool: mempool.Pool, submitter: Option<u64>, job: plutus.Job) fails { Error } {
+    let .Some(owner) = submitter else {
+        let .Some(queued) = pool.queued() else { fail .Verdict }
+        let jobs: u8 = if intake.rerun is .Some(rerun) && rerun.id == queued.id { rerun.jobs } else { 0 }
+        intake.rerun = .Some(Rerun { id: queued.id, job: .Some(job), jobs: jobs + 1 })
+        return
+    }
+    // The session closed while the ledger worked.
+    let .Some(at) = find(intake, owner) else {
+        intake.gone.push(Gone { job, watched: .None })
+        return
+    }
+    let .Some(id) = intake.waiting[at].queue[0].id else { fail .Verdict }
+    pool.watch(id)
+    intake.waiting[at].queue[0].job = .Some(job)
+    intake.waiting[at].queue[0].jobs += 1
+    intake.turns.park(owner)
 }
 
 priv fn judge_pending(mut pool: mempool.Pool, revision: mempool.Revision, move verdict: Verdict) -> Judged fails { Error } {
@@ -179,6 +294,7 @@ priv fn judge_pending(mut pool: mempool.Pool, revision: mempool.Revision, move v
             if (try pool.discard(revision)) is .Err(_) { fail Error.Verdict }
             return .Dropped
         },
+        .Wait { .. } => fail Error.Verdict,
     }
     // A refused pending transaction left the pool.
     match result {
@@ -218,7 +334,7 @@ priv fn judge_new(
         if pool.try_eviction(submitter, bytes) { return .Rebuild }
     }
     match move verdict {
-        .Keep => fail Error.Verdict,
+        .Keep | .Wait { .. } => fail Error.Verdict,
         .Discard => {
             finish(mut intake, at, .Broken)
             .Dropped
@@ -380,6 +496,9 @@ priv fn enqueue(mut intake: Intake, submitter: u64, local: bool, move held: Held
 
 // The session of `submitter` ended: its transactions leave the line.
 priv fn cancel(mut intake: Intake, submitter: u64) {
+    if find(intake, submitter) is .Some(at) && intake.waiting[at].queue[0].job is .Some(job) {
+        intake.gone.push(Gone { job, watched: intake.waiting[at].queue[0].id })
+    }
     intake.waiting.retain { waiting => waiting.submitter != submitter }
     intake.answers.retain { answer => answer.submitter != submitter }
     intake.turns.leave(submitter)

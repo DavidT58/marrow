@@ -15,6 +15,15 @@ priv struct Evaluating {
     pending: apitx.Pending
 }
 
+// A submitted transaction whose scripts run on a worker thread.
+priv struct Submitting {
+    id: u64
+    lane: u64
+    job: Job
+    scripts: plutus.Job
+    tx: txwire.TxId
+}
+
 // An `acquireLedgerState` whose state the store builds.
 priv struct Acquiring {
     id: u64
@@ -42,6 +51,7 @@ pub linear struct Server {
     priv network: Option<ognetwork.Network>
     priv clients: Clients = Clients {}
     priv evaluations: Vec<Evaluating> = []
+    priv submitting: Vec<Submitting> = []
     priv acquiring: Vec<Acquiring> = []
     priv views: ogview.Sessions
     priv readers: Readers
@@ -113,7 +123,11 @@ pub fn Server.awaits_ledger(s: Server, db: store.Store) -> bool { s.bf.awaits_le
 
 pub fn Server.close(move s: Server, mut db: store.Store, mut pool: mempool.Pool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, store.Native, plutus.Native } {
-    let Server { io, bf, clients, views, readers, evaluations, .. } = move s
+    let Server { io, bf, clients, views, readers, evaluations, submitting, .. } = move s
+    for waiting in submitting {
+        waiting.scripts.end()
+        let _ = pool.unwatch(waiting.tx)
+    }
     let waiting = evaluations
     while !waiting.is_empty() {
         let .Ok(e) = try waiting.pop() else { break }
@@ -169,6 +183,7 @@ priv fn serve(mut s: Server, mut io: apisocket.Server, mut db: store.Store, hist
         s.bf.disconnect(id)
         s.views.close(id, mut db)
         cancel_evaluations(mut s.evaluations, id)
+        cancel_submissions(mut s.submitting, id, mut pool)
         s.acquiring.retain({ a => a.id != id })
         s.clients.drop(id, mut pool)
     }
@@ -235,6 +250,26 @@ priv fn serve(mut s: Server, mut io: apisocket.Server, mut db: store.Store, hist
     }
     if !s.evaluations.is_empty() { progress.retry = true }
     let n: u64 = 0
+    while n < s.submitting.len() {
+        if !s.submitting[n].scripts.done() { n += 1; continue }
+        let .Ok(done) = try s.submitting.swap_remove(n) else { break }
+        let Submitting { id, lane, job, scripts, tx } = move done
+        scripts.end()
+        // A block took it meanwhile, or a peer relayed it.
+        let adopted = pool.unwatch(tx) || pool.knows(tx)
+        let .Some(i) = s.clients.list.find_index({ client => client.id == id }) else { continue }
+        if adopted {
+            io.respond(id, accepted(job.payload, tx))
+            s.clients.complete(i, lane, job.cost, mut pool)
+        } else {
+            // The request runs again, with the verdicts of its scripts.
+            job.jobs += 1
+            s.clients.list[i].lines[lane].first = .Some(move job)
+            s.clients.list[i].lines[lane].wait = .Ready
+        }
+    }
+    if !s.submitting.is_empty() { progress.retry = true }
+    let n: u64 = 0
     while n < s.acquiring.len() {
         let .Some(result) = s.views.finish(s.acquiring[n].id, mut db, now.mono_ms) else { n += 1; continue }
         let .Ok(done) = try s.acquiring.swap_remove(n) else { break }
@@ -257,7 +292,7 @@ priv fn serve(mut s: Server, mut io: apisocket.Server, mut db: store.Store, hist
             let .Some(job) = take_job(mut s.clients.list[i], k) else { break }
             let id = s.clients.list[i].id
             let outcome = execute(mut s, i, k, job.payload, now, mut db, history, mut live, time, mut pool, node,
-                launch, profile) catch {
+                launch, profile, job.jobs < SUBMIT_JOBS) catch {
                 admit.Error { reason } => fail admit.Error { reason },
                 headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
                 e => {
@@ -277,6 +312,12 @@ priv fn serve(mut s: Server, mut io: apisocket.Server, mut db: store.Store, hist
                 },
                 .Reply { reply } => io.respond(id, move reply),
                 .Started => { progress.busy = true },
+                .Submitting { scripts, tx } => {
+                    // Never ready by itself: the request runs again after its job.
+                    s.clients.list[i].lines[k].wait = .Evaluation
+                    s.submitting.push(Submitting { id, lane: k, job: move job, scripts, tx })
+                    continue
+                },
                 .Evaluating { pending } => {
                     s.clients.list[i].lines[k].wait = .Evaluation
                     s.evaluations.push(Evaluating { id, lane: k, job: move job, pending })

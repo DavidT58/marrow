@@ -341,6 +341,25 @@ class Lab:
         count = self.pipelined(script, lambda node: [node.receive(STATE) for _ in range(4)])
         return f'{count} equal replies to a large query and 4 messages behind it'
 
+    def oversized_query(self):
+        """A query past the node's size limit: the stock node answers it, Marrow closes the client
+        with a log line and answers the next one."""
+        inputs = as_list([n2c.encode([i.to_bytes(32, 'big'), 0]) for i in range(100_000)], False)
+        message = block_query(self.era, b'\x82\x0f' + inputs)
+        with self.reference_node() as stock:
+            ask(stock, message)
+        with self.marrow() as node:
+            node.send(STATE, message)
+            try:
+                reply = node.receive(STATE)
+            except (OSError, utxo.Bad):
+                pass
+            else:
+                raise AssertionError(f'Marrow answered {len(reply)} B')
+        with self.marrow() as node:
+            ask(node, block_query(self.era, b'\x81\x01'))
+        return f'{len(message)} B query: closed, and the next client got an answer'
+
     def spent_transaction(self):
         """A transaction of the chain in the era of the tip: its inputs are spent."""
         immutable = Path(os.environ['REFERENCE_IMMUTABLE'])
@@ -531,6 +550,7 @@ def exercise(args, work):
                 checks.run(f'query: {size} {kind}', lambda: lab.same(kind, size))
         checks.run('messages: queries behind a large query', lab.pipelined_queries)
         checks.run('messages: 200 submissions without waiting', lab.submissions)
+        checks.run('messages: a query past the size limit', lab.oversized_query)
         checks.run('messages: 401 monitor requests without waiting', lab.monitor)
         for count in (70, 300, 600):
             checks.run(f'clients: {count} at once', lab.crowd(count))

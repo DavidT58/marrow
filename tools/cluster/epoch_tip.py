@@ -3,6 +3,7 @@
 
     epoch_tip.py --network cardano-preprod --upstream DIR --relay marrow --binary PATH
         --database DIR --start-chunks 3685 --window 80006100:80007100 --work DIR [--apis]
+        [--mode serve] [--peers N] [--clients N]
 
 A stock cardano-node serves the database --upstream: an ImmutableDB past the end of the relay's
 database and a ledger state below its tip. The relay under test starts from --database, whose
@@ -15,6 +16,12 @@ every --interval seconds, as a producer would, each named as the tip. A stepped 
 the host clock, as they cannot load it (cardano-node in Praos mode, which has no age checks).
 The follower records when the header and the body of each window block reach it. With --apis a
 poller reads both APIs all the time: each answer must name a block that the link has released.
+--peers N adds N-1 downstream peers that follow during each window, and --clients N adds N API
+clients, in turn: an Ogmios chain follower, a reader of the newest block, one of accounts and one
+of addresses (from the blocks before the first window). With --apis the readers ask Blockfrost and
+Ogmios; for cardano-node they ask an external Ogmios on its node socket. All run in a process of
+their own. report.windows_s are the monotonic times when each window opened and ended, and
+--work/relay.pid names the relay, for a tracer.
 
 Everything runs in a private network namespace; nothing reaches a public peer. The relay and the
 stock node write into --database and --upstream: give each run copies.
@@ -23,10 +30,13 @@ stdout: one JSON report. Exit status: 0 done; 1 an answer named a block that the
 released; 125 a block did not arrive or the harness failed.
 """
 import argparse
+import asyncio
 import calendar
 import http.client
+import itertools
 import json
 import mmap
+import multiprocessing
 import os
 import queue
 import signal
@@ -39,17 +49,20 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), *(str(HERE.parent / part) for part in ("reference", "sync", "state"))]
+sys.path[:0] = [str(HERE), *(str(HERE.parent / part) for part in ("reference", "sync", "state", "clients"))]
 import n2c  # noqa: E402
 import nodes  # noqa: E402
+import ogmios  # noqa: E402
 import peers  # noqa: E402
 import reference  # noqa: E402
+from epoch import bech32_encode  # noqa: E402
 
 UPSTREAM, LINK, RELAY, OGMIOS, BLOCKFROST, METRICS = 3101, 3102, 3103, 1337, 3040, 12798
 NETNS_MARK = "MARROW_EPOCH_TIP_NETNS"
 CHAIN_SYNC = 0x8000 | peers.REMOTE_CHAIN_SYNC  # as the server sends it
 SEGMENT = peers.SEGMENT
 AGE = 0.2  # seconds: how old the newest block is when the link sends it
+KINDS = ("follow", "latest", "account", "address")  # of the API clients, in turn
 
 
 class Timeline:
@@ -64,6 +77,10 @@ class Timeline:
     def time_of(self, slot):
         start, _, params = next(row for row in reversed(self.history) if row[0][1] <= slot)
         return self.genesis + start[0] / 1e12 + (slot - start[1]) * params[1] / 1000
+
+    def epoch_of(self, slot):
+        start, _, params = next(row for row in reversed(self.history) if row[0][1] <= slot)
+        return start[2] + (slot - start[1]) // params[0]
 
 
 class Clock:
@@ -85,12 +102,13 @@ class Clock:
 class Schedule:
     """When each block goes on: at once outside the windows and their leads; a lead block `drip`
     seconds after the one before until its window is open, then, as the window's blocks,
-    `interval` seconds after it."""
+    `interval` seconds after it. The blocks after a window wait until its measurement is over, so
+    that their catch-up does not delay its last block."""
 
     def __init__(self, windows, leads, interval, drip):
         self.windows, self.leads = windows, leads
         self.interval, self.drip = interval, drip
-        self.opened = [False] * len(windows)
+        self.opened, self.closed = [False] * len(windows), [False] * len(windows)
         self.last = 0.0
         self.changed = threading.Condition()
 
@@ -99,9 +117,18 @@ class Schedule:
         return next((i for i, (lead, (_, high)) in enumerate(zip(self.leads, self.windows))
                      if lead <= slot < high), None)
 
+    def held(self, slot):
+        """The window after which the block waits, None for one that need not wait."""
+        return next((i for i, (_, high) in enumerate(self.windows) if slot >= high and not self.closed[i]), None)
+
     def open(self, index):
         with self.changed:
             self.opened[index] = True
+            self.changed.notify_all()
+
+    def close(self, index):
+        with self.changed:
+            self.closed[index] = True
             self.changed.notify_all()
 
     def wait(self, slot, index, alive):
@@ -120,6 +147,14 @@ class Schedule:
                     return
                 self.changed.wait(min(due - now, 0.5))
         raise ConnectionError("the relay closed the link")
+
+    def wait_closed(self, index, alive):
+        """Block until window `index` is measured."""
+        with self.changed:
+            while not self.closed[index]:
+                if not alive():
+                    raise ConnectionError("the relay closed the link")
+                self.changed.wait(0.5)
 
 
 class Link:
@@ -203,11 +238,15 @@ class Link:
                     continue
                 info = peers.header_info(value[1][1][2])  # [era, #6.24(header)]
                 window = self.schedule.paced(info["slot"])
-                if window is not None and info["hash"] not in self.released:
+                after = self.schedule.held(info["slot"]) if window is None else None
+                if (window is not None or after is not None) and info["hash"] not in self.released:
                     if not awaiting:  # as a producer at its tip: nothing newer yet
                         self.send(client, lock, b"\x81\x01")
                         awaiting = True
-                    self.schedule.wait(info["slot"], window, alive.is_set)
+                    if window is not None:
+                        self.schedule.wait(info["slot"], window, alive.is_set)
+                    else:
+                        self.schedule.wait_closed(after, alive.is_set)
                 if window is not None:  # the block is the tip
                     start, end = peers.elements(message)[1]
                     tip = [[info["slot"], bytes.fromhex(info["hash"])], info["block"]]
@@ -300,6 +339,225 @@ class Poller(threading.Thread):
                 self.ask(BLOCKFROST, "GET", "/api/v0/network")
 
 
+def ogmios_follower(point):
+    """An Ogmios session whose chain follower is at `point`."""
+    session = ogmios.Session(OGMIOS, 120)
+    session.frame(1, json.dumps({"jsonrpc": "2.0", "method": "findIntersection",
+                                 "params": {"points": [{"slot": point[0], "id": point[1].hex()}]}}).encode())
+    if "error" in (answer := session.receive()):
+        raise reference.Failure(f"Ogmios found no intersection: {answer['error']}")
+    return session
+
+
+def follow_blocks(session, seen):
+    """The time at which each block reaches the chain follower."""
+    try:
+        while True:
+            session.frame(1, b'{"jsonrpc":"2.0","method":"nextBlock"}')
+            result = session.receive()["result"]
+            if result["direction"] == "forward":
+                seen.setdefault(result["block"]["id"], time.monotonic())
+    except (OSError, ogmios.ClientError, KeyError, ValueError):
+        pass  # closed at the end of the window
+
+
+def bech32_of(address):
+    """The text of a Shelley payment address, and of its reward address if it has a stake part."""
+    kind, net = address[0] >> 4, address[0] & 0x0F
+    test = "" if net else "_test"
+    text = bech32_encode("addr" + test, address)
+    if kind >= 4:  # enterprise or pointer: no stake credential
+        return text, None
+    reward = bytes([(0xF0 if kind & 2 else 0xE0) | net]) + address[29:57]
+    return text, bech32_encode("stake" + test, reward)
+
+
+def blockfrost_call(connection, path, seen=None):
+    """One GET of Blockfrost: None, or why it failed. `seen` takes the block that the answer names."""
+    def call():
+        try:
+            connection.request("GET", path)
+            response = connection.getresponse()
+            data = response.read()
+        except (OSError, http.client.HTTPException):
+            connection.close()
+            raise
+        if response.status != 200:
+            return f"blockfrost {path.split('/')[3]} {response.status}"
+        if seen is not None:
+            seen.setdefault(json.loads(data)["hash"], time.monotonic())
+    return call
+
+
+def ogmios_call(session, method, params=None, seen=None):
+    """One Ogmios request on `session`: None, or why it failed. `seen` takes the block that the
+    answer names."""
+    request = json.dumps({"jsonrpc": "2.0", "method": method} | ({"params": params} if params else {})).encode()
+
+    def call():
+        session.frame(1, request)
+        answer = session.receive()
+        if "error" in answer:
+            return f"{method} {answer['error']['code']}"
+        if seen is not None:
+            seen.setdefault(answer["result"]["id"], time.monotonic())
+    return call
+
+
+def reader(kind, turn, apis, targets, seen):
+    """(the Ogmios session or None, the calls) of one API client of `kind`. With --apis it asks
+    Blockfrost and Ogmios in turn, else the Ogmios of the stock node."""
+    connection = http.client.HTTPConnection("127.0.0.1", BLOCKFROST, timeout=30)
+    if kind == "latest" and apis:
+        return None, [blockfrost_call(connection, "/api/v0/blocks/latest", seen)]
+    session = ogmios.Session(OGMIOS, 120)
+    if kind == "latest":
+        return session, [ogmios_call(session, "queryNetwork/tip", seen=seen)]
+    payments, accounts = targets
+    if kind == "account" and not accounts:  # the chain names none: the reward accounts of the pools
+        pools = session.call("queryLedgerState/stakePools")["result"]
+        accounts = [(pool["rewardAccount"], {"keys": [pool["rewardAccount"]]}) for pool in pools.values()]
+    items = accounts if kind == "account" else payments
+    start = turn % max(len(items), 1)
+    calls = []
+    for item in items[start:] + items[:start]:
+        if kind == "account":
+            stake, credential = item
+            calls.append(ogmios_call(session, "queryLedgerState/rewardAccountSummaries", credential))
+            path = f"/api/v0/accounts/{stake}"
+        else:
+            calls.append(ogmios_call(session, "queryLedgerState/utxo", {"addresses": [item]}))
+            path = f"/api/v0/addresses/{item}/utxos"
+        if apis:
+            calls.append(blockfrost_call(connection, path))
+    return session, calls
+
+
+def read_in_turn(kind, calls, requests, stopping):
+    """One API client: its calls in turn, each 0.2 s after the answer to the one before. Each
+    request is recorded as (kind, start, seconds, why it failed or None)."""
+    for call in itertools.cycle(calls):
+        if stopping.wait(0.2):
+            return
+        began = time.monotonic()
+        try:
+            wrong = call()
+        except (OSError, http.client.HTTPException, ogmios.ClientError, KeyError, ValueError) as error:
+            wrong = type(error).__name__
+        if stopping.is_set():
+            return
+        requests.append((kind, began, time.monotonic() - began, wrong))
+
+
+def crowd(conn, magic, downstream, api_clients, apis, targets):
+    """The other downstream peers and the API clients, in a process of their own so that they do
+    not delay the link. ("join", point) from `conn` connects them from that point and answers
+    "joined" once all follow; ("leave",) disconnects them and answers with their times;
+    ("stop",) ends the process."""
+    import inbound_load  # the asyncio node-to-node client
+
+    async def rounds():
+        loop = asyncio.get_running_loop()
+        while (message := await loop.run_in_executor(None, conn.recv))[0] == "join":
+            point = message[1]
+            clients = [inbound_load.Client(magic, f"127.1.{i // 250}.{i % 250 + 1}", fetch=True)
+                       for i in range(downstream)]
+            tasks = [asyncio.create_task(client.run(RELAY, lambda: [point])) for client in clients]
+            tasks.append(asyncio.create_task(inbound_load.pings(clients)))
+            stopping = threading.Event()
+            sessions, threads, followed, polled, requests = [], [], [], [], []
+            for index in range(api_clients):
+                kind = KINDS[index % len(KINDS)]
+                seen = {}
+                if kind == "follow":
+                    session = await loop.run_in_executor(None, ogmios_follower, point)
+                    followed.append(seen)
+                    work = threading.Thread(target=follow_blocks, args=(session, seen), daemon=True)
+                else:
+                    session, calls = await loop.run_in_executor(None, reader, kind, index // len(KINDS),
+                                                                apis, targets, seen)
+                    if kind == "latest":
+                        polled.append(seen)
+                    work = threading.Thread(target=read_in_turn, args=(kind, calls, requests, stopping),
+                                            daemon=True)
+                if session:
+                    sessions.append(session)
+                threads.append(work)
+            for thread in threads:
+                thread.start()
+            deadline = loop.time() + 120
+            while not all(client.intersected for client in clients):
+                if loop.time() > deadline or any(client.closed for client in clients):
+                    raise reference.Failure("a downstream peer of the crowd did not follow")
+                await asyncio.sleep(0.05)
+            conn.send("joined")
+            await loop.run_in_executor(None, conn.recv)  # leave
+            closed = sum(client.closed is not None for client in clients)
+            for task in tasks:
+                task.cancel()
+            for client in clients:
+                if client.writer:
+                    client.writer.close()
+            stopping.set()
+            for session in sessions:
+                session.socket.shutdown(socket.SHUT_RDWR)
+            for thread in threads:
+                thread.join(5)
+            conn.send({
+                "peers": [({h.hex(): t for h, t in reversed(c.headers)}, {h.hex(): t for h, t in c.blocks.items()})
+                          for c in clients],
+                "followed": followed, "polled": polled, "requests": requests, "closed": closed})
+
+    asyncio.run(rounds())
+
+
+def read_targets(immutable, before, count, blocks=2000):
+    """(payment addresses, accounts) of the outputs of up to `blocks` blocks before slot `before`,
+    newest first and at most `count` of each: what the API clients read. An account is (its reward
+    address, the parameters of its Ogmios query)."""
+    payments, accounts = {}, {}
+    for chunk in range(before // reference.CHUNK_SLOTS, -1, -1):
+        for (slot, _), block in reversed(list(reference.chunk_blocks(immutable, chunk))):
+            if slot >= before:
+                continue
+            for body in peers.decode(peers.block_parts(block)[1][1])[0]:
+                for output in body.get(1, []):
+                    address = output[0]
+                    if address[0] >> 4 < 8:  # a Shelley payment address
+                        text, stake = bech32_of(address)
+                        payments[text] = None
+                        if stake:
+                            accounts[stake] = {"scripts" if address[0] >> 4 & 2 else "keys": [address[29:57].hex()]}
+            blocks -= 1
+            if blocks == 0 or min(len(payments), len(accounts)) >= count:
+                return list(payments)[:count], list(accounts.items())[:count]
+    return list(payments)[:count], list(accounts.items())[:count]
+
+
+class Crowd:
+    """The extra peers and API clients of each window, run by [[crowd]] in another process."""
+
+    def __init__(self, magic, downstream, api_clients, apis, targets):
+        context = multiprocessing.get_context("fork")
+        self.conn, child = context.Pipe()
+        self.process = context.Process(target=crowd, args=(child, magic, downstream, api_clients, apis, targets),
+                                       daemon=True)
+        self.process.start()
+
+    def ask(self, message, timeout=180):
+        self.conn.send(message)
+        if not self.conn.poll(timeout):
+            raise reference.Failure(f"the crowd did not answer {message[0]}")
+        return self.conn.recv()
+
+    def stop(self):
+        if self.process.is_alive():
+            self.conn.send(("stop",))
+            self.process.join(10)
+        if self.process.is_alive():
+            self.process.kill()
+
+
 def percentiles(values):
     if not values:
         return None
@@ -335,7 +593,10 @@ def configure(run, profile, files, prometheus, praos):
             backends.append(f"PrometheusSimple 127.0.0.1 {METRICS}")
         text = json.dumps(value, indent=1)
     elif prometheus:
-        text += f"hasPrometheus: ['127.0.0.1', {METRICS}]\n"
+        # The new tracing reads the backends of TraceOptions, the old one hasPrometheus.
+        stdout = 'backends: ["Stdout HumanFormatUncoloured"]'
+        both = f'backends: ["Stdout HumanFormatUncoloured", "PrometheusSimple 127.0.0.1 {METRICS}"]'
+        text = text.replace(stdout, both) + f"hasPrometheus: ['127.0.0.1', {METRICS}]\n"
     config.write_text(text)
     return config
 
@@ -348,6 +609,14 @@ def relay_command(args, run, config, topology):
                 "--cardano-config", config, "--data-dir", args.database, "--topology", topology,
                 "--bind-addr", "127.0.0.1", "--port", RELAY, "--socket-path", run / "relay.socket",
                 "--peer-sharing=false", "--metrics-port", 0, "--health-port", 0]
+    if args.mode == "serve":
+        command = [args.binary, "serve", "--cardano-config", config, "--data-dir", args.database,
+                   "--topology", topology, "--bind-addr", "127.0.0.1", "--port", RELAY,
+                   "--socket-path", run / "relay.socket", "--peer-sharing=false",
+                   "--metrics-port", METRICS, "--health-port", 0]
+        if args.apis:
+            command += ["--storage-mode", "api", "--ogmios-port", OGMIOS, "--blockfrost-port", BLOCKFROST]
+        return command
     command = [args.binary, "run", "--config", config, "--topology", topology,
                "--database-path", args.database, "--socket-path", run / "relay.socket",
                "--host-addr", "127.0.0.1", "--port", RELAY]
@@ -366,7 +635,8 @@ def metrics():
         return {}
     finally:
         connection.close()
-    wanted = ("marrow_api_", "marrow_blockfrost_", "marrow_blockfetch_", "marrow_commit", "marrow_validat")
+    wanted = ("marrow_api_", "marrow_blockfrost_", "marrow_blockfetch_", "marrow_commit", "marrow_validat",
+              "marrow_max_")
     return {line.split()[0]: line.split()[1] for line in lines
             if line.startswith(wanted) and len(line.split()) == 2}
 
@@ -402,6 +672,92 @@ def latest_block():
         connection.close()
 
 
+def start_ogmios(root, network, run, config, processes, timeout):
+    """The pinned external Ogmios of the launch fixture on the node socket of the stock relay."""
+    binary = ogmios.binary(root, ogmios.OF_NETWORK[network], False)
+    wait_for("relay socket", lambda: (run / "relay.socket").exists() or None, processes, timeout)
+    child = spawn([binary, "--node-socket", run / "relay.socket", "--node-config", config,
+                   "--host", "127.0.0.1", "--port", OGMIOS], run / "ogmios.log")
+    processes.append(("Ogmios", child))
+
+    def connected():
+        connection = http.client.HTTPConnection("127.0.0.1", OGMIOS, timeout=5)
+        try:
+            connection.request("GET", "/health")
+            return json.loads(connection.getresponse().read()).get("connectionStatus") == "connected" or None
+        except (OSError, http.client.HTTPException, ValueError):
+            return None
+        finally:
+            connection.close()
+
+    wait_for("Ogmios at the relay", connected, processes, timeout)
+
+
+def delays_of(ranges, windows, spans, link, follower, crowds, timeline):
+    """The delays of the window blocks at the measuring peer, with those of the crowd at every peer
+    and API client, and the first block of a new epoch."""
+    out = {"blocks": [], "windows": [], "boundary": []}
+    delays = {"header": [], "body": []}
+    every = {"header": [], "body": [], "last_body": []}
+    clients = {"followed": [], "polled": []}
+    missing = {"peer_headers": 0, "peer_bodies": 0, "followed": 0, "polled": 0}
+    for index, (inside, before) in enumerate(windows):
+        found = {"header": [], "body": []}
+        crowd_times = crowds[index] if crowds else {"peers": [], "followed": [], "polled": []}
+        epoch = timeline.epoch_of(before[0])
+        for slot, h in inside:
+            sent = link.released[h][1]
+            found["header"].append(follower.headers[h] - sent)
+            found["body"].append(follower.bodies[h] - sent)
+            headers, bodies = [found["header"][-1]], [found["body"][-1]]
+            for peer_headers, peer_bodies in crowd_times["peers"]:
+                if h in peer_headers:
+                    headers.append(peer_headers[h] - sent)
+                else:
+                    missing["peer_headers"] += 1
+                if h in peer_bodies:
+                    bodies.append(peer_bodies[h] - sent)
+                else:
+                    missing["peer_bodies"] += 1
+            every["header"] += headers
+            every["body"] += bodies
+            every["last_body"].append(max(bodies))
+            for kind in clients:
+                for seen in crowd_times[kind]:
+                    if h in seen:
+                        clients[kind].append(seen[h] - sent)
+                    else:
+                        missing[kind] += 1
+            block = {"window": index, "slot": slot, "header_ms": round(found["header"][-1] * 1000, 1),
+                     "body_ms": round(found["body"][-1] * 1000, 1), "sent": round(sent, 4)}
+            if len(bodies) > 1:
+                block["last_body_ms"] = round(max(bodies) * 1000, 1)
+            out["blocks"].append(block)
+            if timeline.epoch_of(slot) != epoch:
+                epoch = timeline.epoch_of(slot)
+                out["boundary"].append(dict(block, epoch=epoch))
+        out["windows"].append({"slots": list(ranges[index]), **{k: percentiles(v) for k, v in found.items()}})
+        delays["header"] += found["header"]
+        delays["body"] += found["body"]
+    out["all"] = {k: percentiles(v) for k, v in delays.items()}
+    if crowds:
+        out["peers"] = {k: percentiles(v) for k, v in every.items()}
+        waits, failed = {}, {}
+        for (opened, done), result in zip(spans, crowds):  # requests of the windows only
+            for kind, began, seconds, wrong in result["requests"]:
+                if opened <= began <= done:
+                    waits.setdefault(kind, []).append(seconds)
+                    if wrong:
+                        failed[wrong] = failed.get(wrong, 0) + 1
+        out["api_clients"] = {"ogmios_follow": percentiles(clients["followed"]),
+                              "latest": percentiles(clients["polled"]),
+                              "requests": {kind: percentiles(values) for kind, values in waits.items()},
+                              "failed": failed}
+        out["crowd_missing"] = missing
+        out["crowd_closed"] = sum(result["closed"] for result in crowds)
+    return out
+
+
 def measure(args):
     reference.activate_loopback()
     root = Path(os.environ.get("MARROW_CACHE") or Path.home() / ".cache/marrow/m0")
@@ -424,13 +780,20 @@ def measure(args):
     run.mkdir(parents=True, exist_ok=True)
     stock_config = configure(run / "stock", profile, files, False, False)
     praos = args.relay == "cardano-node"
-    config = configure(run / "relay", profile, files, args.relay != "dingo", praos)
+    # `serve` takes its metrics port from the command line.
+    config = configure(run / "relay", profile, files, args.relay != "dingo" and args.mode == "run", praos)
     (run / "empty.json").write_text(json.dumps(nodes.topology(profile["peers"], None)))
     peers_kind = "p2p" if args.relay == "dingo" else profile["peers"]
     (run / "link.json").write_text(json.dumps(nodes.topology(peers_kind, LINK)))
     processes = []
-    report = {"network": args.network, "relay": args.relay, "apis": args.apis, "interval": args.interval,
+    report = {"network": args.network, "relay": args.relay, "mode": args.mode, "apis": args.apis,
+              "downstream": args.peers, "clients": args.clients, "interval": args.interval,
               "binary": reference.sha256(args.binary), "start": [start[0], start[1].hex()]}
+    # Before any thread starts: the crowd is a fork of this process.
+    group = None
+    if args.peers > 1 or args.clients:
+        targets = read_targets(immutable, args.window[0][0] - args.lead, 40) if args.clients else []
+        group = Crowd(profile["network_magic"], args.peers - 1, args.clients, args.apis, targets)
     status = 125
     try:
         upstream = spawn([tools["node"], "run", "--config", stock_config, "--topology", run / "empty.json",
@@ -451,12 +814,15 @@ def measure(args):
         print("upstream ready", file=sys.stderr, flush=True)
         timeline = Timeline(run / "up.socket", profile["network_magic"], version)
         clock = Clock(run / "clock")
-        env = None
+        env = dict(os.environ)
         if args.relay == "marrow":
             library = run / "stepclock.so"
             subprocess.run([os.getenv("CC", "cc"), "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
                             HERE / "stepclock.c", "-o", library, "-ldl"], check=True)
-            env = dict(os.environ, LD_PRELOAD=str(library), STEPCLOCK=str(run / "clock"))
+            env.update(LD_PRELOAD=str(library), STEPCLOCK=str(run / "clock"))
+        if args.relay == "dingo" or args.mode == "serve":  # Dingo's default of 100 inbound connections is too few
+            env["DINGO_MAX_INBOUND_CONNS"] = str(args.peers + 100)
+            env["DINGO_INBOUND_WARM_TARGET"] = str(args.peers + 20)
         low = args.window[0][0]
         clock.set(timeline.time_of(low - args.lead))
         schedule = Schedule(args.window, [low - args.lead for low, _ in args.window], args.interval, args.drip)
@@ -464,6 +830,7 @@ def measure(args):
         began = time.monotonic()
         relay = spawn(relay_command(args, run, config, run / "link.json"), run / "relay.log", env)
         processes.append(("the relay", relay))
+        (run / "relay.pid").write_text(str(relay.pid))
 
         def listening():
             try:
@@ -474,10 +841,12 @@ def measure(args):
 
         wait_for("relay listener", listening, processes, args.ready_timeout)
         report["listening_s"] = round(time.monotonic() - began, 1)
+        if args.relay == "cardano-node" and args.clients:
+            start_ogmios(root, args.network, run, config, processes, args.ready_timeout)
         wanted = {h for inside, _ in windows for _, h in inside}
         follower = Follower(("127.0.0.1", RELAY), profile["network_magic"], start, wanted)
         follower.start()
-        poller = None
+        poller, crowds = None, []
         for index, (inside, before) in enumerate(windows):
             wait_for(f"block before window {index}", lambda: follower.headers.get(before[1]),
                      processes, args.ready_timeout)
@@ -488,15 +857,25 @@ def measure(args):
                 if poller is None:
                     poller = Poller(link, start[0])
                     poller.start()
+            if group:
+                tip = follower.snapshot()[-1]
+                group.ask(("join", [tip["slot"], bytes.fromhex(tip["hash"])]))
             report.setdefault("opened_s", []).append(round(time.monotonic() - began, 1))
             print(f"window {index}: open after {report['opened_s'][-1]} s", file=sys.stderr, flush=True)
+            opened = time.monotonic()
             schedule.open(index)
             if poller:
                 poller.phase = f"window {index}"
             wait_for(f"window {index}", lambda: all(h in follower.bodies for _, h in inside) or None,
                      processes, len(inside) * args.interval + args.ready_timeout)
+            report.setdefault("windows_s", []).append([round(opened, 4), round(time.monotonic(), 4)])
+            print(f"window {index}: done", file=sys.stderr, flush=True)
             if poller:
                 poller.phase = "catching up"
+            time.sleep(args.interval)  # for the last block to reach each peer and client
+            if group:
+                crowds.append(group.ask(("leave",)))
+            schedule.close(index)
         time.sleep(3 * args.interval)
         if poller:
             poller.stopping.set()
@@ -504,21 +883,7 @@ def measure(args):
         report["metrics"] = metrics()
         report["api"] = poller and {"counts": poller.counts, "slowest_s": poller.slowest,
                                     "wrong": poller.wrong[:20]}
-        delays = {"header": [], "body": []}
-        for index, (inside, _) in enumerate(windows):
-            found = {"header": [], "body": []}
-            for slot, h in inside:
-                sent = link.released[h][1]
-                found["header"].append(follower.headers[h] - sent)
-                found["body"].append(follower.bodies[h] - sent)
-                report.setdefault("blocks", []).append(
-                    {"window": index, "slot": slot, "header_ms": round(found["header"][-1] * 1000, 1),
-                     "body_ms": round(found["body"][-1] * 1000, 1)})
-            report.setdefault("windows", []).append(
-                {"slots": list(args.window[index]), **{k: percentiles(v) for k, v in found.items()}})
-            delays["header"] += found["header"]
-            delays["body"] += found["body"]
-        report["all"] = {k: percentiles(v) for k, v in delays.items()}
+        report.update(delays_of(args.window, windows, report["windows_s"], link, follower, crowds, timeline))
         report["connections"] = link.connections
         report["closes"] = link.closes[:40]
         report["rollbacks"] = follower.rollbacks
@@ -526,6 +891,8 @@ def measure(args):
         follower.stop()
         status = 1 if report["api"] and report["api"]["wrong"] else 0
     finally:
+        if group:
+            group.stop()
         for name, process in reversed(processes):
             if process.poll() is None:
                 process.send_signal(signal.SIGINT)
@@ -559,19 +926,29 @@ def main(argv):
     parser.add_argument("--interval", type=float, default=2.0)
     parser.add_argument("--drip", type=float, default=5.0)
     parser.add_argument("--work", type=Path, required=True)
+    parser.add_argument("--mode", choices=("run", "serve"), default="run", help="marrow only: its launch mode")
     parser.add_argument("--apis", action="store_true", help="marrow only: Ogmios and Blockfrost on")
+    parser.add_argument("--peers", type=int, default=1, help="downstream peers, the measuring one included")
+    parser.add_argument("--clients", type=int, default=0, help="API clients during each window")
     parser.add_argument("--upstream-timeout", type=float, default=3600)
     parser.add_argument("--ready-timeout", type=float, default=1800)
     args = parser.parse_args(argv)
     args.window.sort()
     if args.apis and args.relay != "marrow":
         parser.error("--apis needs --relay marrow")
+    if args.mode == "serve" and args.relay != "marrow":
+        parser.error("--mode serve needs --relay marrow")
+    if args.clients and not (args.apis or args.relay == "cardano-node"):
+        parser.error("--clients needs --apis, or --relay cardano-node")
+    if args.peers < 1:
+        parser.error("--peers counts the measuring downstream peer")
     if NETNS_MARK not in os.environ:
         return subprocess.run([*reference.UNSHARE, sys.executable, os.path.abspath(__file__), *argv],
                               env={**os.environ, NETNS_MARK: "1"}).returncode
     try:
         return measure(args)
-    except (reference.Failure, n2c.Bad, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+    except (reference.Failure, n2c.Bad, ogmios.ClientError, OSError, subprocess.SubprocessError, ValueError,
+            KeyError) as error:
         print(f"epoch_tip: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
         return 125
 

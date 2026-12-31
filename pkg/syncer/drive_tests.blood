@@ -70,23 +70,35 @@ priv fn tip_of(block: [u8]) -> wire.Tip needs { headers.Native } fails { cbor.Er
 }
 
 priv fn reply(mut c: Coordinator, mono_ms: u64, state: ledger.State, history: chainstore.History,
-    message: exchange.ChainSync.Reply) -> bool needs { headers.Native } fails { Error, headers.NativeFault } {
+    message: exchange.ChainSync.Reply, id: u64 = 1) -> bool
+    needs { headers.Native } fails { Error, headers.NativeFault } {
     let e = cbor.Encoder.new()
     message.put(mut e)
-    c.sync(1, density.Now { mono_ms, unix_ms: START_MS + 3_600_000 }, state, history, e.view_of())?
+    c.sync(id, density.Now { mono_ms, unix_ms: START_MS + 3_600_000 }, state, history, e.view_of())?
 }
 
-/// Sends `block` as the next header of a peer at `tip`, at `mono_ms`.
+/// Sends `block` as the next header of peer `id` at `tip`, at `mono_ms`.
 priv fn forward_header(mut c: Coordinator, mono_ms: u64, state: ledger.State, history: chainstore.History,
-    block: [u8], tip: wire.Tip) -> bool
+    block: [u8], tip: wire.Tip, id: u64 = 1) -> bool
     needs { headers.Native } fails { Error, pipeline.Error, cbor.Error, headers.NativeFault } {
     // Near the tip the pipeline asks for one header at a time.
     let out = cbor.Encoder.new()
-    let _ = c.requests(1, mono_ms, .ChainSync, mut out)?
+    let _ = c.requests(id, mono_ms, .ChainSync, mut out)?
     let e = cbor.Encoder.new()
     blocks.put_chain_sync(mut e, block, blocks.inspect(block, EPOCH_SLOTS)?)
     let header = e.finish()
-    reply(mut c, mono_ms, state, history, .RollForward { header: header.view_of(), tip })?
+    reply(mut c, mono_ms, state, history, .RollForward { header: header.view_of(), tip }, id)?
+}
+
+/// Peer `id` connects and intersects at the origin.
+priv fn connect_peer(mut c: Coordinator, state: ledger.State, history: chainstore.History, tip: wire.Tip, id: u64)
+    needs { headers.Native } fails { Error, pipeline.Error, headers.NativeFault } {
+    c.connect(density.Now { mono_ms: 0, unix_ms: START_MS + 3_600_000 }, id)?
+    let out = cbor.Encoder.new()
+    let _ = c.requests(id, 0, .ChainSync, mut out)?
+    assert reply(mut c, 0, state, history, .IntersectFound { point: .Origin, tip }, id)?
+    let _ = c.requests(id, 0, .ChainSync, mut out)?
+    assert reply(mut c, 0, state, history, .RollBackward { point: .Origin, tip }, id)?
 }
 
 /// A coordinator whose peer 1 intersects at the origin.
@@ -95,12 +107,7 @@ priv fn followed(mut state: ledger.State, history: chainstore.History, tip: wire
     let now = density.Now { mono_ms: 0, unix_ms: START_MS + 3_600_000 }
     let c = Coordinator.new(selector.Config.reference(.Praos, 2160, EPOCH_SLOTS), now, mut state, history,
         .None, false)?
-    c.connect(now, 1)?
-    let out = cbor.Encoder.new()
-    let _ = c.requests(1, 0, .ChainSync, mut out)?
-    assert reply(mut c, 0, state, history, .IntersectFound { point: .Origin, tip })?
-    let _ = c.requests(1, 0, .ChainSync, mut out)?
-    assert reply(mut c, 0, state, history, .RollBackward { point: .Origin, tip })?
+    connect_peer(mut c, state, history, tip, 1)?
     c
 }
 
@@ -172,4 +179,111 @@ test "only a header that passed its checks reaches the peer metrics" {
 priv fn identity() -> store.Identity {
     let digest: [u8; 32] = [0x4F; 32]
     store.Identity { network: "syncer/vector-mainnet", magic: 764824073, genesis: [digest], rollback_window: 2160 }
+}
+
+/// Long after the last header: the sync is far behind the clock.
+priv fn later(mono_ms: u64) -> density.Now { density.Now { mono_ms, unix_ms: START_MS + 86_400_000 } }
+
+/// The next request of BlockFetch of peer `id`, if it has one.
+priv fn asks(mut c: Coordinator, id: u64, now: u64) -> bool fails { pipeline.Error } {
+    let out = cbor.Encoder.new()
+    c.requests(id, now, .BlockFetch, mut out)?
+}
+
+/// Peers 1 and 2 have the headers of the first three blocks. Peer 1 asked for their bodies, sent
+/// two, and the node takes them in a trial.
+priv fn trial_of(mut c: Coordinator, state: ledger.State, history: chainstore.History, chain: [Vec<u8>]) -> Option<Trial>
+    needs { headers.Native, std.tasks.Tasks } fails { Error, pipeline.Error, cbor.Error, headers.NativeFault } {
+    let tip = tip_of(chain[2].view_of())?
+    connect_peer(mut c, state, history, tip, 2)?
+    for id in [1u64, 2] {
+        for n in 0..3u64 { assert forward_header(mut c, 0, state, history, chain[n].view_of(), tip, id)? }
+    }
+    let _ = c.step(later(1), state, history)?
+    assert asks(mut c, 1, 1)?
+    // One peer supplies the chain: the other does not ask.
+    assert !asks(mut c, 2, 1)?
+    let start = cbor.Encoder.new()
+    exchange.BlockFetch.Reply.put(.StartBatch, mut start)
+    assert c.fetch(1, 2, start.view_of())?
+    for n in 0..2u64 {
+        let e = cbor.Encoder.new()
+        exchange.BlockFetch.Reply.put(.Block { block: chain[n].view_of() }, mut e)
+        assert c.fetch(1, 2, e.view_of())?
+    }
+    let step = c.step(later(3), state, history)?
+    move step.trial
+}
+
+test "a peer that supplies the chain keeps it while the node is busy" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("syncer")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let state = vector()?
+        let history = recover(db, mut state)?
+        let chain = prefix()?
+        let c = followed(mut state, history, tip_of(chain[2].view_of())?)?
+        let .Some(trial) = trial_of(mut c, state, history, chain.view_of())? else { assert false; return }
+        let head = history.head()
+        let outcome = history.adopt(mut db, mut state, head, trial.batch.base, trial.batch.blocks.view_of()[..1],
+            trial.proofs)?
+        assert outcome is .Adopted { applied, .. } && applied == 1
+        // The validation took five seconds: the node read nothing meanwhile.
+        c.complete(later(5_000), mut state, history, move trial, 1)?
+        assert !asks(mut c, 2, 5_000)?
+        // A supplier that stays silent loses the chain.
+        assert asks(mut c, 2, 6_000)?
+    }
+}
+
+test "no peer asks for the bodies behind a block without a verdict" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("syncer")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let state = vector()?
+        let history = recover(db, mut state)?
+        let chain = prefix()?
+        let c = followed(mut state, history, tip_of(chain[2].view_of())?)?
+        let .Some(trial) = trial_of(mut c, state, history, chain.view_of())? else { assert false; return }
+        let _ = c.no_verdict(trial, 1)?
+        let head = history.head()
+        let outcome = history.adopt(mut db, mut state, head, trial.batch.base, trial.batch.blocks.view_of()[..1],
+            trial.proofs)?
+        assert outcome is .Adopted { .. }
+        c.complete(later(5_000), mut state, history, move trial, 1)?
+        assert !asks(mut c, 1, 6_000)?
+        assert !asks(mut c, 2, 6_000)?
+    }
+}
+
+test "a second peer gets the checks of the same header only" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("syncer")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let state = vector()?
+        let history = recover(db, mut state)?
+        let chain = prefix()?
+        let bad = forged(chain[2].view_of())?
+        // Judged at once near the tip, and held back far behind it.
+        let far = wire.Tip { point: .At { slot: 1_000, hash: [1; 32] }, number: 100 }
+        for tip in [tip_of(chain[2].view_of())?, far] {
+            let c = followed(mut state, history, tip)?
+            connect_peer(mut c, state, history, tip, 2)?
+            for id in [1u64, 2] {
+                let third = if id == 1 { chain[2].view_of() } else { bad.view_of() }
+                for block in [chain[0].view_of(), chain[1].view_of(), third] {
+                    let _ = forward_header(mut c, 1, state, history, block, tip, id)?
+                }
+            }
+            let _ = c.step(later(50), state, history)?
+            assert c.refusal(1) is .None
+            assert c.refusal(2) is .Some(_)
+        }
+    }
 }

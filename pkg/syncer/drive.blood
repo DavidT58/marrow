@@ -14,8 +14,8 @@ pub enum Error {
 // socket read. Wait for requested bodies only, never for another header.
 priv const BULK_BLOCKS: u64 = 384
 priv const BULK_WAIT_MS: u64 = 10
-// Allow for mux scheduling, a disk sync and a round trip. This is a retry
-// delay for duplicate ranges only, not a reason to close or demote a peer.
+// Allow for mux scheduling and a disk sync; each peer adds its round trip. This is a retry delay
+// for duplicate ranges only, not a reason to close or demote a peer.
 priv const FETCH_GRACE_MS: u64 = 200
 
 pub struct Coordinator {
@@ -45,6 +45,8 @@ pub struct Coordinator {
     priv rules: Rules
     /// Counts the calls of [[Coordinator.step]].
     priv turn: u64 = 0
+    /// When [[Coordinator.step]] ran last, on the monotonic clock.
+    priv stepped_ms: u64 = 0
     /// The draws of the ChainSync limits and of the pipelines' seeds.
     priv rng: std.rand.Rng
     /// Dingo: a delivery slower than this asks a second peer.
@@ -67,6 +69,8 @@ pub struct Trial {
     pub batch: pipeline.Batch
     pub proofs: Vec<forecast.Prepared>
     priv headers: Vec<density.Header>
+    /// When the trial started, on the monotonic clock: validating it reads no body.
+    priv started_ms: u64
 }
 
 pub struct Step {
@@ -223,8 +227,8 @@ pub fn Coordinator.sync(mut c: Coordinator, id: u64, now: density.Now, state: le
         e => return invalid(mut c.peers[i], e),
     }
     let payload: [u8] = match reply { .RollForward { header, .. } => header, _ => [] }
-    header_message(mut c.peers[i], mut c.choice, mut c.jumps, c.chain, c.views, now, state, history, event, payload,
-        mut c.arrived) catch {
+    header_message(mut c.peers[i], mut c.choice, mut c.jumps, c.chain, c.views, now, state, history, mut c.proofs, event,
+        payload, mut c.arrived) catch {
         Error.Policy { error: .Backlog } => {
             c.peers[i].closing = .Some("too many of its headers wait for the ledger")
             return false
@@ -278,21 +282,29 @@ pub fn Coordinator.requests(mut c: Coordinator, id: u64, now: u64, stream: pipel
         .BlockFetch => {
             if c.ties_lost(i) { return false }
             let tip = c.peers[i].pipe.candidate_tip()
-            // An overtaken supplier can still have old requests in flight.
-            // Only the first *unshared* body matters for future requests.
-            if c.bulk && c.peers.len() > 1 && tip is .Some(t) && t.point != c.peers[i].pipe.official_tip().point {
-                for peer in c.peers {
-                    if peer.id != id && !peer.failed && peer.pipe.supplies(c.peers[i].pipe, now, FETCH_GRACE_MS) {
-                        return false
-                    }
-                }
-            }
+            // While far behind, the peers share the bodies of one chain.
+            let shared = c.bulk && c.peers.len() > 1 && tip is .Some(t) && t.point != c.peers[i].pipe.official_tip().point
             // Near the tip, each body goes to a few peers only.
             let (until, patience) = if c.bulk { (std.u64.MAX, c.patience(i, 0)) } else { c.fetch_bound(i, now) }
-            while c.peers[i].pipe.next_fetch(now, mut out, until, patience)? {}
+            // No choice passes a block without a verdict: nothing behind it is needed.
+            let until = if c.choice.barred(id) is .Some(point) && c.peers[i].pipe.index_of(point) is .Some(at) {
+                std.num.min(until, at)
+            } else { until }
+            while !(shared && c.supplied(i, now)) && c.peers[i].pipe.next_fetch(now, mut out, until, patience)? {}
         },
     }
     !out.is_empty()
+}
+
+// Whether another peer supplies the next body that the peer at `i` wants. An overtaken supplier
+// can still have old requests in flight: only that body matters for the next request.
+priv fn Coordinator.supplied(c: Coordinator, i: u64, now: u64) -> bool {
+    for peer in c.peers {
+        // A far peer pauses for up to a round trip between its ranges.
+        let grace = FETCH_GRACE_MS + (peer.rtt_ns ?? 0) / 500_000
+        if peer.id != c.peers[i].id && !peer.failed && peer.pipe.supplies(c.peers[i].pipe, now, grace) { return true }
+    }
+    false
 }
 
 /// Reconsider a previously received prefix after a clock, ledger or network
@@ -310,6 +322,12 @@ pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.Stat
     let close: Vec<u64> = []
     if c.jumping { jump_answers(mut c, now, state, history)? }
     c.turn += 1
+    // A full writer takes no bodies: a silent wait for it is no fault of a peer.
+    if c.held {
+        let busy = now.mono_ms.saturating_sub(c.stepped_ms)
+        for p in mut c.peers { p.pipe.excuse(now.mono_ms, busy) }
+    }
+    c.stepped_ms = now.mono_ms
     if c.rules.release == .Dingo { c.cutoff_ns = shadow_cutoff(c.peers) }
     for p in mut c.peers {
         lapse(mut p, c.rules.release, now.mono_ms)
@@ -394,7 +412,7 @@ pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.Stat
     if batch.base != candidate.fork || batch.blocks.len() != headers.len() { fail Error.History }
     let proofs = Vec.with_capacity<forecast.Prepared>(headers.len())
     for header in headers { proofs.push(take_proof(mut c.proofs, header.link)) }
-    out.trial = .Some(Trial { peer: candidate.peer, batch, headers, proofs })
+    out.trial = .Some(Trial { peer: candidate.peer, batch, headers, proofs, started_ms: now.mono_ms })
     out
 }
 
@@ -411,12 +429,16 @@ pub fn Coordinator.no_verdict(mut c: Coordinator, trial: Trial, index: u64) -> c
 /// peer messages. Refresh every pipeline, including ones with requests in flight.
 pub fn Coordinator.complete(mut c: Coordinator, now: density.Now, mut state: ledger.State, history: chainstore.History,
     move trial: Trial, count: u64) fails { Error } {
-    let Trial { peer, batch, headers, proofs } = move trial
+    let Trial { peer, batch, headers, proofs, started_ms } = move trial
     let .Some(i) = c.index.lookup(peer) else { fail .History }
     if count > headers.len() { fail .History }
-    for j in count..headers.len() {
+    // The next peer that offers one of these headers finds its checks again.
+    for j in 0..headers.len() {
         keep_proof(mut c.proofs, headers[j].link, std.mem.replace(mut proofs[j], .Direct))
     }
+    // The node read no body while it validated the batch.
+    let busy = now.mono_ms.saturating_sub(started_ms)
+    for p in mut c.peers { p.pipe.excuse(now.mono_ms, busy) }
     let change = c.peers[i].pipe.commit(move batch, count)
     if count == 0 { return }
     let .Some(applied) = change else { fail .History }

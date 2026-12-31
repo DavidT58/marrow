@@ -14,6 +14,17 @@ priv enum QueryError {
 priv const WAITING_MESSAGES: u64 = 64
 priv const WAITING_BYTES: u64 = 1_048_576
 
+// The local state queries of all clients get about this much of one turn of the node, so that
+// its peers do not wait. One message runs to its end, however long it takes.
+priv const QUERY_TURN_NS: u64 = 5_000_000
+
+/// The query work of this turn, and the client that the next one starts with.
+priv struct Turn {
+    budget_ns: u64 = QUERY_TURN_NS
+    spent_ns: u64 = 0
+    next: u64 = 0
+}
+
 // Origin has no block and all of its answers come from the immutable
 // genesis data. It needs the protocol lease but no RocksDB snapshot.
 priv enum QueryPin { Genesis, Stored(store.Pin) }
@@ -306,19 +317,23 @@ priv fn take_message(mut c: Client, mut db: store.Store, time: eras.Timeline, st
     }
 }
 
-priv fn query(mut clients: Vec<Client>, mut totals: Queries, mut db: store.Store, time: eras.Timeline, start: localquery.SystemStart,
-    origin: Origin, id: u64, message: [u8], mut reply: std.bytes.Bytes)
+priv fn query(mut clients: Vec<Client>, mut totals: Queries, mut turn: Turn, mut db: store.Store, time: eras.Timeline,
+    start: localquery.SystemStart, origin: Origin, id: u64, message: [u8], mut reply: std.bytes.Bytes)
     needs { store.Native } fails { QueryError } {
     for i in 0..clients.len() {
         if clients[i].id != id { continue }
-        // As the reference, take the next message only once the answer before it is sent.
-        if clients[i].busy() || !clients[i].waiting.is_empty() {
+        // As the reference, take the next message only once the answer before it is sent. It
+        // also waits once this turn had its share, or behind the messages of other clients.
+        if clients[i].busy() || turn.spent_ns >= turn.budget_ns ||
+            clients.find_index({ c => !c.waiting.is_empty() }) is .Some(_) {
             clients[i].waiting_bytes += message.len()
             clients[i].waiting.push_back(message.to_vec())
             return
         }
+        let before = std.perf.now_ns()
         let out = cbor.Encoder.new()
         take_message(mut clients[i], mut db, time, start, origin, message, mut out)?
+        turn.spent_ns += std.perf.now_ns() - before
         reply.push_bytes(out.view_of())
         if !clients[i].busy() { finish_query(mut totals, mut clients[i]) }
         return
@@ -378,21 +393,33 @@ fn Server.hold_inputs(mut s: Server, mut h: hub.Hub) needs { std.sys.Poll } fail
     }
 }
 
-// The next waiting message of each client whose answer is sent, as the reference reads it then.
+// The waiting messages of the clients whose answers are sent, one a client in turn, as the
+// reference reads the next one then: at least one, more while this turn has time for queries.
+// True when it took one: the next turn must not sleep.
 fn Server.take_waiting(mut s: Server, mut h: hub.Hub, mut db: store.Store, time: eras.Timeline)
     -> bool needs { store.Native, std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
     let taken = false
-    for i in 0..s.clients.len() {
+    let passed: u64 = 0  // clients since the last message: a whole round ends the turn
+    while passed < s.clients.len() && (!taken || s.turn.spent_ns < s.turn.budget_ns) {
+        if s.turn.next >= s.clients.len() { s.turn.next = 0 }
+        let i = s.turn.next
+        s.turn.next += 1
+        passed += 1
         if s.clients[i].busy() || s.clients[i].waiting.is_empty() { continue }
         let id = s.clients[i].id
         if !h.admits(id) { continue }
         let .Some(message) = s.clients[i].waiting.pop_front() else { continue }
+        passed = 0
         s.clients[i].waiting_bytes -= message.len()
         s.output.clear()
-        take_message(mut s.clients[i], mut db, time, s.start, s.genesis, message.view_of(), mut s.output) catch {
-            QueryError.Stop { detail } => fail Error { reason: detail },
-            QueryError.Limit { reason } => { s.note(reason); let _ = h.drop_conn(id); continue },
-            QueryError.Close => { let _ = h.drop_conn(id); continue },
+        let before = std.perf.now_ns()
+        let answered = try take_message(mut s.clients[i], mut db, time, s.start, s.genesis, message.view_of(), mut s.output)
+        s.turn.spent_ns += std.perf.now_ns() - before
+        match move answered {
+            .Ok(_) => {},
+            .Err(.Stop { detail }) => fail Error { reason: detail },
+            .Err(.Limit { reason }) => { s.note(reason); let _ = h.drop_conn(id); continue },
+            .Err(.Close) => { let _ = h.drop_conn(id); continue },
         }
         if !s.output.is_empty() && !h.send(id, localquery.PROTOCOL, false, s.output.view_of())? {
             let _ = h.drop_conn(id)

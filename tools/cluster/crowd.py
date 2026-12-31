@@ -76,6 +76,8 @@ F = 0.05
 PORT, METRICS = 3001, 12798
 HARNESS = "11.255."  # addresses of the harness: DNS, the followers and the veth gateways
 DNS = "11.255.0.1"
+SILENT = "11.255.0.2"  # an upstream that answers and then never sends a header
+LONE = 2  # the pool whose producer stays up, without its keys, while all producers stop
 STOCK = ("10.1.4", "10.5.3", "11.2.4")
 CLI_RELEASE = "11.2.4"  # asks every kind of node for its tip and stake distribution
 KINDS = ("marrow-run", "marrow-serve", "stock-10.1.4", "stock-10.5.3", "stock-11.2.4", "dingo")
@@ -172,6 +174,7 @@ class Spec:
     public: list = dataclasses.field(default_factory=list)
     bootstrap: list = dataclasses.field(default_factory=list)
     ledger_slot: int = -1
+    silent: bool = False  # has the silent upstream as a local root
 
 
 def mix(n):
@@ -242,6 +245,7 @@ def layout(relays, producers, seed, joiners, late_slot):
         if first:
             first.slow = True
     links(specs, producers, rng, late_slot)
+    probes(specs)
     return specs
 
 
@@ -281,6 +285,23 @@ def links(specs, producers, rng, late_slot):
                 s.bootstrap, s.ledger_slot = backbones if next(bootstrapped) else [], 0
 
 
+def probes(specs):
+    """The actors of the two peer faults that the events alone cannot show. Some relays get the
+    silent upstream. Some community relays with bootstrap peers get the lone producer as a root
+    that is not trustable, so that stock relays are controls of the relays of its own pool."""
+    community = [s for s in specs if s.role == "community" and s.style != "vector" and not s.slow]
+    lone, chosen = specs[LONE], set()
+    for kind in ("marrow-run", "stock-10.5.3", "stock-11.2.4"):
+        spec = next((s for s in community
+                     if s.kind == kind and s.bootstrap and s.side == lone.side), None)
+        if spec:
+            spec.local.append((lone.name, False))
+            chosen.add(spec.name)
+    for kind, number in zip(KINDS, (2, 2, 1, 1, 1, 1)):
+        for spec in [s for s in community if s.kind == kind and s.name not in chosen][:number]:
+            spec.silent = True
+
+
 def schedule(small, cycles):
     """(k, epoch length in slots, [(seconds after slot 0, event)]). A stop of all producers must
     be shorter than the 3k/f slots within which they can forge again, the split shorter than k
@@ -316,6 +337,9 @@ def topology_of(spec, specs):
             local.append({"accessPoints": [point(n) for n in names], "advertise": False,
                           "trustable": trustable, "hotValency": len(names),
                           "warmValency": len(names)})
+    if spec.silent:
+        local.append({"accessPoints": [{"address": SILENT, "port": PORT}], "advertise": False,
+                      "trustable": False, "hotValency": 1, "warmValency": 1})
     public = [{"accessPoints": [point(n) for n in spec.public], "advertise": True, "valency": 1}
               ] if spec.public else []
     return {"localRoots": local, "publicRoots": public,
@@ -730,6 +754,84 @@ class Zone(threading.Thread):
             self.socket.sendto(header + query[12:end + 5] + record, client)
 
 
+class Silent(threading.Thread):
+    """An upstream that answers the handshake and KeepAlive, answers the first RequestNext of
+    ChainSync with a rollback to the client's point, then MsgAwaitReply, and never sends a
+    header. `links` holds [client address, opened, awaiting since or None, closed or None]."""
+
+    def __init__(self, height):
+        super().__init__(daemon=True, name="silent")
+        self.height, self.links = height, []
+        self.socket = socket.create_server((SILENT, PORT))
+
+    def run(self):
+        while True:
+            try:
+                connection, (address, _) = self.socket.accept()
+            except OSError:
+                return
+            entry = [address, time.time(), None, None]
+            self.links.append(entry)
+            threading.Thread(target=answer, args=(connection, entry, self.height),
+                             daemon=True).start()
+
+    def close(self):
+        if self.socket.fileno() >= 0:  # the harness closes twice
+            self.socket.shutdown(socket.SHUT_RDWR)
+            self.socket.close()
+
+
+def answer(connection, entry, height):
+    """Serve one connection of the silent upstream until the client closes it."""
+    data, messages, point, requests = bytearray(), collections.defaultdict(bytearray), b"", 0
+
+    def send(protocol, *items):
+        payload = peers.prefix(4, len(items)) + b"".join(items)
+        connection.sendall(struct.pack(">IHH", 0, protocol | 0x8000, len(payload)) + payload)
+
+    def tip():
+        return peers.prefix(4, 2) + point + peers.encode(height())
+
+    with connection:
+        try:
+            while got := connection.recv(65536):
+                data += got
+                while len(data) >= 8 and len(data) >= (size := 8 + int.from_bytes(data[6:8])):
+                    protocol = int.from_bytes(data[4:6]) & 0x7FFF
+                    buffer = messages[protocol]
+                    buffer += data[8:size]
+                    del data[:size]
+                    while buffer:
+                        try:
+                            message, end = peers.decode(buffer)
+                        except peers.Truncated:
+                            break
+                        raw = bytes(buffer[:end])
+                        del buffer[:end]
+                        if protocol == 0 and message[0] == 0:  # propose: accept a version
+                            version = max((v for v in message[1] if v <= 14),
+                                          default=max(message[1]))
+                            send(0, peers.encode(1), peers.encode(version),
+                                 peers.prefix(4, 4) + peers.encode(MAGIC) + b"\xf4\x00\xf4")
+                        elif protocol == KEEP_ALIVE and message[0] == 0:
+                            send(KEEP_ALIVE, peers.encode(1), peers.encode(message[1]))
+                        elif protocol == CHAIN_SYNC and message[0] == 4:  # find intersect
+                            start, stop = peers.elements(raw)[1]
+                            first, last = peers.elements(raw[start:stop])[0]
+                            point = raw[start + first:start + last]
+                            send(CHAIN_SYNC, peers.encode(5), point, tip())
+                        elif protocol == CHAIN_SYNC and message[0] == 0:  # request next
+                            requests += 1
+                            if requests == 1:
+                                send(CHAIN_SYNC, peers.encode(3), point, tip())
+                            elif requests == 2:
+                                send(CHAIN_SYNC, peers.encode(1))
+                                entry[2] = time.time()
+        except OSError:
+            pass
+    entry[3] = time.time()
+
+
 class Member:
     """A node of the crowd and what the harness knows of it."""
 
@@ -739,6 +841,7 @@ class Member:
         self.folder = run / "nodes" / spec.name
         self.netns, self.node, self.follower = None, None, None
         self.incarnation, self.up, self.unplugged = 0, False, False
+        self.forging = True
         # [from, to or None] spans: the process runs; it runs and holds the reference tip.
         self.ran, self.synced = [], []
 
@@ -762,7 +865,9 @@ class Load(threading.Thread):
         self.crowd, self.rng = crowd, random.Random(crowd.args.seed + 1)
         self.active, self.stopping = threading.Event(), threading.Event()
         self.every = crowd.args.tx_every
-        self.payments, self.coins, self.held = [], {}, {}
+        # A payment can wait in the mempools for a whole stop of the producers, so a coin of an
+        # accepted payment is never used again.
+        self.payments, self.coins, self.spent = [], {}, set()
         self.refreshed, self.next, self.funded = 0.0, 0.0, False
 
     def cli(self, *argv):
@@ -852,7 +957,7 @@ class Load(threading.Thread):
                 self.coins, self.refreshed = self.utxo(self.address), now
             except (cluster.Failure, subprocess.TimeoutExpired):
                 pass  # the producers are stopped
-        free = [c for c in self.coins if now - self.held.get(c, 0) > 600]
+        free = [c for c in self.coins if c not in self.spent]
         # Relays at the tip: one that is behind refuses a payment that spends new outputs.
         targets = [m for m in self.crowd.relays() if m.up and within(m.synced, now)]
         if not free or not targets:
@@ -865,8 +970,8 @@ class Load(threading.Thread):
         txid = self.sign(folder / "tx.signed", folder / "tx.body", folder / "pay.skey")
         status, detail = self.submit(folder / "tx.signed", member, self.crowd.cli_of(member))
         if status == "accepted":
-            self.held[point] = now
-        self.payments.append({"id": txid, "t": round(now - self.crowd.start, 1),
+            self.spent.add(point)
+        self.payments.append({"id": txid, "input": point, "t": round(now - self.crowd.start, 1),
                               "to": member.spec.name, "kind": member.spec.kind,
                               "side": member.spec.side, "status": status,
                               **({"detail": detail} if detail else {})})
@@ -1002,6 +1107,7 @@ class Crowd(cluster.Cluster):
         self.crashes, self.agreements, self.stops, self.samples = [], [], [], []
         self.next_progress = 0.0
         self.capture, self.load, self.sampler = None, None, None
+        self.silent = None
         self.pool = concurrent.futures.ThreadPoolExecutor(16)
 
     def relays(self):
@@ -1016,7 +1122,8 @@ class Crowd(cluster.Cluster):
         """A network namespace per node, joined to the harness's by a veth link with delay."""
         sh("ip", "link", "set", "lo", "up")
         Path("/proc/sys/net/ipv4/ip_forward").write_text("1\n")
-        links, queues, inside = [f"addr add {DNS}/32 dev lo"], [], []
+        links = [f"addr add {address}/32 dev lo" for address in (DNS, SILENT)]
+        queues, inside = [], []
         for member in self.members.values():
             spec = member.spec
             member.netns = f"/proc/{os.getpid()}/fd/{new_netns()}"
@@ -1129,7 +1236,7 @@ class Crowd(cluster.Cluster):
                 else self.releases[spec.kind.removeprefix("stock-")] / "cardano-node"
             argv = [binary, "run", "--config", config, "--topology", topology, "--database-path",
                     database, "--socket-path", path, "--host-addr", spec.ip, "--port", PORT]
-            if spec.role == "producer":
+            if spec.role == "producer" and member.forging:
                 keys = self.run / f"testnet/pools-keys/pool{spec.pool + 1}"
                 argv += ["--shelley-kes-key", keys / "kes.skey", "--shelley-vrf-key",
                          keys / "vrf.skey", "--shelley-operational-certificate",
@@ -1206,6 +1313,9 @@ class Crowd(cluster.Cluster):
         tips = [t for m in self.forgers() if m.spec.side == 1 and m.follower
                 and (t := m.follower.tip())]
         return max(tips, key=lambda t: t["block"], default=None)
+
+    def height(self):
+        return (self.reference_tip() or {}).get("block", 0)
 
     def tick(self):
         now = time.time()
@@ -1340,12 +1450,20 @@ class Crowd(cluster.Cluster):
         self.later(self.settle, "agree", "after the split")
 
     def event_stop(self):
+        """All producers stop. One starts again without its keys: it stays up, forges nothing and
+        is alone, so that what a relay does with its peers without new blocks can show."""
         self.load.every = 150  # a few payments wait for the producers
         self.stops.append([time.time(), None])
         self.stop_members(self.forgers())
+        lone = self.members[self.specs[LONE].name]
+        lone.forging = False
+        self.start_member(lone)
 
     def event_resume(self):
         self.stops[-1][1] = now = time.time()
+        lone = self.members[self.specs[LONE].name]
+        self.stop_members([lone])
+        lone.forging = True
         for member in self.forgers():
             self.start_member(member)
         self.load.every = self.args.tx_every
@@ -1447,6 +1565,8 @@ class Crowd(cluster.Cluster):
         if not ready.wait(30):
             raise cluster.Failure("the capture did not start")
         Zone({f"{s.name}.crowd.test": s.ip for s in self.specs})
+        self.silent = Silent(self.height)
+        self.silent.start()
         for member in self.forgers():
             self.start_member(member)
         self.load = Load(self)
@@ -1473,6 +1593,8 @@ class Crowd(cluster.Cluster):
             self.sampler.stopping.set()
             self.sampler.join(60)
         self.stop_members(list(self.members.values()))
+        if self.silent:
+            self.silent.close()
         if self.capture and self.capture.pid:
             time.sleep(1)
             self.stopping.set()
@@ -1638,9 +1760,9 @@ def undialable(shares, addresses):
             bad[src] += 1
             ports[stock] += stock in addresses
             if len(examples) < 20:
-                why = "reversed bytes" if reverse in addresses else (
-                    "harness" if stock.startswith(HARNESS) else
-                    "random port" if stock in addresses else "unknown address")
+                why = "random port" if stock in addresses else (
+                    "reversed bytes" if reverse in addresses else
+                    "harness" if stock.startswith(HARNESS) else "unknown address")
                 examples.append({"from": src, "to": dst, "address": f"{stock}:{port}",
                                  "why": why})
     return total, bad, +ports, examples
@@ -1694,10 +1816,49 @@ def disruptions(timeline, settle):
     return out
 
 
+def silent_waits(links, kinds, windows, end):
+    """By kind of the relay: how long each wait for the silent upstream lasted until the relay
+    closed the connection, and the ages of the waits that still last at `end`. A close inside
+    `windows` does not count: a relay without new blocks drops roots for another reason."""
+    out = collections.defaultdict(lambda: {"connections": 0, "waits": [], "open": []})
+    for address, _, since, closed in links:
+        if (kind := kinds.get(address)) is None:
+            continue
+        got = out[kind]
+        got["connections"] += 1
+        if since is None:
+            continue
+        if closed is None or closed >= end:
+            got["open"].append(end - since)
+        elif not within(windows, closed):
+            got["waits"].append(closed - since)
+    return out
+
+
+def lone_relays(nodes_, by_node, lone, stops, start):
+    """For each relay with the lone producer as a root: the share of its samples late in the
+    stops with a connection to it, and when it first lacked one, in seconds after the stop."""
+    producer, out = nodes_[lone]["ip"], {}
+    for name, node in nodes_.items():
+        trustable = dict(node["local"]).get(lone)
+        if trustable is None or node["role"] == "producer":
+            continue
+        rows = by_node.get(name, [])
+        late = [producer in r["peers"] for a, b in stops for r in rows
+                if a + 1260 <= r["t"] - start < b]
+        gone = [r["t"] - start - a for a, b in stops for r in rows
+                if a + 1000 <= r["t"] - start < b and producer not in r["peers"]]
+        out[name] = {"kind": node["kind"], "trustable": trustable,
+                     "bootstrap": bool(node.get("bootstrap")),
+                     "connected_late_in_a_stop": round(sum(late) / len(late), 2) if late else None,
+                     "first_without_it_s": round(min(gone)) if gone else None}
+    return out
+
+
 def record_of(crowd, chain):
     """What the analysis takes from a run, besides the samples and the captured events."""
     keys = ("name", "kind", "role", "style", "side", "ip", "pool", "slow", "delay", "local",
-            "public", "bootstrap")
+            "public", "bootstrap", "silent")
     nodes_ = [{**{key: getattr(m.spec, key) for key in keys}, "ran": m.ran, "synced": m.synced}
               for m in crowd.members.values()]
     args = crowd.args
@@ -1706,6 +1867,8 @@ def record_of(crowd, chain):
             "start": crowd.start, "settle": crowd.settle, "targets": crowd.settings,
             "nodes": nodes_, "timeline": crowd.timeline, "reached": crowd.reached,
             "unplugs": crowd.unplugs, "agreements": crowd.agreements, "crashes": crowd.crashes,
+            "lone": crowd.specs[LONE].name,
+            "silent": crowd.silent.links if crowd.silent else [],
             "payments": crowd.load.payments if crowd.load else [],
             "chain": [{"hash": b["hash"], "slot": b["slot"]} for b in chain]}
 
@@ -1955,6 +2118,17 @@ def report_of(record, samples, trace):
         checks[f"{kind}: local roots stayed connected"] = not values["local_roots_lost"]
         checks[f"{kind}: memory, descriptors and connections did not grow"] = not values["grew"]
 
+    # The two peer faults that need their own actors.
+    stops = list(zip([t for t, e in record["timeline"] if e == "stop"],
+                     [t for t, e in record["timeline"] if e == "resume"]))
+    windows = [(start + a + 1190, start + b + 60) for a, b in stops]
+    silent = {kind: {"connections": got["connections"], "dropped_after_s": spread(got["waits"], 1),
+                     "still_open": len(got["open"]),
+                     "oldest_open_s": round(max(got["open"], default=0))}
+              for kind, got in silent_waits(record.get("silent", []), kind_of, windows, end).items()}
+    lone = record.get("lone") and lone_relays({n["name"]: n for n in record["nodes"]}, by_node,
+                                              record["lone"], stops, start)
+
     name_of = {ip: spec.name for ip, spec in specs.items()}
     report = {
         "harness": {**record["args"], "f": F, "seconds": round(end - start)},
@@ -1967,6 +2141,7 @@ def report_of(record, samples, trace):
         "kinds": summary, "time_to_tip": to_tip, "agreements": record["agreements"],
         "peers_by_phase": by_phase, "lost_half_of_the_hot_peers": halved,
         "dead_peers_dropped": dead_peers,
+        "silent_upstream": silent, "lone_producer": lone,
         "payments": paid,
         "transactions": {"sent_again_on_one_connection": sum(n - 1 for n in same.values()),
                          "sent_again_after_a_rollback": rolled,
@@ -2049,7 +2224,8 @@ def pinned(manifest_profiles=("prime-mainnet", "vector-mainnet", "cardano-mainne
 def inside(args, run):
     """Runs in the private namespaces."""
     libc = ctypes.CDLL(None, use_errno=True)
-    if libc.mount(b"tmpfs", os.fsencode(run), b"tmpfs", 0, b"mode=700,size=6g"):
+    # A cap only: each Marrow node keeps up to about 150 MB of write-ahead log and tables.
+    if libc.mount(b"tmpfs", os.fsencode(run), b"tmpfs", 0, b"mode=700,size=24g"):
         raise cluster.Failure(f"cannot mount a tmpfs: {os.strerror(ctypes.get_errno())}")
     for path, text in (("/etc/resolv.conf", f"nameserver {DNS}\n"),
                        ("/etc/hosts", "127.0.0.1 localhost\n::1 localhost\n"),

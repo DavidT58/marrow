@@ -3,6 +3,7 @@ segments and the measurements. `python3 -m unittest discover -s tools/cluster -p
 
 import socket
 import struct
+import threading
 import unittest
 
 import crowd
@@ -190,6 +191,58 @@ class DeadPeers(unittest.TestCase):
         links = {1: [0, 10, "A", "B"], 2: [0, None, "B", "C"], 3: [6, 8, "D", "B"],
                  4: [0, 3, "E", "B"]}
         self.assertEqual(dict(crowd.dead_drops(links, [(5, "B")])), {"A": [5], "C": [None]})
+
+
+class PeerFaults(unittest.TestCase):
+    def test_relays_of_the_silent_upstream_and_stock_controls_of_the_lone_producer(self):
+        specs = crowd.layout(50, 6, 1, 4, 300)
+        silent = [s for s in specs if s.silent]
+        self.assertEqual({s.kind for s in silent}, set(crowd.KINDS))
+        self.assertFalse(any(s.style == "vector" or s.slow or s.role != "community"
+                             for s in silent))
+        lone = specs[crowd.LONE].name
+        rooted = [s for s in specs if s.role != "producer" and (lone, False) in s.local]
+        self.assertTrue(any(s.kind.startswith("stock") and s.bootstrap for s in rooted))
+        self.assertTrue(any(s.silent for s in crowd.layout(12, 5, 1, 1, 150)))
+
+    def test_the_silent_upstream_stops_after_it_told_the_client_to_wait(self):
+        client, server = socket.socketpair()
+        entry = ["11.1.1.9", 1.0, None, None]
+        thread = threading.Thread(target=crowd.answer, args=(server, entry, lambda: 7))
+        thread.start()
+        point = array(peers.encode(5), peers.encode(b"h" * 32))
+        versions = peers.prefix(5, 1) + peers.encode(14) + peers.encode(0)
+        next_request = sdu(2, array(peers.encode(0)))
+        client.sendall(sdu(0, array(peers.encode(0), versions))
+                       + sdu(2, array(peers.encode(4), array(point, array())))
+                       + next_request * 3 + sdu(8, array(peers.encode(0), peers.encode(99))))
+        tip = array(point, peers.encode(7))
+        expected = b"".join(sdu(protocol, payload, True) for protocol, payload in (
+            (0, array(peers.encode(1), peers.encode(14),
+                      peers.prefix(4, 4) + peers.encode(crowd.MAGIC) + b"\xf4\x00\xf4")),
+            (2, array(peers.encode(5), point, tip)), (2, array(peers.encode(3), point, tip)),
+            (2, array(peers.encode(1))), (8, array(peers.encode(1), peers.encode(99)))))
+        got = b""
+        client.settimeout(5)
+        while len(got) < len(expected):
+            got += client.recv(4096)
+        self.assertEqual(got, expected)
+        client.close()
+        thread.join(5)
+        self.assertLessEqual(entry[2], entry[3])
+
+    def test_waits_for_the_silent_upstream_and_the_lone_producer(self):
+        links = [["R", 0, 10.0, 145.0], ["R", 150, 160.0, None], ["R", 0, 10.0, 1200.0]]
+        got = crowd.silent_waits(links, {"R": "marrow-run"}, [(1190, 1300)], 2000.0)
+        self.assertEqual(got["marrow-run"], {"connections": 3, "waits": [135.0], "open": [1840.0]})
+        nodes = {"p": {"ip": "P", "local": [], "role": "producer"},
+                 "r": {"ip": "R", "local": [["p", False]], "role": "community",
+                       "kind": "stock-10.5.3", "bootstrap": ["b"]}}
+        rows = {"r": [{"t": t, "peers": seen} for t, seen in
+                      ((900, ["P"]), (1210, []), (1300, ["P"]), (1400, ["P"]))]}
+        self.assertEqual(crowd.lone_relays(nodes, rows, "p", [(0, 1500)], 0)["r"], {
+            "kind": "stock-10.5.3", "trustable": False, "bootstrap": True,
+            "connected_late_in_a_stop": 1.0, "first_without_it_s": 1210})
 
 
 class Report(unittest.TestCase):

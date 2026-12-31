@@ -126,15 +126,28 @@ pub fn output_scan(db: store.Store, pin: store.Pin, request: acquire.LedgerReque
     .Some(OutputScan { wanted, merge })
 }
 
+// A new block, a switch, or even an empty prospective tick can move the
+// writer between pages. Borrow only the committed set at this exact pin.
+priv fn current_outputs(db: store.Store, pin: store.Pin, live: Option<view ledger.State>)
+    -> Option<view utxo.Utxo> from { live } fails { Error } {
+    if live is .Some(state) && !state.has_pending() && state.height == pin.height() && state.point() == pin.tip() {
+        if !pin.active(db) { fail .Store { error: .SnapshotGone } }
+        return .Some(state.coins)
+    }
+    .None
+}
+
 /// Visit up to 128 outputs in input order. A page can be empty until all
 /// ranges are open, or if the filter finds nothing. True ends the scan.
-pub fn OutputScan.next(mut s: OutputScan, db: store.Store, pin: store.Pin,
+pub fn OutputScan.next(mut s: OutputScan, db: store.Store, pin: store.Pin, live: Option<view ledger.State>,
     visit: StoredOutput -> Result<(), Error>) -> bool needs { store.Native } fails { Error } {
+    let coins = current_outputs(db, pin, live)?
     if s.merge.take() is .Some(merge) {
-        let end = merge_page(db, pin, mut merge, 128, visit)?
+        let end = merge_page(db, pin, coins, mut merge, 128, visit)?
         s.merge = .Some(move merge)
         return end
     }
+    if coins is .Some(set) { return current_page(set, s.wanted, mut s.from, 128, visit)? }
     read_page(db, pin, s.wanted, mut s.from, 128, visit)?
 }
 
@@ -164,7 +177,9 @@ pub fn MapScan.rewind(mut s: MapScan) fails { Error } {
 
 /// Append a page, or nothing if there are no matches yet. True means the
 /// entire reply, including any CBOR break markers, has been written.
-pub fn MapScan.next(mut s: MapScan, db: store.Store, pin: store.Pin, mut out: cbor.Encoder) -> bool
+/// Pass `live` to borrow committed outputs while the pin still names that ledger.
+pub fn MapScan.next(mut s: MapScan, db: store.Store, pin: store.Pin, mut out: cbor.Encoder,
+    live: Option<view ledger.State> = .None) -> bool
     needs { store.Native } fails { Error } {
     if s.projection.take() is .Some(work) {
         let (bytes, at) = match move work {
@@ -199,10 +214,48 @@ pub fn MapScan.next(mut s: MapScan, db: store.Store, pin: store.Pin, mut out: cb
     }
     let .Some(stream) = s.outputs.take() else { return deposit_page(db, pin, mut s.from, mut out)? }
     let OutputMap { rows, writer } = move stream
-    let end = rows.next(db, pin, { row => try add_output(mut writer, row) })?
+    let end = rows.next(db, pin, live, { row => try add_output(mut writer, row) })?
     writer.drain(end, mut out)
     s.outputs = .Some(OutputMap { rows, writer })
     end
+}
+
+priv fn selected(row: StoredOutput, wanted: Option<localanswers.Addresses>,
+    visit: StoredOutput -> Result<(), Error>) fails { Error } {
+    if wanted is .Some(addresses) {
+        let kept = addresses.matches(row.kind, row.data) catch {
+            _ => fail .Corrupt { reason: "a stored output does not decode" },
+        }
+        if !kept { return }
+    }
+    visit(row)?
+}
+
+priv struct PageEnd { last: transaction.Input }
+
+// Borrow a page, never the tree cursor. The last input followed by a zero
+// byte is the same exclusive bound that read_page uses on a stored view.
+priv fn current_page(set: utxo.Utxo, wanted: Option<localanswers.Addresses>,
+    mut from: Vec<u8>, limit: u64, visit: StoredOutput -> Result<(), Error>) -> bool fails { Error } {
+    let lower: std.Bound<transaction.Input> = if from.len() == 1 { .Unbounded } else {
+        .Excluded { value: output_input(from.view_of()[..from.len() - 1])? }
+    }
+    let count: u64 = 0
+    try {
+        set.ordered().for_each_range(lower, .Unbounded) { input, cell =>
+            selected(StoredOutput { input, kind: cell.kind, data: cell.bytes() }, wanted, visit)?
+            count += 1
+            if count == limit { fail PageEnd { last: input } }
+        }
+        true
+    } catch {
+        PageEnd { last } => {
+            from = output_key(last)
+            from.push(0)
+            false
+        },
+        _ => ?,
+    }
 }
 
 priv fn read_page(db: store.Store, pin: store.Pin, wanted: Option<localanswers.Addresses>,
@@ -212,13 +265,7 @@ priv fn read_page(db: store.Store, pin: store.Pin, wanted: Option<localanswers.A
     for entry in page {
         let input = output_input(entry.key.view_of())?
         let row = stored_output(input, entry.value.view_of())?
-        if wanted is .Some(addresses) {
-            let kept = addresses.matches(row.kind, row.data) catch {
-                _ => fail .Corrupt { reason: "a stored output does not decode" },
-            }
-            if !kept { continue }
-        }
-        visit(row)?
+        selected(row, wanted, visit)?
     }
     if page.len() < limit { return true }
     from = std.mem.take(mut page[page.len() - 1].key)

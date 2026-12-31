@@ -22,6 +22,7 @@ import test_qualify  # evidence puts tools/qualification on the import path
 MANIFEST = json.loads(reference.MANIFEST.read_bytes())
 POINTS = evidence.release_points()
 MARROW, LIBRARY = b"marrow", b"plutus"
+SOURCE = {"commit": "1" * 40, "tree": "clean"}
 SECONDS = {"cardano-node": 900.0, "dingo": 600.0, "marrow": 300.0}
 BUNDLE_LAYER = image.bundle_layer
 
@@ -44,15 +45,15 @@ def write(path, data, mode=0o644):
     path.chmod(mode)
 
 
-def build(folder, host, marrow=MARROW, layer=BUNDLE_LAYER):
+def build(folder, host, marrow=MARROW, layer=BUNDLE_LAYER, source=SOURCE):
     """The outputs of one `make image` and its record, in folder/outputs."""
     stage = folder / f"marrow-0.1.0-dev-{image.bundle.PLATFORM}"
     write(stage / "bin/marrow", marrow, 0o755)
     write(stage / "lib/libmarrow_plutus.so", LIBRARY)
     write(stage / "share/marrow/manifest.json", reference.MANIFEST.read_bytes())
     write(stage / "share/marrow/bundle.json", json.dumps(
-        {"name": "marrow", "version": "0.1.0-dev", "platform": image.bundle.PLATFORM, "requires": {},
-         "profiles": [entry["name"] for entry in MANIFEST["profiles"]]}).encode())
+        {"name": "marrow", "version": "0.1.0-dev", "platform": image.bundle.PLATFORM, "source": source,
+         "requires": {}, "profiles": [entry["name"] for entry in MANIFEST["profiles"]]}).encode())
     write(stage / "SHA256SUMS", "".join(
         f"{image.bundle.digest(path)}  {path.relative_to(stage).as_posix()}\n"
         for path in sorted(stage.rglob("*")) if path.is_file()).encode())
@@ -92,7 +93,8 @@ def sync_report(network):
     specs = {"cardano-node": {"binary": pinned(f"cardano-node-{release}",
                                                reference.release(MANIFEST, release)["sha256"], "cardano-node")},
              "dingo": {"binary": pinned("dingo-0.103.3", reference.DINGO_SHA256, "dingo")},
-             "marrow": {"binary": "/lab/marrow/bin/marrow", "sha256": sha256(MARROW), "version": "marrow 0.1.0-dev",
+             "marrow": {"binary": "/lab/marrow/bin/marrow", "sha256": sha256(MARROW),
+                        "version": f"marrow 0.1.0-dev\ngit rev {SOURCE['commit']}, tree clean",
                         "libraries": {"libmarrow_plutus.so": sha256(LIBRARY)}}}
     commit = next(entry["commit"] for entry in MANIFEST["releases"] if entry["node"] == release)
     specs["cardano-node"]["version"] = f"cardano-node {release} - linux-x86_64\ngit rev {commit}"
@@ -350,12 +352,19 @@ class Eligibility(unittest.TestCase):
             document["inputs"]["tools/linux-amd64.sha256"] = "0" * 64
             path.write_text(json.dumps(document))
 
+        def other_source():
+            path = self.work / "second/build.json"
+            document = json.loads(path.read_bytes())
+            document["source"]["commit"] = "2" * 40
+            path.write_text(json.dumps(document))
+
         pair = ("first", "second")
         cases = [
             (record_as(HOSTS["build-0"]), pair, "reproducibility", "fail", "one machine"),
             (record_as(HOSTS["build-0"] | {"boot_id": sha256(b"after a reboot")}), pair, "reproducibility",
              "fail", "one machine"),
             (other_toolchain, pair, "build 2", "fail", "pinned inputs"),
+            (other_source, pair, "build 2", "fail", "another source"),
             ((lambda: (self.work / "second/build.json").unlink()), pair, "build 2", "unproven", "build.json"),
             ((lambda: None), ("first",), "reproducibility", "unproven", "two readable builds"),
             ((lambda: None), ("first", "missing"), "build 2", "unproven", "0 bundle archives"),
@@ -369,6 +378,12 @@ class Eligibility(unittest.TestCase):
                 self.fresh()
                 change()
                 self.assert_verdict(self.judge(builds), check, verdict, reason)
+
+    def test_a_build_of_a_modified_tree_is_not_eligible(self):
+        outputs = build(self.work / "modified", HOSTS["build-0"], source=SOURCE | {"tree": "modified"})
+        result = evidence.read_build(outputs, MANIFEST)[0].result()
+        self.assertEqual(result["verdict"], "unproven", result)
+        self.assertIn("clean commit", " ".join(result["missing"]))
 
     def test_eligible_dingo_timing_does_not_hide_different_or_unavailable_answers(self):
         run = next(r for r in self.reports["prime-mainnet"]["runs"] if r["node"] == "dingo")

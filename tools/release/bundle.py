@@ -5,7 +5,8 @@
     python3 tools/release/bundle.py build   # offline: after `make build` and `bash scripts/profiles.sh fetch`
 
 Layout: bin/marrow; lib/ with every shared library outside glibc and the GCC runtime;
-share/marrow/ with manifest.json, profiles/ and bundle.json; share/licenses/; SHA256SUMS.
+share/marrow/ with manifest.json, profiles/ and bundle.json, which also names the source commit
+and whether the tree was clean; share/licenses/; SHA256SUMS.
 The archive next to the directory is reproducible from the same inputs.
 
 Needs the toolchain environment ($MARROW_CACHE/env), readelf and dpkg-deb. Linux x86-64 only.
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -71,20 +73,32 @@ def unpacked():
     return directory("MARROW_CACHE") / "release" / digest(PINS)
 
 
+def download(expected, url):
+    """The file of one pin in downloads(), checked by its SHA-256. A busy server is asked again."""
+    file = downloads() / expected
+    if file.is_file() and digest(file) == expected:
+        return
+    partial = file.with_name(f"{expected}.part")
+    for attempt in range(1, 6):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response, partial.open("wb") as stream:
+                shutil.copyfileobj(response, stream)
+            break
+        except OSError as error:  # a busy or slow server; a missing file is not asked again
+            if attempt == 5 or getattr(error, "code", 503) not in (429, 500, 502, 503, 504):
+                raise
+            time.sleep(15 * attempt)
+    if digest(partial) != expected:
+        partial.unlink()
+        raise pins.Failure(f"{url}: the download is not the pinned bytes")
+    partial.replace(file)
+    print(f"fetched {url.rsplit('/', 1)[1]}")
+
+
 def fetch():
     downloads().mkdir(parents=True, exist_ok=True)
     for expected, url in pinned_files():
-        file = downloads() / expected
-        if file.is_file() and digest(file) == expected:
-            continue
-        partial = file.with_name(f"{expected}.part")
-        with urllib.request.urlopen(url, timeout=300) as response, partial.open("wb") as stream:
-            shutil.copyfileobj(response, stream)
-        if digest(partial) != expected:
-            partial.unlink()
-            raise pins.Failure(f"{url}: the download is not the pinned bytes")
-        partial.replace(file)
-        print(f"fetched {url.rsplit('/', 1)[1]}")
+        download(expected, url)
     if not unpacked().is_dir():
         stage = Path(tempfile.mkdtemp(prefix="stage.", dir=unpacked().parent))
         for expected, url in pinned_files():
@@ -164,9 +178,12 @@ def install_profiles(bundle):
 
 def rust_crates():
     """Packages linked into libmarrow_headers: normal dependencies, without build-time macros."""
+    # The Cargo folder of scripts/clean-env.sh and, at /, no configuration file of the builder.
+    env = {name: value for name, value in os.environ.items() if not name.startswith(("CARGO_", "RUST"))}
+    env["CARGO_HOME"] = str(directory("MARROW_CACHE") / "cargo")
     metadata = json.loads(run("cargo", "metadata", "--offline", "--locked", "--format-version", "1",
                               "--filter-platform", "x86_64-unknown-linux-gnu",
-                              "--manifest-path", ROOT / "native/headers/Cargo.toml"))
+                              "--manifest-path", ROOT / "native/headers/Cargo.toml", cwd="/", env=env))
     packages = {package["id"]: package for package in metadata["packages"]}
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     seen, todo = set(), [metadata["resolve"]["root"]]
@@ -267,7 +284,7 @@ def install_notices(bundle, version, manifest, packages):
         referenced.update(re.findall(r"/usr/share/common-licenses/([A-Za-z0-9.+-]*[A-Za-z0-9+])",
                                      file.read_text(errors="replace")))
     for name in sorted(referenced):
-        copy(Path("/usr/share/common-licenses") / name, root / "common-licenses" / name)
+        copy(packages / "usr/share/common-licenses" / name, root / "common-licenses" / name)
 
     lines = [f"Marrow {version}, {PLATFORM} bundle. Not a release.", "",
              "Each component has its license texts in the directory of its name next to this file.",
@@ -296,6 +313,24 @@ def archive(bundle):
     return target
 
 
+def source():
+    """The commit of this checkout and whether its files differ from it. "unknown" outside one."""
+    def git(*args):
+        # Nothing of the user's Git settings decides which files count.
+        env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        return run("git", "--no-optional-locks", "-c", f"core.excludesFile={os.devnull}", "-C", ROOT, *args,
+                   env=env).strip()
+
+    try:
+        if Path(git("rev-parse", "--show-toplevel")).resolve() == ROOT:  # not a checkout around an archive
+            commit = git("rev-parse", "--verify", "HEAD")
+            changed = git("status", "--porcelain", "--untracked-files=normal")
+            return {"commit": commit, "tree": "modified" if changed else "clean"}
+    except (OSError, subprocess.CalledProcessError):
+        pass  # no Git, or no repository
+    return {"commit": "unknown", "tree": "unknown"}
+
+
 def build():
     packages = unpacked()
     if not packages.is_dir():
@@ -305,13 +340,13 @@ def build():
     stage = output / "stage"
     install_programs(stage, packages)
     floor, system = check_linkage(stage)
-    version = re.fullmatch(r"marrow (\S+)\n", run(stage / "bin/marrow", "--version", env={}))[1]
+    version = re.match(r"marrow (\S+)\n", run(stage / "bin/marrow", "--version", env={}))[1]
     manifest = install_profiles(stage)
     install_notices(stage, version, manifest, packages)
     requires = {"cpu": "x86-64-v3", "glibc": floor["GLIBC"], "glibcxx": floor["GLIBCXX"],
                 "system_libraries": system}
     (stage / "share/marrow/bundle.json").write_text(json.dumps(
-        {"name": "marrow", "version": version, "platform": PLATFORM, "requires": requires,
+        {"name": "marrow", "version": version, "platform": PLATFORM, "source": source(), "requires": requires,
          "profiles": [entry["name"] for entry in manifest["profiles"]]}, indent=2) + "\n")
     bundle = stage.rename(output / f"marrow-{version}-{PLATFORM}")
     sums = [f"{digest(path)}  {path.relative_to(bundle).as_posix()}\n"

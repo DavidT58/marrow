@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source "${MARROW_CACHE:-$HOME/.cache/marrow/m0}/env"
+source scripts/clean-env.sh
 key=$(sha256sum tools/linux-amd64.sha256 | cut -d' ' -f1)
 [[ $MARROW_TOOLCHAIN == "$MARROW_CACHE/toolchain-$key" ]] || { echo 'Toolchain pins changed. Run make fetch.' >&2; exit 1; }
 export BLOOD_OFFLINE=1

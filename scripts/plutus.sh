@@ -3,19 +3,26 @@
 #   fetch  download the locked Go modules into $MARROW_CACHE/plutus
 #   build  build pkg/plutus/lib/libmarrow_plutus{,_go}.so offline, with license texts
 #   test   build, then run the adapter tests and a C host offline
+# Run it after `source $MARROW_CACHE/env`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/clean-env.sh
 
-cache=${MARROW_CACHE:-$HOME/.cache/marrow/m0}/plutus
+cache=$MARROW_CACHE/plutus
 export GOENV=off GOWORK=off GOTOOLCHAIN=local GOFLAGS= CGO_ENABLED=1 CC=clang
-export GOPATH=$cache/gopath GOMODCACHE=$cache/mod GOCACHE=$cache/build
+# One build cache per recipe: an object of another one can hold paths of this host.
+recipe=$(cat scripts/plutus.sh scripts/go-asm.sh | sha256sum | cut -c1-16)
+export GOPATH=$cache/gopath GOMODCACHE=$cache/mod GOCACHE=$cache/build-$recipe
+# No path of this host in the debug records of the C code.
+export CGO_CFLAGS="-O2 -g '-ffile-prefix-map=$MARROW_CACHE=/marrow-cache' '-ffile-prefix-map=$PWD=/marrow'"
 [[ $(go env GOVERSION) == go1.27.5 ]] || { echo 'plutus.sh: need Go 1.27.5' >&2; exit 1; }
 lib=$PWD/pkg/plutus/lib
 
-# $1: output library; $2: main package in native/plutus.
+# $1: output library; $2: main package in native/plutus. No build id: it hashes the flags above.
 build_go() {
     go -C native/plutus build -mod=readonly -p 2 -trimpath -buildvcs=false -buildmode=c-shared \
-        -ldflags=-extldflags=-Wl,-soname,libmarrow_plutus_go.so -o "$1" "$2"
+        -toolexec="'$PWD/scripts/go-asm.sh'" \
+        -ldflags='-buildid= -extldflags=-Wl,-soname,libmarrow_plutus_go.so' -o "$1" "$2"
 }
 
 build() {

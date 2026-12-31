@@ -20,6 +20,7 @@ if [[ ! -d $prefix ]]; then
         archive=$cache/downloads/${url##*/}
         if [[ ! -f $archive ]]; then
             curl -qfsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 \
+                --speed-limit 1 --speed-time 60 --retry 5 --retry-delay 15 --retry-all-errors \
                 "$url" -o "$archive.part"
             printf '%s  %s\n' "$hash" "$archive.part" | sha256sum --check --status
             mv "$archive.part" "$archive"

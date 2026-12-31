@@ -162,7 +162,9 @@ def inside(relative):
     assert usage.returncode == 0 and usage.stdout.startswith("Marrow:"), usage
     assert "marrow ping IP:PORT NETWORK_MAGIC" in usage.stdout, usage
     version = marrow("--version")
-    assert (version.returncode, version.stdout) == (0, f"marrow {info['version']}\n"), version
+    source = info["source"]
+    expected = f"marrow {info['version']}\ngit rev {source['commit']}, tree {source['tree']}\n"
+    assert (version.returncode, version.stdout) == (0, expected), version
     print(f"--help exit 0, --version {version.stdout.strip()!r}")
 
     for entry in manifest["profiles"]:

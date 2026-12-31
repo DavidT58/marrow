@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # libmarrow_signer: VRF draft-03 proofs, Sum6KES signing and key wiping, for marrow-signer only.
 #
-# From the repository root: bash native/signer/build.sh fetch|build|check
+# From the repository root, after `source $MARROW_CACHE/env`: bash native/signer/build.sh fetch|build|check
 #   fetch  fill the Cargo cache from native/signer/Cargo.lock
 #   build  offline: write pkg/signer/lib/libmarrow_signer.a (after scripts/headers.sh build)
 #   check  offline: run the public vectors against the built library
@@ -11,6 +11,7 @@
 #   kes-summed-ed25519 0.2.1, Apache-2.0, https://github.com/input-output-hk/kes
 #   Its Rust dependencies, locked with checksums in native/signer/Cargo.lock
 set -euo pipefail
+source scripts/clean-env.sh
 
 readonly manifest=native/signer/Cargo.toml
 

@@ -31,7 +31,6 @@ import shutil
 import sys
 import tarfile
 import tempfile
-import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/release"))
@@ -108,17 +107,7 @@ def fetch():
     downloads = bundle.downloads()
     downloads.mkdir(parents=True, exist_ok=True)
     for expected, url, _ in package_pins():
-        file = downloads / expected
-        if file.is_file() and bundle.digest(file) == expected:
-            continue
-        partial = file.with_name(f"{expected}.part")
-        with urllib.request.urlopen(url, timeout=300) as response, partial.open("wb") as stream:
-            shutil.copyfileobj(response, stream)
-        if bundle.digest(partial) != expected:
-            partial.unlink()
-            raise Failure(f"{url}: the download is not the pinned bytes")
-        partial.replace(file)
-        print(f"fetched {url.rsplit('/', 1)[1]}")
+        bundle.download(expected, url)
     target = unpacked()
     if not target.is_dir():
         stage = Path(tempfile.mkdtemp(prefix="stage.", dir=target.parent))
@@ -290,9 +279,10 @@ def dingo_layer():
     return layer
 
 
-def image_config(mode, version, bundle_digest):
+def image_config(mode, version, source, bundle_digest):
     """The runtime configuration, after that of the reference image."""
     labels = {"org.opencontainers.image.title": "marrow", "org.opencontainers.image.version": version,
+              "org.opencontainers.image.revision": source["commit"], "marrow.source.tree": source["tree"],
               "org.opencontainers.image.licenses": "Apache-2.0",
               "org.opencontainers.image.description": f"Marrow relay, {mode} mode. Experimental, not for production.",
               "marrow.bundle.sha256": bundle_digest, "marrow.cpu": "x86-64-v3"}
@@ -323,7 +313,7 @@ def write_layer(layout, title, layer):
     return {"title": title, "diff_id": f"sha256:{diff_id}"} | blob(layout, data)
 
 
-def write_layout(layout, files, packages, version, bundle_digest):
+def write_layout(layout, files, packages, version, source, bundle_digest):
     """The image layout in `layout`; the digests of both images."""
     (layout / "blobs/sha256").mkdir(parents=True)
     shared = [write_layer(layout, "base system", base_layer(packages)),
@@ -333,7 +323,7 @@ def write_layout(layout, files, packages, version, bundle_digest):
     for mode, own in (("cardano", cardano_layer()), ("dingo", dingo_layer())):
         layers = shared + [write_layer(layout, f"{mode} mode", own)]
         config = blob(layout, encode(PLATFORM | {
-            "config": image_config(mode, version, bundle_digest),
+            "config": image_config(mode, version, source, bundle_digest),
             "rootfs": {"type": "layers", "diff_ids": [layer["diff_id"] for layer in layers]},
             "history": [{"created_by": f"tools/image/image.py: {layer['title']}"} for layer in layers]}))
         manifest_type = "application/vnd.oci.image.manifest.v1+json"
@@ -385,7 +375,7 @@ def build(archive):
 
     output = ROOT / ".build/image"
     shutil.rmtree(output, ignore_errors=True)  # only this script writes there
-    images = write_layout(output / "oci", files, packages, version, bundle_digest)
+    images = write_layout(output / "oci", files, packages, version, info["source"], bundle_digest)
     packed = output / f"marrow-{version}-linux-amd64-oci.tar"
     archive_layout(output / "oci", packed)
     (output / "images.json").write_text(json.dumps(

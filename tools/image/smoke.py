@@ -560,7 +560,9 @@ def check_binary(mode, work, root, config):
         for name, path in loaded.items():
             assert path != "not found" and resolve_in(root, path).parent in libraries, f"{name} => {path}"
         info = json.loads((root / "opt/marrow/share/marrow/bundle.json").read_text())
-        expect(box.exec(["marrow", "--version"]), 0, f"marrow {info['version']}\n")
+        source = info["source"]
+        expect(box.exec(["marrow", "--version"]), 0,
+               f"marrow {info['version']}\ngit rev {source['commit']}, tree {source['tree']}\n")
         for entry in manifest["profiles"]:
             code, out = box.exec(["marrow", "check-config", "--network", entry["name"]])
             assert code == 0, out

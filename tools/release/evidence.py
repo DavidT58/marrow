@@ -6,13 +6,13 @@
                       [--migration FILE]... [--out FILE]
 
 record runs `make image`, which builds offline (tools/isolate/isolate.py), and keeps the bundle
-archive, the image outputs and build.json: the machine, the digests of the pinned inputs and
-offline steps of this checkout, and the output digests.
+archive, the image outputs and build.json: the machine, the source commit that the bundle names,
+the digests of the pinned inputs and offline steps of this checkout, and the output digests.
 
-check needs two such folders from two machines with the same bytes, and one tools/sync/bench.py
-report for each profile. A report must measure the release point of the profile (its longest
-prefix in tools/state/points.json) against a source on another machine, run the bin/marrow and
-lib/ of the build and the pinned builds of the controls, and pass the lab gate of
+check needs two such folders from two machines with the same bytes of a clean commit, and one
+tools/sync/bench.py report for each profile. A report must measure the release point of the
+profile (its longest prefix in tools/state/points.json) against a source on another machine, run
+the bin/marrow and lib/ of the build and the pinned builds of the controls, and pass the lab gate of
 tools/sync/report.py, which check computes again from the runs. No run can have environment
 overrides; the candidate only names the folder of its network files (MARROW_CACHE). A folder
 without build.json, such as a copy of .build/, shows neither its machine nor an offline build.
@@ -64,13 +64,14 @@ import report  # noqa: E402  the lab gate
 
 POINTS = ROOT / "tools/state/points.json"
 SCHEMA = "marrow-release-evidence/2"
-BUILD_SCHEMA = "marrow-build-record/2"
+BUILD_SCHEMA = "marrow-build-record/3"
 SYNC_SCHEMA = "marrow-sync-bench/2"
 BUILD = ["make", "image"]
 # The offline steps of `make image` and its pinned inputs; the bundle holds the network pins.
 INPUTS = ("Makefile", "scripts/build.sh", "tools/isolate/isolate.py",  # the offline steps
           "tools/linux-amd64.sha256", "package.lock", "native/headers/Cargo.lock",  # toolchain
           "native/plutus/go.sum", "scripts/headers.sh", "scripts/plutus.sh",  # and dependencies
+          "scripts/clean-env.sh", "scripts/go-asm.sh",  # the compiler settings
           "tools/release/pins.sha256", "tools/image/pins.sha256")  # packages of the outputs
 # What decides a verdict; the output gives the digest of each.
 RULES = ("tools/release/evidence.py", "tools/state/points.json", "tools/image/pins.sha256",
@@ -135,7 +136,9 @@ def write_record(folder, host, root=ROOT):
     """build.json of a folder with the outputs of one `make image` on `host`."""
     files = {path.name: image.bundle.digest(path) for path in sorted(folder.iterdir())
              if path.name != "build.json"}
-    document = {"schema": BUILD_SCHEMA, "command": " ".join(BUILD), "inputs": build_inputs(root),
+    [archive] = folder.glob("*.tar.gz")
+    source = json.loads(image.read_bundle(archive)["share/marrow/bundle.json"][1]).get("source")
+    document = {"schema": BUILD_SCHEMA, "command": " ".join(BUILD), "source": source, "inputs": build_inputs(root),
                 "host": host, "files": files}
     (folder / "build.json").write_text(json.dumps(document, indent=1) + "\n")
 
@@ -165,7 +168,10 @@ def check_bundle(findings, facts, archive, manifest):
                      == reference.MANIFEST.read_bytes(), "built with other network pins than this checkout")
     findings.require(info["profiles"] == [entry["name"] for entry in manifest["profiles"]],
                      f"the bundle has the profiles {info['profiles']}")
-    facts.update(version=info["version"], archive=image.bundle.digest(archive),
+    source = info.get("source") or {}
+    if source.get("tree") != "clean":
+        findings.missing.append(f"the bundle does not name a clean commit: {source}")
+    facts.update(version=info["version"], source=source, archive=image.bundle.digest(archive),
                  marrow=hashlib.sha256(files["bin/marrow"][1]).hexdigest(),
                  payload={path: (mode, hashlib.sha256(data).hexdigest()) for path, (mode, data) in files.items()})
     return files
@@ -221,8 +227,10 @@ def check_images(findings, facts, folder, files):
                 f"images.json does not describe the {mode} image")
             _, config, layers = loaded[mode]
             labels = config["Labels"]
-            findings.require((labels.get("marrow.bundle.sha256"), labels.get("org.opencontainers.image.version"))
-                             == (facts["archive"], facts["version"]), f"the {mode} image names another bundle")
+            named = (labels.get("marrow.bundle.sha256"), labels.get("org.opencontainers.image.version"),
+                     labels.get("org.opencontainers.image.revision"), labels.get("marrow.source.tree"))
+            findings.require(named == (facts["archive"], facts["version"], facts["source"].get("commit"),
+                                       facts["source"].get("tree")), f"the {mode} image names another bundle")
             findings.require(installed(layers) == files, f"the {mode} image does not hold the bundle's files")
     facts.update(images=images["images"], manifests=manifests, oci=actual[packed.name])
 
@@ -238,6 +246,7 @@ def check_record(findings, facts, folder, names):
                      "build.json is not of the pinned inputs and offline steps of this checkout")
     held = {name: image.bundle.digest(folder / name) for name in names if (folder / name).is_file()}
     findings.require(document["files"] == held, "build.json records other files than the folder holds")
+    findings.require(document.get("source") == facts["source"], "build.json names another source than the bundle")
     facts["host"] = {key: document["host"][key] for key in ("id", "boot_id")}
 
 
@@ -328,7 +337,9 @@ def check_candidate(findings, spec, builds):
         findings.missing.append("no build to compare the candidate with")
     for facts in builds:
         findings.require(spec["sha256"] == facts["marrow"], "the benchmark ran another bin/marrow than the build")
-        findings.require(spec["version"] == f"marrow {facts['version']}", f"the candidate is {spec['version']!r}")
+        source = facts["source"]
+        version = f"marrow {facts['version']}\ngit rev {source.get('commit')}, tree {source.get('tree')}"
+        findings.require(spec["version"] == version, f"the candidate is {spec['version']!r}")
         if libraries is not None:
             bundled = {path.removeprefix("lib/"): digest for path, (_, digest) in facts["payload"].items()
                        if path.startswith("lib/")}
@@ -674,7 +685,7 @@ def check(builds, reports, qualifications=(), migrations=()):
     artifact = None
     if checks["reproducibility"]["verdict"] == "pass":
         first = artifacts[0]
-        artifact = {"version": first["version"], "bundle_sha256": first["archive"],
+        artifact = {"version": first["version"], "source": first["source"], "bundle_sha256": first["archive"],
                     "marrow_sha256": first["marrow"], "sha256sums_sha256": first["payload"]["SHA256SUMS"][1],
                     "candidate_digest": candidate_digest(first), "images": first["manifests"]}
     limits = list(LIMITS)

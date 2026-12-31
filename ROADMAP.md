@@ -219,7 +219,9 @@ Each receiver in the two complete comparisons started three times from an empty 
 | Dingo 0.103.3 | 6,097.86 s | 6,052.05–6,290.70 s | 10,502 s | 3,533 MB | 33.60 s |
 | Marrow (`d8cd24592d7a`) | 856.84 s | 852.42–873.70 s | 1,652 s | 249 MB | 19.95 s |
 
-After a forced stop, every receiver served all headers and the sampled blocks: 244,544 on testnet and 193,754 on mainnet. Marrow gave the exact stock answer to all 12 state checks, including the full UTxO. It took 23% and 20% of the time of the faster control. It wrote 16.4 GB and 13.9 GB, `cardano-node` 6.2 GB and 5.8 GB, and Dingo 34.2 GB and 30.6 GB. This build has the start-up defect above, so the results are evidence of speed only. The release candidate must repeat them.
+After a forced stop, every receiver served all headers and the sampled blocks: 244,544 on testnet and 193,754 on mainnet. Marrow gave the exact stock answer to all 12 state checks, including the full UTxO. It took 23% and 20% of the time of the faster control. It wrote 16.4 GB and 13.9 GB, `cardano-node` 6.2 GB and 5.8 GB, and Dingo 34.2 GB and 30.6 GB.
+
+These results are evidence of speed only, for two reasons. This build has the start-up defect above. The receivers had CPUs of their own, and other processes used at most 4% of them, but other tests used the remaining cores, the memory and the disk of the same hosts. The release candidate must repeat the runs on [quiet hosts](#genesis-sync).
 
 **Vector, one full run per receiver.** These are single observations, not medians. All receivers served the same headers and sampled blocks. Marrow and `cardano-node` matched all 12 state checks, Dingo nine.
 
@@ -377,6 +379,17 @@ The [treasury fork test](tools/cluster/api_enact.py) passed 98 checks. An acquir
 With `--cancel-retirement`, the [pool test](tools/cluster/api_pools.py) compared 45 local, 64 Ogmios and 375 Blockfrost replies in each mode (`b0e7bef6923d`). A new registration canceled a scheduled retirement. The ledger kept both delegators. The later retirement returned the deposit once. The relay lists on the pool and transaction routes gave port `0` for an SRV name.
 
 On two private chains, all 862 [stake pages](tools/apilab/members.py) matched the Blockfrost SQL results for db-sync 13.6.0.4 and 13.9.0.1. The first included a delegator with zero stake. The second omitted that row and reversed the order in each group of 2,000. Each comparison used pages of 73 and 100, for both pools together and for each separately. Neither database had epoch stake rows for epoch 0.
+
+An independent check used recorded replies of the official [backend](https://github.com/blockfrost/blockfrost-backend-ryo) `97ed267` with db-sync at the pinned end points. Marrow (`66c10ba0be75`) gave the same answer to 485 of 521 requests on Vector mainnet and to 436 of 461 on preprod. Both launch modes returned the same bytes. The backend failed on 54 more requests. Each difference has a known cause:
+
+- The backend has the Cardano mainnet genesis values in its code. On Vector its epoch times, epoch length, start time and maximum supply are wrong.
+- Its live stake leaves out returned governance deposits. On Vector these are 2,000 AP3X. Its circulating supply includes them.
+- It gives several PlutusV3 cost parameters the name of their neighbor. The values and their order agree.
+- db-sync adds the current epoch and the stake of the next epoch later than Marrow.
+- The last digit of some `active_size` values differs.
+- Marrow states that it did not fetch a pool metadata file.
+
+This check found one fault. Marrow listed reference inputs after the spent inputs of a transaction. It now lists them first, as the backend and Dingo do.
 
 At preprod slot 79,595,974, the [large-reply test](tests/api_votes.py) compared all 3,243,761 votes on eight proposals with the stock ledger. It also checked 58 registered DReps and 669 delegators. At epoch 334 Marrow (`aac24c84a476`) matched 37 direct Ogmios 7.0.0 replies. The reference closed the connection on `rewardsProvenance`. A separate comparison with the stock epoch state matched 90 pools and 8,905 delegators over HTTP and an acquired WebSocket.
 

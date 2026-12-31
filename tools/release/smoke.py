@@ -113,9 +113,9 @@ def plutus(bundle):
 
     well_formed = ctypes.CDLL(str(bundle / "lib/libmarrow_plutus.so")).marrow_plutus_well_formed
     well_formed.restype = ctypes.c_int32
-    well_formed.argtypes = [ctypes.c_uint32, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t]
+    well_formed.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t]
     program = bytes.fromhex("0101004981")  # (program 1.1.0 (con unit ())), FLAT
-    status = well_formed(3, 11, program, len(program))
+    status = well_formed(171, 3, 11, program, len(program))  # as plutus 1.71 reads it
     with open("/proc/self/maps") as maps:
         loaded = sorted({line.split()[-1] for line in maps if "libmarrow_plutus" in line})
     print(json.dumps({"status": status, "loaded": loaded}))

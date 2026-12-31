@@ -116,6 +116,14 @@ The [two-mode check](tools/qualification/qualify.py) ran `run` and `serve` for a
 
 The [db-sync test](tools/cluster/dbsync.py) paired `cardano-db-sync` 13.6.0.4 with node 10.5.3 and 13.9.0.1 with node 11.2.4. Each pair passed 48 checks in each Marrow mode (`965a10ddbe7e`). The clients used ChainSync at local versions 18 and 23, respectively. The selected PostgreSQL rows matched from genesis, after separate restarts of db-sync and Marrow, and after a fork replaced governance records. This was a short private Conway chain at protocol 10. It did not test nonempty reward tables, era changes or production configurations.
 
+The [Kupo test](tools/cluster/kupo.py) compared four sources: the two node sockets, Ogmios 7.0.0 on the stock node and built-in Ogmios. Kupo 2.12.0 passed 257 checks in `run` across a branch switch and forced restarts. A reference script spend passed another 93 checks. A separate `serve` test passed 10 checks on a Prime testnet archive through block 69,423. These tests exclude Byron and pruned stores.
+
+With the [2026-12-29 wallet](https://github.com/cardano-foundation/cardano-wallet/tree/520e67ffb9a20665911231e6e4689eefeb2bf253), the [wallet test](tools/cluster/cardano_wallet.py) passed 60 checks in each mode (`c8419e956c18`). Node 11.2.4 and Marrow accepted local version 23. The checks include pool rewards, DRep voting power, restarts of the nodes and wallets, and a clock past the forecast horizon. No user wallet or balance was involved.
+
+The stable 2026-10-07 wallet offers only versions 16–22. It worked with its bundled node 11.1.3, not with either 11.2.4 socket. With 10.5.3 it passed 53 checks, but its stake pool request failed on both servers. The [Vector Compose](DESIGN.md#operator-contract) wallet `2023.12.18` offered only version 13. Both Vector nodes refused it, as did Marrow. The Prime `apex-wallet:2024.9.29` used version 16. On each Prime network 13 reads agreed before and after a wallet restart. This includes `past_horizon` on pool reads of an old capture.
+
+On private genesis files the four pinned node versions agreed with Marrow on 44 Alonzo price and execution limit cases. All 248 fields in 28 valid initial voter cases matched. Four more inputs had an invalid `delegs` list. All servers rejected them. In 16 other cases the stock nodes accepted delegations with an unknown stake credential or pool. Marrow refused those inputs.
+
 The [connection tests](tests/duplex.py) ran both protocol directions on one TCP connection. On Prime testnet the relay served 1,069 headers and 20 blocks while it synchronized. It respected initiator-only roots and the peer-sharing setting. In a separate preprod test a root behind a firewall opened the only upstream connection. Both launch modes resumed from the same point after a disconnect. Neither used an unrelated peer on the same host.
 
 In the [firewalled root test](tests/inbound.py), the relay demoted a peer with ChainSync and BlockFetch replies outstanding. It finished those exchanges, kept the TCP connection, served blocks in the reverse direction and restarted the initiator protocols on that connection. Both launch modes passed.
@@ -180,6 +188,8 @@ The [image sync test](tests/image_sync.py) started the same two images on empty 
 
 For revision `52cfc63`, the two offline builds produced the same Linux archive (`485d6c465ed8`) and OCI archive (`d99c81c6cb10`). The image test also ran with `--api`. In both images, the Ogmios HTTP tip, an acquired WebSocket session and the Blockfrost block by height and latest block matched the stock node before and after a peer-free restart.
 
+Both hosts also reproduced the Linux bundle (`7c145677b093`) and OCI archive (`8ce2b508eeee`) for `0a100c0`. All 12 mode and network combinations passed the image startup checks on each host. The Prime testnet image sync and restart checks passed with and without the data APIs.
+
 ### Two-host sync measurements
 
 The [sync benchmark](tools/sync/bench.py) measures the time to a durable, readable and fetchable tip. Neither a single run nor a local history replay qualifies for the [performance gate](#performance-gates).
@@ -203,6 +213,8 @@ The second check used 429,497 Vector mainnet blocks through slot 1,922,398. Afte
 Both prefixes end in Babbage. The testnet prefix contains 17 transactions and the mainnet prefix contains 11. The nodes do not expose the same internal validation counters. These results do not establish full-chain speed or release eligibility.
 
 One longer Vector mainnet trial used build `a51e65df8069` and a separate 10.5.3 source host. Marrow reached the pinned Conway point at slot 41,493,598 in 1,906.01 s. It recovered in 41.02 s after `SIGKILL`. All 12 state checks, 10,248,852 headers and 122,944 sampled blocks matched. The peak process size was 322 MiB. The memory group peaked at 6,114 MiB, including the file cache. This trial has no paired controls or repeats. It does not pass the release gate.
+
+In the first Prime mainnet round, all three receivers matched 12 state checks, 3,040,313 headers and 193,754 sampled blocks at slot 81,950,340. Time to ready was 4,198.65 s for `cardano-node`, 6,052.05 s for Dingo and 856.84 s for Marrow (`d8cd24592d7a`). The restart times were 133.96 s, 21.49 s and 20.02 s respectively. These are single observations, not medians.
 
 ## First work queue
 
@@ -339,15 +351,17 @@ The [history upgrade test](tests/api_upgrade.py) changed from format 2 to 3 and 
 
 The [direct Ogmios check](tools/apilab/ogmios7.py) compares the v7 server on the stock node with the built-in service. It counts a closed reference connection as missing evidence. The [Dingo comparison](tools/apilab/paired.py) can start with two empty stores or two closed copies. The time to open an existing store does not count as sync time. The [moving-tip test](tools/cluster/api_load.py) measures block delivery with and without API requests. The [fork test](tools/cluster/api_switch.py) checks that the service never mixes the two branches.
 
-At Vector mainnet block 504,627, [both launch modes](tools/apilab/reopen.py) gave the expected results for 15 Ogmios and 25 Blockfrost requests on one copy without a peer. These included [balances](tools/apilab/balances.py) from the stock epoch and unspent outputs. At block 10,248,851, seven [certificate and DRep queries](tools/apilab/special.py) matched independent expectations from the stock node and the original block headers.
+At Vector mainnet block 10,248,851, [both launch modes](tools/apilab/reopen.py) matched 27 Ogmios and 90 Blockfrost expectations each (`05e57c88ca46`). The tests used the same closed copy without a peer. The cases include [busy addresses](tools/apilab/busy.py), [balances](tools/apilab/balances.py), [certificate and DRep queries](tools/apilab/special.py), nonces, live stake and reward calculations. The expectations came from the stock ledger and original blocks.
 
-At Prime mainnet slot 81,950,340, a [cold index and restart](tools/apilab/reopen.py) with `ba6725396a66` passed 129 Blockfrost balance checks in `serve` and again in `run`. The first launch used a closed ledger with no history index. The second used the index of the first. Neither had a peer.
+At Prime mainnet slot 81,950,340 and Prime testnet slot 82,533,577, a [cold index and restart](tools/apilab/reopen.py) with `ba6725396a66` passed 129 Blockfrost balance checks per network in `serve` and again in `run`. The first launch used a closed ledger with no history index. The second used the index of the first. Neither had a peer.
 
 At the pinned Vector mainnet and testnet points, Marrow (`a82904a2d2b4`) matched all 33 available Ogmios 7.0.0 results per network. On each, the reference could not return the Conway genesis and closed the connection on five ledger queries. These six cases do not count as matches.
 
 At Vector mainnet block 504,627, [the stock state and block checks](tools/apilab/values.py) gave independent expectations for the nonces, live stake distribution and reward calculation. Marrow (`5a04cbcd79ca`) matched all three. Dingo 0.103.3 matched the first two. Its reward reply used the Cardano supply of 45 billion instead of Vector's 3 billion. This changed the total and relative stake. The [Ogmios v7 implementation](https://github.com/CardanoSolutions/ogmios/blob/b3a830a1bf2fbfd0ce1fd0fb238aee2d73d7cdbe/server/src/Ogmios/Data/Ledger/Rewards.hs#L134-L140) also assumes Cardano's supply. Marrow uses the network genesis.
 
 On a moving private chain, build `9085bf144733` returned 28,944 correct answers. The stock downstream received all 281 blocks of the measurement windows. The p95 delay from the stock producer to that downstream was 25 ms without readers, 23 ms with Ogmios and 24 ms with Blockfrost. This is one three-round trial, not a sustained rate comparison.
+
+The [fork comparison](tools/cluster/api_switch.py) used 100-slot epochs and 10 requests per second per reader. Both Marrow modes (`6155e1f972d6`) passed 66 checks each. The readers counted 2,513 correct replies, 63 unavailable reads and no stale or mixed reply. The stock node with external Ogmios passed 39 checks. Dingo 0.103.3 passed 42 of 50. Its address history gave `200 []` where the test expects `404`. Across the switch one Ogmios and four Blockfrost replies referred to an earlier chain. A client that held the old point received all 1,282 expected replies. The runs used different private chains and wait times. They do not give a speed ratio.
 
 ### A1 — Ogmios
 

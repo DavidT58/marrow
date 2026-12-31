@@ -25,6 +25,8 @@ The example needs a local peer on port 3001. The last argument is the network ma
 
 Use `--network` with one of the [six profile names](DESIGN.md#network-profiles). Alternatively, supply a node `--config` file. If you specify both, they must agree. The build reads the network pins from this workspace, not from your current directory.
 
+For a private chain that starts in Conway, the Alonzo genesis can use either spelling of the execution prices (`priceMemory` and `priceSteps`, or `prMem` and `prSteps`). The same applies to the limits (`memory` and `steps`, or `exUnitsMem` and `exUnitsSteps`). Marrow accepts initial DReps and delegations. Register the stake credentials and pools first. Marrow refuses initial delegations that name unknown accounts or pools, even when a stock node starts with them.
+
 ## Run a private relay
 
 Use a reviewed configuration and a topology that names only private test peers. Run one of these commands, not both. Give each database a new directory. Use different paths for the node socket and the database.
@@ -193,6 +195,14 @@ python3 tools/cluster/cluster.py --relay marrow --marrow .build/bin/marrow --sce
 ```
 
 The lab copies an immutable prefix and leaves the source unchanged. `--profile-release` selects the exact node release in the profile. Without it the lab uses 10.5.3 for both Vector networks. Add `--node dingo` before `--` to use Dingo as the source peer for a Vector follower check. The private cluster creates disposable identities in memory. No public node participates.
+
+For the [wallet comparison](tools/cluster/cardano_wallet.py), use `--node 11.2.4 --binary "$WALLET"` with the pinned `cardano-wallet` executable from 2026-12-29. The stable 2026-10-07 wallet does not offer local version 23. The [Kupo comparison](tools/cluster/kupo.py) checks both the node socket and built-in Ogmios. It uses stock servers as controls.
+
+```sh
+python3 tools/cluster/cardano_wallet.py --marrow .build/bin/marrow --node 11.2.4 --binary "$WALLET"
+python3 tools/cluster/kupo.py --fetch
+python3 tools/cluster/kupo.py --binary .build/bin/marrow
+```
 
 ## Check a relay build
 

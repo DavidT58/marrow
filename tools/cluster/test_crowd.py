@@ -204,6 +204,8 @@ class PeerFaults(unittest.TestCase):
         rooted = [s for s in specs if s.role != "producer" and (lone, False) in s.local]
         self.assertTrue(any(s.kind.startswith("stock") and s.bootstrap for s in rooted))
         self.assertTrue(any(s.silent for s in crowd.layout(12, 5, 1, 1, 150)))
+        self.assertTrue(any(s.kind.startswith("stock") and s.style == "cardano" and not s.slow
+                            and s.role == "community" for s in specs))
 
     def test_the_silent_upstream_stops_after_it_told_the_client_to_wait(self):
         client, server = socket.socketpair()
@@ -243,6 +245,13 @@ class PeerFaults(unittest.TestCase):
         self.assertEqual(crowd.lone_relays(nodes, rows, "p", [(0, 1500)], 0)["r"], {
             "kind": "stock-10.5.3", "trustable": False, "bootstrap": True,
             "connected_late_in_a_stop": 1.0, "first_without_it_s": 1210})
+
+    def test_connections_by_the_relay_that_opened_them(self):
+        trace = crowd.Trace([["o", 10.0, 1, "R", 40000, "P", 3001],
+                             ["o", 10.0, 2, "R", 3001, "Q", 3001], ["c", 105.0, 2],
+                             ["o", 11.0, 3, "H", 5, "R", 3001]])
+        self.assertEqual(crowd.dialed(trace, {"R": "marrow-run"}, [100.0]), {"marrow-run": {
+            "opened": 2, "from_another_port": 1, "closed_in_the_minute_after_a_stop": 1}})
 
 
 class Report(unittest.TestCase):

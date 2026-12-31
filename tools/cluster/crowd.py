@@ -1397,6 +1397,14 @@ class Crowd(cluster.Cluster):
     def event_restart(self):
         running = [m for m in self.relays() if m.up]
         chosen = self.rng.sample(running, min(len(running), max(3, round(0.16 * self.args.relays))))
+        # A stock relay with bootstrap peers and no other root restarts too, as the control of
+        # a Marrow relay of that shape. While its immutable tip is before useLedgerAfterSlot it
+        # has no ledger peers, and while its tip is young it uses no bootstrap peers: after a
+        # restart it then dials nobody, stock 10.1.4, 10.5.3 and 11.2.4 alike.
+        control = next((m for m in running if m.spec.kind.startswith("stock")
+                        and m.spec.style == "cardano" and not m.spec.slow), None)
+        if control and control not in chosen:
+            chosen.append(control)
         self.stop_members(chosen)
         self.later(10, "back", chosen)
 
@@ -1627,7 +1635,7 @@ class Trace:
     """The captured events, indexed."""
 
     def __init__(self, events):
-        self.first, self.facts, self.links = {}, {}, {}
+        self.first, self.facts, self.links, self.ports = {}, {}, {}, {}  # ports: by connection
         self.copies = collections.Counter()  # (receiver, hash)
         self.hot, self.warm, self.txs, self.shares, self.bytes = [], [], [], [], []
         self.requests = collections.Counter()  # PeerSharing requests by sender
@@ -1647,8 +1655,9 @@ class Trace:
                 _, t, dst, _, digest = event
                 self.copies[dst, digest] += 1
             elif kind == "o":
-                _, t, number, client, _, server, _ = event
+                _, t, number, client, port, server, _ = event
                 self.links[number] = [t, None, client, server]
+                self.ports[number] = port
             elif kind == "c":
                 if event[2] in self.links:
                     self.links[event[2]][1] = event[1]
@@ -1800,6 +1809,22 @@ def dead_drops(links, unplugs):
                 out[server if client == ip else client].append(
                     None if closed is None else closed - at)
     return out
+
+
+def dialed(trace, kinds, resumed):
+    """By kind of the relay that opened them: its connections, those from a port that it does not
+    listen on, and those that closed within a minute after a time in `resumed`."""
+    out = collections.defaultdict(lambda: {"opened": 0, "from_another_port": 0,
+                                           "closed_in_the_minute_after_a_stop": 0})
+    for number, (_, closed, client, _) in trace.links.items():
+        if (kind := kinds.get(client)) is None:
+            continue
+        got = out[kind]
+        got["opened"] += 1
+        got["from_another_port"] += trace.ports[number] != PORT
+        got["closed_in_the_minute_after_a_stop"] += closed is not None and any(
+            a <= closed < a + 60 for a in resumed)
+    return dict(out)
 
 
 def disruptions(timeline, settle):
@@ -2128,6 +2153,8 @@ def report_of(record, samples, trace):
               for kind, got in silent_waits(record.get("silent", []), kind_of, windows, end).items()}
     lone = record.get("lone") and lone_relays({n["name"]: n for n in record["nodes"]}, by_node,
                                               record["lone"], stops, start)
+    connections = dialed(trace, {ip: spec.kind for ip, spec in specs.items()
+                                 if spec.role != "producer"}, [start + b for _, b in stops])
 
     name_of = {ip: spec.name for ip, spec in specs.items()}
     report = {
@@ -2141,7 +2168,7 @@ def report_of(record, samples, trace):
         "kinds": summary, "time_to_tip": to_tip, "agreements": record["agreements"],
         "peers_by_phase": by_phase, "lost_half_of_the_hot_peers": halved,
         "dead_peers_dropped": dead_peers,
-        "silent_upstream": silent, "lone_producer": lone,
+        "silent_upstream": silent, "lone_producer": lone, "connections_by_the_opener": connections,
         "payments": paid,
         "transactions": {"sent_again_on_one_connection": sum(n - 1 for n in same.values()),
                          "sent_again_after_a_rollback": rolled,

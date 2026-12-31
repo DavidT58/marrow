@@ -2,7 +2,7 @@
 """A forced branch switch under Marrow's own APIs, and a rebuild of its Blockfrost index.
 
     api_switch.py --marrow PATH [--mode run|serve] [--load [RATE]] [--keep DIR]
-    api_switch.py --relay stock [--load [RATE]] [--keep DIR]
+    api_switch.py --relay stock|dingo [--load [RATE]] [--keep DIR]
 
 The private network of tools/forkproof: loopback only, disposable keys on a tmpfs, the pinned
 cardano-node 10.5.3, Conway from genesis and three stock block producers. Marrow serves
@@ -38,6 +38,13 @@ first tip. Each surface's reads are counted per transition under "readers".
 With --relay stock a stock node with the external Ogmios 6.8.0 takes Marrow's place, without
 Blockfrost: the control run of this harness.
 
+With --relay dingo the pinned Dingo 0.103.3 takes Marrow's place, as api_load.py runs it:
+`dingo serve` in storage mode api with strict validation and its own Ogmios and Blockfrost. It
+is judged like Marrow, without the rebuild: only Marrow keeps its index apart from its ledger,
+and Dingo's ledger is never deleted. A difference of its Blockfrost answers fails the check and
+the run goes on, so that the report names every differing route. Dingo refuses an epoch that
+does not exceed 4k/f slots, so its default epoch is longer.
+
 stdout: one JSON report. Exit status: 0 all checks pass, 1 a check fails, 2 inconclusive (the
 stock nodes did not take the shape of the fork: run again), 125 the harness fails.
 """
@@ -62,13 +69,16 @@ import traceback
 from typing import Callable, NamedTuple
 
 import clients_flow  # first: it puts forkproof, cluster and the tools they use on the path
+import api_load  # puts tools/apilab on the path
 import cluster
 import forkproof
 import gov_compare
 import n2c
 import ogmios
+import paired  # how the API lab configures Dingo
 import peers
 import probes
+import reference
 import switch_readers
 
 from clients_flow import point
@@ -211,11 +221,13 @@ class Switch(clients_flow.Flow):
 
     def __init__(self, args, run, stock, release, apex, executable):
         super().__init__(args, run, stock, release, apex, executable)
-        self.builtin = args.relay == "marrow"
+        self.builtin = args.relay != "stock"  # Marrow's or Dingo's own Ogmios and Blockfrost
         self.routes, self.txids, self.sessions, self.pollers = {}, {}, [], []
         self.answers_before, self.loads = {}, []
 
     def run_argv(self, binary, name, port, config, topology):
+        if name == "relay" and self.args.relay == "dingo":
+            return self.dingo_argv(config, topology)
         argv = super().run_argv(binary, name, port, config, topology)
         if name != "relay" or not self.builtin:
             return argv
@@ -223,6 +235,40 @@ class Switch(clients_flow.Flow):
             argv[argv.index("--storage-mode") + 1] = "api"
         return argv + ["--ogmios-port", str(OGMIOS_PORT), "--blockfrost-port",
                        str(BLOCKFROST_PORT)]
+
+    def dingo_argv(self, config, topology):
+        """`dingo serve` with its own Ogmios and Blockfrost, as api_load.py runs it."""
+        folder = self.run / "relay"
+        settings = folder / "dingo.yaml"
+        settings.write_text(paired.DINGO_API % {
+            "ogmios": OGMIOS_PORT, "blockfrost": BLOCKFROST_PORT, "metrics": 0})
+        return [str(part) for part in (
+            self.executable, "serve", "--config", settings, "--network", "", "--network-magic",
+            self.args.magic, "--cardano-config", config, "--topology", topology, "--data-dir",
+            folder / "db", "--socket-path", self.socket("relay"), "--bind-addr", "127.0.0.1",
+            "--port", cluster.RELAY_PORT, "--peer-sharing=false", "--storage-mode", "api")]
+
+    def plan(self):
+        super().plan()
+        if self.args.relay == "dingo":
+            self.nodes["relay"].env = {"PATH": os.defpath, "HOME": str(self.run / "relay")}
+
+    def check(self, name, ok, detail=None):
+        """With Dingo, whose differences do not stop the run, a check stays failed once it
+        failed, and the report says why."""
+        if self.args.relay != "dingo":
+            return super().check(name, ok, detail)
+        passed = super().check(name, ok, detail)
+        failures = self.results.setdefault("failures", {})
+        if not passed:
+            failures.setdefault(name, json.dumps(detail, default=str)[:4000])
+        self.checks[name] = name not in failures
+        return passed
+
+    def expect(self, name, ok, detail=None):
+        """require(), but a difference of Dingo's only fails the check: the run goes on, so that
+        the report names every difference."""
+        (self.check if self.args.relay == "dingo" else self.require)(name, ok, detail)
 
     def drive(self):
         self.prepare()
@@ -233,7 +279,7 @@ class Switch(clients_flow.Flow):
         pending, held = self.clients_on_first_branch(fork, near)
         fresh = self.heal_fork(fork, near, far, pending, held)
         self.restart("restart", fork, near, far, fresh)
-        if self.builtin:
+        if self.args.relay == "marrow":  # only Marrow keeps an index that it can rebuild alone
             self.restart("reindex", fork, near, far, fresh, reindex=True)
         self.check_alive()
 
@@ -556,9 +602,7 @@ class Switch(clients_flow.Flow):
         self.require(f"{label}: Ogmios serves the replacement tip again",
                      self.wait(lambda: self.ogmios_tip() == point(far[-1]), 120),
                      self.ogmios_tip())
-        if poller:
-            self.converge(label, far, self.routes)
-        served = time.monotonic()
+        served = self.converge(label, far, self.routes) if poller else time.monotonic()
         self.results.setdefault(label, {})["served_again_after_s"] = round(served - began, 2)
         if poller:
             self.judge(label, self.finish(poller), [far], down=True)
@@ -750,21 +794,30 @@ class Switch(clients_flow.Flow):
         self.converge("first branch", near, self.routes)
 
     def converge(self, label, chain, routes, limit=120):
-        """Wait until every route answers as `chain`."""
-        wrong = {}
+        """Wait until every route answers as `chain` and return the time then. With Dingo,
+        whose difference does not stop the run: the time from which the routes that still
+        differ after `limit` were the only ones, when it answered all that it ever does."""
+        every = self.args.relay == "dingo"  # a difference of Dingo's names every route
+        wrong, since = {}, time.monotonic()
 
         def ready():
+            nonlocal since
+            before = set(wrong)
             wrong.clear()
             for name, question in routes.items():
                 status, body = get(question.path)
                 got, truth = seen(question, status, body), question.truth(chain)
                 if got != truth:
                     wrong[name] = {"status": status, "answer": got, "truth": truth}
-                    break
+                    if not every:
+                        break
+            if set(wrong) != before:
+                since = time.monotonic()
             return not wrong
 
-        self.require(f"{label}: Blockfrost answers as the control's chain",
-                     self.wait(ready, limit), wrong)
+        found = self.wait(ready, limit)
+        self.expect(f"{label}: Blockfrost answers as the control's chain", found, wrong)
+        return time.monotonic() if found else since
 
     def poll(self):
         poller = Poller(self.routes)
@@ -803,6 +856,13 @@ class Switch(clients_flow.Flow):
                 counts["first branch" if fits[-1] == 0 else
                        "replacement" if fits[0] else "either"] += 1
         self.results["blockfrost"][label] = dict(counts)
+        if bad and self.args.relay == "dingo":
+            differing = self.results["blockfrost"][label]["differing_routes"] = {}
+            for entry in bad:
+                found = differing.setdefault(entry["route"], {
+                    "reads": 0, "verdict": entry["verdict"], "status": entry["status"],
+                    "answer": json.dumps(entry["answer"], default=str)[:200]})
+                found["reads"] += 1
         self.check(f"{label}: every Blockfrost answer is 503 or of a current chain, never of an "
                    "earlier one", not bad, bad[:3])
 
@@ -941,8 +1001,8 @@ class Switch(clients_flow.Flow):
 
         self.wait(ready, 60)
         failed = {path: answer for path, answer in found.items() if answer[0] not in (200, 404)}
-        self.require("Blockfrost answers every detail route", not failed,
-                     dict(list(failed.items())[:3]))
+        self.expect("Blockfrost answers every detail route", not failed,
+                    dict(list(failed.items())[:3]))
         return found
 
     def close(self):
@@ -960,9 +1020,10 @@ class Switch(clients_flow.Flow):
 
     def keep(self, target, report):
         super().keep(target, report)
-        log = self.run / "relay/node-before-reindex.log"
-        if log.is_file():
-            shutil.copyfile(log, target / "relay-before-reindex.log")
+        for name, copy in (("node-before-reindex.log", "relay-before-reindex.log"),
+                           ("dingo.yaml", "dingo.yaml")):
+            if (path := self.run / "relay" / name).is_file():
+                shutil.copyfile(path, target / copy)
 
 
 def inside(args, run):
@@ -978,8 +1039,11 @@ def inside(args, run):
         scenario="api-switch", k=args.k, f=args.f, epoch=args.epoch, conway_epoch=0,
         magic=args.magic, delay=args.delay, order="minority", depth="k", keep=args.keep,
         load=args.load, tx=False, ogmios=OGMIOS_VERSION, reference_spend=False)
-    executable = (ogmios.binary(clients_flow.cache(), OGMIOS_VERSION, False)
-                  if args.relay == "stock" else None)
+    executable = None
+    if args.relay == "stock":
+        executable = ogmios.binary(clients_flow.cache(), OGMIOS_VERSION, False)
+    elif args.relay == "dingo":
+        executable = api_load.control_binary("dingo")
     lab = Switch(network, run, *cluster.pinned_inputs(), executable)
     header = {"relay": args.relay, "mode": args.mode,
               "ogmios": OGMIOS_VERSION if args.relay == "stock" else "built in",
@@ -988,6 +1052,10 @@ def inside(args, run):
               "isolation": forkproof.isolation()}
     report, status = {}, 125
     try:
+        if args.relay == "dingo":
+            header.update(dingo_version=subprocess.run(
+                [executable, "version"], capture_output=True, text=True, timeout=30,
+                check=True).stdout.strip(), dingo_release_sha256=reference.DINGO_SHA256)
         lab.execute()
         status = 0 if all(lab.checks.values()) else 1
     except forkproof.Inconclusive as error:
@@ -1012,8 +1080,13 @@ def inside(args, run):
         lab.close()
     if args.relay == "marrow" and lab.marrow_bin:
         report["marrow_warnings"] = lab.marrow_warnings()
-    not_covered = NOT_COVERED if args.relay == "marrow" else [
-        "Blockfrost, its index and its rebuild", *NOT_COVERED]
+    not_covered = {
+        "marrow": NOT_COVERED,
+        "stock": ["Blockfrost, its index and its rebuild", *NOT_COVERED],
+        "dingo": ["a restart without the Blockfrost index: only Marrow keeps one apart from its "
+                  "ledger", "epochs of 4k/f slots or fewer, such as the default of 80 of the other "
+                  f"runs: Dingo refuses that genesis (this run: {args.epoch})", *NOT_COVERED],
+    }[args.relay]
     report = {"harness": header, **lab.results, "checks": lab.checks, **report,
               "not_covered": not_covered, "pass": status == 0}
     if args.keep and lab.config.is_dir():
@@ -1025,12 +1098,13 @@ def inside(args, run):
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--relay", choices=("marrow", "stock"), default="marrow")
+    parser.add_argument("--relay", choices=("marrow", "stock", "dingo"), default="marrow")
     parser.add_argument("--mode", choices=("run", "serve"), default="run")
     parser.add_argument("--marrow", type=Path, help="marrow binary or release prefix")
     parser.add_argument("--k", type=int, default=10, help="security parameter")
     parser.add_argument("--f", type=float, default=0.5, help="active slots coefficient")
-    parser.add_argument("--epoch", type=int, default=80, help="epoch length in slots")
+    parser.add_argument("--epoch", type=int, help="epoch length in slots (default 80; with "
+                        "--relay dingo 4k/f + 20)")
     parser.add_argument("--magic", type=int, default=4242)
     parser.add_argument("--delay", type=float, default=0.02, help="one-way delay of each link")
     parser.add_argument("--keep", type=Path, help="copy configurations, logs and the report "
@@ -1043,6 +1117,12 @@ def parse_args(argv):
         parser.error("--relay marrow needs --marrow")
     if args.relay == "stock" and args.mode != "run":
         parser.error("--relay stock needs --mode run")
+    if args.relay == "dingo":
+        if args.marrow or args.mode != "run":
+            parser.error("--relay dingo takes no --marrow and no --mode: it runs dingo serve")
+        args.mode = "serve"
+    if args.epoch is None:
+        args.epoch = int(4 * args.k / args.f) + 20 if args.relay == "dingo" else 80
     if args.magic in cluster.PUBLIC_MAGICS:
         parser.error("use a private network magic")
     if args.load is not None and not 0.1 <= args.load <= 50:
@@ -1058,6 +1138,8 @@ def main(argv):
     cluster.pinned_inputs()  # fetches the inputs once, while there is still a network
     if args.relay == "stock":
         ogmios.binary(clients_flow.cache(), OGMIOS_VERSION, False)
+    elif args.relay == "dingo":
+        api_load.control_binary("dingo")
     mount = tempfile.mkdtemp(prefix="marrow-apiswitch.")
     try:
         if subprocess.run([*cluster.UNSHARE, "true"]).returncode:

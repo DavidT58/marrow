@@ -94,6 +94,8 @@ Use the listeners only in an isolated lab. They have no authentication or TLS. B
 
 Use both sets of flags to start both listeners. Each host defaults to `127.0.0.1`. Set `--ogmios-host` or `--blockfrost-host` to change it. In `serve` mode, `--storage-mode api` alone enables Blockfrost on port 3000. An explicit empty Blockfrost host in the Dingo configuration uses the relay bind address instead of loopback.
 
+In `serve` mode, set `--cors-allowed-origins`, `DINGO_CORS_ALLOWED_ORIGINS` or the YAML list `corsAllowedOrigins` for both APIs. Use exact origins such as `https://app.example`. Use commas between origins in a flag or variable. The default is `*`. An empty list disables CORS headers. Ogmios also accepts WebSocket clients from the same host and port or without an `Origin` header. CORS is not authentication.
+
 ```sh
 curl -sS http://127.0.0.1:1337/health
 curl -sS http://127.0.0.1:1337/ --json '{"jsonrpc":"2.0","method":"queryNetwork/tip","id":1}'

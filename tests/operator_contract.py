@@ -487,6 +487,50 @@ def serve_apis(lab):
     assert not bindings(), f'listeners left after the stop: {bindings()}'
 
 
+@check('cold:serve:api-origins', stock=True)
+def browser_origins(lab):
+    """Both API servers take the configured browser origin. Reuse one TCP connection."""
+    origin = 'https://app.example'
+    yaml = """\
+network: vector-testnet
+storageMode: api
+bindAddr: 127.0.0.1
+plugins:
+  api:
+    ogmios: {provider: builtin, config: {port: 1337}}
+    blockfrost: {provider: builtin, config: {host: 127.0.0.1, port: 3000}}
+    mesh: {provider: builtin, config: {port: 0}}
+    utxorpc: {provider: builtin, config: {port: 0}}
+"""
+    launch = lab.dingo('vector-testnet', '--cors-allowed-origins', origin, yaml=yaml)
+    process = lab.start(launch)
+    socket_ready(process, launch)
+    for port, path in ((1337, '/health'), (3000, '/api/v0/health')):
+        process.wait_for(lambda: status(port, path), f'HTTP on {port}')
+        with contextlib.closing(http.client.HTTPConnection('127.0.0.1', port, timeout=5)) as conn:
+            for site, allowed in ((origin, True), ('https://other.example', False)):
+                conn.request('OPTIONS', path, headers={'Origin': site, 'Access-Control-Request-Method': 'GET',
+                                                       'Access-Control-Request-Headers': 'content-type, project_id'})
+                reply = conn.getresponse()
+                body = reply.read()
+                assert reply.status == (204 if allowed else 403), (port, site, reply.status)
+                assert reply.getheader('Access-Control-Allow-Origin') == (origin if allowed else None)
+                assert 'Origin' in reply.getheader('Vary', '')
+                if allowed:
+                    assert not body
+                    assert reply.getheader('Access-Control-Allow-Headers') == 'content-type, project_id'
+                    assert ('Retry-After' in reply.getheader('Access-Control-Expose-Headers', '')) == (port == 3000)
+                conn.request('GET', path, headers={'Origin': site})
+                reply = conn.getresponse()
+                reply.read()
+                assert reply.getheader('Access-Control-Allow-Origin') == (origin if allowed else None)
+            conn.request('GET', path)
+            reply = conn.getresponse()
+            reply.read()
+            assert reply.getheader('Access-Control-Allow-Origin') is None
+    check_exit(process, launch)
+
+
 # Chain metrics of a node whose chain is at origin. Both stock programs export zeros.
 
 def origin_metrics(lab, mode, name):

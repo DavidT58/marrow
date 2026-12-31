@@ -1,0 +1,182 @@
+namespace forge
+
+// The decision to forge, after `forge` of `Ouroboros.Consensus.NodeKernel.Forge`
+// (ouroboros-consensus 88ae3dbc): the block to build on (`mkCurrentBlockContext`), the ledger
+// view forecast from it (`ledgerViewForecastAt`), the KES period (`HotKey.evolve` and
+// `praosCheckCanForge`), the epoch nonce (`tickChainDepState`) and, in [[Plan.leads]], the leader
+// check (`checkIsLeader`). The clock, the sync state and the chain are the caller's.
+
+/// The constants of one network. Build it once: it derives the logarithm of the leader threshold.
+pub struct Rules {
+    priv protocol: headerstate.Params
+    priv threshold: leader.ActiveSlots
+    priv slots_per_kes_period: u64
+    priv max_kes_evolutions: u64
+}
+
+/// The values of `headerstate.Params.new`: `securityParam`, `activeSlotsCoeff` and the KES values
+/// of the Shelley genesis, and the rules of the pinned node release.
+pub fn Rules.new(
+    security_param: u64,
+    active_slots: headers.Ratio,
+    slots_per_kes_period: u64,
+    max_kes_evolutions: u64,
+    node: consensus.NodeRules,
+) -> Rules fails { leader.Error }
+    requires slots_per_kes_period != 0
+{
+    Rules {
+        protocol: headerstate.Params.new(security_param, active_slots, slots_per_kes_period, max_kes_evolutions, node)?,
+        threshold: leader.ActiveSlots.new(active_slots)?,
+        slots_per_kes_period,
+        max_kes_evolutions,
+    }
+}
+
+/// The pool that forges.
+pub struct Producer {
+    /// BLAKE2b-224 of its cold verification key.
+    pub pool: [u8; 28]
+    pub opcert: OpCert
+}
+
+/// Why the node does not forge in a slot.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// The clock does not give the current slot.
+    UnknownSlot
+    /// The node still syncs.
+    NotCaughtUp
+    /// The tip is in a later slot than the current one.
+    TipLater { slot: u64 }
+    /// The tip is in the current slot and the state of the block before it is not given.
+    NoParentState
+    /// The slot is at or past `limit`, where the forecast from the parent ends.
+    Horizon { limit: u64 }
+    /// No ledger view covers the slot.
+    NoView
+    /// The era of the slot has no Praos blocks: they are Babbage and Conway.
+    Era { kind: consensus.Kind }
+    /// The protocol version of the slot is newer than the node supports.
+    ProtocolVersion { major: u64, max: u64 }
+    /// The KES period of the slot is not one of the `evolutions` periods from `first`, the first
+    /// period of the operational certificate.
+    KesPeriod { period: u64, first: u64, evolutions: u64 }
+    /// The pool has no stake in the distribution that elects the leaders of the slot's epoch.
+    NoStake
+}
+
+/// A slot that the node may forge in if the pool leads it: [[Plan.leads]] decides that.
+pub struct Plan {
+    pub slot: u64
+    /// The block that the new block follows, `.Origin` for the first block of the chain.
+    pub parent: wire.Point
+    /// The number of the new block.
+    pub number: u64
+    /// `blocks.BABBAGE` or `blocks.CONWAY`, for `forgebody` and [[block]].
+    pub kind: u8
+    /// The ledger view of the slot: its index in the views of the call.
+    pub view: u64
+    /// The epoch nonce of the slot. The VRF input is BLAKE2b-256 of the slot and this.
+    pub epoch_nonce: [u8; 32]
+    /// The share of the pool in the active stake of the view.
+    pub stake: headers.Ratio
+}
+
+/// The previous hash of the header: `.None` on the origin.
+pub fn Plan.prev_hash(p: Plan) -> Option<[u8; 32]> {
+    match p.parent {
+        .Origin => .None,
+        .At { hash, .. } => .Some(hash),
+    }
+}
+
+/// The leader check, with the VRF output that the signer evaluated for the slot and the epoch nonce
+/// of the plan. False: the pool does not lead the slot.
+pub fn Plan.leads(p: Plan, vrf_output: [u8; 64], rules: Rules) -> bool
+    needs { headers.Native } fails { leader.Error, headers.NativeFault }
+{
+    leader.eligible(.Praos, vrf_output, p.stake, rules.threshold)?
+}
+
+/// Whether the node may forge in `current`, the slot of the clock, on which block and with which
+/// ledger view. `current` is `.None` while the clock does not give a slot. `tip` is the header state
+/// after the tip of the selected chain (`ledger.State.header_state`). A tip in that slot gets an
+/// alternative on its parent: then `before_tip` is the state after the block before the tip, as
+/// `headerstate.State.restore` builds it from the tip and the nonces of the last
+/// `headerstate.Delta`. `views` are those of a `forecast.Forecast` of the ledger at the tip. As the
+/// reference, it does not check the registered VRF key or the certificate counter: the local
+/// validation of the signed block does.
+pub fn decide(
+    current: Option<u64>,
+    caught_up: bool,
+    tip: headerstate.State,
+    before_tip: Option<headerstate.State>,
+    views: [forecast.EpochView],
+    producer: Producer,
+    rules: Rules,
+) -> Plan
+    needs { headers.Native } fails { Refusal, headers.NativeFault }
+{
+    let .Some(slot) = current else { fail .UnknownSlot }
+    if !caught_up { fail .NotCaughtUp }
+    let .Some(last) = tip.tip() else { return on_parent(tip, 0, slot, views, producer, rules)? }
+    if last.slot < slot { return on_parent(tip, last.number + 1, slot, views, producer, rules)? }
+    if last.slot > slot { fail .TipLater { slot: last.slot } }
+    // Another block took this slot: forge an alternative to it, with its number, on its parent.
+    let .Some(before) = before_tip else { fail .NoParentState }
+    on_parent(before, last.number, slot, views, producer, rules)?
+}
+
+/// The rest of [[decide]] for block `number` on the block of `parent`, which is before `slot`.
+priv fn on_parent(
+    parent: headerstate.State, number: u64, slot: u64, views: [forecast.EpochView], producer: Producer, rules: Rules,
+) -> Plan
+    needs { headers.Native } fails { Refusal, headers.NativeFault }
+{
+    // The forecast from a block reaches 3k/f slots past the slot after it.
+    let point = parent.point()
+    let next: u64 = match point {
+        .Origin => 0,
+        .At { slot: last, .. } => last + 1,
+    }
+    let limit = next.saturating_add(rules.protocol.stability_window())
+    if slot >= limit { fail .Horizon { limit } }
+    let .Some(at) = view_at(views, slot) else { fail .NoView }
+    let view = views[at].view
+    let kind: u8 = match view.kind {
+        .Babbage => blocks.BABBAGE,
+        .Conway => blocks.CONWAY,
+        _ => fail .Era { kind: view.kind },
+    }
+    let max = rules.protocol.node().max_major
+    if view.protocol_major > max { fail .ProtocolVersion { major: view.protocol_major, max } }
+    let period = slot / rules.slots_per_kes_period
+    let first = producer.opcert.kes_period
+    if period < first || period - first >= rules.max_kes_evolutions {
+        fail .KesPeriod { period, first, evolutions: rules.max_kes_evolutions }
+    }
+    let i = std.slice.partition_point(view.pools) { p => std.bytes.cmp(p.id, producer.pool) is .Less }
+    if i >= view.pools.len() || view.pools[i].id != producer.pool { fail .NoStake }
+    // The nonce that a header of this epoch is checked against.
+    let nonces = try { parent.tick(view, rules.protocol)? } catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        // Only a view of an epoch before the parent's.
+        _ => fail Refusal.NoView,
+    }
+    let epoch_nonce: [u8; 32] = match nonces.epoch_nonce {
+        .Hash { bytes } => bytes,
+        // Cannot happen: every state starts from the hash of a genesis file. Never guess a nonce.
+        .Neutral => fail .NoView,
+    }
+    Plan { slot, parent: point, number, kind, view: at, epoch_nonce, stake: view.pools[i].stake }
+}
+
+/// The view of `slot`. The views of one epoch differ only in their genesis delegations, which
+/// Praos does not read.
+priv fn view_at(views: [forecast.EpochView], slot: u64) -> Option<u64> {
+    for i in 0..views.len() {
+        if views[i].view.first_slot <= slot && slot < views[i].until_slot { return .Some(i) }
+    }
+    .None
+}

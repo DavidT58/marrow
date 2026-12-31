@@ -1,6 +1,6 @@
 # Marrow implementation roadmap
 
-**Current work: M6 relay qualification and A1–A2 API tests.** Both launch modes run on Linux x86-64. The results below apply to the stated histories, builds and clients only. Both Prime networks have a [complete sync comparison](#two-host-sync-measurements). The data APIs passed the [speed gate](#api-speed) at an early Vector mainnet point. The other four sync comparisons, the full-chain API comparison and all tests on the release candidate are still open.
+**Current work: M6 relay qualification and A1–A2 API tests.** Both launch modes run on Linux x86-64. The [present results](#present-results) say what the last builds show and what is open. No build is a release candidate yet.
 
 The first release is a six-network relay. **No release gate has authorized a deployment.** Do not put the experimental node in a relay pool.
 
@@ -20,6 +20,33 @@ The first release is a six-network relay. **No release gate has authorized a dep
 
 M0 and M1 can share fixtures. Start the reference runs as soon as the profiles are pinned. Build the replay engine and network follower against the same block input. Join them before testing fork choice. Develop A1 and A2 in parallel with M6. Test unsigned candidate bodies and producer controls in isolation. Keep the relay release independent of both APIs. P2 requires **both** API stages and P1.
 
+## Present results
+
+These are the results of 2026-12-31. A 12-character digest names a `bin/marrow`, a short one a commit. Database format 2 added the segment files, format 3 the checkpoint files. All results apply to the stated histories, builds and clients only.
+
+| Test | Build | Result | Limit |
+| --- | --- | --- | --- |
+| Replay of the Prime and Vector chains, against the stock node | `f1c6c8d5d7dd`, format 2 | Same unspent outputs (Prime mainnet 5,201, testnet 54,243, Vector mainnet 4,454, testnet 8,020) and same epoch reports at the [fixed points](tools/state/points.json). | Not Cardano. |
+| Signature checks on other threads | `f2b277b` | Same database rows and outputs on three ranges. Cardano mainnet blocks 6.32M–6.34M with 4 threads: 103 and 122 s instead of 147 and 137 s. Median check of 261 large blocks at the tip: 5.9 ms instead of 9.2 ms. | Two runs each on 2 physical cores. |
+| Kill at each file change ([store test](tests/store.py)) | format 3 | All 252 kill points of a branch switch, database creation, a segment rotation and background commits reopened at a complete state. | Process stops only. |
+| [Power loss](tests/power_loss.py) | format 3, before its last checkpoint change | 22,831 disk states, each opened at a committed point. 382 of them replayed and synced on. | A model of ext4. RocksDB 8.9.1 can write `CURRENT` before the name of its manifest. |
+| Restart on Vector mainnet, 10.25M blocks, median of 3 | `9249500`, format 2 | After a clean stop: 2.15 s (stock 10.5.3: 1.04 s, Dingo: 1.73 s). After `SIGKILL`: 172 s (stock: 463 s, Dingo: 1.83 s). | Dingo used its own database of 10.35M blocks. The host was loaded during the `SIGKILL` runs. |
+| Bytes written, Cardano mainnet blocks 6.30M–6.36M | format 3 | 7.0 GB. Format 2 wrote 11.0 GB, format 1 about 22 GB. | The longest write, 3–4 s at an epoch boundary, is not shorter. |
+| [50 relays](tools/cluster/crowd.py) on a private network, one hour with restarts, a split and a producer stop | `15ea14821b55`, format 1 | All 605 accepted payments reached a block. No node crashed. | 150 s after the producers stopped, 4 Marrow relays were behind, and no stock relay. |
+| [Damaged input](tests/damaged_input.py) on all sockets | `5c8c795e57d2`, format 2 | The relay passed 21,022 cases in each launch mode. Its memory rose from 55 to 62 MB. | The [flood test](tests/local_flood.py) passed a short run only. |
+| [Block forms](tools/cluster/block_offer.py) on stock 10.1.4, 10.4.1, 10.5.3 and 11.2.4 | after `d86993a` | No difference in 1,551 cases at protocol 10. | Node 10.4.1 reads some long hashes that Marrow refuses. The full sweeps at protocols 9 and 11 are open. |
+| [Soak](tools/cluster/soak.py) with both APIs, 30 cycles, 29,463 s | `be340de6d40b`, format 1 | Each state and API comparison matched the stock node. | One of 9,179 payments was in a block that lost its slot. No node sent it again. |
+| Build | the build scripts of this revision | One commit gave the same bundle and OCI archives on two hosts, with other home folders, cache paths, Cargo settings and compiler variables. No file of the bundle names a path of the builder. | The hosts had the same Ubuntu packages. |
+
+Open before v1.0:
+
+- Repeat these tests and every [gate](#performance-gates) on the release candidate.
+- Measure the sync speed of all six networks on [quiet hosts](#genesis-sync) and the API speed at a full chain. The earlier speed results are superseded.
+- Repeat the hour with 50 relays. `d569543` fixed the cause of the four late relays: `serve` waited up to 300 s for a silent peer before it took a new one.
+- Run the full block form sweeps at protocols 9 and 11 and the full flood test.
+- Restart after a clean stop takes about 1 s longer than the stock node.
+- Measure the longest loop turn at an epoch boundary of a large chain, and shorten the longest database write.
+
 ## Feasibility results
 
 **Decision: continue with Blood.** Two Linux x86-64 hosts passed the offline M0 gate. Run `make fetch` once, then `make m0`. The test separates network access for dependency retrieval from the build. It also runs the header, script and store executables in temporary roots with no compiler or host package cache.
@@ -31,9 +58,11 @@ M0 and M1 can share fixtures. Start the reference runs as soon as the profiles a
 | Headers | The harness passes 60 checks. TPraos tests cover the first Shelley and Alonzo headers on both Vector networks. | Signature verification alone cannot establish the right to produce a block. |
 | Scripts | 53 evaluations and 55 admission checks on 50 scripts match: 47 node-recorded cases, 51 derived and 10 interface checks. | Cancellation is cooperative. The evaluator uses a Go runtime. |
 | Sockets | TCP and Unix peers make progress under backpressure. The process drains or closes blocked connections at the configured deadline and rebinds both endpoints. | The reactor proof uses a frame echo service, not a complete peer. |
-| Storage | The store passes 37 interruption points during a branch switch and 44 during creation. It recovers after a failed sync and a full filesystem. | Process termination is not power loss. Deletion of the live write-ahead log can lose the last commits. |
+| Storage | The store reopens at a complete state after each kill point of a branch switch, database creation, a segment rotation and background commits. It recovers after a failed sync and a full filesystem. | A process stop is not a power loss. The [power loss test](tests/power_loss.py) is a model, not a hardware test. |
 
-The checks are feasibility evidence. They do not establish production safety, a full historical replay or a speed advantage.
+The checks are feasibility evidence. They do not establish production safety, a full historical replay or a speed advantage. Do not substitute a mock for a missing native function. If a toolchain or library fails, keep a minimal reproducer, report it upstream and wait for a tested fix. Do not change languages, bypass a check or ship a Haskell fallback.
+
+The detailed results below, also those of the data APIs, come from builds with database format 1 (before `9249500`) unless they name another build. They are history. The release candidate must repeat them.
 
 ### Protocol and history results
 
@@ -173,7 +202,7 @@ The [enactment test](tools/cluster/enact_rollback.py) crosses an epoch boundary 
 
 The [long fork test](tools/cluster/contested.py) used two independent branches with a rollback limit of 2,160 blocks. Both relays moved from that limit on the sparse branch to the same tip 5,401 blocks past the fork on the dense branch. Marrow took 3.44 s. The stock node missed the 30 s deadline. A separate observation recorded its switch at 47.99 s. The stock timing check remains a failure. One trial does not establish a speed ratio.
 
-With `--ledger-peers`, the [same test](tools/cluster/contested.py) uses no trusted root. Ten proxy addresses with synthetic stake serve two independent branches. Both relays stopped at height 2,160 with four endpoints available. When all ten became available, both dropped the sparse peers and served the entire denser branch. With `--keep-sparse-online`, Marrow also finished after the sparse peers reconnected. The stock relay reached only 2,160 blocks past the fork in 600 s in that case.
+With `--ledger-peers`, the [same test](tools/cluster/contested.py) uses no trusted root. Ten proxy addresses with synthetic stake serve two independent branches. Both relays stopped at height 2,160 with four endpoints available. When all ten became available, both dropped the sparse peers and served the entire denser branch. With `--keep-sparse-online`, Marrow also finished after the sparse peers reconnected.
 
 The [transaction request test](tests/tx_init_delay.py) passed 14 cases against node 10.1.4, 10.4.1, 10.5.3, 11.2.4 and Dingo 0.103.3. In `run`, the first request asks for three IDs 60 seconds after `MsgInit`, not after the handshake. KeepAlive still works during the delay. Only the node 11 profile uses `TxSubmissionInitDelay` from the configuration. The three-ID test also matched the order of requests for two bodies and then one. In `serve`, the first request asks for ten IDs immediately.
 
@@ -185,16 +214,7 @@ The [restart checks](tests/relay_restart.py) cover interrupted writes, restart f
 
 The [checkpoint test](tests/checkpoint_fault.py) interrupted a first import and a rotation during `replay --resume`. It also dropped an unsynced write, stopped just after a sync and sent `SIGTERM` during a write. After recovery, all four runs agreed with the stock node at height 337,567 on preprod. Each check covered 21,550 sampled blocks and 16 local answers.
 
-The [local checkpoint check](tests/checkpoint.py) compared normal recovery with a full replay of the same stored blocks. Each path had to serve the stock block samples and the same local state. These are single observations, not network sync benchmarks.
-
-| History | Stored blocks | Blocks after checkpoint | Normal restart | Full replay |
-| --- | ---: | ---: | ---: | ---: |
-| Cardano mainnet, Byron | 43,177 | 10,409 | 5.54 s | 18.11 s |
-| Prime testnet, Babbage | 43,878 | 11,110 | 2.64 s | 8.77 s |
-| Cardano preprod, Babbage | 172,607 | 8,767 | 4.34 s | 47.45 s |
-| Vector testnet, Babbage | 197,696 | 33,856 | 20.29 s | 147.20 s |
-| Private chain, Conway, `k` = 5 | 14,557 | 221 | 2.07 s | 13.36 s |
-| Vector mainnet, Conway | 4,354,046 | 28,670 | 65.17 s | 1,549.36 s |
+The [local checkpoint check](tests/checkpoint.py) compared normal recovery with a full replay of the same stored blocks. Each path had to serve the stock block samples and the same local state.
 
 On 3,027,098 preprod blocks, `replay --resume` with a full output and epoch export took 1,895.82 s with 187,340 blocks after the checkpoint. A checkpoint at the end of the immutable history left 2,160 blocks to replay. The repeat took 134.85 s and returned the same 514,149,446 bytes.
 
@@ -211,6 +231,8 @@ For revision `4bd4dc6`, both hosts reproduced the Linux bundle (`35e9d5c3e0cb`) 
 ### Two-host sync measurements
 
 The [sync benchmark](tools/sync/bench.py) measures the time to a durable, readable and fetchable tip. Neither a single run nor a local history replay qualifies for the [performance gate](#performance-gates).
+
+All speed, memory and write figures below are superseded. Builds with database format 1 made them, and formats 2 and 3 change what a node writes and how it restarts.
 
 Each receiver in the two complete comparisons started three times from an empty directory. An independent `cardano-node` host served the blocks. The controls ran the release of the profile and Dingo with full validation. The run order changed in each round.
 
@@ -242,43 +264,11 @@ These results are evidence of speed only, for two reasons. This build has the st
 | Dingo 0.103.3 | 16,802.26 s | 6.90 s | 17,417.03 s | 127.03 s |
 | Marrow (`d8cd24592d7a`) | 2,738.21 s | 33.69 s | 2,814.05 s | 41.92 s |
 
-One two-host check used 197,696 Vector testnet blocks through slot 755,998. The source ran 10.4.1. The receiver started from an empty directory for each run. Each node reached the same hash, served a block and recovered after a forced stop.
-
-| Receiver | Median time to ready | Range, three runs |
-| --- | ---: | ---: |
-| `cardano-node` 10.4.1 | 225.45 s | 222.75–231.91 s |
-| Dingo 0.103.3 | 317.64 s | 309.24–319.55 s |
-| Marrow | 37.36 s | 36.98–37.56 s |
-
-The second check used 429,497 Vector mainnet blocks through slot 1,922,398. After restart, every node served the same 429,497 headers and 5,696 sampled blocks in each run.
-
-| Receiver | Median time to ready | Range, three runs |
-| --- | ---: | ---: |
-| `cardano-node` 10.5.3 | 544.81 s | 534.65–559.10 s |
-| Dingo 0.103.3 | 705.35 s | 704.47–705.76 s |
-| Marrow | 86.51 s | 84.63–86.61 s |
-
-Both prefixes end in Babbage. The testnet prefix contains 17 transactions and the mainnet prefix contains 11. The nodes do not expose the same internal validation counters. These results do not establish full-chain speed or release eligibility.
-
 One longer Vector mainnet trial used build `a51e65df8069` and a separate 10.5.3 source host. Marrow reached the pinned Conway point at slot 41,493,598 in 1,906.01 s. It recovered in 41.02 s after `SIGKILL`. All 12 state checks, 10,248,852 headers and 122,944 sampled blocks matched. The peak process size was 322 MiB. The memory group peaked at 6,114 MiB, including the file cache. This trial has no paired controls or repeats. It does not pass the release gate.
 
 After restart, Marrow and `cardano-node` matched all 12 state replies. Dingo matched nine, including the seven [required for that control](tools/sync/probe.py). Its era history, genesis configuration and chain-dependent state differed. Each successful sync run has a `post_restart` row in the [release report](tools/release/evidence.py). It separates exact matches, equivalent values, differences and unavailable replies.
 
-## First work queue
-
-Keep each change small enough to review in isolation. The first two changes unblock most of the rest.
-
-| Order | Change | Observable result |
-| --- | --- | --- |
-| 1 | Pin the Linux x86-64 build. Set up the Blood workspace, dependency lock, native build recipe and test runner. | A clean environment builds offline after fetching verified inputs. A second environment without a compiler runs the artifact. Record its native dependencies. |
-| 2 | Make a public fixture manifest for the [six profiles](DESIGN.md#network-profiles). Record source revisions, hashes, CLI and client versions, and a reference capture procedure. | A second operator can reproduce one accepted and one rejected case per profile. No credentials, private topology or whole chain database in git. |
-| 3 | Exercise a real C call with a binary buffer, failure return and cleanup. Check VRF and KES verification on a reference header. | The reference header passes. A changed header fails. The optimized executable and the instrumented native test agree. |
-| 4 | Bind one [non-Haskell script evaluator](DESIGN.md#native-boundaries). Run a real script at its allowed budget and below it. | Result and CPU/memory use match the reference. A budget failure, missing model and interrupted evaluation give distinct outcomes. |
-| 5 | Prove transport and task cancellation on TCP and Unix sockets. | Partial frames, backpressure, EOF and an idle peer do not stop another peer. Shutdown meets a declared deadline. No descriptor leak. The process can rebind the socket. |
-| 6 | Prove the durable write path with a short block sequence and an alternate branch. | Stop at each write boundary. Reopen at the old or new complete point. Recover after a failed sync or full disk. Reject a database for a different network. |
-| 7 | Connect one private stock node. Follow ChainSync with BlockFetch and save the original bytes. | Verify the first range against the reference. Resume at an intersection after restart. Refuse a wrong network without advancing the store. |
-
-Items 1–6 form the feasibility review. Do not substitute a mock for a missing native function. If a toolchain or library fails, keep a minimal reproducer. Fix the problem or report it upstream and wait for a tested fix. Do not change languages, bypass a check or ship a Haskell fallback.
+One run to Cardano mainnet block 6,237,103 (Alonzo) with `230b814053c2` took 5,688 s to ready and 290 s to restart. `cardano-node` 11.2.4 took 11,158 s and 626 s. One run each does not pass the gate.
 
 ## Relay implementation
 
@@ -454,6 +444,8 @@ Implement the [v0 on-chain routes](https://github.com/blockfrost/openapi/release
 After M6, compare leader decisions and candidate bodies without broadcasting. Use disposable identities on a private network. Have independent stock nodes validate and extend Marrow blocks. Test missed deadlines, clock drift, changing epochs, conflicting requests, process stops, lost signer state, key rotation and failover. Repeat on Vector testnet with its own credentials. Require an independent review of consensus, signing, isolation and recovery.
 
 The [private leader test](tools/cluster/leadership.py) compares the stock CLI schedules through both Marrow sockets and the stock socket. Across five epochs, all three nodes saw the same 422 blocks at eligible slots, including after a stake change and forced restarts. The CLI computes the schedules, not Marrow. The [slot guard](pkg/forgeguard) records an unsigned intent and refuses a conflict after restart. Neither check proves that Marrow can produce a block.
+
+A block production core ([`pkg/producer`](pkg/producer)), a [signer](pkg/signer) in its own program (`make signer`) and a [private test bench](tools/cluster/producer.py) exist for private networks. The relay does not use them, and the six public profiles refuse them. With a node patch that is not in this repository, the bench passed its eight checks and caught all 11 injected faults (`c40b809`).
 
 The [unsigned reconstruction test](pkg/forgecheck) replayed a closed history and offered the recorded transactions in block order. It compared all four body segments, the size and the hash. It matched 35 Vector testnet bodies, 41 Prime testnet bodies and 53,511 Cardano preprod bodies. On Vector mainnet it matched every body with transactions from slot 19,806,001 through 41,493,598: 172,177 bodies with 226,633 transactions. A separate parser confirmed both counts. The preprod range included 89 blocks at chunk starts and one transaction that failed script execution. This checks admission and encoding. It does not show that a producer would choose these transactions or that another node would accept a new block.
 

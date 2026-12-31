@@ -126,6 +126,9 @@ pub struct Stats {
     pub sent_bytes: u64 = 0,
     /// Connections that a paced listener closed at the accept, at its hard limit.
     pub refused: u64 = 0,
+    /// Times accepting stopped for a moment: no descriptor or memory for another socket, or a
+    /// descriptor at the ceiling of [[Reactor.set_fd_ceiling]].
+    pub starved: u64 = 0,
 }
 
 /// What [[Reactor.shutdown]] did with the open connections.
@@ -152,6 +155,8 @@ priv const ACCEPT_BURST: u64 = 64
 /// many peers at once: cardano-node asks for 8, which drops most of them, and Dingo takes
 /// `somaxconn` (4096).
 priv const TCP_BACKLOG: i32 = 1_024
+/// How long accepting stops after [[Stats.starved]], unless a connection closes first.
+priv const RETRY_NS: u64 = 1_000_000_000
 
 priv struct Peer {
     id: u64 = 0,
@@ -196,6 +201,10 @@ pub linear struct Reactor {
     priv serial: u64,
     /// The number of connections when accepting stopped: at `max_conns` or out of descriptors.
     priv full_at: Option<u64>,
+    /// When accepting starts again after it was [[Stats.starved]].
+    priv retry_at: Option<u64>,
+    /// An accepted descriptor must be below this, so that the rest of the process keeps some.
+    priv fd_ceiling: u64,
     priv stats: Stats,
     priv cleanup_failures: u64,
     /// Messages of [[Control]] handles. The reactor holds a sink of its own, so only
@@ -237,6 +246,8 @@ pub fn Reactor.open(limits: Limits) -> Reactor
         live: 0,
         serial: 0,
         full_at: .None,
+        retry_at: .None,
+        fd_ceiling: std.u64.MAX,
         stats: Stats {},
         cleanup_failures: 0,
         inbox,
@@ -336,6 +347,11 @@ pub fn Reactor.pace(mut r: Reactor, listener: u64, pacing: Pacing)
 /// ones that the peer uses.
 pub fn Reactor.set_outbound_count(mut r: Reactor, n: u64) { r.outbound = n }
 
+/// Accepts no connection that would get the descriptor `ceiling` or a higher one: the kernel gives
+/// the lowest free one, so the process then holds about `ceiling` descriptors. Accepting stops for
+/// [[RETRY_NS]], and new connections wait in the listen backlog.
+pub fn Reactor.set_fd_ceiling(mut r: Reactor, ceiling: u64) { r.fd_ceiling = ceiling }
+
 /// The reference `getRateLimitDecision` for the next accept of `listener`.
 priv fn Reactor.decide(mut r: Reactor, listener: u64, pacing: Pacing, now: u64)
     needs { std.sys.Poll } fails { std.sys.IoError }
@@ -388,6 +404,10 @@ priv fn Reactor.open_due(mut r: Reactor, timeout_ns: Option<u64>) -> Option<u64>
             let left = at.saturating_sub(now)
             wait = .Some(if wait is .Some(t) { std.num.min(t, left) } else { left })
         }
+    }
+    if r.retry_at is .Some(at) {
+        let left = at.saturating_sub(std.perf.now_ns())
+        wait = .Some(if wait is .Some(t) { std.num.min(t, left) } else { left })
     }
     wait
 }
@@ -571,7 +591,7 @@ pub fn Reactor.turn(
 ) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     r.filled = false
     // Before the wait: a connection closed since the last turn can make room for the listeners.
-    if r.full_at is .Some(n) && r.live < n {
+    if r.full_at is .Some(n) && (r.live < n || r.retry_at is .Some(at) && std.perf.now_ns() >= at) {
         r.resume_accept()?
     }
     let wait = r.open_due(timeout_ns)?
@@ -721,6 +741,24 @@ priv fn Reactor.resume_accept(mut r: Reactor) needs { std.sys.Poll } fails { std
         if r.accepting[i].gate is .Open { register_listener(mut r.poller, r.listeners[i], i)? }
     }
     r.full_at = .None
+    r.retry_at = .None
+}
+
+/// Stops accepting for [[RETRY_NS]]: there is no descriptor or memory for another socket.
+priv fn Reactor.starve(mut r: Reactor) needs { std.sys.Poll } fails { std.sys.IoError } {
+    r.stats.starved += 1
+    r.retry_at = .Some(std.perf.now_ns().saturating_add(RETRY_NS))
+    r.stop_accept()?
+}
+
+/// Whether a socket call failed because the process or the kernel has no room for one more: a
+/// later call can succeed.
+priv fn exhausted(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOBUFS ||
+            code == std.os.ENOMEM || code == std.os.ENOSPC,
+        _ => false,
+    }
 }
 
 priv fn Reactor.accept(mut r: Reactor, index: u64, mut events: Vec<Event>)
@@ -737,14 +775,27 @@ priv fn Reactor.accept(mut r: Reactor, index: u64, mut events: Vec<Event>)
         }
         match (try std.sys.Net.accept_nonblocking(r.listeners[index])) {
             .Ok(fd) => {
+                if fd.borrow().raw_fd().to_u64() >= r.fd_ceiling {
+                    r.discard(move fd)
+                    r.starve()?
+                    return
+                }
                 let pacing = r.accepting[index].pacing
                 if pacing is .Some(limit) && r.paced + r.outbound >= limit.hard {
                     // As the reference, which checks the hard limit again with the connection.
                     r.stats.refused += 1
                     r.discard(move fd)
                 } else {
-                    let id: u64 = r.insert(move fd, .Some(index))?
-                    events.push(.Accepted(id))
+                    match (try r.insert(move fd, .Some(index))) {
+                        .Ok(id) => events.push(.Accepted(id)),
+                        // `insert` closed it: epoll had no room.
+                        .Err(e) => if exhausted(e.kind) {
+                            r.starve()?
+                            return
+                        } else {
+                            fail e
+                        },
+                    }
                 }
                 if pacing is .Some(limit) { r.decide(index, limit, std.perf.now_ns())? }
             },
@@ -752,9 +803,9 @@ priv fn Reactor.accept(mut r: Reactor, index: u64, mut events: Vec<Event>)
                 .WouldBlock => return,
                 // The peer left before the accept.
                 .Other { code } if code == std.os.ECONNABORTED => (),
-                // Out of descriptors: accept again after a connection closes.
-                .Other { code } if (code == std.os.EMFILE || code == std.os.ENFILE) && r.live > 0 => {
-                    r.stop_accept()?
+                // No room for a socket: its connection waits in the backlog.
+                kind if exhausted(kind) => {
+                    r.starve()?
                     return
                 },
                 _ => fail e,
@@ -1011,8 +1062,9 @@ priv fn Reactor.close(mut r: Reactor, slot: u64, why: CloseReason, mut events: V
             r.cleanup_failures += 1
         }
         r.discard(move fd)
-        r.peers[slot].rx.clear()
-        r.peers[slot].tx.clear()
+        // New buffers, not cleared ones: a slot would keep the size of its largest connection.
+        r.peers[slot].rx = std.bytes.Bytes.new()
+        r.peers[slot].tx = std.bytes.Bytes.new()
         r.peers[slot].sent = 0
         r.free.push(slot)
         r.live -= 1

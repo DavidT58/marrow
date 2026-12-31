@@ -19,6 +19,7 @@ import asyncio
 import ctypes
 import json
 import os
+import resource
 import shutil
 import subprocess
 import sys
@@ -167,12 +168,12 @@ class Lab:
         self.points, self.t0 = [], {}
         self.processes = []
 
-    def spawn(self, name, argv, env, cpus):
+    def spawn(self, name, argv, env, cpus, wrap=()):
         folder = self.run / name
         folder.mkdir(exist_ok=True)
         with open(folder / "node.log", "ab") as out:
-            child = subprocess.Popen(["taskset", "-c", cpus, *map(str, argv)], cwd=folder, env=env,
-                                     stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+            child = subprocess.Popen(["taskset", "-c", cpus, *wrap, *map(str, argv)], cwd=folder,
+                                     env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out)
         self.processes.append(child)
         return child
 
@@ -265,14 +266,23 @@ class Lab:
         env = {"PATH": os.defpath, "HOME": str(self.run), "LD_LIBRARY_PATH": str(prefix / "lib")}
         return prefix / "bin/marrow", env
 
-    def relay(self, kind, clients, limits):
+    def relay(self, kind, clients, limits, metrics=None, extra=(), wrap=()):
         c = self.chain
+        keep = self.run / "relay" / "db"
+        if keep.exists() and "--validate-db" in extra:
+            keep.rename(self.run / "kept")
         shutil.rmtree(self.run / "relay", ignore_errors=True)
         config, topology = c.write_node("relay", [PRODUCER])
+        if "--validate-db" in extra:
+            (self.run / "kept").rename(self.run / "relay" / "db")
         if limits:
             text = json.loads(config.read_bytes())
             soft, hard = limits
             text["AcceptedConnectionsLimit"] = {"hardLimit": hard, "softLimit": soft, "delay": 5}
+            config.write_text(json.dumps(text) + "\n")
+        if metrics:
+            text = json.loads(config.read_bytes())
+            text["TraceOptions"][""]["backends"].append(f"PrometheusSimple suffix 127.0.0.1 {metrics}")
             config.write_text(json.dumps(text) + "\n")
         env = {"PATH": os.defpath, "HOME": str(self.run / "relay")}
         if kind == "cardano":
@@ -297,7 +307,7 @@ class Lab:
                    "DINGO_INBOUND_WARM_TARGET": str(clients + 20)}
             if kind == "dingo":  # its peer list closes inbound peers above 2 x this, at least 200
                 env["DINGO_TARGET_KNOWN_PEERS"] = str(clients + 100)
-        return self.spawn("relay", argv, env, self.args.relay_cpus)
+        return self.spawn("relay", [*argv, *extra], env, self.args.relay_cpus, wrap)
 
     async def synced(self, child):
         """Wait until the relay serves the newest block of the producer."""
@@ -426,7 +436,7 @@ async def lab(args, run):
                 bench.stop(child)
 
 
-def inside(args, run):
+def inside(args, run, body):
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.mount(b"tmpfs", os.fsencode(run), b"tmpfs", 0, b"mode=700,size=4g"):
@@ -434,7 +444,9 @@ def inside(args, run):
     libc.prctl(47, 4, 0, 0, 0)  # the nodes get no capabilities
     os.umask(0o077)
     os.sched_setaffinity(0, parse_cpus(args.load_cpus))
-    asyncio.run(lab(args, run))
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]  # this process holds every client
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    asyncio.run(body(args, run))
     return 0
 
 
@@ -442,7 +454,7 @@ def parse_cpus(text):
     return {int(n) for n in text.split(",")}
 
 
-def main(argv):
+def main(argv, body=lab, script=__file__):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("case", nargs="+")
@@ -460,11 +472,11 @@ def main(argv):
     parser.add_argument("--f", type=float, default=0.5)
     args = parser.parse_args(argv)
     if MOUNT in os.environ:
-        return inside(args, Path(os.environ.pop(MOUNT)))
+        return inside(args, Path(os.environ.pop(MOUNT)), body)
     cluster.pinned_inputs()
     mount = tempfile.mkdtemp(prefix="marrow-inbound.")
     try:
-        return subprocess.run([*cluster.UNSHARE, sys.executable, os.path.abspath(__file__), *argv],
+        return subprocess.run([*cluster.UNSHARE, sys.executable, os.path.abspath(script), *argv],
                               env={**os.environ, MOUNT: mount}).returncode
     finally:
         os.rmdir(mount)

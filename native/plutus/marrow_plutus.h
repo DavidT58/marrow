@@ -98,4 +98,41 @@ int32_t marrow_plutus_well_formed(
     uint64_t protocol_major,
     const uint8_t *program, size_t program_len);
 
+/* Results of marrow_plutus_estimate_poll. */
+enum {
+    MARROW_PLUTUS_JOB_RUNNING = 0,
+    MARROW_PLUTUS_JOB_DONE = 1,
+    MARROW_PLUTUS_JOB_OVER = 2,    /* done: the scripts took more than the bound */
+    MARROW_PLUTUS_JOB_UNKNOWN = 3,
+};
+
+/*
+ * The scripts of one estimate, run in order on a worker thread of the library,
+ * so that the caller does not wait. At most two jobs run at once, the next
+ * ones in the order of arrival.
+ *
+ * batch           CBOR array of one array per script: release, language,
+ *                 protocol_major, cpu, memory (the budget), program, arguments
+ *                 and costs, as marrow_plutus_eval takes them
+ * full_budgets    the scripts stop when together they take more than this many
+ *                 times the budget of one
+ *
+ * The result is a job handle for the calls below, or 0 when too many jobs wait
+ * or the batch does not read. End each job once.
+ */
+uint64_t marrow_plutus_estimate_start(const uint8_t *batch, size_t batch_len,
+                                      uint64_t full_budgets);
+
+/* A MARROW_PLUTUS_JOB_* value; with wait != 0 the call first blocks until the
+ * job is done. */
+int32_t marrow_plutus_estimate_poll(uint64_t job, int32_t wait);
+
+/* The verdict and units of script `index` of a done job, as
+ * marrow_plutus_eval returns them. */
+int32_t marrow_plutus_estimate_result(uint64_t job, uint64_t index,
+                                      int64_t *used_cpu, int64_t *used_memory);
+
+/* Stops the job and forgets it. */
+void marrow_plutus_estimate_end(uint64_t job);
+
 #endif

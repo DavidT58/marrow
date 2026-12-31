@@ -87,7 +87,66 @@ pub struct Resolved {
 pub fn estimate(c: Conditions, time: eras.Timeline, tx: txseq.Tx, resolved: [Resolved]) -> Vec<Estimate>
     needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault }
 {
-    price_redeemers(c, time, tx, estimate_body(c.era, tx.body)?, resolved)?
+    finished(start_estimate(c, time, tx, resolved)?)?
+}
+
+/// An estimate whose scripts run on a worker thread of the plutus library.
+pub struct Running {
+    /// The redeemers in their order; the costs of the job's scripts are not known yet.
+    priv found: Vec<Estimate>
+    /// The redeemers of the job's scripts, in their order.
+    priv at: Vec<u64>
+    priv job: Option<plutus.Job>
+}
+
+/// [[estimate]] without waiting for the scripts: the inputs are read now, and the scripts run on
+/// a worker thread. `.None` when too many estimates wait for one.
+pub fn start_estimate(c: Conditions, time: eras.Timeline, tx: txseq.Tx, resolved: [Resolved]) -> Option<Running>
+    needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault }
+{
+    start_redeemers(c, time, tx, estimate_body(c.era, tx.body)?, resolved)?
+}
+
+/// The estimates once the scripts have run, `.None` before that; with `wait` the call blocks
+/// until they have. Only the first call that gives them has them.
+pub fn Running.poll(mut r: Running, wait: bool) -> Option<Vec<Estimate>> needs { plutus.Native } fails { Error } {
+    if r.job is .Some(job) {
+        let state = job.poll(wait)
+        if state is .Running { return .None }
+        job.end()
+        r.job = .None
+        match state {
+            .OverBound => fail .Refused {
+                rule: "evaluation",
+                detail: "the scripts take more than $MAX_FULL_SCRIPTS times the budget of a transaction",
+            },
+            .Done(outcomes) => {
+                for k in 0..r.at.len() { r.found[r.at[k]].cost = cost_of(outcomes[k])? }
+            },
+            .Running => {},
+        }
+    }
+    .Some(std.mem.take(mut r.found))
+}
+
+/// Stops an estimate whose answer no one waits for.
+pub fn Running.cancel(move r: Running) needs { plutus.Native } {
+    if r.job is .Some(job) { job.end() }
+}
+
+priv fn finished(move running: Option<Running>) -> Vec<Estimate> needs { plutus.Native } fails { Error } {
+    let .Some(job) = move running else { fail .Internal { reason: "too many estimates wait" } }
+    let .Some(found) = job.poll(true)? else { fail .Internal { reason: "an estimate did not end" } }
+    found
+}
+
+priv fn cost_of(outcome: plutus.Outcome) -> Cost fails { Error } {
+    match outcome.status {
+        .Valid => .Units(outcome.used),
+        .BudgetExhausted => .Failed(.BudgetExceeded),
+        .ScriptFailure => .Failed(.ScriptFailure),
+        _ => fail .Internal { reason: "Plutus evaluator: ${outcome.status}" },
+    }
 }
 
 /// [[estimate]] at the committed tip of this branch: its UTxO, protocol parameters and era
@@ -101,7 +160,7 @@ pub fn State.estimate(s: State, tx: txseq.Tx) -> Vec<Estimate>
     let resolved: Vec<Resolved> = []
     committed(s.coins, body.inputs, mut resolved)?
     committed(s.coins, body.reference_inputs, mut resolved)?
-    price_redeemers(c, s.time, tx, body, resolved)?
+    finished(start_redeemers(c, s.time, tx, body, resolved)?)?
 }
 
 // Adds the outputs of those of `keys` that the UTxO holds.
@@ -136,10 +195,10 @@ priv fn given_output(given: Resolved) -> outputs.Output from { given } fails { E
 /// can hold, and the most units that they spend together, as scripts of the full budget.
 /// Without these bounds one request could hold the node for minutes.
 priv const MAX_SCRIPTS: u64 = 1024
-priv const MAX_FULL_SCRIPTS: i64 = 16
+priv const MAX_FULL_SCRIPTS: u64 = 16
 
-priv fn price_redeemers(c: Conditions, time: eras.Timeline, tx: txseq.Tx, body: transaction.Body,
-    resolved: [Resolved]) -> Vec<Estimate>
+priv fn start_redeemers(c: Conditions, time: eras.Timeline, tx: txseq.Tx, body: transaction.Body,
+    resolved: [Resolved]) -> Option<Running>
     needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault }
 {
     // `owners` follows `body.inputs`, with `.None` for an input without an output.
@@ -177,19 +236,20 @@ priv fn price_redeemers(c: Conditions, time: eras.Timeline, tx: txseq.Tx, body: 
     if scripts > MAX_SCRIPTS {
         fail Error.Refused { rule: "evaluation", detail: "$scripts scripts, at most $MAX_SCRIPTS in one request" }
     }
-    // The units of the scripts that ran, in 1/1024 of a full budget, which cannot overflow.
-    let taken: i64 = 0
     let id: [u8; 32] = [0; 32]
     headers.blake2b(tx.body, mut id)?
-    let costs = Vec.with_capacity<Cost>(targets.len())
+    let found = Vec.with_capacity<Estimate>(targets.len())
     for i in 0..targets.len() {
-        costs.push(match targets[i] {
+        let cost: Cost = match targets[i] {
             .NoPurpose => .Failed(.UnknownPointer),
             _ => .Failed(.MissingScript),
-        })
+        }
+        found.push(Estimate { purpose: w.redeemers[i].purpose, index: w.redeemers[i].index, cost })
     }
     // The ledger builds the context of each language once, for all its scripts, and a language
     // whose context fails leaves the others as they are.
+    let scripts: Vec<plutus.JobScript> = []
+    let ran: Vec<u64> = []
     let languages: [u8; 3] = [1, 2, 3]
     for language in languages {
         let at: Vec<u64> = []
@@ -201,38 +261,48 @@ priv fn price_redeemers(c: Conditions, time: eras.Timeline, tx: txseq.Tx, body: 
             }
         }
         if runs.is_empty() { continue }
-        if c.models.model(language).is_none() {
-            for i in at { costs[i] = .Failed(.NoCostModel) }
+        let .Some(model) = c.models.model(language) else {
+            for i in at { found[i].cost = .Failed(.NoCostModel) }
             continue
         }
         // `TranslationLogicMissingInput`: every context holds all the inputs.
         if unknown is .Some(input) {
             let reason = "unknown input ${std.enc.hex_32(input.id)}#${input.index}"
-            for i in at { costs[i] = .Failed(.Context { reason: reason.clone() }) }
+            for i in at { found[i].cost = .Failed(.Context { reason: reason.clone() }) }
             continue
         }
         match translate_runs(c, time, tx, body, id, w, spent, refs, runs)? {
             .Arguments(arguments) => {
+                let owned = arguments
                 for k in 0..at.len() {
-                    costs[at[k]] = price(c, runs[k], arguments[k], mut taken)?
-                    if taken > MAX_FULL_SCRIPTS * 1024 {
-                        fail Error.Refused {
-                            rule: "evaluation",
-                            detail: "the scripts take more than $MAX_FULL_SCRIPTS times the budget of a transaction",
-                        }
+                    let run = runs[k]
+                    let .Some(lang) = plutus.Language.from_tag(run.language.to_u32()) else {
+                        fail .Internal { reason: "Plutus V${run.language}" }
                     }
+                    // A program that the ledger cannot read makes the script fail.
+                    let .Some(program) = plutus.flat_program(lang, run.script) else {
+                        found[at[k]].cost = .Failed(.ScriptFailure)
+                        continue
+                    }
+                    scripts.push(plutus.JobScript {
+                        release: c.release, language: lang, protocol_major: c.protocol_major,
+                        program: program.to_vec(), arguments: std.mem.take(mut owned[k]),
+                        cost_model: model.to_vec(), limit: c.max_units,
+                    })
+                    ran.push(at[k])
                 }
             },
             .Untranslatable { reason } => {
-                for i in at { costs[i] = .Failed(.Context { reason: reason.clone() }) }
+                for i in at { found[i].cost = .Failed(.Context { reason: reason.clone() }) }
             },
         }
     }
-    let found = Vec.with_capacity<Estimate>(costs.len())
-    for i in 0..costs.len() {
-        found.push(Estimate { purpose: w.redeemers[i].purpose, index: w.redeemers[i].index, cost: costs[i].clone() })
+    if scripts.is_empty() { return .Some(Running { found, at: ran, job: .None }) }
+    let started = plutus.Job.start(scripts.view_of(), MAX_FULL_SCRIPTS) catch {
+        plutus.MalformedArgument { index } => fail .Internal { reason: "malformed translated argument $index" },
     }
-    found
+    let .Some(job) = started else { return .None }
+    .Some(Running { found, at: ran, job: .Some(job) })
 }
 
 // The script arguments of the runs of one language, or why the ledger cannot build them.
@@ -253,30 +323,4 @@ priv fn translate_runs(c: Conditions, time: eras.Timeline, tx: txseq.Tx, body: t
         e => fail e,
     }
     .Arguments(arguments)
-}
-
-priv fn price(c: Conditions, run: purposes.Run, args: [Vec<u8>], mut taken: i64) -> Cost
-    needs { plutus.Native } fails { Error }
-{
-    let .Some(lang) = plutus.Language.from_tag(run.language.to_u32()) else {
-        fail .Internal { reason: "Plutus V${run.language}" }
-    }
-    // A program that the ledger cannot read makes the script fail.
-    if plutus.flat_program(lang, run.script) is .None { return .Failed(.ScriptFailure) }
-    let outcome = evaluate_run(run, args, c.era, c.release, c.protocol_major, c.models, c.max_units, EVALUATION_MS) catch {
-        e => {
-            if plutus.well_formed(c.release, lang, c.protocol_major.to_u64(), run.script) is .Malformed {
-                return .Failed(.ScriptFailure)
-            }
-            fail e
-        },
-    }
-    let cpu = outcome.used.cpu / (c.max_units.cpu / 1024 + 1)
-    let memory = outcome.used.memory / (c.max_units.memory / 1024 + 1)
-    taken += std.num.min(std.num.max(cpu, memory), 1024)
-    match outcome.status {
-        .Valid => .Units(outcome.used),
-        .BudgetExhausted => .Failed(.BudgetExceeded),
-        _ => .Failed(.ScriptFailure),
-    }
 }

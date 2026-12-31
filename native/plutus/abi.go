@@ -92,6 +92,46 @@ func marrow_plutus_go_eval(
 	return C.int32_t(res.status)
 }
 
+// Job states, defined once in marrow_plutus.h.
+const (
+	jobRunning int32 = C.MARROW_PLUTUS_JOB_RUNNING
+	jobDone    int32 = C.MARROW_PLUTUS_JOB_DONE
+	jobOver    int32 = C.MARROW_PLUTUS_JOB_OVER
+	jobUnknown int32 = C.MARROW_PLUTUS_JOB_UNKNOWN
+)
+
+//export marrow_plutus_go_estimate_start
+func marrow_plutus_go_estimate_start(batch *C.marrow_plutus_byte, batchLen C.size_t, full C.uint64_t) C.uint64_t {
+	bytes, ok := copyBytes(batch, batchLen)
+	if !ok {
+		return 0
+	}
+	return C.uint64_t(startJob(bytes, uint64(full)))
+}
+
+//export marrow_plutus_go_estimate_poll
+func marrow_plutus_go_estimate_poll(job C.uint64_t, wait C.int32_t) C.int32_t {
+	return C.int32_t(pollJob(uint64(job), wait != 0))
+}
+
+//export marrow_plutus_go_estimate_result
+func marrow_plutus_go_estimate_result(job, index C.uint64_t, usedCPU, usedMemory *C.int64_t) C.int32_t {
+	if usedCPU == nil || usedMemory == nil {
+		return C.int32_t(statusMalformedInput)
+	}
+	res, ok := jobResult(uint64(job), uint64(index))
+	if !ok {
+		res = verdict{status: statusEngineFault}
+	}
+	*usedCPU, *usedMemory = C.int64_t(res.used.Cpu), C.int64_t(res.used.Mem)
+	return C.int32_t(res.status)
+}
+
+//export marrow_plutus_go_estimate_end
+func marrow_plutus_go_estimate_end(job C.uint64_t) {
+	endJob(uint64(job))
+}
+
 // copyBytes copies a caller buffer into Go memory, so that nothing in Go can
 // refer to C memory after the call, whatever the evaluator retains.
 func copyBytes(p *C.marrow_plutus_byte, n C.size_t) ([]byte, bool) {

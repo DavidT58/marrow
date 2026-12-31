@@ -4,6 +4,23 @@
 // era history of the ledger. Nothing changes. It is not validation.
 namespace apitx
 
+/// An evaluation whose scripts run on a worker thread: poll it with [[Pending.result]] or
+/// [[Pending.reply]].
+pub struct Pending {
+    priv running: ledger.Running
+    priv unpriced: Vec<u8>
+    /// The version of a Blockfrost request.
+    priv version: u8 = 0
+}
+
+// An evaluation that has its answer, or whose scripts run now.
+priv enum Step {
+    Found(Evaluation)
+    Scripts(Pending)
+    /// Too many estimates wait for a worker.
+    Busy
+}
+
 // An output and the block kind whose decoder reads it.
 priv struct Held {
     input: transaction.Input
@@ -35,24 +52,24 @@ priv fn ledger_kind(state: ledger.State) -> u8 {
 }
 
 priv fn evaluate(raw: [u8], given: [Extra], db: store.Store, pin: store.Pin, state: ledger.State,
-    pool: mempool.Pool, node: rejection.Release) -> Evaluation
+    pool: mempool.Pool, node: rejection.Release) -> Step
     needs { headers.Native, plutus.Native, store.Native } fails { apitypes.Error, headers.NativeFault } {
     let kind = ledger_kind(state)
-    if kind < ALONZO { return .OldLedger(kind) }
+    if kind < ALONZO { return .Found(.OldLedger(kind)) }
     // While the pool validates its transactions again, it does not show all their outputs.
     let tip = state.point().point
     if pool.backlog() != 0 || pool.base().point != tip || pin.tip().point != tip { fail .NotReady }
     let flags = admit.validity_flag(node)
     match read_era(kind, flags, raw) {
         .Era(found) => {
-            if found < ALONZO { return .IncompatibleEra(found) }
-            if found > kind { return .UnsupportedEra(found) }
+            if found < ALONZO { return .Found(.IncompatibleEra(found)) }
+            if found > kind { return .Found(.UnsupportedEra(found)) }
             if found != kind {
                 let reason = admit.unreadable(kind, flags, raw) ?? ""
-                return .Undecodable(Unreadable { conway: reason.clone(), babbage: reason.clone(), alonzo: reason })
+                return .Found(.Undecodable(Unreadable { conway: reason.clone(), babbage: reason.clone(), alonzo: reason }))
             }
         },
-        .Unreadable(why) => return .Undecodable(why),
+        .Unreadable(why) => return .Found(.Undecodable(why)),
     }
     let tx = txenvelope.parse(kind, flags, raw) catch { _ => fail .Internal { reason: "a transaction does not read" } }
     let body = transaction.parse_body(kind, tx.body) catch {
@@ -94,7 +111,7 @@ priv fn evaluate(raw: [u8], given: [Extra], db: store.Store, pin: store.Pin, sta
     }
     if changed {
         overlap.sort()
-        return .Overlap(overlap)
+        return .Found(.Overlap(overlap))
     }
 
     let resolved: Vec<ledger.Resolved> = []
@@ -115,13 +132,14 @@ priv fn evaluate(raw: [u8], given: [Extra], db: store.Store, pin: store.Pin, sta
     for language in [1u8, 2, 3] {
         if conditions.models.model(language) is .None { unpriced.push(language) }
     }
-    let costs = ledger.estimate(conditions, state.time, tx, resolved.view_of()) catch {
+    let started = ledger.start_estimate(conditions, state.time, tx, resolved.view_of()) catch {
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
-        ledger.Error.Refused { rule, detail } => return .NoContext("$rule: $detail"),
+        ledger.Error.Refused { rule, detail } => return .Found(.NoContext("$rule: $detail")),
         ledger.Error.Internal { reason } | ledger.Error.Configuration { reason } => fail .Internal { reason },
-        ledger.Error.Unsupported { feature } => return .NoContext("unsupported $feature"),
+        ledger.Error.Unsupported { feature } => return .Found(.NoContext("unsupported $feature")),
     }
-    .Costs { costs, unpriced }
+    let .Some(running) = move started else { return .Busy }
+    .Scripts(Pending { running, unpriced })
 }
 
 // The committed outputs of `inputs` at the pinned tip, from the ledger index of the store.
@@ -243,6 +261,34 @@ priv fn all_priced(costs: [ledger.Estimate]) -> bool {
         if costs[i].cost is .Failed(_) { return false }
     }
     true
+}
+
+/// The JSON of `result` once the scripts have run, `.None` before that.
+pub fn Pending.result(mut p: Pending) -> Option<str> needs { plutus.Native } fails { apitypes.Error } {
+    let .Some(found) = p.poll()? else { return .None }
+    .Some(ogmios_evaluation(move found)?)
+}
+
+/// The reply of a Blockfrost route once the scripts have run, `.None` before that.
+pub fn Pending.reply(mut p: Pending) -> Option<apitypes.Reply> needs { plutus.Native } fails { apitypes.Error } {
+    let .Some(found) = p.poll()? else { return .None }
+    .Some(evaluation_reply(p.version, move found))
+}
+
+/// Stops an evaluation whose client left.
+pub fn Pending.cancel(move p: Pending) needs { plutus.Native } {
+    let Pending { running, .. } = move p
+    running.cancel()
+}
+
+priv fn Pending.poll(mut p: Pending) -> Option<Evaluation> needs { plutus.Native } fails { apitypes.Error } {
+    let done = p.running.poll(false) catch {
+        ledger.Error.Refused { rule, detail } => return .Some(.NoContext("$rule: $detail")),
+        ledger.Error.Internal { reason } | ledger.Error.Configuration { reason } => fail .Internal { reason },
+        ledger.Error.Unsupported { feature } => return .Some(.NoContext("unsupported $feature")),
+    }
+    let .Some(costs) = move done else { return .None }
+    .Some(.Costs { costs, unpriced: std.mem.take(mut p.unpriced) })
 }
 
 // The `code`, `message` and `data` of one failed redeemer, as Ogmios v7 reports it.

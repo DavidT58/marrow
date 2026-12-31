@@ -37,6 +37,7 @@ var ledgerLanguages = [...]lang.LanguageVersion{
 
 // request is one evaluation. evaluate keeps references to the slices.
 type request struct {
+	ctx           context.Context // cancels it; nil for no cancellation
 	release       uint32
 	language      uint32
 	protocolMajor uint32
@@ -74,7 +75,11 @@ func evaluate(req request) (res verdict) {
 		return verdict{status: statusInterrupted}
 	}
 	limit := time.Duration(min(req.timeoutMs, int64(math.MaxInt64/time.Millisecond))) * time.Millisecond
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	parent := req.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
 
 	evalContext, ok := evalContextFor(req.language, req.protocolMajor, req.costs)
@@ -99,7 +104,9 @@ func evaluate(req request) (res verdict) {
 	resultIsUnit, err := cek.RunPreparedScriptContext(ctx, machine, prepared(version, term), arguments...)
 	status := classify(err, ledger, resultIsUnit)
 	if status == statusInterrupted || status == statusEngineFault {
-		logFault("evaluation", err, req.program)
+		if parent.Err() == nil { // not the caller's own cancellation
+			logFault("evaluation", err, req.program)
+		}
 		return verdict{status: status}
 	}
 	return verdict{status: status, used: req.budget.Sub(&machine.ExBudget)}

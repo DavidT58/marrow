@@ -7,6 +7,14 @@ pub fn slots(settings: operator.Settings) -> u64 {
     if settings.ogmios.is_some() { 129 + READERS } else if settings.blockfrost.is_some() { 1 } else { 0 }
 }
 
+// A request whose scripts run on a worker thread.
+priv struct Evaluating {
+    id: u64
+    lane: u64
+    job: Job
+    pending: apitx.Pending
+}
+
 priv const SLICE_NS: u64 = 2_000_000
 priv const PER_TURN: u64 = 64
 
@@ -26,6 +34,7 @@ pub linear struct Server {
     priv bf: apibf.Service
     priv network: Option<ognetwork.Network>
     priv clients: Clients = Clients {}
+    priv evaluations: Vec<Evaluating> = []
     priv views: ogview.Sessions
     priv readers: Readers
     priv totals: apitypes.Activity = apitypes.Activity {}
@@ -91,8 +100,14 @@ pub fn Server.activity(s: Server) -> Option<apitypes.Activity> {
 }
 
 pub fn Server.close(move s: Server, mut db: store.Store, mut pool: mempool.Pool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, store.Native } {
-    let Server { io, bf, clients, views, readers, .. } = move s
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, store.Native, plutus.Native } {
+    let Server { io, bf, clients, views, readers, evaluations, .. } = move s
+    let waiting = evaluations
+    while !waiting.is_empty() {
+        let .Ok(e) = try waiting.pop() else { break }
+        let Evaluating { pending, .. } = move e
+        pending.cancel()
+    }
     readers.close(mut views, mut db)
     for client in mut clients.list {
         views.close(client.id, mut db)
@@ -141,6 +156,7 @@ priv fn serve(mut s: Server, mut io: apisocket.Server, mut db: store.Store, hist
         s.readers.disconnect(id, mut s.views, mut db, now.mono_ms)
         s.bf.disconnect(id)
         s.views.close(id, mut db)
+        cancel_evaluations(mut s.evaluations, id)
         s.clients.drop(id, mut pool)
     }
     if now.mono_ms >= s.expire_ms {
@@ -194,6 +210,15 @@ priv fn serve(mut s: Server, mut io: apisocket.Server, mut db: store.Store, hist
             receive(mut s, mut io, move request, now, tip, time)
         } else { break }
     }
+    let n: u64 = 0
+    while n < s.evaluations.len() {
+        let .Some(reply) = evaluation_answer(mut s.evaluations[n]) else { n += 1; continue }
+        let .Ok(done) = try s.evaluations.swap_remove(n) else { break }
+        let .Some(i) = s.clients.list.find_index({ client => client.id == done.id }) else { continue }
+        io.respond(done.id, move reply)
+        s.clients.complete(i, done.lane, done.job.cost, mut pool)
+    }
+    if !s.evaluations.is_empty() { progress.retry = true }
     for count in 0..PER_TURN {
         if count > 0 && std.perf.now_ns() >= deadline { progress.busy = true; break }
         if count + 1 == PER_TURN { progress.busy = true }
@@ -222,6 +247,11 @@ priv fn serve(mut s: Server, mut io: apisocket.Server, mut db: store.Store, hist
                 },
                 .Reply { reply } => io.respond(id, move reply),
                 .Started => { progress.busy = true },
+                .Evaluating { pending } => {
+                    s.clients.list[i].lines[k].wait = .Evaluation
+                    s.evaluations.push(Evaluating { id, lane: k, job: move job, pending })
+                    continue
+                },
             }
             s.clients.complete(i, k, job.cost, mut pool)
         } else { break }

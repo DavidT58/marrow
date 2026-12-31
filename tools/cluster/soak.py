@@ -54,6 +54,7 @@ import argparse
 import collections
 import hashlib
 import json
+import mmap
 import os
 import random
 import signal
@@ -729,15 +730,36 @@ class Soak(cluster.Cluster):
                                              "age_s": round(now - entry["at"])})
             elif now - entry["sent"] > TX_RETRY and not (entry["to"] == "relay"
                                                           and self.relay_down):
-                self.resubmit(entry)
+                self.resubmit(txid, entry)
 
-    def resubmit(self, entry):
+    def resubmit(self, txid, entry):
         """What a wallet does for a transaction that no block has. A refusal means that it is
-        known or that its block arrived meanwhile."""
+        known or that its block arrived meanwhile.
+
+        A block that loses its slot takes its transactions with it: the nodes that had adopted it
+        dropped them from their pools. A node that never had it keeps them, but announced them
+        already. If a producer had the transaction, it goes in once more through the reference."""
         entry["sent"] = time.monotonic()
         self.txs["resubmitted"] += 1
         if self.submit_tx(entry["to"], entry["file"]):
             self.txs["resubmission_refused"] += 1
+            if not entry.get("block_lost") and self.producer_had(txid):
+                entry["block_lost"] = True
+                self.txs["block_lost"] += 1
+                self.submit_tx("reference", entry["file"])
+
+    def producer_had(self, txid):
+        """Whether the log of a stock producer says that its pool took the transaction."""
+        taken = b'"kind":"TraceMempoolAddedTx"'
+        for name in self.producers:
+            with open(self.nodes[name].log, "rb") as log, \
+                    mmap.mmap(log.fileno(), 0, access=mmap.ACCESS_READ) as text:
+                at = text.find(f'"tx":{{"txid":"{txid[:8]}"}}'.encode())
+                while at >= 0:
+                    if taken in text[text.rfind(b"\n", 0, at) + 1:at]:
+                        return True
+                    at = text.find(f'"tx":{{"txid":"{txid[:8]}"}}'.encode(), at + 1)
+        return False
 
     # Cycles
 

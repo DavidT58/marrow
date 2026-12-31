@@ -1,6 +1,6 @@
 # Marrow implementation roadmap
 
-**Current work: M6 relay qualification and A1–A2 API tests.** Both launch modes run on Linux x86-64. The results below apply to the stated histories, builds and clients only. Prime testnet has a [complete sync comparison](#two-host-sync-measurements). The other five networks and the API speed comparison are still open.
+**Current work: M6 relay qualification and A1–A2 API tests.** Both launch modes run on Linux x86-64. The results below apply to the stated histories, builds and clients only. Both Prime networks have a [complete sync comparison](#two-host-sync-measurements). The data APIs passed the [speed gate](#api-speed) at an early Vector mainnet point. The other four sync comparisons, the full-chain API comparison and all tests on the release candidate are still open.
 
 The first release is a six-network relay. **No release gate has authorized a deployment.** Do not put the experimental node in a relay pool.
 
@@ -199,7 +199,9 @@ For revision `4bd4dc6`, both hosts reproduced the Linux bundle (`35e9d5c3e0cb`) 
 
 The [sync benchmark](tools/sync/bench.py) measures the time to a durable, readable and fetchable tip. Neither a single run nor a local history replay qualifies for the [performance gate](#performance-gates).
 
-**Prime testnet.** Each receiver started three times from an empty directory and took all 3,060,563 blocks through slot 82,533,577 from an independent `cardano-node` host. The controls ran the release of the profile and Dingo with full validation. The run order changed in each round.
+Each receiver in the two complete comparisons started three times from an empty directory. An independent `cardano-node` host served the blocks. The controls ran the release of the profile and Dingo with full validation. The run order changed in each round.
+
+**Prime testnet**, 3,060,563 blocks through slot 82,533,577:
 
 | Receiver | Median time to ready | Range | Median CPU time | Highest process memory | Median restart |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -207,7 +209,23 @@ The [sync benchmark](tools/sync/bench.py) measures the time to a durable, readab
 | Dingo 0.103.3 | 5,959.16 s | 5,881.09–5,980.59 s | 10,285 s | 3,720 MB | 52.53 s |
 | Marrow (`d8cd24592d7a`) | 924.49 s | 831.43–1,016.54 s | 1,695 s | 299 MB | 15.38 s |
 
-After a forced stop, every receiver served all headers and 244,544 sampled blocks. Marrow gave the exact stock answer to all 12 state checks, including the full UTxO. Marrow took 23% of the time of the faster control. It wrote 16.4 GB. `cardano-node` wrote 6.2 GB and Dingo 34.2 GB. This build has the start-up defect above, so the result is evidence of speed only. The release candidate must repeat it.
+**Prime mainnet**, 3,040,313 blocks through slot 81,950,340:
+
+| Receiver | Median time to ready | Range | Median CPU time | Highest process memory | Median restart |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `cardano-node` 10.1.4 | 4,198.65 s | 4,134.71–4,418.64 s | 7,998 s | 619 MB | 113.93 s |
+| Dingo 0.103.3 | 6,097.86 s | 6,052.05–6,290.70 s | 10,502 s | 3,533 MB | 33.60 s |
+| Marrow (`d8cd24592d7a`) | 856.84 s | 852.42–873.70 s | 1,652 s | 249 MB | 19.95 s |
+
+After a forced stop, every receiver served all headers and the sampled blocks: 244,544 on testnet and 193,754 on mainnet. Marrow gave the exact stock answer to all 12 state checks, including the full UTxO. It took 23% and 20% of the time of the faster control. It wrote 16.4 GB and 13.9 GB, `cardano-node` 6.2 GB and 5.8 GB, and Dingo 34.2 GB and 30.6 GB. This build has the start-up defect above, so the results are evidence of speed only. The release candidate must repeat them.
+
+**Vector, one full run per receiver.** These are single observations, not medians. All receivers served the same headers and sampled blocks. Marrow and `cardano-node` matched all 12 state checks, Dingo nine.
+
+| Receiver | Mainnet, 10,248,852 blocks | Restart | Testnet, 10,858,699 blocks | Restart |
+| --- | ---: | ---: | ---: | ---: |
+| `cardano-node` 10.5.3, 10.4.1 | 15,795.97 s | 340.52 s | 14,743.36 s | 359.46 s |
+| Dingo 0.103.3 | 16,802.26 s | 6.90 s | 17,417.03 s | 127.03 s |
+| Marrow (`d8cd24592d7a`) | 2,738.21 s | 33.69 s | 2,814.05 s | 41.92 s |
 
 One two-host check used 197,696 Vector testnet blocks through slot 755,998. The source ran 10.4.1. The receiver started from an empty directory for each run. Each node reached the same hash, served a block and recovered after a forced stop.
 
@@ -228,8 +246,6 @@ The second check used 429,497 Vector mainnet blocks through slot 1,922,398. Afte
 Both prefixes end in Babbage. The testnet prefix contains 17 transactions and the mainnet prefix contains 11. The nodes do not expose the same internal validation counters. These results do not establish full-chain speed or release eligibility.
 
 One longer Vector mainnet trial used build `a51e65df8069` and a separate 10.5.3 source host. Marrow reached the pinned Conway point at slot 41,493,598 in 1,906.01 s. It recovered in 41.02 s after `SIGKILL`. All 12 state checks, 10,248,852 headers and 122,944 sampled blocks matched. The peak process size was 322 MiB. The memory group peaked at 6,114 MiB, including the file cache. This trial has no paired controls or repeats. It does not pass the release gate.
-
-In the first Prime mainnet round, all three receivers matched 3,040,313 headers and 193,754 sampled blocks at slot 81,950,340. Time to ready was 4,198.65 s for `cardano-node`, 6,052.05 s for Dingo and 856.84 s for Marrow (`d8cd24592d7a`). The restart times were 133.96 s, 21.49 s and 20.02 s respectively. These are single observations, not medians.
 
 After restart, Marrow and `cardano-node` matched all 12 state replies. Dingo matched nine, including the seven [required for that control](tools/sync/probe.py). Its era history, genesis configuration and chain-dependent state differed. Each successful sync run has a `post_restart` row in the [release report](tools/release/evidence.py). It separates exact matches, equivalent values, differences and unavailable replies.
 
@@ -381,6 +397,19 @@ At the pinned Vector mainnet and testnet points, Marrow (`a82904a2d2b4`) matched
 At Vector mainnet block 504,627, [the stock state and block checks](tools/apilab/values.py) gave independent expectations for the nonces, live stake distribution and reward calculation. Marrow (`5a04cbcd79ca`) matched all three. Dingo 0.103.3 matched the first two. Its reward reply used the Cardano supply of 45 billion instead of Vector's 3 billion. This changed the total and relative stake. The [Ogmios v7 implementation](https://github.com/CardanoSolutions/ogmios/blob/b3a830a1bf2fbfd0ce1fd0fb238aee2d73d7cdbe/server/src/Ogmios/Data/Ledger/Rewards.hs#L134-L140) also assumes Cardano's supply. Marrow uses the network genesis.
 
 On a moving private chain, the [load test](tools/cluster/api_load.py) offered 14,400 requests to each API of `44d3c4e50a44`. Neither API gave a wrong or failed reply. The stock downstream received all 276 blocks of the measurement windows. The p95 delay from the stock producer to that downstream was 22 ms without readers, 19 ms with Ogmios and 22 ms with Blockfrost. This is one three-round trial, not a sustained rate comparison.
+
+#### API speed
+
+The [paired benchmark](tools/apilab/workload.py) ran both servers on the same two CPU threads, with the clients on two others. Vector mainnet stood still at block 504,627. Marrow (`ddf66b5f7098`) passed the [gate](#data-apis) on both APIs. It was faster than Dingo 0.103.3 on each of the 31 requests.
+
+| API and mix | p95 Marrow | p95 Dingo | Ratio, at most 0.80 | Correct replies per second, at least 1.20 times | CPU per reply |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ogmios, common | 0.341 ms | 0.847 ms | 0.40 | at least 1.74 times | 0.22 |
+| Ogmios, large | 0.468 ms | 1.272 ms | 0.37 | at least 3.23 times | 0.29 |
+| Blockfrost, common | 0.339 ms | 2.035 ms | 0.17 | at least 4.18 times | 0.16 |
+| Blockfrost, large | 0.777 ms | 42.230 ms | 0.02 | 110 times | 0.03 |
+
+The values are medians of four rounds. The last column is the ratio to Dingo. "At least" means that Marrow also passed the highest offered rate. Three steps ran again because other work used more than 10% of the server CPUs. The report keeps the void tries. This early point has a small ledger. The full-chain point and the release candidate need their own run.
 
 The [fork comparison](tools/cluster/api_switch.py) used 100-slot epochs and 10 requests per second per reader. Both Marrow modes (`6155e1f972d6`) passed 66 checks each. The readers counted 2,513 correct replies, 63 unavailable reads and no stale or mixed reply. The stock node with external Ogmios passed 39 checks. Dingo 0.103.3 passed 42 of 50. Its address history gave `200 []` where the test expects `404`. Across the switch one Ogmios and four Blockfrost replies referred to an earlier chain. A client that held the old point received all 1,282 expected replies. The runs used different private chains and wait times. They do not give a speed ratio.
 

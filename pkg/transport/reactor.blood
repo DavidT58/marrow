@@ -20,6 +20,10 @@ pub struct Limits {
     pub out_high: u64 = 262_144,
     /// A paused connection is read again once no more than this much output waits.
     pub out_low: u64 = 65_536,
+    /// About the most input that one turn hands to the handler, so that the work on it is bounded.
+    /// Input beyond it waits for later turns, in order, and its connection is not read meanwhile.
+    /// At most `SMALL_INPUT` bytes of a connection go at once.
+    pub turn_in: u64 = std.u64.MAX,
 }
 
 /// The reference `AcceptedConnectionsLimit` (`Ouroboros.Network.Server.RateLimiting` of
@@ -145,6 +149,7 @@ priv const LISTENER: u64 = 9_223_372_036_854_775_808
 priv const SLOT: u64 = 16_777_215
 priv const SLOT_BITS: u64 = 24
 priv const READ_CHUNK: u64 = 65_536
+priv const SMALL_INPUT: u64 = 512
 priv const ACCEPT_BURST: u64 = 64
 /// The accept queue of a TCP listener. It holds what [[Pacing]] keeps waiting and a reconnect of
 /// many peers at once: cardano-node asks for 8, which drops most of them, and Dingo takes
@@ -188,6 +193,8 @@ priv struct Peer {
     held: bool = false,
     /// Why to close once `tx` is written. `None` while the connection is open both ways.
     closing: Option<CloseReason> = .None,
+    /// Buffered input waits for a later turn.
+    waiting: bool = false,
     /// Index of the accepting listener. `None` for an adopted socket.
     listener: Option<u64> = .None,
     watch: std.sys.Interest,
@@ -225,6 +232,10 @@ pub linear struct Reactor {
     priv stats: Stats,
     priv cleanup_failures: u64,
     priv filled: bool = false,
+    /// What this turn may still hand to the handler, of `Limits.turn_in`.
+    priv budget: u64 = 0,
+    /// The connections whose buffered input waits, in order.
+    priv later: Vec<u64> = [],
 }
 
 pub fn Reactor.open(limits: Limits) -> Reactor
@@ -588,11 +599,20 @@ pub fn Reactor.turn(
     on_input: (u64, [u8], mut std.bytes.Bytes) -> Step,
 ) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     r.filled = false
+    r.budget = r.limits.turn_in
+    // Input that waited for this turn goes first.
+    for slot in std.mem.replace(mut r.later, []) {
+        if r.peers[slot].waiting {
+            r.peers[slot].waiting = false
+            r.process(slot, mut events, on_input)
+            r.service(slot, false, mut events, on_input)
+        }
+    }
     // Before the wait: a connection closed since the last turn can make room for the listeners.
     if r.full_at is .Some(n) && (r.live < n || r.retry_at is .Some(at) && std.perf.now_ns() >= at) {
         r.resume_accept()?
     }
-    let wait = r.open_due(timeout_ns)?
+    let wait = r.open_due(if r.later.is_empty() { timeout_ns } else { .Some(0) })?
     let _ = std.sys.Poll.wait(mut r.poller, mut r.ready, wait)?
     for i in 0..r.ready.len() {
         let ready: std.sys.PollEvent = r.ready[i]
@@ -824,6 +844,7 @@ priv fn Reactor.insert(mut r: Reactor, move fd: std.os.Fd, listener: Option<u64>
     r.peers[slot].written = 0
     r.peers[slot].paused = false
     r.peers[slot].held = false
+    r.peers[slot].waiting = false
     r.peers[slot].closing = .None
     r.peers[slot].watch = std.sys.Interest.of(.Readable)
     r.live += 1
@@ -839,7 +860,8 @@ priv fn Reactor.service(
     mut events: Vec<Event>,
     on_input: (u64, [u8], mut std.bytes.Bytes) -> Step,
 ) needs { std.sys.Net, std.sys.Poll } {
-    if readable && !r.peers[slot].paused && !r.peers[slot].held && r.peers[slot].closing is .None {
+    if readable && !r.peers[slot].paused && !r.peers[slot].held && !r.peers[slot].waiting &&
+        r.peers[slot].closing is .None {
         r.read(slot, mut events, on_input)
     }
     // Send what the socket takes now. A queue at `out_low` lets a paused peer go on.
@@ -905,11 +927,18 @@ priv fn Reactor.process(
             events.push(.Paused(id))
             break
         }
+        if r.budget == 0 && total - used > SMALL_INPUT {
+            r.peers[slot].waiting = true
+            r.later.push(slot)
+            r.filled = true
+            break
+        }
         match on_input(id, r.peers[slot].rx.view_of()[used..total], mut r.peers[slot].tx) {
             .More => break,
             .Took(n) => {
                 assert n > 0 && n <= total - used
                 used += n
+                r.budget = r.budget.saturating_sub(n)
                 r.stats.peak_out = std.num.max(r.stats.peak_out, r.peers[slot].pending())
             },
             .Reject => {
@@ -919,7 +948,7 @@ priv fn Reactor.process(
         }
     }
     r.peers[slot].rx.consume(used)
-    if !r.peers[slot].paused && used < total {
+    if !r.peers[slot].paused && !r.peers[slot].waiting && used < total {
         if total - used >= r.limits.max_in {
             r.close(slot, .Rejected, mut events)
         } else {
@@ -999,6 +1028,7 @@ priv fn Reactor.close(mut r: Reactor, slot: u64, why: CloseReason, mut events: V
         }
         r.discard(move fd)
         // New buffers, not cleared ones: a slot would keep the size of its largest connection.
+        r.peers[slot].waiting = false
         r.peers[slot].rx = std.bytes.Bytes.new()
         r.peers[slot].tx = std.bytes.Bytes.new()
         r.peers[slot].sent = 0

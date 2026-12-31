@@ -253,6 +253,9 @@ class Postgres:
                   "--encoding=UTF8")
         return cluster.Node("postgres", self.folder, [
             self.bin / "postgres", "-D", data, "-k", self.folder, "-c", "listen_addresses=",
+            # Keep dynamic segments on the lab tmpfs. A host logout can unlink
+            # the user's POSIX segments while db-sync still needs to connect.
+            "-c", "dynamic_shared_memory_type=mmap",
             "-c", "jit=off", "-c", "fsync=off"], self.env)
 
     def ready(self):

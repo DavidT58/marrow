@@ -1,0 +1,245 @@
+namespace blockoffer
+
+/// The library calls of `native/signer/marrow_signer.h` that make a block. Each returns 1 on
+/// success.
+pub extern service Native {
+    priv fn vrf_public_key(key: [u8], mut public_key: [u8]) -> i32 = "marrow_signer_vrf_public_key"
+    priv fn vrf_prove(key: [u8], message: [u8], mut proof: [u8], mut output: [u8]) -> i32 = "marrow_signer_vrf_prove"
+    priv fn kes_sign(mut state: [u8], message: [u8], mut signature: [u8]) -> i32 = "marrow_signer_kes_sign"
+}
+
+@derive(std.Json)
+priv struct Request {
+    /// The cardano-cli text envelopes of a private pool.
+    kes: str
+    vrf: str
+    opcert: str
+    /// The epoch nonce of every block, 64 hex digits.
+    nonce: str
+    blocks: Vec<Spec>
+}
+
+/// One block. `parent` is the name of an earlier block of the request, the 64 hex digits of a
+/// header hash, or empty for the first block of the chain.
+@derive(std.Json)
+priv struct Spec {
+    name: str
+    parent: str
+    slot: u64
+    number: u64
+    major: u64
+    minor: u64
+    /// The four segments of the block body in hex, as the block writes them.
+    bodies: str
+    witnesses: str
+    auxiliary: str
+    invalid: str
+    /// Empty, or the header body to sign and to put in the header, in hex, instead of the one of
+    /// these fields.
+    header_body: str
+}
+
+@derive(std.Json)
+priv struct Made {
+    name: str
+    /// The block `[7, [header, bodies, witnesses, auxiliary, invalid]]`.
+    block: str
+    header: str
+    header_body: str
+    hash: str
+}
+
+@derive(std.Json)
+priv struct Envelope {
+    cborHex: str
+}
+
+@derive(Eq, Show)
+priv struct Failed {
+    what: str
+}
+
+priv struct Keys {
+    /// The VRF signing key: seed and public key.
+    vrf: Vec<u8>
+    vrf_vkey: [u8; 32]
+    /// The KES key at period 0, which the key file holds, and its period counter.
+    kes: Vec<u8>
+    certificate: signerframe.Certificate
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    provide { Native, headers.Native } {
+        try {
+            run()?
+            0
+        } catch {
+            Failed { what } => {
+                std.sys.Stdio.eprintln("blockoffer: $what")
+                1
+            },
+            headers.NativeFault { call, code } => {
+                std.sys.Stdio.eprintln("blockoffer: $call failed with $code")
+                1
+            },
+        }
+    }
+}
+
+priv fn run() needs { std.sys.Fs, std.sys.Stdio, Native, headers.Native }
+    fails { Failed, headers.NativeFault }
+{
+    let input = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Stdio.read_in(mut input) catch { std.sys.IoError { kind, .. } => fail Failed { what: "stdin: ${kind.message()}" } }
+        if got == 0 { break }
+    }
+    let text = input.to_str() catch { std.Malformed { .. } => fail Failed { what: "the request is not UTF-8" } }
+    let request = std.json.decode<Request>(text) catch { e => fail Failed { what: "bad request: $e" } }
+    let keys = load(request)?
+    let nonce = hash32(request.nonce, "nonce")?
+    let hashes: Map<str, [u8; 32]> = Map.new()
+    let out: Vec<Made> = []
+    for spec in request.blocks {
+        let parent: Option<[u8; 32]> = if spec.parent.is_empty() {
+            .None
+        } else if spec.parent.len() == 64 {
+            .Some(hash32(spec.parent, "parent")?)
+        } else {
+            let .Some(found) = hashes.lookup(spec.parent) else { fail Failed { what: "${spec.name}: no block ${spec.parent}" } }
+            .Some(found)
+        }
+        let (made, hash) = make(keys, nonce, spec, parent)?
+        hashes.insert(spec.name.clone(), hash)
+        out.push(made)
+    }
+    std.sys.Stdio.write_out("${std.json.encode(out)}\n") catch {
+        std.sys.IoError { kind, .. } => fail Failed { what: "stdout: ${kind.message()}" },
+    }
+}
+
+priv fn make(keys: Keys, nonce: [u8; 32], spec: Spec, parent: Option<[u8; 32]>) -> (Made, [u8; 32])
+    needs { Native, headers.Native } fails { Failed, headers.NativeFault }
+{
+    let bodies = bytes(spec.bodies, "bodies")?
+    let witnesses = bytes(spec.witnesses, "witnesses")?
+    let auxiliary = bytes(spec.auxiliary, "auxiliary")?
+    let invalid = bytes(spec.invalid, "invalid")?
+    let hashes: [u8; 128] = [0; 128]
+    headers.blake2b(bodies.view_of(), mut hashes[0..32])?
+    headers.blake2b(witnesses.view_of(), mut hashes[32..64])?
+    headers.blake2b(auxiliary.view_of(), mut hashes[64..96])?
+    headers.blake2b(invalid.view_of(), mut hashes[96..128])?
+    let body_hash: [u8; 32] = [0; 32]
+    headers.blake2b(hashes, mut body_hash)?
+    let body_size = bodies.len() + witnesses.len() + auxiliary.len() + invalid.len()
+
+    // The Praos VRF input is BLAKE2b-256 of the slot and the epoch nonce.
+    let seed = std.bytes.Bytes.with_capacity(40)
+    seed.push_u64_be(spec.slot)
+    seed.push_bytes(nonce)
+    let input: [u8; 32] = [0; 32]
+    headers.blake2b(seed, mut input)?
+    let proof: [u8; 80] = [0; 80]
+    let output: [u8; 64] = [0; 64]
+    checked(Native.vrf_prove(keys.vrf, input, mut proof, mut output), "marrow_signer_vrf_prove")?
+
+    let header_body = if spec.header_body.is_empty() {
+        forge.header_body(forge.HeaderBody {
+            block_number: spec.number,
+            slot: spec.slot,
+            prev_hash: parent,
+            issuer_vkey: keys.certificate.cold_vkey,
+            vrf_vkey: keys.vrf_vkey,
+            vrf: forge.Vrf { output, proof },
+            body_size,
+            body_hash,
+            opcert: forge.OpCert {
+                hot_vkey: keys.certificate.hot_vkey,
+                counter: keys.certificate.counter,
+                kes_period: keys.certificate.kes_period,
+                signature: keys.certificate.signature,
+            },
+            protocol_major: spec.major,
+            protocol_minor: spec.minor,
+        })
+    } else {
+        bytes(spec.header_body, "header_body")?
+    }
+    let state = keys.kes.clone()
+    let signature: [u8; 448] = [0; 448]
+    checked(Native.kes_sign(mut state, header_body.view_of(), mut signature), "marrow_signer_kes_sign")?
+    let header = forge.header(header_body.view_of(), signature)
+    let hash: [u8; 32] = [0; 32]
+    headers.blake2b(header.view_of(), mut hash)?
+    let block = forge.block(blocks.CONWAY, header.view_of(), forgebody.Body {
+        bodies, witnesses, auxiliary, invalid, size: body_size, hash: body_hash, count: 0,
+        ex_units: updates.ExUnits { memory: 0, steps: 0 }, ref_script_bytes: 0,
+    })
+    let made = Made {
+        name: spec.name.clone(),
+        block: std.enc.hex_str(block.view_of()),
+        header: std.enc.hex_str(header.view_of()),
+        header_body: std.enc.hex_str(header_body.view_of()),
+        hash: std.enc.hex_str(hash),
+    }
+    (made, hash)
+}
+
+priv fn load(request: Request) -> Keys needs { std.sys.Fs, Native } fails { Failed, headers.NativeFault } {
+    let kes = key_bytes(request.kes, 608)?
+    // The period counter after the key.
+    for _ in 0..4u64 { kes.push(0) }
+    let vrf = key_bytes(request.vrf, 64)?
+    let vrf_vkey: [u8; 32] = [0; 32]
+    checked(Native.vrf_public_key(vrf.view_of(), mut vrf_vkey), "marrow_signer_vrf_public_key")?
+    let data = envelope(request.opcert)?
+    let certificate = try { signerframe.Certificate.decode(data.view_of())? } catch {
+        cbor.Error { .. } => fail Failed { what: "${request.opcert}: not an operational certificate" },
+    }
+    let .Some(certificate) = move certificate else {
+        fail Failed { what: "${request.opcert}: not an operational certificate" }
+    }
+    Keys { vrf, vrf_vkey, kes, certificate }
+}
+
+/// The CBOR of the text envelope at `path`.
+priv fn envelope(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Failed } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Failed { what: "$path: ${kind.message()}" },
+        std.Malformed { .. } => fail Failed { what: "$path: not UTF-8" },
+    }
+    let found = std.json.decode<Envelope>(text) catch { e => fail Failed { what: "$path: $e" } }
+    bytes(found.cborHex, path)?
+}
+
+/// A signing key of `size` bytes, the content of its CBOR byte string.
+priv fn key_bytes(path: str, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { Failed } {
+    let data = envelope(path)?
+    let key = try {
+        let d = cbor.Decoder.standard(data.view_of())?
+        let found = d.bytes_slice(data.view_of())?
+        d.expect_end()?
+        found.to_vec()
+    } catch {
+        cbor.Error { .. } => fail Failed { what: "$path: not a key" },
+    }
+    if key.len() != size { fail Failed { what: "$path: not a key of $size bytes" } }
+    key
+}
+
+priv fn bytes(hex: str, what: str) -> Vec<u8> fails { Failed } {
+    std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => fail Failed { what: "$what: not hex" } }
+}
+
+priv fn hash32(hex: str, what: str) -> [u8; 32] fails { Failed } {
+    let data = bytes(hex, what)?
+    if data.len() != 32 { fail Failed { what: "$what: not 32 bytes" } }
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, data.view_of())
+    out
+}
+
+priv fn checked(code: i32, move call: str) fails { headers.NativeFault } {
+    if code != 1 { fail headers.NativeFault { call, code } }
+}

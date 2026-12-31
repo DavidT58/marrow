@@ -25,31 +25,57 @@ pub fn genesis(byron: [u8], shelley: [u8], network: origin.Network, mut batch: b
     coins
 }
 
-/// Stages the records of the stored block `[kind, block]` at `height`, the first block at height
-/// 1, and returns what it did. `time` must hold the era of the block's slot, and `epoch_slots` is
-/// the Byron epoch length. Project the blocks in order: the outputs that the block spends must
-/// be in `history` or in `batch`. After a failure drop the batch, which can hold a part of
-/// the block.
-pub fn project(
-    history: store.Store, raw: [u8], height: u64, time: eras.Timeline, epoch_slots: u64, mut batch: bfrows.Batch,
-) -> bfrows.Block needs { store.Native, headers.Native } fails { apitypes.Error } {
+/// The index reads one stored block. Its transaction views borrow the bytes, not the
+/// write batch. A Byron block uses its own decoder and has no segmented transactions.
+pub struct Source {
+    priv raw: [u8]
+    priv info: blocks.Block
+    priv pool: Option<[u8; 28]>
+    pub txs: Vec<bfrows.Decoded>
+}
+
+/// Check the block header and the Shelley or later body commitments once for all projections.
+pub fn read(raw: [u8], epoch_slots: u64) -> Source from { raw }
+    needs { headers.Native } fails { apitypes.Error } {
     let info = blocks.inspect(raw, epoch_slots) catch {
         cbor.Error { at, fault } => fail internal("stored block: $fault at byte $at"),
     }
+    if info.header.kind < blocks.SHELLEY { return Source { raw, info, pool: .None, txs: [] } }
+    let kind = info.header.kind
+    let (issuer, body_size, body_hash) = commitments(kind, raw[info.start..info.end]) catch {
+        headers.Malformed { at, what } => fail internal("block header: $what at byte $at"),
+    }
+    // The hash of the issuer's cold key names the pool. The genesis delegates of the overlay
+    // slots have one too, but no registered pool.
+    let pool: [u8; 28] = [0; 28]
+    headers.blake2b(issuer, mut pool) catch { headers.NativeFault { call, code } => fail native(call, code) }
+
+    let txs = try { txseq.parse(raw, kind, info.end, body_size, body_hash)? } catch {
+        headers.NativeFault { call, code } => fail native(call, code),
+        txseq.Malformed { at, what } => fail internal("block body: $what at byte $at"),
+        e => fail internal("block body: $e"),
+    }
+    let decoded = Vec.with_capacity<bfrows.Decoded>(txs.len())
+    for tx in move txs { decoded.push(bfrows.decode(kind, move tx)?) }
+    Source { raw, info, pool: .Some(pool), txs: move decoded }
+}
+
+/// Stage the records of the next block and return the effects in transaction order.
+/// Its inputs must be in `history` or in `batch`. Discard the batch on failure.
+pub fn project(history: store.Store, source: Source, height: u64, time: eras.Timeline, mut batch: bfrows.Batch)
+    -> bfrows.Block needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let info = source.info
     let header = info.header
     let at = time.epoch_of(header.slot) catch { e => fail internal("epoch of slot ${header.slot}: $e") }
-    let hash = headers.header_hash(header.kind, raw[info.start..info.end]) catch {
+    let hash = headers.header_hash(header.kind, source.raw[info.start..info.end]) catch {
         headers.NativeFault { call, code } => fail native(call, code),
     }
     let block = bfrows.Block {
         height, slot: header.slot, number: header.number, hash, epoch: at.epoch, epoch_slot: at.slot_in_epoch,
-        kind: header.kind, pool: .None, effects: [],
+        kind: header.kind, pool: source.pool, effects: Vec.with_capacity(source.txs.len()),
     }
-    if header.kind == blocks.BYRON_MAIN {
-        byron(history, raw, mut block, mut batch)?
-    } else if header.kind >= blocks.SHELLEY {
-        shelley(history, raw, info, mut block, mut batch)?
-    }
+    if header.kind == blocks.BYRON_MAIN { byron(history, source.raw, mut block, mut batch)? }
+    for item in source.txs { effects(history, item, mut block, mut batch)? }
 
     let position = bfrows.number(height)
     // A boundary block has the slot of the first block of its epoch and the number of the block
@@ -78,42 +104,23 @@ priv fn byron(history: store.Store, raw: [u8], mut block: bfrows.Block, mut batc
     }
 }
 
-priv fn shelley(history: store.Store, raw: [u8], info: blocks.Block, mut block: bfrows.Block, mut batch: bfrows.Batch)
+priv fn effects(history: store.Store, item: bfrows.Decoded, mut block: bfrows.Block, mut batch: bfrows.Batch)
     needs { store.Native, headers.Native } fails { apitypes.Error } {
-    let kind = info.header.kind
-    let (issuer, body_size, body_hash) = commitments(kind, raw[info.start..info.end]) catch {
-        headers.Malformed { at, what } => fail internal("block header: $what at byte $at"),
-    }
-    // The hash of the issuer's cold key names the pool. The genesis delegates of the overlay
-    // slots have one too, but no registered pool.
-    let pool: [u8; 28] = [0; 28]
-    headers.blake2b(issuer, mut pool) catch { headers.NativeFault { call, code } => fail native(call, code) }
-    block.pool = .Some(pool)
-
-    let txs = try { txseq.parse(raw, kind, info.end, body_size, body_hash)? } catch {
-        headers.NativeFault { call, code } => fail native(call, code),
-        txseq.Malformed { at, what } => fail internal("block body: $what at byte $at"),
-        e => fail internal("block body: $e"),
-    }
-    for tx in txs {
-        let id: [u8; 32] = [0; 32]
-        headers.blake2b(tx.body, mut id) catch { headers.NativeFault { call, code } => fail native(call, code) }
-        let body = transaction.parse_body(kind, tx.body) catch {
-            cbor.Error { at, fault } => fail internal("transaction body: $fault at byte $at"),
+    let tx = item.tx
+    let body = item.body
+    let id: [u8; 32] = [0; 32]
+    headers.blake2b(tx.body, mut id) catch { headers.NativeFault { call, code } => fail native(call, code) }
+    let created = Vec.new<bfrows.Coin>()
+    if tx.phase2_valid {
+        for index in 0..body.outputs.len() {
+            created.push(produced(id, index, block.kind, body.outputs[index].of(tx.body)))
         }
-        let created = Vec.new<bfrows.Coin>()
-        if tx.phase2_valid {
-            for index in 0..body.outputs.len() {
-                created.push(produced(id, index, kind, body.outputs[index].of(tx.body)))
-            }
-        } else if body.collateral_return is .Some(span) {
-            // The return of a failed script takes the index after all the ordinary outputs.
-            created.push(produced(id, body.outputs.len(), kind, span.of(tx.body)))
-        }
-        // A failed script spends the collateral in place of the inputs.
-        let consumed = if tx.phase2_valid { body.inputs.view_of() } else { body.collateral.view_of() }
-        settle(history, mut block, mut batch, id, tx.phase2_valid, consumed, move created)?
+    } else if body.collateral_return is .Some(span) {
+        // The return of a failed script takes the index after all the ordinary outputs.
+        created.push(produced(id, body.outputs.len(), block.kind, span.of(tx.body)))
     }
+    let consumed = if tx.phase2_valid { body.inputs.view_of() } else { body.collateral.view_of() }
+    settle(history, mut block, mut batch, id, tx.phase2_valid, consumed, move created)?
 }
 
 /// The issuer key and the two commitments to the body of a Shelley-based header. Shelley to

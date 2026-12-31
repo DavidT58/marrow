@@ -1,0 +1,216 @@
+namespace forgecheck
+
+priv const USAGE: str = "usage: forgecheck IMMUTABLE_DIR NETWORK FROM_SLOT TO_SLOT"
+
+priv const MANIFEST: str = "fixtures/profiles/manifest.json"
+
+@derive(std.Json)
+priv struct Count {
+    class: str
+    blocks: u64
+}
+
+@derive(std.Json)
+priv struct Summary {
+    network: str
+    from: u64
+    to: u64
+    /// Babbage and Conway blocks with transactions: rebuilt, and how they came out.
+    blocks: u64 = 0
+    matched: u64 = 0
+    differed: u64 = 0
+    ineligible: u64 = 0
+    /// The classes of the blocks that did not match.
+    classes: Vec<Count> = []
+    /// Blocks whose pool had to move from the slot after the tip to the slot of the block.
+    repinned: u64 = 0
+    /// Of the matched blocks.
+    transactions: u64 = 0
+    phase2_invalid: u64 = 0
+    before_parent: u64 = 0
+    body_bytes: u64 = 0
+    /// Blocks with transactions from Shelley to Alonzo, whose bodies `forgebody` does not build.
+    earlier_eras: u64 = 0
+    /// The last block validated through the end slot, including the last comparison.
+    tip_slot: u64 = 0
+    tip_hash: str = ""
+}
+
+@derive(std.Json)
+priv struct Last { summary: Summary }
+
+/// The lab proof of `forgebody.from_pool`. It replays the closed ImmutableDB of NETWORK from
+/// genesis with the ledger and rebuilds, at its parent, the body of every Babbage and Conway block
+/// with transactions from slot FROM_SLOT to TO_SLOT: see [[rebuild]]. It writes one JSON line for
+/// each such block and a last line with the counts. Run from the repository root; the
+/// configuration and genesis files of the profile come from the profile cache. A successful
+/// run compares at least one block and validates the entire prefix through the last selected
+/// slot. Exit status 1 means a difference, no block or a failed check. Status 2 means that a
+/// block was not eligible for comparison or the arguments were invalid.
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails {
+        std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, immutable.Error,
+        ledger.Error, forgebody.Error, mempool.Unready, headers.NativeFault, headers.Malformed,
+        txseq.Malformed, txseq.Mismatch, cbor.Error,
+    }
+{
+    let args = std.os.args()
+    if args.len() != 4 { return usage() }
+    let from = std.num.parse_u64(args[2]) catch { std.Malformed | std.Overflow => return usage() }
+    let to = std.num.parse_u64(args[3]) catch { std.Malformed | std.Overflow => return usage() }
+    if from > to { return usage() }
+    provide { headers.Native, plutus.Native, std.tasks.PoolTasks } {
+        try {
+            return run(args[0].clone(), args[1].clone(), from, to)?
+        } catch {
+            Unsound { detail } => std.sys.Stdio.eprintln("forgecheck: $detail"),
+            e => fail e,
+        }
+    }
+    1
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+priv fn run(immutable_dir: str, network: str, from: u64, to: u64) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, headers.Native, plutus.Native, std.tasks.Tasks }
+    fails {
+        std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, immutable.Error,
+        ledger.Error, forgebody.Error, mempool.Unready, headers.NativeFault, headers.Malformed,
+        txseq.Malformed, txseq.Mismatch, cbor.Error, Unsound,
+    }
+{
+    let manifest = profiles.load(std.sys.Fs.read_text(MANIFEST)?)?
+    let .Some(at) = manifest.profiles.find_index({ p => p.name == network }) else {
+        fail Unsound { detail: "no profile '$network'" }
+    }
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let config = "$cache/profiles/$network/${manifest.profiles[at].config.path}"
+    let launch = genesis.load(manifest, config, .Some(network.clone()))?
+    let state = ledger.start(launch, manifest.profiles[launch.profile], [7; 16])?
+    let node = admit.release(manifest.profiles[launch.profile].reference.node)
+    let epoch_slots = launch.parameters.byron.per_epoch
+    let store = immutable.Store.open(immutable_dir, immutable.Options { chunk_slots: epoch_slots })?
+
+    let summary = Summary { network: network.clone(), from, to }
+    if store.chunk_of(from) >= store.len() { fail Unsound { detail: "range starts past the last chunk" } }
+    // Keep the last block of each nonempty chunk unapplied. The first candidate of
+    // the next chunk can need it as its parent, even across a run of empty chunks.
+    let tail: Vec<u8> = []
+    for n in 0..=std.num.min(store.chunk_of(to), store.len() - 1) {
+        let chunk = store.chunk(n)?
+        let end = chunk.len()
+        while end > 0 && chunk.entry(end - 1).slot > to { end -= 1 }
+        if end == 0 { continue }
+        let next: u64 = 0
+        for i in 0..end {
+            let slot = chunk.entry(i).slot
+            let selected = slot >= from && candidate(chunk.block(i), epoch_slots, mut summary)?
+            if !selected {
+                if i == 0 && !tail.is_empty() { let _ = state.apply(tail.view_of())? }
+                continue
+            }
+            // `rebuild` applies the parent. Adjacent candidates have no gap to replay.
+            let parent = if i == 0 {
+                if tail.is_empty() { fail Unsound { detail: "no parent for slot $slot" } }
+                tail.view_of()
+            } else {
+                apply_range(mut state, chunk, next, i - 1)?
+                chunk.block(i - 1)
+            }
+            let report = try {
+                rebuild(mut state, parent, chunk.block(i), node, epoch_slots)?
+            } catch {
+                admit.Error { reason } => fail Unsound { detail: "slot $slot: admission: $reason" },
+                ledger.Error.Refused { rule, detail } => fail Unsound { detail: "slot $slot: ledger: $rule: $detail" },
+                ledger.Error.Internal { reason } => fail Unsound { detail: "slot $slot: ledger: $reason" },
+                e => fail e,
+            }
+            add(mut summary, report)
+            std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+            next = i
+        }
+        apply_range(mut state, chunk, next, end - 1)?
+        tail = chunk.block(end - 1).to_vec()
+    }
+    if !tail.is_empty() { let _ = state.apply(tail.view_of())? }
+    if state.point().point is .At { slot, hash } {
+        summary.tip_slot = slot
+        summary.tip_hash = std.enc.hex_32(hash)
+    }
+    let failed = summary.differed != 0 || summary.blocks == 0
+    let incomplete = summary.ineligible != 0
+    std.sys.Stdio.write_out("${std.json.encode(Last { summary })}\n")?
+    if failed { 1 } else if incomplete { 2 } else { 0 }
+}
+
+priv fn candidate(block: [u8], epoch_slots: u64, mut summary: Summary) -> bool fails { cbor.Error } {
+    let info = blocks.inspect(block, epoch_slots)?
+    if info.header.kind < blocks.SHELLEY || !has_transactions(block[info.end..])? { return false }
+    if info.header.kind >= blocks.BABBAGE { return true }
+    summary.earlier_eras += 1
+    false
+}
+
+// Whether the body after a header from Shelley on holds a transaction: its first item is the list of
+// the transaction bodies.
+priv fn has_transactions(body: [u8]) -> bool fails { cbor.Error } {
+    let d = cbor.Decoder.new(body, cbor.Options { max_bytes: body.len(), max_items: body.len() })?
+    match d.array(body)? {
+        .Some(count) => count != 0,
+        .None => !(d.peek_kind(body)? is .Break),
+    }
+}
+
+priv fn add(mut summary: Summary, report: Report) {
+    summary.blocks += 1
+    if report.repinned { summary.repinned += 1 }
+    match report.result {
+        "match" => {
+            summary.matched += 1
+            summary.transactions += report.transactions
+            summary.phase2_invalid += report.invalid
+            summary.before_parent += report.before_parent
+            summary.body_bytes += report.body_bytes
+            return
+        },
+        "differ" => summary.differed += 1,
+        _ => summary.ineligible += 1,
+    }
+    for i in 0..summary.classes.len() {
+        if summary.classes[i].class == report.class {
+            summary.classes[i].blocks += 1
+            return
+        }
+    }
+    summary.classes.push(Count { class: report.class.clone(), blocks: 1 })
+}
+
+// Blocks `from` to `to` of `chunk`. As `marrow replay`, it checks header proofs in parallel.
+priv fn apply_range(mut s: ledger.State, chunk: immutable.Chunk, from: u64, to: u64)
+    needs { headers.Native, plutus.Native, std.tasks.Tasks } fails { ledger.Error, headers.NativeFault }
+{
+    let i = from
+    while i < to {
+        if to - i < 8 || !s.can_prepare(chunk.entry(i).slot) || std.tasks.Tasks.width() < 2 {
+            let _ = s.apply(chunk.block(i))?
+            i += 1
+            continue
+        }
+        let proofs = prepare(s, chunk, i, std.num.min(2048, to - i))
+        for proof in proofs {
+            let _ = s.apply_prepared(chunk.block(i), proof)?
+            i += 1
+        }
+    }
+}
+
+priv fn prepare(s: ledger.State, chunk: immutable.Chunk, first: u64, count: u64) -> Vec<forecast.Prepared>
+    needs { std.tasks.Tasks, headers.Native }
+{
+    std.tasks.for_n_bounded(count, 16, { n => s.prepare(chunk.header(first + n)) })
+}

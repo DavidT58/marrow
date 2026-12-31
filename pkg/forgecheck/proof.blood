@@ -1,0 +1,279 @@
+// The rebuild of one recorded block from a ledger state on its grandparent.
+namespace forgecheck
+
+// The pool keys its maps with this: its input is recorded chain data.
+priv const SEED: [u8; 16] = [0x5A; 16]
+
+/// A step that the proof does not allow, for example a body from a pool on another base.
+priv struct Unsound { detail: str }
+
+/// The body of a recorded Babbage or Conway block, as views into the block.
+priv struct Recorded {
+    kind: u8
+    slot: u64
+    number: u64
+    hash: [u8; 32]
+    txs: Vec<txseq.Tx>
+    /// The four segments of the body, as the block writes them.
+    bodies: [u8]
+    witnesses: [u8]
+    auxiliary: [u8]
+    invalid: [u8]
+    /// The commitments of the header to them.
+    size: u64
+    body_hash: [u8; 32]
+}
+
+/// Reads `block`, a `[kind, block]` of Babbage or Conway as a chain database stores it, and checks
+/// the body against the commitments of its header.
+priv fn recorded(block: [u8], epoch_slots: u64) -> Recorded from { block }
+    needs { headers.Native }
+    fails { cbor.Error, headers.Malformed, txseq.Malformed, txseq.Mismatch, headers.NativeFault }
+{
+    let info = blocks.inspect(block, epoch_slots)?
+    let kind = info.header.kind
+    let span = block[info.start..info.end]
+    let header = headers.parse(span)?
+    let txs = txseq.parse(block, kind, info.end, header.body_size, header.body_hash)?
+    let body = block[info.end..info.end + header.body_size]
+    let n = body.len()
+    let d = cbor.Decoder.new(body, cbor.Options { max_bytes: n, max_depth: n, max_items: n, max_string_bytes: n })?
+    let bodies = wire.raw(mut d, body)?
+    let witnesses = wire.raw(mut d, body)?
+    let auxiliary = wire.raw(mut d, body)?
+    let invalid = wire.raw(mut d, body)?
+    Recorded {
+        kind,
+        slot: info.header.slot,
+        number: info.header.number,
+        hash: headers.header_hash(kind, span)?,
+        txs,
+        bodies,
+        witnesses,
+        auxiliary,
+        invalid,
+        size: header.body_size,
+        body_hash: header.body_hash,
+    }
+}
+
+// The first part of `body` that is not the recorded one: "bodies", "witnesses", "auxiliary",
+// "invalid", "size" or "hash". `.None` when the segments and the header commitments all agree.
+priv fn difference(block: Recorded, body: forgebody.Body) -> Option<str> {
+    if !std.bytes.eq(body.bodies.view_of(), block.bodies) { return .Some("bodies") }
+    if !std.bytes.eq(body.witnesses.view_of(), block.witnesses) { return .Some("witnesses") }
+    if !std.bytes.eq(body.auxiliary.view_of(), block.auxiliary) { return .Some("auxiliary") }
+    if !std.bytes.eq(body.invalid.view_of(), block.invalid) { return .Some("invalid") }
+    if body.size != block.size { return .Some("size") }
+    if body.hash != block.body_hash { return .Some("hash") }
+    .None
+}
+
+/// What the rebuild of one block found.
+@derive(std.Json)
+priv struct Report {
+    block: u64
+    slot: u64
+    hash: str
+    era: str
+    /// The transactions of the recorded block, and those that it lists as failed in phase 2.
+    transactions: u64
+    invalid: u64
+    /// Those that the pool took on the grandparent and validated again on the parent.
+    before_parent: u64
+    /// Whether the pool had to move from the slot after the tip to the slot of the block.
+    repinned: bool
+    /// "match", "differ" or "ineligible": the pool could not admit or fit the recorded set.
+    result: str
+    /// The size and hash of the recorded body.
+    body_bytes: u64
+    body_hash: str
+    /// Why the result is not "match": a class for the summary, and the case.
+    class: str
+    detail: str
+}
+
+priv struct Reason {
+    class: str
+    detail: str
+}
+
+// What the rebuild of a body says about the recorded one.
+priv struct Finding {
+    result: str
+    class: str = ""
+    detail: str = ""
+}
+
+// Compares the body that `pool`, which holds the transactions of `block`, gives on `base` under
+// `max` with the recorded one. A limit that cuts the set short makes the block ineligible.
+priv fn compare(block: Recorded, pool: mempool.Pool, base: mempool.Base, max: forgebody.Limits) -> Finding
+    needs { headers.Native } fails { forgebody.Error, mempool.Unready, headers.NativeFault }
+{
+    let body = forgebody.from_pool(pool, base, block.kind, max)?
+    let n = block.txs.len()
+    if body.count < n {
+        let used = pool.used()
+        let sizes = "${used.bytes} pool bytes of ${max.body_bytes}, reference scripts ${used.ref_script_bytes} of ${max.ref_script_bytes}"
+        let units = "memory ${used.ex_memory} of ${max.ex_units.memory}, steps ${used.ex_steps} of ${max.ex_units.steps}"
+        return Finding {
+            result: "ineligible", class: "limit",
+            detail: "the body takes ${body.count} of $n transactions; all of them use $sizes, $units",
+        }
+    }
+    if difference(block, body) is .Some(part) {
+        return Finding {
+            result: "differ", class: "body",
+            detail: "the $part of the candidate differ from the recorded block: size ${body.size}, hash ${std.enc.hex_32(body.hash)}",
+        }
+    }
+    Finding { result: "match" }
+}
+
+/// Rebuilds the body of `block` on its parent `parent`, from `s` on the grandparent: a pool there
+/// takes what it can, as a node's mempool before the parent arrives, moves to the parent with
+/// `admit.rebase` and takes the rest at the slot of the block. `s` ends on the parent.
+priv fn rebuild(mut s: ledger.State, parent: [u8], block: [u8], node: rejection.Release, epoch_slots: u64)
+    -> Report
+    needs { headers.Native, plutus.Native }
+    fails {
+        Unsound, admit.Error, ledger.Error, forgebody.Error, mempool.Unready, cbor.Error,
+        headers.Malformed, txseq.Malformed, txseq.Mismatch, headers.NativeFault,
+    }
+{
+    let wanted = recorded(block, epoch_slots)?
+    let kind = wanted.kind
+    let n = wanted.txs.len()
+    let pool = mempool.Pool.new(mempool.Base.from_tip(s.point().point), admit.capacity(s, .Blocks(.None)), SEED)
+    let early: u64 = 0
+    while early < n && submit(mut s, mut pool, node, kind, wanted.txs[early])?.is_none() { early += 1 }
+
+    s.clear_pending()?
+    let _ = s.apply(parent)?
+    let forge = mempool.Base { point: s.point().point, slot: wanted.slot }
+    // The pool still stands on the grandparent: it gives no body for this parent.
+    no_body(pool, forge, kind, forgebody.Limits.of(kind, s.protocol.current)?)?
+    let _ = admit.rebase(mut pool, s, [parent.to_vec()], [], .Blocks(.None), epoch_slots)?
+    revalidate(mut s, mut pool, node, epoch_slots)?
+    let repinned = pool.base() != forge
+    if repinned {
+        // The node's pool stands at the slot after the tip. The forger judges at the slot of its
+        // block, and gets no body before the pool moves there.
+        no_body(pool, forge, kind, forgebody.Limits.of(kind, s.protocol.current)?)?
+        s.clear_pending()?
+        let _ = pool.rebase(forge, admit.capacity(s, .Blocks(.None)), [], [])
+        revalidate(mut s, mut pool, node, epoch_slots)?
+    }
+
+    // The rest of the block, in block order. A later transaction can spend what an earlier one
+    // makes, and the body keeps the order of admission, so the first refusal ends the attempt.
+    let missing: Option<Reason> = .None
+    if pool.len() == early {
+        for i in early..n {
+            missing = submit(mut s, mut pool, node, kind, wanted.txs[i])?
+            if missing.is_some() { break }
+        }
+    } else {
+        // The pool dropped one of those that it took before the parent.
+        for i in 0..early {
+            if !pool.contains(id_of(kind, wanted.txs[i])?) {
+                missing = .Some(refusal(mut s, forge.slot, wanted.txs[i])?)
+                break
+            }
+        }
+    }
+
+    let finding = match missing {
+        .Some(reason) => Finding { result: "ineligible", class: reason.class.clone(), detail: reason.detail.clone() },
+        // The parameters of the tick to the slot of the block bound its body.
+        .None => compare(wanted, pool, forge, forgebody.Limits.of(kind, s.protocol.current)?)?,
+    }
+    s.clear_pending()?
+    let invalid: u64 = 0
+    for tx in wanted.txs {
+        if !tx.phase2_valid { invalid += 1 }
+    }
+    let Finding { result, class, detail } = move finding
+    Report {
+        block: wanted.number, slot: wanted.slot, hash: std.enc.hex_32(wanted.hash), era: era_name(kind),
+        transactions: n, invalid, before_parent: early, repinned, result, body_bytes: wanted.size,
+        body_hash: std.enc.hex_32(wanted.body_hash), class, detail,
+    }
+}
+
+// A pool that does not stand on `base` must give no body.
+priv fn no_body(pool: mempool.Pool, base: mempool.Base, kind: u8, max: forgebody.Limits)
+    needs { headers.Native } fails { Unsound, forgebody.Error, mempool.Unready, headers.NativeFault }
+{
+    let refused = try {
+        let _ = forgebody.from_pool(pool, base, kind, max)?
+        false
+    } catch {
+        mempool.Unready.Base { .. } => true,
+        e => fail e,
+    }
+    if !refused { fail Unsound { detail: "a pool on another base gave a body for slot ${base.slot}" } }
+}
+
+// Validates the queued transactions of the pool again with the node's path, as after a block.
+priv fn revalidate(mut s: ledger.State, mut pool: mempool.Pool, node: rejection.Release, epoch_slots: u64)
+    needs { headers.Native, plutus.Native } fails { Unsound, admit.Error, headers.NativeFault }
+{
+    let server = respond.Responder.new(respond.Config { epoch_slots, sharing_seed: 0 })
+    while admit.process(mut s, mut pool, mut server, node)? {}
+    if pool.backlog() != 0 { fail Unsound { detail: "the node's path left ${pool.backlog()} transactions unvalidated" } }
+}
+
+// Submits `tx` of a block of `kind` as a local client does. `.None` when the pool took it.
+priv fn submit(mut s: ledger.State, mut pool: mempool.Pool, node: rejection.Release, kind: u8, tx: txseq.Tx)
+    -> Option<Reason>
+    needs { headers.Native, plutus.Native }
+    fails { Unsound, admit.Error, ledger.Error, cbor.Error, headers.NativeFault }
+{
+    let payload = cbor.Encoder.new()
+    txenvelope.put(kind, tx, mut payload)?
+    let .Some(era) = localtx.Era.from_index(kind.to_u64() - 1) else { fail Unsound { detail: "no era $kind" } }
+    let bytes = payload.finish()
+    match admit.submit_local(mut s, mut pool, node, localtx.Tx { era, payload: bytes.view_of() })? {
+        .Accepted { .. } => .None,
+        .Refused { .. } => .Some(refusal(mut s, pool.base().slot, tx)?),
+        .EraMismatch { tx: offered, ledger } => .Some(Reason {
+            class: "era mismatch", detail: "a ${offered.name()} transaction, a ${ledger.name()} ledger",
+        }),
+        .Unstated { reason } => .Some(Reason { class: "unstated refusal", detail: reason }),
+        .Full => .Some(Reason { class: "pool full", detail: "" }),
+        .Busy => fail Unsound { detail: "the pool was still busy after it validated its transactions again" },
+    }
+}
+
+// What the ledger states about `tx`, which the pool did not take, on the ledger of the pool at
+// `slot`.
+priv fn refusal(mut s: ledger.State, slot: u64, tx: txseq.Tx) -> Reason
+    needs { headers.Native, plutus.Native } fails { ledger.Error, headers.NativeFault }
+{
+    let _ = s.begin_pending(slot)?
+    try {
+        let _ = s.stage(tx, .Check)?
+        s.unstage()?
+        Reason { class: "refused", detail: "the ledger takes it on a second check" }
+    } catch {
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        ledger.Error.Internal { reason } => fail ledger.Error.Internal { reason },
+        ledger.Error.Configuration { reason } => fail ledger.Error.Configuration { reason },
+        ledger.Error.Refused { rule, detail } => Reason { class: "refused: $rule", detail },
+        ledger.Error.Unsupported { feature } => Reason { class: "unsupported", detail: feature },
+        predicate => match predicate.refusal() {
+            .Refused { rule, detail } => Reason { class: "refused: $rule", detail },
+            other => fail other,
+        },
+    }
+}
+
+priv fn id_of(kind: u8, tx: txseq.Tx) -> txwire.TxId needs { headers.Native } fails { Unsound, headers.NativeFault } {
+    let .Some(era) = txwire.Era.from_index(kind.to_u64() - 1) else { fail Unsound { detail: "no era $kind" } }
+    let hash: [u8; 32] = [0; 32]
+    headers.blake2b(tx.body, mut hash)?
+    txwire.TxId { era, kind: 0, hash }
+}
+
+priv fn era_name(kind: u8) -> str { if kind == blocks.BABBAGE { "Babbage" } else { "Conway" } }

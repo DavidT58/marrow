@@ -845,6 +845,7 @@ class ApiEpoch(vote_cycle.Lifecycle):
                 for row in body]
 
         genesis_keys = sorted([self.hash("drep1"), self.hash("drep2")])
+        activity = int(self.records[epoch]["parameters"]["drep_activity"])
         for drep in dict.fromkeys([*genesis_keys, *certified]):
             full, legacy = identifier("drep", drep), chain.bech32("drep", bytes.fromhex(drep))
             names.update(dict.fromkeys((drep, f"22{drep}", full, legacy), drep))
@@ -854,7 +855,8 @@ class ApiEpoch(vote_cycle.Lifecycle):
             last = max((item["epoch"] for item in (*certificates, *cast)), default=None)
             since = max((c["epoch"] for c in certificates if c["action"] == "registered"),
                         default=None)
-            expired = registered and gov["drepState"][key]["expiry"] < epoch
+            # Blockfrost counts dormant epochs too. Ogmios reports the ledger mandate.
+            expired = registered and last is not None and epoch - last > activity
             anchor = next((c["anchor"] for c in reversed(certificates) if c["anchor"]), None)
             if anchor:
                 self.anchored.add(("DRep", anchor["hash"] in self.supplied))

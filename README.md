@@ -104,6 +104,10 @@ Blockfrost builds its history under `blockfrost/` in the Marrow database. It fol
 
 Format 5 includes Byron boundary blocks in epoch counts, times and block lists. A boundary block has a hash but no slot or block number in Blockfrost. Before Alonzo, epoch parameters have `cost_models: null` and no `cost_models_raw` field.
 
+Format 6 adds the Calidus key to `/pools/{id}`. Marrow checks the pool signature in CIP-151 metadata (CIP-88 version 2, CIP-8 method). The highest valid nonce wins. `calidus_key` is `null` if the pool has no such registration or revokes its key.
+
+For Blockfrost, a DRep expires when the number of epochs since its last certificate or vote exceeds `drep_activity`. This count includes dormant epochs. Ogmios reports the ledger mandate instead. The DRep delegators list shows current delegations, not past certificates that the ledger no longer applies.
+
 The history includes the initial funds, pool registrations and delegations. Their records have no signed transaction bytes. For epoch 0 the stake lists are empty, even if the network starts with delegated funds. The `/network` route reports the ledger stake.
 
 For `POST /api/v0/utils/txs/evaluate/utxos`, use one value format per output. Marrow accepts `coins` with an `assets` map, `ada.lovelace` with policy maps (Lucid), or `coins` with policy maps (Mesh). Do not mix an `assets` map with policy maps.

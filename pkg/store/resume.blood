@@ -4,11 +4,12 @@ namespace store
 // chain from origin. Two slots take turns, each with a file of its own beside the RocksDB files. A
 // write puts at most one chunk per call into the slot's file, from bytes that come at once or in
 // parts, and publishes the header once the file is durable; a slot without a header holds no
-// checkpoint. A header goes, in a synced write, before its file changes. Once
-// [[Store.commit_in_background]] started the worker, the worker does the syncs and these writes.
-// The newest immutable checkpoint stays until a newer one is immutable, and a volatile one is left
-// to mature, so that frequent writes cannot keep both slots volatile. The caller vouches for the
-// bytes; the store only binds them to the database and the block they follow.
+// checkpoint. A header goes, in a synced write, before its file changes. A thread of its own writes
+// and syncs the file (shim.c), so that neither a caller nor a commit waits for that. The headers
+// are records of the database: once [[Store.commit_in_background]] started the worker, it writes
+// them. The newest immutable checkpoint stays until a newer one is immutable, and a volatile one is
+// left to mature, so that frequent writes cannot keep both slots volatile. The caller vouches for
+// the bytes; the store only binds them to the database and the block they follow.
 //   k<u8 slot>             header: tag, u64 sequence, u64 height, tip (u64 slot, [32] hash,
 //                          u64 number; zeros at origin), u64 total size, the identity
 //   checkpoint-<slot>.dat  the bytes; they are written and read in chunks of CHUNK_BYTES
@@ -45,9 +46,13 @@ pub struct CheckpointWrite {
     priv writer: u64 = 0
     priv slot: u64 = 0
     priv sequence: u64 = 0
-    priv chunks: u64 = 0
+    // The file thread has the file of this write, and then its end.
+    priv opened: bool = false
+    priv finishing: bool = false
     // The worker has the header of this write.
     priv publishing: bool = false
+    // The last call of advance had to wait for the worker or the file thread.
+    priv waiting: bool = false
     priv done: bool = false
 }
 
@@ -121,57 +126,93 @@ priv fn check_size(bytes: u64) fails { Error } {
     }
 }
 
-/// Stores the next chunk. True when nothing is left to do: the checkpoint is published, its block
-/// was replaced, a later write took over, or both slots keep theirs (see [[Store.checkpoint_due]]).
-/// False also while the worker writes a record of a checkpoint (see [[Store.checkpoint_busy]]).
-/// Blocks may be committed between calls. Checkpoint writes change no chain record and do not count
-/// against snapshot bounds; a failed one leaves the store unusable, as a failed commit does.
+/// The number of blocks that the checkpoint follows.
+pub fn CheckpointWrite.height(w: CheckpointWrite) -> u64 { w.height }
+
+/// The bytes that came and that the store has not yet handed to its file thread. A caller that adds
+/// them faster than the disk takes them sees it grow, and can wait.
+pub fn CheckpointWrite.backlog(w: CheckpointWrite) -> u64 { w.bytes.len() - w.sent }
+
+/// Whether the last [[CheckpointWrite.advance]] could only wait for the worker or the file thread:
+/// ask again in a later turn.
+pub fn CheckpointWrite.blocked(w: CheckpointWrite) -> bool { w.waiting }
+
+/// Hands the next chunk to the file thread. True when nothing is left to do: the checkpoint is
+/// published, its block was replaced, a later write took over, or both slots keep theirs (see
+/// [[Store.checkpoint_due]]). Without the worker of [[Store.commit_in_background]], each call waits
+/// for the file thread; with it, no call waits, and [[CheckpointWrite.blocked]] says when a call
+/// found nothing that it could do. Blocks may be committed between calls. Checkpoint writes change
+/// no chain record and do not count against snapshot bounds. A failed record leaves the store
+/// unusable, as a failed commit does; a failed write of the file fails only this checkpoint
+/// (`Checkpoint`), which is then done.
 pub fn CheckpointWrite.advance(mut w: CheckpointWrite, mut s: Store) -> bool needs { Native } fails { Error } {
     if w.done { return true }
     if w.instance != s.instance { fail .SnapshotGone }
     if s.unusable { fail .Unusable }
+    w.waiting = false
     // A record on the worker, of this write or of an earlier one, ends first.
     if s.worker is .Some(worker) && s.flight is .Some(flight) && flight.change.is_none() {
-        if Native.worker_busy(worker) != 0 { return false }
+        if Native.worker_busy(worker) != 0 { return w.wait() }
         s.land(worker)?
     }
     if w.publishing { return w.stop() }
     let current = on_chain(s, w.height, w.tip)?
     // The slot keeps its old checkpoint until the first chunk is at hand.
-    if w.writer == 0 && current && w.open && w.bytes.len() - w.sent < CHUNK_BYTES { return false }
+    if w.writer == 0 && current && w.open && w.backlog() < CHUNK_BYTES { return false }
     if w.writer == 0 {
         let target: Option<(u64, u64)> = if current { choose_slot(s, w.height, w.tip)? } else { .None }
         let .Some((slot, sequence)) = target else { return w.stop() }
+        let old = read_header(s.db, s.read, slot, s.identity)?.is_some()
+        if old && !s.take_worker()? { return w.wait() }
         s.writer += 1
         w.writer = s.writer
         w.slot = slot
         w.sequence = sequence
         // The old header goes, durably, before the slot's file changes.
-        if read_header(s.db, s.read, slot, s.identity)?.is_some() {
+        if old {
             drop_header(mut s, slot)?
-            if s.flight.is_some() { return false }
+            if s.flight.is_some() { return w.wait() }
         }
     } else if w.writer != s.writer || !current {
         return w.stop()
     }
-    let waiting = w.bytes.len() - w.sent
+    let thread = s.file_thread() catch {
+        e => {
+            let _ = w.stop()
+            fail e
+        },
+    }
+    if !w.opened {
+        Native.writer_open(thread, w.slot.to_u32())
+        w.opened = true
+    }
+    let waiting = w.backlog()
     if waiting >= CHUNK_BYTES || (!w.open && waiting > 0) {
         let len = std.num.min(CHUNK_BYTES, waiting)
-        write_chunk(mut s, w.slot, w.chunks * CHUNK_BYTES, w.bytes.view_of()[w.sent..w.sent + len])?
+        if Native.writer_put(thread, w.stored, w.bytes.view_of()[w.sent..w.sent + len]) == 0 {
+            w.check_file(Native.writer_state(thread))?
+            return w.wait()
+        }
         w.sent += len
         w.stored += len
-        w.chunks += 1
     }
-    if w.open || w.sent < w.bytes.len() { return false }
+    let sent = !w.open && w.sent == w.bytes.len()
+    if sent && !w.finishing {
+        Native.writer_finish(thread, w.stored)
+        w.finishing = true
+    }
+    let state = if s.worker.is_none() { Native.writer_wait(thread) } else { Native.writer_state(thread) }
+    w.check_file(state)?
+    if !sent { return false }
     // The header goes once the whole file is durable, so it never names bytes that are not there.
-    let file = finish_file(mut s, w.slot, w.stored)?
+    if state != 0 || !s.take_worker()? { return w.wait() }
     let batch = Native.batch_create()
     let kept = Kept { sequence: w.sequence, height: w.height, tip: w.tip, total: w.stored }
     Native.batch_put(batch, header_key(w.slot), encode_header(kept, s.identity))
-    s.write_record(batch, file)?
+    s.write_record(batch)?
     if s.flight.is_some() {
         w.publishing = true
-        return false
+        return w.wait()
     }
     w.stop()
 }
@@ -181,6 +222,40 @@ priv fn CheckpointWrite.stop(mut w: CheckpointWrite) -> bool {
     w.done = true
     w.bytes = []
     w.sent = 0
+    true
+}
+
+/// False, as [[CheckpointWrite.advance]] then reports, and marks the wait.
+priv fn CheckpointWrite.wait(mut w: CheckpointWrite) -> bool {
+    w.waiting = true
+    false
+}
+
+/// Ends a write whose file failed: `state` is what the file thread reports.
+priv fn CheckpointWrite.check_file(mut w: CheckpointWrite, state: i64) needs { Native } fails { Error } {
+    if state >= 0 { return }
+    let _ = w.stop()
+    fail .Checkpoint { message: errno_message(state) }
+}
+
+// The thread that writes the checkpoint files, started at the first write.
+priv fn Store.file_thread(mut s: Store) -> FileThreadRef needs { Native } fails { Error } {
+    if s.writing_thread is .Some(thread) { return thread }
+    let .Some(thread) = Native.writer_start(s.dir) else { fail .Checkpoint { message: "no thread for the file" } }
+    s.writing_thread = .Some(thread)
+    thread
+}
+
+// Whether the worker takes a record now. While a commit runs, the pump starts no other one after it,
+// so that the record goes next; a commit that ended is taken over here.
+priv fn Store.take_worker(mut s: Store) -> bool needs { Native } fails { Error } {
+    let .Some(worker) = s.worker else { return true }
+    if s.flight.is_none() { return true }
+    if Native.worker_busy(worker) != 0 {
+        s.waits = true
+        return false
+    }
+    s.land(worker)?
     true
 }
 
@@ -312,32 +387,24 @@ priv fn check_slot(s: Store, slot: u64) needs { Native } fails { Error } {
 priv fn drop_header(mut s: Store, slot: u64) needs { Native } fails { Error } {
     let batch = Native.batch_create()
     clear_slot(batch, slot)
-    s.write_record(batch, 0i32 - 1)?
+    s.write_record(batch)?
 }
 
-/// Writes the record in `batch`, which it takes, synced; before that it syncs and closes `file`,
-/// unless it is -1, with the database directory. With a worker of background commits, that runs on
-/// it, after the running commit, and ends at [[Store.land]].
-priv fn Store.write_record(mut s: Store, batch: BatchRef, file: i32) needs { Native } fails { Error } {
+/// Writes the record in `batch`, which it takes, synced. With a worker of background commits, that
+/// runs on it, after the running commit, and ends at [[Store.land]].
+priv fn Store.write_record(mut s: Store, batch: BatchRef) needs { Native } fails { Error } {
     if s.worker is .Some(worker) {
         s.land(worker) catch {
             e => {
                 Native.batch_destroy(batch)
-                if file >= 0 { Native.file_close(file) }
                 fail e
             },
         }
-        let dir = if file >= 0 { s.dir } else { 0i32 - 1 }
-        Native.worker_give(worker, batch, file, 0i32 - 1, dir)
+        Native.worker_give(worker, batch, 0i32 - 1, 0i32 - 1, 0i32 - 1)
         s.flight = .Some(Flight { batch, change: .None })
         return
     }
     defer Native.batch_destroy(batch)
-    if file >= 0 {
-        defer Native.file_close(file)
-        let _ = written(mut s, Native.file_sync(file), "sync checkpoint")?
-        let _ = written(mut s, Native.dir_sync(s.dir), "sync directory")?
-    }
     write_checkpoint(mut s, batch)?
 }
 

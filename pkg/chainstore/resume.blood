@@ -20,6 +20,12 @@ priv const PAGE_OUTPUTS: u64 = 1_024
 // A turn of a paged capture adds parts or pages until this much time passed. With the part that
 // passes it, the digest of a block and the write of a chunk it takes a few milliseconds.
 priv const SLICE_NS: u64 = 2_000_000
+// In a bulk sync, a turn of the loop gives a capture up to this much time: the blocks wait that
+// much longer, and the capture is done that much sooner. Its spacing alone bounds the cost.
+priv const BULK_TURN_NS: u64 = 10_000_000
+// A paged capture adds no part or page while this many bytes of its record wait for the store: the
+// disk then takes them more slowly than the ledger gives them.
+priv const BACKLOG_BYTES: u64 = 4_194_304
 // The relay's schedule starts a checkpoint no sooner than this after the last one, and no sooner
 // than COST_SHARE times the time that one took, so that a sync spends at most 3% on them. A
 // restart reapplies what a sync validated in half of the spacing on average, about 60 s.
@@ -72,6 +78,8 @@ pub struct Recorder {
     priv began_ns: u64 = 0
     // The largest record that a capture builds: what the store keeps.
     priv limit: u64 = store.MAX_CHECKPOINT_BYTES
+    // The line of a capture that failed, until History.take_warning takes it.
+    priv warning: Option<str> = .None
 }
 
 // What a paged record still needs: the parts of the ledger, then the outputs, read from the index
@@ -281,14 +289,15 @@ priv fn Paged.add_page(mut p: Paged, db: store.Store, mut pending: store.Checkpo
 }
 
 /// Writes the next turn of a capture: parts of its ledger or pages of outputs, and one chunk. In
-/// `bulk`, as many turns as keep the capture at 1/COST_SHARE of the time since it began. True when
-/// the writer has work that it can do at once: not while the store's worker writes a record of the
-/// checkpoint. `state` is the ledger of the writer of `db`.
+/// `bulk`, as many of those as fit in BULK_TURN_NS. True when the writer has work that it can do at
+/// once: not while only the store's file thread or worker can go on. `state` is the ledger of the
+/// writer of `db`.
 pub fn Recorder.write_part(mut s: Recorder, mut db: store.Store, state: ledger.State, bulk: bool = false) -> bool
     needs { headers.Native, store.Native } fails { Error } {
+    let started: u64 = std.perf.now_ns()
     loop {
         if !s.write_step(mut db, state)? { return false }
-        if !bulk || s.cost_ns.saturating_mul(COST_SHARE) >= std.perf.now_ns().saturating_sub(s.began_ns) { return true }
+        if !bulk || std.perf.now_ns().saturating_sub(started) >= BULK_TURN_NS { return true }
     }
 }
 
@@ -309,7 +318,7 @@ priv fn Recorder.write_step(mut s: Recorder, mut db: store.Store, state: ledger.
         // One block at most, so that the digests spread over the turns.
         paged.chain_block()?
         let progress: Progress = .More
-        while progress is .More && std.perf.now_ns().saturating_sub(started) < SLICE_NS {
+        while progress is .More && pending.backlog() < BACKLOG_BYTES && std.perf.now_ns().saturating_sub(started) < SLICE_NS {
             if paged.head.is_none() {
                 progress = paged.add_page(db, mut pending)?
                 continue
@@ -333,15 +342,32 @@ priv fn Recorder.write_step(mut s: Recorder, mut db: store.Store, state: ledger.
             },
         }
     }
-    let done = pending.advance(mut db) catch { error => fail Error.Store { error } }
+    let done = pending.advance(mut db) catch {
+        store.Error.Checkpoint { message } => {
+            s.abandon(mut db, pending.height(), message)
+            return false
+        },
+        error => fail Error.Store { error },
+    }
     s.cost_ns += std.perf.now_ns() - started
+    let blocked = pending.blocked()
+    let backlog = pending.backlog()
     if done {
         // The chain replaced the block, or a later write took over.
         if s.paged.take() is .Some(paged) { db.release(paged.view) }
     } else {
         s.writing = .Some(move pending)
     }
-    !done && (s.paged.is_some() || !db.checkpoint_busy())
+    !done && (!blocked || s.paged.is_some() && backlog < BACKLOG_BYTES)
+}
+
+// A capture whose file the disk refused ends here; the next one starts over at its time.
+priv fn Recorder.abandon(mut s: Recorder, mut db: store.Store, height: u64, reason: str) needs { store.Native } {
+    if s.paged.take() is .Some(paged) { db.release(paged.view) }
+    // It waits for its turn as after a written one.
+    s.last = height
+    s.started_ns = s.began_ns
+    s.warning = .Some("the checkpoint after block $height was not written: $reason")
 }
 
 pub fn History.write_part(mut h: History, mut db: store.Store, state: ledger.State, bulk: bool = false) -> bool
@@ -353,6 +379,15 @@ pub fn History.write_part(mut h: History, mut db: store.Store, state: ledger.Sta
 /// Whether a checkpoint is due or still reads the ledger: hold admission meanwhile, and in bulk
 /// the sync.
 pub fn History.reads_ledger(h: History) -> bool { h.recorder.reads_ledger() }
+
+/// The line of a checkpoint that failed, once.
+pub fn History.take_warning(mut h: History) -> Option<str> { h.recorder.warning.take() }
+
+/// Whether a capture is under way: give it a turn soon again.
+pub fn History.writes_checkpoint(h: History) -> bool { h.recorder.writing.is_some() }
+
+/// As [[History.take_warning]], for a writer without a [[History]].
+pub fn Recorder.take_warning(mut s: Recorder) -> Option<str> { s.warning.take() }
 
 // Read the original history in bounded turns before interpreting any saved
 // ledger bytes. A missing block or a changed mapping fails recovery even if

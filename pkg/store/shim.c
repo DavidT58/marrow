@@ -149,15 +149,11 @@ static void file_name(char name[32], uint8_t kind, uint32_t number) {
         snprintf(name, 32, "%s-%06u.seg", kind == 0 ? "blocks" : "undo", number);
 }
 
-// Mode 0 reads, mode 1 writes into an existing file, mode 2 creates an empty one, mode 3 writes
-// into a file that it creates if needed.
+// Mode 0 reads, mode 1 writes into an existing file, mode 2 creates an empty one.
 int64_t marrow_store_file_open(int32_t dir, uint8_t kind, uint32_t number, uint8_t mode) {
     char name[32];
     file_name(name, kind, number);
-    int flags = mode == 0   ? O_RDONLY
-                : mode == 1 ? O_WRONLY
-                : mode == 2 ? O_WRONLY | O_CREAT | O_TRUNC
-                            : O_WRONLY | O_CREAT;
+    int flags = mode == 0 ? O_RDONLY : mode == 1 ? O_WRONLY : O_WRONLY | O_CREAT | O_TRUNC;
     int fd = openat(dir, name, flags | O_CLOEXEC, 0644);
     return fd < 0 ? -errno : fd;
 }
@@ -191,12 +187,6 @@ int64_t marrow_store_file_size(int32_t fd) {
 int64_t marrow_store_file_truncate(int32_t fd, uint64_t size) { return ftruncate(fd, (off_t)size) ? -errno : 0; }
 
 int64_t marrow_store_file_sync(int32_t fd) { return fdatasync(fd) ? -errno : 0; }
-
-// Starts to write a range to the disk, so that a later sync has little left to wait for. That sync
-// reports a failed write.
-void marrow_store_file_writeback(int32_t fd, uint64_t offset, uint64_t len) {
-    (void)sync_file_range(fd, (off64_t)offset, (off64_t)len, SYNC_FILE_RANGE_WRITE);
-}
 
 // Makes the names of new files durable.
 int64_t marrow_store_dir_sync(int32_t dir) { return fsync(dir) ? -errno : 0; }
@@ -355,4 +345,202 @@ void marrow_store_worker_stop(struct marrow_store_worker *w) {
     (void)pthread_mutex_destroy(&w->lock);
     rocksdb_writeoptions_destroy(w->write);
     free(w);
+}
+
+// The thread of one store that writes the files of its restart checkpoints, so that neither the
+// loop nor a commit waits for their writes and syncs. The loop copies the bytes of a write, in
+// order, into the buffers; the thread writes them, keeps at most two of them on their way to the
+// disk, and syncs the file at the end. One write at a time: an opening drops what waits of the one
+// before.
+#define WRITER_BUFFERS 2
+#define WRITER_BYTES (2u << 20)
+// The file gets blocks ahead of its data in steps of this. A journal commit, which a commit of
+// blocks waits for, then does not wait for the data of the checkpoint (ext4, data=ordered).
+#define PREALLOCATE ((uint64_t)64 << 20)
+
+struct marrow_store_writer {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    // The thread waits on `turn`, marrow_store_writer_wait on `idle`.
+    pthread_cond_t turn, idle;
+    int32_t dir;
+    // The buffers that wait, `count` of them from `first` on.
+    struct {
+        uint64_t offset;
+        size_t len;
+        uint8_t *data;
+    } buffers[WRITER_BUFFERS];
+    unsigned first, count;
+    // Each opening takes the next number: a failure counts only for its own write.
+    uint64_t write, length;
+    uint32_t slot;
+    // `writing` while the thread writes the first buffer, `busy` while it has work.
+    int opening, finishing, writing, busy, quit;
+    int64_t failed;
+};
+
+// Writes one buffer into blocks that the file has ahead of its data and starts its writeback.
+// Then it waits for the writeback of the one before.
+static int64_t writer_piece(int fd, const uint8_t *data, uint64_t offset, size_t len, uint64_t *allocated,
+                            uint64_t *before, size_t *before_len) {
+    while (offset + len > *allocated) {
+        // A file system that cannot writes as well, only with slower commits meanwhile.
+        (void)fallocate(fd, FALLOC_FL_KEEP_SIZE, (off_t)*allocated, (off_t)PREALLOCATE);
+        *allocated += PREALLOCATE;
+    }
+    int64_t failed = marrow_store_file_write(fd, offset, data, len);
+    if (failed != 0) return failed;
+    if (sync_file_range(fd, (off64_t)offset, (off64_t)len, SYNC_FILE_RANGE_WRITE)) return -errno;
+    if (*before_len != 0 &&
+        sync_file_range(fd, (off64_t)*before, (off64_t)*before_len,
+                        SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER))
+        return -errno;
+    *before = offset;
+    *before_len = len;
+    return 0;
+}
+
+static void *writer_run(void *arg) {
+    struct marrow_store_writer *w = arg;
+    int fd = -1;
+    uint64_t allocated = 0, before = 0;
+    size_t before_len = 0;
+    (void)pthread_mutex_lock(&w->lock);
+    while (!w->quit) {
+        if (!w->opening && w->count == 0 && !w->finishing) {
+            w->busy = 0;
+            (void)pthread_cond_broadcast(&w->idle);
+            (void)pthread_cond_wait(&w->turn, &w->lock);
+            continue;
+        }
+        w->busy = 1;
+        uint64_t write = w->write;
+        int64_t failed = w->failed;
+        if (w->opening) {
+            w->opening = 0;
+            uint32_t slot = w->slot;
+            (void)pthread_mutex_unlock(&w->lock);
+            if (fd >= 0) (void)close(fd);
+            int64_t opened = marrow_store_file_open(w->dir, 2, slot, 2);
+            fd = opened < 0 ? -1 : (int)opened;
+            failed = opened < 0 ? opened : 0;
+            allocated = 0;
+            before_len = 0;
+            (void)pthread_mutex_lock(&w->lock);
+        } else if (w->count != 0) {
+            unsigned i = w->first;
+            w->writing = 1;
+            (void)pthread_mutex_unlock(&w->lock);
+            if (failed == 0)
+                failed = writer_piece(fd, w->buffers[i].data, w->buffers[i].offset, w->buffers[i].len, &allocated,
+                                      &before, &before_len);
+            (void)pthread_mutex_lock(&w->lock);
+            w->writing = 0;
+            w->first = (i + 1) % WRITER_BUFFERS;
+            w->count--;
+        } else {
+            w->finishing = 0;
+            uint64_t length = w->length;
+            (void)pthread_mutex_unlock(&w->lock);
+            // The file is cut to its length and made durable with its name.
+            if (failed == 0 && (ftruncate(fd, (off_t)length) || fdatasync(fd) || fsync(w->dir))) failed = -errno;
+            if (fd >= 0) (void)close(fd);
+            fd = -1;
+            (void)pthread_mutex_lock(&w->lock);
+        }
+        if (write == w->write) w->failed = failed;
+    }
+    (void)pthread_mutex_unlock(&w->lock);
+    if (fd >= 0) (void)close(fd);
+    return NULL;
+}
+
+static void writer_free(struct marrow_store_writer *w) {
+    for (unsigned i = 0; i < WRITER_BUFFERS; i++) free(w->buffers[i].data);
+    (void)pthread_cond_destroy(&w->turn);
+    (void)pthread_cond_destroy(&w->idle);
+    (void)pthread_mutex_destroy(&w->lock);
+    free(w);
+}
+
+// NULL when the thread or its buffers do not start. It opens its files in the folder `dir`.
+struct marrow_store_writer *marrow_store_writer_start(int32_t dir) {
+    struct marrow_store_writer *w = calloc(1, sizeof *w);
+    if (w == NULL) return NULL;
+    w->dir = dir;
+    (void)pthread_mutex_init(&w->lock, NULL);
+    (void)pthread_cond_init(&w->turn, NULL);
+    (void)pthread_cond_init(&w->idle, NULL);
+    int ready = 1;
+    for (unsigned i = 0; i < WRITER_BUFFERS; i++) ready &= (w->buffers[i].data = malloc(WRITER_BYTES)) != NULL;
+    if (!ready || pthread_create(&w->thread, NULL, writer_run, w) != 0) {
+        writer_free(w);
+        return NULL;
+    }
+    return w;
+}
+
+// Starts a write of the file of checkpoint slot `slot`, which the thread empties first.
+void marrow_store_writer_open(struct marrow_store_writer *w, uint32_t slot) {
+    (void)pthread_mutex_lock(&w->lock);
+    w->write++;
+    w->opening = 1;
+    w->finishing = 0;
+    w->slot = slot;
+    w->failed = 0;
+    w->count = (unsigned)w->writing;
+    (void)pthread_cond_signal(&w->turn);
+    (void)pthread_mutex_unlock(&w->lock);
+}
+
+// Copies the next `len` bytes of the write, at `offset` of its file; 0 while all buffers wait.
+uint8_t marrow_store_writer_put(struct marrow_store_writer *w, uint64_t offset, const uint8_t *data, size_t len) {
+    (void)pthread_mutex_lock(&w->lock);
+    uint8_t room = w->count < WRITER_BUFFERS && len <= WRITER_BYTES;
+    if (room) {
+        unsigned i = (w->first + w->count) % WRITER_BUFFERS;
+        memcpy(w->buffers[i].data, data, len);
+        w->buffers[i].offset = offset;
+        w->buffers[i].len = len;
+        w->count++;
+        (void)pthread_cond_signal(&w->turn);
+    }
+    (void)pthread_mutex_unlock(&w->lock);
+    return room;
+}
+
+// After the last bytes: the file is cut to `length`, synced and closed.
+void marrow_store_writer_finish(struct marrow_store_writer *w, uint64_t length) {
+    (void)pthread_mutex_lock(&w->lock);
+    w->finishing = 1;
+    w->length = length;
+    (void)pthread_cond_signal(&w->turn);
+    (void)pthread_mutex_unlock(&w->lock);
+}
+
+// The failure of this write as a negated errno; otherwise 1 while the thread has work of it, 0 after.
+int64_t marrow_store_writer_state(struct marrow_store_writer *w) {
+    (void)pthread_mutex_lock(&w->lock);
+    int64_t state = w->failed != 0 ? w->failed : (w->busy || w->opening || w->count != 0 || w->finishing);
+    (void)pthread_mutex_unlock(&w->lock);
+    return state;
+}
+
+// Waits until the thread has done all of its work: 0, or the failure of this write.
+int64_t marrow_store_writer_wait(struct marrow_store_writer *w) {
+    (void)pthread_mutex_lock(&w->lock);
+    while (w->busy || w->opening || w->count != 0 || w->finishing) (void)pthread_cond_wait(&w->idle, &w->lock);
+    int64_t failed = w->failed;
+    (void)pthread_mutex_unlock(&w->lock);
+    return failed;
+}
+
+// Ends the thread after the buffer that it writes; what waits is dropped.
+void marrow_store_writer_stop(struct marrow_store_writer *w) {
+    (void)pthread_mutex_lock(&w->lock);
+    w->quit = 1;
+    (void)pthread_cond_signal(&w->turn);
+    (void)pthread_mutex_unlock(&w->lock);
+    (void)pthread_join(w->thread, NULL);
+    writer_free(w);
 }

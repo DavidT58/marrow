@@ -1050,7 +1050,7 @@ class Facts:
         document = self.state.document
         stake = document["distribution"]["total"]
         described = [self.bf_block(self.position[block.hash]) for block in blocks]
-        if None in described or stake != document["snapshots"]["set"]["stake"]:
+        if None in described or (number and stake != document["snapshots"]["set"]["stake"]):
             return None
         return {"epoch": number, "start_time": self.chain.time(first),
                 "end_time": self.chain.time(self.chain.first_slot(number + 1)),
@@ -1058,7 +1058,8 @@ class Facts:
                 "block_count": len(blocks), "tx_count": sum(len(b.txs) for b in blocks),
                 "output": str(sum(int(b["output"] or 0) for b in described)),
                 "fees": str(sum(int(b["fees"] or 0) for b in described)),
-                "active_stake": str(stake)}
+                # No previous epoch exists to populate db-sync's epoch_stake at genesis.
+                "active_stake": str(stake) if number else None}
 
     def labelled_txs(self):
         """The newest transactions with the chosen label, at most five."""

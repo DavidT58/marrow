@@ -89,6 +89,7 @@ import epoch as state_epoch  # noqa: E402  tools/state/epoch.py
 MOUNT_MARK = "MARROW_API_POOLS_RUN"  # inside the namespaces: the folder for the run's tmpfs
 MAGIC, EPOCH_SLOTS, ADA = vote_cycle.MAGIC, vote_cycle.EPOCH_SLOTS, clients_flow.ADA
 POOL, GENESIS = "pool4", ("pool1", "pool2", "pool3")
+GENESIS_STAKING = b"Shelley Genesis Staking Tx Hash ".hex()
 DEPOSIT = 500 * ADA  # of a pool; the CLI's genesis takes none
 RETIRES = 5  # the epoch from which the retirement announced in epoch 3 counts
 RETIRES_AGAIN = 7  # --cancel-retirement: that of the retirement announced in epoch 6
@@ -661,7 +662,8 @@ class Pools(api_epoch.ApiEpoch):
         def detail(name):
             pool, params = self.hash(name), parameters(name)
             held = [key for key, to in delegations.items() if to == pool]
-            staked = snapshot["pools"].get(pool, {}).get("stake", 0)
+            # db-sync writes active stake during the preceding epoch, not at genesis.
+            staked = snapshot["pools"].get(pool, {}).get("stake", 0) if epoch else 0
             epochs = minted.get(pool, [])
             return {
                 "pool_id": self.pool_id(name), "hex": pool, "vrf_key": params["vrf"],
@@ -730,10 +732,12 @@ class Pools(api_epoch.ApiEpoch):
             rows = [(row["address"], row["live_stake"]) for row in body]
             return sorted(rows), [row for row in rows if row[0] in run]
 
+        initial = sorted(GENESIS, key=self.hash)
         for name in ("pool1", "pool2"):
-            route(f"/pools/{self.pool_id(name)}", detail(name), lambda body: {
-                key: value for key, value in read_detail(body).items()
-                if key not in ("registration", "retirement", "calidus_key")})
+            route(f"/pools/{self.pool_id(name)}", detail(name) | {
+                "registration": [GENESIS_STAKING], "retirement": [], "calidus_key": None}, read_detail)
+            route(f"/pools/{self.pool_id(name)}/updates", [
+                {"tx_hash": GENESIS_STAKING, "cert_index": initial.index(name), "action": "registered"}])
             route(f"/pools/{self.pool_id(name)}/delegators?count=100",
                   delegators(self.hash(name)), read_delegators)
 

@@ -61,6 +61,7 @@ BLOCK_FIELDS = ('time', 'height', 'hash', 'slot', 'epoch', 'epoch_slot', 'slot_l
                 'output', 'fees', 'block_vrf', 'op_cert', 'op_cert_counter', 'previous_block', 'next_block',
                 'confirmations')
 UNKNOWN = blake256(b'marrow builtin_api: no such block or transaction').hex()
+INITIAL_STAKING = b'Shelley Genesis Staking Tx Hash '.hex()
 # What a malformed or missing response raises in a check.
 FAILURES = (AssertionError, AttributeError, KeyError, TypeError, ValueError, IndexError, OSError,
             http.client.HTTPException, ogmios.ClientError, subprocess.SubprocessError)
@@ -544,6 +545,20 @@ def tip_json(block):
     return {'slot': block.slot, 'id': block.hash, 'height': block.number}
 
 
+def initial_history(genesis, start):
+    """The first rows of the pool and stake routes, in db-sync certificate order."""
+    staking = genesis.get('staking') or {}
+    place = {'tx_hash': INITIAL_STAKING, 'tx_slot': 0, 'block_height': 0, 'block_time': start}
+    for index, key in enumerate(sorted(staking.get('pools', {}))):
+        path = '/pools/' + bech32('pool', bytes.fromhex(key))
+        yield path + '/updates', {'tx_hash': INITIAL_STAKING, 'cert_index': index, 'action': 'registered'}
+    for key, pool in sorted(staking.get('stake', {}).items()):
+        path = '/accounts/' + bech32('stake_test', b'\xe0' + bytes.fromhex(key))
+        yield path + '/registrations', {**place, 'action': 'registered', 'deposit': None}
+        yield path + '/delegations', {**place, 'active_epoch': 2, 'amount': '0',
+                                     'pool_id': bech32('pool', bytes.fromhex(pool))}
+
+
 class Run:
     def __init__(self, chain, stock, genesis, chosen, k):
         self.chain, self.stock, self.genesis, self.chosen, self.k = chain, stock, genesis, chosen, k
@@ -904,6 +919,71 @@ class Run:
         for tx in self.chosen['txs']:
             self.check_tx(tx)
 
+    def blockfrost_genesis(self, byron_hash):
+        """db-sync places these rows in artificial blocks, not in a block body."""
+        shelley_hash = b'Shelley Genesis Block Hash '.ljust(32, b'\0').hex()
+        initial = {bytes.fromhex(a) for a in self.genesis.get('initialFunds', {})}
+        staking = self.genesis.get('staking') or {}
+        pools, stake = staking.get('pools', {}), staking.get('stake', {})
+
+        def content(tx_id, block, coin, distribution):
+            path = f'/txs/{tx_id}'
+            expected = {
+                'hash': tx_id, 'block': block, 'block_height': 0, 'block_time': self.stock.time(0),
+                'slot': 0, 'index': 0, 'output_amount': amount(coin, ()), 'fees': '0', 'deposit': '0',
+                'size': 0, 'invalid_before': None, 'invalid_hereafter': None,
+                'utxo_count': int(distribution), 'withdrawal_count': 0, 'mir_cert_count': 0,
+                'delegation_count': 0 if distribution else len(stake),
+                'stake_cert_count': 0 if distribution else len(stake),
+                'pool_update_count': 0 if distribution else len(pools), 'pool_retire_count': 0,
+                'asset_mint_or_burn_count': 0, 'redeemer_count': 0, 'valid_contract': True,
+                'treasury_donation': '0'}
+            expect(path, blockfrost(path), expected)
+            expect(path + '/metadata', blockfrost(path + '/metadata'), [])
+            blockfrost(path + '/cbor', 404)
+            return path
+
+        checked = 0
+        for ref, (output, place) in self.chain.outputs.items():
+            if place is not None:  # Chain inserts the genesis rows first
+                break
+            block = shelley_hash if output.address in initial else byron_hash
+            path = content(ref[0], block, output.coin, True)
+            spent = self.chain.spent.get(ref)
+            row = self.utxo_fields(output)
+            row.update(output_index=0, collateral=False, consumed_by_tx=spent[1] if spent else None)
+            expect(path + '/utxos', blockfrost(path + '/utxos'), {'hash': ref[0], 'inputs': [], 'outputs': [row]})
+            if not spent and output.coin:
+                held = blockfrost(f'/addresses/{row["address"]}/utxos')
+                expect(path + ': holding block', [r['block'] for r in held if r['tx_hash'] == ref[0]], [block])
+            checked += 1
+
+        tx_id = INITIAL_STAKING
+        if pools or stake:
+            path = content(tx_id, shelley_hash, 0, False)
+            expect(path + '/utxos', blockfrost(path + '/utxos'), {'hash': tx_id, 'inputs': [], 'outputs': []})
+            updates = blockfrost(path + '/pool_updates')
+            expect(path + ': initial pools', sorted(r['pool_id'] for r in updates),
+                   sorted(bech32('pool', bytes.fromhex(key)) for key in pools))
+            expect(path + ': pool indexes', [r['cert_index'] for r in updates], list(range(len(pools))))
+            registrations = blockfrost(path + '/stakes')
+            delegated = blockfrost(path + '/delegations')
+            expect(path + ': stake indexes', [r['cert_index'] for r in registrations], list(range(0, 2 * len(stake), 2)))
+            expect(path + ': delegation indexes', [r['cert_index'] for r in delegated], list(range(1, 2 * len(stake), 2)))
+            expect(path + ': registered addresses', [r['address'] for r in registrations],
+                   [r['address'] for r in delegated])
+            expected = {bech32('stake_test', b'\xe0' + bytes.fromhex(key)): bech32('pool', bytes.fromhex(pool))
+                        for key, pool in stake.items()}
+            expect(path + ': initial delegations', {r['address']: r['pool_id'] for r in delegated}, expected)
+            for route, event in initial_history(self.genesis, self.stock.time(0)):
+                expect(route, blockfrost(route + '?count=1'), [event])
+                if route.endswith('/updates'):
+                    pool = route.removesuffix('/updates')
+                    expect(pool, blockfrost(pool)['registration'][0], tx_id)
+        else:
+            blockfrost(f'/txs/{tx_id}', 404)
+        return f'{checked} initial outputs, {len(stake)} delegations, {len(pools)} pools'
+
     def blockfrost_addresses(self):
         unspent = self.chain.unspent(len(self.chain.blocks) - 1)
         for address in self.watched:
@@ -1173,6 +1253,7 @@ def exercise(args, work):
         check('Blockfrost index', lambda: wait_for_index(process, tip, args.index_timeout))
         for label, body in (('Blockfrost blocks', run.blockfrost_blocks),
                             ('Blockfrost transactions', run.blockfrost_txs),
+                            ('Blockfrost genesis', lambda: run.blockfrost_genesis(files['byron']['hash'])),
                             ('Blockfrost address UTxO', run.blockfrost_addresses),
                             ('Blockfrost errors', run.blockfrost_errors),
                             ('Ogmios waits and disconnect', run.ogmios_waits)):

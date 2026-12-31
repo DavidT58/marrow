@@ -91,7 +91,7 @@ NOT_COVERED = [
     "a rollback across a payment or a withdrawal (api_switch.py covers switches)",
     "a restart of Marrow during the run",
     "script stake credentials, MIR certificates, pool deposit refunds (api_pools.py)",
-    "delegation routes of accounts and transactions (api_pools.py)",
+    "delegations made after genesis (api_pools.py)",
     "history rows of epoch 0 (the genesis stake): none are expected, as db-sync takes the stake "
     "of an epoch from the mark snapshot of the boundary before (not checked against db-sync)"]
 
@@ -130,6 +130,8 @@ class Withdrawals(api_pools.Pools):
         pool1 = vote_cycle.key_hash(self.run / "testnet/pools-keys/pool1/cold.vkey")
         self.edit_genesis("shelley", lambda genesis: genesis["extraConfig"]["stakePools"]["data"]
                           [pool1].update(cost=COST, margin=MARGIN))
+        genesis = json.loads(self.genesis["shelley"][0].read_bytes())
+        self.initial_stakes = genesis["extraConfig"]["stakeCredentials"]["data"]
 
     def make_keys(self):
         testnet = self.run / "testnet"
@@ -438,6 +440,14 @@ class Withdrawals(api_pools.Pools):
                                      or api_epoch.identifier("drep", drep.removeprefix("key:")))})
             route(f"/accounts/{stake}/withdrawals?count=100", withdrawals)
             route(f"/accounts/{stake}/withdrawals?order=desc&count=100", withdrawals[::-1])
+            if key in self.initial_stakes:
+                # The initial registration has no deposit or last-action epoch.
+                initial = {"tx_hash": api_pools.GENESIS_STAKING, "tx_slot": 0, "block_height": 0,
+                           "block_time": self.block_time(0)}
+                registrations.insert(0, {**initial, "action": "registered", "deposit": None})
+                route(f"/accounts/{stake}/delegations?count=1", [{
+                    **initial, "active_epoch": 2, "amount": "0",
+                    "pool_id": chain.bech32("pool", bytes.fromhex(self.initial_stakes[key]))}])
             route(f"/accounts/{stake}/registrations?count=100", registrations)
             if paid:
                 rows = [{"epoch": earned, "amount": str(coin),

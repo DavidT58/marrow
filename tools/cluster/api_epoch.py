@@ -941,8 +941,11 @@ class ApiEpoch(vote_cycle.Lifecycle):
                 for b in ballots if b["role"] == "spo" and b["voter"] == pool])
             held = [live[key] for key, to in view["delegations"].items() if to == pool]
             minted = [b for b in view["blocks"] if issuer(b) == pool]
+            # The ledger can seed `set` at genesis. db-sync only writes epoch_stake
+            # in the previous epoch, so epoch 0 has no indexed members.
+            active_stake = view["active_pools"].get(pool, 0) if epoch else 0
             route(f"/pools/{name}", (
-                str(sum(held)), len(held), str(view["active_pools"].get(pool, 0)), len(minted),
+                str(sum(held)), len(held), str(active_stake), len(minted),
                 sum(b["slot"] // EPOCH_SLOTS == epoch for b in minted)),
                 lambda body: tuple(body[key] for key in POOL_FIELDS))
 
@@ -951,7 +954,7 @@ class ApiEpoch(vote_cycle.Lifecycle):
             if number not in self.records or not made:  # a point overran its epoch
                 continue
             txs = [tx for block in made for tx in block.get("transactions", [])]
-            active = self.records[number]["active"]
+            active = self.records[number]["active"] if number else None
             record = {
                 "epoch": number, "start_time": self.block_time(number * EPOCH_SLOTS),
                 "end_time": self.block_time((number + 1) * EPOCH_SLOTS),

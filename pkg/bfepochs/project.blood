@@ -55,6 +55,7 @@ priv fn open_epoch(
     history: store.Store, block: bfrows.Block, state: ledger.State, previous: u64, mut batch: bfrows.Batch,
 ) -> Epoch needs { store.Native } fails { apitypes.Error } {
     reap(history, previous, block.epoch, mut batch)?
+    let (stake, stakers) = active_stake(block.epoch, state, mut batch)?
     Epoch {
         first_height: block.height,
         last_height: block.height,
@@ -65,7 +66,7 @@ priv fn open_epoch(
         transactions: 0,
         output: Sum { high: 0, low: 0 },
         fees: 0,
-        stake: active_stake(block.epoch, state, mut batch)?,
+        stake, stakers,
         n_opt: state.protocol.current.n_opt.to_u64(),
         circulation: state.max_supply.saturating_sub(state.account.pots().reserves),
         rewarded: false,
@@ -208,7 +209,7 @@ priv fn undelegate(history: store.Store, credential: address.Credential, mut bat
     batch.remove(move key)
 }
 
-// The pools and delegations that the chain starts with, which no certificate records.
+// db-sync numbers the initial pool registrations in ascending pool id order.
 priv fn genesis(history: store.Store, state: ledger.State, mut batch: bfrows.Batch)
     needs { store.Native } fails { apitypes.Error } {
     let ids = state.stake.pool_ids()
@@ -222,6 +223,7 @@ priv fn genesis(history: store.Store, state: ledger.State, mut batch: bfrows.Bat
         let record = Pool { blocks: 0, first: at, retirement: .None, kind: blocks.CONWAY, certificate: move bytes }
         batch.put(pool_key(id), pool_value(record))
         batch.put(registered_key(at), id.to_vec())
+        batch.put(cert_key(id, at), cert_value(CERT_REGISTRATION, 2, bfrows.GENESIS_STAKING_ID))
         order += 1
     }
     let place: u64 = 0
@@ -314,42 +316,95 @@ priv fn reap(history: store.Store, previous: u64, epoch: u64, mut batch: bfrows.
     }
 }
 
-// The active stake of `epoch` is the ledger's `set` snapshot: the rows of its accounts and of its
-// pools. `.None` before the first snapshot and in Byron.
-priv fn active_stake(epoch: u64, state: ledger.State, mut batch: bfrows.Batch) -> Option<u64>
+// The active stake of this epoch is the `set` snapshot. It was `mark` when
+// db-sync wrote the rows in the previous epoch.
+priv fn active_stake(epoch: u64, state: ledger.State, mut batch: bfrows.Batch) -> (Option<u64>, u64)
     fails { apitypes.Error } {
-    if state.account.epoch() != epoch { return .None }
-    let snapshots = state.account.snapshots()
-    if snapshots.set.stakers.is_empty() { return .None }
-    let count = snapshots.set.pools.len()
-    let members: Vec<Vec<u8>> = Vec.with_capacity(count)
-    let stakes: Vec<u64> = Vec.with_capacity(count)
+    // Node 11 can seed `set` at genesis, but no earlier epoch wrote its rows.
+    if epoch == 0 || state.account.epoch() != epoch { return (.None, 0) }
+    let held = state.account.snapshots().set
+    let width = if state.node.max_major >= 11 { slice_size(held.stakers.len(), state.security_param()) } else { 0 }
+    index_stakes(epoch, held, width, mut batch)?
+}
+
+// StakeDist.hs (db-sync 13.9): max 2000 (1 + 5 * n `div` (10 * k)).
+priv fn slice_size(n: u64, k: u64) -> u64 { std.num.max(2000, 1 + n / k / 2) }
+
+@derive(Copy)
+priv struct StakeOrder {
+    width: u64
+    paid: u64 = 0
+    idle: u64 = 0
+}
+
+priv fn StakeOrder.next(mut s: StakeOrder, held: staking.Snapshot) -> view staking.Staker from { held } {
+    // The 13.5 and 13.6 releases insert the full delegation map in ledger
+    // order, including credentials with zero stake.
+    if s.width == 0 && s.idle < held.idle.len() && (s.paid == held.stakers.len()
+        || std.Ord.cmp(held.idle[s.idle].credential, held.stakers[s.paid].credential) is .Less)
+    {
+        s.idle += 1
+        return held.idle[s.idle - 1]
+    }
+    let at = s.paid
+    s.paid += 1
+    if s.width == 0 { return held.stakers[at] }
+    // Since db-sync 13.7.0.3 the fold prepends each active row. Only the
+    // current slice reverses, including the last, possibly short slice.
+    let first = at / s.width * s.width
+    let end = std.num.min(first + s.width, held.stakers.len())
+    held.stakers[first + (end - 1 - at)]
+}
+
+priv struct StakeRows {
+    pool: Option<[u8; 28]> = .None
+    count: u64 = 0
+    total: u64 = 0
+    data: Vec<u8> = []
+}
+
+priv fn StakeRows.flush(mut rows: StakeRows, epoch: u64, mut batch: bfrows.Batch) {
+    if rows.data.is_empty() { return }
+    let key = stake_key(epoch, rows.pool, (rows.count - 1) / STAKE_PAGE)
+    batch.put(move key, std.mem.replace(mut rows.data, []))
+}
+
+priv fn StakeRows.push(mut rows: StakeRows, epoch: u64, staker: staking.Staker, mut batch: bfrows.Batch)
+    fails { apitypes.Error } {
+    rows.total = add(rows.total, staker.stake)?
+    rows.data.push_bytes(credential_bytes(staker.credential))
+    rows.data.push_u64_be(staker.stake)
+    if rows.pool.is_none() { rows.data.push_bytes(staker.pool) }
+    rows.count += 1
+    if rows.count % STAKE_PAGE == 0 { rows.flush(epoch, mut batch) }
+}
+
+priv fn index_stakes(epoch: u64, held: staking.Snapshot, width: u64, mut batch: bfrows.Batch)
+    -> (Option<u64>, u64) fails { apitypes.Error } {
+    let count = held.stakers.len() + if width == 0 { held.idle.len() } else { 0 }
+    if count == 0 { return (.None, 0) }
+    let members: Vec<StakeRows> = Vec.with_capacity(held.pools.len())
+    for pool in held.pools { members.push(StakeRows { pool: .Some(pool.id) }) }
+    let all = StakeRows {}
+    let order = StakeOrder { width }
     for _ in 0..count {
-        members.push([])
-        stakes.push(0)
+        let staker = order.next(held)
+        all.push(epoch, staker, mut batch)?
+        if pool_position(held.pools.view_of(), staker.pool) is .Some(i) {
+            members[i].push(epoch, staker, mut batch)?
+        }
     }
-    let total: u64 = 0
-    for staker in snapshots.set.stakers {
-        total = add(total, staker.stake)?
-        let row = staker.pool.to_vec()
-        row.push_bytes(bfrows.number(staker.stake).view_of())
-        batch.put(stake_key(epoch, staker.credential), move row)
-        let .Some(i) = pool_position(snapshots.set.pools.view_of(), staker.pool) else { continue }
-        stakes[i] = add(stakes[i], staker.stake)?
-        members[i].push_bytes(credential_bytes(staker.credential))
-        members[i].push_bytes(bfrows.number(staker.stake).view_of())
-    }
-    for i in 0..count {
-        if members[i].is_empty() { continue }
-        let id = snapshots.set.pools[i].id
+    all.flush(epoch, mut batch)
+    for i in 0..members.len() {
+        if members[i].count == 0 { continue }
+        members[i].flush(epoch, mut batch)
         let record = PoolEpoch {
-            stake: stakes[i], delegators: members[i].len() / MEMBER_BYTES, rewards: 0, cost: 0,
+            stake: members[i].total, delegators: members[i].count, rewards: 0, cost: 0,
             margin: certificates.Ratio { numerator: 0, denominator: 1 },
         }
-        batch.put(history_key(id, epoch), pool_epoch_value(record))
-        batch.put(pool_stake_key(id, epoch), std.mem.replace(mut members[i], []))
+        batch.put(history_key(held.pools[i].id, epoch), pool_epoch_value(record))
     }
-    .Some(total)
+    (.Some(all.total), all.count)
 }
 
 priv fn pool_position(pools: [staking.PoolSnapshot], id: [u8; 28]) -> Option<u64> {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """An upgrade of the Blockfrost history and the way back, with two `marrow` builds on one data
 directory, in the private reference network. The build under test reads the ledger database of the
-prior build and has a newer history format (format 2 to format 3). Opt-in: the repository holds no
+prior build and has a newer history format. Opt-in: the repository holds no
 prior build. Run it in tools/reference/reference.py:
 
     reference.py --network prime-testnet --source DIR --chunks 65 -- \\
@@ -14,15 +14,17 @@ prior build. Run it in tools/reference/reference.py:
    recorded, with the files of its history.
 2. The build under test, without a peer, builds its own history from the ledger database. While it
    is behind, its history routes answer 503. SIGKILL during that catch-up.
-3. A restart without a peer resumes the catch-up. The replies equal the recorded ones.
-4. The new history is removed and built again from origin: the same replies.
+3. A restart without a peer resumes the catch-up. Compare each reply with the earlier one
+   and the initial certificates of the network.
+4. Remove the new history and build it again from origin. Compare the replies again.
 5. The prior build, without a peer, finds its history current and gives the recorded replies.
 
 Storage is checked by file: in steps 2 to 4 nothing of the prior history changes (inode, mode,
 size, times, content), and in step 5 nothing of the new history. Both builds write the one ledger
 database, so it is checked by answers only: under each build Ogmios equals the stock node.
-Format 3 resolves CIP-68 metadata from published datums. Prime testnet holds no datum before
-chunk 472, so every reply of both builds must agree there; each difference is printed.
+Use a prefix where the only expected differences are the initial certificates. Format 3
+added CIP-68 metadata. Format 4 adds initial transaction records and changes stake pages.
+The Prime testnet prefix above has no CIP-68 datum. Each unexpected difference is printed.
 
 Exit status: 0 passed; 1 a check failed; 2 wrong arguments, not run in reference.py, or a prefix
 without a transaction or too short for a forced stop. reference.py exits with 125 when the
@@ -98,6 +100,23 @@ def same(label, wanted, found):
         print(f'{label}: GET {path}\n    recorded {shown(path, wanted.get(path))}\n'
               f'    now      {shown(path, found.get(path))}', file=sys.stderr)
     api.need(not differ, f'{label}: {len(differ)} of {len(wanted)} replies differ')
+
+
+def upgraded_answers(original, genesis, start):
+    """Format 4 includes the initial registrations that earlier formats omitted."""
+    wanted = original.copy()
+    for path, event in api.initial_history(genesis, start):
+        if path in original:
+            status, rows = original[path]
+            api.expect(path, status, 200)
+            wanted[path] = 200, [event, *rows][:100]
+        if path.endswith('/updates'):
+            pool = path.removesuffix('/updates')
+            if pool in original:
+                status, info = original[pool]
+                api.expect(pool, status, 200)
+                wanted[pool] = 200, dict(info, registration=[api.INITIAL_STAKING, *info['registration']])
+    return wanted
 
 
 def at_tip(tip):
@@ -185,6 +204,7 @@ def exercise(args, info, work):
     print(f'{name}: the build under test, without a peer, builds {new.name}: {len(behind)} history routes 503; '
           f'SIGKILL at block {at[cursor]} of {tip.number}; {old.name} unchanged', flush=True)
 
+    expected = upgraded_answers(original, genesis, stock.time(0)) if old_format < 4 <= new_format else original
     with recovery.served(serve(args.current, no_peer), work, 'resume') as process:
         metrics = recovery.watch(process, lambda m: True, args.timeout)
         recovery.alone(metrics)
@@ -196,10 +216,10 @@ def exercise(args, info, work):
         ready = api.wait_for_index(process, tip, args.index_timeout)
         recovery.equals_stock(run, history, addresses, samples)
         upgraded = recovery.read_history(chain, addresses, samples)
-        same('the resumed history of the build under test', original, upgraded)
+        same('the resumed history of the build under test', expected, upgraded)
     untouched('after the resumed catch-up', old, kept)
     print(f'{name}: restarted without a peer, resumed at block {at[resumed]}; {ready}; {len(upgraded)} replies '
-          f'equal those of the prior build; Ogmios equals the stock node; {old.name} unchanged', flush=True)
+          f'match the prior history and genesis; Ogmios equals the stock node; {old.name} unchanged', flush=True)
 
     shutil.rmtree(new)  # the history of the build under test only
     with recovery.served(serve(args.current, no_peer), work, 'rebuild') as process:
@@ -207,7 +227,7 @@ def exercise(args, info, work):
         recovery.alone(metrics)
         api.need(metrics['blockfrost_current'] == 0, 'the removed history was current at the start')
         ready = api.wait_for_index(process, tip, args.index_timeout)
-        same('a clean rebuild by the build under test', original, replies(original))
+        same('a clean rebuild by the build under test', expected, replies(expected))
         recovery.ogmios(run)
     untouched('after the clean rebuild', old, kept)
     built = inventory(new)

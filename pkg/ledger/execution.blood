@@ -12,14 +12,14 @@ priv const INLINE_BYTES: u64 = 16_384
 // validated once, as before. A slower batch costs the loop this much, then runs on a worker.
 priv const QUICK_MS: u32 = 10
 
-/// The scripts of a pending transaction on a worker thread of the plutus library. With
-/// `allowed`, [[State.stage_deferred]] gives large scripts to a job of the pending queue: it takes
-/// the verdicts of one that has them at once, else it changes nothing and keeps the job here.
+/// The scripts of a transaction on worker threads of the plutus library.
 pub struct Deferral {
+    /// For the transactions of a block, once [[State.run_scripts_ahead]] was called.
+    pub ahead: Option<ScriptsAhead> = .None
+    /// For a pending transaction: [[State.stage_deferred]] gives large scripts to a job of the
+    /// pending queue. It takes the verdicts of one that has them at once, else it changes nothing
+    /// and keeps the job here.
     pub allowed: bool = false
-    /// For a transaction of a block: take the verdicts of an earlier job on the same bytes, as when
-    /// it was pending here, else run its scripts in the call.
-    pub recall: bool = false
     /// Scripts that declare at most this many steps together run in the call.
     pub quick_steps: u64 = INLINE_STEPS
     /// How long their job first runs them in the call.
@@ -28,6 +28,76 @@ pub struct Deferral {
     pub job: Option<plutus.Job> = .None
     /// How long the scripts ran in an earlier job whose verdicts this call took.
     pub micros: u64 = 0
+}
+
+// So many transactions of blocks may wait for their verdicts. Then the ledger waits for the oldest.
+priv const PROMISES: u64 = 1_024
+
+/// The transactions of blocks whose scripts run on workers while the ledger goes on with the
+/// verdicts that the blocks state.
+pub struct ScriptsAhead {
+    priv waiting: std.VecDeque<Promise> = std.VecDeque.new()
+    // The first verdict that differs from its block.
+    priv broken: Option<str> = .None
+}
+
+@derive(Copy)
+priv struct Promise {
+    job: plutus.Job
+    id: [u8; 32]
+    // What the block states: every script succeeds, or one fails.
+    valid: bool
+}
+
+/// From here, the Plutus scripts of the blocks that the ledger applies run on worker threads. The
+/// ledger goes on with the verdict that each block states, and a wrong one can show as any refusal
+/// later on. So trust no result, a refusal included, before [[State.settle_scripts]].
+pub fn State.run_scripts_ahead(mut s: State) {
+    if s.ahead.is_none() { s.ahead = .Some(ScriptsAhead {}) }
+}
+
+/// Waits for the scripts and ends [[State.run_scripts_ahead]]. `.None` when each verdict is the one
+/// that its block states, else the first difference: undo the blocks since then. To apply them
+/// again without workers gives the exact refusal.
+pub fn State.settle_scripts(mut s: State) -> Option<str> needs { plutus.Native } {
+    let .Some(ahead) = s.ahead.take() else { return .None }
+    while ahead.take_oldest() {}
+    ahead.broken
+}
+
+priv fn ScriptsAhead.add(mut a: ScriptsAhead, promise: Promise) needs { plutus.Native } {
+    a.waiting.push_back(promise)
+    if a.waiting.len() > PROMISES { let _ = a.take_oldest() }
+}
+
+// Waits for the oldest verdict. False when none is left.
+priv fn ScriptsAhead.take_oldest(mut a: ScriptsAhead) -> bool needs { plutus.Native } {
+    let .Some(promise) = a.waiting.pop_front() else { return false }
+    let found = promise.difference()
+    if a.broken.is_none() { a.broken = found }
+    true
+}
+
+// Waits for the scripts and says how their verdict differs from the block.
+priv fn Promise.difference(p: Promise) -> Option<str> needs { plutus.Native } {
+    let state = p.job.poll(true)
+    p.job.end()
+    let failed = false
+    let what = "no verdict"
+    if state is .Done(outcomes) {
+        what = ""
+        for outcome in outcomes {
+            match outcome.status {
+                .Valid => {},
+                .BudgetExhausted | .ScriptFailure => failed = true,
+                fault => what = "$fault",
+            }
+        }
+        if what.is_empty() && failed != p.valid { return .None }
+    }
+    let stated = if p.valid { "valid" } else { "invalid" }
+    let found = if !what.is_empty() { what } else if failed { "a script fails" } else { "every script succeeds" }
+    .Some("phase 2 of transaction ${std.enc.hex_32(p.id)}: $found, but the block states that it is $stated")
 }
 
 priv fn declared(run: purposes.Run) -> plutus.ExUnits {
@@ -192,12 +262,9 @@ priv fn quick(runs: [purposes.Run], quick_steps: u64) -> bool {
     steps <= quick_steps && bytes <= INLINE_BYTES
 }
 
-// The verdicts of a job on the scripts that [[evaluate_run]] gives to the evaluator, aligned
-// with `runs`: `.None` while it runs, and `deferral` holds it. An empty list lets all of them run
-// in the call, as when too many jobs wait.
-priv fn worker_verdicts(runs: [purposes.Run], args: [Vec<Vec<u8>>], kind: u8, release: plutus.Release,
-    version: u32, models: integrity.CostModels, mut deferral: Deferral) -> Option<Vec<Option<plutus.Outcome>>>
-    needs { plutus.Native } fails { Error } {
+// The scripts that [[evaluate_run]] gives to the evaluator, for a job, with their places in `runs`.
+priv fn script_batch(runs: [purposes.Run], args: [Vec<Vec<u8>>], kind: u8, release: plutus.Release, version: u32,
+    models: integrity.CostModels) -> (plutus.Batch, Vec<u64>) needs { plutus.Native } fails { Error } {
     let batch = plutus.Batch.new()
     let batched: Vec<u64> = []
     for i in 0..runs.len() {
@@ -213,10 +280,19 @@ priv fn worker_verdicts(runs: [purposes.Run], args: [Vec<Vec<u8>>], kind: u8, re
         }
         batched.push(i)
     }
+    (batch, batched)
+}
+
+// The verdicts of a job on the scripts of a pending transaction, aligned with `runs`: `.None` while
+// it runs, and `deferral` holds it. An empty list lets all of them run in the call, as when too
+// many jobs wait.
+priv fn worker_verdicts(runs: [purposes.Run], args: [Vec<Vec<u8>>], kind: u8, release: plutus.Release,
+    version: u32, models: integrity.CostModels, mut deferral: Deferral) -> Option<Vec<Option<plutus.Outcome>>>
+    needs { plutus.Native } fails { Error } {
+    let (batch, batched) = script_batch(runs, args, kind, release, version, models)?
     if batch.len() == 0 { return .Some([]) }
-    let here = if deferral.allowed { deferral.quick_ms } else { EVALUATION_MS.to_u32() }
-    let .Some(job) = plutus.Job.start(batch, std.u64.MAX, .Pending, here) else { return .Some([]) }
-    match job.poll(!deferral.allowed) {
+    let .Some(job) = plutus.Job.start(batch, std.u64.MAX, .Pending, deferral.quick_ms) else { return .Some([]) }
+    match job.poll(false) {
         .Running => {
             deferral.job = .Some(job)
             .None
@@ -260,8 +336,21 @@ priv fn execute(s: State, tx: txseq.Tx, body: transaction.Body, id: [u8; 32], w:
         },
         e => fail e,
     }
+    if deferral.ahead.is_some() && !plan.runs.is_empty() {
+        let (batch, batched) = script_batch(plan.runs.view_of(), arguments.view_of(), body.kind, s.plutus_release,
+            version, models)?
+        // A script that fails before its evaluation has its verdict here. When too many jobs wait, the
+        // ledger is ahead of the workers and runs the scripts itself.
+        if batched.len() == plan.runs.len() && plutus.Job.start(batch, std.u64.MAX, .Block) is .Some(job) {
+            if deferral.ahead.take() is .Some(ahead) {
+                ahead.add(Promise { job, id, valid: tx.phase2_valid })
+                deferral.ahead = .Some(move ahead)
+            }
+            return .Some(tx.phase2_valid)
+        }
+    }
     let computed: Vec<Option<plutus.Outcome>> = []
-    if (deferral.allowed || deferral.recall) && !quick(plan.runs.view_of(), deferral.quick_steps) {
+    if deferral.allowed && !quick(plan.runs.view_of(), deferral.quick_steps) {
         let found = worker_verdicts(plan.runs.view_of(), arguments.view_of(), body.kind, s.plutus_release, version,
             models, mut deferral)?
         let .Some(verdicts) = move found else { return .None }

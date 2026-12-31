@@ -106,10 +106,12 @@ enum {
     MARROW_PLUTUS_JOB_UNKNOWN = 3,
 };
 
-/* The queues of jobs. Each has its own two worker threads. */
+/* The queues of jobs. Each has its own worker threads: two, and up to eight for
+ * the blocks. */
 enum {
     MARROW_PLUTUS_QUEUE_ESTIMATE = 0, /* at most 32 jobs wait */
     MARROW_PLUTUS_QUEUE_PENDING = 1,  /* the scripts of pending transactions */
+    MARROW_PLUTUS_QUEUE_BLOCK = 2,    /* the scripts of the blocks that the ledger applies */
 };
 
 /*
@@ -121,9 +123,9 @@ enum {
  *                 and costs, as marrow_plutus_eval takes them
  * full_budgets    the scripts stop when together they take more than this many
  *                 times the budget of one
- * queue           a MARROW_PLUTUS_QUEUE_* value. A job of the pending queue
- *                 whose batch has the bytes of a recent finished one is done at
- *                 once, with its verdicts.
+ * queue           a MARROW_PLUTUS_QUEUE_* value. A job of the pending or the
+ *                 block queue whose batch has the bytes of a recent finished
+ *                 pending one is done at once, with its verdicts.
  * quick_ms        a job of the pending queue first runs its scripts in this
  *                 call, for at most quick_ms, and is done at once if they end;
  *                 else a worker runs them from the start

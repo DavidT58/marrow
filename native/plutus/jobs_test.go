@@ -62,6 +62,27 @@ func TestPendingJobRunsAQuickBatchInTheCall(t *testing.T) {
 	}
 }
 
+// A block takes the verdicts of its transactions that were pending; the others run.
+func TestBlockJobTakesPendingVerdicts(t *testing.T) {
+	batch := batchOf(t, endlessRun(t, 4_567_890))
+	pending := startJob(batch, 16, pendingQueue, 5_000)
+	defer endJob(pending)
+	block := startJob(batch, 16, blockQueue, 0)
+	defer endJob(block)
+	want, _ := jobResult(pending, 0)
+	if got, ok := jobResult(block, 0); pollJob(block, false) != jobDone || !ok || got != want || want.used.Cpu == 0 {
+		t.Fatalf("verdict %+v, not %+v", got, want)
+	}
+	other := startJob(batchOf(t, endlessRun(t, 4_567_891)), 16, blockQueue, 0)
+	defer endJob(other)
+	if got := pollJob(other, true); got != jobDone {
+		t.Fatalf("state %d of a new batch", got)
+	}
+	if got, ok := jobResult(other, 0); !ok || got.status != statusBudgetExhausted {
+		t.Fatalf("verdict %+v of a new batch", got)
+	}
+}
+
 // A job gives the verdicts of its scripts in order, and stops when they take too much.
 func TestJobRunsScriptsUpToItsBound(t *testing.T) {
 	v := loadVectors(t)

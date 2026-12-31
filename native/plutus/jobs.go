@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"runtime"
 	"slices"
 	"sync"
 	"time"
@@ -18,15 +19,19 @@ import (
 const (
 	estimateQueue uint32 = 0
 	pendingQueue  uint32 = 1
+	blockQueue    uint32 = 2
 )
 
 var queueLimits = [...]struct{ workers, waiting int }{
 	estimateQueue: {workers: 2, waiting: 32},
 	pendingQueue:  {workers: 2, waiting: 256},
+	// The ledger applies the blocks meanwhile, on a processor of its own.
+	blockQueue: {workers: min(max(runtime.GOMAXPROCS(0)-1, 1), 8), waiting: 256},
 }
 
 // The verdicts of the last batches of the pending queue are kept, by the digest of their bytes:
-// the ledger validates a transaction again after its job, and after each new block.
+// the ledger validates a transaction again after its job, after each new block, and in the block
+// that brings it.
 const keptBatches = 4096
 
 const scriptTimeoutMs = 120_000 // the wall-clock bound of one script, as the ledger's
@@ -87,9 +92,10 @@ func startWorkers() {
 	}
 }
 
-// startJob queues the runs of the batch, a CBOR sequence. A job of the pending queue is done at
-// once with the kept verdicts of its batch, or when its scripts run in this call within quick ms;
-// else a worker runs them from the start. 0 means a bad batch or queue, or a full queue.
+// startJob queues the runs of the batch, a CBOR sequence. A job of the pending or the block queue
+// is done at once with the kept verdicts of its batch, and one of the pending queue also when its
+// scripts run in this call within quick ms; else a worker runs them from the start. 0 means a bad
+// batch or queue, or a full queue.
 func startJob(batch []byte, full uint64, queue, quick uint32) uint64 {
 	if queue >= uint32(len(queueLimits)) {
 		return 0
@@ -104,13 +110,22 @@ func startJob(batch []byte, full uint64, queue, quick uint32) uint64 {
 		runs = append(runs, r)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	j := &job{queue: queue, digest: sha256.Sum256(batch), runs: runs, full: int64(min(full, 1<<32)),
-		ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	j := &job{queue: queue, runs: runs, full: int64(min(full, 1<<32)), ctx: ctx, cancel: cancel,
+		done: make(chan struct{})}
 	jobs.Lock()
 	startWorkers()
-	known, kept := jobs.kept[j.digest]
+	// Before the first pending transaction, as in a sync, no block has a kept verdict.
+	look := queue == pendingQueue || queue == blockQueue && len(jobs.kept) > 0
 	jobs.Unlock()
-	if queue == pendingQueue && kept {
+	var known keptBatch
+	kept := false
+	if look {
+		j.digest = sha256.Sum256(batch)
+		jobs.Lock()
+		known, kept = jobs.kept[j.digest]
+		jobs.Unlock()
+	}
+	if kept {
 		j.results, j.micros = known.results, known.micros
 		close(j.done)
 	} else if queue == pendingQueue && quick > 0 && j.quickly(time.Duration(quick)*time.Millisecond) {
@@ -164,6 +179,7 @@ func work(queue uint32) {
 		began := time.Now()
 		j.run()
 		j.micros = time.Since(began).Microseconds()
+		j.runs = nil
 		if queue == pendingQueue && j.ctx.Err() == nil && !j.over {
 			keep(j.digest, keptBatch{j.results, j.micros})
 		}

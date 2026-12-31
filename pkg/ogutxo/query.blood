@@ -1,14 +1,12 @@
 // `queryLedgerState/utxo` of Ogmios v7: the unspent outputs at a pinned height, by output
-// reference, by address, or all of them. The queries of `ledgerindex` give them in output reference
-// order, as the ledger writes them in the queried era; `render.blood` writes them as Ogmios JSON.
+// reference, by address, or all of them. Visit the original outputs in ledger order and write
+// Ogmios JSON without a round trip through the node-to-client CBOR representation.
 namespace ogutxo
 
 /// The largest result of [[query]], in bytes. A larger one fails `.TooLarge`: [[open]] gives it in
 /// parts.
 pub const MAX_RESULT_BYTES: u64 = 16_777_216
 
-// The answers to the three UTxO queries do not depend on the local version.
-priv const LOCAL_VERSION: u16 = 23
 // The block kind whose lenient decoder reads the query addresses.
 priv const SHELLEY: u8 = 2
 // Output references that one part of a result looks up.
@@ -28,21 +26,18 @@ priv enum Source {
     // The references of the request, in order; those before `at` are answered.
     References { inputs: Vec<acquire.TxIn>, at: u64 }
     // The pages of a query by address or of the whole set.
-    Pages { map: ledgerindex.MapScan }
+    Pages { map: ledgerindex.OutputScan }
 }
 
 /// The result of one query in parts: each [[Scan.next]] does bounded work. All calls take the pin
 /// of [[open]], so the whole result is the set at its height, whatever the chain does meanwhile.
 pub struct Scan {
     priv era: localquery.Era
-    // The block kind of the era, in whose form the index writes the outputs.
+    // The latest block kind possible at this pin.
     priv kind: u8
     // `.None` once the result is complete, and after a failure.
     priv source: Option<Source>
-    // The next part of the CBOR map of the outputs.
-    priv page: cbor.Encoder
-    // Whether the header of that map is read, and the outputs written so far.
-    priv header: bool = false
+    // Number of outputs written across the pages.
     priv count: u64 = 0
     priv opened: bool = false
     priv done: bool = false
@@ -88,7 +83,7 @@ pub fn open(db: store.Store, pin: store.Pin, era: localquery.Era, params: str) -
             .Pages { map: paged(db, pin, request)? }
         },
     }
-    Scan { era, kind, source: .Some(source), page: cbor.Encoder.new() }
+    Scan { era, kind, source: .Some(source) }
 }
 
 /// The result at the origin, where the store has no records: from `state`, a ledger that has
@@ -121,9 +116,8 @@ pub fn origin(state: ledger.State, params: str) -> str fails { apitypes.Error } 
         _ => fail .Internal { reason: "cannot write the genesis outputs" },
     }
     let out = "["
-    let header = false
     let count: u64 = 0
-    put_entries(kind, page.view_of(), mut header, mut count, mut out)?
+    put_genesis(kind, page.view_of(), mut count, mut out)?
     out.push("]")
     out
 }
@@ -136,30 +130,28 @@ pub fn Scan.next(mut s: Scan, db: store.Store, pin: store.Pin, mut out: str) -> 
     if s.done { return true }
     // A scan that failed keeps no source, so it cannot complete a partial result.
     let .Some(source) = s.source.take() else { fail .NotReady }
-    let (rest, done): (Source, bool) = match move source {
-        .References { inputs, at } => {
-            let end = std.num.min(at + REFERENCE_PAGE, inputs.len())
-            let wanted: Vec<acquire.TxIn> = inputs.view_of()[at..end].to_vec()
-            let whole: Vec<u8> = [0x81, 0x07]
-            let request = acquire.LedgerRequest { era: s.era, query: .UtxoByTxIn { inputs: wanted }, raw: whole.view_of() }
-            // Each answer is a map of its own.
-            s.header = false
-            let version = local_version()?
-            ledgerindex.answer(db, pin, request, version, mut s.page) catch { e => fail ledger_error(move e) }
-            let last = end == inputs.len()
-            (.References { inputs, at: end }, last)
-        },
-        .Pages { map } => {
-            let last = map.next(db, pin, mut s.page) catch { e => fail ledger_error(move e) }
-            (.Pages { map }, last)
-        },
-    }
     if !s.opened {
         out.push("[")
         s.opened = true
     }
-    put_entries(s.kind, s.page.view_of(), mut s.header, mut s.count, mut out)?
-    s.page.clear()
+    let kind = s.kind
+    let count = s.count
+    let (rest, done): (Source, bool) = match move source {
+        .References { inputs, at } => {
+            let end = std.num.min(at + REFERENCE_PAGE, inputs.len())
+            ledgerindex.visit_inputs(db, pin, s.era, inputs.view_of()[at..end],
+                { row => put_stored(row, kind, mut count, mut out) }) catch { e => fail ledger_error(move e) }
+            let last = end == inputs.len()
+            (.References { inputs, at: end }, last)
+        },
+        .Pages { map } => {
+            let last = map.next(db, pin, { row => put_stored(row, kind, mut count, mut out) }) catch {
+                e => fail ledger_error(move e),
+            }
+            (.Pages { map }, last)
+        },
+    }
+    s.count = count
     if done {
         out.push("]")
         s.done = true
@@ -169,29 +161,41 @@ pub fn Scan.next(mut s: Scan, db: store.Store, pin: store.Pin, mut out: str) -> 
     done
 }
 
-priv fn local_version() -> localquery.Version fails { apitypes.Error } {
-    localquery.Version.new(LOCAL_VERSION) catch { _ => fail .Internal { reason: "no local version of the index" } }
+priv fn put_reference(id: [u8], index: u64, count: u64, mut out: str) {
+    if count > 0 { out.push(",") }
+    out.push(r#"{"transaction":{"id":""#)
+    std.enc.push_hex(mut out, id, id.len())
+    out.push(r#""},"index":"#)
+    std.text.push_u64(mut out, index)
+    out.push(",")
+}
+
+priv fn put_stored(row: ledgerindex.StoredOutput, kind: u8, mut count: u64, mut out: str)
+    -> Result<(), ledgerindex.Error> {
+    if row.kind > kind { return .Err(.Corrupt { reason: "output belongs to a later era" }) }
+    put_reference(row.input.id, row.input.index.to_u64(), count, mut out)
+    put_output(row.kind, row.data, mut out) catch {
+        apitypes.Error.Internal { reason } => return .Err(.Corrupt { reason }),
+        _ => return .Err(.Corrupt { reason: "a stored output does not decode" }),
+    }
+    out.push("}")
+    count += 1
+    .Ok(())
 }
 
 priv fn paged(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest)
-    -> ledgerindex.MapScan needs { store.Native } fails { apitypes.Error } {
-    let version = local_version()?
-    let opened = ledgerindex.map_scan(db, pin, request, version) catch { e => fail ledger_error(move e) }
+    -> ledgerindex.OutputScan needs { store.Native } fails { apitypes.Error } {
+    let opened = ledgerindex.output_scan(db, pin, request) catch { e => fail ledger_error(move e) }
     let .Some(scan) = move opened else { fail .Internal { reason: "the index gives no pages for the query" } }
     scan
 }
 
-// Writes the outputs of the next part of a CBOR map `[txid, index] => output`. Its header comes
-// with the first output, and a break ends an indefinite map.
-priv fn put_entries(kind: u8, part: [u8], mut header: bool, mut count: u64, mut out: str)
+// At origin only, read the complete CBOR map from the in-memory ledger.
+priv fn put_genesis(kind: u8, part: [u8], mut count: u64, mut out: str)
     fails { apitypes.Error } {
-    if part.is_empty() { return }
     try {
         let d = cbor.Decoder.new(part, cbor.Options { max_bytes: part.len(), max_depth: part.len(), max_items: part.len() })?
-        if !header {
-            let _ = d.map(part)?
-            header = true
-        }
+        let _ = d.map(part)?
         while d.at() < part.len() {
             if d.peek_kind(part)? is .Break {
                 d.break_code(part)?
@@ -201,21 +205,16 @@ priv fn put_entries(kind: u8, part: [u8], mut header: bool, mut count: u64, mut 
             let id = d.bytes_slice(part)?
             let index = d.u64(part)?
             let data = wire.raw(mut d, part)?
-            if count > 0 { out.push(",") }
-            out.push(r#"{"transaction":{"id":""#)
-            std.enc.push_hex(mut out, id, id.len())
-            out.push(r#""},"index":"#)
-            std.text.push_u64(mut out, index)
-            out.push(",")
+            put_reference(id, index, count, mut out)
             let output = read_output(kind, data)?
-            // The index writes the address as the ledger keeps it.
+            // The ledger has already normalized the address.
             put_members(output, output.address, mut out)?
             out.push("}")
             count += 1
         }
         d.expect_end()?
     } catch {
-        cbor.Error { .. } => fail .Internal { reason: "the index gives a malformed map of outputs" },
+        cbor.Error { .. } => fail .Internal { reason: "the ledger gives a malformed map of outputs" },
         e => fail e,
     }
 }

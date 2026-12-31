@@ -4,14 +4,38 @@ namespace ledgerindex
 /// for all pages, even if the current chain changes during the answer.
 pub struct MapScan {
     priv era: localquery.Era
-    priv wanted: Option<localanswers.Addresses>
-    // The ranges of the address index, when the query has few enough addresses.
-    priv merge: Option<Merge>
+    // Only the deposit scan uses this position directly.
     priv from: Vec<u8>
-    // The deposit scan writes whole pages directly in credential order.
-    priv outputs: Option<localanswers.Utxos>
+    priv outputs: Option<OutputMap> = .None
     priv delegations: Option<govanswers.DelegationScan> = .None
     priv projection: Option<Projection> = .None
+}
+
+// A local query writes a CBOR map. An API can visit the same pinned outputs
+// without building that map and decoding it again.
+priv struct OutputMap {
+    rows: OutputScan
+    writer: localanswers.Utxos
+}
+
+pub struct OutputScan {
+    priv wanted: Option<localanswers.Addresses>
+    priv merge: Option<Merge>
+    priv from: Vec<u8> = [OUTPUT]
+}
+
+/// One stored output, borrowed for the duration of the visitor call. Decode
+/// `data` in its original block kind, not necessarily the era at the pin.
+@derive(Copy)
+pub struct StoredOutput {
+    pub input: transaction.Input
+    pub kind: u8
+    pub data: [u8]
+}
+
+priv fn stored_output(input: transaction.Input, value: [u8]) -> StoredOutput from { value } fails { Error } {
+    if value.len() < 2 { fail .Corrupt { reason: "a short output record" } }
+    StoredOutput { input, kind: value[0], data: value[1..] }
 }
 
 // Only the active reader may load a large frozen record. Other sessions
@@ -52,14 +76,14 @@ pub fn map_scan(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest,
     -> Option<MapScan> needs { store.Native } fails { Error } {
     if request.query is .StakeDeposits { credentials } && all_deposits(credentials, version) {
         check_era(db, pin, request.era)?
-        return .Some(MapScan { era: request.era, wanted: .None, merge: .None, from: [ACCOUNT], outputs: .None })
+        return .Some(MapScan { era: request.era, from: [ACCOUNT] })
     }
     if request.query is .Other && request.era == .Conway && version.number() >= 23 {
         let scan = govanswers.delegation_scan(request, version) catch { e => fail governance(move e) }
         if scan.is_some() {
             check_era(db, pin, request.era)?
             return .Some(MapScan {
-                era: request.era, wanted: .None, merge: .None, from: [], outputs: .None, delegations: move scan,
+                era: request.era, from: [], delegations: move scan,
             })
         }
     }
@@ -79,10 +103,19 @@ pub fn map_scan(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest,
         if projection.is_some() {
             check_era(db, pin, request.era)?
             return .Some(MapScan {
-                era: request.era, wanted: .None, merge: .None, from: [], outputs: .None, projection,
+                era: request.era, from: [], projection,
             })
         }
     }
+    let .Some(rows) = output_scan(db, pin, request)? else { return .None }
+    let stream = OutputMap { rows, writer: buffer(request.era)? }
+    .Some(MapScan { era: request.era, from: [], outputs: .Some(stream) })
+}
+
+/// Open a whole-set or address scan. Every call to [[OutputScan.next]]
+/// must use this pin. A failed scan cannot provide a complete answer.
+pub fn output_scan(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest)
+    -> Option<OutputScan> needs { store.Native } fails { Error } {
     let wanted: Option<localanswers.Addresses> = match request.query {
         .UtxoByAddress { addresses } => .Some(filter(request.era, addresses.view_of())?),
         .Other if whole_utxo(request.raw) => .None,
@@ -90,7 +123,19 @@ pub fn map_scan(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest,
     }
     check_era(db, pin, request.era)?
     let merge = merge_of(wanted)?
-    .Some(MapScan { era: request.era, wanted, merge, from: [OUTPUT], outputs: .Some(buffer(request.era)?) })
+    .Some(OutputScan { wanted, merge })
+}
+
+/// Visit up to 128 outputs in input order. A page can be empty until all
+/// ranges are open, or if the filter finds nothing. True ends the scan.
+pub fn OutputScan.next(mut s: OutputScan, db: store.Store, pin: store.Pin,
+    visit: StoredOutput -> Result<(), Error>) -> bool needs { store.Native } fails { Error } {
+    if s.merge.take() is .Some(merge) {
+        let end = merge_page(db, pin, mut merge, 128, visit)?
+        s.merge = .Some(move merge)
+        return end
+    }
+    read_page(db, pin, s.wanted, mut s.from, 128, visit)?
 }
 
 /// GetCBOR must send the length before the bytes. Its second pass uses this
@@ -110,10 +155,11 @@ pub fn MapScan.rewind(mut s: MapScan) fails { Error } {
         s.delegations = .Some(move scan)
         return
     }
-    if s.outputs.is_none() { s.from = [ACCOUNT]; return }
-    s.merge = merge_of(s.wanted)?
-    s.from = [OUTPUT]
-    s.outputs = .Some(buffer(s.era)?)
+    let .Some(stream) = s.outputs.take() else { s.from = [ACCOUNT]; return }
+    stream.rows.merge = merge_of(stream.rows.wanted)?
+    stream.rows.from = [OUTPUT]
+    stream.writer = buffer(s.era)?
+    s.outputs = .Some(move stream)
 }
 
 /// Append a page, or nothing if there are no matches yet. True means the
@@ -151,32 +197,28 @@ pub fn MapScan.next(mut s: MapScan, db: store.Store, pin: store.Pin, mut out: cb
         s.delegations = .Some(move scan)
         return done
     }
-    let .Some(found) = s.outputs.take() else { return deposit_page(db, pin, mut s.from, mut out)? }
-    let end = if s.merge.take() is .Some(merge) {
-        let end = merge_page(db, pin, mut merge, mut found, 128)?
-        s.merge = .Some(move merge)
-        end
-    } else {
-        read_page(db, pin, s.wanted, mut s.from, mut found, 128)?
-    }
-    found.drain(end, mut out)
-    s.outputs = .Some(move found)
+    let .Some(stream) = s.outputs.take() else { return deposit_page(db, pin, mut s.from, mut out)? }
+    let OutputMap { rows, writer } = move stream
+    let end = rows.next(db, pin, { row => try add_output(mut writer, row) })?
+    writer.drain(end, mut out)
+    s.outputs = .Some(OutputMap { rows, writer })
     end
 }
 
 priv fn read_page(db: store.Store, pin: store.Pin, wanted: Option<localanswers.Addresses>,
-    mut from: Vec<u8>, mut found: localanswers.Utxos, limit: u64) -> bool needs { store.Native } fails { Error } {
+    mut from: Vec<u8>, limit: u64, visit: StoredOutput -> Result<(), Error>) -> bool
+    needs { store.Native } fails { Error } {
     let page = pin.scan(db, from.view_of(), limit, .Prefix(1)) catch { e => fail .Store { error: e } }
     for entry in page {
         let input = output_input(entry.key.view_of())?
+        let row = stored_output(input, entry.value.view_of())?
         if wanted is .Some(addresses) {
-            if entry.value.len() < 2 { fail .Corrupt { reason: "a short output record" } }
-            let kept = addresses.matches(entry.value[0], entry.value[1..entry.value.len()]) catch {
+            let kept = addresses.matches(row.kind, row.data) catch {
                 _ => fail .Corrupt { reason: "a stored output does not decode" },
             }
             if !kept { continue }
         }
-        add_output(mut found, input, entry.value)?
+        visit(row)?
     }
     if page.len() < limit { return true }
     from = std.mem.take(mut page[page.len() - 1].key)

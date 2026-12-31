@@ -930,8 +930,9 @@ class Fork(cluster.Cluster):
         self.unmute(self.producers)
         epochs = self.args.epoch
         last = max(b["slot"] for b in (*chain, *far))
-        target = max((last // epochs + 2) * epochs + 10, int(time.time() - self.start) + 20)
-        self.wait(lambda: time.time() - self.start >= target, 600)
+        later = (last // epochs + 2) * epochs  # the checkpoint below needs a block of that epoch
+        target = max(later + 10, int(time.time() - self.start) + 20)
+        self.wait(lambda: time.time() - self.start >= target and self.chain("control")[-1]["slot"] >= later, 600)
         self.mute(self.producers)
         names = [*RELAYS, "reader"]
         self.require("the relays are in step again",

@@ -1,6 +1,6 @@
 # Marrow implementation roadmap
 
-**Current work: M6 relay qualification and A1–A2 API tests.** Both launch modes run on Linux x86-64. The results below apply to the stated histories, builds and clients only. The full sync and API speed comparisons are still open.
+**Current work: M6 relay qualification and A1–A2 API tests.** Both launch modes run on Linux x86-64. The results below apply to the stated histories, builds and clients only. Prime testnet has a [complete sync comparison](#two-host-sync-measurements). The other five networks and the API speed comparison are still open.
 
 The first release is a six-network relay. **No release gate has authorized a deployment.** Do not put the experimental node in a relay pool.
 
@@ -97,6 +97,8 @@ To repeat one comparison, use the [reference lab](README.md#reference-lab) with 
 
 Each stock downstream reached the expected hash with only Marrow as its peer. The [socket test](tests/relay.py) keeps a reader at origin, reloads the topology and checks a restart without an upstream. The [protocol comparison](tools/clients/matrix.py) uses the stock downstream as its control: both nodes built a volatile suffix. A stock node opened on an immutable archive alone has a different acquisition window.
 
+**Start-up defect, fixed in `11975b0`.** Earlier builds dialed no peer when the topology had only bootstrap peers or public roots and the node was far behind. The official Prime mainnet topology is such a file. The relay asked the peer governor for its targets before it reported the state of the chain. The target for root peers then stayed at zero. All earlier release tests gave the relay a trusted local root, so none of them showed the defect. The fixed build connects within one second in both launch modes, with and without a local root. No earlier build can become v1.0.
+
 On Prime testnet and Cardano preprod, both launch modes (`0a100c0`) and running stock nodes returned the origin as the immutable tip through 2,160 blocks. At block count 2,161, each returned the first block. On preprod that block is a Byron epoch boundary block. All 60 comparisons at ten chain lengths agreed, including a new acquisition from a held tip. The stock preprod control at 2,159 blocks used Praos mode. Its Genesis run did not reach that point.
 
 In the [Dingo downstream test](tests/dingo_transit.py), Marrow first took half the blocks from a stock node. It restarted without that peer. Dingo 0.103.3 then took the half chain from Marrow. After reconnection both relays had to serve every header and block of the prefix. Both launch modes passed on the Prime, Vector and preprod samples. On the 43,177-block Cardano mainnet prefix, Dingo missed the 1,200 s deadline in each mode on the first host. Both reruns on the second host passed. The cause of the timeouts is not known.
@@ -178,6 +180,7 @@ The [local checkpoint check](tests/checkpoint.py) compared normal recovery with 
 | Prime testnet, Babbage | 43,878 | 11,110 | 2.64 s | 8.77 s |
 | Cardano preprod, Babbage | 172,607 | 8,767 | 4.34 s | 47.45 s |
 | Vector testnet, Babbage | 197,696 | 33,856 | 20.29 s | 147.20 s |
+| Private chain, Conway, `k` = 5 | 14,557 | 221 | 2.07 s | 13.36 s |
 | Vector mainnet, Conway | 4,354,046 | 28,670 | 65.17 s | 1,549.36 s |
 
 On 3,027,098 preprod blocks, `replay --resume` with a full output and epoch export took 1,895.82 s with 187,340 blocks after the checkpoint. A checkpoint at the end of the immutable history left 2,160 blocks to replay. The repeat took 134.85 s and returned the same 514,149,446 bytes.
@@ -195,6 +198,16 @@ For revision `4bd4dc6`, both hosts reproduced the Linux bundle (`35e9d5c3e0cb`) 
 ### Two-host sync measurements
 
 The [sync benchmark](tools/sync/bench.py) measures the time to a durable, readable and fetchable tip. Neither a single run nor a local history replay qualifies for the [performance gate](#performance-gates).
+
+**Prime testnet.** Each receiver started three times from an empty directory and took all 3,060,563 blocks through slot 82,533,577 from an independent `cardano-node` host. The controls ran the release of the profile and Dingo with full validation. The run order changed in each round.
+
+| Receiver | Median time to ready | Range | Median CPU time | Highest process memory | Median restart |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `cardano-node` 10.1.4 | 4,048.31 s | 3,878.03–4,214.08 s | 7,688 s | 621 MB | 128.33 s |
+| Dingo 0.103.3 | 5,959.16 s | 5,881.09–5,980.59 s | 10,285 s | 3,720 MB | 52.53 s |
+| Marrow (`d8cd24592d7a`) | 924.49 s | 831.43–1,016.54 s | 1,695 s | 299 MB | 15.38 s |
+
+After a forced stop, every receiver served all headers and 244,544 sampled blocks. Marrow gave the exact stock answer to all 12 state checks, including the full UTxO. Marrow took 23% of the time of the faster control. It wrote 16.4 GB. `cardano-node` wrote 6.2 GB and Dingo 34.2 GB. This build has the start-up defect above, so the result is evidence of speed only. The release candidate must repeat it.
 
 One two-host check used 197,696 Vector testnet blocks through slot 755,998. The source ran 10.4.1. The receiver started from an empty directory for each run. Each node reached the same hash, served a block and recovered after a forced stop.
 
@@ -385,7 +398,7 @@ After M6, compare leader decisions and candidate bodies without broadcasting. Us
 
 The [private leader test](tools/cluster/leadership.py) compares the stock CLI schedules through both Marrow sockets and the stock socket. Across five epochs, all three nodes saw the same 422 blocks at eligible slots, including after a stake change and forced restarts. The CLI computes the schedules, not Marrow. The [slot guard](pkg/forgeguard) records an unsigned intent and refuses a conflict after restart. Neither check proves that Marrow can produce a block.
 
-The [unsigned reconstruction test](pkg/forgecheck) replayed a closed history and offered the recorded transactions in block order. It compared all four body segments, the size and the hash. It matched 35 Vector testnet bodies, 63 Vector mainnet bodies, 41 Prime testnet bodies and 53,511 Cardano preprod bodies. The preprod range included 89 blocks at chunk starts and one transaction that failed script execution. This checks admission and encoding. It does not show that a producer would choose these transactions or that another node would accept a new block.
+The [unsigned reconstruction test](pkg/forgecheck) replayed a closed history and offered the recorded transactions in block order. It compared all four body segments, the size and the hash. It matched 35 Vector testnet bodies, 41 Prime testnet bodies and 53,511 Cardano preprod bodies. On Vector mainnet it matched every body with transactions from slot 19,806,001 through 41,493,598: 172,177 bodies with 226,633 transactions. A separate parser confirmed both counts. The preprod range included 89 blocks at chunk starts and one transaction that failed script execution. This checks admission and encoding. It does not show that a producer would choose these transactions or that another node would accept a new block.
 
 ### P2 — Qualify one Vector producer
 

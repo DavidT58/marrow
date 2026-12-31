@@ -190,7 +190,7 @@ The [image sync test](tests/image_sync.py) started the same two images on empty 
 
 For revision `52cfc63`, the two offline builds produced the same Linux archive (`485d6c465ed8`) and OCI archive (`d99c81c6cb10`). The image test also ran with `--api`. In both images, the Ogmios HTTP tip, an acquired WebSocket session and the Blockfrost block by height and latest block matched the stock node before and after a peer-free restart.
 
-Both hosts also reproduced the Linux bundle (`7c145677b093`) and OCI archive (`8ce2b508eeee`) for `0a100c0`. All 12 mode and network combinations passed the image startup checks on each host. The Prime testnet image sync and restart checks passed with and without the data APIs.
+For revision `4bd4dc6`, both hosts reproduced the Linux bundle (`35e9d5c3e0cb`) and OCI archive (`225f8459a2be`). All 12 mode and network combinations passed the image startup checks on each host. The Prime testnet image sync and restart checks passed with and without the data APIs.
 
 ### Two-host sync measurements
 
@@ -216,7 +216,9 @@ Both prefixes end in Babbage. The testnet prefix contains 17 transactions and th
 
 One longer Vector mainnet trial used build `a51e65df8069` and a separate 10.5.3 source host. Marrow reached the pinned Conway point at slot 41,493,598 in 1,906.01 s. It recovered in 41.02 s after `SIGKILL`. All 12 state checks, 10,248,852 headers and 122,944 sampled blocks matched. The peak process size was 322 MiB. The memory group peaked at 6,114 MiB, including the file cache. This trial has no paired controls or repeats. It does not pass the release gate.
 
-In the first Prime mainnet round, all three receivers matched 12 state checks, 3,040,313 headers and 193,754 sampled blocks at slot 81,950,340. Time to ready was 4,198.65 s for `cardano-node`, 6,052.05 s for Dingo and 856.84 s for Marrow (`d8cd24592d7a`). The restart times were 133.96 s, 21.49 s and 20.02 s respectively. These are single observations, not medians.
+In the first Prime mainnet round, all three receivers matched 3,040,313 headers and 193,754 sampled blocks at slot 81,950,340. Time to ready was 4,198.65 s for `cardano-node`, 6,052.05 s for Dingo and 856.84 s for Marrow (`d8cd24592d7a`). The restart times were 133.96 s, 21.49 s and 20.02 s respectively. These are single observations, not medians.
+
+After restart, Marrow and `cardano-node` matched all 12 state replies. Dingo matched nine, including the seven [required for that control](tools/sync/probe.py). Its era history, genesis configuration and chain-dependent state differed. Each successful sync run has a `post_restart` row in the [release report](tools/release/evidence.py). It separates exact matches, equivalent values, differences and unavailable replies.
 
 ## First work queue
 
@@ -321,7 +323,7 @@ The [pinned contract checker](tools/apilab/contracts.py) covers 34 Ogmios method
 
 ### API results
 
-One Linux executable (`b74f920d2621`) passed all 238 named cases and the successful-answer check in the [coverage matrix](tools/apilab/coverage.py). Seven recordings supplied 1,279 exchanges. The Prime testnet sample ends at block 58,537 and the Vector mainnet sample at 504,627. The other five samples use private Conway chains. Each sample records the executable digest. The checks cover the response format, method, status and case expectations, not every value in every result.
+One Linux executable (`44d3c4e50a44`) passed all 238 named cases and the successful-answer check in the [coverage matrix](tools/apilab/coverage.py). Seven recordings supplied 1,279 exchanges. The Prime testnet sample ends at block 58,537 and the Vector mainnet sample at 504,627. The other five samples use private Conway chains. Each sample records the executable digest. The checks cover the response format, method, status and case expectations, not every value in every result.
 
 | Interface | Successful reply | Only expected errors | No request |
 | --- | ---: | ---: | ---: |
@@ -351,7 +353,7 @@ The [withdrawal test](tools/cluster/api_withdrawals.py) followed reward credits,
 
 The [address test](tests/api_pages.py) checked both page orders, inclusive ranges and a page boundary between transactions of the same block. The two addresses had 1,389 and 709 transactions on Prime testnet at block 152,203. In the [index recovery test](tests/api_recovery.py) a simulated power cut removed 54 unsynced history blocks. Without a peer the relay rebuilt them from its ledger database. All 157 replies matched. A separate test removed the complete history and compared the rebuilt answers.
 
-The [history upgrade test](tests/api_upgrade.py) changed from format 3 to 4 and back at Prime testnet block 69,423. A forced stop interrupted the new index at block 28,977. All 801 replies matched after the restart, after a clean rebuild and on return to the old build. Each build left the files of the other format unchanged. Format 4 also passed the genesis checks for six initial outputs, two pools and two delegations. This prefix has no CIP-68 datum. The separate `api_assets.py --cip68` trial checked metadata after transfers, changes to the reference output and burns.
+The [history upgrade test](tests/api_upgrade.py) changed from format 5 to 6 and back at Prime testnet block 69,423. A forced stop interrupted the new index at block 28,985. All 801 replies matched after the restart, after a clean rebuild and on return to the old build. Each build left the files of the other format unchanged. This prefix has no Calidus key. The [pool tests](pkg/bfepochs/bfepochs_tests.blood) use synthetic registrations from `pg_cardano` 1.3.1. They check the pool signature, nonce order and rollback.
 
 The [direct Ogmios check](tools/apilab/ogmios7.py) compares the v7 server on the stock node with the built-in service. It counts a closed reference connection as missing evidence. The [Dingo comparison](tools/apilab/paired.py) can start with two empty stores or two closed copies. The time to open an existing store does not count as sync time. The [moving-tip test](tools/cluster/api_load.py) measures block delivery with and without API requests. The [fork test](tools/cluster/api_switch.py) checks that the service never mixes the two branches.
 
@@ -365,7 +367,7 @@ At the pinned Vector mainnet and testnet points, Marrow (`a82904a2d2b4`) matched
 
 At Vector mainnet block 504,627, [the stock state and block checks](tools/apilab/values.py) gave independent expectations for the nonces, live stake distribution and reward calculation. Marrow (`5a04cbcd79ca`) matched all three. Dingo 0.103.3 matched the first two. Its reward reply used the Cardano supply of 45 billion instead of Vector's 3 billion. This changed the total and relative stake. The [Ogmios v7 implementation](https://github.com/CardanoSolutions/ogmios/blob/b3a830a1bf2fbfd0ce1fd0fb238aee2d73d7cdbe/server/src/Ogmios/Data/Ledger/Rewards.hs#L134-L140) also assumes Cardano's supply. Marrow uses the network genesis.
 
-On a moving private chain, build `9085bf144733` returned 28,944 correct answers. The stock downstream received all 281 blocks of the measurement windows. The p95 delay from the stock producer to that downstream was 25 ms without readers, 23 ms with Ogmios and 24 ms with Blockfrost. This is one three-round trial, not a sustained rate comparison.
+On a moving private chain, the [load test](tools/cluster/api_load.py) offered 14,400 requests to each API of `44d3c4e50a44`. Neither API gave a wrong or failed reply. The stock downstream received all 276 blocks of the measurement windows. The p95 delay from the stock producer to that downstream was 22 ms without readers, 19 ms with Ogmios and 22 ms with Blockfrost. This is one three-round trial, not a sustained rate comparison.
 
 The [fork comparison](tools/cluster/api_switch.py) used 100-slot epochs and 10 requests per second per reader. Both Marrow modes (`6155e1f972d6`) passed 66 checks each. The readers counted 2,513 correct replies, 63 unavailable reads and no stale or mixed reply. The stock node with external Ogmios passed 39 checks. Dingo 0.103.3 passed 42 of 50. Its address history gave `200 []` where the test expects `404`. Across the switch one Ogmios and four Blockfrost replies referred to an earlier chain. A client that held the old point received all 1,282 expected replies. The runs used different private chains and wait times. They do not give a speed ratio.
 

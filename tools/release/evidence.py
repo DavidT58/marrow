@@ -80,7 +80,9 @@ NOT_AWARDED = ("not awarded: this checks only the code artifact and its recorded
                "and migration evidence; ROADMAP M6 also requires M1 to M5, its publications and a "
                "release decision, and deployment is a separate decision")
 # What a pass does not show.
-LIMITS = (f"qualification: {qualify.OUTSIDE}",
+LIMITS = ("sync: Dingo requires the core state checks only. The post_restart rows also give "
+          "the results of the other state checks. A timing pass does not mean all answers match.",
+          f"qualification: {qualify.OUTSIDE}",
           "qualification and migration run short fixed histories in a closed lab, not a live network",
           "qualification and migration record no environment: BLOOD_THREADS of their caller reaches Marrow")
 # Where rehearse.py --dingo-single-peer counts, and the settings that it appends to the relay YAML.
@@ -391,6 +393,25 @@ def unverified(run, spec, blocks, source):
     return problems
 
 
+def post_restart(run):
+    """Show all state checks, including diagnostics that do not disqualify a control."""
+    state = run["checks"]["state"]
+    exact = equivalent = 0
+    different, unavailable = [], []
+    for name in probe.STRICT:
+        result = state.get(name)
+        if result == "exact":
+            exact += 1
+        elif result == "equivalent":
+            equivalent += 1
+        elif result == "different":
+            different.append(name)
+        else:
+            unavailable.append(name)
+    return {"sequence": run["sequence"], "node": run["node"], "exact": exact,
+            "equivalent": equivalent, "different": different, "unavailable": unavailable}
+
+
 def check_runs(findings, document):
     runs = document["runs"]
     planned = [(turn, position, kind) for turn, row in enumerate(document["order"])
@@ -638,6 +659,7 @@ def check(builds, reports, qualifications=(), migrations=()):
             try:
                 check_harness(findings, document, sync)
                 facts["lab_gate"] = check_report(findings, document, profile, manifest, artifacts)
+                facts["post_restart"] = [post_restart(run) for run in document["runs"] if run["ok"]]
             except UNREADABLE as error:
                 findings.unreadable(error)
         checks[f"sync {profile['name']}"] = findings.result(**facts)

@@ -370,6 +370,20 @@ class Eligibility(unittest.TestCase):
                 change()
                 self.assert_verdict(self.judge(builds), check, verdict, reason)
 
+    def test_eligible_dingo_timing_does_not_hide_different_or_unavailable_answers(self):
+        run = next(r for r in self.reports["prime-mainnet"]["runs"] if r["node"] == "dingo")
+        state = run["checks"]["state"]
+        state["UTxO"] = "equivalent"
+        state["chain dep state"] = "different"
+        state["era history"] = "unavailable: no response"
+        del state["genesis config"]
+        result = self.judge()["checks"]["sync prime-mainnet"]
+        self.assertEqual(result["verdict"], "pass")
+        row = next(r for r in result["post_restart"] if r["sequence"] == run["sequence"])
+        self.assertEqual((row["node"], row["exact"], row["equivalent"]), ("dingo", len(probe.STRICT) - 4, 1))
+        self.assertEqual(row["different"], ["chain dep state"])
+        self.assertCountEqual(row["unavailable"], ["era history", "genesis config"])
+
     def test_a_report_that_is_not_release_evidence(self):
         def first_run(document, kind):
             return next(run for run in document["runs"] if run["node"] == kind)

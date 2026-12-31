@@ -1,0 +1,174 @@
+namespace store
+
+// At the tip a commit goes to a worker thread, so that the node's loop does not wait for the disk
+// (shim.c). Until it is durable, a block is offered: the tip, the block bytes and the points of the
+// chain show it; the ledger state, snapshots, checkpoints and every change but an extension wait for
+// it. A history (derived) store shows its rows once they are durable. One commit runs at a time and the blocks that come meanwhile form the next one. A crash can
+// lose offered blocks, never a part of a commit.
+
+/// The blocks that may wait for the running commit before [[Store.full]].
+priv const QUEUE_BLOCKS: u64 = 16
+priv const QUEUE_BYTES: u64 = 16_777_216
+
+/// The running commit: its batch and what it leaves once written.
+priv struct Flight {
+    batch: BatchRef
+    change: Change
+}
+
+/// Starts the worker of [[Store.commit_soon]].
+pub fn Store.commit_in_background(mut s: Store) needs { Native } fails { Error } {
+    if s.worker.is_some() { return }
+    let .Some(worker) = Native.worker_start(s.db) else { fail .Io { op: "commit", message: "no worker thread" } }
+    s.worker = .Some(worker)
+}
+
+/// Like [[Store.commit]], but once [[Store.commit_in_background]] started the worker, an extension
+/// of the tip returns before it is durable: its blocks are offered. See [[Store.settle]].
+pub fn Store.commit_soon(mut s: Store, base: wire.Point, rollback_to: wire.Point, move blocks: Vec<Block>)
+    -> wire.Tip needs { Native } fails { Error } {
+    if s.worker.is_none() || rollback_to != base || blocks.is_empty() {
+        return s.commit(base, rollback_to, blocks)?
+    }
+    if s.unusable { fail .Unusable }
+    let tip = s.tip()
+    if base != tip.point { fail .StaleTip }
+    let height = s.height()
+    for i in 0..blocks.len() {
+        check_link(tip, blocks[i], height + i + 1)?
+        tip = block_tip(blocks[i])
+    }
+    for block in move blocks { s.queued.push(move block) }
+    s.pump()?
+    tip
+}
+
+/// Whether [[Store.commit_in_background]] started the worker.
+pub fn Store.in_background(s: Store) -> bool { s.worker.is_some() }
+
+/// Like [[Store.append_history]] with a synced write, on the worker thread once
+/// [[Store.commit_in_background]] started it: see [[Store.settled]].
+pub fn Store.append_history_soon(mut s: Store, base: wire.Point, move block: Block, parent_immutable: u64)
+    needs { Native } fails { Error } {
+    let .Some(worker) = s.worker else { return s.append_history(base, move block, parent_immutable, true)? }
+    if !s.derived || !block.bytes.is_empty() { fail .Foreign { reason: "not a history index update" } }
+    s.settle()?
+    if base != s.tip.point { fail .StaleTip }
+    s.queued.push(move block)
+    s.start(worker, parent_immutable)?
+}
+
+/// Takes over a commit that ended and starts one for the blocks that wait. Call it in each turn of
+/// the loop. A failed commit makes the store unusable.
+pub fn Store.pump(mut s: Store) needs { Native } fails { Error } {
+    let .Some(worker) = s.worker else { return }
+    if s.flight.is_some() {
+        if Native.worker_busy(worker) != 0 { return }
+        s.land(worker)?
+    }
+    if !s.queued.is_empty() { s.start(worker)? }
+}
+
+/// Waits until every offered block is durable.
+pub fn Store.settle(mut s: Store) needs { Native } fails { Error } {
+    let .Some(worker) = s.worker else { return }
+    while !s.settled() {
+        if s.unusable { fail .Unusable }
+        if s.flight.is_some() { s.land(worker)? } else { s.start(worker)? }
+    }
+}
+
+/// Whether every block that the store shows is durable.
+pub fn Store.settled(s: Store) -> bool { s.flying.is_empty() && s.queued.is_empty() }
+
+/// Whether enough blocks wait for the running commit: give no more until it ends.
+pub fn Store.full(s: Store) -> bool {
+    if s.queued.len() >= QUEUE_BLOCKS { return true }
+    let bytes: u64 = 0
+    for i in 0..s.queued.len() { bytes += s.queued[i].bytes.len() }
+    bytes >= QUEUE_BYTES
+}
+
+/// The height up to which the blocks are durable.
+pub fn Store.durable_height(s: Store) -> u64 { s.height }
+
+/// The tip of the chain, offered blocks included.
+pub fn Store.tip(s: Store) -> wire.Tip {
+    if s.derived || s.settled() { return s.tip }
+    s.offered_tip(s.height())
+}
+
+/// The number of blocks of the chain, offered ones included.
+pub fn Store.height(s: Store) -> u64 {
+    if s.derived { return s.height }
+    s.height + s.flying.len() + s.queued.len()
+}
+
+/// The tip of the offered block at `height`, above the durable ones.
+fn Store.offered_tip(s: Store, height: u64) -> wire.Tip {
+    let i = height - s.height - 1
+    if i < s.flying.len() { block_tip(s.flying[i]) } else { block_tip(s.queued[i - s.flying.len()]) }
+}
+
+/// The bytes of the offered block at `height`, above the durable ones.
+fn Store.offered_bytes(s: Store, height: u64) -> [u8] from { s } {
+    let i = height - s.height - 1
+    if i < s.flying.len() { s.flying[i].bytes.view_of() } else { s.queued[i - s.flying.len()].bytes.view_of() }
+}
+
+/// The height of the offered block at `slot` with `hash`, if one is it.
+fn Store.offered_height(s: Store, slot: u64, hash: [u8; 32]) -> Option<u64> {
+    for height in s.height + 1..=s.height() {
+        let .At { slot: at, hash: found } = s.offered_tip(height).point else { continue }
+        if at == slot && std.bytes.eq(found, hash) { return .Some(height) }
+    }
+    .None
+}
+
+priv fn block_tip(block: Block) -> wire.Tip {
+    wire.Tip { point: .At { slot: block.slot, hash: block.hash }, number: block.number }
+}
+
+/// Fails unless `block` follows `tip`, at `height`.
+priv fn check_link(tip: wire.Tip, block: Block, height: u64) fails { Error } {
+    let .At { hash, .. } = tip.point else { return }
+    let follows = block.number == tip.number || block.number == tip.number.saturating_add(1)
+    if !follows || !std.bytes.eq(block.parent, hash) { fail .BrokenLink { height } }
+}
+
+/// Waits for the running commit and takes it over.
+fn Store.land(mut s: Store, worker: WorkerRef) needs { Native } fails { Error } {
+    let .Some(flight) = s.flight.take() else { return }
+    let error: u64 = 0
+    let code = Native.worker_wait(worker, mut error)
+    Native.batch_destroy(flight.batch)
+    if code != 0 || error != 0 {
+        s.unusable = true
+        let _ = file_result(code, "sync segment")?
+        check(error, "commit")?
+    }
+    s.publish(flight.change)
+    s.flying = []
+}
+
+/// Prepares the waiting blocks as one commit and gives it to the worker.
+fn Store.start(mut s: Store, worker: WorkerRef, parent_immutable: u64 = 0, move head: Head = Head {})
+    needs { Native } fails { Error } {
+    if s.unusable { fail .Unusable }
+    s.flying = std.mem.replace(mut s.queued, [])
+    let batch = Native.batch_create()
+    errdefer Native.batch_destroy(batch)
+    let files = s.files()
+    defer Files.close(mut files)
+    let change = prepare(s, batch, mut files, s.tip.point, s.tip.point, s.flying.view_of(), parent_immutable,
+        move head) catch {
+        e => {
+            // The offered blocks cannot become durable.
+            s.unusable = true
+            fail e
+        },
+    }
+    let (blocks, undo, dir) = Files.hand_over(mut files, s.dir)
+    Native.worker_give(worker, batch, blocks, undo, dir)
+    s.flight = .Some(Flight { batch, change })
+}

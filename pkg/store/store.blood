@@ -120,6 +120,12 @@ pub linear struct Store {
     priv undo_tail: Tail
     // No undo segment below this one exists.
     priv undo_first: u32
+    // The worker of background commits (ahead.blood), the commit that it runs, and the offered
+    // blocks of that commit and of the next one.
+    priv worker: Option<WorkerRef>
+    priv flight: Option<Flight>
+    priv flying: Vec<Block>
+    priv queued: Vec<Block>
 }
 
 /// Opens the database at `path` for `identity`; `create` allows a new one. A database of
@@ -171,6 +177,8 @@ pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits 
     if height > 0 { check_tip_block(db, read, dir, height)? }
     let undo_first = if derived { 0u32 } else { oldest_undo(db, read, height, immutable, undo_tail)? }
     drop_undo_segments(dir, undo_first)
+    cut_tail(dir, FILE_BLOCKS, blocks_tail)?
+    cut_tail(dir, FILE_UNDO, undo_tail)?
     Store {
         db,
         read,
@@ -195,6 +203,10 @@ pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits 
         blocks_tail,
         undo_tail,
         undo_first,
+        worker: .None,
+        flight: .None,
+        flying: [],
+        queued: [],
     }
 }
 
@@ -230,6 +242,7 @@ pub fn Store.was_clean(s: Store) -> bool { s.clean }
 /// ([[Store.was_clean]]) and removes it; a later commit removes it too. The write is synced.
 pub fn Store.mark_clean(mut s: Store) needs { Native } fails { Error } {
     if s.unusable { fail .Unusable }
+    s.settle()?
     write_mark(s.db, s.write, .Some(mark_value(s.height, s.immutable, s.tip))) catch {
         e => {
             s.unusable = true
@@ -239,14 +252,27 @@ pub fn Store.mark_clean(mut s: Store) needs { Native } fails { Error } {
     s.marked = true
 }
 
-/// Closes the store. Unless a write failed, the memtable goes to a table file first, so that
+/// Closes the store. A running commit ends first; offered blocks that wait behind it are dropped
+/// (see [[Store.settle]]). Unless a write failed, the memtable goes to a table file first, so that
 /// the next opening has no log to replay.
 pub fn Store.close(move s: Store) needs { Native } {
-    let Store { db, read, states, write, views, unusable, dir, .. } = move s
+    let Store { db, read, states, write, views, unusable, dir, worker, flight, .. } = move s
+    let failed = unusable
+    if worker is .Some(worker) {
+        if flight is .Some(flight) {
+            let error: u64 = 0
+            if Native.worker_wait(worker, mut error) != 0 || error != 0 { failed = true }
+            // Nothing reads the message; taking it frees it.
+            let unread: [u8; 1] = [0]
+            if error != 0 { let _ = Native.error_take(error, mut unread) }
+            Native.batch_destroy(flight.batch)
+        }
+        Native.worker_stop(worker)
+    }
     for view in views {
         if view is .Some(pinned) { free_native(db, pinned) }
     }
-    if !unusable { flush_memtable(db) }
+    if !failed { flush_memtable(db) }
     Native.close(db)
     Native.read_options_destroy(read)
     Native.read_options_destroy(states)
@@ -254,16 +280,13 @@ pub fn Store.close(move s: Store) needs { Native } {
     Native.file_close(dir)
 }
 
-pub fn Store.tip(s: Store) -> wire.Tip { s.tip }
-
-pub fn Store.height(s: Store) -> u64 { s.height }
-
 /// Blocks at or below this height can no longer be undone.
 pub fn Store.immutable_height(s: Store) -> u64 { s.immutable }
 
 /// The chain tip after the first `height` blocks: origin at 0.
 pub fn Store.tip_at_height(s: Store, height: u64) -> wire.Tip needs { Native } fails { Error } {
-    if height > s.height { fail .UnknownPoint }
+    if height > s.height() { fail .UnknownPoint }
+    if height > s.height { return s.offered_tip(height) }
     tip_at(s.db, s.read, height)?
 }
 
@@ -279,6 +302,7 @@ pub fn Store.commit(
     rollback_to: wire.Point,
     blocks: Vec<Block>,
 ) -> wire.Tip needs { Native } fails { Error } {
+    s.settle()?
     write_change(mut s, base, rollback_to, blocks, true)?
 }
 
@@ -292,8 +316,64 @@ pub fn Store.append_history(mut s: Store, base: wire.Point, move block: Block, p
 }
 
 priv fn write_change(mut s: Store, base: wire.Point, rollback_to: wire.Point, blocks: Vec<Block>,
-    sync: bool, parent_immutable: u64 = 0) -> wire.Tip needs { Native } fails { Error } {
+    sync: bool, parent_immutable: u64 = 0, move head: Head = Head {}) -> wire.Tip needs { Native } fails { Error } {
     if s.unusable { fail .Unusable }
+    let batch = Native.batch_create()
+    defer Native.batch_destroy(batch)
+    let files = s.files()
+    defer Files.close(mut files)
+    let change = prepare(s, batch, mut files, base, rollback_to, blocks.view_of(), parent_immutable, move head) catch {
+        e => {
+            // A failed write of a segment leaves the disk in an unknown state, as a failed batch
+            // write does.
+            if files.blocks.failed || files.undo.failed { s.unusable = true }
+            fail e
+        },
+    }
+    // A record must not reach the disk before the bytes that it names.
+    Files.sync(mut files, s.dir) catch {
+        e => {
+            s.unusable = true
+            fail e
+        },
+    }
+    let error: u64 = 0
+    if !sync { Native.write_options_set_sync(s.write, 0) }
+    Native.batch_write(s.db, s.write, batch, mut error)
+    if !sync { Native.write_options_set_sync(s.write, 1) }
+    if error != 0 {
+        s.unusable = true
+        check(error, "commit")?
+    }
+    s.publish(change)
+    s.tip
+}
+
+/// What a batch leaves in the store once it is written.
+priv struct Change {
+    height: u64
+    immutable: u64
+    tip: wire.Tip
+    // The segment tails after it, and the first undo segment that stays.
+    blocks_tail: Tail
+    undo_tail: Tail
+    undo_first: u32
+    written: u64
+}
+
+/// The appends of one change, at the tails. A refused or failed change leaves its appends beyond
+/// the committed tails, where later appends overwrite them.
+fn Store.files(s: Store) -> Files {
+    Files {
+        blocks: Appender { kind: FILE_BLOCKS, limit: s.segments.blocks, tail: s.blocks_tail },
+        undo: Appender { kind: FILE_UNDO, limit: s.segments.undo, tail: s.undo_tail },
+    }
+}
+
+/// Puts into `batch` the change of the durable chain from its tip `base` to `rollback_to` plus
+/// `blocks`, and appends their bytes to `files`, which the caller syncs before it writes the batch.
+priv fn prepare(s: Store, batch: BatchRef, mut files: Files, base: wire.Point, rollback_to: wire.Point,
+    blocks: [Block], parent_immutable: u64, move head: Head) -> Change needs { Native } fails { Error } {
     if base != s.tip.point { fail .StaleTip }
     let target = if rollback_to == s.tip.point {
         s.height
@@ -303,31 +383,17 @@ priv fn write_change(mut s: Store, base: wire.Point, rollback_to: wire.Point, bl
     }
     if target < s.immutable { fail .BeyondRollback }
     let height = target + blocks.len()
-    let immutable = if height <= parent_immutable { height } else { immutable_after(s, target, blocks)? }
+    let immutable = new_immutable(s, target, blocks, parent_immutable)?
 
-    let batch = Native.batch_create()
-    defer Native.batch_destroy(batch)
-    let pending = Pending { batch, staged: std.BTreeMap.new() }
+    let Head { staged, record, done } = move head
+    let pending = Pending { batch, staged }
     undo_above(s, mut pending, target)?
     if target < s.height { drop_checkpoints_above(s, batch, target)? }
     // Records at or below the new immutable height are no longer needed.
     for h in s.immutable + 1..=std.num.min(immutable, target) {
         Native.batch_delete(batch, height_key(KIND_UNDO, h))
     }
-    // A refused or failed change leaves its appends beyond the committed tails, where later
-    // appends overwrite them.
-    let files = Files {
-        blocks: Appender { kind: FILE_BLOCKS, limit: s.segments.blocks, tail: s.blocks_tail },
-        undo: Appender { kind: FILE_UNDO, limit: s.segments.undo, tail: s.undo_tail },
-    }
-    defer Files.close(mut files)
-    // A failed write of a segment leaves the disk in an unknown state, as a failed batch write does.
-    let (tip, appended) = apply(s, mut pending, mut files, target, blocks, immutable) catch {
-        e => {
-            if files.blocks.failed || files.undo.failed { s.unusable = true }
-            fail e
-        },
-    }
+    let (tip, appended) = apply(s, mut pending, mut files, target, blocks, immutable, move record, done)?
     pending.put_staged(blocks)
     Native.batch_put(batch, KEY_HEAD, head_value(height, immutable))
     if !s.derived { Native.batch_put(batch, KEY_TAIL, tail_value(files.blocks.tail, files.undo.tail)) }
@@ -338,37 +404,27 @@ priv fn write_change(mut s: Store, base: wire.Point, rollback_to: wire.Point, bl
     } else {
         appended ?? files.undo.tail.segment
     }
-    // A record must not reach the disk before the bytes that it names.
-    Files.sync(mut files, s.dir) catch {
-        e => {
-            s.unusable = true
-            fail e
-        },
-    }
-
     let written: u64 = 0
     Native.batch_data(batch, mut written)
-    let error: u64 = 0
-    if !sync { Native.write_options_set_sync(s.write, 0) }
-    Native.batch_write(s.db, s.write, batch, mut error)
-    if !sync { Native.write_options_set_sync(s.write, 1) }
-    if error != 0 {
-        s.unusable = true
-        check(error, "commit")?
+    Change {
+        height, immutable, tip, blocks_tail: files.blocks.tail, undo_tail: files.undo.tail, undo_first, written,
     }
-    age_snapshots(mut s, written)
+}
+
+/// Takes over what a written batch leaves.
+fn Store.publish(mut s: Store, change: Change) needs { Native } {
+    age_snapshots(mut s, change.written)
     s.marked = false
-    s.height = height
-    s.immutable = immutable
-    s.tip = tip
-    s.blocks_tail = files.blocks.tail
-    s.undo_tail = files.undo.tail
+    s.height = change.height
+    s.immutable = change.immutable
+    s.tip = change.tip
+    s.blocks_tail = change.blocks_tail
+    s.undo_tail = change.undo_tail
     // The write of a ledger store is synced, so no record names these files any more.
-    while !s.derived && s.undo_first < undo_first {
+    while !s.derived && s.undo_first < change.undo_first {
         let _ = Native.file_unlink(s.dir, FILE_UNDO, s.undo_first)
         s.undo_first += 1
     }
-    tip
 }
 
 /// The height of `point` on the chain, if it is there. Here and below, `at` reads a snapshot
@@ -379,6 +435,7 @@ pub fn Store.height_of(s: Store, point: wire.Point, at: Option<Snapshot> = .None
     match point {
         .Origin => .Some(0),
         .At { slot, hash } => {
+            if at is .None && s.offered_height(slot, hash) is .Some(height) { return .Some(height) }
             let .Some(record) = db_get(s.db, read, prefixed_key(KIND_HASH, hash))? else { return .None }
             let height = decode_height(record)?
             let entry = chain_at(s.db, read, height)?
@@ -390,6 +447,7 @@ pub fn Store.height_of(s: Store, point: wire.Point, at: Option<Snapshot> = .None
 pub fn Store.point_at(s: Store, height: u64, at: Option<Snapshot> = .None) -> Option<wire.Point>
     needs { Native } fails { Error } {
     let (read, tip) = view(s, at)?
+    if at is .None && height > tip && height <= s.height() { return .Some(s.offered_tip(height).point) }
     if height > tip { return .None }
     .Some(tip_at(s.db, read, height)?.point)
 }
@@ -398,6 +456,7 @@ pub fn Store.point_at(s: Store, height: u64, at: Option<Snapshot> = .None) -> Op
 pub fn Store.block_at(s: Store, height: u64, at: Option<Snapshot> = .None) -> Option<Vec<u8>>
     needs { Native } fails { Error } {
     let (read, tip) = view(s, at)?
+    if at is .None && height > tip && height <= s.height() { return .Some(s.offered_bytes(height).to_vec()) }
     if height == 0 || height > tip { return .None }
     let entry = chain_at(s.db, read, height)?
     let bytes = std.bytes.Bytes.zeroed(entry.place.len.to_u64())
@@ -635,7 +694,7 @@ priv fn tip_at(db: DbRef, read: ReadRef, height: u64) -> wire.Tip needs { Native
 }
 
 /// The block number at `height` of the chain that a change produces.
-priv fn number_at(s: Store, target: u64, blocks: Vec<Block>, height: u64) -> u64 needs { Native } fails { Error } {
+priv fn number_at(s: Store, target: u64, blocks: [Block], height: u64) -> u64 needs { Native } fails { Error } {
     if height > target { return blocks[height - target - 1].number }
     chain_at(s.db, s.read, height)?.number
 }
@@ -650,7 +709,7 @@ priv fn within_window(height: u64, number: u64, tip: u64, window: u64) -> bool {
 /// The immutable height after a change: the lowest one that the new tip can still roll back to,
 /// and never below the current one. Block numbers never fall along the chain, so the heights
 /// within the window form one range that ends at the tip.
-priv fn immutable_after(s: Store, target: u64, blocks: Vec<Block>) -> u64 needs { Native } fails { Error } {
+priv fn immutable_after(s: Store, target: u64, blocks: [Block]) -> u64 needs { Native } fails { Error } {
     if blocks.is_empty() { return s.immutable }
     let height = target + blocks.len()
     let tip = number_at(s, target, blocks, height)?
@@ -688,7 +747,7 @@ priv enum Staged {
 }
 
 /// The value that `staged` leaves at its key; `.None` when it deletes the key.
-priv fn staged_value(staged: Staged, blocks: Vec<Block>) -> Option<[u8]> {
+priv fn staged_value(staged: Staged, blocks: [Block]) -> Option<[u8]> {
     match staged {
         .Write { block, write, .. } => match blocks[block].writes[write] {
             .Put { value, .. } => .Some(value),
@@ -705,19 +764,8 @@ priv fn Pending.indexed(p: Pending, s: Store, index: ByteKey) -> bool needs { Na
     db_has(s.db, s.read, index.bytes)?
 }
 
-/// Appends to an undo record the value that `key` has before its next write: the staged one, or
-/// the stored one. True when the database does not hold the key.
-priv fn Pending.push_old(p: Pending, s: Store, blocks: Vec<Block>, key: ByteKey, mut record: std.bytes.Bytes) -> bool
-    needs { Native } fails { Error } {
-    if p.staged.get_view(key) is .Some(staged) {
-        push_undo_old(mut record, staged_value(staged, blocks))
-        return staged is .Write { fresh: true, .. }
-    }
-    !db_push_undo_old(s.db, s.read, key.bytes, mut record)?
-}
-
 /// Adds the staged records to the batch in key order.
-priv fn Pending.put_staged(p: Pending, blocks: Vec<Block>) needs { Native } {
+priv fn Pending.put_staged(p: Pending, blocks: [Block]) needs { Native } {
     p.staged.for_each { key, staged =>
         match staged {
             .Write { block, write, fresh } => match blocks[block].writes[write] {
@@ -782,6 +830,33 @@ priv fn undo_above(s: Store, mut pending: Pending, target: u64) needs { Native }
     }
 }
 
+/// Stages write `write` of block `block`: with `kept`, `record` gets the value that it replaces.
+priv fn stage_write(s: Store, mut staged: std.BTreeMap<ByteKey, Staged>, blocks: [Block], block: u64, write: u64,
+    kept: bool, mut record: std.bytes.Bytes) needs { Native } fails { Error } {
+    let key = match blocks[block].writes[write] {
+        .Put { key, .. } | .Delete { key } => ByteKey.new(prefixed_key(KIND_STATE, key)),
+    }
+    let fresh = false
+    if kept {
+        push_undo_key(mut record, key.bytes)
+        // The staged value, or the stored one.
+        if staged.get_view(key) is .Some(value) {
+            push_undo_old(mut record, staged_value(value, blocks))
+            fresh = value is .Write { fresh: true, .. }
+        } else {
+            fresh = !db_push_undo_old(s.db, s.read, key.bytes, mut record)?
+        }
+    }
+    staged.insert(move key, .Write { block, write, fresh })
+}
+
+/// The immutable height after the change of the chain to `target` blocks plus `blocks`.
+priv fn new_immutable(s: Store, target: u64, blocks: [Block], parent_immutable: u64) -> u64
+    needs { Native } fails { Error } {
+    let height = target + blocks.len()
+    if height <= parent_immutable { height } else { immutable_after(s, target, blocks)? }
+}
+
 /// Adds `blocks` above `target` to the change: their bytes and undo records go to the segment
 /// files, the records that name them to the batch. Returns the new tip, and the segment of the
 /// first undo record that the change appended.
@@ -790,12 +865,14 @@ priv fn apply(
     mut pending: Pending,
     mut files: Files,
     target: u64,
-    blocks: Vec<Block>,
+    blocks: [Block],
     immutable: u64,
+    // One undo record at a time is built in `record`, which holds the entries of the first `done`
+    // writes of the first block, staged before.
+    move record: std.bytes.Bytes,
+    done: u64,
 ) -> (wire.Tip, Option<u32>) needs { Native } fails { Error } {
     let tip = if target == s.height { s.tip } else { tip_at(s.db, s.read, target)? }
-    // One undo record at a time, built here.
-    let record = std.bytes.Bytes.new()
     let compress = !s.derived && blocks.len() > RAW_UNDO_BLOCKS
     let scratch = std.compress.deflate.CompressScratch.new()
     let packed: Vec<u8> = []
@@ -803,25 +880,15 @@ priv fn apply(
     let appended: Option<u32> = .None
     for i in 0..blocks.len() {
         let height = target + i + 1
-        if tip.point is .At { hash, .. } {
-            let follows = blocks[i].number == tip.number || blocks[i].number == tip.number.saturating_add(1)
-            if !follows || !std.bytes.eq(blocks[i].parent, hash) { fail .BrokenLink { height } }
-        }
+        check_link(tip, blocks[i], height)?
         let index = ByteKey.new(prefixed_key(KIND_HASH, blocks[i].hash))
         if pending.indexed(s, index)? { fail .DuplicateBlock { height } }
         // Only blocks that can still be undone need the values they replace.
         let kept = height > immutable
-        if kept { start_undo(mut record, blocks[i].writes.len()) }
-        for write in 0..blocks[i].writes.len() {
-            let key = match blocks[i].writes[write] {
-                .Put { key, .. } | .Delete { key } => ByteKey.new(prefixed_key(KIND_STATE, key)),
-            }
-            let fresh = false
-            if kept {
-                push_undo_key(mut record, key.bytes)
-                fresh = pending.push_old(s, blocks, key, mut record)?
-            }
-            pending.staged.insert(move key, .Write { block: i, write, fresh })
+        let from = if i == 0 { done } else { 0 }
+        if kept && from == 0 { start_undo(mut record, blocks[i].writes.len()) }
+        for write in from..blocks[i].writes.len() {
+            stage_write(s, mut pending.staged, blocks, i, write, kept, mut record)?
         }
         if kept && s.derived {
             Native.batch_put(pending.batch, height_key(KIND_UNDO, height), record.view_of())

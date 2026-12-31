@@ -518,7 +518,9 @@ def injected_failure(h, switch, point, error, text):
     return f"reopened {state} state, then committed"
 
 
-def damaged_record_refused(h):
+def damaged_record_ends_recovery(h):
+    """A recovery ends at the first record of the log that is damaged, as one that a power loss
+    tore: the store opens at the last commit before it and takes new ones."""
     db = h.path("damaged")
     h.hold_then_kill(db, "A1 / A2")
     log = newest_log(db)
@@ -526,17 +528,83 @@ def damaged_record_refused(h):
         data = bytearray(handle.read())
     starts = log_records(data)
     expect(len(starts) >= 3, f"expected the identity and two commits in the log: {len(starts)}")
-    offset = starts[1] + 7 + 20  # inside the first acknowledged block, with more records after it
-    original = data[offset]
-    data[offset] ^= 0xFF
+    data[starts[1] + 7 + 20] ^= 0xFF  # inside the first block, with the second one after it
     with open(log, "wb") as handle:
         handle.write(data)
-    code, out, err = h.run(db, "open", "lab-a")
-    expect(code == 6 and "Corruption" in err, f"a damaged log was accepted: {code} {out}{err}")
-    data[offset] = original
-    with open(log, "wb") as handle:
-        handle.write(data)
-    expect("block=A2" in h.ok(db, "open", "lab-a"), "the repaired log did not restore A2")
+    empty = h.path("no-blocks")
+    h.ok(empty, "init", "lab-a")
+    expect(h.dump(db) == h.dump(empty), "not the state before the damaged record")
+    h.check(db)
+    h.ok(db, "apply", "lab-a", "A1", "A2")
+    expect(h.dump(db) == h.dump(h.fresh("two", "A1 A2")), "no commits after the recovery")
+
+
+def soon_states(h, *names):
+    """The dumps of the chain A1 to each of `names`."""
+    blocks = ["A1", "A2", "A3", "A4", "A5", "A6"]
+    return {name: h.dump(h.fresh(f"to-{name}", " ".join(blocks[: blocks.index(name) + 1]))) for name in names}
+
+
+def rollback_into_offered_blocks(h):
+    """A rollback into blocks in flight waits for them, then switches as one change."""
+    db = h.fresh("soon-switch", "A1 A2 A3")
+    out = h.ok(db, "apply", "lab-a", "--soon", "A4", "/", "A5", "/", "~A3", "B4", "B5")
+    expect(out.count("offered") == 3 and "committed" in out, out)
+    expect(h.dump(db) == h.dump(h.fresh("direct", "A1 A2 A3", "B4 B5")), "not the state of a direct build")
+    h.check(db)
+
+
+def crash_with_offered_blocks(h):
+    """Kill before the k-th file-changing call of three background commits, for every k: each reopen
+    gives a prefix of the chain, the full one once "committed" was printed."""
+    base = h.fresh("soon-base", "A1 A2 A3")
+    states = soon_states(h, "A3", "A4", "A5", "A6")
+    seen = {name: 0 for name in states}
+    for k in range(1, 1000):
+        db = h.copy(base, "soon-sweep")
+        fault = KillAt(k)
+        status, out = h.traced(db, "--soon A4 / A5 / A6", fault)
+        if not fault.hit:
+            expect(status == 0 and "committed" in out, f"no fault: {status} {out}")
+            break
+        expect(status == -signal.SIGKILL, f"call {k}: exit {status}")
+        state = h.dump(db)
+        names = [name for name, value in states.items() if value == state]
+        expect(names, f"call {k} ({fault.calls[-1]}): a partial state:\n{state}")
+        expect("committed" not in out or names[0] == "A6", f"call {k}: acknowledged block lost")
+        seen[names[0]] += 1
+        rest = ["A4", "A5", "A6"][["A3", "A4", "A5", "A6"].index(names[0]):]
+        if rest:
+            h.ok(db, "apply", "lab-a", *rest)
+        expect(h.dump(db) == states["A6"], f"call {k}: the chain did not go on after recovery")
+        shutil.rmtree(db)
+    else:
+        raise Failure("the sweep did not finish")
+    return f"{sum(seen.values())} kill points, " + ", ".join(f"{count} reopened {name}" for name, count in seen.items())
+
+
+def failed_background_commit(h, point, error, text):
+    """A failed sync or write of a background commit: reported, never "committed", the store refuses
+    writes, and it reopens at a prefix of the chain."""
+    db = h.fresh(f"soon-{point}", "A1 A2 A3")
+    fault = Fault(point, error)
+    status, out = h.traced(db, "--soon A4 / A5 / A6", fault)
+    expect(fault.hit, f"no {point} to fail: {fault.trace}")
+    expect(status == 5 and text in out and "committed" not in out, f"{status} {out}")
+    states = soon_states(h, "A3", "A4")
+    state = h.dump(db)
+    expect(state in states.values(), f"not a prefix:\n{state}")
+    h.check(db)
+
+
+def stop_with_offered_blocks(h):
+    """A close with blocks in flight keeps a prefix of them, and no part of the others."""
+    db = h.fresh("soon-stop", "A1 A2 A3")
+    out = h.ok(db, "apply", "lab-a", "--soon", "--drop", "A4", "/", "A5", "/", "A6")
+    expect(out.count("offered") == 3 and "committed" not in out, out)
+    states = soon_states(h, "A4", "A5", "A6")
+    expect(h.dump(db) in states.values(), "not a prefix of the offered blocks")
+    h.check(db)
 
 
 def private_tmpfs(target, size):
@@ -700,7 +768,14 @@ def main():
         step("segment rotation and undo segment removal", segment_rotation)
         step("crash at every file-changing call of a segment rotation", crash_during_rotation)
         step("damaged and missing segments refused", damaged_segments_refused)
-        step("damaged acknowledged record refused", damaged_record_refused)
+        step("a damaged log record ends the recovery before it", damaged_record_ends_recovery)
+        step("a rollback into blocks in flight", rollback_into_offered_blocks)
+        step("crash at every file-changing call of background commits", crash_with_offered_blocks)
+        for title, point, error, text in (("fdatasync", "sync", errno.EIO, "Input/output error"),
+                                          ("log write", "write", errno.ENOSPC, "No space left"),
+                                          ("segment fdatasync", "segsync", errno.EIO, "Input/output error")):
+            step(f"a background commit with a failed {title}", failed_background_commit, point, error, text)
+        step("a close with blocks in flight", stop_with_offered_blocks)
     finally:
         if "--keep" in sys.argv:
             print(f"kept {root}")

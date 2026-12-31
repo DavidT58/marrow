@@ -47,6 +47,8 @@ priv struct Node {
     last_progress_ms: u64
     delay_ms: Option<u64> = .None
     stalled: Option<Stall> = .None
+    /// Adopted blocks whose log line waits until they are durable.
+    offered: std.VecDeque<Offered> = std.VecDeque.new()
     /// The pool id of the newest block, for the tip metrics.
     issuer: Option<[u8; 28]> = .None
     /// The Genesis State Machine after the last selection round.
@@ -178,6 +180,10 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
         n.front.expire(mut inbound, mut links, mut db, mut n.pool) catch {
             serve.Error { reason } => fail Error { reason },
         }
+        // A commit that ended is taken, and the next one starts.
+        db.pump() catch { e => fail Error { reason: e.describe() } }
+        report_committed(mut n, db)
+        n.sync.hold(db.full())
         let step = evaluate(mut n, clock())?
         for id in step.close {
             if n.sync.refusal(id) is .Some(reason) {
@@ -242,7 +248,10 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
             report_starved_ms = after.mono_ms + 60_000
         }
         dispatch(mut n, mut links, mut inbound, after.mono_ms)?
-        let writing = n.history.write_part(mut db) catch { e => fail Error { reason: e.describe() } }
+        // A checkpoint write waits for the running commit: at the tip, take a turn when there is none.
+        let writing = if db.settled() || n.bulk {
+            n.history.write_part(mut db) catch { e => fail Error { reason: e.describe() } }
+        } else { false }
         let end = clock()
         forward_turn(mut forward, mut n.log)
         let asked = forward.wanted()
@@ -260,7 +269,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
         // another ready candidate need not produce another network event.
         let maximum: u64 = if more || early || outputs || mutating || inspecting || writing || api_work.busy
             || inbound.inputs().read_again() { 0 }
-            else if api_work.retry || inbound.needs_poll() { 1 } else { 10 }
+            else if api_work.retry || inbound.needs_poll() || !db.settled() { 1 } else { 10 }
         wait_ms = timeout(end.mono_ms, next, maximum)
         continue
     }
@@ -486,11 +495,34 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     data.set_fd_ceiling(ceiling)
     report_as(mut n.log, .Lifecycle, .Info, "${profile.name} relay listening at validated height ${db.height()}")
     errdefer guard.request_stop()
+    // The loop offers a new block before it is durable (store/ahead.blood).
+    db.commit_in_background() catch { e => fail Error { reason: e.describe() } }
     work(mut n, mut guard, mut db, mut inbound, mut links, mut dns, mut metrics, mut data, mut forward, info,
         source, dialect, launch, profile, pool_seed, settings.stop_at)?
+    db.settle() catch { e => fail Error { reason: e.describe() } }
+    report_committed(mut n, db)
     report_as(mut n.log, .ShutdownRequested, .Info, "stopping at validated height ${db.height()}")
     if settings.stop_at.is_none() { leave_clean(mut db, mut n.log) }
     forward_turn(mut forward, mut n.log)
+}
+
+// A block that the loop adopted and that is not durable yet.
+@derive(Copy)
+priv struct Offered {
+    height: u64
+    number: u64
+    slot: u64
+    hash: [u8; 32]
+}
+
+// The log says "committed" only for a block that a crash cannot lose.
+priv fn report_committed(mut n: Node, db: store.Store) needs { std.sys.Stdio } {
+    while n.offered.front() is .Some(block) && (db.settled() || block.height <= db.durable_height()) {
+        let hash = std.enc.hex_32(block.hash)
+        report_as(mut n.log, .AddedToChain { newtip: "$hash@${block.slot}" }, .Info,
+            "committed block ${block.number} at slot ${block.slot}, $hash")
+        let _ = n.offered.pop_front()
+    }
 }
 
 // Marks a clean stop: the next start then trusts the store as it is. A --shutdown-on-* limit or any

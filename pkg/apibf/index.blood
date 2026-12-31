@@ -5,9 +5,11 @@ priv const FORMAT: u32 = 6
 
 // The rows of the many accounts that an epoch boundary changes are staged in pages over several
 // turns, so that blocks go on meanwhile: for this long in a turn, and only one page in the turn
-// of a new block.
+// of a new block. The index takes them in pages too.
 priv const SLICE_NS: u64 = 10_000_000
 priv const PAGE_ROWS: u64 = 256
+// The index takes more rows than this at the tip in slices.
+priv const SLICED_ROWS: u64 = 4096
 
 pub linear struct Service {
     priv index: Option<bfhistory.Index>
@@ -33,6 +35,10 @@ priv struct Context {
     staged: Option<Staged> = .None
     // The tip of the ledger database at the last step.
     seen: Option<wire.Tip> = .None
+    // Whether the index was current after its last step, and whether it only waits for a commit
+    // since: then reads wait for it.
+    was_current: bool = false
+    lagging: bool = false
 }
 
 // A block on the way into the index.
@@ -42,6 +48,8 @@ priv struct Staged {
     rows: Rows
     // The supply at the block, when it was the tip of the ledger database.
     supply: Option<(wire.Tip, bfnetwork.Supply)>
+    // The rows on their way into the index, once all are staged.
+    append: Option<store.Staging> = .None
 }
 
 // The rows that are staged in pages: what they need of the ledger is taken.
@@ -90,11 +98,12 @@ pub fn Service.indexed(s: Service) -> Option<wire.Tip> {
     if s.index is .Some(index) { .Some(index.store().tip()) } else { .None }
 }
 
-/// Whether the index stages the rows of a large block, as at an epoch boundary.
-pub fn Service.publishing(s: Service) -> bool { s.data.staged.is_some() }
+/// Whether the index publishes the block of the tip in later turns: it stages the rows of a large
+/// block, as at an epoch boundary, or waits for a commit.
+pub fn Service.publishing(s: Service) -> bool { s.data.staged.is_some() || s.data.lagging }
 
-/// Whether the answer to `route` needs the index while it stages a large block. Ask it again in
-/// a later turn: the index publishes the block whole.
+/// Whether the answer to `route` needs the index while it publishes. Ask it again in a later turn:
+/// the index publishes a block whole.
 pub fn Service.waits(s: Service, route: bfroute.Route) -> bool fails { apitypes.Error } {
     if !s.publishing() { return false }
     match bfnetwork.route(route.path)? {
@@ -117,10 +126,12 @@ pub fn Service.advance(mut s: Service, db: store.Store, history: chainstore.Hist
             index.close()
             s.data.source = .None
             s.data.staged = .None
+            s.data.lagging = false
             s.stopped = true
             fail e
         },
     }
+    if result is .Continue { .. } { s.data.was_current = index.current(db) }
     match result {
         .Rebuild => {
             s.data.source = .None
@@ -155,6 +166,12 @@ priv enum Progress { Rebuild, Continue { busy: bool } }
 priv fn step(mut index: bfhistory.Index, mut data: Context, db: store.Store, history: chainstore.History,
     live: ledger.State, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16])
     -> Progress needs { store.Native, headers.Native, plutus.Native } fails { apitypes.Error } {
+    // In the node's loop the ledger store commits on a worker thread: then the index does too. It
+    // takes a block once the ledger store holds it, and the next once its own rows are durable.
+    if db.in_background() { index.commit_in_background()? }
+    index.pump()?
+    data.lagging = data.was_current && (!db.settled() || !index.settled())
+    if !db.settled() || !index.settled() { return .Continue { busy: false } }
     let new_block = data.seen != .Some(db.tip())
     data.seen = .Some(db.tip())
     // A new block goes first: forward it before more rows of an earlier one.
@@ -200,17 +217,40 @@ priv fn step(mut index: bfhistory.Index, mut data: Context, db: store.Store, his
     publish(mut index, mut data, db, live, Staged { job, batch, rows, supply }, deadline)?
 }
 
-// Stages pages of the rows of `staged` until `deadline`, and once they are whole writes them.
+// Stages pages of the rows of `staged` until `deadline`, and once they are whole writes them; many
+// rows go into the index in slices until the deadline, too.
 priv fn publish(mut index: bfhistory.Index, mut data: Context, db: store.Store, live: ledger.State,
     move staged: Staged, deadline: u64) -> Progress needs { store.Native } fails { apitypes.Error } {
-    while !staged.rows.step(index.store(), mut staged.batch)? {
+    if staged.append is .None {
+        while !staged.rows.step(index.store(), mut staged.batch)? {
+            if std.perf.now_ns() >= deadline {
+                data.staged = .Some(move staged)
+                return .Continue { busy: true }
+            }
+        }
+        let rows = std.mem.replace(mut staged.batch, bfrows.Batch.new()).finish()
+        if rows.len() <= SLICED_ROWS || staged.job.height != db.height() {
+            let applied = index.apply(db, staged.job, move rows)?
+            return published(mut index, mut data, db, live, applied, staged.supply)?
+        }
+        staged.append = .Some(index.stage(db, staged.job, move rows)?)
+    }
+    let .Some(append) = staged.append.take() else { fail .Internal { reason: "no rows to append" } }
+    while !index.step_staged(mut append, PAGE_ROWS)? {
         if std.perf.now_ns() >= deadline {
+            staged.append = .Some(move append)
             data.staged = .Some(move staged)
             return .Continue { busy: true }
         }
     }
-    let Staged { job, batch, supply, .. } = move staged
-    let applied = index.apply(db, job, batch.finish())?
+    let applied = index.apply_staged(db, staged.job, move append)?
+    published(mut index, mut data, db, live, applied, staged.supply)?
+}
+
+// The state after the rows of the block at the tip of the ledger database went into the index.
+priv fn published(mut index: bfhistory.Index, mut data: Context, db: store.Store, live: ledger.State,
+    applied: bool, supply: Option<(wire.Tip, bfnetwork.Supply)>) -> Progress needs { store.Native }
+    fails { apitypes.Error } {
     if !applied || !index.current(db) { return .Continue { busy: true } }
     if supply is .Some(selected) {
         data.selected = .Some(selected)

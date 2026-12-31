@@ -28,8 +28,10 @@ priv fn drop(mut n: Node, mut links: uplink.Uplink, mut h: hub.Hub, id: u64) nee
 }
 
 priv fn connect(mut n: Node, mut dns: resolver.Resolver, mut links: uplink.Uplink, mut h: hub.Hub, now: density.Now)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc } fails { Error, std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.os.Libc, transport.Sockets }
+    fails { Error, std.sys.IoError } {
     let events = n.network.poll(mut dns, mut links, mut h, now.mono_ms) catch { e => fail Error { reason: e.describe() } }
+    links.reset_dials()?
     for event in events {
         match event {
             .Active { peer } => {
@@ -45,10 +47,12 @@ priv fn connect(mut n: Node, mut dns: resolver.Resolver, mut links: uplink.Uplin
             },
             .Quiesce { id } => {
                 let .Some(i) = n.active.find_index({ peer => peer.id == id }) else {
+                    report(mut n.log, .Info, "closing peer $id: demoted before its protocols started")
                     drop(mut n, mut links, mut h, id)
                     continue
                 }
                 let .Some(drain) = n.sync.retire(id) else {
+                    report(mut n.log, .Info, "closing peer $id: demoted without a ChainSync session")
                     drop(mut n, mut links, mut h, id)
                     continue
                 }
@@ -76,10 +80,10 @@ priv fn receive(mut n: Node, now: density.Now, id: u64, number: u16, bytes: [u8]
     if (number == uplink.CHAIN_SYNC || number == uplink.BLOCK_FETCH) &&
         n.active.find_index({ peer => peer.id == id }) is .Some(i) && n.active[i].drain.take() is .Some(drain) {
         let stream: pipeline.Stream = if number == uplink.CHAIN_SYNC { .ChainSync } else { .BlockFetch }
-        drain.receive(stream, bytes) catch {
+        drain.receive(now.mono_ms, stream, bytes) catch {
             headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
             error => {
-                report(n.log, .Warn, "peer $id, retiring protocol $number: $error")
+                report(mut n.log, .Warn, "peer $id, retiring protocol $number: $error")
                 return false
             },
         }
@@ -112,6 +116,7 @@ priv fn notice(mut n: Node, mut db: store.Store, event: uplink.Notice, mut reply
     match event {
         .Closed { peer, opened, cause } => {
             if cause != .Local { n.failures += 1 }
+            report(mut n.log, .Info, "peer ${peer.id} at ${peer.address} closed: ${closed_because(cause)}")
             if opened { n.front.close_reverse(mut db, mut n.pool, peer.id) }
             forget(mut n, peer.id)
             n.network.closed(now.mono_ms, peer)
@@ -124,6 +129,19 @@ priv fn notice(mut n: Node, mut db: store.Store, event: uplink.Notice, mut reply
         .Message { session, protocol, bytes } => return response(mut n, now, session.peer.id, protocol, bytes, mut reply),
     }
     .Continue
+}
+
+/// Why the uplink ended a connection, for the log.
+fn closed_because(cause: uplink.Cause) -> str {
+    match cause {
+        .Socket(_) => "the connection ended",
+        .Declined => "it refused our versions",
+        .Fault(_) => "a message of the peer was not valid or was refused",
+        .KeepAlive => "a KeepAlive response that no ping asked for",
+        .Timeout { protocol } => "no reply on protocol $protocol in time",
+        .Stalled => "a message or our output stalled",
+        .Local => "this node closed it",
+    }
 }
 
 priv fn response(mut n: Node, now: density.Now, id: u64, protocol: u16, bytes: [u8], mut reply: std.bytes.Bytes)
@@ -142,7 +160,9 @@ priv fn response(mut n: Node, now: density.Now, id: u64, protocol: u16, bytes: [
     if !accepted {
         if protocol == uplink.CHAIN_SYNC { n.bad_headers += 1 }
         if n.sync.refusal(id) is .Some(reason) {
-            report(n.log, .Warn, "peer $id, protocol $protocol: $reason")
+            report(mut n.log, .Warn, "peer $id, protocol $protocol: $reason")
+        } else if n.sync.closing(id) is .Some(why) {
+            report(mut n.log, .Info, "closing peer $id: $why")
         }
         return .Reject
     }
@@ -178,12 +198,17 @@ priv fn send(mut n: Node, mut links: uplink.Uplink, mut h: hub.Hub, i: u64, now:
     true
 }
 
-priv fn dispatch(mut n: Node, mut links: uplink.Uplink, mut h: hub.Hub, now: u64) needs { std.sys.Net, std.sys.Poll }
-    fails { std.sys.IoError } {
+priv fn dispatch(mut n: Node, mut links: uplink.Uplink, mut h: hub.Hub, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
     let i: u64 = 0
     while i < n.active.len() {
         let id = n.active[i].id
+        // A demoted peer whose reply is overdue goes as a hot one would: the connection closes.
         if !send(mut n, mut links, mut h, i, now)? {
+            report(mut n.log, .Info, "closing peer $id: it cannot take our messages")
+            drop(mut n, mut links, mut h, id)
+        } else if n.active[i].drain is .Some(drain) && drain.expired(now) {
+            report(mut n.log, .Info, "closing peer $id: demoted, and its reply is not there within its time limit")
             drop(mut n, mut links, mut h, id)
         } else if n.active[i].drain is .Some(drain) && drain.done() && n.active[i].inventory.is_done() {
             let _ = n.active.swap_remove(i) catch { std.NotFound {} => assert false }

@@ -37,7 +37,7 @@ priv struct Node {
     samples: Samples
     release: rejection.Release
     pool_policy: admit.Capacity
-    log: operator.Log
+    log: Logger
     failure: Option<str> = .None
     failures: u64 = 0
     bad_headers: u64 = 0
@@ -102,14 +102,14 @@ priv fn incoming(mut n: Node, mut db: store.Store, event: hub.Notice, mut reply:
 
 // Check only a recovered or newly committed tip. A peer announcement,
 // header or partial replay cannot complete a supervisor's sync request.
-priv fn at_limit(log: operator.Log, limit: Option<operator.StopAt>, tip: wire.Tip) -> bool needs { std.sys.Stdio } {
+priv fn at_limit(mut log: Logger, limit: Option<operator.StopAt>, tip: wire.Tip) -> bool needs { std.sys.Stdio } {
     let .Some(target) = limit else { return false }
     let .At { slot, .. } = tip.point else { return false }
     let reached = match target {
         .Block(number) => tip.number >= number,
         .Slot(at) => slot >= at,
     }
-    if reached { report(log, .Info, "reached shutdown limit at block ${tip.number}, slot $slot") }
+    if reached { report_as(mut log, .ShutdownAtLimit, .Info, "reached shutdown limit at block ${tip.number}, slot $slot") }
     reached
 }
 
@@ -130,12 +130,14 @@ priv fn evaluate(mut n: Node, now: density.Now) -> syncer.Step
 
 priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut inbound: hub.Hub,
     mut links: uplink.Uplink, mut dns: resolver.Resolver, mut metrics: monitor.Server, mut data: api.Server,
-    source: str, dialect: topology.Dialect,
+    mut forward: tracerforward.Forwarder, info: monitor.Info, source: str, dialect: topology.Dialect,
     launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16], stop_at: Option<operator.StopAt>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio,
-        store.Native, headers.Native, plutus.Native, std.os.Libc, lifecycle.Native, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio,
+        store.Native, headers.Native, plutus.Native, std.os.Libc, lifecycle.Native, std.tasks.Tasks, transport.Sockets }
     fails { Error, std.sys.IoError, headers.NativeFault } {
     let wait_ms: u64 = 0
+    let starved_reported: u64 = 0
+    let report_starved_ms: u64 = 0
     let hub_inputs = transport.ReadWatch.new()
     let api_inputs = transport.ReadWatch.new()
     // The reference reads the ledger age and the fetch mode before it sets its first targets.
@@ -150,10 +152,10 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
             .Some(.Reload) => {
                 try {
                     reload(mut n, now, source, dialect)?
-                    report(n.log, .Info, "reloaded topology")
+                    report_as(mut n.log, .TopologyReloaded, .Info, "reloaded topology")
                 } catch {
-                    Error { reason } => report(n.log, .Warn, "topology unchanged: $reason"),
-                    std.sys.IoError { path, kind } => report(n.log, .Warn, "topology unchanged: $path: $kind"),
+                    Error { reason } => report_as(mut n.log, .TopologyUnchanged, .Warn, "topology unchanged: $reason"),
+                    std.sys.IoError { path, kind } => report_as(mut n.log, .TopologyUnchanged, .Warn, "topology unchanged: $path: $kind"),
                 }
             },
             .None => {},
@@ -179,7 +181,9 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
         for id in step.close {
             if n.sync.refusal(id) is .Some(reason) {
                 n.bad_headers += 1
-                report(n.log, .Warn, "peer $id: $reason")
+                report(mut n.log, .Warn, "peer $id: $reason")
+            } else if n.sync.closing(id) is .Some(why) {
+                report(mut n.log, .Info, "closing peer $id: $why")
             }
             drop(mut n, mut links, mut inbound, id)
         }
@@ -187,7 +191,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
         let mutating = step.trial.is_some()
         if move step.trial is .Some(trial) {
             choose(mut n, mut links, mut inbound, mut db, move trial)?
-            if at_limit(n.log, stop_at, db.tip()) {
+            if at_limit(mut n.log, stop_at, db.tip()) {
                 guard.request_stop()
                 break
             }
@@ -201,7 +205,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
             _ => ?,
         }
         if n.pool.revision() != before { n.front.responder.pool_changed() }
-        if api_work.warning is .Some(text) { report(n.log, .Warn, text) }
+        if api_work.warning is .Some(text) { report(mut n.log, .Warn, text) }
         let inspecting = n.front.inspections(mut inbound, db, n.history, n.ledger, launch, profile, seed) catch {
             serve.Error { reason } => fail Error { reason },
             _ => ?,
@@ -215,12 +219,22 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
             serve.Error { reason } => fail Error { reason },
             _ => ?,
         }
-        for line in n.front.take_notices() { report(n.log, .Warn, line) }
-        if db.check_kept() is .Some(line) { report(n.log, .Warn, line) }
+        for line in n.front.take_notices() { report(mut n.log, .Warn, line) }
+        for line in n.pool.take_warnings() { report(mut n.log, .Warn, line) }
+        if db.check_kept() is .Some(line) { report(mut n.log, .Warn, line) }
+        // At most once a minute: a listener waited for a descriptor or memory.
+        let starved: u64 = inbound.stats().starved + metrics.starved() + data.starved()
+        if starved > starved_reported && after.mono_ms >= report_starved_ms {
+            report(mut n.log, .Warn, "out of descriptors or memory for new connections: accepting stopped for a moment ($starved times since the start)")
+            starved_reported = starved
+            report_starved_ms = after.mono_ms + 60_000
+        }
         dispatch(mut n, mut links, mut inbound, after.mono_ms)?
         let writing = n.history.write_part(mut db) catch { e => fail Error { reason: e.describe() } }
         let end = clock()
-        let state = if metrics.has_clients() {
+        forward_turn(mut forward, mut n.log)
+        let asked = forward.wanted()
+        let state = if metrics.has_clients() || asked {
             let current = health(n, end, db, inbound.stats(), links.stats())?
             current.blockfrost_slot = api_work.indexed
             current.blockfrost_current = api_work.current
@@ -228,6 +242,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
             sample_resources(mut n.samples, end.mono_ms, mut current)
             current
         } else { monitor.State {} }
+        if asked { forward.answer(trace_snapshot(info, state)) }
         metrics.turn(state, monitor.Now { unix_ms: end.unix_ms, mono_ms: end.mono_ms })?
         // Either socket family can have work. Never sleep after a selection:
         // another ready candidate need not produce another network event.
@@ -248,8 +263,10 @@ priv struct Starting {
     fault: Option<std.sys.IoError> = .None
 }
 
-priv fn startup_turn(mut boot: Starting, mut guard: lifecycle.Guard, mut metrics: monitor.Server, height: u64) -> bool
-    needs { std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, lifecycle.Native } {
+priv fn startup_turn(mut boot: Starting, mut guard: lifecycle.Guard, mut metrics: monitor.Server,
+    mut forward: tracerforward.Forwarder, mut log: Logger, info: monitor.Info, height: u64) -> bool
+    needs { std.sys.Fs, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio,
+        std.os.Libc, lifecycle.Native } {
     let ns = std.perf.now_ns()
     if ns < boot.next_ns { return true }
     boot.next_ns = ns + 2_000_000
@@ -257,7 +274,10 @@ priv fn startup_turn(mut boot: Starting, mut guard: lifecycle.Guard, mut metrics
         if guard.stopping()? { return false }
         let now = clock()
         let progress = monitor.State { recovery_height: .Some(height), recovery_target: .Some(boot.target) }
-        if metrics.has_clients() { sample_resources(mut boot.samples, now.mono_ms, mut progress) }
+        forward_turn(mut forward, mut log)
+        let asked = forward.wanted()
+        if metrics.has_clients() || asked { sample_resources(mut boot.samples, now.mono_ms, mut progress) }
+        if asked { forward.answer(trace_snapshot(info, progress)) }
         metrics.turn(progress, monitor.Now { unix_ms: now.unix_ms, mono_ms: now.mono_ms })?
         true
     } catch {
@@ -271,13 +291,25 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     launch: genesis.Launch, source: str, dialect: topology.Dialect, identity: store.Identity,
     move state: ledger.State, version: str)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Clock, std.sys.Signals, std.sys.Stdio,
-        std.sys.Random, store.Native, headers.Native, plutus.Native, std.os.Libc, lifecycle.Native, std.tasks.Tasks }
+        std.sys.Random, store.Native, headers.Native, plutus.Native, std.os.Libc, lifecycle.Native, std.tasks.Tasks,
+        transport.Sockets }
     fails { Error, std.sys.IoError, headers.NativeFault } {
     let started = clock()
     let seed = std.sys.Random.bytes(32) catch { std.os.Errno { code } => fail std.sys.io_of(code, "entropy") }
     let pool_seed: [u8; 16] = [0; 16]
     let _ = std.slice.copy_bytes(mut pool_seed, seed.view_of()[16..])
     let p = launch.parameters
+    let options = trace_options(settings, profile.reference.node)
+    let ignored = !settings.tracers.is_empty() && !forwards(settings, profile.reference.node, options)
+    let warning = options.warning.clone()
+    let forward = open_forwarder(settings, profile.reference.node, move options, p, version, started.unix_ms)?
+    // Closed last, after the lines of the shutdown.
+    defer forward.close(TRACER_FLUSH_NS)
+    let log = Logger { config: settings.log, tap: forward.tap() }
+    if warning is .Some(text) { report(mut log, .Warn, "trace options: $text") }
+    if ignored {
+        report(mut log, .Warn, "nothing is forwarded to cardano-tracer: the configuration needs the new tracing and a Forwarder backend")
+    }
     let genesis_mode = launch.consensus_mode is .Some(name) && name == "GenesisMode"
     let roots = read_roots(source, dialect, p.network_magic, genesis_mode)?
     let documents = api.read_documents(settings) catch {
@@ -304,8 +336,11 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     let accepted = if settings.accept_limit is .Some(limit) { limit.hard } else { settings.admission.peers }
     let descriptors = lifecycle.raise_descriptors()
     if descriptors != 0 && descriptors < accepted.saturating_add(outgoing + OTHER_DESCRIPTORS) {
-        report(settings.log, .Warn, "the limit of open files is $descriptors, too low for $accepted inbound and $outgoing outbound connections: raise LimitNOFILE or ulimit -n")
+        report(mut log, .Warn, "the limit of open files is $descriptors, too low for $accepted inbound and $outgoing outbound connections: raise LimitNOFILE or ulimit -n")
     }
+    // The listeners leave the last descriptors to the store, the outbound peers and files.
+    let ceiling: u64 = if descriptors == 0 { std.u64.MAX }
+        else { descriptors.saturating_sub(std.num.min(256u64, std.num.max(32u64, descriptors / 4))) }
     let snapshots = serve.inbound_slots(settings.admission) + outgoing + api.slots(settings)
     let db = store.open(settings.database_path, identity, true, store.SnapshotLimits { count: snapshots }) catch {
         e => fail Error { reason: e.describe() },
@@ -322,11 +357,12 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     }
     let draining: Option<u64> = .None
     defer { let _ = metrics.shutdown(drain_budget(mut draining, settings.shutdown_ns)) }
-    for warning in metrics.warnings() { report(settings.log, .Warn, warning) }
+    metrics.set_fd_ceiling(ceiling)
+    for warning in metrics.warnings() { report(mut log, .Warn, warning) }
     let boot = Starting { target: db.height(), samples: Samples { path: settings.database_path.clone() } }
     let checking = std.perf.now_ns()
     if settings.validate_db {
-        let _ = db.verify_while({ _ => startup_turn(mut boot, mut guard, mut metrics, 0) }) catch {
+        let _ = db.verify_while({ _ => startup_turn(mut boot, mut guard, mut metrics, mut forward, mut log, info, 0) }) catch {
             store.Error.Interrupted => { if boot.fault is .Some(io) { fail io }; return },
             e => fail Error { reason: e.describe() },
         }
@@ -340,30 +376,31 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     let saved = replay.checkpoint_height()
     let (doing, done) = if settings.validate_db { ("validating", "validated") } else { ("replaying", "replayed") }
     if saved > 0 {
-        report(settings.log, .Info, "$doing ${db.height()} stored blocks against local checkpoint at height $saved")
+        report_as(mut log, .ReplayFromSnapshot, .Info, "$doing ${db.height()} stored blocks against local checkpoint at height $saved")
     } else if db.height() > 0 {
-        report(settings.log, .Info, "$doing ${db.height()} stored blocks from genesis")
+        report_as(mut log, .ReplayFromGenesis, .Info, "$doing ${db.height()} stored blocks from genesis")
     }
     loop {
-        if !startup_turn(mut boot, mut guard, mut metrics, replay.checked()) {
+        if !startup_turn(mut boot, mut guard, mut metrics, mut forward, mut log, info, replay.checked()) {
             if boot.fault is .Some(io) { fail io }
             return
         }
         let complete = replay.advance(db, mut state) catch { e => fail Error { reason: e.describe() } }
         if complete { break }
     }
-    let history = replay.finish(db, state, { height => startup_turn(mut boot, mut guard, mut metrics, height) }) catch {
+    let history = replay.finish(db, state, { height => startup_turn(mut boot, mut guard, mut metrics, mut forward, mut log, info, height) }) catch {
         chainstore.Error.Store { error: .Interrupted } => { if boot.fault is .Some(io) { fail io }; return },
         e => fail Error { reason: e.describe() },
     }
     let spent_ms = (std.perf.now_ns() - checking) / 1_000_000
     if saved > 0 {
-        report(settings.log, .Info, "recovered from local checkpoint at height $saved; $done ${state.height - saved} blocks in $spent_ms ms")
+        report_as(mut log, .Lifecycle, .Info, "recovered from local checkpoint at height $saved; $done ${state.height - saved} blocks in $spent_ms ms")
     } else if state.height > 0 {
-        report(settings.log, .Info, "$done ${state.height} stored blocks from genesis in $spent_ms ms")
+        report_as(mut log, .Lifecycle, .Info, "$done ${state.height} stored blocks from genesis in $spent_ms ms")
     }
     if guard.stopping()? { return }
-    if at_limit(settings.log, settings.stop_at, db.tip()) {
+    if at_limit(mut log, settings.stop_at, db.tip()) {
+        forward_turn(mut forward, mut log)
         guard.request_stop()
         return
     }
@@ -393,7 +430,7 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
         genesis_mode, min_big_ledger_peers: minimum, database: settings.database_path.clone(),
         gsm: if caught_up { .CaughtUp } else { .PreSyncing },
         release: admit.release(profile.reference.node), pool_policy,
-        log: settings.log, samples: move boot.samples,
+        log: move log, samples: move boot.samples,
         last_progress_ms: clock().mono_ms,
     }
     n.issuer = stored_issuer(n, db)?
@@ -414,7 +451,11 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
         }
     }
     let inbound = serve.listen_all(settings, incoming) catch { serve.Error { reason } => fail Error { reason }, _ => ? }
+    inbound.set_fd_ceiling(ceiling)
     defer { let _ = n.front.shutdown(move inbound, mut db, mut n.pool, drain_budget(mut draining, settings.shutdown_ns)) }
+    // As the reference, node-to-node connections reset on close: the listening port is then free
+    // at once for the next dial.
+    inbound.reset_accepted(serve.PEER)?
     // Dial from the listening port, as the reference and Dingo do, so that peer sharing names an
     // address that others can dial. The legacy subscription takes any port.
     if dialect != .Legacy { links.dial_from(dial_sources(settings.entry, serve.peer_addresses(inbound))) }
@@ -423,9 +464,11 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
         e => fail Error { reason: "data API: $e" },
     }
     defer data.close(mut db, mut n.pool)
-    report(n.log, .Info, "${profile.name} relay listening at validated height ${db.height()}")
+    data.set_fd_ceiling(ceiling)
+    report_as(mut n.log, .Lifecycle, .Info, "${profile.name} relay listening at validated height ${db.height()}")
     errdefer guard.request_stop()
-    work(mut n, mut guard, mut db, mut inbound, mut links, mut dns, mut metrics, mut data,
+    work(mut n, mut guard, mut db, mut inbound, mut links, mut dns, mut metrics, mut data, mut forward, info,
         source, dialect, launch, profile, pool_seed, settings.stop_at)?
-    report(n.log, .Info, "stopping at validated height ${db.height()}")
+    report_as(mut n.log, .ShutdownRequested, .Info, "stopping at validated height ${db.height()}")
+    forward_turn(mut forward, mut n.log)
 }

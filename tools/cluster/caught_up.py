@@ -15,6 +15,8 @@ it (hot). The subjects are Marrow `run`, Marrow `serve` and the stock node (--mo
      not trustable and one trustable
   p  the unedited official Prime mainnet topology; its ledger peers are the relays of the pools
   c  as g without bootstrap peers, which SIGHUP then adds and removes
+  h  a chain: a relay as g, and a second one whose only roots lead to the first; (b) counts the
+     seconds to the new tip and the connections that each closes after the stall (with --recovery)
 
 (d) The first sync of g and p ends in "caught up". (a) They restart at the tip and are read again
 after 180 s. (c) SIGHUP changes the bootstrap peers of c (not caught up) and g (caught up).
@@ -105,6 +107,11 @@ class Zone(threading.Thread):
             self.socket.sendto(header + query[12:end + 5] + record, client)
 
 
+def chain_groups(groups):
+    """The groups of the subjects: group h is the chain h, h2."""
+    return [g for group in groups for g in (("h", "h2") if group == "h" else (group,))]
+
+
 def proc_address(address):
     """A socket address as /proc/net/tcp writes it."""
     ip, port = address
@@ -116,7 +123,7 @@ class Connection:
 
     def __init__(self, subject, name, kind):
         self.subject, self.name, self.kind = subject, name, kind
-        self.opened, self.closed = time.monotonic(), None
+        self.opened, self.closed, self.closed_by = time.monotonic(), None, None
         self.chain_sync = None  # "hot" from the first ChainSync message, "done" after MsgDone
         self.raw, self.stream = bytearray(), bytearray()
 
@@ -158,7 +165,7 @@ class Forwarders:
             upstream = socket.create_connection(("127.0.0.1", target), timeout=5)
             upstream.settimeout(None)
         except OSError:
-            connection.closed = time.monotonic()
+            connection.closed, connection.closed_by = time.monotonic(), "peer"
             client.close()
             return
         back = threading.Thread(target=self.pump, args=(upstream, client, connection, None), daemon=True)
@@ -178,6 +185,7 @@ class Forwarders:
             pass
         if connection.closed is None:
             connection.closed = time.monotonic()
+            connection.closed_by = "subject" if observe else "peer"
         peers.hang_up(source, sink)
 
     def count(self, subject):
@@ -187,6 +195,12 @@ class Forwarders:
         return {kind: (len({c.name for c in live if c.kind == kind}),
                        len({c.name for c in live if c.kind == kind and c.chain_sync == "hot"}))
                 for kind in KINDS}
+
+    def closed(self, subject, since):
+        """The connections that `subject` closed after `since`."""
+        with self.lock:
+            return sum(c.subject == subject and c.closed_by == "subject" and c.closed >= since
+                       for c in self.connections)
 
 
 class Subject:
@@ -385,12 +399,30 @@ class Lab(cluster.Cluster):
         return json.loads(path.read_bytes())
 
     def make_subjects(self):
-        wanted = [(g, m) for g in self.lab_args.groups for m in self.lab_args.modes]
+        """One subject per group and mode; group h is a chain of two, the second behind the first."""
+        wanted = [(g, m) for g in chain_groups(self.lab_args.groups) for m in self.lab_args.modes]
         for number, (group, mode) in enumerate(wanted):
             subject = Subject(self, group, mode, number)
             self.subject_config(subject)
-            subject.write_topology(self.prime() if group == "p" else self.generic(group == "g"))
+            if group == "p":
+                value = self.prime()
+            elif group == "h2":
+                value = self.behind(mode)
+            else:
+                value = self.generic(group in ("g", "h"))
+            subject.write_topology(value)
             self.subjects.append(subject)
+
+    def behind(self, mode):
+        """The topology of the second relay of the chain: its only roots lead to the first one."""
+        port = next(s.port for s in self.subjects if s.name == f"h-{mode}")
+        names = {"boot": f"chain-boot-{mode}.lab", "public": f"chain-{mode}.lab"}
+        for kind, name in names.items():
+            ADDRESSES[name] = f"127.2.0.{len(ADDRESSES) % 250 + 1}"
+            ENDPOINTS.append((name, 3001, kind, port))
+        first = {"accessPoints": [{"address": names["public"], "port": 3001}], "advertise": False}
+        return {"localRoots": [], "publicRoots": [first], "useLedgerAfterSlot": -1,
+                "bootstrapPeers": [{"address": names["boot"], "port": 3001}]}
 
     def group(self, *groups):
         return [s for s in self.subjects if s.group in groups]
@@ -441,15 +473,15 @@ class Lab(cluster.Cluster):
         caught = {}
 
         def done(states):
-            for subject in self.group("g", "p"):
+            for subject in self.group("g", "p", "h", "h2"):
                 state = states[subject.name]
                 at_tip = state["slot"] is not None and self.upstream_tip - state["slot"] <= 60
                 if at_tip and state["fetch"] == "deadline" and subject.name not in caught:
                     caught[subject.name] = round(time.monotonic() - began)
-            return len(caught) == len(self.group("g", "p"))
+            return len(caught) == len(self.group("g", "p", "h", "h2"))
 
         self.watch(self.lab_args.first_sync, done)
-        self.points["d caught up after s"] = {s.name: caught.get(s.name) for s in self.group("g", "p")}
+        self.points["d caught up after s"] = {s.name: caught.get(s.name) for s in self.group("g", "p", "h", "h2")}
         log(f"first sync: {self.points['d caught up after s']}")
 
     def reload_bootstrap(self, groups, bootstrap, label):
@@ -480,9 +512,9 @@ class Lab(cluster.Cluster):
 
     def stall(self):
         """(b): no block for --stall seconds, then blocks again."""
-        watched = self.group("g", "p")
+        watched = self.group("g", "p", "h", "h2")
         self.watch(self.lab_args.settle)
-        self.checkpoint("b before", ["g", "p"])
+        self.checkpoint("b before", ["g", "p", "h", "h2"])
         states = self.sample()
         had = {s.name: {kind: states[s.name]["links"][kind][1] for kind in KINDS} for s in watched}
         self.forging(False)
@@ -517,38 +549,43 @@ class Lab(cluster.Cluster):
             return False
 
         self.watch(self.lab_args.stall, note)
-        self.checkpoint("b end of stall", ["g", "p"])
+        self.checkpoint("b end of stall", ["g", "p", "h", "h2"])
         forged_at = time.monotonic()
         self.forging(True)
-        resumed = {}
+        resumed, at_tip_after = {}, {}
 
         def back(states):
             note(states)
             for subject in watched:
                 state = states[subject.name]
                 at_tip = state["slot"] is not None and state["slot"] > last_slot
+                if at_tip:
+                    at_tip_after.setdefault(subject.name, round(time.monotonic() - forged_at))
                 if at_tip and state["marker"] and holds(subject.name, state):
                     resumed.setdefault(subject.name, round(time.monotonic() - forged_at))
-            return len(resumed) == len(watched)
+            # The chain of group h counts closes over the whole window.
+            return len(resumed) == len(watched) and "h" not in self.lab_args.groups
 
         self.watch(self.lab_args.recovery, back)
-        self.checkpoint("b after resume", ["g", "p"])
+        self.checkpoint("b after resume", ["g", "p", "h", "h2"])
         for subject in watched:
             events[subject.name]["links as before, seconds after resume"] = resumed.get(subject.name)
+            events[subject.name]["seconds to the new tip"] = at_tip_after.get(subject.name)
+            events[subject.name]["closes after resume"] = self.forwarders.closed(subject.name, forged_at)
         self.points["b stall"] = events
         log(f"stall from age {stopped_at - last_slot}: {events}")
 
     def execute(self):
         self.setup()
-        self.forwarders = Forwarders(self.owner)
         self.make_subjects()
+        self.forwarders = Forwarders(self.owner)
         # Warm up: a chain of some blocks before the subjects start.
         self.wait(lambda: len(self.observers["upstream"].snapshot()) >= self.lab_args.warm_blocks, 600)
         log("subjects start")
         self.began, self.began_unix = time.monotonic(), time.time()
         for subject in self.subjects:
             subject.start()
-        if self.group("g", "p"):
+        if self.group("g", "p", "h", "h2"):
             self.first_sync()
         if self.group("c"):
             self.watch(self.lab_args.settle)
@@ -563,7 +600,7 @@ class Lab(cluster.Cluster):
         if self.group("g"):
             self.reload_bootstrap(["g"], False, "g caught up, bootstrap removed")
             self.reload_bootstrap(["g"], True, "g caught up, bootstrap added")
-        if self.group("g", "p") and self.lab_args.stall:
+        if self.group("g", "p", "h", "h2") and self.lab_args.stall:
             self.stall()
 
     def owner(self, client):
@@ -605,7 +642,7 @@ class Lab(cluster.Cluster):
                 a, b = point[mine], point[theirs]
                 out[f"{label}: {mine} as stock"] = (a["hot"], a["fetch"]) == (b["hot"], b["fetch"])
 
-        for group in self.lab_args.groups:
+        for group in chain_groups(self.lab_args.groups):
             for mode in self.lab_args.modes:
                 if mode == "stock":
                     continue
@@ -634,6 +671,12 @@ class Lab(cluster.Cluster):
                     out[f"b: {mine} links again after the stall as stock"] = (
                         (a["links as before, seconds after resume"] is None) ==
                         (b["links as before, seconds after resume"] is None))
+                    if group in ("h", "h2"):
+                        out[f"b: {mine} reaches the new tip within 30 s of stock"] = (
+                            a["seconds to the new tip"] is not None and b["seconds to the new tip"] is not None
+                            and a["seconds to the new tip"] <= max(b["seconds to the new tip"], 30) + 30)
+                        out[f"b: {mine} closes no more connections than stock"] = (
+                            a["closes after resume"] <= b["closes after resume"] + 2)
         return out
 
     def gsm_events(self):
@@ -714,7 +757,7 @@ def parse_args(argv):
     parser.add_argument("--marrow", type=Path, required=True, help="marrow binary or release prefix")
     parser.add_argument("--node", choices=("10.1.4", "10.5.3"), default=RELEASE,
                         help="release of the stock nodes and of Marrow's profile")
-    parser.add_argument("--groups", type=chosen("gpc"), default=["g", "p", "c"])
+    parser.add_argument("--groups", type=chosen("gpch"), default=["g", "p", "c"])
     parser.add_argument("--modes", type=chosen(("stock", "run", "serve")), default=["stock", "run", "serve"])
     parser.add_argument("--stall", type=float, default=1560, help="seconds without a block (0: skip (b))")
     parser.add_argument("--warm-blocks", type=int, default=8, help="blocks before the subjects start")

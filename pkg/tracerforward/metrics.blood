@@ -1,0 +1,165 @@
+namespace tracerforward
+
+// The EKG store that `ekg-forward` reads: the metric names that cardano-node forwards, and the
+// answers to its three requests.
+
+/// The value of a metric.
+pub enum Value {
+    Gauge(u64)
+    Counter(u64)
+    /// A real number, forwarded as the text that Haskell's `show` writes.
+    Real(f64)
+    /// A label metric: its `k="v",...` pairs, or another text value.
+    Label(str)
+}
+
+pub struct Metric {
+    /// Without the `cardano.node.metrics.` prefix.
+    pub name: str
+    pub value: Value
+}
+
+/// The name that cardano-node forwards for the metric that its `PrometheusSimple` endpoint calls
+/// `cardano_node_metrics_<name>`: the EKG store writes the parts of these names with dots.
+pub fn stock_name(name: str) -> str {
+    let dotted = false
+    for prefix in ["peerSelection_", "connectionManager_", "inboundGovernor_", "served_", "blockfetchclient_",
+        "ChainSync_", "Mem_", "GSM_", "node_start_time"]
+    {
+        if name.starts_with(prefix) { dotted = true }
+    }
+    if !dotted { return name.clone() }
+    let (base, suffix) = split_suffix(name)
+    "${base.replace("_", ".")}$suffix"
+}
+
+/// The metric name and its type suffix.
+priv fn split_suffix(name: str) -> (str, str) {
+    for end in ["_int", "_counter", "_real"] {
+        if name.ends_with(end) { return (name[..name.len() - end.len()].clone(), end.clone()) }
+    }
+    (name.clone(), "")
+}
+
+/// Haskell's `show` of a `Double`: fixed notation from 0.1 up to 10^7, else one digit, a point,
+/// the other digits (at least one) and the exponent. Blood writes the same shortest digits.
+priv fn show_double(x: f64) -> str {
+    if x != x { return "NaN" }
+    if x < 0.0 { return "-${show_double(-x)}" }
+    if x - x != 0.0 { return "Infinity" }
+    let text = "$x"
+    if x == 0.0 || (x >= 0.1 && x < 1.0e7) {
+        return if text.contains(".") || text.contains("e") { text } else { "$text.0" }
+    }
+    let bytes = std.bytes.of_str(text)
+    // The digits of the mantissa, the number of them before the point, and Blood's exponent.
+    let digits: Vec<u8> = []
+    let point: Option<u64> = .None
+    let i: u64 = 0
+    while i < bytes.len() && bytes[i] != 'e' {
+        if bytes[i] == '.' { point = .Some(digits.len()) } else { digits.push(bytes[i]) }
+        i += 1
+    }
+    let exponent: i64 = 0
+    if i < bytes.len() {
+        let negative = bytes[i + 1] == '-'
+        for j in (if negative { i + 2 } else { i + 1 })..bytes.len() {
+            exponent = exponent * 10 + (bytes[j] - '0').to_i64()
+        }
+        if negative { exponent = -exponent }
+    }
+    let first: u64 = 0
+    while first + 1 < digits.len() && digits[first] == '0' { first += 1 }
+    let end = digits.len()
+    while end > first + 1 && digits[end - 1] == '0' { end -= 1 }
+    let power = (point ?? digits.len()).to_i64() - first.to_i64() - 1 + exponent
+    let head = std.text.from_utf8_lossy(digits[first..first + 1])
+    let tail = if end > first + 1 { std.text.from_utf8_lossy(digits[first + 1..end]) } else { "0" }
+    "${head}.${tail}e${power}"
+}
+
+/// A value as the store of one connection holds it.
+@derive(Eq)
+priv enum Stored {
+    Counter(u64),
+    Gauge(u64),
+    Text(str),
+}
+
+priv struct Sample {
+    name: str
+    value: Stored
+}
+
+priv fn stored(value: Value) -> Stored {
+    match value {
+        .Gauge(n) => .Gauge(std.num.min(n, 0x7fff_ffff_ffff_ffff)),
+        .Counter(n) => .Counter(std.num.min(n, 0x7fff_ffff_ffff_ffff)),
+        .Real(x) => .Text(show_double(x)),
+        .Label(text) => .Text(text.clone()),
+    }
+}
+
+/// What an EKG request asks for.
+priv enum Query {
+    All,
+    Named(Vec<str>),
+    Updated,
+}
+
+priv fn find(samples: [Sample], name: str) -> Option<u64> {
+    for i in 0..samples.len() {
+        if samples[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// `MsgResp` to `query` from the metrics of the node. `last` is what this connection saw: the
+/// store of `ekg-forward` gives each connection the changes since its last sample.
+priv fn reply_metrics(mut last: Vec<Sample>, move query: Query, prefix: str, metrics: [Metric]) -> std.bytes.Bytes {
+    let current: Vec<Sample> = []
+    for i in 0..metrics.len() {
+        current.push(Sample { name: "$prefix${metrics[i].name}", value: stored(metrics[i].value) })
+    }
+    let chosen: Vec<u64> = []
+    match move query {
+        .All => for i in 0..current.len() { chosen.push(i) },
+        .Updated => for i in 0..current.len() {
+            if find(last.view_of(), current[i].name) is .Some(at) && last[at].value == current[i].value { continue }
+            chosen.push(i)
+        },
+        .Named(names) => for i in 0..current.len() {
+            if names.contains(current[i].name.clone()) { chosen.push(i) }
+        },
+    }
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(1)
+    e.array(2)
+    e.u64(0)
+    begin_list(mut e, chosen.len())
+    for i in chosen {
+        e.array(2)
+        e.text(current[i].name)
+        e.array(2)
+        match current[i].value {
+            .Counter(n) => { e.u64(0); e.u64(n) },
+            .Gauge(n) => { e.u64(1); e.u64(n) },
+            .Text(text) => { e.u64(2); e.text(text) },
+        }
+    }
+    end_list(mut e, chosen.len())
+    // A request for named metrics leaves the others as the connection saw them.
+    for i in chosen {
+        let value = match current[i].value {
+            .Counter(n) => Stored.Counter(n),
+            .Gauge(n) => Stored.Gauge(n),
+            .Text(text) => Stored.Text(text.clone()),
+        }
+        match find(last.view_of(), current[i].name) {
+            .Some(at) => last[at].value = value,
+            .None => last.push(Sample { name: current[i].name.clone(), value }),
+        }
+    }
+    e.finish_bytes()
+}

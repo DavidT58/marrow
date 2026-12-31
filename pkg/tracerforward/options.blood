@@ -1,0 +1,266 @@
+namespace tracerforward
+
+// The keys of the node configuration that decide what is forwarded: `TraceOptions` and its
+// companions, as `trace-dispatcher` of each release reads them.
+
+/// The releases whose forwarding differs.
+@derive(Copy, Eq, Show)
+pub enum Release {
+    /// 10.1.x.
+    V10_1
+    /// 10.4.x and 10.5.x.
+    V10_4
+    /// 11.x.
+    V11
+}
+
+pub fn Release.of(version: str) -> Release {
+    if version.starts_with("10.1.") { .V10_1 } else if version.starts_with("11.") { .V11 } else { .V10_4 }
+}
+
+/// The largest configuration file that is read.
+priv const MAX_CONFIG_BYTES: u64 = 1_048_576
+
+/// The levels of `TraceOptions` for a namespace and those below it.
+priv struct Rule {
+    ns: str
+    /// `.Some(.None)` is `Silence`.
+    severity: Option<Option<Severity>> = .None
+    /// Whether `backends` names `Forwarder`.
+    forwarder: Option<bool> = .None
+    detail: Option<u64> = .None
+}
+
+pub struct Options {
+    priv release: Release
+    priv rules: Vec<Rule>
+    /// `TraceOptionNodeName`.
+    pub node_name: Option<str> = .None
+    pub metrics_prefix: str
+    /// The capacity of the queue of trace objects.
+    pub queue_capacity: u64
+    /// The longest wait between two connection attempts.
+    pub max_delay_s: u64
+    /// Why the trace keys of the file are not used.
+    pub warning: Option<str> = .None
+}
+
+/// The options of the built-in configuration of `release`: the root at `Notice`, `ChainDB` at
+/// `Info`, and on node 10 the `Forwarder` backend.
+pub fn Options.defaults(release: str) -> Options {
+    let kind = Release.of(release)
+    let rules: Vec<Rule> = [
+        Rule { ns: "", severity: .Some(.Some(.Notice)), forwarder: .Some(kind != .V11), detail: .Some(1) },
+        Rule { ns: "ChainDB", severity: .Some(.Some(.Info)) },
+    ]
+    let (capacity, delay): (u64, u64) = match kind {
+        .V10_1 => (200_000, 60),
+        .V10_4 => (2_048, 60),
+        .V11 => (192, 45),
+    }
+    Options {
+        release: kind, rules,
+        metrics_prefix: if kind == .V10_1 { "" } else { "cardano.node.metrics." },
+        queue_capacity: capacity, max_delay_s: delay,
+    }
+}
+
+/// The options of the configuration file at `path`. A file or a key that cannot be read leaves the
+/// defaults and a warning; the node reads the file itself first.
+pub fn Options.load(release: str, path: str) -> Options needs { std.sys.Fs } {
+    let o = Options.defaults(release)
+    match (try std.sys.Fs.read_regular_bounded(path, MAX_CONFIG_BYTES)) {
+        .Ok(bytes) => o.apply(path, bytes.view_of()),
+        .Err(e) => o.warning = .Some("$path: cannot read it (${e.kind})"),
+    }
+    o
+}
+
+/// The options of the configuration `text`, as [[Options.load]] takes a file with no includes.
+pub fn Options.parse(release: str, text: str) -> Options needs { std.sys.Fs } {
+    let o = Options.defaults(release)
+    let bytes = std.bytes.of_str(text)
+    o.apply("configuration", bytes.view_of())
+    o
+}
+
+/// Whether some namespace forwards: without one, cardano-node opens no forwarder.
+pub fn Options.enabled(o: Options) -> bool {
+    for rule in o.rules {
+        if rule.forwarder is .Some(true) { return true }
+    }
+    false
+}
+
+/// The detail of a message of `namespace` at `severity`, or `.None` when the configuration keeps
+/// it from the forwarder.
+fn Options.passes(o: Options, ns: str, severity: Severity) -> Option<u64> {
+    let threshold: Option<Severity> = .Some(.Warning)
+    let forwarder = o.release != .V11
+    let detail: u64 = 1
+    let best: [u64; 3] = [0, 0, 0]
+    for rule in o.rules {
+        let len = rule.ns.len()
+        if !covers(rule.ns, ns) { continue }
+        // The longest namespace that states a value wins.
+        if rule.severity is .Some(level) && len >= best[0] {
+            best[0] = len
+            threshold = level
+        }
+        if rule.forwarder is .Some(f) && len >= best[1] {
+            best[1] = len
+            forwarder = f
+        }
+        if rule.detail is .Some(d) && len >= best[2] {
+            best[2] = len
+            detail = d
+        }
+    }
+    let .Some(minimum) = threshold else { return .None }
+    if !forwarder || severity.rank() < minimum.rank() { return .None }
+    .Some(detail)
+}
+
+priv fn covers(rule: str, ns: str) -> bool {
+    rule.is_empty() || rule == ns ||
+        ns.starts_with(rule) && std.bytes.of_str(ns)[rule.len()] == '.'
+}
+
+priv fn Options.apply(mut o: Options, path: str, bytes: [u8]) needs { std.sys.Fs } {
+    let doc = match (try document(bytes)) {
+        .Ok(d) => d,
+        .Err(e) => {
+            o.warning = .Some("$path: line ${e.line}: ${e.msg}")
+            return
+        },
+    }
+    let .Some(root) = doc.root_id() else { return }
+    // Node 11 may keep the trace keys in `Configuration.HermodTracing`, inline or in a file. In
+    // that envelope it layers no built-in prefix under them.
+    let envelope = child(doc, root, "Configuration")
+    if envelope is .Some(_) && o.release == .V11 { o.metrics_prefix = "" }
+    let base = envelope ?? root
+    let .Some(tracing) = child(doc, base, "HermodTracing") else {
+        o.take(doc, base)
+        return
+    }
+    if doc.kind(tracing) == .Map {
+        o.take(doc, tracing)
+        return
+    }
+    let .Some(name) = doc.as_str(tracing) else { return }
+    let included = if name.starts_with("/") { name.clone() }
+        else { "${std.path.parent(path) ?? "."}/$name" }
+    let read = try std.sys.Fs.read_regular_bounded(included, MAX_CONFIG_BYTES)
+    let .Ok(content) = read else {
+        o.warning = .Some("$included: cannot read it")
+        return
+    }
+    let parsed = try document(content.view_of())
+    let .Ok(other) = parsed else {
+        o.warning = .Some("$included: not a mapping")
+        return
+    }
+    if other.root_id() is .Some(at) { o.take(other, child(other, at, "HermodTracing") ?? at) }
+}
+
+priv fn document(bytes: [u8]) -> yaml.Doc fails { yaml.Error } {
+    yaml.Doc.parse_bytes_with(bytes, yaml.Options {
+        max_depth: 64, max_nodes: 100_000, max_alias_expansions: 0, max_input_bytes: MAX_CONFIG_BYTES,
+        max_decoded_bytes: MAX_CONFIG_BYTES,
+    })?
+}
+
+priv fn child(doc: yaml.Doc, map: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    if doc.kind(map) != .Map { return .None }
+    let .Some(value) = doc.get(map, key) else { return .None }
+    if doc.is_null(value) { return .None }
+    .Some(value)
+}
+
+priv fn either(doc: yaml.Doc, map: yaml.NodeId, long: str, short: str) -> Option<yaml.NodeId> {
+    match child(doc, map, long) {
+        .Some(found) => .Some(found),
+        .None => child(doc, map, short),
+    }
+}
+
+priv fn Options.take(mut o: Options, doc: yaml.Doc, map: yaml.NodeId) {
+    if either(doc, map, "TraceOptionNodeName", "ApplicationName") is .Some(id) {
+        if doc.as_str(id) is .Some(text) { o.node_name = .Some(text.clone()) }
+    }
+    if either(doc, map, "TraceOptionMetricsPrefix", "MetricsPrefix") is .Some(id) {
+        if doc.as_str(id) is .Some(text) {
+            // Node 11 writes the dot when the prefix has none.
+            o.metrics_prefix = if o.release == .V11 && !text.is_empty() && !text.ends_with(".") { "$text." }
+                else { text.clone() }
+        }
+    }
+    o.queue(doc, map)
+    let .Some(table) = either(doc, map, "TraceOptions", "Options") else { return }
+    if doc.kind(table) != .Map { return }
+    // Node 11 fills what the file leaves out at the root; node 10 takes the file's table as it is.
+    // A later rule of the same namespace wins, so the file's own root does.
+    let rules: Vec<Rule> = if o.release == .V11 {
+        [Rule { ns: "", severity: .Some(.Some(.Notice)), detail: .Some(1) }]
+    } else { [] }
+    let filled = rules.len()
+    let next = doc.first_child(table)
+    while next is .Some(key) {
+        let .Some(value) = doc.next_child(table, key) else { break }
+        next = doc.next_child(table, value)
+        let .Some(name) = doc.as_str(key) else { continue }
+        // Node 10 also takes `Cardano.Node.ChainDB` for `Node.ChainDB`; `_root_` is the root of node 11.
+        let ns = if name == "_root_" { "" }
+            else if o.release != .V11 && name.starts_with("Cardano.") { name["Cardano.".len()..].clone() }
+            else { name.clone() }
+        rules.push(rule(doc, value, ns))
+    }
+    if rules.len() > filled { o.rules = rules }
+}
+
+priv fn rule(doc: yaml.Doc, map: yaml.NodeId, ns: str) -> Rule {
+    let out = Rule { ns: ns.clone() }
+    if child(doc, map, "severity") is .Some(id) && doc.as_str(id) is .Some(text) {
+        if text == "Silence" { out.severity = .Some(.None) }
+        else if severity_of(text) is .Some(level) { out.severity = .Some(.Some(level)) }
+    }
+    if child(doc, map, "backends") is .Some(list) && doc.kind(list) == .Seq {
+        let forwards = false
+        for i in 0..doc.child_count(list) {
+            if doc.at(list, i) is .Some(item) && doc.as_str(item) is .Some(name) && name == "Forwarder" { forwards = true }
+        }
+        out.forwarder = .Some(forwards)
+    }
+    if child(doc, map, "detail") is .Some(id) && doc.as_str(id) is .Some(text) {
+        let level: Option<u64> = match text {
+            "DMinimal" => .Some(0), "DNormal" => .Some(1), "DDetailed" => .Some(2), "DMaximum" => .Some(3),
+            _ => .None,
+        }
+        out.detail = level
+    }
+    out
+}
+
+/// `TraceOptionForwarder`: node 10 sizes the queue with `disconnQueueSize`, node 11 with
+/// `queueSize` or the larger of the two old sizes.
+priv fn Options.queue(mut o: Options, doc: yaml.Doc, map: yaml.NodeId) {
+    let .Some(table) = either(doc, map, "TraceOptionForwarder", "Forwarder") else { return }
+    let connected = number(doc, table, "connQueueSize")
+    let disconnected = number(doc, table, "disconnQueueSize")
+    if o.release == .V11 {
+        o.queue_capacity = number(doc, table, "queueSize")
+            ?? std.num.max(connected ?? 128, disconnected ?? 192)
+    } else if disconnected is .Some(size) {
+        o.queue_capacity = size
+    }
+    if o.release != .V10_1 && number(doc, table, "maxReconnectDelay") is .Some(delay) {
+        o.max_delay_s = std.num.min(std.num.max(delay, 1), 86_400)
+    }
+    o.queue_capacity = std.num.max(o.queue_capacity, 1)
+}
+
+priv fn number(doc: yaml.Doc, map: yaml.NodeId, key: str) -> Option<u64> {
+    let id = child(doc, map, key)?
+    doc.as_u64(id)
+}

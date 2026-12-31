@@ -1,0 +1,605 @@
+namespace tracerforward
+
+// The connection with cardano-tracer: dial or listen, the handshake, the open requests of each
+// connection and their answers. Every socket operation is non-blocking and every failure is a
+// notice for the node's log.
+
+/// Where cardano-tracer is.
+@derive(Eq, Show)
+pub enum Address {
+    Path { path: str }
+    Host { host: str, port: u16 }
+}
+
+/// A `--tracer-socket-*` option.
+@derive(Eq, Show)
+pub struct Endpoint {
+    /// The node listens and cardano-tracer connects.
+    pub accept: bool
+    pub address: Address
+}
+
+/// A line of the forwarder for the node's log.
+pub struct Notice {
+    pub warning: bool
+    pub text: str
+}
+
+/// The state of the node for one answer.
+pub struct Snapshot {
+    pub metrics: Vec<Metric> = [],
+    pub progress: Option<Progress> = .None,
+}
+
+/// Connections of accept mode at the same time.
+priv const MAX_CONNECTIONS: u64 = 16
+
+/// A connection without a handshake is closed after this.
+priv const HANDSHAKE_NS: u64 = 10_000_000_000
+
+/// A connection that takes no output, or sends only part of a segment, is closed after this, as the
+/// bearer timeout of ouroboros-network.
+priv const STALL_NS: u64 = 30_000_000_000
+
+/// The bytes of one request that is not complete yet.
+priv const REQUEST_BYTES: u64 = 131_072
+
+priv struct Conn {
+    id: u64
+    opened_ns: u64
+    inboxes: Vec<wire.Inbox>
+    shaken: bool = false
+    /// The proposal was refused: the connection closes once the refusal is out.
+    refused: bool = false
+    partial_ns: Option<u64> = .None
+    output: transport.OutputWatch = transport.OutputWatch.new()
+    // At most one open request of each protocol.
+    objects: Option<Demand> = .None
+    metrics: Option<Query> = .None
+    points: Option<Vec<str>> = .None
+    /// The metrics as this connection saw them.
+    sample: Vec<Sample> = []
+}
+
+priv struct Core {
+    /// `.None`: nothing is forwarded.
+    address: Option<Address>
+    accept: bool
+    release: Release
+    options: Options
+    node: Node
+    node_name: str
+    origin: Origin
+    queue: Queue
+    conns: Vec<Conn> = []
+    /// When to dial again, or to listen again.
+    retry_ns: u64 = 0
+    delay_s: u64 = 1
+    connected_ns: Option<u64> = .None
+    listening: bool = false
+    /// A name lookup is open.
+    resolving: bool = false
+    /// The last failure told, so that each one is told once.
+    problem: str = ""
+    notices: Vec<Notice> = []
+}
+
+/// The node side of the connection with cardano-tracer. The caller turns it in its main loop and
+/// closes it at the end.
+pub linear struct Forwarder {
+    priv reactor: transport.Reactor,
+    /// Empty unless the address is a host name.
+    priv dns: Vec<resolver.Resolver>,
+    priv core: Core,
+}
+
+/// Opens the forwarder of `endpoint`. It stays idle without one, or when `options` enable no
+/// `Forwarder` backend. The first turn connects or listens.
+pub fn Forwarder.open(endpoint: Option<Endpoint>, move options: Options, move node: Node) -> Forwarder
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError }
+{
+    let release = Release.of(node.release)
+    let address: Option<Address> = .None
+    let accept = false
+    if endpoint is .Some(e) && options.enabled() {
+        address = .Some(e.address.clone())
+        accept = e.accept
+    }
+    let hostname = match (try std.sys.Fs.read("/proc/sys/kernel/hostname")) {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes.view_of()).trim().clone(),
+        .Err(_) => "localhost",
+    }
+    // Node 10.1 names itself `host:port` of `--host-addr`; later releases `<hostname>_<port>`.
+    let (base, mark) = if release == .V10_1 { (node.host.clone() ?? hostname.clone(), ":") } else { (hostname.clone(), "_") }
+    let node_name = options.node_name.clone() ?? if node.port is .Some(port) { "$base$mark$port" } else { base }
+    let shown = if release == .V11 {
+        node.hostname.clone() ?? hostname.split(".")[0].clone()
+    } else { hostname }
+    let named = address is .Some(.Host { host, .. }) && (try std.sys.SocketAddr.parse_ip(host, 0)) is .Err(_)
+    let reactor = transport.Reactor.open(transport.Limits { max_conns: MAX_CONNECTIONS, out_high: 1_048_576, out_low: 262_144 })?
+    errdefer {
+        let events: Vec<transport.Event> = []
+        let _ = reactor.shutdown(0, mut events)
+    }
+    let opened: Option<resolver.Resolver> = if named {
+        let config = resolver.Config { source: resolver.Source.system(), families: .Both, timing: resolver.TIMING }
+        .Some(resolver.Resolver.open(config) catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+            std.os.Errno { code } => fail std.sys.io_of(code, "resolver"),
+        })
+    } else { .None }
+    let dns = Vec.new_linear<resolver.Resolver>()
+    if move opened is .Some(r) { dns.push_linear(move r) }
+    let core = Core {
+        address, accept, release,
+        queue: Queue { capacity: options.queue_capacity },
+        node_name, origin: Origin { release, host: shown, thread: "1" },
+        options: move options, node: move node,
+    }
+    Forwarder { reactor, dns, core }
+}
+
+/// The log end of the node: it keeps nothing when nothing is forwarded.
+pub fn Forwarder.tap(f: Forwarder) -> Tap { Tap { active: f.core.address is .Some(_) } }
+
+/// The most log lines that one turn turns into trace objects.
+priv const LINES_PER_TURN: u64 = 128
+
+/// Takes waiting lines of `tap`, connects or listens, reads what cardano-tracer asks, sends the
+/// trace objects it asked for and closes what stalls. Never waits; a turn takes about 1 ms at most.
+pub fn Forwarder.turn(mut f: Forwarder, mut tap: Tap) -> Vec<Notice>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.os.Libc }
+{
+    if f.core.address is .None { return [] }
+    let now = std.perf.now_ns()
+    let wall = std.sys.Clock.wall().ns
+    f.core.take_lines(mut tap, LINES_PER_TURN, now, wall)
+    f.dial(now)
+    f.poll(now)
+    f.expire(now)
+    f.send_objects(now)
+    std.mem.take(mut f.core.notices)
+}
+
+/// Whether a connection waits for metrics or data points: then give them to [[Forwarder.answer]].
+pub fn Forwarder.wanted(f: Forwarder) -> bool {
+    for i in 0..f.core.conns.len() {
+        if f.core.conns[i].metrics is .Some(_) || f.core.conns[i].points is .Some(_) { return true }
+    }
+    false
+}
+
+/// Answers the open requests for metrics and data points.
+pub fn Forwarder.answer(mut f: Forwarder, snapshot: Snapshot) needs { std.sys.Poll } {
+    let now = std.perf.now_ns()
+    for i in 0..f.core.conns.len() {
+        let id = f.core.conns[i].id
+        if !f.reactor.admits(id) { continue }
+        let asked = std.mem.take(mut f.core.conns[i].metrics)
+        if move asked is .Some(query) {
+            let prefix = f.core.options.metrics_prefix.clone()
+            let reply = reply_metrics(mut f.core.conns[i].sample, move query, prefix, snapshot.metrics.view_of())
+            f.send(id, EKG, reply.view_of(), now)
+        }
+        let wanted = std.mem.take(mut f.core.conns[i].points)
+        if move wanted is .Some(names) {
+            let points: Vec<Point> = []
+            for name in names {
+                points.push(Point { name: name.clone(),
+                    value: point(f.core.node, f.core.release, f.core.node_name, snapshot.progress, name) })
+            }
+            let reply = reply_points(points.view_of())
+            f.send(id, DATAPOINT, reply.view_of(), now)
+        }
+    }
+}
+
+/// Sends the queued trace objects to a waiting request and closes within `deadline_ns`. A
+/// [[Forwarder.turn]] before it takes the last lines of the log.
+pub fn Forwarder.close(move f: Forwarder, deadline_ns: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if f.core.address is .Some(_) { f.send_objects(std.perf.now_ns()) }
+    let Forwarder { reactor, dns, .. } = move f
+    let events: Vec<transport.Event> = []
+    let _ = reactor.shutdown(deadline_ns, mut events)
+    Vec.drain_with<resolver.Resolver>(move dns) { move r => r.close() ?? () }
+}
+
+// ── Log lines ────────────────────────────────────────────────────────────────
+
+priv fn Core.take_lines(mut c: Core, mut tap: Tap, most: u64, now: u64, wall_ns: i64) {
+    if tap.dropped > 0 {
+        c.notices.push(Notice { warning: true, text: "cardano-tracer: ${tap.dropped} log lines dropped" })
+        tap.dropped = 0
+    }
+    for _ in 0..most {
+        let .Some(line) = tap.lines.pop_front() else { break }
+        c.record(move line, now, wall_ns)
+    }
+}
+
+priv fn Core.record(mut c: Core, move line: Line, now: u64, wall_ns: i64) {
+    let Line { event, severity, text, stamp_ns } = move line
+    let what = describe(move event, severity)
+    let .Some(detail) = c.options.passes(what.ns, what.severity) else { return }
+    let at_ns = wall_ns - now.saturating_sub(stamp_ns).to_i64()
+    let bytes = trace_object(c.origin, what, detail, text, at_ns)
+    if enqueue(mut c.queue, Item { at_ns, bytes }) is .Some(dropped) {
+        c.notices.push(Notice { warning: true, text: dropped })
+    }
+}
+
+/// A notice once for each new state.
+priv fn Core.tell(mut c: Core, warning: bool, text: str) {
+    if text == c.problem { return }
+    c.problem = text.clone()
+    c.notices.push(Notice { warning, text: "cardano-tracer: $text" })
+}
+
+// ── Connections ──────────────────────────────────────────────────────────────
+
+priv fn Core.find(c: Core, id: u64) -> Option<u64> {
+    for i in 0..c.conns.len() {
+        if c.conns[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Core.add(mut c: Core, id: u64, now: u64) {
+    let inboxes: Vec<wire.Inbox> = []
+    for _ in 0..4 { inboxes.push(wire.Inbox.new(REQUEST_BYTES)) }
+    c.conns.push(Conn { id, opened_ns: now, inboxes })
+}
+
+priv fn Core.connected(mut c: Core, i: u64, now: u64) {
+    c.conns[i].shaken = true
+    c.connected_ns = .Some(now)
+    c.tell(false, "connected")
+}
+
+/// Schedules the next attempt: node 10.1 waits 2, 4, ... 64 and then 60 s, node 10.4 2, 4, ...
+/// 60 s, and node 11 1, 2, ... up to `maxReconnectDelay`, from 1 s again after a long connection.
+priv fn Core.back_off(mut c: Core, now: u64) {
+    let max = c.options.max_delay_s
+    if c.release == .V11 && c.connected_ns is .Some(since) && now.saturating_sub(since) >= max * 1_000_000_000 {
+        c.delay_s = 1
+    }
+    c.connected_ns = .None
+    let wait = match c.release {
+        .V10_1 => {
+            c.delay_s = if c.delay_s < 60 { c.delay_s * 2 } else { 60 }
+            c.delay_s
+        },
+        .V10_4 => {
+            c.delay_s = std.num.min(c.delay_s * 2, max)
+            c.delay_s
+        },
+        .V11 => {
+            let wait = c.delay_s
+            c.delay_s = std.num.min(c.delay_s * 2, max)
+            wait
+        },
+    }
+    c.retry_ns = now + wait * 1_000_000_000
+}
+
+priv fn Core.closed(mut c: Core, id: u64, why: transport.CloseReason, now: u64) {
+    let .Some(i) = c.find(id) else { return }
+    let shaken = c.conns[i].shaken
+    c.conns.retain { held => held.id != id }
+    let reason = match why {
+        .Eof => "closed by the tracer",
+        .Truncated => "closed by the tracer inside a message",
+        .Rejected => "closed after a message that breaks the protocol",
+        .Failed => "failed",
+        .Dropped => "stalled",
+        _ => "closed",
+    }
+    // A refusal is told by itself.
+    if shaken { c.tell(true, "the connection $reason") }
+    else if !c.accept && !c.problem.starts_with("the tracer refused") {
+        c.tell(true, "no handshake with the tracer: the connection $reason")
+    }
+    if !c.accept { c.back_off(now) }
+}
+
+priv fn Forwarder.events(mut f: Forwarder, events: [transport.Event], now: u64) {
+    for event in events {
+        match event {
+            .Accepted(id) => f.core.add(id, now),
+            .Closed { conn, why } => f.core.closed(conn, why, now),
+            _ => {},
+        }
+    }
+}
+
+priv fn Forwarder.dial(mut f: Forwarder, now: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc }
+{
+    f.resolve(now)
+    if now < f.core.retry_ns || f.core.resolving { return }
+    if f.core.accept {
+        if f.core.listening { return }
+    } else if !f.core.conns.is_empty() {
+        return
+    }
+    let .Some(address) = f.core.address.clone() else { return }
+    match address {
+        .Path { path } => if f.core.accept { f.listen_path(path, now) } else { f.connect_path(path, now) },
+        .Host { host, port } => match (try std.sys.SocketAddr.parse_ip(host, port)) {
+            .Ok(at) => f.reach(at, now),
+            .Err(_) => f.lookup(host, port, now),
+        },
+    }
+}
+
+priv fn Forwarder.lookup(mut f: Forwarder, host: str, port: u16, now: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+{
+    if f.dns.is_empty() { return }
+    f.dns[0].start(1, .Host { name: host.clone(), port }, now / 1_000_000)
+    f.core.resolving = true
+}
+
+priv fn Forwarder.resolve(mut f: Forwarder, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    if !f.core.resolving || f.dns.is_empty() { return }
+    let polled = try f.dns[0].poll(now / 1_000_000, 0)
+    let answers: Vec<resolver.Answer> = match move polled {
+        .Ok(found) => found,
+        .Err(e) => {
+            f.core.resolving = false
+            f.core.tell(true, "cannot look up the tracer host (${e.kind})")
+            f.core.back_off(now)
+            return
+        },
+    }
+    for answer in answers {
+        f.core.resolving = false
+        match answer.outcome {
+            .Resolved { addresses, .. } => {
+                if addresses.is_empty() {
+                    f.core.tell(true, "the tracer host has no address")
+                    f.core.back_off(now)
+                    continue
+                }
+                let chosen = addresses[0]
+                for i in 0..addresses.len() {
+                    if addresses[i].is_v4() {
+                        chosen = addresses[i]
+                        break
+                    }
+                }
+                f.reach(chosen, now)
+            },
+            .Failed { failure } => {
+                f.core.tell(true, "cannot look up the tracer host: $failure")
+                f.core.back_off(now)
+            },
+        }
+    }
+}
+
+/// Listens on `address`, or dials it.
+priv fn Forwarder.reach(mut f: Forwarder, address: std.sys.SocketAddr, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc }
+{
+    if f.core.accept {
+        match (try f.reactor.listen_tcp(address)) {
+            .Ok(port) => {
+                f.core.listening = true
+                f.core.tell(false, "listening for cardano-tracer on port $port")
+            },
+            .Err(e) => {
+                f.core.tell(true, "cannot listen on $address (${e.kind})")
+                f.core.back_off(now)
+            },
+        }
+        return
+    }
+    match move (try dial_tcp(address)) {
+        .Ok(fd) => f.adopt(move fd, now),
+        .Err(e) => {
+            f.core.tell(true, "cannot connect to $address (${e.kind})")
+            f.core.back_off(now)
+        },
+    }
+}
+
+priv fn dial_tcp(address: std.sys.SocketAddr) -> std.os.Fd from {}
+    needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError }
+{
+    match move std.sys.Net.connect_start(address)? {
+        .Connected { fd } => fd,
+        .InProgress { fd } => {
+            errdefer std.sys.Net.close_quiet(move fd)
+            // Sets TCP_NODELAY. Until the connect completes, SO_ERROR reads as 0.
+            std.sys.Net.connect_finish(fd)?
+            fd
+        },
+    }
+}
+
+priv fn Forwarder.listen_path(mut f: Forwarder, path: str, now: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc }
+{
+    let failed: Option<str> = try {
+        f.reactor.listen_unix(path, f.core.node.socket_mode)?
+        .None
+    } catch {
+        transport.ClaimError { why, .. } => .Some(why.text()),
+        std.sys.IoError { kind, .. } => .Some("$kind"),
+    }
+    match failed {
+        .None => {
+            f.core.listening = true
+            f.core.tell(false, "listening for cardano-tracer at $path")
+        },
+        .Some(why) => {
+            f.core.tell(true, "cannot listen at $path: $why")
+            f.core.back_off(now)
+        },
+    }
+}
+
+priv fn Forwarder.connect_path(mut f: Forwarder, path: str, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc }
+{
+    match move (try std.os.unix_connect_nonblocking(path)) {
+        .Ok(fd) => f.adopt(move fd, now),
+        .Err(e) => {
+            f.core.tell(true, "cannot connect to $path (${std.sys.io_of(e.code, path).kind})")
+            f.core.back_off(now)
+        },
+    }
+}
+
+/// Takes over a dialled socket and sends the proposal, which goes out when the connect completes.
+priv fn Forwarder.adopt(mut f: Forwarder, move fd: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    match (try f.reactor.adopt(move fd)) {
+        .Ok(id) => {
+            f.core.add(id, now)
+            let payload = proposal(f.core.node.network_magic)
+            f.send(id, HANDSHAKE, payload.view_of(), now)
+        },
+        .Err(e) => {
+            f.core.tell(true, "cannot use the socket (${e.kind})")
+            f.core.back_off(now)
+        },
+    }
+}
+
+priv fn Forwarder.send(mut f: Forwarder, id: u64, protocol: u16, payload: [u8], now: u64)
+    needs { std.sys.Poll }
+{
+    let responder = f.core.accept
+    let stamp = mux_time(now)
+    let sent = try f.reactor.send_with(id) { mut tx => segments(mut tx, stamp, protocol, responder, payload) }
+    if sent is .Err(e) { f.core.tell(true, "cannot send (${e.kind})") }
+}
+
+priv fn Forwarder.poll(mut f: Forwarder, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let events: Vec<transport.Event> = []
+    let turned = try read(mut f.reactor, mut f.core, mut events, now)
+    if turned is .Err(e) { f.core.tell(true, "socket failure (${e.kind})") }
+    f.events(events.view_of(), now)
+    // A refusal goes out before its connection closes.
+    for i in 0..f.core.conns.len() {
+        if !f.core.conns[i].refused { continue }
+        let closed: Vec<transport.Event> = []
+        let _ = f.reactor.finish(f.core.conns[i].id, mut closed)
+    }
+}
+
+/// Turns the reactor; the handler takes each segment into the state of its connection.
+priv fn read(mut r: transport.Reactor, mut c: Core, mut events: Vec<transport.Event>, now: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    r.turn(.Some(0), mut events) { id, input, mut out => c.receive(id, input, mut out, now) }?
+}
+
+priv fn Forwarder.expire(mut f: Forwarder, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let late: Vec<u64> = []
+    for i in 0..f.core.conns.len() {
+        let id = f.core.conns[i].id
+        let silent = !f.core.conns[i].shaken && now.saturating_sub(f.core.conns[i].opened_ns) >= HANDSHAKE_NS
+        let partial = if f.core.conns[i].partial_ns is .Some(since) { now.saturating_sub(since) >= STALL_NS } else { false }
+        if silent || partial || f.core.conns[i].output.stalled(f.reactor, id, now, STALL_NS) { late.push(id) }
+    }
+    for id in late {
+        let events: Vec<transport.Event> = []
+        let _ = f.reactor.drop_conn(id, mut events)
+        f.events(events.view_of(), now)
+    }
+}
+
+priv fn Forwarder.send_objects(mut f: Forwarder, now: u64) needs { std.sys.Poll } {
+    for i in 0..f.core.conns.len() {
+        let .Some(demand) = f.core.conns[i].objects else { continue }
+        // A blocking request waits for an object.
+        if demand.blocking && f.core.queue.items.is_empty() { continue }
+        let id = f.core.conns[i].id
+        if !f.reactor.admits(id) { continue }
+        f.core.conns[i].objects = .None
+        let payload = take_reply(mut f.core.queue, demand.count)
+        f.send(id, TRACE, payload.view_of(), now)
+    }
+}
+
+// ── Input ────────────────────────────────────────────────────────────────────
+
+/// Takes one mux segment of connection `id`. `.Reject` closes the connection.
+priv fn Core.receive(mut c: Core, id: u64, input: [u8], mut out: std.bytes.Bytes, now: u64) -> transport.Step {
+    match (try c.segment(id, input, mut out, now)) {
+        .Ok(step) => step,
+        .Err(_) => .Reject,
+    }
+}
+
+priv fn Core.segment(mut c: Core, id: u64, input: [u8], mut out: std.bytes.Bytes, now: u64) -> transport.Step
+    fails { cbor.Error }
+{
+    let .Some(i) = c.find(id) else { return .Reject }
+    let .Some(segment) = wire.segment(input)? else {
+        if c.conns[i].partial_ns is .None { c.conns[i].partial_ns = .Some(now) }
+        return .More
+    }
+    c.conns[i].partial_ns = .None
+    let protocol = segment.protocol
+    // The peer sends with the other direction bit. The handshake comes once, before the rest.
+    if segment.responder == c.accept || protocol > DATAPOINT || (protocol == HANDSHAKE) == c.conns[i].shaken {
+        return .Reject
+    }
+    let end = wire.PREFIX + segment.length
+    let slot = protocol.to_u64()
+    c.conns[i].inboxes[slot].push(input[wire.PREFIX..end])?
+    loop {
+        let ask: Option<Ask> = if c.conns[i].inboxes[slot].next()? is .Some(item) {
+            .Some(decode(protocol, item, c.node.network_magic)?)
+        } else { .None }
+        let .Some(message) = move ask else { break }
+        if !c.apply(i, protocol, move message, mut out, now) { return .Reject }
+    }
+    .Took(end)
+}
+
+/// Takes one message of the tracer. `false` when it breaks the protocol.
+priv fn Core.apply(mut c: Core, i: u64, protocol: u16, move ask: Ask, mut out: std.bytes.Bytes, now: u64) -> bool {
+    match move ask {
+        .Proposal(offered) => {
+            if !c.accept || c.conns[i].shaken { return false }
+            let reply = answer_to(offered, c.node.network_magic)
+            segments(mut out, mux_time(now), HANDSHAKE, c.accept, reply.view_of())
+            if offered == .Ours {
+                c.connected(i, now)
+            } else {
+                c.conns[i].refused = true
+                c.tell(true, "refused the handshake of the tracer: its network magic or version differs")
+            }
+        },
+        .Accepted => {
+            if c.accept || c.conns[i].shaken { return false }
+            c.connected(i, now)
+        },
+        .Refused => {
+            c.tell(true, "the tracer refused the handshake: check its networkMagic")
+            return false
+        },
+        .Metrics(query) => {
+            if c.conns[i].metrics is .Some(_) { return false }
+            c.conns[i].metrics = .Some(move query)
+        },
+        .Objects(demand) => {
+            if c.conns[i].objects is .Some(_) { return false }
+            c.conns[i].objects = .Some(move demand)
+        },
+        .Points(names) => {
+            if c.conns[i].points is .Some(_) { return false }
+            c.conns[i].points = .Some(move names)
+        },
+        .Done => match protocol {
+            1 => c.conns[i].metrics = .None,
+            2 => c.conns[i].objects = .None,
+            _ => c.conns[i].points = .None,
+        },
+    }
+    true
+}

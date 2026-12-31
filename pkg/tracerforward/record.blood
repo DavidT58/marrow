@@ -1,0 +1,305 @@
+namespace tracerforward
+
+// The lines of the node's log as trace objects of `trace-dispatcher`, and the bounded queue that
+// holds them until cardano-tracer asks.
+
+/// The severities of `trace-dispatcher`, in their order.
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Debug
+    Info
+    Notice
+    Warning
+    Error
+    Critical
+    Alert
+    Emergency
+}
+
+fn Severity.rank(s: Severity) -> u64 {
+    match s {
+        .Debug => 0, .Info => 1, .Notice => 2, .Warning => 3,
+        .Error => 4, .Critical => 5, .Alert => 6, .Emergency => 7,
+    }
+}
+
+fn Severity.label(s: Severity) -> str {
+    match s {
+        .Debug => "Debug", .Info => "Info", .Notice => "Notice", .Warning => "Warning",
+        .Error => "Error", .Critical => "Critical", .Alert => "Alert", .Emergency => "Emergency",
+    }
+}
+
+priv fn severity_of(text: str) -> Option<Severity> {
+    match text {
+        "Debug" => .Some(.Debug), "Info" => .Some(.Info), "Notice" => .Some(.Notice),
+        "Warning" => .Some(.Warning), "Error" => .Some(.Error), "Critical" => .Some(.Critical),
+        "Alert" => .Some(.Alert), "Emergency" => .Some(.Emergency), _ => .None,
+    }
+}
+
+/// What a log line of the node means: a message of cardano-node where Marrow has one with the
+/// same meaning, which then has the namespace and the severity of that release; else a line of
+/// Marrow's own.
+pub enum Event {
+    /// Marrow's own line, at the severity of the caller.
+    Note
+    /// Marrow's own line about its life, such as an open listener: `Notice`.
+    Lifecycle
+    /// The selected chain has a new tip, `hash@slot`.
+    AddedToChain { newtip: str }
+    TopologyReloaded
+    TopologyUnchanged
+    CaughtUp
+    LeftCaughtUp
+    ReplayFromGenesis
+    ReplayFromSnapshot
+    ShutdownAtLimit
+    ShutdownRequested
+}
+
+priv struct Description {
+    ns: str
+    kind: str
+    severity: Severity
+    newtip: Option<str> = .None
+}
+
+priv fn describe(move event: Event, severity: Severity) -> Description {
+    match move event {
+        .Note => Description { ns: "Marrow.Node", kind: "", severity },
+        .Lifecycle => Description { ns: "Marrow.Node", kind: "", severity: .Notice },
+        .AddedToChain { newtip } => Description { ns: "ChainDB.AddBlockEvent.AddedToCurrentChain",
+            kind: "AddedToCurrentChain", severity: .Notice, newtip: .Some(move newtip) },
+        .TopologyReloaded => Description { ns: "Startup.NetworkConfigUpdate",
+            kind: "NetworkConfigUpdate", severity: .Notice },
+        .TopologyUnchanged => Description { ns: "Startup.NetworkConfigUpdateError",
+            kind: "NetworkConfigUpdateError", severity: .Error },
+        .CaughtUp => Description { ns: "Consensus.GSM.EnterCaughtUp",
+            kind: "GsmEventEnterCaughtUp", severity: .Info },
+        .LeftCaughtUp => Description { ns: "Consensus.GSM.LeaveCaughtUp",
+            kind: "GsmEventLeaveCaughtUp", severity: .Info },
+        .ReplayFromGenesis => Description { ns: "ChainDB.LedgerEvent.Replay.ReplayStart.ReplayFromGenesis",
+            kind: "ReplayFromGenesis", severity: .Info },
+        .ReplayFromSnapshot => Description { ns: "ChainDB.LedgerEvent.Replay.ReplayStart.ReplayFromSnapshot",
+            kind: "ReplayFromSnapshot", severity: .Info },
+        .ShutdownAtLimit => Description { ns: "Shutdown.Requesting",
+            kind: "RequestingShutdown", severity: .Warning },
+        .ShutdownRequested => Description { ns: "Shutdown.Requested",
+            kind: "ShutdownRequested", severity: .Warning },
+    }
+}
+
+priv struct Line {
+    event: Event
+    severity: Severity
+    text: str
+    /// `std.perf.now_ns` when the line was logged.
+    stamp_ns: u64
+}
+
+/// The most lines that wait in a [[Tap]]; the oldest go first.
+priv const MAX_WAITING_LINES: u64 = 4_096
+
+/// The lines of the node's log that wait for the forwarder, which takes them at its turns.
+/// [[Tap.off]] keeps none.
+pub struct Tap {
+    priv active: bool
+    priv lines: std.VecDeque<Line> = std.VecDeque.new(),
+    priv dropped: u64 = 0,
+}
+
+pub fn Tap.off() -> Tap { Tap { active: false } }
+
+/// Keeps one line of the node's log for the forwarder. `severity` is the one of a [[Event.Note]].
+pub fn Tap.log(mut t: Tap, move event: Event, severity: Severity, text: str) {
+    if !t.active { return }
+    if t.lines.len() >= MAX_WAITING_LINES {
+        let _ = t.lines.pop_front()
+        t.dropped += 1
+    }
+    t.lines.push_back(Line { event: move event, severity, text: clip(text), stamp_ns: std.perf.now_ns() })
+}
+
+/// The most bytes of one line that are forwarded.
+priv const MAX_LINE_BYTES: u64 = 4_096
+
+/// The start of `text`, at most [[MAX_LINE_BYTES]] bytes, cut at a character.
+priv fn clip(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() <= MAX_LINE_BYTES { return text.clone() }
+    let end = MAX_LINE_BYTES
+    while end > 0 && bytes[end] & 0xc0 == 0x80 { end -= 1 }
+    text[..end].clone()
+}
+
+/// Where the trace objects come from.
+priv struct Origin {
+    release: Release
+    host: str
+    thread: str
+}
+
+/// The `toMachine` text: the data of the message in the envelope of `trace-dispatcher`. Node 10.1
+/// writes the namespace as a list, later releases as one dotted text.
+priv fn machine(origin: Origin, what: Description, message: str, at_ns: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"at\":")
+    std.json.push_str(mut out, time_text(at_ns, "T", "Z"))
+    out.push_str(",\"ns\":")
+    if origin.release == .V10_1 {
+        let separator = "["
+        for part in what.ns.split(".") {
+            out.push_str(separator)
+            std.json.push_str(mut out, part)
+            separator = ","
+        }
+        out.push_str("]")
+    } else {
+        std.json.push_str(mut out, what.ns)
+    }
+    out.push_str(",\"data\":{")
+    if !what.kind.is_empty() {
+        out.push_str("\"kind\":")
+        std.json.push_str(mut out, what.kind)
+        out.push_str(",")
+    }
+    if what.newtip is .Some(tip) {
+        out.push_str("\"newtip\":")
+        std.json.push_str(mut out, tip)
+        out.push_str(",")
+    }
+    out.push_str("\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("},\"sev\":")
+    std.json.push_str(mut out, what.severity.label())
+    out.push_str(",\"thread\":")
+    std.json.push_str(mut out, origin.thread)
+    out.push_str(",\"host\":")
+    std.json.push_str(mut out, origin.host)
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// One `TraceObject` of `trace-forward`, as `serialise` writes it.
+priv fn trace_object(origin: Origin, what: Description, detail: u64, message: str, at_ns: i64) -> std.bytes.Bytes {
+    let e = cbor.Encoder.new()
+    e.array(9)
+    e.u64(0)
+    e.array(1)
+    e.text(message)
+    e.text(machine(origin, what, message, at_ns))
+    // Node 11 sends one dotted namespace, node 10 its parts.
+    e.begin_array()
+    if origin.release == .V11 {
+        e.text(what.ns)
+    } else {
+        for part in what.ns.split(".") { e.text(part) }
+    }
+    e.end_indef()
+    e.array(1)
+    e.u64(what.severity.rank())
+    e.array(1)
+    e.u64(detail)
+    let ns = std.num.max(at_ns, 0)
+    e.tag(1000)
+    e.map(2)
+    e.u64(1)
+    e.i64(ns / 1_000_000_000)
+    e.i64(-12)
+    e.i64(ns % 1_000_000_000 * 1000)
+    e.text(origin.host)
+    e.text(origin.thread)
+    e.finish_bytes()
+}
+
+/// A UTC time: with `"T", "Z"` as aeson writes a `UTCTime`, with `" ", " UTC"` as Haskell shows
+/// it. The fraction has no trailing zeros.
+priv fn time_text(ns: i64, separator: str, zone: str) -> str {
+    let t = std.time.utc(std.time.Timestamp { ns: std.num.max(ns, 0) })
+    let out = "${t.date.year}-"
+    pad(mut out, t.date.month.to_u64(), 2)
+    out.push("-")
+    pad(mut out, t.date.day.to_u64(), 2)
+    out.push(separator)
+    pad(mut out, t.time.hour.to_u64(), 2)
+    out.push(":")
+    pad(mut out, t.time.minute.to_u64(), 2)
+    out.push(":")
+    pad(mut out, t.time.second.to_u64(), 2)
+    let fraction = t.time.nano.to_u64()
+    if fraction != 0 {
+        let width: u64 = 9
+        while fraction % 10 == 0 {
+            fraction /= 10
+            width -= 1
+        }
+        out.push(".")
+        pad(mut out, fraction, width)
+    }
+    out.push(zone)
+    out
+}
+
+priv fn pad(mut out: str, n: u64, width: u64) {
+    let digits = "$n"
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+}
+
+/// The most bytes of trace objects that wait, whatever the queue size of the release.
+priv const QUEUE_BYTES: u64 = 8_388_608
+
+priv struct Item {
+    at_ns: i64
+    bytes: std.bytes.Bytes
+}
+
+/// The queue of `trace-forward`: when it is full, all of it is dropped and counted.
+priv struct Queue {
+    capacity: u64
+    items: std.VecDeque<Item> = std.VecDeque.new(),
+    bytes: u64 = 0,
+}
+
+/// Adds one object. Answers the message of cardano-node for what it dropped to make room.
+priv fn enqueue(mut q: Queue, move item: Item) -> Option<str> {
+    let dropped: Option<str> = .None
+    if q.items.len() >= q.capacity || q.bytes + item.bytes.len() > QUEUE_BYTES {
+        let count = q.items.len()
+        if q.items.front() is .Some(first) {
+            let from = first.at_ns
+            let to = from
+            while q.items.pop_front() is .Some(old) { to = old.at_ns }
+            q.bytes = 0
+            dropped = .Some("TraceObject queue overflowed. Dropped $count messages from ${time_text(from, " ", " UTC")} to ${time_text(to, " ", " UTC")}")
+        }
+    }
+    q.bytes += item.bytes.len()
+    q.items.push_back(move item)
+    dropped
+}
+
+/// The most bytes of objects in one reply; a reply holds at least one.
+priv const REPLY_BYTES: u64 = 262_144
+
+/// `MsgTraceObjectsReply` with up to `count` objects, taken from the queue.
+priv fn take_reply(mut q: Queue, count: u64) -> std.bytes.Bytes {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(3)
+    if count == 0 || q.items.is_empty() {
+        e.array(0)
+        return e.finish_bytes()
+    }
+    e.begin_array()
+    let taken: u64 = 0
+    while taken < count && e.len() < REPLY_BYTES {
+        let .Some(item) = q.items.pop_front() else { break }
+        q.bytes -= item.bytes.len()
+        e.raw(item.bytes.view_of())
+        taken += 1
+    }
+    e.end_indef()
+    e.finish_bytes()
+}

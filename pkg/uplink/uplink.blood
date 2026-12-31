@@ -19,7 +19,7 @@
 /// once, each with its own deadline. A connection holds at most `socket.max_in` input bytes,
 /// `mux.conn_bytes` of unfinished messages (see [[Config.duplex]]), and `socket.out_high` output
 /// bytes plus one message. With that much output waiting it is not read until the output drains,
-/// and its reply limits do not count meanwhile.
+/// and its ping limit does not count meanwhile.
 namespace uplink
 
 pub const CHAIN_SYNC: u16 = 2
@@ -88,7 +88,7 @@ pub enum Cause {
     Fault(ingress.Fault),
     /// A KeepAlive response that was not asked for, or with another cookie.
     KeepAlive,
-    /// No handshake (0), KeepAlive response (8) or awaited reply ([[Uplink.expect]]) in time.
+    /// No handshake (0) or KeepAlive response (8) in time.
     Timeout { protocol: u16 },
     /// An unfinished SDU or message, or a full output queue, outlasted `mux.stall_ns`.
     Stalled,
@@ -112,14 +112,8 @@ pub enum Notice {
     Closed { peer: Peer, opened: bool, cause: Cause },
 }
 
-/// A reply that the caller awaits.
+/// The KeepAlive client of one connection.
 @derive(Copy)
-priv struct Wait {
-    within: u64,
-    at: u64,
-}
-
-/// The KeepAlive client and the awaited replies of one connection.
 priv struct Timers {
     keepalive: exchange.KeepAlive,
     cookie: u16,
@@ -131,8 +125,6 @@ priv struct Timers {
     pong_by: u64,
     /// The last KeepAlive round trip.
     rtt: Option<u64>,
-    /// ChainSync, BlockFetch, TxSubmission2 and PeerSharing, by [[wait_slot]].
-    waits: [Option<Wait>; 4],
 }
 
 priv struct State {
@@ -152,7 +144,7 @@ priv struct State {
     /// Output that blocks further sends or keeps the input paused.
     output: transport.OutputWatch,
     /// Since when the reactor has read nothing until the output drains. Sends wait too, so that it
-    /// can, and the reply limits do not count.
+    /// can, and the ping limit does not count.
     paused_since: Option<u64>,
 }
 
@@ -344,9 +336,9 @@ priv fn start_from(address: std.sys.SocketAddr, local: std.sys.SocketAddr) -> st
     fd
 }
 
-/// Reports what is not reported yet, then waits until something is ready, a [[transport.Control]]
-/// wakes the uplink, the task scope is cancelled, `timeout_ns` passes or a deadline is due. Then
-/// connects, reads, writes and closes, and reports to `on`. `.Some(0)` does not wait.
+/// Reports what is not reported yet, then waits until something is ready, the task scope is
+/// cancelled, `timeout_ns` passes or a deadline is due. Then connects, reads, writes and closes, and
+/// reports to `on`. `.Some(0)` does not wait.
 ///
 /// A reply that `on` appends goes out on the mini-protocol of the message, for a `.Request` as its
 /// responder; the uplink frames it. `.Reject` closes the connection.
@@ -366,40 +358,24 @@ pub fn Uplink.turn(
 }
 
 /// Frames `message` into SDUs on `protocol` (chain sync, block fetch, tx submission, or peer
-/// sharing when agreed) that this side started and queues them for later turns. With `within_ns`,
-/// also awaits the reply as [[Uplink.expect]] does. `false`, and nothing queued, unless `id`
-/// [[Uplink.admits]] the message.
-pub fn Uplink.send(mut u: Uplink, id: u64, protocol: u16, message: [u8], within_ns: Option<u64> = .None)
+/// sharing when agreed) that this side started and queues them for later turns. `false`, and
+/// nothing queued, unless `id` [[Uplink.admits]] the message.
+pub fn Uplink.send(mut u: Uplink, id: u64, protocol: u16, message: [u8])
     -> bool needs { std.sys.Poll } fails { std.sys.IoError }
 {
     if message.is_empty() || !u.admits(id) || !u.core.runs(id, protocol) { return false }
-    let now: u64 = std.perf.now_ns()
-    if !u.frame(id, protocol, true, message, now)? { return false }
-    if within_ns is .Some(_) { u.core.arm(id, protocol, within_ns, now) }
-    true
+    u.frame(id, protocol, true, message, std.perf.now_ns())?
 }
 
 /// Frames `message` into SDUs as the responder of the peer's mini-protocol `protocol` (chain sync,
 /// block fetch, tx submission, keep alive, or peer sharing when agreed) on a duplex session, and
 /// queues them for later turns: for a reply that the callback of [[Uplink.turn]] did not give.
-/// `false`, and nothing queued, unless `id` [[Uplink.admits]] the message. It leaves the reply
-/// limits of this side as they are.
+/// `false`, and nothing queued, unless `id` [[Uplink.admits]] the message.
 pub fn Uplink.respond(mut u: Uplink, id: u64, protocol: u16, message: [u8]) -> bool
     needs { std.sys.Poll } fails { std.sys.IoError }
 {
     if message.is_empty() || !u.admits(id) || !u.core.serves(id, protocol) { return false }
     u.frame(id, protocol, false, message, std.perf.now_ns())?
-}
-
-/// Awaits a reply on `protocol` within `within_ns` from now. Each whole `.Message` of the protocol
-/// restarts that limit, so a stream or a pipeline stays open while it makes progress; the peer's
-/// requests do not. `.None` ends the wait. A passed limit closes the connection with
-/// `.Timeout { protocol }`. `false` unless `id` is open and `protocol` is one that the caller runs
-/// on it.
-pub fn Uplink.expect(mut u: Uplink, id: u64, protocol: u16, within_ns: Option<u64>) -> bool {
-    if !u.core.runs(id, protocol) { return false }
-    u.core.arm(id, protocol, within_ns, std.perf.now_ns())
-    true
 }
 
 /// Whether [[Uplink.send]] and [[Uplink.respond]] queue output for `id` now: it is open, the uplink
@@ -493,22 +469,6 @@ pub fn Uplink.watch_inputs(mut u: Uplink, source: transport.Reactor, mut seen: t
     u.reactor.watch_inputs(source, mut seen)?
 }
 
-/// A handle for other tasks: wake, stop, or send bytes that are already framed (see
-/// [[ingress.segments]]). Such a send skips the checks of [[Uplink.send]].
-pub fn Uplink.control(u: Uplink) -> transport.Control {
-    u.reactor.control()
-}
-
-/// Whether a [[transport.Control]] woke the uplink since the last call.
-pub fn Uplink.take_wake(mut u: Uplink) -> bool {
-    u.reactor.take_wake()
-}
-
-/// Whether a [[transport.Control.stop]] asked the owner to call [[Uplink.shutdown]].
-pub fn Uplink.stop_requested(u: Uplink) -> bool {
-    u.reactor.stop_requested()
-}
-
 /// The totals of its sockets since [[Uplink.open]], of open and closed connections.
 pub fn Uplink.stats(u: Uplink) -> transport.Stats {
     u.reactor.stats()
@@ -590,17 +550,12 @@ priv fn Core.overdue(c: Core, i: u64, now: u64) -> Option<Cause> {
     let state = c.states[i]
     if state.close_by is .Some(at) && at <= now { return .Some(.Local) }
     // An ending connection reads nothing more, and a paused one nothing until its output drains:
-    // its reply limits wait. A reply can wait in input that this turn did not read yet, for example
-    // after a long pause of the caller: judge it once a turn finds nothing more to read.
+    // its ping limit waits. A response can wait in input that this turn did not read yet, for
+    // example after a long pause of the caller: judge it once a turn finds nothing more to read.
     if state.cause is .Some(_) || state.paused_since is .Some(_) || state.read_turn == c.turns { return .None }
     let timers = state.timers
     if timers.keepalive is .Waiting { .. } && timers.pong_by <= now {
         return .Some(.Timeout { protocol: KEEP_ALIVE })
-    }
-    for slot in 0..4u64 {
-        if timers.waits[slot] is .Some(wait) && wait.at <= now {
-            return .Some(.Timeout { protocol: wait_protocol(slot) })
-        }
     }
     .None
 }
@@ -614,12 +569,9 @@ priv fn Core.wait(c: Core, timeout_ns: Option<u64>, now: u64) -> Option<u64> {
         if state.cause is .Some(_) || state.session is .None { continue }
         let timers = state.timers
         next = sooner(next, timers.ping_at)
-        // The reply limits of a paused connection wait for its output.
+        // The ping limit of a paused connection waits for its output.
         if state.paused_since is .Some(_) { continue }
         if timers.keepalive is .Waiting { .. } { next = sooner(next, .Some(timers.pong_by)) }
-        for wait in timers.waits {
-            if wait is .Some(w) { next = sooner(next, .Some(w.at)) }
-        }
     }
     match next {
         .Some(at) => sooner(timeout_ns, .Some(at.saturating_sub(now))),
@@ -763,7 +715,6 @@ priv fn deliver(
                 .Reject
             }
         } else {
-            timers.restart(number, now)
             on(.Message { session, protocol: number, bytes: message.bytes }, mut reply)
         }
     }
@@ -780,33 +731,9 @@ priv fn Timers.pong(mut t: Timers, message: [u8], now: u64, interval: u64) -> bo
     true
 }
 
-priv fn Timers.restart(mut t: Timers, number: u16, now: u64) {
-    let .Some(slot) = wait_slot(number) else { return }
-    if t.waits[slot] is .Some(wait) {
-        t.waits[slot] = .Some(Wait { within: wait.within, at: now.saturating_add(wait.within) })
-    }
-}
-
-/// Moves the limits of what waits by `ns`, the time in which no reply could be read.
+/// Moves the limit of the waiting ping by `ns`, the time in which no response could be read.
 priv fn Timers.hold(mut t: Timers, ns: u64) {
     t.pong_by = t.pong_by.saturating_add(ns)
-    for slot in 0..4u64 {
-        if t.waits[slot] is .Some(wait) {
-            t.waits[slot] = .Some(Wait { within: wait.within, at: wait.at.saturating_add(ns) })
-        }
-    }
-}
-
-priv fn wait_slot(number: u16) -> Option<u64> {
-    if number == CHAIN_SYNC { return .Some(0) }
-    if number == BLOCK_FETCH { return .Some(1) }
-    if number == TX_SUBMISSION { return .Some(2) }
-    if number == PEER_SHARING { return .Some(3) }
-    .None
-}
-
-priv fn wait_protocol(slot: u64) -> u16 {
-    [CHAIN_SYNC, BLOCK_FETCH, TX_SUBMISSION, PEER_SHARING][slot]
 }
 
 priv fn Core.add(mut c: Core, peer: Peer, mode: u64, now: u64) {
@@ -825,7 +752,6 @@ priv fn Core.add(mut c: Core, peer: Peer, mode: u64, now: u64) {
             sent_at: 0,
             pong_by: 0,
             rtt: .None,
-            waits: [.None; 4],
         },
         read_turn: 0,
         close_by: .None,
@@ -847,15 +773,6 @@ priv fn Core.serves(c: Core, id: u64, number: u16) -> bool {
     let .Some(i) = c.index.lookup(id) else { return false }
     let .Some(session) = c.states[i].session else { return false }
     !session.data.initiator_only && (number == KEEP_ALIVE || c.runs(id, number))
-}
-
-priv fn Core.arm(mut c: Core, id: u64, number: u16, within_ns: Option<u64>, now: u64) {
-    let .Some(i) = c.index.lookup(id) else { return }
-    let .Some(slot) = wait_slot(number) else { return }
-    c.states[i].timers.waits[slot] = match within_ns {
-        .Some(within) => .Some(Wait { within, at: now.saturating_add(within) }),
-        .None => .None,
-    }
 }
 
 /// Forgets a closed connection and reports it. `false` for one that it does not know.

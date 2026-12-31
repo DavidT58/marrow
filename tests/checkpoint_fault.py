@@ -6,15 +6,17 @@ recovery against the stock ledger.
         --source "$MARROW_CACHE/reference/immutable/cardano-preprod/immutable" -- \\
         python3 tests/checkpoint_fault.py BINARY [--case NAME]...
 
-A shim over the RocksDB C API of the binary (tests/checkpoint_fault.c) names each checkpoint
-batch; the syscall shim of tests/relay_restart.py tears, drops or keeps that batch, or sends
-SIGTERM while it syncs. The prefix must reach checkpoints of several 2 MiB chunks: preprod
-does from about 230,000 blocks. The stock node is the only peer of the relay and the control
-of every answer. All cases take about 45 minutes on 8 cores; --case runs a few of them.
+A shim over the RocksDB C API and the pwrite of the binary (tests/checkpoint_fault.c) names
+each step of a checkpoint write: the batch that removes the slot's old header, each 2 MiB chunk
+of its file and the batch with the new header. It tears or stops a chunk itself; in a batch, the
+syscall shim of tests/relay_restart.py tears, drops or keeps it, or sends SIGTERM while it
+syncs. The prefix must reach checkpoints of several chunks: preprod does from about 230,000
+blocks. The stock node is the only peer of the relay and the control of every answer. All cases
+take about 45 minutes on 8 cores; --case runs a few of them.
 
-Three seeds come from `marrow replay`, killed right before a checkpoint write: "first" has no
-checkpoint, and "rotate" and "rotate3" two multi-chunk checkpoints, so the next write replaces
-the older one, in one slot or the other. The relay writes its own at most every k blocks and
+Three seeds come from `marrow replay`, killed right before the first step of a checkpoint
+write: "first" has no checkpoint, and "rotate" and "rotate3" two multi-chunk checkpoints, so the
+next write replaces the older one, in one slot or the other. The relay writes its own at most every k blocks and
 every two minutes, so one process writes only one here. Each case copies a seed. The `import` cases continue the archive import, kill it inside a
 checkpoint write, then continue again without first opening the database in a relay. No partial
 state may reach stdout. A peerless relay must then serve the stock state and block samples.
@@ -58,23 +60,23 @@ VERSION = 23  # node-to-client of cardano-node 11
 ERA_QUERIES = [[0], [1], [3], [7], [8], [11], [12], [13], [16], [19, []], [20, []], [24], [29], [37],
                [9, [13]], [9, [7]]]
 
-# name: (seed, write, chunk, stage, power loss, then, full). `write` counts the checkpoint
+# name: (seed, write, step, stage, power loss, then, full). `write` counts the checkpoint
 # writes of the process: from "rotate" write 1 replaces the older of two immutable
-# checkpoints, from "rotate3" the one in the other slot. Chunk "mid" is the middle one of the newest seed
-# checkpoint, chunk "head" the last one, with the header.
+# checkpoints, from "rotate3" the one in the other slot. Step "clear" removes the old header,
+# chunk "mid" is the middle one of the newest seed checkpoint, "head" publishes the new header.
 CASES = {
-    'rotate-before': ('rotate', 1, '0', 'before', False, 'tip', False),
-    'rotate-clear-torn': ('rotate', 1, '0', 'torn', False, 'tip', False),
-    'rotate-cleared': ('rotate', 1, '0', 'synced', False, 'tip', False),
+    'rotate-before': ('rotate', 1, 'clear', 'before', False, 'tip', False),
+    'rotate-clear-torn': ('rotate', 1, 'clear', 'torn', False, 'tip', False),
+    'rotate-cleared': ('rotate', 1, 'clear', 'synced', False, 'tip', False),
+    'rotate-first-torn': ('rotate', 1, '0', 'torn', False, 'tip', False),
     'rotate-middle-torn': ('rotate', 1, 'mid', 'torn', False, 'tip', False),
-    'rotate-middle-tail': ('rotate', 1, 'mid', 'torn1', False, 'tip', False),
     'rotate-middle-power': ('rotate', 1, 'mid', 'unsynced', True, 'tip', True),
     'rotate-middle-term': ('rotate', 1, 'mid', 'term', False, 'tip', False),
     'rotate-head-torn': ('rotate', 1, 'head', 'torn', False, 'tip', True),
     'rotate-head-power': ('rotate', 1, 'head', 'unsynced', True, 'tip', False),
     'rotate-head-unsynced': ('rotate', 1, 'head', 'unsynced', False, 'tip', False),
     'rotate-head-synced': ('rotate', 1, 'head', 'synced', True, 'tip', False),
-    'next-cleared': ('rotate3', 1, '0', 'synced', False, 'tip', False),
+    'next-cleared': ('rotate3', 1, 'clear', 'synced', False, 'tip', False),
     'next-head-torn': ('rotate3', 1, 'head', 'torn', False, 'tip', False),
     'first-head-torn': ('first', 1, 'head', 'torn', False, 'immutable', True),
     'first-head-power': ('first', 1, 'head', 'unsynced', True, 'immutable', True),
@@ -134,10 +136,10 @@ class Lab:
                     FAULT_JOURNAL=str(db.journal), CKPT_REPORT=str(db.report))
 
     def seed(self, name, after):
-        """A replay of the prefix, killed before the first batch of the checkpoint write that
+        """A replay of the prefix, killed before the first step of the checkpoint write that
         follows `after` published multi-chunk checkpoints."""
         db = self.database(f'seed-{name}')
-        env = dict(self.environment(db, self.shims), CKPT_AFTER=str(after), CKPT_TARGET='1 0 before')
+        env = dict(self.environment(db, self.shims), CKPT_AFTER=str(after), CKPT_TARGET='1 start before')
         command = [self.binary, 'replay', self.immutable, '--network', self.name, '--database-path', db.dir]
         started = time.monotonic()
         with (self.work / f'{db.dir.name}.log').open('wb') as out:
@@ -183,7 +185,7 @@ class Lab:
 
 class Disk:
     """What the checkpoint and head batches of a database left on disk, from the report of
-    every process that wrote it."""
+    every process that wrote it. Chunks of a checkpoint file publish nothing."""
 
     def __init__(self, path):
         self.slots = {}  # slot: (height, chunks) of a published header
@@ -209,7 +211,7 @@ class Disk:
         if batch['clear'] >= 0:
             self.slots.pop(batch['clear'], None)
         if batch['header'] >= 0:
-            self.slots[batch['header']] = batch['height'], batch['chunk'] + 1
+            self.slots[batch['header']] = batch['height'], batch['chunks']
 
     def checkpoint(self):
         """The height of the checkpoint that a restart loads: the newest immutable one."""
@@ -386,13 +388,13 @@ def import_archive(lab, db, disk, target=None):
 
 
 def exercise(lab, seeds, name, keep):
-    seed_name, write, chunk, stage, power, then, full = CASES[name]
+    seed_name, write, step, stage, power, then, full = CASES[name]
     db = lab.copy(seeds[seed_name], name)
     before = Disk(db.report)
-    if chunk == 'mid':
+    if step == 'mid':
         _, chunks = max(before.slots.values())
-        chunk = str(chunks // 2)
-    target = f'{write} {chunk} {stage}'
+        step = str(chunks // 2)
+    target = f'{write} {step} {stage}'
     if then == 'import':
         pid = import_archive(lab, db, before, target)
     else:
@@ -403,12 +405,14 @@ def exercise(lab, seeds, name, keep):
     if stage == 'term':  # a graceful stop, between the chunks of the write
         assert run.stopped_at() == Disk(db.report).height and not db.socket.exists()
     batch, fired = settle(db, pid, power)
-    assert fired == stage and (batch['header'] >= 0 if chunk == 'head' else batch['chunk'] == int(chunk)), batch
+    hit = {'clear': batch['clear'] >= 0, 'head': batch['header'] >= 0}
+    assert fired == stage and (hit[step] if step in hit else batch['chunk'] == int(step)), batch
     if seed_name.startswith('rotate'):  # the older checkpoint is replaced first
         assert batch['slot'] == sorted(before.slots, key=before.slots.get)[write - 1], (batch, before.slots)
     lost = db.power_off() if power else []
     disk = Disk(db.report)
-    what = 'header' if batch['header'] >= 0 else f'chunk {batch["chunk"]}'
+    what = ('header' if batch['header'] >= 0 else 'removal of the header' if batch['clear'] >= 0
+            else f'chunk {batch["chunk"]}')
     print(f'{lab.name}: {name}: interrupted ({stage}) in {what} of write {batch["write"]} (slot {batch["slot"]}); '
           f'published on disk {sorted(disk.slots.values())}, height {disk.height}'
           f'{f", power loss dropped {lost}" if lost else ""}', flush=True)

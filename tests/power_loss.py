@@ -31,14 +31,14 @@ a log line or a report names. A block that was only offered to a peer or a local
 lost. The RocksDB records must equal that commit, and every block, undo record and checkpoint
 it names must have the right bytes. For each distinct commit that a state recovers to, and a
 sample of others, the node then replays the stored chain against its index, syncs on, and its
-ledger must equal a clean replay. A state may not report a clean stop when a later write
-survived. A state that fails only because RocksDB's new CURRENT reached the disk before the
+ledger must equal a clean replay. A clean stop's mark names the head, so a state reports a
+clean stop only when it holds that head. A state that fails only because RocksDB's new CURRENT
+reached the disk before the
 name of its manifest is counted apart: no file system that orders directory operations makes
 it, and the store cannot close that window.
 
 --mutants (default all) then removes one sync at a time from the recorded operations (that
-of the log after a recovery too), or moves the removal of the clean mark, and each must
-produce a failing state. --kills runs
+of the log after a recovery too), and each must produce a failing state. --kills runs
 `marrow run` from a stock Prime testnet node and SIGKILLs it at random times; its end state
 must equal the stock node's. Linux, standard library, a C compiler and the pinned
 cardano-node releases of tools/reference; no privileges.
@@ -74,8 +74,7 @@ PAGE, SECTOR = 4096, 512
 RELAY_PORT, PROXY_PORT = 24661, 24662
 CHECK_PORTS = 25000
 N2C_PRIME, N2C_PRIVATE = 18, 20  # node-to-client versions of the lab nodes
-MUTANTS = ('segment-sync', 'directory-sync', 'parent-sync', 'batch-sync', 'recovery-sync', 'checkpoint-sync',
-           'mark-order')
+MUTANTS = ('segment-sync', 'directory-sync', 'parent-sync', 'batch-sync', 'recovery-sync', 'checkpoint-sync')
 
 # The records of power_loss.c.
 HEAD = struct.Struct('<IHHIIIIQQ')
@@ -475,7 +474,7 @@ def parse_batch(rep):
 
 Range = collections.namedtuple('Range', 'end')
 # A database after a commit: its records as pl_dump gives them, and the bytes that they name.
-Expected = collections.namedtuple('Expected', 'blob head mark clean ranges files')
+Expected = collections.namedtuple('Expected', 'blob head clean ranges files')
 
 
 def apply_batch(content, changes):
@@ -564,9 +563,6 @@ class Lane:
         self.first = 0  # the first crash point: before it, the operations of another lane
         self.batches = []  # (index of BATCH, index of BATCHED or None, ok, changes)
         self.blocks, self.undo, self.files = {}, {}, {}  # expected bytes
-        # (index, mark, writes) where a clean stop was marked: the first writes of later
-        # processes into the store's own files, up to the next mark.
-        self.marks = []
         self.chain = chain  # the stock blocks, of a lane on a real network
         self.commit_of = {}  # block hash: the commit that added it
         self.why = {}  # required commit: the operation that first required it
@@ -583,7 +579,7 @@ class Lane:
         content = dict(self.start or {})
         self.heights = [head_of(content)[0] if head_of(content) else 0]
         self.note_places(disk, content.items())
-        streams, open_batch, required, marker = Streams(), {}, 0, None
+        streams, open_batch, required = Streams(), {}, 0
         for index, op in enumerate(self.ops):
             self.required.append(required)
             self.newest.append(len(self.batches))
@@ -611,14 +607,6 @@ class Lane:
                     if durable and not any(key == b'mschema' for key, _ in changes):
                         required = max(required, number + 1)
                         self.why.setdefault(required, f'the batch of operation {self.batches[number][0]} returned at {index}')
-                    for key, value in self.batches[number][3]:
-                        if key == b'mclean' and value is not None:
-                            self.marks.append((index, value, []))
-                            marker = op.pid
-            elif op.type == WRITE and self.marks and op.pid != marker and op.caller == 1:
-                writes = self.marks[-1][2]
-                if len(writes) < 16:
-                    writes.append((index, op.path, op.b, op.data))
             elif op.type == SOCKET:
                 # A block that a peer or a local client is offered can still be lost: the node
                 # may offer it before its commit is durable.
@@ -712,18 +700,7 @@ class Lane:
                 else:
                     out.append([offset, bytearray(data)])
             merged[name] = [(offset, bytes(data)) for offset, data in out]
-        return Expected(bytes(blob), head_of(content), content.get(b'mclean'), says_clean(content), merged, files)
-
-    def outlived_mark(self, index, mark, image):
-        """A write of a later process that survived while the database still has `mark`."""
-        for at, value, writes in reversed(self.marks):
-            if at < index and value == mark:
-                for write_at, path, offset, data in writes:
-                    if write_at < index and (image.get(path) or b'')[offset:offset + len(data)] == data:
-                        return f'a write of a later process to {path} survived'
-                return None
-        return None
-
+        return Expected(bytes(blob), head_of(content), says_clean(content), merged, files)
 
 # --- The checker. ---
 
@@ -818,8 +795,6 @@ def check(lane, index, image, folder):
     for name, expected in want.files.items():
         if image.get(name) != expected:
             return f'checkpoint {name} differs from the published one', None
-    if want.clean and (why := lane.outlived_mark(index, want.mark, image)):
-        return f'the last stop is reported clean, although {why}', None
     code, message = node.open(folder)
     if not opened(code, message, height, private):
         return f'the node refuses the database at height {height}: exit {code}: {message}', None
@@ -846,11 +821,9 @@ def run_plan(task):
         image = disk.state(spec)
         key = digest(image, hashes)
         seen.add(key)
-        # A state that passed still passes while its commit is not older than what is required,
-        # unless it reports a clean stop: later writes can contradict that.
+        # A state that passed still passes while its commit is not older than what is required.
         number = passed.get(key)
-        if number is not None and number >= lane.required[index] and not (
-                lane.marks and index > lane.marks[0][0] and lane.expected(number).clean):
+        if number is not None and number >= lane.required[index]:
             continue
         checks += 1
         why, number = check(lane, index, image, folder)
@@ -1077,7 +1050,7 @@ def record_import(lab, shim, binary, name='import'):
     return recorder
 
 
-def record_relay(lab, shim, binary, name, plan, mark_mutant=False, database=None):
+def record_relay(lab, shim, binary, name, plan, database=None):
     """A relay behind the gating proxy; `plan` is a list of steps: ('start',), ('reach', height),
     ('tip', blocks) one at a time, ('term',) or ('kill',)."""
     recorder = Recorder(shim, lab.work, name, database)
@@ -1089,7 +1062,7 @@ def record_relay(lab, shim, binary, name, plan, mark_mutant=False, database=None
     try:
         for step, *arguments in plan:
             if step == 'start':
-                run = recorder.popen(command, **({'PL_DEFER_MARK': '1'} if mark_mutant else {}))
+                run = recorder.popen(command)
                 line(run, r'relay listening at validated height')
             elif step in ('reach', 'tip'):
                 targets = [arguments[0]] if step == 'reach' else range(height + 1, height + arguments[0] + 1)
@@ -1471,7 +1444,6 @@ class PrimeLab:
 
 RELAY_PLAN = [('start',), ('reach', 2140), ('tip', 40), ('term',), ('start',), ('tip', 12), ('kill',),
               ('start',), ('tip', 8), ('reach', 3000), ('term',)]
-MARK_PLAN = [('start',), ('reach', 600), ('term',), ('start',), ('tip', 4), ('kill',)]
 CHUNKS = 3
 
 
@@ -1701,13 +1673,9 @@ def run_mutants(args, lanes, lab, shim, small, prime_small):
     results = {}
     for name in wanted:
         expect(name in MUTANTS, f'unknown mutant {name}')
-        if name == 'mark-order':
-            recorder = record_relay(lab, shim, small, 'mark-order', MARK_PLAN, mark_mutant=True)
-            targets = [recorder.lane(prime_small, lab.chain)]
-        else:
-            sources = [n for n in lanes if n.startswith('restart')] if name == 'recovery-sync' \
-                else [n for n in ('import', 'relay', 'fork') if n in lanes]
-            targets = [m for m in (mutated(lanes[n], name) for n in sources) if m]
+        sources = [n for n in lanes if n.startswith('restart')] if name == 'recovery-sync' \
+            else [n for n in ('import', 'relay', 'fork') if n in lanes]
+        targets = [m for m in (mutated(lanes[n], name) for n in sources) if m]
         if not targets:
             results[name] = {'vacuous': 'no such sync in this store'}
             continue
@@ -1764,6 +1732,8 @@ def coverage(lanes):
                 counts['clean marks'] += 1
             if any(k[:1] == b'k' and v is not None for k, v in changes):
                 counts['checkpoint records'] += 1
+            if any(k[:1] == b'k' and v is None for k, v in changes):
+                counts['checkpoint headers removed'] += 1
             if not ok:
                 counts['failed writes'] += 1
         for op in lane.ops:
@@ -1771,6 +1741,8 @@ def coverage(lanes):
                 counts['undo segments removed'] += 1
             elif op.type == OPEN and op.flags & 1 and op.path.startswith(('blocks-', 'undo-')):
                 counts['segment files started'] += 1
+            elif op.type == SYNC and op.path.startswith('checkpoint-'):
+                counts['checkpoint files synced'] += 1
         counts[f'{name} height'] = max(heights)
     return counts
 

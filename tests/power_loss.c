@@ -3,9 +3,7 @@
 //
 // Preloaded into a node, it records every file operation below PL_DIR, with its data, in the
 // order of the calls, into the trace file PL_TRACE. It also records what the node sends on a
-// socket and writes to its standard streams, and each write batch of RocksDB. With
-// PL_DEFER_MARK set, it moves the removal of the clean mark after the next write batch (a
-// mutant of the store's order).
+// socket and writes to its standard streams, and each write batch of RocksDB.
 //
 // Loaded with ctypes, pl_dump reads a RocksDB database without changing it.
 #define _GNU_SOURCE
@@ -43,7 +41,6 @@ struct head {
 static char root[PATH_MAX], parent[PATH_MAX];
 static size_t root_len;
 static int trace = -1;
-static int defer_mark;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define REAL(name) static __typeof__(name) *real_##name; \
@@ -188,7 +185,6 @@ __attribute__((constructor)) static void setup(void) {
     // Keep the trace away from the descriptors that the node will use.
     int high = fcntl(trace, F_DUPFD_CLOEXEC, 900);
     if (high >= 0) { close(trace); trace = high; }
-    defer_mark = getenv("PL_DEFER_MARK") != NULL;
     put(T_START, 0, 0, 0, 0, root, NULL, 0);
     struct stat s;
     if (!stat(root, &s)) {
@@ -625,18 +621,15 @@ typedef struct rocksdb_t rocksdb_t;
 typedef struct rocksdb_writeoptions_t rocksdb_writeoptions_t;
 typedef struct rocksdb_writebatch_t rocksdb_writebatch_t;
 
-static struct {
-    char *rep;
-    size_t size;
-    const rocksdb_writeoptions_t *options;
-    rocksdb_t *db;
-} deferred;
-
-static void batch_write(rocksdb_t *db, const rocksdb_writeoptions_t *options, rocksdb_writebatch_t *batch,
-                        char **error) {
+void rocksdb_write(rocksdb_t *db, const rocksdb_writeoptions_t *options, rocksdb_writebatch_t *batch,
+                   char **error) {
     static void (*real)(rocksdb_t *, const rocksdb_writeoptions_t *, rocksdb_writebatch_t *, char **);
     static const char *(*data)(rocksdb_writebatch_t *, size_t *);
     if (!real) real = dlsym(RTLD_NEXT, "rocksdb_write");
+    if (trace < 0) {
+        real(db, options, batch, error);
+        return;
+    }
     if (!data) data = dlsym(RTLD_NEXT, "rocksdb_writebatch_data");
     size_t size = 0;
     const char *rep = data(batch, &size);
@@ -647,58 +640,6 @@ static void batch_write(rocksdb_t *db, const rocksdb_writeoptions_t *options, ro
     pthread_mutex_lock(&lock);
     put(T_BATCHED, 0, (uint64_t)(uintptr_t)db, 0, *error ? 0 : 1, NULL, NULL, 0);
     pthread_mutex_unlock(&lock);
-}
-
-static void flush_deferred(void) {
-    if (!deferred.rep) return;
-    rocksdb_writebatch_t *(*from)(const char *, size_t) = dlsym(RTLD_NEXT, "rocksdb_writebatch_create_from");
-    void (*destroy)(rocksdb_writebatch_t *) = dlsym(RTLD_NEXT, "rocksdb_writebatch_destroy");
-    char *error = NULL;
-    rocksdb_writebatch_t *batch = from(deferred.rep, deferred.size);
-    batch_write(deferred.db, deferred.options, batch, &error);
-    destroy(batch);
-    free(deferred.rep);
-    deferred.rep = NULL;
-}
-
-// The removal of the clean mark is a batch of one delete of the key "mclean".
-static int removes_mark(const char *rep, size_t size) {
-    static const unsigned char want[] = {1, 0, 0, 0, 0x00, 6, 'm', 'c', 'l', 'e', 'a', 'n'};
-    return size == 8 + sizeof want && !memcmp(rep + 8, want, sizeof want);
-}
-
-void rocksdb_write(rocksdb_t *db, const rocksdb_writeoptions_t *options, rocksdb_writebatch_t *batch,
-                   char **error) {
-    if (trace < 0) {
-        static void (*real)(rocksdb_t *, const rocksdb_writeoptions_t *, rocksdb_writebatch_t *, char **);
-        if (!real) real = dlsym(RTLD_NEXT, "rocksdb_write");
-        real(db, options, batch, error);
-        return;
-    }
-    if (defer_mark) {
-        const char *(*data)(rocksdb_writebatch_t *, size_t *) = dlsym(RTLD_NEXT, "rocksdb_writebatch_data");
-        size_t size = 0;
-        const char *rep = data(batch, &size);
-        if (!deferred.rep && removes_mark(rep, size)) {
-            deferred.rep = malloc(size);
-            memcpy(deferred.rep, rep, size);
-            deferred.size = size;
-            deferred.options = options;
-            deferred.db = db;
-            return;
-        }
-        batch_write(db, options, batch, error);
-        flush_deferred();
-        return;
-    }
-    batch_write(db, options, batch, error);
-}
-
-void rocksdb_close(rocksdb_t *db) {
-    static void (*real)(rocksdb_t *);
-    if (!real) real = dlsym(RTLD_NEXT, "rocksdb_close");
-    if (deferred.rep && deferred.db == db) flush_deferred();
-    real(db);
 }
 
 // --- Read-only dump of a database, for ctypes. ---

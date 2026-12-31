@@ -16,6 +16,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 // The RocksDB 8.9 C API functions used here. Blood compiles C sources without CPATH,
@@ -140,16 +141,23 @@ int64_t marrow_store_dir_open(const char *path) {
     return fd < 0 ? -errno : fd;
 }
 
-// Kind 0 holds block bytes, kind 1 undo records.
+// Kind 0 holds block bytes, kind 1 undo records, kind 2 the bytes of a checkpoint slot.
 static void file_name(char name[32], uint8_t kind, uint32_t number) {
-    snprintf(name, 32, "%s-%06u.seg", kind == 0 ? "blocks" : "undo", number);
+    if (kind == 2)
+        snprintf(name, 32, "checkpoint-%u.dat", number);
+    else
+        snprintf(name, 32, "%s-%06u.seg", kind == 0 ? "blocks" : "undo", number);
 }
 
-// Mode 0 reads, mode 1 writes into an existing file, mode 2 creates an empty one.
+// Mode 0 reads, mode 1 writes into an existing file, mode 2 creates an empty one, mode 3 writes
+// into a file that it creates if needed.
 int64_t marrow_store_file_open(int32_t dir, uint8_t kind, uint32_t number, uint8_t mode) {
     char name[32];
     file_name(name, kind, number);
-    int flags = mode == 0 ? O_RDONLY : mode == 1 ? O_WRONLY : O_WRONLY | O_CREAT | O_TRUNC;
+    int flags = mode == 0   ? O_RDONLY
+                : mode == 1 ? O_WRONLY
+                : mode == 2 ? O_WRONLY | O_CREAT | O_TRUNC
+                            : O_WRONLY | O_CREAT;
     int fd = openat(dir, name, flags | O_CLOEXEC, 0644);
     return fd < 0 ? -errno : fd;
 }
@@ -183,6 +191,12 @@ int64_t marrow_store_file_size(int32_t fd) {
 int64_t marrow_store_file_truncate(int32_t fd, uint64_t size) { return ftruncate(fd, (off_t)size) ? -errno : 0; }
 
 int64_t marrow_store_file_sync(int32_t fd) { return fdatasync(fd) ? -errno : 0; }
+
+// Starts to write a range to the disk, so that a later sync has little left to wait for. That sync
+// reports a failed write.
+void marrow_store_file_writeback(int32_t fd, uint64_t offset, uint64_t len) {
+    (void)sync_file_range(fd, (off64_t)offset, (off64_t)len, SYNC_FILE_RANGE_WRITE);
+}
 
 // Makes the names of new files durable.
 int64_t marrow_store_dir_sync(int32_t dir) { return fsync(dir) ? -errno : 0; }
@@ -218,9 +232,9 @@ uint64_t marrow_store_errno_text(int32_t code, uint8_t *out, size_t cap) {
     return len;
 }
 
-// The thread of one store that makes its commits durable, so that the loop does not wait for the
-// disk: it syncs the files of a commit and then writes its batch, synced. One job at a time. While
-// one runs, the loop writes nothing to the database; it may read.
+// The thread of one store that makes its commits and checkpoint records durable, so that the loop
+// does not wait for the disk: it syncs the files of a job and then writes its batch, synced. One
+// job at a time. While one runs, the loop writes nothing to the database; it may read.
 struct marrow_store_worker {
     pthread_t thread;
     pthread_mutex_t lock;
@@ -234,7 +248,15 @@ struct marrow_store_worker {
     // The result of the last job: a negated errno of a sync, or the message of a failed write.
     int64_t failed;
     char *error;
+    // When the job came, and how long the last one took from then to its end, in nanoseconds.
+    uint64_t given, ns;
 };
+
+static uint64_t monotonic_ns(void) {
+    struct timespec t;
+    (void)clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
 
 static void *worker_run(void *arg) {
     struct marrow_store_worker *w = arg;
@@ -245,6 +267,7 @@ static void *worker_run(void *arg) {
         rocksdb_writebatch_t *batch = w->batch;
         int32_t files[2] = {w->blocks, w->undo};
         int32_t dir = w->dir;
+        uint64_t given = w->given;
         (void)pthread_mutex_unlock(&w->lock);
         int64_t failed = 0;
         for (int i = 0; i < 2; i++) {
@@ -256,7 +279,9 @@ static void *worker_run(void *arg) {
         char *error = NULL;
         // A record must not reach the disk before the bytes that it names.
         if (failed == 0) rocksdb_write(w->db, w->write, batch, &error);
+        uint64_t ns = monotonic_ns() - given;
         (void)pthread_mutex_lock(&w->lock);
+        w->ns = ns;
         w->failed = failed;
         w->error = error;
         w->batch = NULL;
@@ -291,6 +316,7 @@ void marrow_store_worker_give(struct marrow_store_worker *w, rocksdb_writebatch_
     w->blocks = blocks;
     w->undo = undo;
     w->dir = dir;
+    w->given = monotonic_ns();
     (void)pthread_cond_signal(&w->turn);
     (void)pthread_mutex_unlock(&w->lock);
 }
@@ -314,6 +340,9 @@ int64_t marrow_store_worker_wait(struct marrow_store_worker *w, char **error) {
     (void)pthread_mutex_unlock(&w->lock);
     return failed;
 }
+
+// After marrow_store_worker_wait: the time of the job that it took, from the give to its end.
+uint64_t marrow_store_worker_ns(struct marrow_store_worker *w) { return w->ns; }
 
 // Ends the thread of an idle worker.
 void marrow_store_worker_stop(struct marrow_store_worker *w) {

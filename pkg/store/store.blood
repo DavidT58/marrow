@@ -45,6 +45,21 @@ pub struct Report {
     pub state_entries: u64
 }
 
+/// The durable writes of this opening: their number, and their time from the start of the
+/// preparation of a batch to the end of its synced write.
+@derive(Copy)
+pub struct Commits {
+    pub count: u64 = 0
+    pub total_ns: u64 = 0
+    pub max_ns: u64 = 0
+}
+
+fn Commits.add(mut c: Commits, ns: u64) {
+    c.count += 1
+    c.total_ns += ns
+    c.max_ns = std.num.max(c.max_ns, ns)
+}
+
 pub enum Error {
     /// RocksDB or the filesystem failed. A write that fails is not acknowledged.
     Io { op: str, message: str }
@@ -128,6 +143,8 @@ pub linear struct Store {
     priv queued: Vec<Block>
     // The undo records above the pinned heights (pinindex.blood).
     priv index: PinIndex
+    // For [[Store.commits]].
+    priv commits: Commits
 }
 
 /// Opens the database at `path` for `identity`; `create` allows a new one. A database of
@@ -166,12 +183,12 @@ pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits 
     let tip = tip_at(db, read, height)?
     let .Some(tail) = db_get(db, read, KEY_TAIL)? else { fail corrupt("tail record is missing") }
     let (blocks_tail, undo_tail) = decode_tail(tail)?
-    // A clean stop left its mark. It goes before any other write, so it cannot outlive a
-    // later crash. It counts only while it names this head, so no program can leave it stale.
-    let clean = if db_get(db, read, KEY_CLEAN)? is .Some(mark) {
-        write_mark(db, write, .None)?
-        std.bytes.eq(mark.view_of(), mark_value(height, immutable, tip).view_of())
-    } else { false }
+    // A clean stop left its mark. It counts only while it names this head, so no program can leave
+    // it stale. The first commit removes it, in its own batch: a start that stops before that
+    // commit keeps it.
+    let mark = db_get(db, read, KEY_CLEAN)?
+    let marked = mark.is_some()
+    let clean = if mark is .Some(found) { std.bytes.eq(found.view_of(), mark_value(height, immutable, tip).view_of()) } else { false }
     let dir = open_dir(path)?
     errdefer Native.file_close(dir)
     // At height 0 no commit is acknowledged yet, so a creation that stopped early ends here too.
@@ -199,7 +216,7 @@ pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits 
         taken: 0,
         writer: 0,
         clean,
-        marked: false,
+        marked,
         dir,
         segments,
         blocks_tail,
@@ -210,6 +227,7 @@ pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits 
         flying: [],
         queued: [],
         index: PinIndex.new(),
+        commits: Commits {},
     }
 }
 
@@ -238,15 +256,16 @@ priv fn oldest_undo(db: DbRef, read: ReadRef, height: u64, immutable: u64, tail:
     decode_undo_place(value)?.place.segment
 }
 
-/// Whether the last opening that wrote ended with [[Store.mark_clean]].
+/// Whether the chain at open was as [[Store.mark_clean]] left it: that clean stop was not followed
+/// by a commit.
 pub fn Store.was_clean(s: Store) -> bool { s.clean }
 
-/// Records a clean stop: call it after the last commit. The next open reports it once
-/// ([[Store.was_clean]]) and removes it; a later commit removes it too. The write is synced.
+/// Records a clean stop: call it after the last commit. The mark stays until the next commit
+/// removes it, and each open until then reports it ([[Store.was_clean]]). The write is synced.
 pub fn Store.mark_clean(mut s: Store) needs { Native } fails { Error } {
     if s.unusable { fail .Unusable }
     s.settle()?
-    write_mark(s.db, s.write, .Some(mark_value(s.height, s.immutable, s.tip))) catch {
+    write_mark(s.db, s.write, mark_value(s.height, s.immutable, s.tip)) catch {
         e => {
             s.unusable = true
             fail e
@@ -287,6 +306,9 @@ pub fn Store.close(move s: Store) needs { Native } {
 /// Blocks at or below this height can no longer be undone.
 pub fn Store.immutable_height(s: Store) -> u64 { s.immutable }
 
+/// The durable writes since the open.
+pub fn Store.commits(s: Store) -> Commits { s.commits }
+
 /// The chain tip after the first `height` blocks: origin at 0.
 pub fn Store.tip_at_height(s: Store, height: u64) -> wire.Tip needs { Native } fails { Error } {
     if height > s.height() { fail .UnknownPoint }
@@ -322,6 +344,7 @@ pub fn Store.append_history(mut s: Store, base: wire.Point, move block: Block, p
 priv fn write_change(mut s: Store, base: wire.Point, rollback_to: wire.Point, blocks: Vec<Block>,
     sync: bool, parent_immutable: u64 = 0, move head: Head = Head {}) -> wire.Tip needs { Native } fails { Error } {
     if s.unusable { fail .Unusable }
+    let started = std.perf.now_ns()
     let batch = Native.batch_create()
     defer Native.batch_destroy(batch)
     let files = s.files()
@@ -349,6 +372,7 @@ priv fn write_change(mut s: Store, base: wire.Point, rollback_to: wire.Point, bl
         s.unusable = true
         check(error, "commit")?
     }
+    if sync { s.commits.add(std.perf.now_ns() - started) }
     s.publish(change)
     s.tip
 }
@@ -511,7 +535,6 @@ pub fn Store.verify_while(s: Store, progress: (u64) -> bool) -> Report needs { N
     let undo: u64 = 0
     let state: u64 = 0
     let previous: Option<u64> = .None
-    let chunks: [u64; 2] = [0, 0]
     let block = std.bytes.Bytes.new()
     let block_files = Records { kind: FILE_BLOCKS }
     defer Records.close(mut block_files)
@@ -519,9 +542,9 @@ pub fn Store.verify_while(s: Store, progress: (u64) -> bool) -> Report needs { N
     defer Records.close(mut undo_files)
     let from: Vec<u8> = []
     loop {
-        if !progress(chain + hashes + undo + state + chunks[0] + chunks[1]) { fail .Interrupted }
-        // Only the keys of checkpoints and state enter this check.
-        let page = raw_scan(s.db, s.read, from, .None, 64, [KIND_CHECKPOINT, KIND_STATE])?
+        if !progress(chain + hashes + undo + state) { fail .Interrupted }
+        // Only the keys of state enter this check.
+        let page = raw_scan(s.db, s.read, from, .None, 64, [KIND_STATE])?
         let count = page.len()
         if count == 0 { break }
         for entry in page {
@@ -567,12 +590,9 @@ pub fn Store.verify_while(s: Store, progress: (u64) -> bool) -> Report needs { N
                     undo += 1
                 },
                 KIND_STATE => state += 1,
-                // Counted here; [[check_slot]] validates them below.
-                KIND_CHECKPOINT => {
-                    if (suffix.len() != 1 && suffix.len() != 5) || suffix[0].to_u64() >= SLOTS {
-                        fail corrupt("unknown checkpoint record")
-                    }
-                    if suffix.len() == 5 { chunks[suffix[0].to_u64()] += 1 }
+                // Checked below, with the files that they describe.
+                KIND_CHECKPOINT => if suffix.len() != 1 || suffix[0].to_u64() >= SLOTS {
+                    fail corrupt("unknown checkpoint record")
                 },
                 _ => fail corrupt("unknown record kind"),
             }
@@ -582,9 +602,7 @@ pub fn Store.verify_while(s: Store, progress: (u64) -> bool) -> Report needs { N
     }
     if chain != height || hashes != height { fail corrupt("chain records are incomplete") }
     if undo != height - immutable { fail corrupt("undo records are incomplete") }
-    for slot in 0..SLOTS {
-        if check_slot(s, slot)? != chunks[slot] { fail corrupt("checkpoint chunks are not in order") }
-    }
+    for slot in 0..SLOTS { check_slot(s, slot)? }
     if height > 0 {
         let edge = chain_at(s.db, s.read, std.num.max(immutable, 1))?.number
         if !within_window(immutable, edge, s.tip.number, s.window) { fail corrupt("undo window is too large") }
@@ -606,7 +624,11 @@ priv fn binding(db: DbRef, read: ReadRef, expected: [u8]) -> Binding needs { Nat
         return .Empty
     }
     if !std.bytes.eq(schema, u32_value(SCHEMA_VERSION)) {
-        fail .Foreign { reason: "unsupported schema version" }
+        let reader = std.bytes.Reader.new(schema.view_of())
+        let found = reader.u32_be() ?? 0
+        fail .Foreign {
+            reason: "unsupported schema version $found; this build reads version ${SCHEMA_VERSION}: use a new database folder"
+        }
     }
     let .Some(found) = identity else { fail corrupt("identity record is missing") }
     if !std.bytes.eq(found, expected) {
@@ -673,11 +695,11 @@ priv fn mark_value(height: u64, immutable: u64, tip: wire.Tip) -> Vec<u8> {
     out
 }
 
-/// Writes the clean mark with `value`, or removes it, synced.
-priv fn write_mark(db: DbRef, write: WriteRef, value: Option<Vec<u8>>) needs { Native } fails { Error } {
+/// Writes the clean mark, synced.
+priv fn write_mark(db: DbRef, write: WriteRef, value: Vec<u8>) needs { Native } fails { Error } {
     let batch = Native.batch_create()
     defer Native.batch_destroy(batch)
-    if value is .Some(bytes) { Native.batch_put(batch, KEY_CLEAN, bytes) } else { Native.batch_delete(batch, KEY_CLEAN) }
+    Native.batch_put(batch, KEY_CLEAN, value)
     let error: u64 = 0
     Native.batch_write(db, write, batch, mut error)
     check(error, "clean mark")?

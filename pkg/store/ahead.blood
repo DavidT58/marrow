@@ -3,17 +3,22 @@ namespace store
 // At the tip a commit goes to a worker thread, so that the node's loop does not wait for the disk
 // (shim.c). Until it is durable, a block is offered: the tip, the block bytes and the points of the
 // chain show it; the ledger state, snapshots, checkpoints and every change but an extension wait for
-// it. A history (derived) store shows its rows once they are durable. One commit runs at a time and the blocks that come meanwhile form the next one. A crash can
-// lose offered blocks, never a part of a commit.
+// it. A history (derived) store shows its rows once they are durable. One commit runs at a time and
+// the blocks that come meanwhile form the next one. The worker also writes the records of the
+// restart checkpoints (resume.blood), one job at a time with the commits. A crash can lose offered
+// blocks, never a part of a commit.
 
 /// The blocks that may wait for the running commit before [[Store.full]].
 priv const QUEUE_BLOCKS: u64 = 16
 priv const QUEUE_BYTES: u64 = 16_777_216
 
-/// The running commit: its batch and what it leaves once written.
+/// The running job of the worker: a commit, or a record of a restart checkpoint.
 priv struct Flight {
     batch: BatchRef
-    change: Change
+    // What a commit leaves once written; `.None` for a record of a checkpoint.
+    change: Option<Change>
+    // The time that the preparation of a commit took.
+    prepared_ns: u64 = 0
 }
 
 /// Starts the worker of [[Store.commit_soon]].
@@ -69,13 +74,19 @@ pub fn Store.pump(mut s: Store) needs { Native } fails { Error } {
     if !s.queued.is_empty() { s.start(worker)? }
 }
 
-/// Waits until every offered block is durable.
+/// Waits until every offered block is durable and the worker is idle.
 pub fn Store.settle(mut s: Store) needs { Native } fails { Error } {
     let .Some(worker) = s.worker else { return }
-    while !s.settled() {
+    while s.flight.is_some() || !s.settled() {
         if s.unusable { fail .Unusable }
         if s.flight.is_some() { s.land(worker)? } else { s.start(worker)? }
     }
+}
+
+/// Whether the worker still writes a record of a checkpoint: [[CheckpointWrite.advance]] waits for it.
+pub fn Store.checkpoint_busy(s: Store) -> bool needs { Native } {
+    let .Some(worker) = s.worker else { return false }
+    s.flight is .Some(flight) && flight.change.is_none() && Native.worker_busy(worker) != 0
 }
 
 /// Whether every block that the store shows is durable.
@@ -91,6 +102,9 @@ pub fn Store.full(s: Store) -> bool {
 
 /// The height up to which the blocks are durable.
 pub fn Store.durable_height(s: Store) -> u64 { s.height }
+
+/// The tip of the durable chain: offered blocks are above it.
+pub fn Store.durable_tip(s: Store) -> wire.Tip { s.tip }
 
 /// The tip of the chain, offered blocks included.
 pub fn Store.tip(s: Store) -> wire.Tip {
@@ -136,25 +150,30 @@ priv fn check_link(tip: wire.Tip, block: Block, height: u64) fails { Error } {
     if !follows || !std.bytes.eq(block.parent, hash) { fail .BrokenLink { height } }
 }
 
-/// Waits for the running commit and takes it over.
+/// Waits for the running job and takes it over.
 fn Store.land(mut s: Store, worker: WorkerRef) needs { Native } fails { Error } {
-    let .Some(flight) = s.flight.take() else { return }
+    let .Some(Flight { batch, change, prepared_ns }) = s.flight.take() else { return }
     let error: u64 = 0
     let code = Native.worker_wait(worker, mut error)
-    Native.batch_destroy(flight.batch)
+    Native.batch_destroy(batch)
     if code != 0 || error != 0 {
         s.unusable = true
-        let _ = file_result(code, "sync segment")?
-        check(error, "commit")?
+        let what = if change.is_some() { "commit" } else { "checkpoint" }
+        let _ = file_result(code, if change.is_some() { "sync segment" } else { "sync checkpoint" })?
+        check(error, what)?
     }
-    s.publish(flight.change)
-    s.flying = []
+    if change is .Some(change) {
+        s.commits.add(prepared_ns + Native.worker_ns(worker))
+        s.publish(change)
+        s.flying = []
+    }
 }
 
 /// Prepares the waiting blocks as one commit and gives it to the worker.
 fn Store.start(mut s: Store, worker: WorkerRef, parent_immutable: u64 = 0, move head: Head = Head {})
     needs { Native } fails { Error } {
     if s.unusable { fail .Unusable }
+    let started = std.perf.now_ns()
     s.flying = std.mem.replace(mut s.queued, [])
     let batch = Native.batch_create()
     errdefer Native.batch_destroy(batch)
@@ -170,5 +189,5 @@ fn Store.start(mut s: Store, worker: WorkerRef, parent_immutable: u64 = 0, move 
     }
     let (blocks, undo, dir) = Files.hand_over(mut files, s.dir)
     Native.worker_give(worker, batch, blocks, undo, dir)
-    s.flight = .Some(Flight { batch, change })
+    s.flight = .Some(Flight { batch, change: .Some(change), prepared_ns: std.perf.now_ns() - started })
 }

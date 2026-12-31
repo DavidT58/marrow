@@ -1,15 +1,17 @@
 namespace store
 
 // Restart checkpoints: opaque bytes that the ledger saves, so that a restart need not replay the
-// chain from origin. Two slots take turns. A write stores at most one chunk per call, from bytes
-// that come at once or in parts, and publishes the header in a synced batch with the last one; a
-// slot without a header holds no checkpoint. The newest immutable checkpoint stays until a newer
-// one is immutable, and a volatile one is left to mature, so that frequent writes cannot keep both
-// slots volatile. The caller vouches for the bytes; the store only binds them to the database and
-// the block they follow. Records:
+// chain from origin. Two slots take turns, each with a file of its own beside the RocksDB files. A
+// write puts at most one chunk per call into the slot's file, from bytes that come at once or in
+// parts, and publishes the header once the file is durable; a slot without a header holds no
+// checkpoint. A header goes, in a synced write, before its file changes. Once
+// [[Store.commit_in_background]] started the worker, the worker does the syncs and these writes.
+// The newest immutable checkpoint stays until a newer one is immutable, and a volatile one is left
+// to mature, so that frequent writes cannot keep both slots volatile. The caller vouches for the
+// bytes; the store only binds them to the database and the block they follow.
 //   k<u8 slot>             header: tag, u64 sequence, u64 height, tip (u64 slot, [32] hash,
 //                          u64 number; zeros at origin), u64 total size, the identity
-//   k<u8 slot><u32 index>  chunk of CHUNK_BYTES bytes; the last one holds the rest
+//   checkpoint-<slot>.dat  the bytes; they are written and read in chunks of CHUNK_BYTES
 
 /// The largest checkpoint that a store keeps.
 pub const MAX_CHECKPOINT_BYTES: u64 = 4_294_967_296
@@ -44,6 +46,8 @@ pub struct CheckpointWrite {
     priv slot: u64 = 0
     priv sequence: u64 = 0
     priv chunks: u64 = 0
+    // The worker has the header of this write.
+    priv publishing: bool = false
     priv done: bool = false
 }
 
@@ -100,7 +104,8 @@ pub fn CheckpointWrite.append(mut w: CheckpointWrite, bytes: [u8]) fails { Error
     if !w.open { fail .Io { op: "checkpoint", message: "the checkpoint is closed" } }
     if w.done { return }
     check_size(w.stored.saturating_add(w.bytes.len() - w.sent).saturating_add(bytes.len()))?
-    if w.sent > 0 {
+    // Drop the sent bytes once they are half of the buffer, so that the copies stay linear.
+    if w.sent > 0 && w.sent >= w.bytes.len() - w.sent {
         w.bytes = w.bytes.view_of()[w.sent..w.bytes.len()].to_vec()
         w.sent = 0
     }
@@ -118,57 +123,57 @@ priv fn check_size(bytes: u64) fails { Error } {
 
 /// Stores the next chunk. True when nothing is left to do: the checkpoint is published, its block
 /// was replaced, a later write took over, or both slots keep theirs (see [[Store.checkpoint_due]]).
+/// False also while the worker writes a record of a checkpoint (see [[Store.checkpoint_busy]]).
 /// Blocks may be committed between calls. Checkpoint writes change no chain record and do not count
 /// against snapshot bounds; a failed one leaves the store unusable, as a failed commit does.
 pub fn CheckpointWrite.advance(mut w: CheckpointWrite, mut s: Store) -> bool needs { Native } fails { Error } {
     if w.done { return true }
     if w.instance != s.instance { fail .SnapshotGone }
     if s.unusable { fail .Unusable }
-    // A write of the database waits for the running commit.
-    if s.worker is .Some(worker) { s.land(worker)? }
+    // A record on the worker, of this write or of an earlier one, ends first.
+    if s.worker is .Some(worker) && s.flight is .Some(flight) && flight.change.is_none() {
+        if Native.worker_busy(worker) != 0 { return false }
+        s.land(worker)?
+    }
+    if w.publishing { return w.stop() }
     let current = on_chain(s, w.height, w.tip)?
-    // The slot keeps its old checkpoint until the first chunk replaces it, in one batch.
+    // The slot keeps its old checkpoint until the first chunk is at hand.
     if w.writer == 0 && current && w.open && w.bytes.len() - w.sent < CHUNK_BYTES { return false }
-    let batch = Native.batch_create()
-    defer Native.batch_destroy(batch)
-    let changes = false
     if w.writer == 0 {
         let target: Option<(u64, u64)> = if current { choose_slot(s, w.height, w.tip)? } else { .None }
         let .Some((slot, sequence)) = target else { return w.stop() }
-        // Drops the slot's old checkpoint, or the chunks of an unfinished write.
-        clear_slot(batch, slot)
-        changes = true
         s.writer += 1
         w.writer = s.writer
         w.slot = slot
         w.sequence = sequence
-    } else if w.writer != s.writer {
-        return w.stop()
-    } else if !current {
-        clear_slot(batch, w.slot)
-        write_checkpoint(mut s, batch, false)?
+        // The old header goes, durably, before the slot's file changes.
+        if read_header(s.db, s.read, slot, s.identity)?.is_some() {
+            drop_header(mut s, slot)?
+            if s.flight.is_some() { return false }
+        }
+    } else if w.writer != s.writer || !current {
         return w.stop()
     }
     let waiting = w.bytes.len() - w.sent
     if waiting >= CHUNK_BYTES || (!w.open && waiting > 0) {
         let len = std.num.min(CHUNK_BYTES, waiting)
-        Native.batch_put(batch, chunk_key(w.slot, w.chunks), w.bytes.view_of()[w.sent..w.sent + len])
-        changes = true
+        write_chunk(mut s, w.slot, w.chunks * CHUNK_BYTES, w.bytes.view_of()[w.sent..w.sent + len])?
         w.sent += len
         w.stored += len
         w.chunks += 1
     }
-    // The header goes with the last chunk, or after it, so it never names a missing one.
-    let last = !w.open && w.sent == w.bytes.len()
-    if last {
-        let kept = Kept { sequence: w.sequence, height: w.height, tip: w.tip, total: w.stored }
-        Native.batch_put(batch, header_key(w.slot), encode_header(kept, s.identity))
-        changes = true
+    if w.open || w.sent < w.bytes.len() { return false }
+    // The header goes once the whole file is durable, so it never names bytes that are not there.
+    let file = finish_file(mut s, w.slot, w.stored)?
+    let batch = Native.batch_create()
+    let kept = Kept { sequence: w.sequence, height: w.height, tip: w.tip, total: w.stored }
+    Native.batch_put(batch, header_key(w.slot), encode_header(kept, s.identity))
+    s.write_record(batch, file)?
+    if s.flight.is_some() {
+        w.publishing = true
+        return false
     }
-    // Only the header needs a sync: its write also makes the chunks before it durable.
-    if changes { write_checkpoint(mut s, batch, last)? }
-    if last { return w.stop() }
-    false
+    w.stop()
 }
 
 /// Ends the write and frees its bytes; true, as [[CheckpointWrite.advance]] then reports.
@@ -230,7 +235,7 @@ priv fn drop_checkpoints_above(s: Store, batch: BatchRef, height: u64) needs { N
 }
 
 /// Reads the next chunk; true once all are in. Fails `SnapshotGone` when the slot was written
-/// again meanwhile, and `Corrupt` when a chunk is missing or has the wrong size.
+/// again meanwhile, and `Corrupt` when the file is missing or has the wrong size.
 pub fn CheckpointRead.advance(mut r: CheckpointRead, s: Store) -> bool needs { Native } fails { Error } {
     if r.instance != s.instance { fail .SnapshotGone }
     let total = r.kept.total
@@ -239,16 +244,13 @@ pub fn CheckpointRead.advance(mut r: CheckpointRead, s: Store) -> bool needs { N
     let kept = read_header(s.db, s.read, r.slot, s.identity)?
     if !(kept is .Some(now) && now == r.kept) { fail .SnapshotGone }
     if r.chunks == 0 {
-        // The header alone must not size the buffer: its last chunk has to be there too.
-        let size = db_len(s.db, s.read, chunk_key(r.slot, count - 1))?
-        if size != .Some(chunk_len(total, count - 1)) { fail corrupt("checkpoint chunk is missing or has the wrong size") }
+        // The header alone must not size the buffer: the file has to hold the bytes.
+        check_slot(s, r.slot)?
         r.bytes = std.bytes.Bytes.zeroed(total)
     }
     let start = r.chunks * CHUNK_BYTES
     let end = start + chunk_len(total, r.chunks)
-    if !db_read(s.db, s.read, chunk_key(r.slot, r.chunks), mut r.bytes.slice_mut(start, end))? {
-        fail corrupt("checkpoint chunk is missing")
-    }
+    read_chunk(s, r.slot, start, mut r.bytes.slice_mut(start, end))?
     r.chunks += 1
     r.chunks == count
 }
@@ -299,52 +301,62 @@ priv fn on_chain(s: Store, height: u64, tip: wire.Tip) -> bool needs { Native } 
     height <= s.height && tip_at(s.db, s.read, height)? == tip
 }
 
-/// Checks the chunks of `slot` from index 0 on and returns their number: with a header, exactly
-/// those that it names; without one, the full ones that an unfinished write left.
-priv fn check_slot(s: Store, slot: u64) -> u64 needs { Native } fails { Error } {
-    let header = read_header(s.db, s.read, slot, s.identity)?
-    let chunks: u64 = 0
-    while chunks < chunk_count(MAX_CHECKPOINT_BYTES) {
-        let .Some(size) = db_len(s.db, s.read, chunk_key(slot, chunks))? else { break }
-        let fits = if header is .Some(kept) {
-            chunks < chunk_count(kept.total) && size == chunk_len(kept.total, chunks)
-        } else {
-            size == CHUNK_BYTES
-        }
-        if !fits { fail corrupt("checkpoint chunk has the wrong size") }
-        chunks += 1
-    }
-    if header is .Some(kept) && chunks != chunk_count(kept.total) { fail corrupt("checkpoint chunk is missing") }
-    chunks
+/// Fails unless the file of a published `slot` holds exactly its bytes. The file of an unpublished
+/// slot holds nothing that is read.
+priv fn check_slot(s: Store, slot: u64) needs { Native } fails { Error } {
+    let .Some(kept) = read_header(s.db, s.read, slot, s.identity)? else { return }
+    if kept.total > 0 && file_len(s, slot)? != kept.total { fail corrupt("checkpoint file has the wrong size") }
 }
 
-/// Writes checkpoint records.
-priv fn write_checkpoint(mut s: Store, batch: BatchRef, sync: bool = true) needs { Native } fails { Error } {
+/// Removes the header of `slot` in a synced write of its own.
+priv fn drop_header(mut s: Store, slot: u64) needs { Native } fails { Error } {
+    let batch = Native.batch_create()
+    clear_slot(batch, slot)
+    s.write_record(batch, 0i32 - 1)?
+}
+
+/// Writes the record in `batch`, which it takes, synced; before that it syncs and closes `file`,
+/// unless it is -1, with the database directory. With a worker of background commits, that runs on
+/// it, after the running commit, and ends at [[Store.land]].
+priv fn Store.write_record(mut s: Store, batch: BatchRef, file: i32) needs { Native } fails { Error } {
+    if s.worker is .Some(worker) {
+        s.land(worker) catch {
+            e => {
+                Native.batch_destroy(batch)
+                if file >= 0 { Native.file_close(file) }
+                fail e
+            },
+        }
+        let dir = if file >= 0 { s.dir } else { 0i32 - 1 }
+        Native.worker_give(worker, batch, file, 0i32 - 1, dir)
+        s.flight = .Some(Flight { batch, change: .None })
+        return
+    }
+    defer Native.batch_destroy(batch)
+    if file >= 0 {
+        defer Native.file_close(file)
+        let _ = written(mut s, Native.file_sync(file), "sync checkpoint")?
+        let _ = written(mut s, Native.dir_sync(s.dir), "sync directory")?
+    }
+    write_checkpoint(mut s, batch)?
+}
+
+/// Writes checkpoint records, synced.
+priv fn write_checkpoint(mut s: Store, batch: BatchRef) needs { Native } fails { Error } {
     let error: u64 = 0
-    if !sync { Native.write_options_set_sync(s.write, 0) }
     Native.batch_write(s.db, s.write, batch, mut error)
-    if !sync { Native.write_options_set_sync(s.write, 1) }
     if error != 0 {
         s.unusable = true
         check(error, "checkpoint")?
     }
 }
 
-/// Deletes the header and chunks of `slot`.
+/// Removes the header of `slot`.
 priv fn clear_slot(batch: BatchRef, slot: u64) needs { Native } {
-    let end: Vec<u8> = [KIND_CHECKPOINT, slot.to_u8() + 1]
-    Native.batch_delete_range(batch, header_key(slot), end)
+    Native.batch_delete(batch, header_key(slot))
 }
 
 priv fn header_key(slot: u64) -> Vec<u8> { [KIND_CHECKPOINT, slot.to_u8()] }
-
-priv fn chunk_key(slot: u64, index: u64) -> Vec<u8> {
-    let key = std.bytes.Bytes.with_capacity(6)
-    key.push_byte(KIND_CHECKPOINT)
-    key.push_byte(slot.to_u8())
-    key.push_u32_be(index.to_u32())
-    key.into_vec()
-}
 
 priv fn chunk_count(total: u64) -> u64 { (total + CHUNK_BYTES - 1) / CHUNK_BYTES }
 

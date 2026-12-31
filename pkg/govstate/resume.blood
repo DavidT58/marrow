@@ -7,23 +7,135 @@ namespace govstate
 
 // The bytes of a constitution URL: the bound of the genesis and of a proposal.
 priv const URL_BYTES: u64 = 128
+// The most DRep votes, DRep stakes or delegators that one part writes.
+priv const PART_RECORDS: u64 = 4_096
+
+/// Where the record of [[State.save_resume_part]] stands.
+pub struct ResumeParts {
+    priv step: u64 = 0
+    // The proposal, snapshot item or list entry at hand.
+    priv at: u64 = 0
+    // The ranges of the votes on the proposal at hand that are written.
+    priv range: u64 = 0
+    // Whether the DRep entry at hand is begun, and its next delegator.
+    priv begun: bool = false
+    priv next: u64 = 0
+}
+
+pub fn ResumeParts.new() -> ResumeParts { ResumeParts {} }
 
 /// Writes the governance state for a local restart.
 pub fn State.save_resume(s: State, mut w: checkpoint.Writer) {
-    save_params(s.params, mut w)
-    save_params(s.previous_params, mut w)
-    save_committee(s.committee, mut w)
-    save_constitution(s.constitution, mut w)
-    save_roots(s.roots, mut w)
-    w.word(s.proposals.len())
-    for p in s.proposals {
-        save_proposal(p, mut w)
-        save_votes(p, mut w)
+    let parts = ResumeParts.new()
+    while !s.save_resume_part(mut parts, mut w) {}
+}
+
+/// Writes the next part of the record of [[State.save_resume]], of a bounded size; true after the
+/// last one. The state must not change between the calls of one record.
+pub fn State.save_resume_part(s: State, mut p: ResumeParts, mut w: checkpoint.Writer) -> bool {
+    match p.step {
+        0 => {
+            save_params(s.params, mut w)
+            save_params(s.previous_params, mut w)
+            save_committee(s.committee, mut w)
+            save_constitution(s.constitution, mut w)
+            save_roots(s.roots, mut w)
+            w.word(s.proposals.len())
+            p.step = 1
+        },
+        1 => {
+            if p.at < s.proposals.len() {
+                if p.range == 0 { save_proposal(s.proposals[p.at], mut w) }
+                if save_votes_part(s.proposals[p.at], mut p.range, mut w) { p.at += 1 }
+                return false
+            }
+            save_ids(s.ratified.enacted, mut w)
+            save_ids(s.ratified.expired, mut w)
+            w.flag(s.pulsed.is_some())
+            if s.pulsed is .None { return true }
+            w.word(s.frozen.len())
+            p.step = 2
+            p.at = 0
+        },
+        // The proposals of the snapshot: a pending one by its index (0), or in full (1), each with
+        // the votes that the snapshot saw.
+        2 => {
+            if p.at < s.frozen.len() {
+                let frozen = s.frozen()
+                if p.range == 0 {
+                    match pending_index(s.proposals, frozen[p.at]) {
+                        .Some(at) => {
+                            w.byte(0)
+                            w.word(at)
+                        },
+                        .None => {
+                            w.byte(1)
+                            save_proposal(frozen[p.at], mut w)
+                        },
+                    }
+                }
+                if save_votes_part(frozen[p.at], mut p.range, mut w) { p.at += 1 }
+                return false
+            }
+            p.step = 3
+            p.at = 0
+        },
+        3 => {
+            let .Some(pulsed) = s.pulsed else { return true }
+            let dreps = pulsed.electorate.dreps.view_of()
+            if p.at == 0 { w.word(dreps.len()) }
+            let end = std.num.min(dreps.len(), p.at + PART_RECORDS)
+            for (drep, stake) in dreps[p.at..end] {
+                w.drep(drep)
+                w.word(stake)
+            }
+            p.at = end
+            if end == dreps.len() {
+                p.step = 4
+                p.at = 0
+            }
+        },
+        4 => {
+            let .Some(pulsed) = s.pulsed else { return true }
+            if save_registered_part(pulsed.electorate.registered.view_of(), mut p, mut w) {
+                save_pool_stakes(pulsed.electorate.pools, mut w)
+                p.step = 5
+            }
+        },
+        _ => {
+            let .Some(pulsed) = s.pulsed else { return true }
+            save_enact_state(pulsed.enact, mut w)
+            w.flag(pulsed.delayed)
+            return true
+        },
     }
-    save_ids(s.ratified.enacted, mut w)
-    save_ids(s.ratified.expired, mut w)
-    w.flag(s.pulsed.is_some())
-    if s.pulsed is .Some(pulsed) { save_pulsed(pulsed, s.frozen().view_of(), s.proposals, mut w) }
+    false
+}
+
+// Writes the next DReps of the snapshot with their delegators; true once all are written.
+priv fn save_registered_part(registered: [DrepState], mut p: ResumeParts, mut w: checkpoint.Writer) -> bool {
+    if p.at == 0 && !p.begun { w.word(registered.len()) }
+    let written: u64 = 0
+    while p.at < registered.len() && written < PART_RECORDS {
+        if !p.begun {
+            w.credential(registered[p.at].credential)
+            registered[p.at].drep.save_resume(mut w)
+            w.word(registered[p.at].delegators.len())
+            p.begun = true
+            written += 1
+        }
+        let delegators = registered[p.at].delegators.view_of()
+        let end = std.num.min(delegators.len(), p.next + PART_RECORDS - written)
+        for delegator in delegators[p.next..end] { w.credential(delegator) }
+        written += end - p.next
+        p.next = end
+        if end == delegators.len() {
+            p.at += 1
+            p.begun = false
+            p.next = 0
+        }
+    }
+    p.at == registered.len()
 }
 
 /// Replaces the whole governance state with the record of [[State.save_resume]], which `r` is at.
@@ -94,12 +206,34 @@ priv fn load_proposals(mut r: checkpoint.Reader) -> Vec<Pending> fails { checkpo
     out
 }
 
-priv fn save_votes(p: Pending, mut w: checkpoint.Writer) {
-    save_credential_votes(p.committee_votes, mut w)
-    save_credential_votes(p.drep_votes, mut w)
+// Writes the next votes of a proposal; true once all are written, and `range` is 0 again. Those of
+// the committee and of the DReps go a range of credentials at a time ([[voters.resume_range]]): on
+// preprod one proposal holds hundreds of thousands of committee votes.
+priv fn save_votes_part(p: Pending, mut range: u64, mut w: checkpoint.Writer) -> bool {
+    let committee = 2 * voters.resume_ranges(p.committee_votes.len(), PART_RECORDS)
+    let dreps = 2 * voters.resume_ranges(p.drep_votes.len(), PART_RECORDS)
+    if range < committee {
+        if range == 0 { w.word(p.committee_votes.len()) }
+        save_vote_range(p.committee_votes, range, mut w)
+    } else {
+        if range == committee { w.word(p.drep_votes.len()) }
+        save_vote_range(p.drep_votes, range - committee, mut w)
+    }
+    range += 1
+    if range < committee + dreps { return false }
+    range = 0
     w.word(p.pool_votes.len())
     p.pool_votes.for_each { pool, vote =>
         w.fixed(pool.hash)
+        save_vote(vote, mut w)
+    }
+    true
+}
+
+priv fn save_vote_range(votes: std.BTreeMap<address.Credential, governance.Vote>, at: u64, mut w: checkpoint.Writer) {
+    let (lo, hi) = voters.resume_range(at, voters.resume_ranges(votes.len(), PART_RECORDS))
+    votes.for_each_range(lo, hi) { voter, vote =>
+        w.credential(voter)
         save_vote(vote, mut w)
     }
 }
@@ -114,14 +248,6 @@ priv fn load_votes(mut p: Pending, mut r: checkpoint.Reader) fails { checkpoint.
         if last is .Some(prev) && !(std.bytes.cmp(prev, pool) is .Less) { fail .Invalid }
         p.pool_votes.insert(PoolId { hash: pool }, load_vote(mut r)?)
         last = .Some(pool)
-    }
-}
-
-priv fn save_credential_votes(votes: std.BTreeMap<address.Credential, governance.Vote>, mut w: checkpoint.Writer) {
-    w.word(votes.len())
-    votes.for_each { voter, vote =>
-        w.credential(voter)
-        save_vote(vote, mut w)
     }
 }
 
@@ -155,28 +281,6 @@ priv fn load_vote(mut r: checkpoint.Reader) -> governance.Vote fails { checkpoin
         2 => .Abstain,
         _ => fail .Invalid,
     }
-}
-
-// The proposals of the snapshot: a pending one by its index (0), or in full (1), each with the
-// votes that the snapshot saw.
-priv fn save_pulsed(p: Pulsed, frozen: [view Pending], current: [Pending], mut w: checkpoint.Writer) {
-    w.word(frozen.len())
-    for item in frozen {
-        match pending_index(current, item) {
-            .Some(at) => {
-                w.byte(0)
-                w.word(at)
-            },
-            .None => {
-                w.byte(1)
-                save_proposal(item, mut w)
-            },
-        }
-        save_votes(item, mut w)
-    }
-    save_electorate(p.electorate, mut w)
-    save_enact_state(p.enact, mut w)
-    w.flag(p.delayed)
 }
 
 priv fn load_pulsed(
@@ -245,21 +349,9 @@ priv fn unvoted(p: Pending) -> Pending {
     }
 }
 
-priv fn save_electorate(e: Electorate, mut w: checkpoint.Writer) {
-    w.word(e.dreps.len())
-    for (drep, stake) in e.dreps {
-        w.drep(drep)
-        w.word(stake)
-    }
-    w.word(e.registered.len())
-    for entry in e.registered {
-        w.credential(entry.credential)
-        entry.drep.save_resume(mut w)
-        w.word(entry.delegators.len())
-        for delegator in entry.delegators { w.credential(delegator) }
-    }
-    w.word(e.pools.pools.len())
-    for pool in e.pools.pools {
+priv fn save_pool_stakes(distribution: PoolDistribution, mut w: checkpoint.Writer) {
+    w.word(distribution.pools.len())
+    for pool in distribution.pools {
         w.fixed(pool.pool)
         w.word(pool.stake)
         w.byte(match pool.default {
@@ -268,7 +360,7 @@ priv fn save_electorate(e: Electorate, mut w: checkpoint.Writer) {
             .NoConfidence => 2,
         })
     }
-    w.word(e.pools.total)
+    w.word(distribution.total)
 }
 
 priv fn load_electorate(mut r: checkpoint.Reader) -> Electorate fails { checkpoint.Error } {

@@ -9,13 +9,17 @@ namespace chainstore
 //   whole  [32] digest of the rest, prefix, ledger
 //   paged  [32] zero, prefix, ledger, [32] chain of the digests of the DIGEST_BYTES
 //          blocks of prefix and ledger
-// The relay writes the paged one in parts, so that no turn holds its loop; an
-// import and the replay of a restart write the whole one.
+// The relay writes the paged one in turns of a few milliseconds, so that no turn
+// holds its loop: first parts of the ledger, then its outputs in pages of the
+// index. An import and the replay of a restart write the whole one.
 priv const INTERVAL: u64 = 32_768
 priv const CHECK_BYTES: u64 = 8_388_608
 priv const DIGEST_BYTES: u64 = 2_097_152
-// One turn of a paged capture reads this many outputs.
-priv const PAGE_OUTPUTS: u64 = 4_096
+// One page of a paged capture reads this many outputs.
+priv const PAGE_OUTPUTS: u64 = 1_024
+// A turn of a paged capture adds parts or pages until this much time passed. With the part that
+// passes it, the digest of a block and the write of a chunk it takes a few milliseconds.
+priv const SLICE_NS: u64 = 2_000_000
 // The relay's schedule starts a checkpoint no sooner than this after the last one, and no sooner
 // than COST_SHARE times the time that one took, so that a sync spends at most 3% on them. A
 // restart reapplies what a sync validated in half of the spacing on average, about 60 s.
@@ -58,25 +62,35 @@ pub struct Recorder {
     priv next: u64
     priv writing: Option<store.CheckpointWrite> = .None
     priv paged: Option<Paged> = .None
-    // The relay's schedule: k, the height of the last checkpoint, and when the last one of this
-    // run started (0 for none) and what it cost.
+    // The relay's schedule: k, the height of the last checkpoint, whether one is due, when the
+    // last one of this run began (0 for none) and what it cost, and when the one under way began.
     priv k: u64
     priv last: u64 = 0
+    priv due: bool = false
     priv started_ns: u64 = 0
     priv cost_ns: u64 = 0
+    priv began_ns: u64 = 0
     // The largest record that a capture builds: what the store keeps.
     priv limit: u64 = store.MAX_CHECKPOINT_BYTES
 }
 
-// The outputs that a paged record still needs, read from the index at `view`.
+// What a paged record still needs: the parts of the ledger, then the outputs, read from the index
+// at `view`, the state of the ledger at `tip`.
 priv struct Paged {
     view: store.Snapshot
+    tip: wire.Tip
+    height: u64
+    // The parts of the ledger still to write; none once they are written.
+    head: Option<ledger.HeadParts>
+    // The revision of the ledger at its first part.
+    revision: Option<u64> = .None
     // The index key after the last output read.
     from: Vec<u8> = []
     left: u64
     chain: [u8; 32] = [0; 32]
-    // The bytes of the current digest block.
+    // The record's bytes, from `digested` on not yet in `chain`.
     block: Vec<u8> = []
+    digested: u64 = 0
 }
 
 @derive(Copy)
@@ -85,7 +99,7 @@ priv enum Progress { More, Closed, Gone }
 /// Short rollback windows can mature a checkpoint long before the usual
 /// 32,768-block interval. Use at most 40 windows as the base spacing, with
 /// a 2,048-block floor to limit write amplification on very short windows.
-/// The relay's own schedule is [[Recorder.begin_paged]].
+/// The relay's own schedule is [[Recorder.schedule_paged]].
 pub fn Recorder.new(k: u64) -> Recorder {
     let interval = std.num.max(2_048u64, std.num.min(INTERVAL, k.saturating_mul(40)))
     Recorder { interval, next: interval, k }
@@ -155,37 +169,40 @@ fn Recorder.stage(mut s: Recorder, db: store.Store, state: ledger.State)
 
 /// The relay's schedule, after each adoption: a checkpoint each k blocks at most, but spaced by
 /// SPACING_NS and COST_SHARE; the first one of a run is due as soon as k blocks follow the last
-/// checkpoint. The head of the record is built now, at a committed point without pending
-/// transactions. The outputs come from the index at a view of this tip, in pages over later turns
-/// ([[Recorder.write_part]]), so that blocks go on meanwhile.
-fn Recorder.begin_paged(mut s: Recorder, mut db: store.Store, state: ledger.State)
-    needs { headers.Native, store.Native } fails { Error } {
-    if s.writing.is_some() || state.height < s.last.saturating_add(s.k) { return }
-    let now: u64 = std.perf.now_ns()
+/// checkpoint. [[Recorder.write_part]] starts it once the blocks are durable, so that no turn
+/// waits for a commit, and writes it over later turns, so that blocks go on meanwhile.
+fn Recorder.schedule_paged(mut s: Recorder, height: u64) {
+    if s.writing.is_some() || height < s.last.saturating_add(s.k) { return }
     let spacing = std.num.max(SPACING_NS, s.cost_ns.saturating_mul(COST_SHARE))
-    if s.started_ns != 0 && now.saturating_sub(s.started_ns) < spacing { return }
+    if s.started_ns != 0 && std.perf.now_ns().saturating_sub(s.started_ns) < spacing { return }
+    s.due = true
+}
+
+// Starts a due capture at the tip: the view of the index for its outputs and the first bytes of
+// its record. With every view in use, a later block tries again.
+priv fn Recorder.start_paged(mut s: Recorder, mut db: store.Store, state: ledger.State)
+    needs { headers.Native, store.Native } fails { Error } {
+    s.due = false
     if state.height != db.height() || state.point() != db.tip() { fail .StaleTip }
     if !(db.checkpoint_due() catch { error => fail Error.Store { error } }) { return }
-    let w = checkpoint.Writer.bounded(s.limit, 65_536)
-    w.fixed([0; 32])
-    w.fixed(s.prefix)
-    state.save_resume_head(mut w) catch { error => fail Error.Ledger { error } }
-    let .Some(head) = w.complete() else { return }
-    // With every view in use, a later block tries again.
     let view = try { db.snapshot()? } catch {
         store.Error.SnapshotLimit => return,
         e => fail Error.Store { error: e },
     }
-    db.keep(view)
+    // The capture releases it: no amount of commits may end it first.
+    db.keep(view, false)
     let pending = db.open_checkpoint(state.height, state.point()) catch { error => fail Error.Store { error } }
-    pending.append(head.view_of()) catch { error => fail Error.Store { error } }
-    let paged = Paged { view, left: state.coins.len() }
-    paged.hash(head.view_of()[32..])?
+    let start: Vec<u8> = Vec.filled(32, 0u8)
+    for i in 0..32u64 { start.push(s.prefix[i]) }
+    pending.append(start.view_of()) catch { error => fail Error.Store { error } }
+    let paged = Paged {
+        view, tip: state.point(), height: state.height, head: .Some(ledger.HeadParts.new()), left: state.coins.len(),
+    }
+    paged.block.push_bytes(s.prefix)
     s.writing = .Some(move pending)
     s.paged = .Some(move paged)
-    s.last = state.height
-    s.started_ns = now
-    s.cost_ns = std.perf.now_ns() - now
+    s.began_ns = std.perf.now_ns()
+    s.cost_ns = 0
 }
 
 priv fn chain_digest(chain: [u8; 32], block: [u8]) -> [u8; 32] needs { headers.Native } fails { Error } {
@@ -198,24 +215,49 @@ priv fn chain_digest(chain: [u8; 32], block: [u8]) -> [u8; 32] needs { headers.N
     digest(row)?
 }
 
-priv fn Paged.hash(mut p: Paged, bytes: [u8]) needs { headers.Native } fails { Error } {
-    p.block.push_bytes(bytes)
-    while p.block.len() >= DIGEST_BYTES {
-        p.chain = chain_digest(p.chain, p.block.view_of()[..DIGEST_BYTES])?
-        p.block = p.block.view_of()[DIGEST_BYTES..].to_vec()
+// Chains the digest of the next whole block of the record, if one waits; false without one.
+priv fn Paged.chain_block(mut p: Paged) -> bool needs { headers.Native } fails { Error } {
+    if p.block.len() - p.digested < DIGEST_BYTES { return false }
+    p.chain = chain_digest(p.chain, p.block.view_of()[p.digested..p.digested + DIGEST_BYTES])?
+    p.digested += DIGEST_BYTES
+    // Drop the digested bytes once they are half of the buffer, so that the copies stay linear.
+    if p.digested >= p.block.len() - p.digested {
+        p.block = p.block.view_of()[p.digested..].to_vec()
+        p.digested = 0
     }
+    true
+}
+
+/// Adds the next part of the ledger. Gone when the ledger is no longer the one of the view, as after
+/// a block, or changed since the first part.
+priv fn Paged.add_ledger(mut p: Paged, mut pending: store.CheckpointWrite, state: ledger.State)
+    -> Progress needs { headers.Native, store.Native } fails { Error } {
+    if !state.is_committed() || state.point() != p.tip || (p.revision is .Some(seen) && seen != state.revision()) {
+        return .Gone
+    }
+    p.revision = .Some(state.revision())
+    let .Some(parts) = p.head.take() else { return .More }
+    let w = checkpoint.Writer.new()
+    let done = state.save_resume_head_part(mut parts, mut w) catch { error => fail Error.Ledger { error } }
+    let bytes = w.finish()
+    pending.append(bytes.view_of()) catch { error => fail Error.Store { error } }
+    p.block.push_bytes(bytes.view_of())
+    if !done { p.head = .Some(move parts) }
+    .More
 }
 
 /// Adds the next page of outputs to the record, and at the end its checksum.
-priv fn Paged.add_page(mut p: Paged, db: store.Store, mut pending: store.CheckpointWrite, height: u64) -> Progress
+priv fn Paged.add_page(mut p: Paged, db: store.Store, mut pending: store.CheckpointWrite) -> Progress
     needs { headers.Native, store.Native } fails { Error } {
     let page = try { ledgerindex.output_page(db, p.view, p.from.view_of(), PAGE_OUTPUTS)? } catch {
         store.Error.SnapshotGone => return .Gone,
         e => fail Error.Store { error: e },
     }
     if page.is_empty() {
-        if p.left != 0 { fail bad_record(height, "the index lacks outputs of the ledger") }
-        if !p.block.is_empty() { p.chain = chain_digest(p.chain, p.block.view_of())? }
+        if p.left != 0 { fail bad_record(p.height, "the index lacks outputs of the ledger") }
+        while p.chain_block()? {}
+        let rest = p.block.view_of()[p.digested..]
+        if !rest.is_empty() { p.chain = chain_digest(p.chain, rest)? }
         pending.append(p.chain) catch { error => fail Error.Store { error } }
         pending.close()
         return .Closed
@@ -224,31 +266,67 @@ priv fn Paged.add_page(mut p: Paged, db: store.Store, mut pending: store.Checkpo
     for i in 0..page.len() {
         let value = page[i].value.view_of()
         let .Some(input) = ledgerindex.output_key_input(page[i].key.view_of()) else {
-            fail bad_record(height, "a bad output record in the index")
+            fail bad_record(p.height, "a bad output record in the index")
         }
-        if value.is_empty() || p.left == 0 { fail bad_record(height, "the index has outputs that the ledger lacks") }
+        if value.is_empty() || p.left == 0 { fail bad_record(p.height, "the index has outputs that the ledger lacks") }
         utxo.save_entry(mut w, input, value[0], value[1..value.len()])
         p.left -= 1
     }
     let bytes = w.finish()
     pending.append(bytes.view_of()) catch { error => fail Error.Store { error } }
-    p.hash(bytes.view_of())?
+    p.block.push_bytes(bytes.view_of())
     p.from = page[page.len() - 1].key.clone()
     p.from.push(0)
     .More
 }
 
-/// Write one chunk, after the next page of a paged capture. Returns true when the writer has more
-/// work.
-pub fn Recorder.write_part(mut s: Recorder, mut db: store.Store) -> bool
+/// Writes the next turn of a capture: parts of its ledger or pages of outputs, and one chunk. In
+/// `bulk`, as many turns as keep the capture at 1/COST_SHARE of the time since it began. True when
+/// the writer has work that it can do at once: not while the store's worker writes a record of the
+/// checkpoint. `state` is the ledger of the writer of `db`.
+pub fn Recorder.write_part(mut s: Recorder, mut db: store.Store, state: ledger.State, bulk: bool = false) -> bool
     needs { headers.Native, store.Native } fails { Error } {
-    let .Some(pending) = s.writing.take() else { return false }
+    loop {
+        if !s.write_step(mut db, state)? { return false }
+        if !bulk || s.cost_ns.saturating_mul(COST_SHARE) >= std.perf.now_ns().saturating_sub(s.began_ns) { return true }
+    }
+}
+
+/// Whether a capture is due or still reads the ledger: until then the ledger must not change, or
+/// the capture starts over at a later block.
+fn Recorder.reads_ledger(s: Recorder) -> bool { s.due || (s.paged is .Some(paged) && paged.head.is_some()) }
+
+priv fn Recorder.write_step(mut s: Recorder, mut db: store.Store, state: ledger.State) -> bool
+    needs { headers.Native, store.Native } fails { Error } {
     let started: u64 = std.perf.now_ns()
+    // A capture starts once the blocks are durable.
+    if s.due && s.writing.is_none() {
+        if !db.settled() { return false }
+        s.start_paged(mut db, state)?
+    }
+    let .Some(pending) = s.writing.take() else { return false }
     if s.paged.take() is .Some(paged) {
-        match paged.add_page(db, mut pending, s.last)? {
+        // One block at most, so that the digests spread over the turns.
+        paged.chain_block()?
+        let progress: Progress = .More
+        while progress is .More && std.perf.now_ns().saturating_sub(started) < SLICE_NS {
+            if paged.head.is_none() {
+                progress = paged.add_page(db, mut pending)?
+                continue
+            }
+            progress = paged.add_ledger(mut pending, state)?
+            if paged.head.is_none() {
+                s.last = paged.height
+                s.started_ns = s.began_ns
+                // The ledger is written: what waited for it goes on before the pages.
+                break
+            }
+        }
+        match progress {
             .More => s.paged = .Some(move paged),
             .Closed => db.release(paged.view),
-            // The view was released after too many writes: the next capture starts over.
+            // The ledger changed before it was written, or the view is gone: a later block starts
+            // over.
             .Gone => {
                 db.release(paged.view)
                 return false
@@ -263,14 +341,18 @@ pub fn Recorder.write_part(mut s: Recorder, mut db: store.Store) -> bool
     } else {
         s.writing = .Some(move pending)
     }
-    !done && !db.checkpoint_busy()
+    !done && (s.paged.is_some() || !db.checkpoint_busy())
 }
 
-pub fn History.write_part(mut h: History, mut db: store.Store) -> bool
+pub fn History.write_part(mut h: History, mut db: store.Store, state: ledger.State, bulk: bool = false) -> bool
     needs { headers.Native, store.Native } fails { Error } {
     if h.unusable { fail .Unusable }
-    h.recorder.write_part(mut db)?
+    h.recorder.write_part(mut db, state, bulk)?
 }
+
+/// Whether a checkpoint is due or still reads the ledger: hold admission meanwhile, and in bulk
+/// the sync.
+pub fn History.reads_ledger(h: History) -> bool { h.recorder.reads_ledger() }
 
 // Read the original history in bounded turns before interpreting any saved
 // ledger bytes. A missing block or a changed mapping fails recovery even if

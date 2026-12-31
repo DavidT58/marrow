@@ -111,3 +111,82 @@ test "history stays unavailable across a partial build and retracts the real tra
         assert db.pin_stats().active == 0
     }
 }
+
+// Block commits run on the worker, and the mempool puts a transaction on the live ledger right
+// after the index's turn, as in the node's loop.
+@timeout(ms: 120000)
+test "reads wait for the commits of a new block, and pending transactions start no second ledger" {
+    provide { std.sys.Host, store.Native, headers.Native, plutus.Native, std.tasks.PoolTasks } {
+        let name = "prime-mainnet"
+        let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+        let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+        let launch = genesis.load(manifest, "$cache/profiles/$name/configuration.yaml", .Some(name.clone()))?
+        let profile = manifest.profiles[launch.profile]
+        let p = launch.parameters
+        let chain = std.sys.Fs.read("fixtures/chainanswers/prime-mainnet.blocks")?
+        let d = cbor.Decoder.standard(chain)?
+        let blocks: Vec<Vec<u8>> = []
+        while d.at() < chain.len() {
+            let at = d.at()
+            d.skip(chain)?
+            blocks.push(chain[at..d.at()].to_vec())
+        }
+        let dir = std.test.TempDir.with_prefix("history-commits")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        let identity = store.Identity { network: name, magic: p.network_magic, genesis: [p.hashes.byron], rollback_window: p.security_param }
+        let db = store.open(path, identity, true)?
+        defer db.close()
+        let seed: [u8; 16] = [1; 16]
+        let state = ledger.start(launch, profile, seed)?
+        let recovery = chainstore.Recovery.new(state, p.security_param)?
+        let history = recovery.finish(db, state, { _ => true })?
+        let n = blocks.len()
+        assert history.adopt(mut db, mut state, db.tip(), .Origin, blocks.view_of()[..n - 2])? is .Adopted { .. }
+        let pool = mempool.Pool.new(mempool.Base.from_tip(db.tip().point), mempool.Cost {
+            bytes: 65_536, ex_memory: 0, ex_steps: 0, ref_script_bytes: 0, validation_micros: 0 }, seed)
+        let latest = route_at("/blocks/latest")
+        let supply_path = route_at("/network")
+        let api = open(true, path, identity, launch, "test", bfgov.Documents.new())?
+        defer api.close()
+        db.commit_in_background()?
+        while api.indexed() != .Some(db.tip()) { let _ = api.advance(db, history, state, launch, profile, seed)? }
+        let _ = api.advance(db, history, state, launch, profile, seed)?
+        assert !api.waits(latest)?
+        api.data.source = .None
+
+        // The node adopts a block, gives the index its turn, then admits transactions.
+        let base = db.tip()
+        assert history.adopt(mut db, mut state, base, base.point, blocks.view_of()[n - 2..n - 1])? is .Adopted { applied: 1, .. }
+        assert !db.settled()
+        let _ = api.advance(db, history, state, launch, profile, seed)?
+        assert api.waits(latest)?
+        let .At { slot, .. } = db.tip().point else { assert false; return }
+        let _ = state.begin_pending(slot + 1)?
+        // The ledger's commit runs, then ends: reads wait until the index holds the block.
+        let _ = api.advance(db, history, state, launch, profile, seed)?
+        assert api.waits(latest)?
+        db.settle()?
+        let _ = api.advance(db, history, state, launch, profile, seed)?
+        assert api.waits(latest)?
+        while api.indexed() != .Some(db.tip()) { let _ = api.advance(db, history, state, launch, profile, seed)? }
+        assert !api.waits(latest)?
+        assert api.data.source.is_none()
+        assert api.read(1, latest, mut db, state.time, mut pool, p, 0)?.is_some()
+        assert api.read(1, supply_path, mut db, state.time, mut pool, p, 0)?.is_some()
+
+        // A transaction after the rows are on their way keeps the supply of the block.
+        let next = db.tip()
+        assert history.adopt(mut db, mut state, next, next.point, blocks.view_of()[n - 1..])? is .Adopted { applied: 1, .. }
+        let _ = api.advance(db, history, state, launch, profile, seed)?
+        db.settle()?
+        let _ = api.advance(db, history, state, launch, profile, seed)?
+        let .At { slot: last, .. } = db.tip().point else { assert false; return }
+        let _ = state.begin_pending(last + 1)?
+        while api.indexed() != .Some(db.tip()) { let _ = api.advance(db, history, state, launch, profile, seed)? }
+        assert !api.waits(latest)?
+        assert api.data.source.is_none()
+        assert api.read(1, latest, mut db, state.time, mut pool, p, 0)?.is_some()
+        assert api.read(1, supply_path, mut db, state.time, mut pool, p, 0)?.is_some()
+    }
+}

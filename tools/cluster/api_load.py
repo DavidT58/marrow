@@ -657,11 +657,6 @@ class ApiLoad(cluster.Cluster):
 
     # The network
 
-    def prepare_marrow(self):
-        super().prepare_marrow()
-        if (lib := self.run / "marrow/lib").is_dir():
-            self.marrow_env["LD_LIBRARY_PATH"] = f"{lib}:{self.marrow_env['LD_LIBRARY_PATH']}"
-
     def run_argv(self, binary, name, port, config, topology):
         if binary != self.marrow_bin:
             return super().run_argv(binary, name, port, config, topology)

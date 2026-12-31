@@ -533,9 +533,6 @@ class Network(cluster.Cluster):
         hold = None
         if self.args.marrow:
             self.prepare_marrow()
-            lib = self.marrow_bin.parents[1] / "lib"
-            if lib.is_dir():
-                self.marrow_env["LD_LIBRARY_PATH"] = f"{lib}:{self.marrow_env['LD_LIBRARY_PATH']}"
             hold = SyncHold(self.run)
         fork = self.forge()
         a, b = fork["A"], fork["B"]

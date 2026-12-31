@@ -219,11 +219,6 @@ class Lab(cluster.Cluster):
         document["profiles"][0]["reference"]["node"] = NODE_RELEASE
         return document
 
-    def prepare_marrow(self):
-        super().prepare_marrow()
-        if (lib := self.run / "marrow/lib").is_dir():
-            self.marrow_env["LD_LIBRARY_PATH"] = f"{lib}:{self.marrow_env['LD_LIBRARY_PATH']}"
-
     def create(self, out, start, *extra):
         self.cli("conway", "genesis", "create-testnet-data", *CREATE, "--testnet-magic", MAGIC,
                  "--start-time", start, "--out-dir", out, *extra)

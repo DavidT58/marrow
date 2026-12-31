@@ -204,13 +204,6 @@ class Fork(cluster.Cluster):
 
     # The network
 
-    def prepare_marrow(self):
-        super().prepare_marrow()
-        library = self.marrow_bin.parents[1] / "lib"
-        if library.is_dir():
-            paths = [str(library), self.marrow_env["LD_LIBRARY_PATH"]]
-            self.marrow_env["LD_LIBRARY_PATH"] = ":".join(filter(None, paths))
-
     def plan(self):
         relay_port = cluster.RELAY_PORT
         majority = {"producer2": [relay_port + 3], "producer3": [relay_port + 2]}

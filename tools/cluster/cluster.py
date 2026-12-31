@@ -385,11 +385,16 @@ class Cluster:
         (prefix / "bin").mkdir(parents=True)
         self.marrow_bin = prefix / "bin/marrow"
         shutil.copy2(binary, self.marrow_bin)
-        if source.is_dir() and (source / "lib").is_dir():
-            shutil.copytree(source / "lib", prefix / "lib")
+        # Taking a bundle's bin/marrow out of its directory also moves the origin
+        # of its relative library paths. Treat it like the bundle, even via a symlink.
+        root = binary.parent.parent
+        bundled = source.is_dir() or (binary.parent.name == "bin" and (root / "SHA256SUMS").is_file()
+                                      and (root / "lib/libmarrow_plutus.so").is_file())
         libraries = [os.environ.get("LD_LIBRARY_PATH", "")]
-        workspace_plutus = binary.parents[2] / "pkg/plutus/lib"  # a .build/bin binary
-        if workspace_plutus.is_dir():
+        if bundled and (root / "lib").is_dir():
+            shutil.copytree(root / "lib", prefix / "lib")
+            libraries.insert(0, str(prefix / "lib"))
+        elif (workspace_plutus := root.parent / "pkg/plutus/lib").is_dir():
             libraries.insert(0, str(workspace_plutus))
         self.marrow_env = {"PATH": os.defpath, "HOME": str(self.run),
                            "LD_LIBRARY_PATH": ":".join(filter(None, libraries))}

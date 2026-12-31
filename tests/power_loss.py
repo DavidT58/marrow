@@ -1622,11 +1622,9 @@ def fork_checks(tasks, lanes, work):
         return []
     kept = work / 'fork/kept'
     prefix = work / 'private-prefix'
-    (prefix / 'bin').mkdir(parents=True)
+    marrow = relay.private_binary(tasks[0][2], prefix)
     (prefix / 'share/marrow').mkdir(parents=True)
-    shutil.copy2(tasks[0][2], prefix / 'bin/marrow')
     shutil.copy2(kept / 'manifest.json', prefix / 'share/marrow/manifest.json')
-    marrow = prefix / 'bin/marrow'
     config = kept / 'relay.json'
     magic = json.loads((kept / 'manifest.json').read_bytes())['profiles'][0]['network_magic']
     lane = lanes['fork']

@@ -117,9 +117,7 @@ def check(folder, binary, release, major, version, named=False):
           f'key deposits {list(decoded[22].values())}, stake mark/set/go {totals}, '
           f'account state {decoded[29]}', flush=True)
     if binary:
-        (folder / 'bin').mkdir()
-        exe = folder / 'bin/marrow'
-        shutil.copy2(binary, exe)
+        exe = relay.private_binary(binary, folder)
         result = ask(folder, exe, False, version, era, magic)
         for tag, expected in answers.items():
             actual = result[tag]

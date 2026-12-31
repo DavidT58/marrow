@@ -62,9 +62,7 @@ def configure(folder):
 
 @contextlib.contextmanager
 def node(binary, folder, magic):
-    (folder / 'bin').mkdir()
-    exe = folder / 'bin/marrow'
-    shutil.copy2(binary, exe)
+    exe = relay.private_binary(binary, folder)
     path = folder / 'node.socket'
     command = [exe, 'run', '--config', folder / 'config.json', '--topology', folder / 'topology.json',
                '--host-addr', '127.0.0.1', '--port', '3131', '--database-path', folder / 'db',

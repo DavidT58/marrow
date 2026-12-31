@@ -99,6 +99,9 @@ def main():
                 ("changed VRF proof in the signed body", flip(header, VRF_PROOF), "BadKesSignature"),
                 ("changed KES signature", flip(header, KES_SIGNATURE), "BadKesSignature"),
                 ("changed certificate signature", flip(header, OPCERT_SIGNATURE), "BadOperationalCertificate"),
+                # Node 10 reads a minor version above 32 bits: only the signature refuses the change.
+                ("minor protocol version above 32 bits", header[:407] + b"\x1b" + (1 << 32).to_bytes(8) + header[408:],
+                 "BadKesSignature"),
             ):
                 harness.run(f"{name}: {label}", changed, context, 1, f"refused Refusal.{refusal}\n")
             evolution = context["kes_evolution"]
@@ -118,7 +121,7 @@ def main():
                 ("outer array of three", b"\x83" + header[1:]),
                 ("indefinite outer array", b"\x9f" + header[1:] + b"\xff"),
                 ("unknown protocol major", header[:406] + b"\x0e" + header[407:]),
-                ("overflowing protocol minor", header[:407] + b"\x1b" + (1 << 32).to_bytes(8) + header[408:]),
+                ("negative protocol minor", header[:407] + b"\x20" + header[408:]),
                 ("indefinite header body", indefinite(header, HEADER_BODY)),
                 ("indefinite VRF certificate", indefinite(header, VRF_CERTIFICATE)),
                 ("indefinite certificate without a break", header[:300] + b"\x9f" + header[301:]),

@@ -96,29 +96,33 @@ def era_of_chunk(directory, number):
         return file.read(2)[1]
 
 
-def first_chunk_of(directory, last, era):
-    """The first chunk whose first block is of `era` or a later era. Eras do not go back."""
-    return bisect.bisect_left(range(last + 1), True, key=lambda number: era_of_chunk(directory, number) >= era)
+def first_chunk_of(directory, chunks, era):
+    """The index in `chunks` of the first chunk whose first block is of `era` or a later era. Eras
+    do not go back."""
+    return bisect.bisect_left(chunks, True, key=lambda number: era_of_chunk(directory, number) >= era)
 
 
 def check_reads(harness, directory):
-    last = max(int(path.stem) for path in directory.glob("*.chunk"))
-    shelley = first_chunk_of(directory, last, SHELLEY)
-    babbage = first_chunk_of(directory, last, BABBAGE)
-    selected = sorted({0, 1, shelley - 1, shelley, babbage, last})
+    # The chunk of an epoch without blocks is empty.
+    filled = sorted(int(path.stem) for path in directory.glob("*.chunk") if path.stat().st_size)
+    last = filled[-1]
+    at = first_chunk_of(directory, filled, SHELLEY)
+    byron, shelley = filled[at - 1], filled[at]
+    babbage = filled[first_chunk_of(directory, filled, BABBAGE)]
+    selected = sorted({0, 1, byron, shelley, babbage, last})
     before = [(directory / name(n, p)).stat().st_mtime_ns for n in selected for p in PARTS]
     chunks = {number: parse(directory, number) for number in selected}
     for number, blocks in chunks.items():
         harness.walk(f"chunk {number}", directory, number, number, [block.line for block in blocks])
         eras = sorted({block.era for block in blocks})
         print(f"ok chunk {number}: {len(blocks)} blocks, era tags {eras}, slots {blocks[0].slot}..{blocks[-1].slot}")
-    assert {block.era for block in chunks[shelley - 1]} == {BYRON}
+    assert {block.era for block in chunks[byron]} == {BYRON}
     assert {block.era for block in chunks[shelley]} == {SHELLEY}
     assert {block.era for block in chunks[babbage]} == {BABBAGE}
 
-    transition = chunks[shelley - 1] + chunks[shelley]
+    transition = chunks[byron] + chunks[shelley]
     assert all(one.slot < two.slot for one, two in zip(transition, transition[1:]))
-    harness.walk("Byron to Shelley", directory, shelley - 1, shelley, [block.line for block in transition])
+    harness.walk("Byron to Shelley", directory, byron, shelley, [block.line for block in transition])
 
     # Chunk 0 begins with the epoch boundary block of epoch 0, at slot 0.
     ebb, after = chunks[0][0], chunks[0][1]
@@ -129,7 +133,8 @@ def check_reads(harness, directory):
     wrong = bytes([picked[3].digest[0] ^ 1]) + picked[3].digest[1:]
     harness.find("wrong hash", directory, picked[3].slot, wrong, [])
     taken = {block.slot for block in chunks[babbage]}
-    empty = next(slot for slot in range(chunks[babbage][0].slot, chunks[babbage][-1].slot) if slot not in taken)
+    # A slot without a block after the first one; a chunk can hold a single block.
+    empty = next(slot for slot in range(chunks[babbage][0].slot + 1, (babbage + 1) * CHUNK_SLOTS) if slot not in taken)
     harness.find("empty slot", directory, empty, picked[3].digest, [])
     harness.find("slot after the store", directory, (last + 1) * CHUNK_SLOTS, picked[3].digest, [])
     assert before == [(directory / name(n, p)).stat().st_mtime_ns for n in selected for p in PARTS]

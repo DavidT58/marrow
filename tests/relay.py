@@ -60,6 +60,18 @@ def historical_clock(info, work):
     return dict(os.environ, LD_PRELOAD=str(library))
 
 
+def private_binary(binary, folder):
+    """A copy of `binary` at folder/bin/marrow. A release binary loads its libraries from ../lib, so
+    the copy gets them too."""
+    (folder / 'bin').mkdir(parents=True)
+    executable = folder / 'bin/marrow'
+    shutil.copy2(binary, executable)
+    library = Path(binary).resolve().parent.parent / 'lib'
+    if (library / 'libmarrow_plutus.so').is_file():
+        shutil.copytree(library, folder / 'lib')
+    return executable
+
+
 def check_running(process):
     if process.poll() is not None:
         raise RuntimeError(f'{process.args[0]} exited with {process.returncode}')

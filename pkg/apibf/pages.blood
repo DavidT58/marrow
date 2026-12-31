@@ -3,11 +3,25 @@ namespace apibf
 // A request has one HTTP response, even when finding that page takes many
 // turns. Keep scanning the accepted point, never the new tip of the index.
 priv const MAX_SCANS: u64 = 4
+// The deep pages that wait for their walk over the rows before them, and the time of one part
+// of a walk.
+priv const MAX_WALKS: u64 = 64
+priv const WALK_NS: u64 = 4_000_000
 
 priv enum Scan {
     Amounts(bfaddress.Amounts)
     Assets(bfaddress.AssetPage)
     Dreps(bfgov.DrepPage)
+}
+
+// A deep page of a list: the walk over the rows before it, then its route once more, which reads
+// the rows of the page at once. A walk reads the index as it is: when a new block moved the rows
+// under it, it walks once more.
+priv struct DeepPage {
+    route: bfroute.Route
+    walk: bfrows.Walk
+    tip: wire.Tip
+    again: bool = true
 }
 
 priv enum ReadPlan {
@@ -16,10 +30,15 @@ priv enum ReadPlan {
     Queue(Scan)
 }
 
+priv enum Work {
+    // A sliced scan of the snapshot of its request.
+    Sliced { at: store.Snapshot, scan: Scan }
+    Walked(DeepPage)
+}
+
 priv struct Pending {
     id: u64
-    at: store.Snapshot
-    scan: Scan
+    work: Work
 }
 
 pub fn Service.readers(s: Service) -> u64 { s.pending.len() }
@@ -52,13 +71,30 @@ priv fn begin(s: Service, parent: store.Store, route: bfroute.Route, network: u8
 }
 
 priv fn schedule(mut s: Service, id: u64, move scan: Scan) needs { store.Native } fails { apitypes.Error } {
-    if s.pending.len() >= MAX_SCANS {
-        fail .Rpc { code: 429, message: "Too many active history scans.", data: "null" }
-    }
+    if s.pending.len() - s.walks() >= MAX_SCANS { fail busy() }
     let .Some(own) = s.index.take() else { fail .NotReady }
     let pinned = try own.snapshot()
     close_index(std.mem.replace(mut s.index, .Some(own)))
-    s.pending.push_back(Pending { id, at: pinned?, scan })
+    s.pending.push_back(Pending { id, work: .Sliced { at: pinned?, scan } })
+}
+
+priv fn walk_later(mut s: Service, id: u64, move route: bfroute.Route, move walk: bfrows.Walk)
+    needs { store.Native } fails { apitypes.Error } {
+    if s.walks() >= MAX_WALKS { fail busy() }
+    let .Some(index) = s.index else { fail s.unavailable() }
+    let tip = index.store().tip()
+    s.pending.push_back(Pending { id, work: .Walked(DeepPage { route: move route, walk: move walk, tip }) })
+}
+
+priv fn busy() -> apitypes.Error { .Rpc { code: 429, message: "Too many active history scans.", data: "null" } }
+
+// The deep pages that wait.
+priv fn Service.walks(s: Service) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.pending.len() {
+        if s.pending.get(i) is .Some(item) && item.work is .Walked(_) { n += 1 }
+    }
+    n
 }
 
 priv fn Service.release(mut s: Service, at: store.Snapshot) needs { store.Native } {
@@ -73,10 +109,12 @@ pub fn Service.disconnect(mut s: Service, id: u64) needs { store.Native } {
     let count = s.pending.len()
     for _ in 0..count {
         let .Some(item) = s.pending.pop_front() else { break }
-        if item.id == id { s.release(item.at) } else { s.pending.push_back(move item) }
+        if item.id != id { s.pending.push_back(move item) }
+        else if item.work is .Sliced { at, .. } { s.release(at) }
     }
 }
 
+// One part of a sliced scan.
 priv fn advance(move scan: Scan, history: store.Store, at: store.Snapshot, documents: bfgov.Documents)
     -> (Scan, Option<str>)
     needs { store.Native, headers.Native } fails { apitypes.Error } {
@@ -96,23 +134,54 @@ priv fn advance(move scan: Scan, history: store.Store, at: store.Snapshot, docum
     }
 }
 
+// One part of the walk of a deep page; then its route once more.
+priv fn Service.reach(mut s: Service, mut deep: DeepPage, mut db: store.Store, time: eras.Timeline,
+    chain: genesis.Parameters) -> Option<str> needs { store.Native, headers.Native } fails { apitypes.Error } {
+    // The route reads whole blocks of the index only.
+    if s.publishing() { return .None }
+    let .Some(index) = s.index else { fail s.unavailable() }
+    let history = index.store()
+    let .Some(from) = deep.walk.step(history, std.perf.now_ns() + WALK_NS)? else { return .None }
+    if deep.again && history.tip() != deep.tip {
+        deep.again = false
+        deep.tip = history.tip()
+        deep.walk.restart()
+        return .None
+    }
+    deep.route.page.from = .Some(from)
+    .Some(s.history_route(deep.route, mut db, time, chain, network_of(chain))?)
+}
+
 /// Run one slice in round-robin order. A completed request returns its
 /// connection id and either the whole JSON page or a single error.
-pub fn Service.poll(mut s: Service) -> Option<(u64, Result<str, apitypes.Error>)>
+pub fn Service.poll(mut s: Service, mut db: store.Store, time: eras.Timeline, chain: genesis.Parameters)
+    -> Option<(u64, Result<str, apitypes.Error>)>
     needs { store.Native, headers.Native } {
     let .Some(item) = s.pending.pop_front() else { return .None }
-    let Pending { id, at, scan } = move item
-    let step: Result<(Scan, Option<str>), apitypes.Error> = if s.index is .Some(index) {
-        try advance(move scan, index.store(), at, s.data.documents)
-    } else { .Err(s.unavailable()) }
-    let reply: Result<str, apitypes.Error> = match move step {
-        .Ok((more, .None)) => {
-            s.pending.push_back(Pending { id, at, scan: more })
-            return .None
+    let Pending { id, work } = move item
+    match move work {
+        .Walked(deep) => match try s.reach(mut deep, mut db, time, chain) {
+            .Ok(.None) => {
+                s.pending.push_back(Pending { id, work: .Walked(move deep) })
+                .None
+            },
+            .Ok(.Some(body)) => .Some((id, .Ok(body))),
+            .Err(error) => .Some((id, .Err(error))),
         },
-        .Ok((_, .Some(body))) => .Ok(body),
-        .Err(error) => .Err(error),
+        .Sliced { at, scan } => {
+            let step: Result<(Scan, Option<str>), apitypes.Error> = if s.index is .Some(index) {
+                try advance(move scan, index.store(), at, s.data.documents)
+            } else { .Err(s.unavailable()) }
+            let reply: Result<str, apitypes.Error> = match move step {
+                .Ok((more, .None)) => {
+                    s.pending.push_back(Pending { id, work: .Sliced { at, scan: more } })
+                    return .None
+                },
+                .Ok((_, .Some(body))) => .Ok(body),
+                .Err(error) => .Err(error),
+            }
+            s.release(at)
+            .Some((id, reply))
+        },
     }
-    s.release(at)
-    .Some((id, reply))
 }

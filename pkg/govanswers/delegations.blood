@@ -146,8 +146,9 @@ priv fn Accounts.pass(mut a: Accounts) {
 }
 
 /// A paged account query on a single pin. Grouped results read the accounts through
-/// [[Accounts]]. An ungrouped result only needs the two credential ranges, or one record for each
-/// named credential.
+/// [[Accounts]], and those of credential DReps alone through their delegator records. An
+/// ungrouped result only needs the two credential ranges, or one record for each named
+/// credential.
 pub struct DelegationScan {
     priv held: u64
     priv stage: Stage
@@ -156,9 +157,11 @@ pub struct DelegationScan {
     priv accounts: Accounts
     // The entries of the grouped map.
     priv size: u64
-    // The named credentials in the order of the answer, and the delegatees of those that have one.
+    // The named credentials, or credential DReps, in the order of the answer, and those of them
+    // that have a delegatee record, or are registered.
     priv named: Vec<address.Credential>
     priv found: Vec<(address.Credential, Vec<u8>)>
+    priv members: Delegators
 }
 
 @derive(Copy)
@@ -169,16 +172,32 @@ priv enum Stage {
     Groups
     // Looks up the named credentials from `at`, then writes the entries from `at`.
     Named { at: u64, writing: bool }
+    // Looks up the named credential DReps from `at`.
+    Registered { at: u64 }
+    // Writes the delegator sets of the registered ones: `set` is the size of the open set of
+    // found[at], or more than 23.
+    Sets { at: u64, set: Option<u64> }
 }
 
+// The work of one call that writes delegator sets, in records; a set also seeks, which costs as
+// much as reading some records.
+priv const SEEK_RECORDS: u64 = 16
+
 /// Open a scan for an unfiltered node 11 delegatee query, a delegatee query of more credentials
-/// than a page, or a DRep query that needs individual accounts. A set of credential DReps alone
-/// uses the registration records.
+/// than a page, or a DRep delegation query.
 pub fn delegation_scan(request: acquire.LedgerRequest, version: localquery.Version) -> Option<DelegationScan> fails { Error } {
     if request.era != .Conway || !is_delegations(request.raw) { return .None }
     let (wanted, stage, named): (std.BTreeSet<certificates.DRep>, Stage, Vec<address.Credential>) =
         match move parse_at(request.raw, version)? {
             .DrepDelegations { dreps } if by_accounts(dreps) => (move dreps, .Count, []),
+            // Credential DReps alone: the registered ones and their delegator records.
+            .DrepDelegations { dreps } => {
+                let named: Vec<address.Credential> = []
+                for drep in dreps.to_vec_cloned() {
+                    if drep_credential(drep) is .Some(credential) { named.push(credential) }
+                }
+                (std.BTreeSet.new(), .Registered { at: 0 }, move named)
+            },
             .Delegatees { credentials } if credentials.is_empty() && version.number() >= 23 =>
                 (std.BTreeSet.new(), .Delegatees { kind: SCRIPT, length: 0 }, []),
             .Delegatees { credentials } if credentials.len() > PAGE =>
@@ -187,6 +206,7 @@ pub fn delegation_scan(request: acquire.LedgerRequest, version: localquery.Versi
         }
     .Some(DelegationScan {
         held: HELD, stage, from: [DELEGATEE], accounts: Accounts.of(move wanted), size: 0, named, found: [],
+        members: Delegators { set: [], from: [DELEGATOR], scope: 1, rows: [], at: 0, last: false },
     })
 }
 
@@ -200,6 +220,8 @@ pub fn DelegationScan.next(mut s: DelegationScan, db: store.Store, pin: store.Pi
         .Count => s.count(db, pin, mut out)?,
         .Groups => s.groups(db, pin, mut out)?,
         .Named { at, writing } => s.named_page(db, pin, at, writing, mut out)?,
+        .Registered { at } => s.registered(db, pin, at, mut out)?,
+        .Sets { at, set } => s.sets(db, pin, at, set, mut out)?,
     }
 }
 
@@ -209,11 +231,67 @@ pub fn DelegationScan.rewind(mut s: DelegationScan) {
         .Delegatees { .. } => .Delegatees { kind: SCRIPT, length: 0 },
         // The lookups stay done: the second pass writes them again.
         .Named { .. } => .Named { at: 0, writing: true },
+        .Registered { .. } | .Sets { .. } => { s.found.clear(); Stage.Registered { at: 0 } },
         .Count | .Groups => .Count,
     }
     s.from = [DELEGATEE]
     s.accounts.from = [DELEGATEE]
     s.accounts.counts.clear()
+}
+
+// The registered DReps among the named ones, a page of lookups per call, then the header of the
+// map.
+priv fn DelegationScan.registered(mut s: DelegationScan, db: store.Store, pin: store.Pin, at: u64,
+    mut out: cbor.Encoder) -> bool needs { store.Native } fails { Error } {
+    let end = std.num.min(s.named.len(), at + PAGE)
+    for i in at..end {
+        let credential = s.named[i]
+        if stored(db, pin, drep_key(credential))? is .Some(_) { s.found.push((credential, [])) }
+    }
+    if end < s.named.len() {
+        s.stage = .Registered { at: end }
+        return false
+    }
+    open_map(s.found.len(), mut out)
+    s.stage = .Sets { at: 0, set: .None }
+    false
+}
+
+// Writes the registered DReps with their delegator sets, about a page of records per call.
+priv fn DelegationScan.sets(mut s: DelegationScan, db: store.Store, pin: store.Pin, at: u64,
+    set: Option<u64>, mut out: cbor.Encoder) -> bool needs { store.Native } fails { Error } {
+    let i = at
+    let open = set
+    let work: u64 = 0
+    while i < s.found.len() {
+        if work >= PAGE {
+            s.stage = .Sets { at: i, set: open }
+            return false
+        }
+        let count = match open {
+            .Some(count) => count,
+            .None => {
+                let drep = s.found[i].0
+                write_drep(credential_drep(drep), mut out)
+                let count = s.members.enter(db, pin, drep, true)?
+                out.tag(SET_TAG)
+                open_list(count, mut out)
+                work += SEEK_RECORDS
+                count
+            },
+        }
+        if s.members.take(db, pin)? is .Some(member) {
+            write_credential(member, mut out)
+            work += 1
+            open = .Some(count)
+        } else {
+            close(count, mut out)
+            open = .None
+            i += 1
+        }
+    }
+    close(s.found.len(), mut out)
+    true
 }
 
 // The delegatees of the named credentials: a page of lookups per call, then a page of entries.

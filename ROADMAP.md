@@ -61,11 +61,11 @@ Marrow replayed each prefix from genesis. At the same slot and block hash, the [
 | Prime mainnet | 3,794 | 81,950,340 | Babbage | 3,040,313 | 5,201 |
 | Prime testnet | 3,821 | 82,533,577 | Babbage | 3,060,563 | 54,243 |
 | Cardano preprod | 6,605 | 142,667,964 | Conway | 5,578,362 | 4,652,940 |
-| Cardano mainnet | 1,849 | 39,938,290 | Alonzo | 6,237,279 | 3,226,589 |
+| Cardano mainnet | 3,349 | 72,338,378 | Babbage | 7,792,926 | 8,576,912 |
 
 These are fixed points, not today's heads. Vector mainnet used node 10.5.3. On Vector testnet, the published 10.4.1 release and 10.5.3 both matched Marrow at epoch 534, including all 8,020 outputs. Of these, 18 held V2 scripts and 1,287 held V3 scripts. The Prime control was 10.1.4. Cardano used 11.2.4 and [pinned block archives](tools/reference/prefixes.json). Its control used `db-analyser` to validate the original blocks, not a downloaded ledger snapshot.
 
-The Cardano mainnet comparison also matched at the Shelley, Allegra and Mary points. The Alonzo run processed 12,933,262 transactions. The [transition checks](tools/transitions) compare the state at the end of the first chunk in each era. They record changes that share a boundary. For Byron, the [reference reader](tools/state/byron.py) reads the stock node's ledger snapshot instead of using a Shelley query.
+The Cardano mainnet comparison also matched at the Shelley, Allegra, Mary and Alonzo points. At the end of the first Babbage chunk, the two epoch reports matched at epoch 365. The reports covered 1,262,882 accounts and 3,196 pools. The independent count of the archive agreed on 50,471,413 transactions, 7,487,288 script purposes and two transactions that took the collateral path. The [transition checks](tools/transitions) record changes that share a boundary. For Byron, the [reference reader](tools/state/byron.py) reads the stock node's ledger snapshot instead of using a Shelley query.
 
 At the end of the first Conway chunk on preprod, Marrow and node 11.2.4 agreed on 1,491,634 outputs and all 16 groups of epoch data. Marrow counted 2,251,270 Plutus purposes and 1,903 transactions that took the collateral path. The Vector mainnet run included 128,749 purposes. `script_runs` counts the planned purposes in each transaction. It is not a count of evaluator calls. A transaction that takes the collateral path can stop at its first failing script.
 
@@ -362,6 +362,8 @@ Implement the [v0 on-chain routes](https://github.com/blockfrost/openapi/release
 After M6, compare leader decisions and candidate bodies without broadcasting. Use disposable identities on a private network. Have independent stock nodes validate and extend Marrow blocks. Test missed deadlines, clock drift, changing epochs, conflicting requests, process stops, lost signer state, key rotation and failover. Repeat on Vector testnet with its own credentials. Require an independent review of consensus, signing, isolation and recovery.
 
 The [private leader test](tools/cluster/leadership.py) compares the stock CLI schedules through both Marrow sockets and the stock socket. Across five epochs, all three nodes saw the same 422 blocks at eligible slots, including after a stake change and forced restarts. The CLI computes the schedules, not Marrow. The [slot guard](pkg/forgeguard) records an unsigned intent and refuses a conflict after restart. Neither check proves that Marrow can produce a block.
+
+The [unsigned reconstruction test](pkg/forgecheck) replayed a closed history and offered the recorded transactions in block order. It compared all four body segments, the size and the hash. It matched 35 Vector testnet bodies, 41 Prime testnet bodies and 53,511 Cardano preprod bodies. The preprod range included 89 blocks at chunk starts and one transaction that failed script execution. This checks admission and encoding. It does not show that a producer would choose these transactions or that another node would accept a new block.
 
 ### P2 — Qualify one Vector producer
 

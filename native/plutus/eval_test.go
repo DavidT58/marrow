@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/big"
 	"os"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -435,6 +436,49 @@ func TestCostingOfSharedDataStaysWithinBudget(t *testing.T) {
 		if elapsed := time.Since(start); elapsed > 5*time.Second {
 			t.Errorf("%s took %v", name, elapsed)
 		}
+	}
+}
+
+// Ten thousand values of a type of a thousand pair levels take a few hundred kilobytes of
+// input, and must not take memory with levels times values.
+func TestNestedPairValuesTakeMemoryWithTheInput(t *testing.T) {
+	var no, yes syn.IConstant = &syn.Bool{}, &syn.Bool{Inner: true}
+	var typ syn.Typ = &syn.TBool{}
+	for range 1000 {
+		no = &syn.ProtoPair{FstType: typ, SndType: &syn.TUnit{}, First: no, Second: &syn.Unit{}}
+		yes = &syn.ProtoPair{FstType: typ, SndType: &syn.TUnit{}, First: yes, Second: &syn.Unit{}}
+		typ = &syn.TPair{First: typ, Second: &syn.TUnit{}}
+	}
+	values := make([]syn.IConstant, 10_000)
+	for i := range values {
+		values[i] = no
+		if i%3 == 0 {
+			values[i] = yes
+		}
+	}
+	version := lang.LanguageVersion{1, 1, 0}
+	encode := func(term syn.Term[syn.DeBruijn]) []byte {
+		program, err := syn.Encode[syn.DeBruijn](&syn.Program[syn.DeBruijn]{Version: version, Term: term})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return program
+	}
+	program := encode(&syn.Constant{Con: syn.WrapProtoList(typ, values)})
+	r, _ := newRules(release145, 3, 10)
+	d := decoder{rules: r, data: program, build: true}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, term, ok := d.script()
+	runtime.ReadMemStats(&after)
+	if !ok {
+		t.Fatal("not decoded")
+	}
+	if used := after.TotalAlloc - before.TotalAlloc; used > 50<<20 {
+		t.Errorf("decoding allocated %d MB", used>>20)
+	}
+	if !bytes.Equal(encode(term), program) {
+		t.Error("the decoded values differ from the input")
 	}
 }
 

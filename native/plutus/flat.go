@@ -70,6 +70,13 @@ type decoder struct {
 	chunks  []byte // the content of the last byte string
 	groups  []byte // the 7-bit groups of the last integer
 
+	// A pair value of at most 64 bits is built once: a few kilobytes can declare a thousand
+	// pair levels and thousands of values of that type, which would take gigabytes.
+	memo    map[element]syn.IConstant
+	probe   *decoder // reads ahead over such a value
+	memoAt  int      // len(values) below the pair that is being memoized, -1 for none
+	memoKey element
+
 	delays    arena[syn.Delay[syn.DeBruijn]]
 	forces    arena[syn.Force[syn.DeBruijn]]
 	lambdas   arena[syn.Lambda[syn.DeBruijn]]
@@ -434,6 +441,8 @@ func (d *decoder) constant() (syn.IConstant, bool) {
 	}
 	// The tags are a tree in prefix notation: reading them backwards builds it from the leaves.
 	d.types, d.pending = append(d.types[:0], typeNode{}), d.pending[:0]
+	d.memoAt = -1
+	clear(d.memo)
 	for i := len(d.tags) - 1; i >= 0; i-- {
 		node, ok := d.typeOf(d.tags[i])
 		if !ok {
@@ -569,6 +578,12 @@ func (d *decoder) value(root int32) (syn.IConstant, bool) {
 				node = t.only
 				continue
 			}
+			if d.build && d.memoAt < 0 {
+				if found, ok := d.recall(node); ok {
+					value = found
+					break
+				}
+			}
 			d.values = append(d.values, pendingValue{node: node})
 			node = t.a
 			continue
@@ -619,6 +634,9 @@ func (d *decoder) value(root int32) (syn.IConstant, bool) {
 				if f.second {
 					value = d.pair(p, f.first, value)
 					d.values = d.values[:len(d.values)-1]
+					if len(d.values) == d.memoAt {
+						d.memo[d.memoKey], d.memoAt = value, -1
+					}
 					continue
 				}
 				f.second, f.first = true, value
@@ -658,6 +676,36 @@ func (d *decoder) value(root int32) (syn.IConstant, bool) {
 			break
 		}
 	}
+}
+
+// element is the encoding of a value of the type d.types[node].
+type element struct {
+	node int32
+	size uint8 // in bits
+	bits uint64
+}
+
+// recall returns the pair of d.types[node] that the next bits encode, if they did so before.
+// Otherwise it notes the pair that value builds now.
+func (d *decoder) recall(node int32) (syn.IConstant, bool) {
+	if d.probe == nil {
+		d.probe, d.memo = &decoder{rules: d.rules, data: d.data, memoAt: -1}, map[element]syn.IConstant{}
+	}
+	p := d.probe
+	p.at, p.types = d.at, d.types
+	if _, ok := p.value(node); !ok || p.at-d.at > 64 {
+		return nil, false
+	}
+	key := element{node: node, size: uint8(p.at - d.at)}
+	for i := d.at; i < p.at; i++ {
+		key.bits = key.bits<<1 | uint64(d.data[i>>3]>>(7-i&7)&1)
+	}
+	if value, ok := d.memo[key]; ok {
+		d.at = p.at
+		return value, true
+	}
+	d.memoAt, d.memoKey = len(d.values), key
+	return nil, false
 }
 
 func (d *decoder) sequence(t *typeNode, items []syn.IConstant) syn.IConstant {

@@ -183,6 +183,8 @@ A block without a verdict is a block that Marrow cannot check, for example becau
 - There is no `cardano-cli`. The cardano image refuses the `cli` command and the `NETWORK` variable. The Dingo image refuses `RESTORE_SNAPSHOT` and `DINGO_LOG_FILE`.
 - Marrow serves Ogmios and Blockfrost only, not the other Dingo APIs.
 - Marrow cannot read a `cardano-node` or Dingo database.
+- Node 10.4.1 accepts some malformed hashes in transactions. Node 10.5.3 and Marrow refuse them, also on the Vector testnet, whose profile names 10.4.1. Marrow then stops before the block that holds one, as node 10.5.3 does.
+- Before Conway, a block can carry a protocol update of the genesis keys. If a genesis key proposes a number that does not fit its field in node 11, Marrow gives no verdict: it stops before the block and logs the reason.
 
 ## Optional data APIs
 

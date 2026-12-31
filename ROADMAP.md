@@ -34,7 +34,10 @@ These are the results of 2026-12-31. A 12-character digest names a `bin/marrow`,
 | Bytes written, Cardano mainnet blocks 6.30M–6.36M | format 3 | 7.0 GB. Format 2 wrote 11.0 GB, format 1 about 22 GB. | The longest write, 3–4 s at an epoch boundary, is not shorter. |
 | [50 relays](tools/cluster/crowd.py) on a private network, one hour with restarts, a split and a producer stop | `15ea14821b55`, format 1 | All 605 accepted payments reached a block. No node crashed. | 150 s after the producers stopped, 4 Marrow relays were behind, and no stock relay. |
 | [Damaged input](tests/damaged_input.py) on all sockets | `5c8c795e57d2`, format 2 | The relay passed 21,022 cases in each launch mode. Its memory rose from 55 to 62 MB. | The [flood test](tests/local_flood.py) passed a short run only. |
-| [Block forms](tools/cluster/block_offer.py) on stock 10.1.4, 10.4.1, 10.5.3 and 11.2.4 | after `d86993a` | No difference in 1,551 cases at protocol 10. | Node 10.4.1 reads some long hashes that Marrow refuses. The full sweeps at protocols 9 and 11 are open. |
+| [Block forms](tools/cluster/block_offer.py) on stock 10.1.4, 10.4.1, 10.5.3 and 11.2.4 | after `d86993a` | No difference in 1,551 cases at protocol 10 and 9,717 cases at protocol 11. The sweep at protocol 9 has 6,892 of 9,189 cases and differs from node 10.4.1 only. | Node 10.4.1 reads some malformed hashes that node 10.5.3 and Marrow refuse. |
+| Transactions with a value at the edge of each field, and every Babbage form, in blocks of the same lab | `a670d07` | The verdict of the stock releases in 13,642 cases: 4,688 such values, most of them also with a failing script, 1,919 cases at the edges of the ledger rules and 7,035 Babbage forms on node 10.1.4. | The same malformed hashes of node 10.4.1. The generators are not in this tree. |
+| [Scripts with full budgets](tools/cluster/pending_load.py) from 20 peers and 5 clients | `8d16fd2` | Marrow adopts the blocks with these transactions 190 ms before their stock producer, a stock relay 33 ms after it (medians). The longest loop turn is 23 ms. | The scripts hash to a BLS curve with six times the budget of mainnet. |
+| Sync from several peers at once, Vector testnet, 5 chunks | `566febc` | 23.7 s of CPU time with one peer, 26.1 s with 5 and 28.4 s with 10. Stock 10.4.1: 117 s with one and 343 s with 5. | A private network. |
 | [Soak](tools/cluster/soak.py) with both APIs, 30 cycles, 29,463 s | `be340de6d40b`, format 1 | Each state and API comparison matched the stock node. | One of 9,179 payments was in a block that lost its slot. No node sent it again. |
 | Build | the build scripts of this revision | One commit gave the same bundle and OCI archives on two hosts, with other home folders, cache paths, Cargo settings and compiler variables. No file of the bundle names a path of the builder. | The hosts had the same Ubuntu packages. |
 
@@ -43,7 +46,7 @@ Open before v1.0:
 - Repeat these tests and every [gate](#performance-gates) on the release candidate.
 - Measure the sync speed of all six networks on [quiet hosts](#genesis-sync) and the API speed at a full chain. The earlier speed results are superseded.
 - Repeat the hour with 50 relays. `d569543` fixed the cause of the four late relays: `serve` waited up to 300 s for a silent peer before it took a new one.
-- Run the full block form sweeps at protocols 9 and 11 and the full flood test.
+- Finish the block form sweep at protocol 9 and run the full flood test.
 - Restart after a clean stop takes about 1 s longer than the stock node.
 - Measure the longest loop turn at an epoch boundary of a large chain, and shorten the longest database write.
 

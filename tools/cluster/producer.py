@@ -2,7 +2,7 @@
 """A bench for a block producer on a private stock network (P1).
 
     producer.py [--node VERSION] [--adapter stock|marrow] [--producer PATH] [--signer PATH]
-                [--slot SECONDS] [--keep DIR]
+                [--signer-mode child|socket] [--topology p2p|legacy] [--slot SECONDS] [--keep DIR]
     producer.py --judge DIR/record.json [--fault NAME]...
 
 Each run makes a new chain with `cardano-cli conway genesis create-testnet-data` of the release
@@ -16,17 +16,22 @@ schedules; the run takes its events from those schedules. A run takes about 7 mi
 
 Launch contract of the program under test (--producer):
   stock   a cardano-node binary (default: the --node release).
-  marrow  a marrow binary or release prefix. It also gets `--signer PATH` (--signer) and
-          cluster.py's manifest of this network. It must name a producer flag on stderr and exit
-          with status 2 to refuse the launch: then every check is "unavailable" (status 77).
+  marrow  a marrow binary or release prefix. It also gets `--signer PATH` (--signer), or with
+          --signer-mode socket the bench runs the signer on its own and the program gets
+          `--signer-socket PATH` without the KES and VRF key files; and cluster.py's manifest of
+          this network. It must name a producer flag on stderr and exit with status 2 to refuse
+          the launch: then every check is "unavailable" (status 77).
   The bench starts `PATH run --config --topology --database-path --socket-path --host-addr
   --port --shelley-kes-key --shelley-vrf-key --shelley-operational-certificate`. The program
   must: serve node-to-node 14 and 15 on its port, and on its socket LocalStateQuery
   (node-to-client 19 for node 10, 23 for node 11) and LocalTxSubmission; write, in
   cardano-node's words, `Forged block in slot N` for each block that it forges and
   `Adopted block forged in slot N: HASH` for each that it adopts; stop within 20 s after
-  SIGINT; start from its database after SIGKILL; and take a new KES key and certificate at a
-  start.
+  SIGINT; start from its database after SIGKILL; take a new KES key and certificate at a
+  start; and on SIGHUP read its key files again, as cardano-node does.
+
+With --topology legacy the program's topology is a `Producers` file and its configuration has
+`EnableP2P` false (node 10 only).
 
 Events: in epoch 1, a stake change that moves about a third of the supply to the program's pool
 (it counts from epoch 3), and a payment submitted only to the program four slots before a slot
@@ -34,6 +39,8 @@ that only it leads; in epoch 2, SIGKILL and restart right after a block of the p
 SIGINT at the start of a slot that it does not lead and a start with a new KES key and a
 certificate with the next issue number; in epoch 4, the three nodes are compared at one common
 point.
+In epoch 3 the program gets SIGHUP with its KES key file gone (with a socket signer, its
+certificate), and again after two of its slots, with a new KES key and certificate.
 
 Checks, over epochs 1 to 3 (cardano-cli has no schedule for epoch 0):
   leadership_schedule  each slot of the program's `query leadership-schedule` has its block on the
@@ -138,11 +145,18 @@ class Adapter:
         binary = self.args.producer or bench.node_bin
         return binary.resolve(), {"PATH": os.defpath, "HOME": str(bench.run / SUBJECT)}
 
-    def flags(self, keys):
-        return key_flags(keys)
+    def flags(self, bench):
+        return key_flags(bench.keys["subject"])
+
+    def removable(self, keys):
+        """The key file whose removal and SIGHUP stops the producer."""
+        return keys["kes"]
 
     def planned(self, bench):
         """The node files of the network exist."""
+
+    def keys_changed(self, bench):
+        """The program has new key files, which it reads at its next start or SIGHUP."""
 
     def refusal(self, status, text):
         """The line of the program's log that refuses the launch, or None."""
@@ -150,7 +164,9 @@ class Adapter:
 
 
 class Marrow(Adapter):
-    """Marrow: the same arguments and `--signer PATH`, with cluster.py's manifest."""
+    """Marrow: the same arguments and `--signer PATH`, or with `--signer-mode socket` only the
+    certificate and `--signer-socket PATH` to a signer that the bench runs on its own; with
+    cluster.py's manifest."""
 
     REFUSAL = re.compile(r"^marrow: (?:unsupported|unknown): flag --(?:shelley-kes-key|"
                          r"shelley-vrf-key|shelley-operational-certificate|signer)\b.*$", re.M)
@@ -159,16 +175,30 @@ class Marrow(Adapter):
         bench.prepare_marrow()
         return bench.marrow_bin, bench.marrow_env
 
-    def flags(self, keys):
-        return [*super().flags(keys), "--signer", self.args.signer]
+    def flags(self, bench):
+        if self.args.signer_mode == "child":
+            return [*super().flags(bench), "--signer", self.args.signer]
+        return ["--shelley-operational-certificate", bench.keys["subject"]["opcert"],
+                "--signer-socket", bench.run / "signer.sock"]
+
+    def removable(self, keys):
+        # With a socket signer the node reads only the certificate.
+        return keys["kes"] if self.args.signer_mode == "child" else keys["opcert"]
 
     def planned(self, bench):
         bench.write_manifest()
+        if self.args.signer_mode == "socket":
+            # Before slot 0: the signers of this journal have signed nothing.
+            bench.signer_run("init", "--floor", "0")
+            bench.serve_signer()
+
+    def keys_changed(self, bench):
+        if self.args.signer_mode == "socket":
+            bench.serve_signer()
 
     def refusal(self, status, text):
         found = status == 2 and self.REFUSAL.search(text)
         return found.group(0) if found else None
-
 
 ADAPTERS = {"stock": Adapter, "marrow": Marrow}
 
@@ -191,7 +221,7 @@ class Watch(peers.Observer):
         body = peers.decode(content[1][2])[0][0]
         with self.lock:
             self.chain[-1].update(previous=body[2] and body[2].hex(), vrf=body[5][0].hex(),
-                                  counter=body[8][1], kes_start=body[8][2])
+                                  counter=body[8][1], kes_start=body[8][2], version=body[9])
 
 
 class Bench(cluster.Cluster):
@@ -204,10 +234,12 @@ class Bench(cluster.Cluster):
         self.options = args
         self.adapter = ADAPTERS[args.adapter](args)
         self.listened = False
+        self.signer = None  # a signer that runs on its own
         self.record = {
             "schema": "marrow-producer-bench/1", "adapter": args.adapter,
             "network": {"node": args.node, "magic": MAGIC, "slot_s": args.slot, "k": K, "f": F,
-                        "epoch_slots": EPOCH, "kes_period_slots": KES_SLOTS},
+                        "epoch_slots": EPOCH, "kes_period_slots": KES_SLOTS,
+                        "topology": args.topology, "signer": args.signer_mode},
             "pools": {}, "schedules": {}, "stake": {}, "payments": {}, "restarts": []}
 
     def manifest(self):
@@ -265,6 +297,14 @@ class Bench(cluster.Cluster):
             self.stock_node(pool, PORTS[pool], [PORTS[other], TO_SUBJECT[pool]],
                             key_flags(self.keys[pool]))
         self.write_node(SUBJECT, [TO_STOCK[pool] for pool in STOCKS])
+        if self.options.topology == "legacy":
+            config = self.config / f"{SUBJECT}.json"
+            config.write_text(json.dumps({**json.loads(config.read_bytes()), "EnableP2P": False},
+                                         indent=1) + "\n")
+            producers = [{"addr": "127.0.0.1", "port": TO_STOCK[pool], "valency": 1}
+                         for pool in STOCKS]
+            (self.config / f"{SUBJECT}-topology.json").write_text(
+                json.dumps({"Producers": producers}, indent=1) + "\n")
         self.nodes[SUBJECT] = cluster.Node(SUBJECT, self.run / SUBJECT, [], self.environment)
         self.arm()
         self.adapter.planned(self)
@@ -274,20 +314,68 @@ class Bench(cluster.Cluster):
         config, topology = (self.config / f"{SUBJECT}{suffix}.json" for suffix in ("", "-topology"))
         self.nodes[SUBJECT].argv = [
             *self.run_argv(self.binary, SUBJECT, PORTS[SUBJECT], config, topology),
-            *self.adapter.flags(self.keys["subject"])]
+            *self.adapter.flags(self)]
+
+    # A signer on its own
+
+    def signer_flags(self):
+        return ["--journal", self.run / "signer", "--instance", "bench", "--shelley-genesis",
+                self.genesis["shelley"][0], "--shelley-operational-certificate",
+                self.keys["subject"]["opcert"]]
+
+    def signer_run(self, command, *flags):
+        subprocess.run([self.options.signer, command, *flags, *self.signer_flags()], check=True,
+                       env=self.environment, timeout=60)
+
+    def serve_signer(self):
+        """Run the signer on its own with the current keys, for the program's socket."""
+        self.stop_signer()
+        keys, path = self.keys["subject"], self.run / "signer.sock"
+        path.unlink(missing_ok=True)
+        with open(self.run / SUBJECT / "signer.log", "ab") as out:
+            self.signer = subprocess.Popen(
+                [self.options.signer, "serve", "--listen", path, "--peer-uid", str(os.getuid()),
+                 "--shelley-vrf-key", keys["vrf"], "--shelley-kes-key", keys["kes"],
+                 *self.signer_flags()], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=out, env=self.environment)
+        deadline = time.monotonic() + 30  # also before the program runs, and while it is stopped
+        while not path.exists():
+            if self.signer.poll() is not None or time.monotonic() > deadline:
+                raise cluster.Failure("the signer does not listen")
+            time.sleep(0.01)
+
+    def stop_signer(self):
+        if self.signer:
+            self.signer.kill()
+            self.signer.wait()
+
+    def close(self):
+        super().close()
+        self.stop_signer()
+
+    def connects(self, name):
+        try:
+            socket.create_connection(("127.0.0.1", PORTS[name]), timeout=1).close()
+            return True
+        except OSError:
+            return False
 
     def listens(self, name):
-        def connects():
-            try:
-                socket.create_connection(("127.0.0.1", PORTS[name]), timeout=1).close()
-                return True
-            except OSError:
-                return False
-
-        return self.wait(connects, 60)
+        return self.wait(lambda: self.connects(name), 60)
 
     def launch(self):
         subject = self.nodes[SUBJECT]
+        # A Producers subscription that fails a dial tries again only 20 s later, as in
+        # cardano-node. A producer that meanwhile forges more than k blocks alone can never join,
+        # so with a legacy topology the stock nodes run first.
+        first = STOCKS if self.options.topology == "legacy" else ()
+        for name in first:
+            self.nodes[name].start()
+        deadline = time.monotonic() + 60  # self.wait would look for the program too
+        while not all(self.connects(name) for name in first):
+            if time.monotonic() > deadline:
+                raise cluster.Failure("a stock node does not listen on its port")
+            time.sleep(0.05)
         subject.start()
         try:  # a program that refuses its arguments exits at once: then no stock node starts
             status = subject.process.wait(timeout=1)
@@ -296,7 +384,8 @@ class Bench(cluster.Cluster):
         if status is not None:
             raise cluster.NodeExit(SUBJECT, status)
         for name in STOCKS:
-            self.nodes[name].start()
+            if name not in first:
+                self.nodes[name].start()
         if self.now() > 3 * K / F * self.options.slot:  # no block then: no chain at all
             raise cluster.Failure("the nodes started too late for the chain to begin")
         for name in self.nodes:
@@ -550,10 +639,11 @@ class Bench(cluster.Cluster):
         held = self.wait(back, REJOIN_LIMIT)
         log(f"the program {'is back' if held else 'is not back'} at slot {self.slot(self.now())}")
 
-    def rotate(self):
+    def issue(self, name):
         """A new KES key and its certificate of the current KES period, with the next issue
-        number of the pool's counter file."""
-        keys, out = self.keys["subject"], self.run / "rotation"
+        number of the pool's counter file, in a new folder `name`. Returns the folder, the period
+        and the number."""
+        keys, out = self.keys["subject"], self.run / name
         out.mkdir()
         period = self.slot(self.now()) // KES_SLOTS
         self.cli("conway", "node", "key-gen-KES", "--verification-key-file", out / "kes.vkey",
@@ -564,11 +654,53 @@ class Bench(cluster.Cluster):
                  "--kes-period", period, "--out-file", out / "opcert.cert")
         certificate = json.loads((out / "opcert.cert").read_bytes())["cborHex"]
         # [[hot key, issue number, KES period, signature], cold key]
-        counter = peers.decode(bytes.fromhex(certificate))[0][0][1]
-        self.keys["subject"] = {**keys, "kes": out / "kes.skey", "opcert": out / "opcert.cert"}
+        return out, period, peers.decode(bytes.fromhex(certificate))[0][0][1]
+
+    def rotate(self):
+        """Start the program's next run with a new KES key and certificate."""
+        out, period, counter = self.issue("rotation")
+        self.keys["subject"] = {**self.keys["subject"], "kes": out / "kes.skey",
+                                "opcert": out / "opcert.cert"}
         self.arm()
+        self.adapter.keys_changed(self)
         self.record["rotation"] = {"kes_period": period, "counter": counter,
                                    "at": round(self.now(), 3)}
+
+    def reload(self, epoch):
+        """Stop the program's forging with SIGHUP once a key file is gone, then start it again
+        with SIGHUP and a new certificate, without a restart."""
+        mine = self.record["schedules"][str(epoch)]["subject"]
+        self.idle_slot(epoch)
+        node = self.nodes[SUBJECT]
+        gone = self.adapter.removable(self.keys["subject"])
+        hidden = gone.with_name(gone.name + ".away")
+        disabled = self.slot(self.now())
+        gone.rename(hidden)
+        node.process.send_signal(signal.SIGHUP)
+        log(f"{gone.name} removed and SIGHUP at slot {disabled}")
+        later = [slot for slot in mine if slot > disabled + 1]  # off until two of them passed
+        if len(later) < 2:
+            raise cluster.Failure(f"too few slots of epoch {epoch} are left for the reload")
+        self.wait(lambda: self.slot(self.now()) > later[1] + 1,
+                  max(0, (later[1] + 2) * self.options.slot - self.now()) + 1)
+        hidden.rename(gone)
+        out, period, counter = self.issue("reload")
+        keys = self.keys["subject"]
+        (out / "kes.skey").replace(keys["kes"])
+        (out / "opcert.cert").replace(keys["opcert"])
+        self.adapter.keys_changed(self)
+        enabled = self.slot(self.now())
+        node.process.send_signal(signal.SIGHUP)
+        self.record["reload"] = {"disabled": disabled, "enabled": enabled, "counter": counter,
+                                 "kes_period": period}
+
+        def back():
+            return all(any(block["issuer"] == self.ids["subject"] and block.get("counter") == counter
+                           for block in self.observers[pool].snapshot()) for pool in STOCKS)
+
+        held = self.wait(back, REJOIN_LIMIT)
+        log(f"SIGHUP with a new certificate at slot {enabled}: the program "
+            + ("forges again" if held else "does not forge again"))
 
     # The end
 
@@ -653,6 +785,7 @@ class Bench(cluster.Cluster):
         self.idle_slot(2)
         self.restart("orderly")
         self.epoch_facts(3)
+        self.reload(3)
         self.reach(END_SLOT)
         self.compare_states()
 
@@ -711,6 +844,9 @@ class Facts:
             if block["issuer"] == self.pool:
                 self.held[block["slot"]].add(h)
         self.forged = Counter(slot for slot, _ in record["forged"])
+        # The slots without a key file, and those in which the new signer can start.
+        without = record.get("reload")
+        self.off = range(without["disabled"] + 1, without["enabled"] + 3) if without else range(0)
         self.stops = []  # (slot of a stop, first slot at which the program is back, its block)
         for restart_ in record["restarts"]:
             stop = int(restart_["at"] / self.slot_s)
@@ -749,13 +885,15 @@ def leadership_schedule(record, facts):
         schedule = record["schedules"][str(epoch)]["subject"]
         scheduled.update(schedule)
         counts = dict.fromkeys(("scheduled", "made", "lost_slot_battle", "lost_height_battle",
-                                "missed", "while_restarting"), 0)
+                                "missed", "while_restarting", "while_without_key"), 0)
         counts["scheduled"] = len(schedule)
         for slot in schedule:
             if facts.held.get(slot, set()) & facts.on_chain:
                 kind = "made"
             elif facts.down(slot):
                 kind = "while_restarting"
+            elif slot in facts.off:
+                kind = "while_without_key"
             elif slot in facts.held or slot in facts.forged:
                 kind = "lost_slot_battle" if slot in facts.at_slot else "lost_height_battle"
             else:
@@ -794,6 +932,12 @@ def adoption_and_state(record, facts):
                      and facts.blocks[h]["previous"] in mine)
     if not on_top:
         failures.append("no stock block on top of a block of the program")
+    versions = {tuple(facts.blocks[h]["version"]) for h in facts.mine}
+    stock = {tuple(facts.blocks[h]["version"]) for h in facts.chain
+             if facts.blocks[h]["issuer"] != facts.pool}
+    if facts.mine and versions != stock:
+        failures.append(f"the program's headers have protocol version {sorted(versions)}, the "
+                        f"stock ones {sorted(stock)}")
     if not (state := record.get("state")):
         failures.append("the three nodes had no common tip")
     else:
@@ -916,11 +1060,13 @@ def kes_rotation(record, facts):
             failures.append("no adopted block with the new certificate")
         if any(b["kes_start"] != rotation["kes_period"] for b in new):
             failures.append("a block has another KES period than the new certificate")
-        if any(b["counter"] != rotation["counter"]
+        # A later certificate, as that of the reload, has a higher number.
+        if any(b["counter"] < rotation["counter"]
                and b["slot"] > int(rotation["at"] / facts.slot_s) for b in mine):
             failures.append("a block with the old certificate after the change")
+        latest = (record.get("reload") or rotation)["counter"]
         counters = (record.get("state") or {}).get("counters", {})
-        if list(counters.values()) != [rotation["counter"]] * len(POOLS):
+        if list(counters.values()) != [latest] * len(POOLS):
             failures.append(f"the ledger's certificate issue number of the pool: {counters}")
     return verdict(failures, periods_of_the_first_certificate=periods,
                    blocks_with_the_new_certificate=len(new))
@@ -1004,8 +1150,29 @@ def stake_change(record, facts):
                    scheduled=scheduled)
 
 
+def reload(record, facts):
+    if not (entry := record.get("reload")):
+        return verdict(["no SIGHUP with a key file gone was run"])
+    window = range(entry["disabled"] + 1, entry["enabled"])
+    scheduled = [slot for schedules in record["schedules"].values() for slot in schedules["subject"]
+                 if slot in window]
+    failures = [] if scheduled else ["no slot of the program in the time without its key"]
+    if forged := sorted(slot for slot in facts.held.keys() | facts.forged.keys() if slot in window):
+        failures.append(f"blocks of the program while a key file was gone, slots {forged[:5]}")
+    new = [h for h in facts.mine if facts.blocks[h]["counter"] == entry["counter"]]
+    back = None
+    if not new:
+        failures.append("no adopted block with the certificate of the second SIGHUP")
+    else:
+        back = round(record["adopted"]["stock1"][new[0]] - entry["enabled"] * facts.slot_s, 1)
+        if back > REJOIN_LIMIT:
+            failures.append(f"the program forged again {back} s after the second SIGHUP")
+    return verdict(failures, slot_without_key=entry["disabled"], slot_of_the_new_key=entry["enabled"],
+                   scheduled_without_key=len(scheduled), back_after_s=back)
+
+
 CHECKS = (leadership_schedule, adoption_and_state, payment, adoption_time, restart, kes_rotation,
-          slot_battle, stake_change)
+          slot_battle, stake_change, reload)
 
 
 def judge(record):
@@ -1106,6 +1273,20 @@ def unchanged_stake(record, facts):
     record["stake"]["3"] = record["stake"]["1"]
 
 
+def block_without_key(record, facts):
+    forge(record, record["reload"]["disabled"] + 1, facts.mine[0])
+
+
+def no_block_after_reload(record, facts):
+    new = {h for h in facts.mine if facts.blocks[h]["counter"] == record["reload"]["counter"]}
+    for chain in record["chains"].values():
+        chain[:] = [h for h in chain if h not in new]
+
+
+def other_header_version(record, facts):
+    record["blocks"][facts.mine[0]]["version"] = [10, 0]
+
+
 FAULTS = {
     "block-outside-schedule": ("leadership_schedule", outside_schedule),
     "missed-slot": ("leadership_schedule", missed_slot),
@@ -1113,11 +1294,14 @@ FAULTS = {
     "slot-signed-again": ("restart", signed_again),
     "late-adoption": ("adoption_time", late_adoption),
     "split-ledger": ("adoption_and_state", split_ledger),
+    "other-header-version": ("adoption_and_state", other_header_version),
     "payment-in-a-stock-block": ("payment", payment_by_stock),
     "old-certificate-kept": ("kes_rotation", old_certificate),
     "different-winners": ("slot_battle", different_winners),
     "higher-vrf-output-wins": ("slot_battle", higher_output_wins),
     "unchanged-stake": ("stake_change", unchanged_stake),
+    "block-without-its-key": ("reload", block_without_key),
+    "no-block-after-the-new-key": ("reload", no_block_after_reload),
 }
 
 
@@ -1229,7 +1413,14 @@ def parse_args(argv):
     parser.add_argument("--adapter", default="stock", choices=ADAPTERS)
     parser.add_argument("--producer", type=Path, help="the program under test (stock: default "
                         "the --node release; marrow: a binary or release prefix)")
-    parser.add_argument("--signer", type=Path, help="what the marrow adapter gives to --signer")
+    parser.add_argument("--signer", type=Path, help="what the marrow adapter gives to --signer, "
+                        "or runs on its own with --signer-mode socket")
+    parser.add_argument("--signer-mode", default="child", choices=("child", "socket"),
+                        help="marrow: the node runs the signer, or connects to its socket "
+                        "(default %(default)s)")
+    parser.add_argument("--topology", default="p2p", choices=("p2p", "legacy"),
+                        help="marrow with --node 10.5.3: the program's topology file is P2P or "
+                        "a legacy Producers one (default %(default)s)")
     parser.add_argument("--slot", type=float, default=0.5,
                         help="slot length in seconds (default %(default)s)")
     parser.add_argument("--keep", type=Path, help="copy configurations, genesis, logs, record "
@@ -1241,6 +1432,10 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.adapter == "marrow" and not (args.producer and args.signer):
         parser.error("--adapter marrow needs --producer and --signer")
+    if args.adapter != "marrow" and (args.topology != "p2p" or args.signer_mode != "child"):
+        parser.error("--topology legacy and --signer-mode socket are for --adapter marrow")
+    if args.topology == "legacy" and args.node.startswith("11."):
+        parser.error("node 11 has no legacy topology")
     if args.fault and not args.judge:
         parser.error("--fault needs --judge")
     if not args.slot >= 0.2:

@@ -1,22 +1,35 @@
 namespace signer
 
 priv const USAGE: str = """
-    usage: marrow-signer serve --fd N --journal DIR --instance NAME --shelley-genesis FILE
-             --shelley-vrf-key FILE --shelley-kes-key FILE --shelley-operational-certificate FILE
+    usage: marrow-signer serve --fd N --journal DIR --instance NAME [--floor SLOT]
+             --shelley-genesis FILE --shelley-vrf-key FILE --shelley-kes-key FILE
+             --shelley-operational-certificate FILE
+           marrow-signer serve --listen PATH --peer-uid UID --journal DIR --instance NAME
+             --shelley-genesis FILE --shelley-vrf-key FILE --shelley-kes-key FILE
+             --shelley-operational-certificate FILE
+           marrow-signer check --shelley-genesis FILE --shelley-vrf-key FILE
+             --shelley-kes-key FILE --shelley-operational-certificate FILE
            marrow-signer init --journal DIR --instance NAME --floor SLOT --shelley-genesis FILE
              --shelley-operational-certificate FILE
-    serve answers the requests of the inherited stream socket N until its peer closes it. The key
-    files must give group and others no access. A public network is refused.
-    exit: 0 the peer closed, 2 usage, 3 bad request or socket, 4 refused to start, 5 journal or
-    internal failure.
+    serve --fd answers the requests of the inherited stream socket N until its peer closes it. A
+    journal that does not exist is created when --floor names the first slot that it may sign.
+    serve --listen answers one client at a time of the Unix socket PATH, only of the user UID.
+    check reads and checks the files. The key files must give group and others no access, and a
+    signer holds an exclusive lock on the KES key file. A public network is refused.
+    exit: 0 the peer closed or the files are good, 2 usage, 3 bad request or socket, 4 refused to
+    start, 5 journal or internal failure.
     """
 
+priv const FILES: [str; 4] = ["--shelley-genesis", "--shelley-vrf-key", "--shelley-kes-key",
+    "--shelley-operational-certificate"]
 priv const SERVE: [str; 7] = ["--fd", "--journal", "--instance", "--shelley-genesis", "--shelley-vrf-key",
     "--shelley-kes-key", "--shelley-operational-certificate"]
+priv const LISTEN: [str; 8] = ["--listen", "--peer-uid", "--journal", "--instance", "--shelley-genesis",
+    "--shelley-vrf-key", "--shelley-kes-key", "--shelley-operational-certificate"]
 priv const INIT: [str; 5] = ["--journal", "--instance", "--floor", "--shelley-genesis",
     "--shelley-operational-certificate"]
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Unix } {
     let args = std.os.args()
     if args.len() == 1 && args[0] == "--help" {
         std.sys.Stdio.write_out("$USAGE\n") catch { std.sys.IoError { .. } => return 1 }
@@ -30,13 +43,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             std.sys.Stdio.eprintln("marrow-signer: cannot seal the process")
             return 4
         }
-        if args[0] == "serve" && named(options, SERVE) { return serve(options) }
-        if args[0] == "init" && named(options, INIT) { return init(options) }
+        if args[0] == "serve" && named(options, SERVE, ["--floor"]) { return serve_fd(options) }
+        if args[0] == "serve" && named(options, LISTEN, []) { return serve_socket(options) }
+        if args[0] == "check" && named(options, FILES, []) { return check(options) }
+        if args[0] == "init" && named(options, INIT, []) { return init(options) }
         usage()
     }
 }
 
-priv fn serve(options: Map<str, str>) -> u8
+priv fn serve_fd(options: Map<str, str>) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, Native, headers.Native }
 {
     // The socket first, so that no file that the signer opens can take its number.
@@ -48,15 +63,12 @@ priv fn serve(options: Map<str, str>) -> u8
         std.sys.Stdio.eprintln("marrow-signer: --fd $raw is not an inherited stream socket")
         return 2
     }
-    let files = Files {
-        identity: identity(options),
-        vrf_key: value(options, "--shelley-vrf-key"),
-        kes_key: value(options, "--shelley-kes-key"),
-    }
-    let signer = try { Signer.open(files, value(options, "--instance"))? } catch {
-        BadFile { path, what } => return refused("$path: $what"),
-        headers.NativeFault { call, code } => return refused("$call failed with $code"),
-        e => return refused("${files.identity.journal}: $e"),
+    let floor: Option<u64> = if options.contains("--floor") {
+        .Some(std.num.parse_u64(value(options, "--floor")) catch { std.Malformed | std.Overflow => return usage() })
+    } else { .None }
+    let signer = match open(options, floor) {
+        .Ok(found) => move found,
+        .Err(status) => return status,
     }
     defer Signer.close(move signer)
     try {
@@ -74,6 +86,61 @@ priv fn serve(options: Map<str, str>) -> u8
             std.sys.Stdio.eprintln("marrow-signer: $call failed with $code")
             5
         },
+    }
+}
+
+priv fn serve_socket(options: Map<str, str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.os.Libc, Native, headers.Native }
+{
+    let peer = std.num.parse_u64(value(options, "--peer-uid")) catch { std.Malformed | std.Overflow => return usage() }
+    if peer > std.u32.MAX.to_u64() { return usage() }
+    let signer = match open(options, .None) {
+        .Ok(found) => move found,
+        .Err(status) => return status,
+    }
+    defer Signer.close(move signer)
+    try {
+        signer.listen(value(options, "--listen"), peer.to_u32())?
+        5
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("marrow-signer: $path: ${kind.message()}")
+            3
+        },
+        headers.NativeFault { call, code } => {
+            std.sys.Stdio.eprintln("marrow-signer: $call failed with $code")
+            5
+        },
+    }
+}
+
+/// The signer of `options`, or the exit status of its refusal.
+priv fn open(options: Map<str, str>, floor: Option<u64>) -> Result<Signer, u8>
+    needs { std.sys.Fs, std.sys.Stdio, Native, headers.Native }
+{
+    let files = Files {
+        identity: identity(options),
+        vrf_key: value(options, "--shelley-vrf-key"),
+        kes_key: value(options, "--shelley-kes-key"),
+    }
+    let journal = files.identity.journal.clone()
+    try {
+        .Ok(Signer.open(files, value(options, "--instance"), floor)?)
+    } catch {
+        BadFile { path, what } => .Err(refused("$path: $what")),
+        headers.NativeFault { call, code } => .Err(refused("$call failed with $code")),
+        forgeguard.Error.Missing => .Err(refused("$journal: no journal: create it with `marrow-signer init`, with a floor after the last slot that these keys may have signed")),
+        e => .Err(refused("$journal: $e")),
+    }
+}
+
+priv fn check(options: Map<str, str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, Native, headers.Native } {
+    try {
+        check_files(identity(options), value(options, "--shelley-vrf-key"), value(options, "--shelley-kes-key"))?
+        0
+    } catch {
+        BadFile { path, what } => refused("$path: $what"),
+        headers.NativeFault { call, code } => refused("$call failed with $code"),
     }
 }
 
@@ -113,13 +180,16 @@ priv fn options_of(args: [str]) -> Option<Map<str, str>> {
     .Some(found)
 }
 
-/// Whether `options` names exactly `names`.
-priv fn named(options: Map<str, str>, names: [str]) -> bool {
-    if options.len() != names.len() { return false }
+/// Whether `options` names all of `names`, and no other but those of `optional`.
+priv fn named(options: Map<str, str>, names: [str], optional: [str]) -> bool {
+    let found = names.len()
     for name in names {
         if !options.contains(name) { return false }
     }
-    true
+    for name in optional {
+        if options.contains(name) { found += 1 }
+    }
+    options.len() == found
 }
 
 priv fn identity(options: Map<str, str>) -> Identity {
@@ -130,7 +200,7 @@ priv fn identity(options: Map<str, str>) -> Identity {
     }
 }
 
-/// The value of an option that `named` found.
+/// The value of an option that `named` found. `check` names no journal.
 priv fn value(options: Map<str, str>, name: str) -> str {
     options.lookup(name) ?? ""
 }

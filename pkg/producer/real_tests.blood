@@ -1,12 +1,13 @@
 /// The producer with the real `marrow-signer` and Marrow's own ledger of a private chain, whose
 /// pool has disposable keys of `cardano-cli` (testdata/lab.py). It needs MARROW_PRODUCER_LAB (the
-/// folder that lab.py wrote), MARROW_SIGNER and MARROW_HEADERCHECK, and skips without them. Slot
-/// times are the test's: only the signer's deadlines read the real clock.
+/// folder that lab.py wrote), MARROW_SIGNER and MARROW_HEADERCHECK, and skips without them. The
+/// clocks are the test's: each slot sets both, so the signer's deadlines do not run out.
 namespace producer
 
 priv const BLOCKS: u64 = 100
 
-/// Turns `f` in slot `slot` on `tip` until it has decided it: the block, or `.None`.
+/// Turns `f` in slot `slot` on `tip` until it has decided it, or no signer serves and none starts
+/// at this time: the block, or `.None`.
 priv fn slot_block(
     mut f: Forger,
     slot: u64,
@@ -16,15 +17,15 @@ priv fn slot_block(
     limits: forgebody.Limits,
     pool: mempool.Pool,
 ) -> Option<Forged>
-    needs { std.os.Libc, std.sys.Clock, headers.Native, Native } fails { eras.Error }
+    needs { std.sys.Fs, std.sys.Unix, std.os.Libc, std.sys.Clock, headers.Native, Native } fails { eras.Error }
 {
     let now = time.time_of(slot)? + 1
     let deadline = std.perf.now_ns() + 10_000_000_000
     loop {
-        let block = f.turn({ => Now { unix_ms: now, mono_ms: std.perf.now_ns() / 1_000_000 } }, true, time, tip,
-            { => .None }, views, .Some(limits), pool)
+        let block = f.turn({ => Now { unix_ms: now, mono_ms: now } }, time, tip, { => .None }, views, .Some(limits), pool)
         if block is .Some(_) { return move block }
-        if f.core.stopped() || (f.core.done is .Some(done) && done >= slot && f.core.signing.is_none()) { return .None }
+        if f.serving() && f.core.done is .Some(done) && done >= slot && f.core.signing.is_none() { return .None }
+        if f.check is .None && f.phase is .Waiting { at } && at > now { return .None }
         assert std.perf.now_ns() < deadline
         std.sys.Clock.sleep(std.time.millis(1))
     }
@@ -52,13 +53,37 @@ priv fn check_header(
     assert output.stdout.starts_with("accepted ")
 }
 
-/// Starts the producer of `config` on the chain of `p`.
-priv fn started(config: Config, p: genesis.Parameters, node: consensus.NodeRules, time: eras.Timeline) -> Forger
-    needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.os.Libc, headers.Native, Native }
-    fails { Refused, eras.Error, headers.NativeFault }
+/// A copy of the key file `from` of the lab at `to`, private as the signer requires.
+priv fn copy_key(from: str, to: str) needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed }
 {
+    std.sys.write_text(to, std.sys.Fs.read_text(from)?)?
+    let fd = std.sys.Fs.open(to, .Read)?
+    defer std.sys.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), 0o600)?
+}
+
+/// Waits for a file, at most 10 s.
+priv fn appear(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.perf.now_ns() + 10_000_000_000
+    while !std.sys.Fs.exists(path)? {
+        assert std.perf.now_ns() < deadline
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// The uid of this process, as a peer of its own socket has it.
+priv fn uid() -> u32 needs { std.sys.Unix, std.os.Libc } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    defer std.os.close_quiet(move a)
+    defer std.os.close_quiet(move b)
+    std.sys.Unix.peer(a)?.uid()
+}
+
+/// The chain of `p` as the node gives it to the producer.
+priv fn lab_chain(p: genesis.Parameters, node: consensus.NodeRules, release: str) -> Chain {
     let coeff = p.active_slots_coeff
-    let chain = Chain {
+    Chain {
         network_magic: p.network_magic,
         genesis_hash: p.hashes.shelley,
         security_param: p.security_param,
@@ -66,8 +91,8 @@ priv fn started(config: Config, p: genesis.Parameters, node: consensus.NodeRules
         slots_per_kes_period: p.slots_per_kes_period,
         max_kes_evolutions: p.max_kes_evolutions,
         node,
+        release: release.clone(),
     }
-    Forger.start(config, chain, time, time.time_of(0)? - 1)?
 }
 
 /// The last blocks of a run: the header states before the last two and the last block.
@@ -78,8 +103,35 @@ priv struct Tail {
     block: Vec<u8>
 }
 
+/// Turns `f` from `slot` on until a block comes, at most 40 slots: its slot, or 0.
+priv fn next_block(
+    mut f: Forger,
+    slot: u64,
+    time: eras.Timeline,
+    tip: headerstate.State,
+    views: [forecast.EpochView],
+    limits: forgebody.Limits,
+    pool: mempool.Pool,
+) -> Option<Forged>
+    needs { std.sys.Fs, std.sys.Unix, std.os.Libc, std.sys.Clock, headers.Native, Native } fails { eras.Error }
+{
+    for at in slot..slot + 40 {
+        let block = slot_block(mut f, at, time, tip, views, limits, pool)?
+        if block is .Some(_) { return move block }
+    }
+    .None
+}
+
+/// The issue number of the certificate in the header of `block`.
+priv fn issue(block: [u8]) -> u64 needs { headers.Native } fails { cbor.Error, headers.Malformed } {
+    let info = blocks.inspect(block, 86_400)?
+    let header = headers.parse(block[info.start..info.end])?
+    assert header.protocol_major == 10 && header.protocol_minor == 6
+    header.opcert_counter
+}
+
 @timeout(ms: 600000)
-test "the real signer forges a hundred blocks that the ledger adopts and headercheck accepts" {
+test "the real signer forges a hundred blocks, restarts, reloads and serves a socket" {
     provide { std.sys.Host, std.os.Libc, headers.Native, plutus.Native, store.Native, std.tasks.PoolTasks } {
         provide { Native } {
             let lab = std.sys.Env.var_non_empty("MARROW_PRODUCER_LAB")
@@ -88,6 +140,7 @@ test "the real signer forges a hundred blocks that the ledger adopts and headerc
             if lab.is_none() || signer.is_none() || headercheck.is_none() {
                 std.test.skip("set MARROW_PRODUCER_LAB, MARROW_SIGNER and MARROW_HEADERCHECK: see testdata/lab.py")
             }
+            let program: str = signer ?? ""
             let folder: str = lab ?? ""
             let manifest = profiles.load(std.sys.Fs.read_text("$folder/manifest.json")?)?
             let launch = genesis.load(manifest, "$folder/config/relay.json", .Some("private-cluster"))?
@@ -106,16 +159,19 @@ test "the real signer forges a hundred blocks that the ledger adopts and headerc
             while !recovery.advance(db, mut state)? {}
             let history = recovery.finish(db, state, { _ => true })?
             let keys = "$folder/testnet/pools-keys/pool1"
+            let kes: str = tmp.join("kes.skey")?
+            let vrf: str = tmp.join("vrf.skey")?
+            let certificate: str = tmp.join("opcert.cert")?
+            copy_key("$keys/kes.skey", kes)?
+            copy_key("$keys/vrf.skey", vrf)?
+            copy_key("$keys/opcert.cert", certificate)?
+            let journal: str = tmp.join("signer")?
             let config = Config {
-                signer: signer ?? "",
                 genesis: launch.files.shelley.path.clone(),
-                certificate: "$keys/opcert.cert",
-                kes_key: "$keys/kes.skey",
-                vrf_key: "$keys/vrf.skey",
-                journal: tmp.join("journal")?,
-                instance: "producer-test",
+                certificate: certificate.clone(),
+                signer: .Child { program: program.clone(), kes_key: kes.clone(), vrf_key: vrf.clone(), journal: journal.clone(), instance: "producer-test" },
             }
-            let id = certificate_pool(config.certificate)?
+            let id = certificate_pool(certificate)?
             let pool = mempool.Pool.new(mempool.Base.from_tip(.Origin), wide(), [7; 16])
             let limits = forgebody.Limits.of(state.protocol.era, state.protocol.current)?
             let views = forecast.Forecast { time: state.time.clone() }
@@ -124,9 +180,13 @@ test "the real signer forges a hundred blocks that the ledger adopts and headerc
             let tail = Tail {
                 earlier: state.header_state().to_owned(), before: state.header_state().to_owned(), slot: 0, block: [],
             }
+            let before = state.time.time_of(0)? - 1
             {
-                let forger = started(config, p, node, state.time)?
+                let forger = Forger.open(config.clone(), lab_chain(p, node, profile.reference.node))?
                 defer Forger.close(move forger)
+                // Before the system start: the new journal starts at slot 0.
+                let _ = forger.turn({ => Now { unix_ms: before, mono_ms: before } }, state.time, state.header_state(),
+                    { => .None }, views.views.view_of(), .Some(limits), pool)
                 let made = 0u64
                 let slot = 0u64
                 let nonces: Vec<[u8; 32]> = []
@@ -134,7 +194,6 @@ test "the real signer forges a hundred blocks that the ledger adopts and headerc
                     assert slot < 1_000
                     let forged = slot_block(mut forger, slot, state.time, state.header_state(), views.views.view_of(),
                         limits, pool)?
-                    assert !forger.core.stopped()
                     if move forged is .Some(found) {
                         assert found.slot == slot && found.number == made && found.parent == state.point().point
                         let parent = state.header_state().to_owned()
@@ -150,6 +209,7 @@ test "the real signer forges a hundred blocks that the ledger adopts and headerc
                         if !nonces.contains(nonce) { nonces.push(nonce) }
                         let .Some(vrf_key_hash) = registered(views.views.view_of(), slot, id) else { assert false; return }
                         check_header(headercheck ?? "", tmp, block.view_of(), nonce, p, id, vrf_key_hash)?
+                        assert issue(block.view_of())? == 0
                         tail.earlier = std.mem.replace(mut tail.before, move parent)
                         tail.slot = slot
                         tail.block = move block
@@ -160,34 +220,84 @@ test "the real signer forges a hundred blocks that the ledger adopts and headerc
                 // Several epochs and KES periods.
                 assert nonces.len() >= 2 && tail.slot / p.slots_per_kes_period >= 2
                 std.sys.Stdio.eprintln("forged $made blocks up to slot ${tail.slot}: ${nonces.len()} epoch nonces, KES period ${tail.slot / p.slots_per_kes_period}")
-                assert forger.take_lines().is_empty()
+                let lines = forger.take_lines()
+                assert lines.len() == 2 && lines[0].contains("creates one whose first slot is 0")
+                assert lines[1].contains("the signer serves")
             }
 
             // A restart in the slot of the last block, on another parent: the signer keeps to the
             // block that it signed.
             {
-                let forger = started(config, p, node, state.time)?
+                let forger = Forger.open(config.clone(), lab_chain(p, node, profile.reference.node))?
                 defer Forger.close(move forger)
                 let other = slot_block(mut forger, tail.slot, state.time, tail.earlier, views.views.view_of(), limits, pool)?
-                assert other.is_none() && !forger.core.stopped()
+                assert other.is_none()
                 let lines = forger.take_lines()
-                assert lines.len() == 1 && lines[0].contains("the slot holds another body")
+                assert lines.len() == 2 && lines[1].contains("the slot holds another body")
             }
-            // The same block again gets the same signature.
-            let forger = started(config, p, node, state.time)?
+            let forger = Forger.open(config.clone(), lab_chain(p, node, profile.reference.node))?
             defer Forger.close(move forger)
+            // The same block again gets the same signature.
             let again = slot_block(mut forger, tail.slot, state.time, tail.before, views.views.view_of(), limits, pool)?
             let .Some(same) = move again else { assert false; return }
             assert std.bytes.eq(same.block.view_of(), tail.block.view_of())
+            let _ = forger.take_lines()
 
-            // A signer that dies mid-run leaves one line and no more blocks.
-            forger.link.kill()
-            for slot in tail.slot + 1..tail.slot + 4 {
-                assert slot_block(mut forger, slot, state.time, state.header_state(), views.views.view_of(), limits, pool)?
+            // A signer that dies is started again, and the producer goes on.
+            let .Some(link) = forger.take_link() else { assert false; return }
+            link.kill()
+            forger.put_link(move link)
+            let found = next_block(mut forger, tail.slot + 1, state.time, state.header_state(), views.views.view_of(), limits, pool)?
+            assert found.is_some()
+            let lines = forger.take_lines()
+            assert lines.len() == 2 && lines[0].contains("the signer failed (it ended)")
+            assert lines[1].contains("the signer serves")
+            let slot = if found is .Some(block) { block.slot } else { 0 }
+
+            // A reload without the KES key stops forging until a reload finds new files.
+            std.sys.Fs.rename(kes, tmp.join("away")?)?
+            forger.reload(state.time.time_of(slot)?)
+            assert !forger.enabled()
+            for next in slot + 1..slot + 10 {
+                assert slot_block(mut forger, next, state.time, state.header_state(), views.views.view_of(), limits, pool)?
                     .is_none()
             }
             let lines = forger.take_lines()
-            assert forger.core.stopped() && lines.len() == 1 && lines[0].contains("stays a relay")
+            assert lines.len() == 1 && lines[0].contains("is missing")
+            copy_key("$keys/kes2.skey", kes)?
+            copy_key("$keys/opcert2.cert", certificate)?
+            forger.reload(state.time.time_of(slot + 10)?)
+            let found = next_block(mut forger, slot + 10, state.time, state.header_state(), views.views.view_of(), limits, pool)?
+            let .Some(rotated) = move found else { assert false; return }
+            // The certificate with the next issue number signs.
+            assert issue(rotated.block.view_of())? == 1
+            assert forger.enabled()
+
+            // A signer that runs on its own and serves a socket: the node has no key file.
+            forger.stop_signer(0, std.u64.MAX)
+            let next = rotated.slot + 1
+            while !(forger.phase is .Waiting { .. }) {
+                let _ = slot_block(mut forger, next, state.time, state.header_state(), views.views.view_of(), limits, pool)?
+            }
+            let socket: str = tmp.join("signer.sock")?
+            let args: Vec<str> = [
+                "serve", "--listen", socket.clone(), "--peer-uid", "${uid()?}", "--journal", journal.clone(),
+                "--instance", "producer-test",
+            ]
+            for a in file_args(config, kes, vrf) { args.push(a.clone()) }
+            let pid = start(program, args.view_of(), -1)?
+            defer {
+                let status: i32 = 0
+                let _ = Native.kill(pid)
+                let _ = Native.reap(pid, 1, mut status)
+            }
+            appear(socket)?
+            let connected = Forger.open(Config { signer: .Socket { path: socket.clone() }, ..config.clone() },
+                lab_chain(p, node, profile.reference.node))?
+            defer Forger.close(move connected)
+            let found = next_block(mut connected, next, state.time, state.header_state(), views.views.view_of(), limits, pool)?
+            let .Some(last) = move found else { assert false; return }
+            assert issue(last.block.view_of())? == 1
         }
     }
 }

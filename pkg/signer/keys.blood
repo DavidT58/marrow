@@ -28,8 +28,10 @@ pub struct Certificate {
 pub fn Certificate.read(path: str) -> Certificate
     needs { std.sys.Fs, headers.Native } fails { BadFile, headers.NativeFault }
 {
+    let file = open_file(path)?
+    defer std.sys.close_quiet(move file)
     let data: Vec<u8> = Vec.filled(MAX_CERTIFICATE, 0)
-    let len = read_envelope(path, "NodeOperationalCertificate", false, mut data)?
+    let len = read_envelope(path, file, "NodeOperationalCertificate", false, mut data)?
     let parsed = try { parse_certificate(data[..len])? } catch { cbor.Error { .. } => .None }
     let .Some(certificate) = move parsed else {
         fail BadFile { path: path.clone(), what: "not an operational certificate" }
@@ -55,22 +57,37 @@ pub linear struct Keys {
     priv vrf: Vec<u8>
     priv kes: Vec<u8>
     pub vrf_vkey: [u8; 32]
+    /// The open KES key file, whose lock a signer holds as long as its keys.
+    priv kes_file: std.os.Fd
 }
 
 /// Reads the VRF and KES signing keys and checks them: each file is private and of the right type
-/// and length, each key is whole, and the KES key is the one of the certificate.
-pub fn Keys.load(vrf_path: str, kes_path: str, certificate: Certificate) -> Keys
+/// and length, each key is whole, and the KES key is the one of the certificate. With
+/// `exclusive`, it takes an exclusive lock on the KES key file, so that no second signer of this
+/// computer serves the same key: one that holds it refuses the other.
+pub fn Keys.load(vrf_path: str, kes_path: str, certificate: Certificate, exclusive: bool) -> Keys
     needs { std.sys.Fs, Native } fails { BadFile, headers.NativeFault }
 {
-    let keys = Keys { vrf: Vec.filled(VRF_KEY_BYTES, 0), kes: Vec.filled(KES_STATE_BYTES, 0), vrf_vkey: [0; 32] }
+    let keys = Keys {
+        vrf: Vec.filled(VRF_KEY_BYTES, 0), kes: Vec.filled(KES_STATE_BYTES, 0), vrf_vkey: [0; 32],
+        kes_file: open_file(kes_path)?,
+    }
     errdefer Keys.wipe(move keys)
-    read_key(vrf_path, "VrfSigningKey_PraosVRF", mut keys.vrf)?
+    if exclusive {
+        std.sys.Fs.lock(keys.kes_file, .ExclusiveNonBlocking) catch {
+            std.sys.IoError { kind, .. } => fail BadFile { path: kes_path.clone(),
+                what: if kind is .WouldBlock { "another signer holds this KES key" } else { kind.message() } },
+        }
+    }
+    let vrf_file = open_file(vrf_path)?
+    defer std.sys.close_quiet(move vrf_file)
+    read_key(vrf_path, vrf_file, "VrfSigningKey_PraosVRF", mut keys.vrf)?
     match Native.vrf_public_key(keys.vrf, mut keys.vrf_vkey) {
         1 => (),
         0 => fail BadFile { path: vrf_path.clone(), what: "its public key does not fit its secret seed" },
         code => fail headers.NativeFault { call: "marrow_signer_vrf_public_key", code },
     }
-    read_key(kes_path, "KesSigningKey_ed25519_kes_2^6", mut keys.kes[..KES_KEY_BYTES])?
+    read_key(kes_path, keys.kes_file, "KesSigningKey_ed25519_kes_2^6", mut keys.kes[..KES_KEY_BYTES])?
     let hot_vkey: [u8; 32] = [0; 32]
     match Native.kes_public_key(mut keys.kes, mut hot_vkey) {
         1 => (),
@@ -83,19 +100,21 @@ pub fn Keys.load(vrf_path: str, kes_path: str, certificate: Certificate) -> Keys
     move keys
 }
 
-/// Zeroes the keys.
-pub fn Keys.wipe(move k: Keys) needs { Native } {
-    let Keys { vrf, kes, .. } = move k
+/// Zeroes the keys and releases the lock.
+pub fn Keys.wipe(move k: Keys) needs { std.sys.Fs, Native } {
+    let Keys { vrf, kes, kes_file, .. } = move k
     wipe(mut vrf)
     wipe(mut kes)
+    std.sys.close_quiet(move kes_file)
 }
 
-/// Reads the signing key of an envelope, one CBOR byte string of `out.len()` bytes, into `out`.
-priv fn read_key(path: str, kind: str, mut out: [u8]) needs { std.sys.Fs, Native } fails { BadFile } {
+/// Reads the signing key of the envelope in `file`, at `path`, one CBOR byte string of
+/// `out.len()` bytes, into `out`.
+priv fn read_key(path: str, file: std.os.Fd, kind: str, mut out: [u8]) needs { std.sys.Fs, Native } fails { BadFile } {
     // The CBOR head of the byte string takes at most 3 bytes for these lengths.
     let encoded: Vec<u8> = Vec.filled(out.len() + 3, 0)
     defer wipe(mut encoded)
-    let len = read_envelope(path, kind, true, mut encoded)?
+    let len = read_envelope(path, file, kind, true, mut encoded)?
     let whole = try {
         let d = cbor.Decoder.standard(encoded[..len])?
         let found = d.bytes_slice(encoded[..len])?

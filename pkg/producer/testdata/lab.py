@@ -5,7 +5,8 @@ test of pkg/producer.
     python3 pkg/producer/testdata/lab.py OUT
 
 OUT gets the genesis files and the node configuration (config/), Marrow's manifest
-(manifest.json) and the pool's files (testnet/pools-keys/pool1/). Then run
+(manifest.json) and the pool's files (testnet/pools-keys/pool1/), with a second KES key and its
+certificate of the next issue number (kes2.skey, opcert2.cert) for a rotation. Then run
 
     MARROW_PRODUCER_LAB=OUT MARROW_SIGNER=... MARROW_HEADERCHECK=... blood test pkg/producer
 
@@ -39,6 +40,12 @@ def main():
     shelley.write_text(json.dumps(genesis))
     lab.genesis["shelley"] = (shelley, lab.cli("hash", "genesis-file", "--genesis", shelley).strip())
     lab.write_node("relay", [])
+    keys = out / "testnet/pools-keys/pool1"
+    lab.cli("conway", "node", "key-gen-KES", "--verification-key-file", keys / "kes2.vkey",
+            "--signing-key-file", keys / "kes2.skey")
+    lab.cli("conway", "node", "issue-op-cert", "--kes-verification-key-file", keys / "kes2.vkey",
+            "--cold-signing-key-file", keys / "cold.skey", "--operational-certificate-issue-counter-file",
+            keys / "opcert.counter", "--kes-period", "0", "--out-file", keys / "opcert2.cert")
     (out / "manifest.json").write_text(json.dumps(lab.manifest()) + "\n")
 
 

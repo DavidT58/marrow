@@ -1,5 +1,5 @@
-// Starts the signer of a block producer with one socket and no other descriptor of this process,
-// and waits for it.
+// The calls of a block producer to the host: it starts the signer with one socket and no other
+// descriptor of this process, waits for it, and asks whether the clock is synchronised.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/timex.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -100,4 +101,15 @@ int32_t marrow_producer_kill(int32_t pid) {
     if (pid <= 0)
         return EINVAL;
     return kill(pid, SIGKILL) == 0 ? 0 : errno;
+}
+
+// 1 while the kernel says that its clock is synchronised, 0 while it says that it is not, -1 where
+// it does not say (a seccomp filter can refuse the call).
+int32_t marrow_producer_clock_state(void) {
+    struct timex tx;
+    memset(&tx, 0, sizeof tx);
+    int state = adjtimex(&tx);
+    if (state < 0)
+        return -1;
+    return state == TIME_ERROR || (tx.status & STA_UNSYNC) != 0 ? 0 : 1;
 }

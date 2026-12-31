@@ -65,16 +65,17 @@ priv fn lab(tmp: std.test.TempDir) -> Files needs { std.sys.Fs, std.os.Libc } fa
 
 /// Creates the journal and opens the signer.
 priv fn started(files: Files) -> Signer
-    needs { std.sys.Fs, Native, headers.Native } fails { BadFile, forgeguard.Error, headers.NativeFault }
+    needs { std.sys.Fs, std.sys.Stdio, Native, headers.Native }
+    fails { BadFile, forgeguard.Error, headers.NativeFault }
 {
     create_journal(files.identity, "lab", 0)?
-    Signer.open(files, "lab")?
+    Signer.open(files, "lab", .None)?
 }
 
 /// Why opening the signer fails, or "opened".
-priv fn opening(files: Files, instance: str) -> str needs { std.sys.Fs, Native, headers.Native } {
+priv fn opening(files: Files, instance: str) -> str needs { std.sys.Fs, std.sys.Stdio, Native, headers.Native } {
     try {
-        let s = Signer.open(files, instance)?
+        let s = Signer.open(files, instance, .None)?
         s.close()
         "opened"
     } catch {
@@ -268,7 +269,7 @@ test "a slot signs one body, also after a restart" {
             (body, other, first)
         }
         {
-            let t = Signer.open(files, "lab")?
+            let t = Signer.open(files, "lab", .None)?
             defer Signer.close(move t)
             assert ask(mut t, sign(400, 10, .Some(PARENT), body))? == first
             assert refusal(ask(mut t, sign(400, 10, .Some(PARENT), other))?) == (2, 401)
@@ -300,7 +301,7 @@ test "the first block of a chain signs without a previous hash, also after a res
             assert verified(body, first[1..])? == 0
             (body, first)
         }
-        let t = Signer.open(files, "lab")?
+        let t = Signer.open(files, "lab", .None)?
         defer Signer.close(move t)
         assert ask(mut t, sign(300, 0, .None, body))? == first
     }
@@ -477,7 +478,121 @@ test "the signer refuses the genesis of every public profile" {
         for p in manifest.profiles {
             let hash: [u8; 32] = [0; 32]
             let _ = std.enc.hex_decode(p.genesis.shelley.hash, mut hash)?
-            assert public_profile(hash) == .Some(p.name.clone())
+            assert signerframe.public_profile(hash) == .Some(p.name.clone())
         }
+    }
+}
+
+test "the signer refuses public network magics, whatever the genesis hash" {
+    provide { std.sys.Host, Native, headers.Native, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("signer")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let files = lab(tmp)?
+        create_journal(files.identity, "lab", 0)?
+        for magic in [1u64, 2, 4, 141, 3311, 764824073] {
+            std.sys.write_text(files.identity.genesis,
+                "{\"networkMagic\": $magic, \"slotsPerKESPeriod\": 100, \"maxKESEvolutions\": 62}")?
+            assert opening(files, "lab") == "network magic $magic is public: the signer serves private networks only"
+        }
+    }
+}
+
+test "a second signer of the same KES key file refuses to start, and a check takes no lock" {
+    provide { std.sys.Host, Native, headers.Native, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("signer")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let files = lab(tmp)?
+        // Its own journal and instance, as a second node with a copy of the launch has.
+        let other = files.clone()
+        other.identity.journal = tmp.join("other")?
+        create_journal(other.identity, "other", 0)?
+        {
+            let s = started(files)?
+            defer Signer.close(move s)
+            assert opening(other, "other") == "another signer holds this KES key"
+            check_files(files.identity, files.vrf_key, files.kes_key)?
+        }
+        assert opening(other, "other") == "opened"
+    }
+}
+
+test "a missing journal is created only with a floor, and a journal that exists keeps its own" {
+    provide { std.sys.Host, Native, headers.Native, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("signer")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let files = lab(tmp)?
+        assert opening(files, "lab").contains("Missing")
+        {
+            let s = Signer.open(files, "lab", .Some(17))?
+            defer Signer.close(move s)
+            assert s.guard.floor() == 17
+        }
+        let t = Signer.open(files, "lab", .Some(99))?
+        defer Signer.close(move t)
+        assert t.guard.floor() == 17
+    }
+}
+
+/// The bytes that `fd` gives until its peer closes it.
+priv fn drained(fd: std.os.Fd) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let all = std.bytes.Bytes.new()
+    while all.read_from_fd_upto(fd, 4096)? != 0 {}
+    all.into_vec()
+}
+
+/// A connection to `listener` at `path`. A connection that waits for its accept does not block.
+priv fn dial(path: str, move listener: std.os.Fd) -> (std.os.Fd, std.os.Fd)
+    needs { std.sys.Unix, std.os.Libc } fails { std.sys.IoError }
+{
+    match try std.sys.Unix.connect(path) {
+        .Ok(client) => (move listener, move client),
+        .Err(e) => {
+            std.os.close_quiet(move listener)
+            fail e
+        },
+    }
+}
+
+/// The uid of this process, as a peer of its own socket has it.
+priv fn own_uid() -> u32 needs { std.sys.Unix, std.os.Libc } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    defer std.os.close_quiet(move a)
+    defer std.os.close_quiet(move b)
+    std.sys.Unix.peer(a)?.uid()
+}
+
+test "a listening signer serves one client of the named user, and no second one meanwhile" {
+    provide { std.sys.Host, Native, headers.Native, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("signer")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let s = started(lab(tmp)?)?
+        defer Signer.close(move s)
+        let path: str = tmp.join("signer.sock")?
+        let uid = own_uid()?
+
+        // A client of another user is refused and gets nothing.
+        let (listener, stranger) = dial(path, claim(path)?)?
+        defer std.os.close_quiet(move stranger)
+        match move accept_one(move listener, path, uid + 1)? {
+            .Some(fd) => { std.os.close_quiet(move fd); assert false },
+            .None => {},
+        }
+        assert drained(stranger)?.is_empty()
+
+        // The named user is served, and while it is, there is no socket for a second client.
+        let (listener, client) = dial(path, claim(path)?)?
+        defer std.os.close_quiet(move client)
+        let .Some(served) = move accept_one(move listener, path, uid)? else { assert false; return }
+        defer std.os.close_quiet(move served)
+        match try std.sys.Unix.connect(path) {
+            .Ok(fd) => { std.os.close_quiet(move fd); assert false },
+            .Err(e) => assert e.kind is .NotFound,
+        }
+        std.os.send_all(client, b"\x00\x00\x00\x01\x00")?
+        std.os.shutdown_write(client)?
+        assert s.serve(served)?
+        std.os.shutdown_write(served)?
+        let reply = drained(client)?
+        assert reply.len() > 4 && reply[4] == 0x80
     }
 }

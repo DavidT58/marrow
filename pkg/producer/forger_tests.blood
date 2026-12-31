@@ -1,0 +1,203 @@
+/// The forger with a shell script in place of the signer: `check` exits with the status in the
+/// file `check`, and `serve` writes its arguments to the file `args` and, when the file `run`
+/// says so, sleeps; else it ends at once.
+namespace producer
+
+priv const SCRIPT: str = r#"#!/bin/sh
+here=${0%/*}
+case "$1" in
+check) exit "$(cat "$here/check")" ;;
+serve)
+    echo "$@" > "$here/args"
+    [ "$(cat "$here/run")" = sleep ] && exec sleep 30
+    exit 1 ;;
+esac
+exit 2
+"#
+
+/// A certificate with the cold key [[COLD]]: only the forger's pool reads it.
+priv fn certificate_text() -> str {
+    let zero: [u8; 64] = [0; 64]
+    let hot: [u8; 32] = [5; 32]
+    "{\"type\": \"NodeOperationalCertificate\", \"description\": \"\", \"cborHex\": \"82845820${std.enc.hex_str(hot)}00005840${std.enc.hex_str(zero)}5820${std.enc.hex_str(COLD)}\"}\n"
+}
+
+priv fn chain(magic: u32, genesis_hash: [u8; 32]) -> Chain {
+    let node = consensus.NodeRules.of("10.5.3") ?? consensus.NodeRules { max_major: 0, limit_header_version: false }
+    Chain {
+        network_magic: magic, genesis_hash, security_param: 10, active_slots: headers.Ratio { num: 1, den: 1 },
+        slots_per_kes_period: 100, max_kes_evolutions: 62, node, release: "10.5.3",
+    }
+}
+
+/// The files of a child signer in `tmp`: the script, the certificate, the key files and the two
+/// files that steer the script.
+priv fn fake(tmp: std.test.TempDir) -> Config needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let program: str = tmp.join("signer.sh")?
+    std.sys.write_text(program, SCRIPT)?
+    let fd = std.sys.Fs.open(program, .Read)?
+    defer std.sys.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), 0o700)?
+    for name in ["kes", "vrf"] { std.sys.write_text(tmp.join(name)?, "key")? }
+    let certificate: str = tmp.join("cert")?
+    std.sys.write_text(certificate, certificate_text())?
+    std.sys.write_text(tmp.join("check")?, "0")?
+    std.sys.write_text(tmp.join("run")?, "end")?
+    Config {
+        genesis: tmp.join("genesis")?,
+        certificate,
+        signer: .Child {
+            program, kes_key: tmp.join("kes")?, vrf_key: tmp.join("vrf")?, journal: tmp.join("journal")?,
+            instance: "fake",
+        },
+    }
+}
+
+/// One turn of `f` at `now`, on an empty chain.
+priv fn idle_turn(mut f: Forger, now: Now)
+    needs { std.sys.Fs, std.sys.Unix, std.os.Libc, headers.Native, Native } fails { eras.Error }
+{
+    let tip = headerstate.State.restore(.None, nonces.State.initial([7; 32], 0), consensus.Counters.new())
+    let none: Vec<forecast.EpochView> = []
+    let pool = empty_pool(tip)
+    let _ = f.turn({ => now }, timeline(EPOCH)?, tip, { => .None }, none.view_of(), .None, pool)
+}
+
+/// Turns `f` at `now` until `reached` or five seconds of real time pass.
+priv fn until(mut f: Forger, now: Now, reached: Forger -> bool) -> bool
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.os.Libc, headers.Native, Native } fails { eras.Error }
+{
+    let deadline = std.perf.now_ns() + 5_000_000_000
+    while std.perf.now_ns() < deadline {
+        idle_turn(mut f, now)?
+        if reached(f) { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+priv fn waits_until(f: Forger) -> Option<u64> {
+    if f.phase is .Waiting { at } { .Some(at) } else { .None }
+}
+
+test "a producer refuses a public network by its genesis hash and by its magic" {
+    provide { std.sys.Host, headers.Native, std.os.Libc } {
+        provide { Native } {
+            let config = Config { genesis: "g", certificate: "/missing", signer: .Socket { path: "/missing" } }
+            let vector: [u8; 32] = [0; 32]
+            let _ = std.enc.hex_decode("2dc036ec7f13994762414806fd83efe6e04086b8b978d0f8093cfa33e5668eea", mut vector)?
+            let cases = [(42u32, vector, "vector-mainnet"), (764824073, [3; 32], "network magic 764824073"),
+                (2, [3; 32], "network magic 2")]
+            for (magic, hash, name) in cases {
+                let reason = try {
+                    let f = Forger.open(config.clone(), chain(magic, hash))?
+                    f.close()
+                    "opened"
+                } catch {
+                    Refused { reason } => reason.clone(),
+                    headers.NativeFault { call, .. } => call.clone(),
+                }
+                assert reason.contains("private networks only, not on $name")
+            }
+        }
+    }
+}
+
+test "a signer that fails is started again after 1 s, then 2 s, and at most 60 s apart" {
+    provide { std.sys.Host, headers.Native, std.os.Libc } {
+        provide { Native } {
+            let tmp = std.test.TempDir.with_prefix("forger")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let f = Forger.open(fake(tmp)?, chain(42, [3; 32]))?
+            defer Forger.close(move f)
+                let at = 0u64
+            for delay in [1_000u64, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
+                assert until(mut f, Now { unix_ms: 0, mono_ms: at }, { found => waits_until(found) == .Some(at + delay) })?
+                let lines = f.take_lines()
+                assert lines.len() >= 1 && lines[lines.len() - 1].contains("the signer failed")
+                // Nothing starts before the back-off is over.
+                idle_turn(mut f, Now { unix_ms: 0, mono_ms: at + delay - 1 })?
+                assert waits_until(f) == .Some(at + delay) && f.take_lines().is_empty()
+                at += delay
+            }
+        }
+    }
+}
+
+test "a new journal starts after the current slot of a synchronised clock, and only then" {
+    provide { std.sys.Host, headers.Native, std.os.Libc } {
+        provide { Native } {
+            let time = timeline(EPOCH)?
+            assert first_slot(time, 0, true)? == 1 && first_slot(time, 5_500, true)? == 6
+            assert (try first_slot(time, 5_500, false)) is .Err(_)
+
+            let tmp = std.test.TempDir.with_prefix("forger")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let config = fake(tmp)?
+            std.sys.write_text(tmp.join("run")?, "sleep")?
+            let f = Forger.open(config, chain(42, [3; 32]))?
+            defer Forger.close(move f)
+            assert until(mut f, Now { unix_ms: 5_500, mono_ms: 5_500 }, { _ => std.sys.Fs.exists("${tmp.path()}/args") ?? false })?
+            assert std.sys.Fs.read_text(tmp.join("args")?)?.contains("--floor 6 ")
+            let lines = f.take_lines()
+            assert lines.len() == 1 && lines[0].contains("creates one whose first slot is 6")
+        }
+    }
+}
+
+test "a reload with a missing key file stops the producer, and one with the files starts a signer again" {
+    provide { std.sys.Host, headers.Native, std.os.Libc } {
+        provide { Native } {
+            let tmp = std.test.TempDir.with_prefix("forger")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let config = fake(tmp)?
+            std.sys.write_text(tmp.join("run")?, "sleep")?
+            let f = Forger.open(config, chain(42, [3; 32]))?
+            defer Forger.close(move f)
+            let now = Now { unix_ms: 0, mono_ms: 0 }
+            assert until(mut f, now, { found => found.phase is .Greeting { .. } })?
+
+            std.sys.Fs.rename(tmp.join("kes")?, tmp.join("away")?)?
+            f.reload(0)
+            assert !f.enabled()
+            let lines = f.take_lines()
+            assert lines.len() == 2 && lines[1].contains("is missing")
+            // The signer is killed, and no other starts.
+            assert until(mut f, Now { unix_ms: 0, mono_ms: 10_000 }, { found => waits_until(found) == .Some(std.u64.MAX) })?
+            idle_turn(mut f, Now { unix_ms: 0, mono_ms: 3_600_000 })?
+            assert waits_until(f) == .Some(std.u64.MAX) && f.take_lines().is_empty()
+
+            std.sys.Fs.rename(tmp.join("away")?, tmp.join("kes")?)?
+            std.sys.write_text(tmp.join("check")?, "4")?
+            f.reload(1)
+            assert until(mut f, now, { found => found.check.is_none() })?
+            assert f.take_lines() ==
+                ["reload: the signer does not take the files (status 4): the producer goes on as before"]
+            std.sys.write_text(tmp.join("check")?, "0")?
+            f.reload(2)
+            assert until(mut f, now, { found => found.phase is .Greeting { .. } })?
+            assert f.enabled()
+            assert f.take_lines()[0] == "reload: the node takes a signer with the files"
+        }
+    }
+}
+
+test "a producer does not start with files that the signer refuses" {
+    provide { std.sys.Host, headers.Native, std.os.Libc } {
+        provide { Native } {
+            let tmp = std.test.TempDir.with_prefix("forger")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let config = fake(tmp)?
+            std.sys.write_text(tmp.join("check")?, "4")?
+            let reason = try {
+                let f = Forger.open(move config, chain(42, [3; 32]))?
+                f.close()
+                "opened"
+            } catch {
+                Refused { reason } => reason.clone(),
+                headers.NativeFault { call, .. } => call.clone(),
+            }
+            assert reason == "the signer does not take its files (status 4)"
+        }
+    }
+}

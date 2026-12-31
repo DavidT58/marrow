@@ -29,7 +29,8 @@ body-during-commit: B's body arrives while the relay commits A.
 
 In the commit scenarios the durable sync of the commit of `marrow run` waits while
 holdsync.c (LD_PRELOAD, that process only) is armed; the stock relay gets the same releases
-without a hold.
+without a hold. The relay can publish the held block before that sync ends, as the stock node
+does; a switch from the held block to another one waits for the sync.
 
 stdout: one JSON report. Exit status: 0 all checks pass, 1 a check fails, 125 the harness
 fails.
@@ -264,17 +265,16 @@ class Trial:
         self.checks["the relay and the reader end on B"] = final == {"relay": "B", "reader": "B"}
         self.checks["the relay never went back to A"] = bool(took) and all(
             t < took[0] for t in self.relay.adopted.get(a, []))
-        # From when the relay had all it needs for B: its header, its body, and a free writer.
+        # From when the relay had all it needs for B: its header, its body and, for a switch from a
+        # block whose commit is held, the end of that commit. Marrow publishes a validated block
+        # before its commit ends, but a rollback waits for the commit.
         sent = self.gates["B"].sent
+        switch = self.commit is not None and self.commit["of"] == "A"
         ready = max(sent.get(("header", b), math.inf), sent.get(("block", b), math.inf),
-                    self.commit_end or 0)
+                    (self.commit_end or 0) if switch else 0)
         decision = took[0] - ready if took else None
         self.checks[f"the relay took B within {DECIDE:g} s"] = (decision is not None
                                                              and 0 <= decision < DECIDE)
-        if self.commit:
-            published = self.relay.adopted.get(self.hash[self.commit["of"]], [])
-            self.checks["the relay published the held commit only after it"] = bool(
-                published and self.commit_end and published[0] >= self.commit_end)
         events = [(self.held_at, "commit held"), (self.commit_end, "commit released")]
         for x, h in self.hash.items():
             gate = self.gates[x]

@@ -25,9 +25,11 @@ the due time if no connection was free). Then a search of the highest offered ra
 limits (the ladder, then bisection). The servers must stay at the point; run checks their tip
 before the load and after each part.
 For a speed verdict, use Vector mainnet data and give both server PIDs. The servers need
-the same CPUs, separate from the client, with at most 10% competing work. A busy response
-can bound a rate. An incorrect response or a restart invalidates the comparison, even in
-a step above the sustained rate.
+the same CPUs, separate from the client, with at most 10% competing work. A step with more is
+void: run measures it again, up to four times, whatever its result was. The report keeps each
+void try, and a wrong answer in it still counts. A busy response can bound a rate. An
+incorrect response or a restart invalidates the comparison, even in a step above the
+sustained rate.
 
 The grade follows ROADMAP "Data APIs", for common and for large reads: median p95 at most 80%
 of Dingo's, sustained correct responses per second at least 120%, no p99 regression. A wrong,
@@ -75,6 +77,7 @@ MIN_SAMPLES = 100  # below this a p99 is a single request
 RESOLUTION = 1.025  # default largest gap between the highest passing and the lowest failing rate
 BUSY_CLIENT = 0.8  # of one CPU for one load process, or of all of the driver's CPUs
 FOREIGN_WORK = 0.10  # fraction of a server's assigned CPUs used by other processes
+VOID_MOST = 4  # tries of one step that may be lost to such work
 EXIT = {"pass": 0, "fail": 1, "unproven": 2}
 FAILURES = (OSError, ValueError, ogmios.ClientError)  # ValueError: a malformed answer
 NOTHING = object()  # no JSON value
@@ -776,7 +779,7 @@ def run_benchmark(manifest, manifest_sha256, urls, pids, probe=False, log=lambda
                     for target in TARGETS},
         "host": {"platform": platform.platform(), "cpus": sorted(os.sched_getaffinity(0))},
         "point_mismatches": [], "preflight": {}, "excluded": {}, "latency_runs": [],
-        "ladders": [],
+        "ladders": [], "void": [],
     }
 
     def session(target, factor=1, acquire=True):
@@ -798,16 +801,23 @@ def run_benchmark(manifest, manifest_sha256, urls, pids, probe=False, log=lambda
                 {"when": when, "target": target, "moved": moved, "reason": reason})
         return found is None
 
-    def offer(target, spec, rate, warmup=0):
+    def offer(part, target, spec, rate, warmup=0):
         replayed = spec["replayed"]
         order = [replayed[n % len(replayed)]
                  for n in range(warmup + max(1, round(rate * spec["duration_s"])))]
-        return drive(lambda: session(target), load["concurrency"], order, wire, rate,
-                     load["timeout_ms"] / 1000, judge_for(target), warmup, pids[target],
-                     report["targets"][target]["cpus"])
+        for left in range(VOID_MOST, -1, -1):
+            run = drive(lambda: session(target), load["concurrency"], order, wire, rate,
+                        load["timeout_ms"] / 1000, judge_for(target), warmup, pids[target],
+                        report["targets"][target]["cpus"])
+            foreign = run["foreign_cpu_fraction"]
+            if not left or foreign is None or foreign <= FOREIGN_WORK:
+                return run
+            report["void"].append({**part, "target": target, **{key: run[key] for key in (
+                "rate", "count", "outcomes", "statuses", "process_lost", "foreign_cpu_fraction")}})
+            time.sleep(load["settle_s"])
 
-    def rate_step(target, spec, rate):
-        run = offer(target, spec, rate)
+    def rate_step(part, target, spec, rate):
+        run = offer(part, target, spec, rate)
         run["verdict"] = step_verdict(run, spec["limits"], load)
         for percent in (95, 99):
             value = percentile(run["latency_us"], percent)
@@ -826,7 +836,7 @@ def run_benchmark(manifest, manifest_sha256, urls, pids, probe=False, log=lambda
                 for target in order:
                     log(f"round {turn} {name}: latency of {target}")
                     report["latency_runs"].append({**part, "target": target, **offer(
-                        target, spec, spec["rate"], spec["warmup"])})
+                        part, target, spec, spec["rate"], spec["warmup"])})
                     if not stationary(f"after round {turn} {name} latency", target):
                         return
                     time.sleep(load["settle_s"])
@@ -836,7 +846,7 @@ def run_benchmark(manifest, manifest_sha256, urls, pids, probe=False, log=lambda
                     log(f"round {turn} {name}: sustained rate of {target}")
                     report["ladders"].append({**part, "target": target, **search(
                         spec["ladder"], spec["resolution"],
-                        lambda rate: rate_step(target, spec, rate))})
+                        lambda rate: rate_step(part, target, spec, rate))})
                     if not stationary(f"after round {turn} {name} rates", target):
                         return
 
@@ -883,6 +893,7 @@ def grade_workload(report, name, spec, comparable):
     failed, unproven = [], []
     runs = [run for run in report["latency_runs"] if run["workload"] == name]
     ladders = [entry for entry in report["ladders"] if entry["workload"] == name]
+    void = [entry for entry in report.get("void", []) if entry["workload"] == name]
     windows = [*runs, *(step for entry in ladders for step in entry["steps"])]
     worst = max((run["foreign_cpu_fraction"] for run in windows
                  if run.get("foreign_cpu_fraction") is not None), default=None)
@@ -895,7 +906,7 @@ def grade_workload(report, name, spec, comparable):
     # The failing step is evidence too: a server that returns bad data
     # above some rate has not established a latency-limited capacity.
     incorrect = False
-    for group in (runs, ladders):
+    for group in (runs, ladders, void):
         for entry in group:
             target = entry["target"]
             where = f"round {entry['round']} {target}"
@@ -940,7 +951,7 @@ def grade_workload(report, name, spec, comparable):
                 f"{where}: {errors} of {run['count']} requests had no correct answer")
         reference_failed |= not marrow and lost
     result = {"mix": len(spec["mix"]), "replayed": sum(item in replayed for item in spec["mix"])}
-    result["max_foreign_cpu_fraction"] = worst
+    result.update(max_foreign_cpu_fraction=worst, void_tries=len(void))
     percentiles = {
         percent: {target: [percentile(run["latency_us"], percent)
                            for run in runs if run["target"] == target] for target in TARGETS}
@@ -1110,6 +1121,8 @@ def render(report):
                          f"{shown(entry[key]['dingo']):>28} {value:>8}")
         if entry["slower"]:
             lines.append(f"  marrow p95 slower for: {', '.join(entry['slower'])}")
+        if entry["void_tries"]:
+            lines.append(f"  {entry['void_tries']} tries measured again: other work on the server CPUs")
     lines += ["", f"verdict: {result['verdict']}"]
     lines += [f"  - {reason}" for reason in result["reasons"]]
     return "\n".join(lines)

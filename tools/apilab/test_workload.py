@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import workload
 
@@ -217,6 +218,18 @@ class Scores(unittest.TestCase):
         self.assertVerdict(measured, "unproven", "21.0% of the server CPUs")
         measured["preflight"]["b"]["marrow"]["outcome"] = "wrong"
         self.assertVerdict(measured, "fail", "marrow answers b wrongly")
+
+    def test_a_wrong_answer_in_a_void_try_still_fails(self):
+        measured = report()
+        void = {"workload": "common", "round": 0, "target": "marrow", "rate": 100, "count": 100,
+                "outcomes": {"ok": 100}, "statuses": {"200": 100}, "process_lost": False,
+                "foreign_cpu_fraction": 0.4}
+        measured["void"] = [void]
+        self.assertVerdict(measured, "pass")
+        void["outcomes"] = {"ok": 99, "wrong": 1}
+        self.assertVerdict(measured, "fail", "1 incorrect replies")
+        void.update(outcomes={"ok": 100}, process_lost=True)
+        self.assertVerdict(measured, "fail", "exited or restarted")
 
     def test_unfair_timings_cannot_establish_a_speed_failure_either(self):
         for fault in ("shared", "unequal", "unknown", "missing", "contention", "testnet"):
@@ -628,6 +641,35 @@ class CommandLine(unittest.TestCase):
         self.assertGreater(run["outcomes"]["wrong"], 0)
         self.assertGreater(run["outcomes"]["ok"], 0)
         self.assertEqual(sum(value < 0 for value in run["latency_us"]), run["outcomes"]["wrong"])
+
+    def test_only_other_work_on_the_server_cpus_repeats_a_step(self):
+        _, marrow = self.blockfrost(blockfrost_routes())
+        _, dingo = self.blockfrost(blockfrost_routes())
+        manifest = json.loads(self.freeze(draft(), marrow).read_bytes())
+        steps = 6  # per server: both latency runs and the one rate of the common ladder
+        for shares, void, reason in (
+                ([0.1], 0, ""), ([0.5, 0.0], 1, ""),
+                ([0.5], steps * workload.VOID_MOST, "other work used up to 50.0%")):
+            with self.subTest(shares=shares):
+                real, sent = workload.drive, []
+
+                def drive(*args):
+                    run = real(*args)
+                    run["foreign_cpu_fraction"] = shares[min(len(sent), len(shares) - 1)]
+                    run["latency_us"] = [9_000_000] * run["count"]  # slow is no reason
+                    sent.append(run["rate"])
+                    return run
+
+                with mock.patch.object(workload, "drive", drive):
+                    measured = workload.run_benchmark(
+                        manifest, "0" * 64, {"marrow": marrow, "dingo": dingo},
+                        {"marrow": [], "dingo": []})
+                self.assertEqual((len(sent), len(measured["void"])), (steps + void, void))
+                kept = [*measured["latency_runs"],
+                        *(step for entry in measured["ladders"] for step in entry["steps"])]
+                self.assertEqual({run["foreign_cpu_fraction"] for run in kept}, {shares[-1]})
+                self.assertEqual("other work" in str(measured["grade"]["reasons"]), bool(reason))
+                self.assertIn(reason, str(measured["grade"]["reasons"]))
 
     def test_no_load_when_a_server_is_at_another_point(self):
         _, marrow = self.blockfrost(blockfrost_routes())

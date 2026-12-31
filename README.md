@@ -104,6 +104,8 @@ curl -sS http://127.0.0.1:3030/api/v0/blocks/latest
 
 Use `ws://127.0.0.1:1337/` for Ogmios chain sync, acquired ledger states and mempool snapshots. An HTTP request has no previous session. Use HTTP/1.1 or WebSocket for a large UTxO result. A closed stream without a complete JSON reply is not a result.
 
+`/health` on the Ogmios port counts sessions and messages as Ogmios 7.0.0 does. Marrow computes the sync value at each request. When the chain stalls, the value falls and the status changes from 200 to 202. Ogmios 7.0.0 keeps the value of the last tip.
+
 Blockfrost builds its history under `blockfrost/` in the Marrow database. It follows the blocks that the relay commits. A new index format starts a separate history and keeps the old one. Allow space for both. The first build can take longer than sync. A history request returns HTTP 503 while the index is behind or on a different branch. The relay can still serve peers. Check the log if the index stops.
 
 Format 5 includes Byron boundary blocks in epoch counts, times and block lists. A boundary block has a hash but no slot or block number in Blockfrost. Before Alonzo, epoch parameters have `cost_models: null` and no `cost_models_raw` field.

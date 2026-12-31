@@ -152,7 +152,10 @@ def expected_ledger(launch):
     # The ledger orders a PlutusV1 map by parameter, which for these names is their byte order.
     models = {name: values if isinstance(values, list) else [values[key] for key in sorted(values)]
               for name, values in alonzo["costModels"].items()}
-    units = lambda value: [value["exUnitsMem"], value["exUnitsSteps"]]
+    def units(value):
+        return [value.get("memory", value.get("exUnitsMem")), value.get("steps", value.get("exUnitsSteps"))]
+
+    prices = alonzo["executionPrices"]
     pool, drep = conway["poolVotingThresholds"], conway["dRepVotingThresholds"]
     constitution, committee = conway["constitution"], conway["committee"]
     members = sorted((0 if key.startswith("scriptHash-") else 1, key.split("-", 1)[1], expires)
@@ -171,7 +174,8 @@ def expected_ledger(launch):
         "delegates": [[key, value["delegate"], value["vrf"]] for key, value in sorted(shelley["genDelegs"].items())],
         "alonzo": {
             "coins_per_utxo_word": alonzo["lovelacePerUTxOWord"],
-            "prices": [ratio(alonzo["executionPrices"]["prMem"]), ratio(alonzo["executionPrices"]["prSteps"])],
+            "prices": [ratio(prices.get("priceMemory", prices.get("prMem"))),
+                       ratio(prices.get("priceSteps", prices.get("prSteps")))],
             "max_tx_units": units(alonzo["maxTxExUnits"]),
             "max_block_units": units(alonzo["maxBlockExUnits"]),
             "max_value_size": alonzo["maxValueSize"],
@@ -513,6 +517,28 @@ def paths(harness, launches):
             harness.accepts(label, config, moved, name)
 
 
+def alternate_price_fields(harness, launches, manifest):
+    """Load each profile with the price and limit fields of recent cardano-cli releases."""
+    for name, original in launches.items():
+        launch = original.copy()
+        alonzo = json.loads(launch.genesis("alonzo"))
+        prices = alonzo["executionPrices"]
+        prices["priceMemory"] = prices.pop("prMem")
+        prices["priceSteps"] = prices.pop("prSteps")
+        for key in ("maxTxExUnits", "maxBlockExUnits"):
+            units = alonzo[key]
+            units["memory"] = units.pop("exUnitsMem")
+            units["steps"] = units.pop("exUnitsSteps")
+        launch.set_genesis("alonzo", json.dumps(alonzo).encode())
+        launch.redeclare()
+        pinned = json.loads(json.dumps(manifest))
+        launch.entry = pins.profile(pinned, name)
+        launch.entry["genesis"]["alonzo"]["hash"] = pins.reference_hash("alonzo", launch.genesis("alonzo"))
+        path = harness.fresh() / "manifest.json"
+        path.write_text(json.dumps(pinned))
+        harness.accepts(f"{name} CLI prices and limits", harness.write(launch, harness.fresh()), launch, name, path)
+
+
 def conflicts(harness, launches, manifest):
     """A manifest that pins disagreeing Byron and Shelley files still refuses them."""
     vector = launches["vector-mainnet"]
@@ -561,6 +587,7 @@ def main(argv):
         overrides(harness, launches)
         duplicates_and_bounds(harness, launches)
         formats(harness, launches)
+        alternate_price_fields(harness, launches, manifest)
         consensus_settings(harness, launches)
         paths(harness, launches)
         conflicts(harness, launches, manifest)

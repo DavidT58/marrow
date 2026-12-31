@@ -43,6 +43,12 @@ rocksdb_writeoptions_t *rocksdb_writeoptions_create(void);
 void rocksdb_writeoptions_set_sync(rocksdb_writeoptions_t *options, unsigned char value);
 void rocksdb_writeoptions_destroy(rocksdb_writeoptions_t *options);
 void rocksdb_write(rocksdb_t *db, const rocksdb_writeoptions_t *options, rocksdb_writebatch_t *batch, char **error);
+rocksdb_readoptions_t *rocksdb_readoptions_create(void);
+void rocksdb_readoptions_set_verify_checksums(rocksdb_readoptions_t *options, unsigned char value);
+void rocksdb_readoptions_destroy(rocksdb_readoptions_t *options);
+rocksdb_pinnableslice_t *rocksdb_get_pinned(rocksdb_t *db, const rocksdb_readoptions_t *options, const char *key,
+                                            size_t klen, char **error);
+void rocksdb_pinnableslice_destroy(rocksdb_pinnableslice_t *slice);
 
 // A process-unique number for each open store, so that a snapshot of one store is never
 // read through another.
@@ -222,20 +228,73 @@ uint64_t marrow_store_errno_text(int32_t code, uint8_t *out, size_t cap) {
     return len;
 }
 
-// The thread of one store that makes its commits and checkpoint records durable, so that the loop
-// does not wait for the disk: it syncs the files of a job and then writes its batch, synced. One
-// job at a time. While one runs, the loop writes nothing to the database; it may read.
+// The thread of one store that does the disk work of its commits and checkpoint records, so that the
+// loop does not wait for it. One job at a time. A read job gets the old values that a commit needs
+// for its undo records. A write job appends to the segment files, syncs them and then writes its
+// batch. While a job runs, the loop writes nothing to the database; it may read.
+
+// What the loop hands to a job, and what a read job gives back. A buffer stays for the next job; a
+// larger one than BUFFER_KEEP is freed when the next one begins.
+#define BUFFER_KEEP ((size_t)32 << 20)
+struct buffer {
+    uint8_t *data;
+    size_t len, cap;
+};
+
+// Appends n bytes; 0 without memory.
+static int buffer_put(struct buffer *b, const void *data, size_t n) {
+    if (n > b->cap - b->len) {
+        size_t cap = b->cap != 0 ? b->cap : 4096;
+        while (cap - b->len < n) cap *= 2;
+        uint8_t *grown = realloc(b->data, cap);
+        if (grown == NULL) return 0;
+        b->data = grown, b->cap = cap;
+    }
+    if (n != 0) memcpy(b->data + b->len, data, n);
+    b->len += n;
+    return 1;
+}
+
+static void buffer_reset(struct buffer *b) {
+    b->len = 0;
+    if (b->cap <= BUFFER_KEEP) return;
+    free(b->data);
+    b->data = NULL, b->cap = 0;
+}
+
+// One append to a segment file, followed in the buffer by its `len` bytes.
+struct append {
+    uint64_t offset, len;
+    uint32_t segment;
+    uint8_t kind, create;
+};
+
+// The value of one key that a read job got: `len` bytes of `out` from `at`.
+struct value {
+    size_t at, len;
+    uint8_t found;
+};
+
+enum job { IDLE, WRITE, READ };
+
 struct marrow_store_worker {
     pthread_t thread;
     pthread_mutex_t lock;
     pthread_cond_t turn;
     rocksdb_t *db;
-    rocksdb_writeoptions_t *write;
-    // The job; its batch is NULL while there is none. A descriptor of -1 names nothing.
+    rocksdb_writeoptions_t *write, *unsynced;
+    rocksdb_readoptions_t *read;
+    // The appends of a write job, or the keys of a read job; the loop fills it while idle.
+    struct buffer in;
+    // The values of a read job, in the order of its keys: `values` holds a struct value for each.
+    struct buffer out, values;
+    enum job job;
+    // A write job: its batch, the database folder (-1 for a record without appends), synced or not.
     rocksdb_writebatch_t *batch;
-    int32_t blocks, undo, dir;
+    int32_t dir;
+    uint8_t sync;
     int quit;
-    // The result of the last job: a negated errno of a sync, or the message of a failed write.
+    // The result of the last job: a negated errno, or the message of RocksDB.
     int64_t failed;
     char *error;
     // When the job came, and how long the last one took from then to its end, in nanoseconds.
@@ -248,37 +307,96 @@ static uint64_t monotonic_ns(void) {
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
 
+static int64_t job_read(struct marrow_store_worker *w, char **error) {
+    for (size_t at = 0; at < w->in.len;) {
+        uint32_t len;
+        memcpy(&len, w->in.data + at, sizeof len);
+        at += sizeof len;
+        rocksdb_pinnableslice_t *slice = rocksdb_get_pinned(w->db, w->read, (const char *)w->in.data + at, len, error);
+        at += len;
+        if (*error != NULL) return 0;
+        struct value v = {w->out.len, 0, slice != NULL};
+        int kept = 1;
+        if (slice != NULL) {
+            const char *data = rocksdb_pinnableslice_value(slice, &v.len);
+            kept = buffer_put(&w->out, data, v.len);
+            rocksdb_pinnableslice_destroy(slice);
+        }
+        if (!kept || !buffer_put(&w->values, &v, sizeof v)) return -ENOMEM;
+    }
+    return 0;
+}
+
+static int64_t sync_close(int *fd) {
+    if (*fd < 0) return 0;
+    int64_t failed = fdatasync(*fd) ? -errno : 0;
+    (void)close(*fd);
+    *fd = -1;
+    return failed;
+}
+
+static int64_t job_write(struct marrow_store_worker *w, char **error) {
+    // The open file of each kind of segment.
+    int fd[2] = {-1, -1};
+    uint32_t segment[2] = {0, 0};
+    int created = 0;
+    int64_t failed = 0;
+    for (size_t at = 0; failed == 0 && at < w->in.len;) {
+        struct append a;
+        memcpy(&a, w->in.data + at, sizeof a);
+        at += sizeof a;
+        if (fd[a.kind] >= 0 && segment[a.kind] != a.segment) failed = sync_close(&fd[a.kind]);
+        if (failed == 0 && fd[a.kind] < 0) {
+            int64_t opened = marrow_store_file_open(w->dir, a.kind, a.segment, a.create ? 2 : 1);
+            if (opened < 0) failed = opened;
+            else fd[a.kind] = (int)opened, segment[a.kind] = a.segment;
+            created |= a.create;
+        }
+        if (failed == 0) failed = marrow_store_file_write(fd[a.kind], a.offset, w->in.data + at, a.len);
+        at += a.len;
+    }
+    for (int i = 0; i < 2; i++) {
+        int64_t synced = sync_close(&fd[i]);
+        if (failed == 0) failed = synced;
+    }
+    if (failed == 0 && created && fsync(w->dir)) failed = -errno;
+    // A record must not reach the disk before the bytes that it names.
+    if (failed == 0) rocksdb_write(w->db, w->sync ? w->write : w->unsynced, w->batch, error);
+    return failed;
+}
+
 static void *worker_run(void *arg) {
     struct marrow_store_worker *w = arg;
     (void)pthread_mutex_lock(&w->lock);
     for (;;) {
-        while (w->batch == NULL && !w->quit) (void)pthread_cond_wait(&w->turn, &w->lock);
-        if (w->batch == NULL) break;
-        rocksdb_writebatch_t *batch = w->batch;
-        int32_t files[2] = {w->blocks, w->undo};
-        int32_t dir = w->dir;
-        uint64_t given = w->given;
+        while (w->job == IDLE && !w->quit) (void)pthread_cond_wait(&w->turn, &w->lock);
+        if (w->job == IDLE) break;
+        enum job job = w->job;
         (void)pthread_mutex_unlock(&w->lock);
-        int64_t failed = 0;
-        for (int i = 0; i < 2; i++) {
-            if (files[i] < 0) continue;
-            if (failed == 0 && fdatasync(files[i])) failed = -errno;
-            (void)close(files[i]);
-        }
-        if (failed == 0 && dir >= 0 && fsync(dir)) failed = -errno;
         char *error = NULL;
-        // A record must not reach the disk before the bytes that it names.
-        if (failed == 0) rocksdb_write(w->db, w->write, batch, &error);
-        uint64_t ns = monotonic_ns() - given;
+        int64_t failed = job == READ ? job_read(w, &error) : job_write(w, &error);
+        uint64_t ns = monotonic_ns() - w->given;
         (void)pthread_mutex_lock(&w->lock);
         w->ns = ns;
         w->failed = failed;
         w->error = error;
-        w->batch = NULL;
+        w->job = IDLE;
         (void)pthread_cond_broadcast(&w->turn);
     }
     (void)pthread_mutex_unlock(&w->lock);
     return NULL;
+}
+
+static void worker_free(struct marrow_store_worker *w) {
+    rocksdb_writeoptions_destroy(w->write);
+    rocksdb_writeoptions_destroy(w->unsynced);
+    rocksdb_readoptions_destroy(w->read);
+    free(w->in.data);
+    free(w->out.data);
+    free(w->values.data);
+    (void)pthread_cond_destroy(&w->turn);
+    (void)pthread_mutex_destroy(&w->lock);
+    free(w);
 }
 
 // NULL when the thread does not start.
@@ -288,41 +406,70 @@ struct marrow_store_worker *marrow_store_worker_start(rocksdb_t *db) {
     w->db = db;
     w->write = rocksdb_writeoptions_create();
     rocksdb_writeoptions_set_sync(w->write, 1);
+    w->unsynced = rocksdb_writeoptions_create();
+    w->read = rocksdb_readoptions_create();
+    rocksdb_readoptions_set_verify_checksums(w->read, 1);
     (void)pthread_mutex_init(&w->lock, NULL);
     (void)pthread_cond_init(&w->turn, NULL);
     if (pthread_create(&w->thread, NULL, worker_run, w) != 0) {
-        rocksdb_writeoptions_destroy(w->write);
-        free(w);
+        worker_free(w);
         return NULL;
     }
     return w;
 }
 
-// Gives the idle worker a job. It closes the two files; dir, when not -1, is synced and stays open.
-void marrow_store_worker_give(struct marrow_store_worker *w, rocksdb_writebatch_t *batch, int32_t blocks,
-                              int32_t undo, int32_t dir) {
+// Begins the next job, while the worker is idle. The values of the last read job stay.
+void marrow_store_worker_begin(struct marrow_store_worker *w) { buffer_reset(&w->in); }
+
+// Adds an append of a write job: it copies `len` bytes of `data` to `offset` of a segment file,
+// which `create` makes anew. 0 without memory.
+uint8_t marrow_store_worker_append(struct marrow_store_worker *w, uint8_t kind, uint32_t segment, uint64_t offset,
+                                   uint8_t create, const uint8_t *data, size_t len) {
+    struct append a = {offset, len, segment, kind, create};
+    return buffer_put(&w->in, &a, sizeof a) && buffer_put(&w->in, data, len);
+}
+
+// Adds a key of a read job. 0 without memory.
+uint8_t marrow_store_worker_key(struct marrow_store_worker *w, const uint8_t *key, size_t len) {
+    uint32_t n = (uint32_t)len;
+    return buffer_put(&w->in, &n, sizeof n) && buffer_put(&w->in, key, len);
+}
+
+static void give(struct marrow_store_worker *w, enum job job) {
     (void)pthread_mutex_lock(&w->lock);
-    w->batch = batch;
-    w->blocks = blocks;
-    w->undo = undo;
-    w->dir = dir;
+    w->job = job;
     w->given = monotonic_ns();
     (void)pthread_cond_signal(&w->turn);
     (void)pthread_mutex_unlock(&w->lock);
 }
 
+// Gives the idle worker the appends and `batch`, which it writes `sync`ed or not after them.
+void marrow_store_worker_give(struct marrow_store_worker *w, rocksdb_writebatch_t *batch, int32_t dir, uint8_t sync) {
+    w->batch = batch;
+    w->dir = dir;
+    w->sync = sync;
+    give(w, WRITE);
+}
+
+// Gives the idle worker the reads of the keys.
+void marrow_store_worker_fetch(struct marrow_store_worker *w) {
+    buffer_reset(&w->out);
+    buffer_reset(&w->values);
+    give(w, READ);
+}
+
 uint8_t marrow_store_worker_busy(struct marrow_store_worker *w) {
     (void)pthread_mutex_lock(&w->lock);
-    uint8_t busy = w->batch != NULL;
+    uint8_t busy = w->job != IDLE;
     (void)pthread_mutex_unlock(&w->lock);
     return busy;
 }
 
-// Waits for the job to end. Returns 0 or a negated errno of a sync; *error takes the message of a
-// failed write, to free with marrow_store_error_take.
+// Waits for the job to end. Returns 0 or a negated errno; *error takes the message of RocksDB, to
+// free with marrow_store_error_take.
 int64_t marrow_store_worker_wait(struct marrow_store_worker *w, char **error) {
     (void)pthread_mutex_lock(&w->lock);
-    while (w->batch != NULL) (void)pthread_cond_wait(&w->turn, &w->lock);
+    while (w->job != IDLE) (void)pthread_cond_wait(&w->turn, &w->lock);
     int64_t failed = w->failed;
     *error = w->error;
     w->failed = 0;
@@ -334,6 +481,21 @@ int64_t marrow_store_worker_wait(struct marrow_store_worker *w, char **error) {
 // After marrow_store_worker_wait: the time of the job that it took, from the give to its end.
 uint64_t marrow_store_worker_ns(struct marrow_store_worker *w) { return w->ns; }
 
+// After a read job: the length of the value of key `index`, or -1 when the database has none.
+int64_t marrow_store_worker_value(const struct marrow_store_worker *w, uint64_t index) {
+    struct value v;
+    memcpy(&v, w->values.data + index * sizeof v, sizeof v);
+    return v.found ? (int64_t)v.len : -1;
+}
+
+// Copies that value; len must be its length.
+void marrow_store_worker_copy(const struct marrow_store_worker *w, uint64_t index, uint8_t *out, size_t len) {
+    struct value v;
+    memcpy(&v, w->values.data + index * sizeof v, sizeof v);
+    if (len > v.len) len = v.len;
+    if (len != 0) memcpy(out, w->out.data + v.at, len);
+}
+
 // Ends the thread of an idle worker.
 void marrow_store_worker_stop(struct marrow_store_worker *w) {
     (void)pthread_mutex_lock(&w->lock);
@@ -341,10 +503,7 @@ void marrow_store_worker_stop(struct marrow_store_worker *w) {
     (void)pthread_cond_signal(&w->turn);
     (void)pthread_mutex_unlock(&w->lock);
     (void)pthread_join(w->thread, NULL);
-    (void)pthread_cond_destroy(&w->turn);
-    (void)pthread_mutex_destroy(&w->lock);
-    rocksdb_writeoptions_destroy(w->write);
-    free(w);
+    worker_free(w);
 }
 
 // The thread of one store that writes the files of its restart checkpoints, so that neither the

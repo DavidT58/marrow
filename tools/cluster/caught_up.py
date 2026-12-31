@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The one "caught up" state of a relay (Genesis State Machine) with bootstrap peers: the first
-sync, a restart, a stall of block production and SIGHUP, each against cardano-node 10.1.4.
+sync, a restart, a stall of block production and SIGHUP, each against cardano-node 10.1.4 (--node).
 
-    caught_up.py --marrow PATH [--groups g,p,c] [--modes stock,run,serve] [--stall S] [--keep DIR]
+    caught_up.py --marrow PATH [--node R] [--groups g,p,c] [--modes stock,run,serve] [--stall S] [--keep DIR]
 
 In private user, network, mount and pid namespaces (loopback only, a tmpfs), a new synthetic
 Conway chain: two stock producers with one pool each and a stock upstream relay behind them,
@@ -52,7 +52,7 @@ import peers  # noqa: E402
 import reference  # noqa: E402
 
 MOUNT_MARK = "MARROW_CAUGHT_UP_RUN"  # inside the namespaces: the folder for the run's tmpfs
-RELEASE = "10.1.4"  # Prime mainnet, the Praos network with bootstrap peers
+RELEASE = "10.1.4"  # --node; the default is Prime mainnet, the Praos network with bootstrap peers
 MAGIC = 4242
 K, F = 100, 0.1
 EPOCH = round(10 * K / F)
@@ -712,6 +712,8 @@ def parse_args(argv):
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--marrow", type=Path, required=True, help="marrow binary or release prefix")
+    parser.add_argument("--node", choices=("10.1.4", "10.5.3"), default=RELEASE,
+                        help="release of the stock nodes and of Marrow's profile")
     parser.add_argument("--groups", type=chosen("gpc"), default=["g", "p", "c"])
     parser.add_argument("--modes", type=chosen(("stock", "run", "serve")), default=["stock", "run", "serve"])
     parser.add_argument("--stall", type=float, default=1560, help="seconds without a block (0: skip (b))")
@@ -728,6 +730,8 @@ def parse_args(argv):
 def main(argv):
     args = parse_args(argv)
     args.marrow = args.marrow.resolve()
+    global RELEASE
+    RELEASE = args.node  # before the branch below: the run inside the namespaces needs it
     if MOUNT_MARK in os.environ:
         return inside(args, Path(os.environ.pop(MOUNT_MARK)))
     inputs()  # fetches the pinned programs once, while there is still a network

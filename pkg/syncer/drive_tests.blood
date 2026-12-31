@@ -1,0 +1,150 @@
+namespace syncer
+
+// The peer metrics count a header only when it passed every check, as the reference does
+// (`ChainSync/Client.hs` reports after `checkValid`). The first Byron blocks of Vector mainnet
+// (`pkg/chainstore/testdata`) on the genesis ledger of the profile (`make fetch`).
+
+priv const EPOCH_SLOTS: u64 = 21_600
+priv const START_MS: u64 = 1_756_485_600_000
+
+priv fn prefix() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("pkg/chainstore/testdata/vector-mainnet-prefix.blocks")?
+    let d = cbor.Decoder.standard(data)?
+    let chain: Vec<Vec<u8>> = []
+    while d.at() < data.len() {
+        let start = d.at()
+        d.skip(data)?
+        chain.push(data[start..d.at()].to_vec())
+    }
+    chain
+}
+
+priv fn vector() -> ledger.State
+    needs { std.sys.Fs, std.sys.Env, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, headers.NativeFault } {
+    let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let launch = genesis.load(manifest, "$cache/profiles/vector-mainnet/configuration.yaml", .Some("vector-mainnet"))?
+    ledger.start(launch, manifest.profiles[launch.profile], [7; 16])?
+}
+
+priv fn recover(db: store.Store, mut state: ledger.State) -> chainstore.History
+    needs { store.Native, headers.Native, plutus.Native, std.tasks.Tasks } fails { chainstore.Error } {
+    let r = chainstore.Recovery.new(state, 2160)?
+    while !r.advance(db, mut state)? {}
+    r.finish(db, state, { _ => true })?
+}
+
+/// `block` with a signature that does not verify: the link to its parent stays.
+priv fn forged(block: [u8]) -> Vec<u8> fails { cbor.Error } {
+    let info = blocks.inspect(block, EPOCH_SLOTS)?
+    let out = block.to_vec()
+    out[info.end - 1] = out[info.end - 1] ^ 1
+    out
+}
+
+/// `block`, a Byron main block, moved to the epoch 2^49: a slot near 1.2e19.
+priv fn far_future(block: [u8]) -> Vec<u8> fails { cbor.Error } {
+    let info = blocks.inspect(block, EPOCH_SLOTS)?
+    let header = block[info.start..info.end]
+    let d = cbor.Decoder.standard(header)?
+    let _ = d.array(header)?
+    for _ in 0..3u64 { d.skip(header)? }
+    let _ = d.array(header)?
+    let _ = d.array(header)?
+    let from = info.start + d.at()
+    d.skip(header)?
+    let to = info.start + d.at()
+    let out = block[..from].to_vec()
+    out.push_bytes([0x1b, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+    out.push_bytes(block[to..])
+    out
+}
+
+priv fn slot_of(block: [u8]) -> u64 fails { cbor.Error } { blocks.inspect(block, EPOCH_SLOTS)?.header.slot }
+
+priv fn tip_of(block: [u8]) -> wire.Tip needs { headers.Native } fails { cbor.Error, headers.NativeFault } {
+    let info = blocks.inspect(block, EPOCH_SLOTS)?
+    let hash = headers.header_hash(info.header.kind, block[info.start..info.end])?
+    wire.Tip { point: .At { slot: info.header.slot, hash }, number: info.header.number }
+}
+
+priv fn reply(mut c: Coordinator, mono_ms: u64, state: ledger.State, history: chainstore.History,
+    message: exchange.ChainSync.Reply) -> bool needs { headers.Native } fails { Error, headers.NativeFault } {
+    let e = cbor.Encoder.new()
+    message.put(mut e)
+    c.sync(1, density.Now { mono_ms, unix_ms: START_MS + 3_600_000 }, state, history, e.view_of())?
+}
+
+/// Sends `block` as the next header of a peer at `tip`, at `mono_ms`.
+priv fn forward_header(mut c: Coordinator, mono_ms: u64, state: ledger.State, history: chainstore.History,
+    block: [u8], tip: wire.Tip) -> bool
+    needs { headers.Native } fails { Error, pipeline.Error, cbor.Error, headers.NativeFault } {
+    // Near the tip the pipeline asks for one header at a time.
+    let out = cbor.Encoder.new()
+    let _ = c.requests(1, mono_ms, .ChainSync, mut out)?
+    let e = cbor.Encoder.new()
+    blocks.put_chain_sync(mut e, block, blocks.inspect(block, EPOCH_SLOTS)?)
+    let header = e.finish()
+    reply(mut c, mono_ms, state, history, .RollForward { header: header.view_of(), tip })?
+}
+
+/// A coordinator whose peer 1 intersects at the origin.
+priv fn followed(mut state: ledger.State, history: chainstore.History, tip: wire.Tip) -> Coordinator
+    needs { headers.Native } fails { Error, pipeline.Error, headers.NativeFault } {
+    let now = density.Now { mono_ms: 0, unix_ms: START_MS + 3_600_000 }
+    let c = Coordinator.new(selector.Config.reference(.Praos, 2160, EPOCH_SLOTS), now, mut state, history,
+        .None, false)?
+    c.connect(now, 1)?
+    let out = cbor.Encoder.new()
+    let _ = c.requests(1, 0, .ChainSync, mut out)?
+    assert reply(mut c, 0, state, history, .IntersectFound { point: .Origin, tip })?
+    let _ = c.requests(1, 0, .ChainSync, mut out)?
+    assert reply(mut c, 0, state, history, .RollBackward { point: .Origin, tip })?
+    c
+}
+
+priv fn arrivals(mut c: Coordinator) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for h in c.take_arrived() { out.push((h.slot, h.at_ms)) }
+    out
+}
+
+test "only a header that passed its checks reaches the peer metrics" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("syncer")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let state = vector()?
+        let history = recover(db, mut state)?
+        let chain = prefix()?
+
+        // Checked at once, near the tip: the forged header and the far slot count nothing.
+        for bad in [forged(chain[2].view_of())?, far_future(chain[2].view_of())?] {
+            let c = followed(mut state, history, tip_of(chain[1].view_of())?)?
+            assert forward_header(mut c, 1, state, history, chain[0].view_of(), tip_of(chain[0].view_of())?)?
+            assert forward_header(mut c, 2, state, history, chain[1].view_of(), tip_of(chain[1].view_of())?)?
+            assert arrivals(mut c) == [(slot_of(chain[0].view_of())?, 1), (slot_of(chain[1].view_of())?, 2)]
+            let _ = forward_header(mut c, 3, state, history, bad.view_of(), tip_of(chain[1].view_of())?)?
+            assert arrivals(mut c).is_empty()
+        }
+
+        // Held back far behind the tip and checked by a later step: the same, with the arrival time.
+        for bad in [forged(chain[2].view_of())?, far_future(chain[2].view_of())?] {
+            let far = wire.Tip { point: .At { slot: 1_000, hash: [1; 32] }, number: 100 }
+            let c = followed(mut state, history, far)?
+            assert forward_header(mut c, 1, state, history, chain[0].view_of(), far)?
+            assert forward_header(mut c, 2, state, history, chain[1].view_of(), far)?
+            let _ = forward_header(mut c, 3, state, history, bad.view_of(), far)?
+            assert arrivals(mut c).is_empty()
+            let _ = c.step(density.Now { mono_ms: 50, unix_ms: START_MS + 3_600_000 }, state, history)?
+            assert arrivals(mut c) == [(slot_of(chain[0].view_of())?, 1), (slot_of(chain[1].view_of())?, 2)]
+        }
+    }
+}
+
+priv fn identity() -> store.Identity {
+    let digest: [u8; 32] = [0x4F; 32]
+    store.Identity { network: "syncer/vector-mainnet", magic: 764824073, genesis: [digest], rollback_window: 2160 }
+}

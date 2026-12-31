@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Private payments through Marrow's built-in Ogmios 7 and Blockfrost v0 APIs (A3).
 
-    api_payments.py --marrow PATH [--mode run|serve] [--keep DIR] [--samples DIR]
+    api_payments.py --marrow PATH [--mode run|serve] [--paired-values] [--keep DIR]
+                    [--samples DIR]
 
 The private network of clients_flow with one producer: loopback only, disposable keys on a
 tmpfs, the pinned cardano-node 10.5.3, Conway from genesis. Marrow is the node under test,
@@ -28,6 +29,13 @@ CLI builds and signs every transaction; each one goes to Marrow through its own 
 
 The pinned contracts of tools/apilab/contracts.py (`contracts.py fetch` once) judge the
 answers to the evaluations with additional UTxO.
+
+--paired-values also asks evaluate/utxos as Lucid Evolution 0.4.8 does (@lucid-evolution/provider):
+no version, and in each [TxIn, TxOut] pair of additionalUtxoSet the value as Ogmios 7 writes it,
+{"ada": {"lovelace": n}, policy: {name: quantity}}. It gives the CLI's units; a given token that
+the chain's output does not hold overlaps the chain; a value that mixes the two notations is a 400.
+The published schema writes these values with coins and assets: the pinned contracts do not judge
+the answers to this extension, and --samples does not record them.
 
 --samples DIR writes the Ogmios HTTP submitTransaction and evaluateTransaction calls and the
 Blockfrost POST /tx/submit, evaluations and pending GET /mempool/{hash}, each with its raw
@@ -244,6 +252,13 @@ def blockfrost_output(ref, entry):
               for policy, held in value.items() for name, quantity in held.items()}
     return [{"txId": txid, "index": int(index)},
             {"address": entry["address"], "value": {"coins": coins, "assets": assets}}]
+
+
+def paired_output(ref, entry):
+    """The pair of `blockfrost_output` with the value of `ogmios_output`, as Lucid Evolution
+    0.4.8 (@lucid-evolution/provider) writes it into `additionalUtxoSet`."""
+    txin, txout = blockfrost_output(ref, entry)
+    return [txin, {**txout, "value": ogmios_output(ref, entry)["value"]}]
 
 
 def listeners(port):
@@ -552,6 +567,8 @@ class Payments(clients_flow.Flow):
         for name, (status, reply, version) in self.evaluate_given(label, tx, given).items():
             self.check(f"{label}: {name} gives the stock CLI's execution units",
                        status == 200 and budgets(reply, version) == wanted, [status, reply])
+        if self.args.paired_values:
+            self.paired_units(label, tx, given)
 
     def given_overlap(self, tx, ref, entry):
         """A given output that differs from the chain's output of its reference is refused."""
@@ -569,6 +586,50 @@ class Payments(clients_flow.Flow):
                     "overlappingOutputReferences": [reference]})
             self.check(f"{label}: {name} refuses it as overlapping the chain",
                        refused and status == (400 if name == "Ogmios HTTP" else 200),
+                       [status, reply])
+
+    # Paired values (--paired-values), an extension of the published schema: the pinned contracts
+    # do not judge these answers, and --samples does not record them.
+
+    def evaluate_paired(self, label, tx, pairs):
+        """(status, reply) of evaluate/utxos of `tx` with the [TxIn, TxOut] `pairs`, called as
+        Lucid Evolution 0.4.8 calls it: without a version, so version 5 answers."""
+        body = json.dumps({"cbor": tx["cbor"], "additionalUtxoSet": pairs}).encode()
+        status, reply = blockfrost("/utils/txs/evaluate/utxos", body, "application/json")
+        self.results.setdefault("paired_values", {})[label] = [status, reply]
+        return status, reply
+
+    def paired_units(self, label, tx, given):
+        """With `given` as paired values, evaluate/utxos gives the CLI's execution units."""
+        wanted = {"mint:0": (tx["units"][0]["memory"], tx["units"][0]["steps"])}
+        status, reply = self.evaluate_paired(
+            label, tx, [paired_output(*item) for item in given.items()])
+        self.check(f"{label}: evaluate/utxos with paired values gives the stock CLI's execution "
+                   "units", status == 200 and budgets(reply, 5) == wanted, [status, reply])
+
+    def paired_refusals(self, tx, ref, entry):
+        """The policies of a paired value count, and a value in both notations is refused."""
+        txin, txout = blockfrost_output(ref, entry)
+        lovelace, token = entry["value"]["lovelace"], {TOKEN: 1}
+
+        def ask(label, value):
+            return self.evaluate_paired(label, tx, [[txin, {**txout, "value": value}]])
+
+        label = f"{tx['name']} with a paired value that adds a token to the chain's output"
+        status, reply = ask(label, {"ada": {"lovelace": lovelace}, self.policy: token})
+        self.check(f"{label}: evaluate/utxos refuses it as overlapping the chain",
+                   status == 200 and shaped(lambda: reply["result"] == {
+                       "EvaluationFailure": {"AdditionalUtxoOverlap": [txin]}}), [status, reply])
+        for notations, value in (
+                ("coins and ada", {"coins": lovelace, "ada": {"lovelace": lovelace}}),
+                ("coins and a policy", {"coins": lovelace, self.policy: token}),
+                ("ada and assets", {"ada": {"lovelace": lovelace},
+                                    "assets": {f"{self.policy}.{TOKEN}": 1}})):
+            label = f"{tx['name']} with a given value of {notations}"
+            status, reply = ask(label, value)
+            self.check(f"{label}: evaluate/utxos answers 400 Bad Request",
+                       status == 400 and shaped(lambda: reply["status_code"] == 400
+                                                and reply["error"] == "Bad Request"),
                        [status, reply])
 
     def script_costs(self, tx, *context):
@@ -740,6 +801,8 @@ class Payments(clients_flow.Flow):
                              set(inputs) == {first_input, collateral}, sorted(inputs))
                 self.given_units(f"{first['name']} with its inputs' outputs given", first, inputs)
                 self.given_overlap(first, first_input, inputs[first_input])
+                if self.args.paired_values:
+                    self.paired_refusals(first, first_input, inputs[first_input])
 
                 reply = session.call("hasTransaction", {"id": first["id"]})
                 self.check("Ogmios refuses a mempool query before acquireMempool (4000)",
@@ -851,7 +914,8 @@ def inside(args, run):
     network = argparse.Namespace(
         name="api-payments", producers=1, relay="marrow", marrow=args.marrow, mode=args.mode,
         scenario="api-payments", k=10, f=0.5, epoch=500, conway_epoch=0, magic=4242, delay=0.02,
-        order="minority", depth="k", keep=args.keep, tx=False, reference_spend=False)
+        order="minority", depth="k", keep=args.keep, tx=False, reference_spend=False,
+        paired_values=args.paired_values)
     flow = Payments(network, run, *cluster.pinned_inputs())
     if args.samples:
         import sample  # noqa: E402  only for --samples
@@ -912,6 +976,9 @@ def parse_args(argv):
     parser.add_argument("--samples", type=Path,
                         help="write the submissions, evaluations and pending mempool reads with "
                         "their raw answers to the new folder DIR for tools/apilab")
+    parser.add_argument("--paired-values", action="store_true",
+                        help="also ask evaluate/utxos with Ogmios 7 values in its [TxIn, TxOut] "
+                        "pairs, as Lucid Evolution 0.4.8 does")
     args = parser.parse_args(argv)
     args.marrow = args.marrow.resolve()
     binary = args.marrow / "bin/marrow" if args.marrow.is_dir() else args.marrow

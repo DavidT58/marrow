@@ -1,0 +1,141 @@
+namespace forgecheck
+
+// The offline parts of a producer stage on one recorded chain: the ledger with its rollback, the
+// body rebuild through the admission path and the slot journal of `forgeguard`.
+//
+// `fixtures/epochpulse` is a private devnet (capture.py there). Its only transaction, the vote for
+// protocol 9, is in block 61. The parent, block 60, is the first block of epoch 3. The candidate
+// is that recorded block, and nothing here makes a header: the candidate's digest is the
+// BLAKE2b-256 of the header body that the chain carries. The grant, the clock readings and the
+// second intent for the slot are test values.
+
+priv const DEVNET: str = "fixtures/epochpulse"
+priv const TARGET: u64 = 61
+priv const HOLDER: [u8; 16] = [1; 16]
+// A candidate is ready in the first 200 ms of its 400 ms slot.
+priv const LIMITS: forgeguard.Limits = forgeguard.Limits { deadline_ms: 200, max_error_ms: 50 }
+
+priv fn devnet_chain() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("$DEVNET/chain.blocks")?
+    let d = cbor.Decoder.standard(data)?
+    let out: Vec<Vec<u8>> = []
+    while d.at() < data.len() {
+        let start = d.at()
+        d.skip(data)?
+        out.push(data[start..d.at()].to_vec())
+    }
+    out
+}
+
+// The unsigned candidate that the recorded block `raw` on `parent` stands for.
+priv fn recorded_candidate(chain: forgeguard.Chain, parent: [u8], raw: [u8], epoch_slots: u64) -> forgeguard.Candidate
+    needs { headers.Native } fails { cbor.Error, headers.Malformed, headers.NativeFault }
+{
+    let info = blocks.inspect(raw, epoch_slots)?
+    let bytes = raw[info.start..info.end]
+    let header = headers.parse(bytes)?
+    let digest: [u8; 32] = [0; 32]
+    headers.blake2b(bytes[header.body_start..header.body_end], mut digest)?
+    let prior = blocks.inspect(parent, epoch_slots)?
+    let prior_hash = headers.header_hash(prior.header.kind, parent[prior.start..prior.end])?
+    assert info.header.previous == .Some(prior_hash)
+    forgeguard.Candidate {
+        binding: forgeguard.Binding { chain, pool: headers.key_hashes(header)?.pool_id },
+        era: info.header.kind.to_u64() - 1,
+        slot: info.header.slot,
+        number: info.header.number,
+        parent: .At { slot: prior.header.slot, hash: prior_hash },
+        digest,
+    }
+}
+
+// The question about `c` when the clock reads `at_ms`, with a receipt that calls `c` valid on its parent.
+priv fn question(c: forgeguard.Candidate, grant: forgeguard.Grant, at_ms: u64) -> forgeguard.Request {
+    forgeguard.Request {
+        candidate: c.clone(),
+        receipt: forgeguard.Receipt { digest: c.digest, parent: c.parent, slot: c.slot, era: c.era, valid: true },
+        grant: grant.clone(),
+        clock: forgeguard.Clock { unix_ms: at_ms, error_ms: 20 },
+    }
+}
+
+test "a recorded block keeps its slot through a ledger rollback, a journal restart and a rebuilt body" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let chain = devnet_chain()?
+        let manifest = profiles.load(std.sys.Fs.read_text("$DEVNET/10.5.3/manifest.json")?)?
+        let launch = genesis.load(manifest, "$DEVNET/config.json", .Some("pulse-devnet"))?
+        let node = admit.release(manifest.profiles[launch.profile].reference.node)
+        let epoch_slots = launch.parameters.byron.per_epoch
+        let id = forgeguard.Chain { magic: launch.parameters.network_magic, genesis: launch.parameters.hashes.shelley }
+        let system_start_ms = launch.parameters.system_start * 1000
+        let slot_ms = launch.parameters.shelley.duration_ms
+        let s = ledger.start(launch, manifest.profiles[launch.profile], [5; 16])?
+        for i in 0..TARGET - 1 { let _ = s.apply(chain[i].view_of())? }
+        let parent = chain[TARGET - 1].view_of()
+        let target = chain[TARGET].view_of()
+
+        // The ledger accepts the recorded block on its parent. Then take the block back: the guard
+        // is asked about it on the tip that it extends.
+        let grandparent = s.point()
+        let parent_change = s.apply(parent)?
+        let parent_tip = s.point()
+        let change = s.apply(target)?
+        assert change.transactions == 1
+        s.revert(move change)?
+        assert s.point() == parent_tip
+
+        let c = recorded_candidate(id, parent, target, epoch_slots)?
+        let start_ms = system_start_ms + c.slot * slot_ms
+        let grant = forgeguard.Grant {
+            binding: c.binding, holder: HOLDER, generation: 1, from: c.slot, until: c.slot + 100,
+        }
+        let tmp = std.test.TempDir.with_prefix("forgecheck")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.join("journal")?
+        forgeguard.Guard.create(dir, c.binding, HOLDER, 0)?
+
+        // The first producer process. A refusal keeps no intent.
+        let held = {
+            let g = forgeguard.Guard.open(dir, c.binding, HOLDER, LIMITS)?
+            defer forgeguard.Guard.close(move g)
+            let late = try g.reserve(question(c, grant, start_ms + 200), parent_tip, s.time)
+            assert late is .Err(.Late)
+            let stale = try g.reserve(question(c, grant, start_ms + 100), grandparent, s.time)
+            assert stale is .Err(.StaleParent)
+            assert g.held() == .None && g.floor() == 0
+            g.reserve(question(c, grant, start_ms + 100), parent_tip, s.time)?
+        }
+        assert held.slot == c.slot && held.number == c.number && held.digest == c.digest
+
+        // The ledger rolls the parent back across the epoch boundary, and the producer restarts.
+        s.revert(move parent_change)?
+        assert s.point() == grandparent
+        let g = forgeguard.Guard.open(dir, c.binding, HOLDER, LIMITS)?
+        defer forgeguard.Guard.close(move g)
+        assert g.held() == .Some(held.clone()) && g.floor() == c.slot + 1
+        let orphaned = try g.reserve(question(c, grant, start_ms + 100), s.point(), s.time)
+        assert orphaned is .Err(.StaleParent)
+        // A second intent for the slot, on the new tip and with all other evidence in order.
+        let fork = forgeguard.Candidate {
+            number: s.point().number + 1, parent: s.point().point, digest: [0xA5; 32], ..c.clone()
+        }
+        let second = try g.reserve(question(fork, grant, start_ms + 100), s.point(), s.time)
+        assert second is .Err(.Conflict { held: kept }) && kept == held
+
+        // The parent comes back. A pool on the grandparent takes the transaction, moves to the
+        // parent and gives the body of the recorded block. Then the first intent passes again, in
+        // its slot only.
+        let report = rebuild(mut s, parent, target, node, epoch_slots)?
+        assert report.result == "match" && report.before_parent == 1
+        assert s.point() == parent_tip
+        assert g.reserve(question(c, grant, start_ms + 150), s.point(), s.time)? == held
+        let next_slot = try g.reserve(question(c, grant, start_ms + slot_ms + 100), s.point(), s.time)
+        assert next_slot is .Err(.Late)
+
+        // The block itself arrives: the candidate no longer extends the tip.
+        let _ = s.apply(target)?
+        let done = try g.reserve(question(c, grant, start_ms + 150), s.point(), s.time)
+        assert done is .Err(.StaleParent)
+        assert g.held() == .Some(held) && g.floor() == c.slot + 1
+    }
+}

@@ -30,7 +30,7 @@ priv struct Limits {
     linger_ms: u64 = 2_000,
 }
 
-/// Output moves into the reactor in pieces of at most `CHUNK` while it holds less than `FILL`.
+/// Fill the reactor to `FILL` and offer a stream early once it has `CHUNK` bytes.
 priv const FILL: u64 = 262_144
 priv const CHUNK: u64 = 262_144
 /// The reactor stops reading a connection with this much output.
@@ -200,7 +200,7 @@ pub fn Server.respond(mut s: Server, id: u64, move reply: apitypes.Reply)
         s.conns[i].send_message(body)
     }
     s.answered(i)
-    s.flush()
+    s.flush(i)
 }
 
 /// Starts a reply of `id` written in parts, with [[Server.append]] and [[Server.finish]]. HTTP/1.1
@@ -219,7 +219,7 @@ pub fn Server.append(mut s: Server, id: u64, move part: str) -> bool needs { std
     let .Some(i) = s.find(id) else { return false }
     if !s.conns[i].stream || !(s.conns[i].closing is .Open) { return false }
     s.conns[i].append_part(part)
-    if s.conns[i].queued >= CHUNK { s.flush() }
+    if s.conns[i].queued >= CHUNK { s.flush(i) }
     true
 }
 
@@ -229,7 +229,7 @@ pub fn Server.finish(mut s: Server, id: u64) needs { std.sys.Net, std.sys.Poll }
     if !s.conns[i].stream || !(s.conns[i].closing is .Open) { return }
     s.conns[i].finish_stream()
     s.answered(i)
-    s.flush()
+    s.flush(i)
 }
 
 /// Gives up the stream of `id` after a failure: the client must not take it for whole. An HTTP
@@ -239,13 +239,13 @@ pub fn Server.abort(mut s: Server, id: u64) needs { std.sys.Net, std.sys.Poll } 
     if !s.conns[i].stream || !(s.conns[i].closing is .Open) { return }
     if s.conns[i].websocket {
         let _ = s.conns[i].fail_websocket(1011)
+        s.flush(i)
     } else {
         s.conns[i].closing = .Flush
         let seen = s.events.len()
         let _ = s.reactor.drop_conn(id, mut s.events)
         s.absorb(seen)
     }
-    s.flush()
 }
 
 /// Whether the unsent output of `id` leaves room for more parts.
@@ -318,11 +318,12 @@ priv fn Server.parse(mut s: Server, i: u64) {
     }
 }
 
-/// Writes queued output now: the reactor writes only in a turn.
-priv fn Server.flush(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
-    let _ = s.pump()
-    // The next turn polls again and reports the failure.
-    if (try s.io()) is .Err(_) { s.more = true }
+/// A completed response needs only its own socket. Leave input, accepts and other writers
+/// to the next turn rather than polling all of them for every response.
+priv fn Server.flush(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let seen = s.events.len()
+    let _ = s.push_output(i)
+    s.absorb(seen)
 }
 
 /// One poll of the reactor without waiting, then its events.
@@ -442,31 +443,45 @@ priv fn Server.push_output(mut s: Server, i: u64) -> bool needs { std.sys.Net, s
     // buffer may delay the close echo, but must not keep a ledger pin.
     if s.conns[i].websocket && !(s.conns[i].closing is .Open) { s.end_session(i) }
     // A client far behind with its replies gets more of them, so that the reactor stops reading it.
-    let fill: u64 = if s.conns[i].input.len() - s.conns[i].at > FILL { OUT_HIGH + 1 } else { FILL }
+    let fill = if s.conns[i].input.len() - s.conns[i].at > FILL { OUT_HIGH } else { FILL }
     let moved = false
-    while !s.conns[i].out.is_empty() && s.reactor.admits(id) && s.reactor.pending(id) < fill {
-        let .Some(item) = s.conns[i].out.pop_front() else { break }
-        let from = s.conns[i].sent
-        let total = item.head.len() + item.body.len()
-        let end = std.num.min(total, from + CHUNK)
-        if (try s.reactor.send_with(id) { mut tx => copy_range(item, from, end, mut tx) }) is .Err(_) {
-            let _ = s.reactor.drop_conn(id, mut s.events)
-            return moved
-        }
-        s.conns[i].queued -= end - from
-        s.conns[i].pong = false
-        moved = true
-        if end == total {
-            s.conns[i].sent = 0
-        } else {
-            s.conns[i].sent = end
-            s.conns[i].out.push_front(move item)
+    if !s.conns[i].out.is_empty() {
+        let pending = s.reactor.pending(id)
+        if pending < fill {
+            moved = write_output(mut s.conns[i], mut s.reactor, mut s.events, fill - pending)
         }
     }
     if s.conns[i].closing is .Flush && s.conns[i].out.is_empty() {
         let _ = s.reactor.finish(id, mut s.events)
     }
     moved
+}
+
+// Gather the head and body of each output, including adjacent chunk delimiters, in one
+// bounded write. The reactor keeps any bytes the kernel cannot take yet.
+priv fn write_output(mut c: Conn, mut reactor: transport.Reactor, mut events: Vec<transport.Event>, room: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll } {
+    reactor.write_with(c.id, mut events) { mut tx => c.fill_output(room, mut tx) }
+}
+
+priv fn Conn.fill_output(mut c: Conn, room: u64, mut tx: std.bytes.Bytes) {
+    let left = room
+    while left > 0 {
+        let .Some(item) = c.out.pop_front() else { break }
+        let from = c.sent
+        let total = item.head.len() + item.body.len()
+        let end = std.num.min(total, from + left)
+        copy_range(item, from, end, mut tx)
+        left -= end - from
+        c.queued -= end - from
+        c.pong = false
+        if end == total {
+            c.sent = 0
+        } else {
+            c.sent = end
+            c.out.push_front(move item)
+        }
+    }
 }
 
 /// Appends bytes `from..end` of the head followed by the body of `item`.

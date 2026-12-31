@@ -6,9 +6,9 @@ namespace chainstore
 // replay from genesis. The journals of blocks still open to rollback stay in memory.
 // Check independent header proofs in parallel before applying blocks in order.
 
-// Bounds of a run of blocks read and prepared at once.
+// Bounds for a page of stored blocks. A larger block gets a page of its own.
 priv const RUN_BLOCKS: u64 = 2048
-priv const RUN_BYTES: u64 = 32 * 1024 * 1024
+priv const PAGE_BYTES: u64 = 1024 * 1024
 // Below this, checking ahead costs more than it saves.
 priv const MIN_PARALLEL: u64 = 8
 priv const PREPARERS: u64 = 16
@@ -97,6 +97,7 @@ pub struct History {
 pub struct Recovery {
     priv history: History
     priv restore: Option<Restore> = .None
+    priv page: Option<store.HistoryPage> = .None
     priv refresh: bool = false
 }
 
@@ -143,7 +144,9 @@ pub fn Recovery.advance(mut r: Recovery, db: store.Store, mut state: ledger.Stat
         // Nothing can publish it before finish checks the rest of the chain and its index.
         let anchor = r.refresh && height < floor && floor <= last && floor >= r.history.recorder.next
         if anchor { last = floor }
-        r.history.replay(db, mut state, height + 1, last, floor)?
+        let page = if r.page.take() is .Some(buffer) { move buffer } else { store.HistoryPage.new(PAGE_BYTES) }
+        r.history.replay(db, mut state, height + 1, last, floor, mut page)?
+        r.page = .Some(move page)
         if anchor { r.history.recorder.stage(db, state)? }
     }
     state.height == db.height()
@@ -338,85 +341,49 @@ priv fn History.restore(
     height: u64,
 ) needs { store.Native, headers.Native, plutus.Native, std.tasks.Tasks } fails { Error } {
     while applied.pop_back() is .Some(change) { undo(mut state, move change)? }
-    h.replay(db, mut state, h.base + h.journals.len() + 1, height, db.immutable_height())?
+    let first = h.base + h.journals.len() + 1
+    if first <= height {
+        let page = store.HistoryPage.new(std.num.min(PAGE_BYTES, (height - first + 1) * 4096))
+        h.replay(db, mut state, first, height, db.immutable_height(), mut page)?
+    }
     if state.point() != h.head { fail .Corrupt { height, reason: "the replayed tip is not the stored tip" } }
 }
 
-/// Applies the stored blocks at heights `from..=to` and keeps their journals, checking each
-/// block against its recorded point. Journals leave the window as `trim` drops them; `floor` is
-/// the store's immutable height.
-priv fn History.replay(mut h: History, db: store.Store, mut state: ledger.State, from: u64, to: u64, floor: u64)
+/// Read the bytes and the corresponding chain entries together. Check the full
+/// tip at each height, including the block number that defines the rollback window.
+priv fn History.replay(mut h: History, db: store.Store, mut state: ledger.State,
+    from: u64, to: u64, floor: u64, mut page: store.HistoryPage)
     needs { store.Native, headers.Native, plutus.Native, std.tasks.Tasks } fails { Error } {
     let height = from
     while height <= to {
-        let run = stored_run(db, height, to)?
-        let i: u64 = 0
-        while i < run.len() {
-            for proof in prepare_from(state, run, i) {
-                h.replay_block(db, mut state, height, run[i], proof)?
-                h.trim(state.point().number, floor)
-                i += 1
-                height += 1
-            }
+        let last = std.num.min(to, height.saturating_add(RUN_BLOCKS - 1))
+        page.read(db, height, last) catch { e => fail Error.Store { error: e } }
+        let proofs = prepare_page(state, page)
+        for i in 0..page.len() {
+            let raw = page.block(i)
+            if proofs.is_empty() { h.replay_block(mut state, height, page.tip(i), raw, .Direct)? }
+            else { h.replay_block(mut state, height, page.tip(i), raw, proofs[i])? }
+            h.trim(state.point().number, floor)
+            height += 1
         }
     }
 }
 
 priv fn History.replay_block(
     mut h: History,
-    db: store.Store,
     mut state: ledger.State,
     height: u64,
+    recorded: wire.Tip,
     raw: [u8],
     proof: forecast.Prepared,
-) needs { store.Native, headers.Native, plutus.Native } fails { Error } {
-    let recorded = try { db.point_at(height)? } catch { e => fail .Store { error: e } }
+) needs { headers.Native, plutus.Native } fails { Error } {
     let change = try { state.apply_prepared(raw, proof)? } catch {
         headers.NativeFault { call, code } => fail .Native { call, code },
         ledger.Error.Refused { rule, detail } => fail .Corrupt { height, reason: "$rule: $detail" },
         e => fail .Ledger { error: e },
     }
-    if recorded != .Some(state.point().point) { fail .Corrupt { height, reason: "the block is not at its recorded point" } }
+    if recorded != state.point() { fail .Corrupt { height, reason: "the block does not match its stored tip" } }
     keep(mut h, move change, raw)?
-}
-
-/// The stored blocks from height `from` to at most `to`, up to the bounds of a run.
-priv fn stored_run(db: store.Store, from: u64, to: u64) -> Vec<Vec<u8>> needs { store.Native } fails { Error } {
-    let run: Vec<Vec<u8>> = []
-    let bytes: u64 = 0
-    let height = from
-    while height <= to && run.len() < RUN_BLOCKS && bytes < RUN_BYTES {
-        let raw = try { db.block_at(height)? } catch { e => fail .Store { error: e } }
-        let .Some(block) = raw else { fail .Corrupt { height, reason: "the block is missing" } }
-        bytes += block.len()
-        run.push(move block)
-        height += 1
-    }
-    run
-}
-
-/// Header proofs for the blocks of `chain` from `at`: for a run of them checked in parallel, or
-/// `.Direct` for the next one alone. Applying a block checks its proof against the ledger again,
-/// so a proof made ahead of a fork or an epoch change is not trusted.
-priv fn prepare_from(state: ledger.State, chain: [Vec<u8>], at: u64) -> Vec<forecast.Prepared>
-    needs { headers.Native, std.tasks.Tasks } {
-    let end = at
-    let bytes: u64 = 0
-    while end < chain.len() && end - at < RUN_BLOCKS && bytes < RUN_BYTES {
-        bytes += chain[end].len()
-        end += 1
-    }
-    // Byron slot numbers count in epochs; `prepare` needs them only for the first block.
-    let slots = if state.time.era(0) is .Some(era) { era.params.epoch_length } else { 1 << 32 }
-    if end - at < MIN_PARALLEL || std.tasks.Tasks.width() < 2 || !can_prepare(state, chain[at], slots) {
-        return [.Direct]
-    }
-    let run = chain[at..end]
-    std.tasks.for_n_bounded(run.len(), PREPARERS, { n => prepare(state, run[n], slots) })
-}
-
-priv fn can_prepare(state: ledger.State, raw: [u8], slots: u64) -> bool {
-    try { state.can_prepare(blocks.inspect(raw, slots)?.header.slot) } catch { cbor.Error { .. } => false }
 }
 
 priv fn prepare(state: ledger.State, raw: [u8], slots: u64) -> forecast.Prepared needs { headers.Native } {
@@ -429,14 +396,15 @@ priv fn prepare(state: ledger.State, raw: [u8], slots: u64) -> forecast.Prepared
     }
 }
 
-/// Check a short immutable page ahead of a row-by-row replay. An empty
-/// result means to use the ordinary per-block checks. As in `prepare_from`,
-/// the ledger checks the context again when it consumes a prepared header.
+/// Check the headers of a stored page ahead of replay. An empty result
+/// means to check each one on its turn. The ledger checks the context
+/// again when it consumes a prepared header.
 pub fn prepare_page(state: ledger.State, page: store.HistoryPage) -> Vec<forecast.Prepared>
     needs { headers.Native, std.tasks.Tasks } {
     if page.len() < MIN_PARALLEL || std.tasks.Tasks.width() < 2 { return [] }
+    let .At { slot, .. } = page.tip(0).point else { return [] }
+    if !state.can_prepare(slot) { return [] }
     let slots = if state.time.era(0) is .Some(era) { era.params.epoch_length } else { 1 << 32 }
-    if !can_prepare(state, page.block(0), slots) { return [] }
     std.tasks.for_n_bounded(page.len(), PREPARERS, { n => prepare(state, page.block(n), slots) })
 }
 

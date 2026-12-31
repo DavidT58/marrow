@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""The lifetime of LocalStateQuery views of `marrow serve`, through a live k-limit branch switch.
+"""The lifetime of LocalStateQuery views of `marrow serve` and `marrow run`, through a live
+k-limit branch switch.
 
-    leases.py --marrow PATH [--lifetime SECONDS] [--keep DIR]
+    leases.py --marrow PATH [--mode serve|run] [--lifetime SECONDS] [--keep DIR]
 
 PATH as for forkproof.py: a marrow binary or a release prefix with bin/marrow and lib/.
 
 The network, the common prefix and the controlled chain selection are those of forkproof.py's
-k-minority-boundary scenario, but the relay runs in Dingo mode: `marrow serve` with
-`--local-state-query-view-max-lifetime`. The control is cardano-node 10.5.3, which keeps an
-acquired state until the client releases it.
+k-minority-boundary scenario. The control is cardano-node 10.5.3, which keeps an acquired state
+until the client releases it. Sessions of both relays hold the old tip, a block of the old branch
+and the fork point across the switch, which replaces the first two and leaves the third more than
+k blocks behind the tip.
 
-Sessions of both relays hold the old tip, a block of the old branch and the fork point across the
-switch, which replaces the first two and leaves the third more than k blocks behind the tip:
+With `--mode serve` (the default) the relay runs in Dingo mode: `marrow serve` with
+`--local-state-query-view-max-lifetime`.
 - before the lifetime ends every answer (chain point, block number, era history, chain dependent
   state, and every era query of the release on one session of each block) is the one from before
   the switch, and the control's;
@@ -24,12 +26,17 @@ Sessions on a block that stays on the chain answer byte for byte the same after 
 although the live tip has advanced. Once that block is pruned, the views that they opened again
 still answer until their new lifetime ends, and then the next query closes each session.
 
+With `--mode run` the relay is `marrow run`. Every answer stays the one from before the switch,
+and the control's, after the switch and once the held blocks are pruned; MsgReAcquire and
+MsgRelease work, and a session that closes pins nothing.
+
 Exit status as forkproof.py.
 """
 
 import argparse
 import functools
 import http.client
+import json
 import os
 import re
 import select
@@ -231,24 +238,7 @@ class Leases(forkproof.Fork):
                    before["relay"], before["control"])
         self.pinned("each held session of Marrow pins one view", len(views["relay"]))
 
-        branch = self.hashes(self.far[0])[common]  # the first block of the other branch
-        self.heal()
-        self.require("Marrow and the control switch to the longer branch",
-                     self.wait(lambda: all(branch in self.hashes(n) for n in RELAYS), 30),
-                     {n: self.tip(n) for n in RELAYS})
-        self.advance("the live tip advances past the switch", self.chain("control")[-1]["block"] + 2)
-        self.freeze()
-        found = self.acquisitions(list(points.items()))
-        self.thaw()
-        on_chain = {place: point[1].hex() in self.hashes("relay")
-                    for place, point in points.items()}
-        self.check("the switch replaces the old tip and old branch block, not the fork point",
-                   on_chain == {"old tip": False, "old branch block": False, "fork point": True},
-                   on_chain)
-        self.check("both relays refuse to acquire the replaced and pruned blocks, alike",
-                   found["relay"] == found["control"]
-                   and all(found["relay"][place][0] != ACQUIRED for place in points), found)
-        self.leases["refusals"] = {place: found["relay"][place][0] for place in points}
+        self.switch(common, points)
 
         self.shape("the switch completes within the lifetime of the held views",
                    time.monotonic() - started < self.lifetime - 5, time.monotonic() - started)
@@ -272,6 +262,33 @@ class Leases(forkproof.Fork):
                 self.check(f"held {place}: after expiry the {role} query closes the session",
                            seen is None, seen)
 
+        self.renewals(views, before, points, "after expiry")
+
+    def switch(self, common, points):
+        """Switch both relays to the longer branch, which replaces the old tip and a block of the
+        old branch of `points`, not the fork point."""
+        branch = self.hashes(self.far[0])[common]  # the first block of the other branch
+        self.heal()
+        self.require("Marrow and the control switch to the longer branch",
+                     self.wait(lambda: all(branch in self.hashes(n) for n in RELAYS), 30),
+                     {n: self.tip(n) for n in RELAYS})
+        self.advance("the live tip advances past the switch", self.chain("control")[-1]["block"] + 2)
+        self.freeze()
+        found = self.acquisitions(list(points.items()))
+        self.thaw()
+        on_chain = {place: point[1].hex() in self.hashes("relay")
+                    for place, point in points.items()}
+        self.check("the switch replaces the old tip and old branch block, not the fork point",
+                   on_chain == {"old tip": False, "old branch block": False, "fork point": True},
+                   on_chain)
+        self.check("both relays refuse to acquire the replaced and pruned blocks, alike",
+                   found["relay"] == found["control"]
+                   and all(found["relay"][place][0] != ACQUIRED for place in points), found)
+        self.leases["refusals"] = {place: found["relay"][place][0] for place in points}
+
+    def renewals(self, views, before, points, when):
+        """MsgReAcquire, a failed one and MsgRelease on the views of `points`, as on the control;
+        then every session closes and pins nothing."""
         self.freeze()
         for place, point in points.items():
             # MsgReAcquire [9] of the volatile tip and [6] of the gone block, MsgRelease [5],
@@ -283,7 +300,7 @@ class Leases(forkproof.Fork):
                     ("release", ([5], [8]), [True], "MsgRelease, then MsgAcquire,")):
                 found = {node: replies(views[node][place, role], messages) for node in RELAYS}
                 sent, answers = found["relay"]
-                self.check(f"held {place}: after expiry {label} works as on the control",
+                self.check(f"held {place}: {when} {label} works as on the control",
                            found["relay"] == found["control"] and "closed" not in answers
                            and [reply == ACQUIRED for reply in sent] == acquired
                            and answers["chain point"]
@@ -357,6 +374,10 @@ class Leases(forkproof.Fork):
             self.check(f"pruned: after the new lifetime the {role} query closes the session",
                        seen is None, seen)
 
+    def check_views(self, chain, common, ledger):
+        self.replaced(chain, common, ledger)
+        self.retained(ledger)
+
     def drive(self):
         self.prepare_wallets()
         chain, _, common = self.diverge()
@@ -370,8 +391,53 @@ class Leases(forkproof.Fork):
                    and agreement["common_points"] >= 3, agreement)
         ledger = self.ledger_questions(probes.point_of(chain[-1]))
         self.leases["era_queries"] = len(ledger)
-        self.replaced(chain, common, ledger)
-        self.retained(ledger)
+        self.check_views(chain, common, ledger)
+
+
+class Kept(Leases):
+    """The relay as `marrow run`: a view lasts until its session gives it up, also once its block
+    is off the chain or pruned."""
+
+    def run_argv(self, binary, name, port, config, topology):
+        argv = forkproof.Fork.run_argv(self, binary, name, port, config, topology)
+        if name == "relay":
+            # The snapshot gauge of the relay.
+            document = json.loads(config.read_text())
+            document["TraceOptions"][""]["backends"].append(f"PrometheusSimple 127.0.0.1 {METRICS_PORT}")
+            metered = config.with_name("relay-metrics.json")
+            metered.write_text(json.dumps(document))
+            argv[argv.index("--config") + 1] = metered
+            self.leases["relay_argv"] = [str(part) for part in argv[1:]]
+        return argv
+
+    def check_views(self, chain, common, ledger):
+        points = {"old tip": probes.point_of(chain[-1]),
+                  "old branch block": probes.point_of(chain[common + 1]),
+                  "fork point": probes.point_of(chain[common - 1])}
+        views = {node: {(place, role): probes.session(self.socket(node), self.args.magic, point)
+                        for place, point in points.items() for role in ROLES} for node in RELAYS}
+        before = self.held_answers(views, ledger)
+        self.alike("kept: Marrow answers as the control before the switch",
+                   before["relay"], before["control"])
+        self.pinned("each held session of Marrow pins one view", len(views["relay"]))
+        self.switch(common, points)
+        held = self.held_answers(views, ledger)
+        self.alike("kept: after the switch Marrow answers as before", before["relay"], held["relay"])
+
+        self.advance("the held blocks are pruned", chain[-1]["block"] + self.args.k + 1)
+        self.freeze()
+        found = self.acquisitions(list(points.items()))
+        self.thaw()
+        self.check("both relays refuse to acquire the pruned blocks, alike",
+                   found["relay"] == found["control"]
+                   and all(found["relay"][place][0] != ACQUIRED for place in points), found)
+        later = self.held_answers(views, ledger)
+        self.alike("kept: once the blocks are pruned Marrow answers as before",
+                   before["relay"], later["relay"])
+        self.alike("kept: once the blocks are pruned Marrow answers as the control",
+                   later["relay"], later["control"])
+        self.pinned("each held session still pins its view", len(views["relay"]))
+        self.renewals(views, before, points, "after the pruning")
 
 
 def parse_args(argv):
@@ -379,6 +445,8 @@ def parse_args(argv):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--marrow", type=Path, required=True,
                         help="marrow binary or release prefix")
+    parser.add_argument("--mode", choices=("serve", "run"), default="serve",
+                        help="the relay: `marrow serve` with the lifetime, or `marrow run`")
     parser.add_argument("--lifetime", type=int, default=LIFETIME,
                         help="--local-state-query-view-max-lifetime of the relay in seconds")
     parser.add_argument("--keep", type=Path, help="keep the report and logs in DIR")
@@ -394,7 +462,8 @@ def main(argv):
                                      *(["--keep", str(args.keep)] if args.keep else [])])
     if cluster.MOUNT_MARK in os.environ:
         run = Path(os.environ.pop(cluster.MOUNT_MARK))
-        return forkproof.inside(scenario, run, functools.partial(Leases, lifetime=args.lifetime))
+        checks = Kept if args.mode == "run" else Leases
+        return forkproof.inside(scenario, run, functools.partial(checks, lifetime=args.lifetime))
     cluster.pinned_inputs()  # fetches the inputs once, while there is still a network
     if subprocess.run([*cluster.UNSHARE, "true"]).returncode:
         cluster.log("cannot make private user, network, mount and pid namespaces")

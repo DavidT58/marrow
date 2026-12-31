@@ -172,6 +172,8 @@ priv struct Core {
     /// Connection id to its place in `states`.
     index: Map<u64, u64>,
     turns: u64,
+    /// The listening addresses that dials bind: see [[Uplink.dial_from]].
+    sources: Vec<std.sys.SocketAddr> = [],
 }
 
 pub linear struct Uplink {
@@ -249,15 +251,20 @@ priv fn protocol(number: u16, ours: bool, message_limit: u64) -> ingress.Protoco
     ingress.Protocol { number, ours, limit: message_limit + SDU_ROOM }
 }
 
+/// Dials from these listening addresses of the node, as the reference and Dingo do, so that the
+/// peer sees an address that others can dial: each dial binds the one of its address family with
+/// SO_REUSEPORT. The listeners need SO_REUSEPORT too.
+pub fn Uplink.dial_from(mut u: Uplink, move sources: Vec<std.sys.SocketAddr>) { u.core.sources = sources }
+
 /// Starts a connection to `address` and answers its id, or `.None` at `socket.max_conns`. Later
 /// turns connect and shake hands; the callback reports `.Opened` or `.Closed`. An uplink with
 /// [[Config.duplex]] offers a duplex session, unless `initiator_only`.
 pub fn Uplink.connect(mut u: Uplink, address: std.sys.SocketAddr, initiator_only: bool = false) -> Option<u64>
-    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError }
 {
     if u.core.states.len() >= u.core.config.socket.max_conns { return .None }
     let mode: u64 = if u.core.config.duplex && !initiator_only { DUPLEX } else { INITIATOR }
-    let fd: std.os.Fd = start(address)?
+    let fd: std.os.Fd = start(address, u.core.sources.view_of())?
     let id: u64 = u.reactor.adopt(move fd)?
     let now: u64 = std.perf.now_ns()
     u.core.add(Peer { id, address }, mode, now)
@@ -267,10 +274,17 @@ pub fn Uplink.connect(mut u: Uplink, address: std.sys.SocketAddr, initiator_only
     .Some(id)
 }
 
-/// Starts a non-blocking connect with `TCP_NODELAY`.
-priv fn start(address: std.sys.SocketAddr) -> std.os.Fd from {}
-    needs { std.sys.Net } fails { std.sys.IoError }
+/// Starts a non-blocking connect with `TCP_NODELAY`, from the source of the family of `address` if
+/// there is one. If that fails, from any port: the source cannot reach the address, or the kernel
+/// holds the 4-tuple, as while the peer is connected to us from its listening port. A 4-tuple in
+/// TIME_WAIT or FIN_WAIT_2 is taken again, as Linux allows with TCP timestamps.
+priv fn start(address: std.sys.SocketAddr, sources: [std.sys.SocketAddr]) -> std.os.Fd from {}
+    needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError }
 {
+    if source(sources, address) is .Some(local) {
+        let bound: Result<std.os.Fd, std.sys.IoError> = try start_from(address, local)
+        if move bound is .Ok(fd) { return fd }
+    }
     match move std.sys.Net.connect_start(address)? {
         .Connected { fd } => fd,
         .InProgress { fd } => {
@@ -280,6 +294,45 @@ priv fn start(address: std.sys.SocketAddr) -> std.os.Fd from {}
             fd
         },
     }
+}
+
+// The first listening address of the family of `address`. A dial of a listening address from
+// itself would connect the socket to itself.
+priv fn source(sources: [std.sys.SocketAddr], address: std.sys.SocketAddr) -> Option<std.sys.SocketAddr>
+    needs { std.sys.Net }
+{
+    for local in sources {
+        if local.family() != address.family() { continue }
+        if local.port() == address.port() && own_host(address) { return .None }
+        return .Some(local)
+    }
+    .None
+}
+
+// Only an address of this host can be bound.
+priv fn own_host(address: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    let .Ok(fd) = move try std.sys.Net.socket(address.family(), .Stream) else { return false }
+    let bound: bool = (try std.sys.Net.bind(fd, address.with_port(0))) is .Ok(_)
+    std.sys.Net.close_quiet(move fd)
+    bound
+}
+
+priv fn start_from(address: std.sys.SocketAddr, local: std.sys.SocketAddr) -> std.os.Fd from {}
+    needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError }
+{
+    let fd: std.os.Fd = std.sys.Net.socket(address.family(), .Stream)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    for option in [std.os.SO_REUSEADDR, std.os.SO_REUSEPORT] {
+        std.os.set_option(fd, std.os.SOL_SOCKET, option, 1) catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    }
+    std.sys.Net.bind(fd, local)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.connect_fd(fd, address) catch {
+        e => if !(e.kind is .Other { code } && code == std.os.EINPROGRESS) { fail e },
+    }
+    // Sets TCP_NODELAY. Until the connect completes, SO_ERROR reads as 0.
+    std.sys.Net.connect_finish(fd)?
+    fd
 }
 
 /// Reports what is not reported yet, then waits until something is ready, a [[transport.Control]]
@@ -621,7 +674,9 @@ priv fn Core.input(
     step
 }
 
-/// Reads the peer's answer to the proposal: one SDU on protocol 0 with the responder bit.
+/// Reads the peer's answer to the proposal: one SDU on protocol 0. It has the responder bit, or
+/// with a TCP simultaneous open, where the peer proposes too, the initiator bit: then both sides
+/// pick the version alone ([[handshake.Offer.verify]]).
 priv fn Core.answered(
     mut c: Core, i: u64, input: [u8], on: (Notice, mut std.bytes.Bytes) -> ingress.Verdict,
 ) -> transport.Step {
@@ -632,7 +687,7 @@ priv fn Core.answered(
         return .Reject
     }
     let .Some(header) = found else { return .More }
-    if header.protocol != HANDSHAKE || !header.responder {
+    if header.protocol != HANDSHAKE {
         c.mark(id, .Fault(.Handshake))
         return .Reject
     }

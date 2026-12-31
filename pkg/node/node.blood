@@ -2,7 +2,19 @@ namespace node
 
 pub struct Error { pub reason: str }
 
-priv const OUTGOING_SLOTS: u64 = 256
+/// Descriptors besides those of the connections: the files of the databases, the API and metrics
+/// sockets, the listeners and the logs.
+priv const OTHER_DESCRIPTORS: u64 = 1_024
+
+/// Slots of the outbound connections: the established targets, the warm valency of the local roots
+/// and room for peers that change tier, but at least the 256 that the defaults need.
+priv fn outgoing_slots(config: peers.Config, file: topology.Topology) -> u64 {
+    let warm: u64 = 0
+    for root in file.local_roots { warm += root.warm.to_u64() }
+    let count = std.num.max(config.targets.established, config.sync_targets.established)
+        + std.num.max(config.targets.established_big, config.sync_targets.established_big) + warm + 64
+    std.num.min(16_777_216u64, std.num.max(256u64, count))
+}
 
 /// One owner publishes the selected branch. Peers and clients have their own
 /// bounded queues. Neither healthy nor slow sessions own the ledger writer.
@@ -17,13 +29,14 @@ priv struct Node {
     output: cbor.Encoder = cbor.Encoder.new()
     epoch_slots: u64
     genesis_mode: bool
-    trust: selector.Topology
+    min_big_ledger_peers: u64
+    /// The database directory, which holds the caught-up marker.
+    database: str
     availability: bool = false
     bulk: bool = false
     samples: Samples
     release: rejection.Release
     pool_policy: admit.Capacity
-    pool_epoch: u64
     log: operator.Log
     failure: Option<str> = .None
     failures: u64 = 0
@@ -33,6 +46,11 @@ priv struct Node {
     processed: u64 = 0
     last_progress_ms: u64
     delay_ms: Option<u64> = .None
+    /// The pool id of the newest block, for the tip metrics.
+    issuer: Option<[u8; 28]> = .None
+    /// The Genesis State Machine after the last selection round.
+    gsm: density.Mode = .PreSyncing
+    block_delays: monitor.FetchDelays = monitor.FetchDelays.new()
 }
 
 priv fn timeout(now: u64, deadline: Option<u64>, maximum: u64) -> u64 {
@@ -95,15 +113,17 @@ priv fn at_limit(log: operator.Log, limit: Option<operator.StopAt>, tip: wire.Ti
     reached
 }
 
-// One selection round. It also gives the fetch mode that the peer governor needs.
+// One selection round. It also gives the fetch mode and the state that the peer governor needs.
 priv fn evaluate(mut n: Node, now: density.Now) -> syncer.Step
-    needs { headers.Native, std.tasks.Tasks } fails { Error, headers.NativeFault } {
+    needs { headers.Native, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
+    fails { Error, std.sys.IoError, headers.NativeFault } {
     let step = n.sync.step(now, n.ledger, n.history) catch {
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
         e => fail Error { reason: "selection failed: $e" },
     }
     n.bulk = step.fetch != .Deadline
     n.availability = step.availability
+    record_state(mut n, step.mode)?
     step
 }
 
@@ -121,7 +141,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
     // With the defaults a far node keeps the root target at 0 and never asks a bootstrap peer.
     let opening = clock()
     let _ = evaluate(mut n, opening)?
-    n.network.chain(opening.mono_ms, n.sync.timeline().tip(), young(n, opening), n.bulk)
+    n.network.chain(opening.mono_ms, immutable_slot(n), n.gsm == .CaughtUp, n.bulk)
     loop {
         let now = clock()
         match guard.poll()? {
@@ -138,6 +158,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
             .None => {},
         }
         connect(mut n, mut dns, mut links, mut inbound, now)?
+        if n.network.ledger_wanted() { offer_ledger_pools(mut n, now.mono_ms)? }
         let delay_ns = timeout(now.mono_ms, n.network.wakeup(), wait_ms) * 1_000_000
         if delay_ns > 0 {
             // A delayed transaction pull can become due without fresh input.
@@ -171,7 +192,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
             }
         }
         let after = clock()
-        n.network.chain(after.mono_ms, n.sync.timeline().tip(), young(n, after), n.bulk)
+        n.network.chain(after.mono_ms, immutable_slot(n), n.gsm == .CaughtUp, n.bulk)
         let before = n.pool.revision()
         let api_work = data.turn(mut db, n.history, mut n.ledger, n.sync.timeline(), mut n.pool, n.release,
             launch, profile, after.mono_ms, after.unix_ms) catch {
@@ -193,6 +214,8 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
             serve.Error { reason } => fail Error { reason },
             _ => ?,
         }
+        for line in n.front.take_notices() { report(n.log, .Warn, line) }
+        if db.check_kept() is .Some(line) { report(n.log, .Warn, line) }
         dispatch(mut n, mut links, mut inbound, after.mono_ms)?
         let writing = n.history.write_part(mut db) catch { e => fail Error { reason: e.describe() } }
         let end = clock()
@@ -261,11 +284,11 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
         e => fail Error { reason: "--governance-documents: $e" },
     }
     let policy = peer_config(settings.peers, settings.entry, profile.reference.node, genesis_mode, std.bytes.load_u64_be(seed, 0))
+    let outgoing = outgoing_slots(policy, roots.topology)
     let minimum = policy.min_big_ledger_peers
     let network = manager(move policy, roots)?
-    let trust = selection_policy(roots.topology, network.shares(), minimum)
     let config = selector.Config.reference(if genesis_mode { .Genesis } else { .Praos }, p.security_param, p.byron.per_epoch)
-    config.topology = trust
+    config.topology = selection_policy(roots.topology, network.shares(), minimum)
     config.chain.caught_up_jitter_ms = std.bytes.load_u64_be(seed, 8) % 300_001
     let incoming = serve.Config {
         magic: p.network_magic, system_start_s: p.system_start, epoch_slots: p.byron.per_epoch,
@@ -276,7 +299,13 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     let front = serve.Server.new(settings, incoming, profile, launch, state) catch {
         serve.Error { reason } => fail Error { reason },
     }
-    let snapshots = serve.inbound_slots(settings.admission) + OUTGOING_SLOTS + api.slots(settings)
+    // Each connection and each table of RocksDB takes a descriptor: raise the soft limit first.
+    let accepted = if settings.accept_limit is .Some(limit) { limit.hard } else { settings.admission.peers }
+    let descriptors = lifecycle.raise_descriptors()
+    if descriptors != 0 && descriptors < accepted.saturating_add(outgoing + OTHER_DESCRIPTORS) {
+        report(settings.log, .Warn, "the limit of open files is $descriptors, too low for $accepted inbound and $outgoing outbound connections: raise LimitNOFILE or ulimit -n")
+    }
+    let snapshots = serve.inbound_slots(settings.admission) + outgoing + api.slots(settings)
     let db = store.open(settings.database_path, identity, true, store.SnapshotLimits { count: snapshots }) catch {
         e => fail Error { reason: e.describe() },
     }
@@ -294,6 +323,7 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     defer { let _ = metrics.shutdown(drain_budget(mut draining, settings.shutdown_ns)) }
     for warning in metrics.warnings() { report(settings.log, .Warn, warning) }
     let boot = Starting { target: db.height(), samples: Samples { path: settings.database_path.clone() } }
+    let checking = std.perf.now_ns()
     if settings.validate_db {
         let _ = db.verify_while({ _ => startup_turn(mut boot, mut guard, mut metrics, 0) }) catch {
             store.Error.Interrupted => { if boot.fault is .Some(io) { fail io }; return },
@@ -303,12 +333,15 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     let replay = chainstore.Recovery.new(state, p.security_param) catch { e => fail Error { reason: e.describe() } }
     if !settings.validate_db {
         replay.use_local(db) catch { e => fail Error { reason: e.describe() } }
+        // This node validated and committed its stored blocks, under the rules of its identity.
+        replay.reapply()
     }
     let saved = replay.checkpoint_height()
+    let (doing, done) = if settings.validate_db { ("validating", "validated") } else { ("replaying", "replayed") }
     if saved > 0 {
-        report(settings.log, .Info, "validating ${db.height()} stored blocks against local checkpoint at height $saved")
+        report(settings.log, .Info, "$doing ${db.height()} stored blocks against local checkpoint at height $saved")
     } else if db.height() > 0 {
-        report(settings.log, .Info, "validating ${db.height()} stored blocks from genesis")
+        report(settings.log, .Info, "$doing ${db.height()} stored blocks from genesis")
     }
     loop {
         if !startup_turn(mut boot, mut guard, mut metrics, replay.checked()) {
@@ -322,8 +355,11 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
         chainstore.Error.Store { error: .Interrupted } => { if boot.fault is .Some(io) { fail io }; return },
         e => fail Error { reason: e.describe() },
     }
+    let spent_ms = (std.perf.now_ns() - checking) / 1_000_000
     if saved > 0 {
-        report(settings.log, .Info, "recovered from local checkpoint at height $saved; replayed ${state.height - saved} blocks")
+        report(settings.log, .Info, "recovered from local checkpoint at height $saved; $done ${state.height - saved} blocks in $spent_ms ms")
+    } else if state.height > 0 {
+        report(settings.log, .Info, "$done ${state.height} stored blocks from genesis in $spent_ms ms")
     }
     if guard.stopping()? { return }
     if at_limit(settings.log, settings.stop_at, db.tip()) {
@@ -334,7 +370,15 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     let jump: Option<u64> = if genesis_mode && (settings.chain_sync_jumping ?? true) {
         .Some(settings.jump_slots ?? 4320)
     } else { .None }
-    let sync = syncer.Coordinator.new(move config, clock(), mut state, history, jump) catch {
+    let rules = syncer.Rules {
+        release: if settings.entry is .Dingo | .DingoImage { .Dingo }
+            else if profile.reference.node.starts_with("11.") { .Node11 } else { .Node10 },
+        deadline_peers: (settings.max_concurrency_deadline ?? 1).to_u64(),
+        seed: std.bytes.load_u64_be(seed, 24),
+    }
+    // `State.new` starts caught up only when the chain is not too old.
+    let caught_up = was_caught_up(settings.database_path)?
+    let sync = syncer.Coordinator.new(move config, clock(), mut state, history, jump, caught_up, rules) catch {
         e => fail Error { reason: "cannot open the volatile header window: $e" },
     }
     let pool_policy: admit.Capacity = if settings.entry is .Dingo | .DingoImage {
@@ -343,21 +387,22 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     } else { .Blocks(settings.mempool_bytes) }
     let marks = mempool.Watermarks { evict: settings.mempool_evict_bytes, reject: settings.mempool_reject_bytes }
     let pool = mempool.Pool.new(mempool.Base.from_tip(state.point().point), admit.capacity(state, pool_policy), pool_seed, marks)
-    let pool_epoch = state.account.epoch()
-    network.set_ledger_pools(state.account.leader_snapshot())
     let n = Node {
         ledger: state, history, sync, network, front, pool, epoch_slots: p.byron.per_epoch,
-        genesis_mode, trust, release: admit.release(profile.reference.node), pool_policy,
-        pool_epoch, log: settings.log, samples: move boot.samples,
+        genesis_mode, min_big_ledger_peers: minimum, database: settings.database_path.clone(),
+        gsm: if caught_up { .CaughtUp } else { .PreSyncing },
+        release: admit.release(profile.reference.node), pool_policy,
+        log: settings.log, samples: move boot.samples,
         last_progress_ms: clock().mono_ms,
     }
+    n.issuer = stored_issuer(n, db)?
     let dns = resolver.Resolver.open(resolver.Config { source: resolver.Source.system(), families: families(settings), timing: resolver.TIMING }) catch {
         std.os.Errno { code } => fail std.sys.io_of(code, "resolver"),
         _ => ?,
     }
     defer dns.close() ?? ()
     let links = uplink.Uplink.open(uplink.Config { magic: p.network_magic, sharing: n.network.shares(),
-        duplex: settings.relay.is_some() && dialect != .Legacy, socket: transport.Limits { max_conns: OUTGOING_SLOTS } }) catch {
+        duplex: settings.relay.is_some() && dialect != .Legacy, socket: transport.Limits { max_conns: outgoing } }) catch {
         std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
         e => fail Error { reason: "outbound handshake: $e" },
     }
@@ -369,6 +414,9 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     }
     let inbound = serve.listen_all(settings, incoming) catch { serve.Error { reason } => fail Error { reason }, _ => ? }
     defer { let _ = n.front.shutdown(move inbound, mut db, mut n.pool, drain_budget(mut draining, settings.shutdown_ns)) }
+    // Dial from the listening port, as the reference and Dingo do, so that peer sharing names an
+    // address that others can dial. The legacy subscription takes any port.
+    if dialect != .Legacy { links.dial_from(dial_sources(settings.entry, serve.peer_addresses(inbound))) }
     let data = api.open(settings, identity, launch, profile, version, started.unix_ms, pool_seed, move documents) catch {
         std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
         e => fail Error { reason: "data API: $e" },

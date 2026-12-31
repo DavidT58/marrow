@@ -271,9 +271,10 @@ def listening_port(port):
         return False
 
 
-def ready(lab, db, run, height, expected):
+def ready(lab, db, run, height, expected, validate):
     """Watch a restart from its launch: neither socket serves before the recovery ends, then
-    only the stored tip. The log names the checkpoint that it loaded."""
+    only the stored tip. The log names the checkpoint that it loaded, and whether it replayed
+    the stored blocks or, with --validate-db, validated them."""
     wanted = lab.chain.point(height)
     recovering = served = 0
     deadline = time.monotonic() + 900
@@ -301,12 +302,14 @@ def ready(lab, db, run, height, expected):
         time.sleep(0.02)
     log = run.log.read_text()
     if expected is None:
-        assert f'validating {height} stored blocks from genesis' in log and 'checkpoint' not in log, log[-600:]
+        doing, done = ('validating', 'validated') if validate else ('replaying', 'replayed')
+        assert f'{doing} {height} stored blocks from genesis' in log and 'checkpoint' not in log, log[-600:]
+        assert f'{done} {height} stored blocks from genesis in ' in log, log[-600:]
         replayed = height
     else:
         replayed = height - expected
-        assert f'validating {height} stored blocks against local checkpoint at height {expected}' in log, log[-600:]
-        assert f'recovered from local checkpoint at height {expected}; replayed {replayed} blocks' in log, log[-600:]
+        assert f'replaying {height} stored blocks against local checkpoint at height {expected}' in log, log[-600:]
+        assert f'recovered from local checkpoint at height {expected}; replayed {replayed} blocks in ' in log, log[-600:]
     assert run.listening() == height and recovering > 0, (run.listening(), recovering)
     with lab.client(db) as client:
         found = answers(client)
@@ -322,8 +325,9 @@ def ready(lab, db, run, height, expected):
 def restart(lab, db, disk, *options):
     """A restart without a peer, checked by `ready`."""
     run = Node(lab, db, *options)
-    expected = None if '--validate-db' in options else disk.checkpoint()
-    return run, ready(lab, db, run, disk.height, expected)
+    validate = '--validate-db' in options
+    expected = None if validate else disk.checkpoint()
+    return run, ready(lab, db, run, disk.height, expected, validate)
 
 
 def compare_stock(lab, db, what):

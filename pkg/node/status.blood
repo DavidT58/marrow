@@ -18,6 +18,7 @@ priv struct Samples {
     path: str
     next_ms: u64 = 0
     last: lifecycle.Resources = lifecycle.Resources {}
+    usage: Option<monitor.Usage> = .None
 }
 
 // Never read procfs or stat the filesystem for each block. A wholly full
@@ -27,32 +28,58 @@ priv fn sample_resources(mut samples: Samples, now: u64, mut state: monitor.Stat
         samples.last = lifecycle.resources(samples.path)
         samples.next_ms = now.saturating_add(5000)
     }
+    // [[health]] takes Dingo's process measures in the turns that sample here.
+    if state.usage is .Some(usage) { samples.usage = .Some(usage.clone()) }
+    state.usage = samples.usage.clone()
     state.resident_bytes = samples.last.resident_bytes
     state.disk_available_bytes = samples.last.available_bytes
     state.disk_capacity_bytes = samples.last.capacity_bytes
     state.database_ok = samples.last.available_bytes != .Some(0)
 }
 
+priv fn tier(t: peers.Tier) -> monitor.Tier {
+    monitor.Tier { known: t.known, established: t.established, active: t.active }
+}
+
 priv fn health(n: Node, now: density.Now, db: store.Store, front: transport.Stats, upstream: transport.Stats)
-    -> monitor.State fails { Error } {
+    -> monitor.State needs { std.sys.Fs } fails { Error } {
     let counts = n.network.counts()
     let incoming = n.front.inbound()
     let connected = counts.established + counts.established_big
     let outgoing = connected.saturating_sub(n.network.promoted_inbound()) + n.network.released_outbound()
     let duplex = n.front.duplex()
+    let census = n.front.census(now.mono_ms * 1_000_000)
     let peers = monitor.Peers {
         connected: .Some(connected), known: .Some(counts.known), established: .Some(counts.established),
         active: .Some(counts.active), root: .Some(counts.roots), inbound: .Some(incoming), outbound: .Some(outgoing),
         duplex: .Some(duplex), unidirectional: .Some((incoming + outgoing).saturating_sub(duplex)),
+        promoted: .Some(n.network.promoted_inbound()),
+        split: .Some(monitor.Split {
+            local: tier(counts.local), bootstrap: tier(counts.bootstrap), non_root: tier(counts.non_root),
+            big: monitor.Tier { known: counts.known_big, established: counts.established_big, active: counts.active_big },
+        }),
+        // The reference counts a dialled connection that still serves its peer as inbound, and
+        // each established peer once as outbound, over whichever connection it uses.
+        connections: .Some(monitor.Connections {
+            inbound: incoming + census.dialled, outbound: connected, full_duplex: census.full_duplex,
+            idle: census.idle, cold: census.cold, warm: census.warm, hot: census.hot,
+        }),
     }
     let used = n.pool.used()
-    let bytes = if n.pool_policy is .Retained(_) { used.retained_bytes } else { used.bytes }
+    // `serve` alone bounds its pool by retained bytes; `serve` alone reports Dingo's measures.
+    let dingo = n.pool_policy is .Retained(_)
+    let bytes = if dingo { used.retained_bytes } else { used.bytes }
     let pool = monitor.Mempool { txs: n.pool.len(), bytes, processed: .Some(n.processed),
         rejected: .Some(n.front.responder.rejected) }
     let errors = monitor.Errors { rejected_blocks: .Some(n.rejected), rejected_headers: .Some(n.bad_headers),
         peer_failures: .Some(n.failures) }
+    let block_fetch = n.block_delays.metrics()
+    let served = n.front.responder.served
+    let gsm: u64 = match n.gsm { .PreSyncing => 0, .Syncing => 1, .CaughtUp => 2 }
     let state = monitor.State { peers, mempool: .Some(pool), errors, tick_mono_ms: .Some(now.mono_ms),
-        chain_switches: .Some(n.rollbacks), block_delay_ms: n.delay_ms }
+        chain_switches: .Some(n.rollbacks), block_fetch, gsm: .Some(gsm),
+        served: monitor.Served { headers: served.headers, updates: served.updates, blocks: served.blocks,
+            latest: served.latest } }
     let progress = n.sync.progress()
     if progress.observed.point is .At { slot, .. } { state.observed_slot = .Some(slot) }
     state.downloaded_slot = progress.downloaded
@@ -81,19 +108,49 @@ priv fn health(n: Node, now: density.Now, db: store.Store, front: transport.Stat
     })
     if n.history.immutable() is .At { slot, .. } { state.immutable_slot = .Some(slot) }
     state.wall_slot = n.sync.timeline().monitor_slot(now.unix_ms) catch { e => fail Error { reason: "wall slot: $e" } }
+    // Dingo takes a block at the tip within 3k/f slots of the clock. An epoch has 10k/f slots.
+    let window_ms: u64 = 0
     if n.ledger.tip is .Some(tip) {
         let at = n.sync.timeline().epoch_of(tip.slot) catch { e => fail Error { reason: "tip time: $e" } }
         let era = n.sync.timeline().era_of(tip.slot) catch { e => fail Error { reason: "tip era: $e" } }
         state.epoch_length = .Some(era.params.epoch_length)
+        // The blocks and slots of the chain fragment above the immutable point. A chain of at most
+        // k blocks is the whole fragment, whose first block counts as block 1, so that a Byron
+        // boundary block 0 does not count.
         let density: Option<monitor.Density> = if n.history.immutable() is .At { slot, .. } && slot < tip.slot {
             let .Some(height) = n.history.fork_height(n.history.immutable()) else { fail Error { reason: "lost immutable anchor" } }
             .Some(monitor.Density { blocks: n.ledger.height - height, slots: tip.slot - slot })
+        } else if n.history.immutable() is .Origin && n.history.change(1) is .Some(first) {
+            .Some(monitor.Density {
+                blocks: tip.number.saturating_sub(std.num.max(first.block.header.number, 1)),
+                slots: tip.slot.saturating_sub(first.block.header.slot),
+            })
         } else { .None }
         state.tip = .Some(monitor.Tip { slot: tip.slot, block: tip.number, epoch: at.epoch,
-            slot_in_epoch: at.slot_in_epoch, hash: tip.hash, parent: tip.previous, density })
+            slot_in_epoch: at.slot_in_epoch, hash: tip.hash, parent: tip.previous, issuer: n.issuer, density })
+        window_ms = era.params.epoch_length * 3 / 10 * era.params.slot_length_ms
     } else {
         let first = n.sync.timeline().era_of(0) catch { e => fail Error { reason: "origin era: $e" } }
         state.epoch_length = .Some(first.params.epoch_length)
+        window_ms = first.params.epoch_length * 3 / 10 * first.params.slot_length_ms
     }
+    if dingo { dingo_facts(n, now, window_ms, mut state) }
     state
+}
+
+/// What Dingo's metrics need beyond the common facts: the block fetch counts with the newest
+/// blocks for the rings, and, in the turns in which [[sample_resources]] samples, the process and
+/// data directory measures. `window_ms` is 3k/f slots, at which Dingo takes a block at the tip.
+priv fn dingo_facts(n: Node, now: density.Now, window_ms: u64, mut state: monitor.State) needs { std.sys.Fs } {
+    let newest: [Option<(u64, u64)>; 16] = [.None; 16]
+    for i in 0..std.num.min(16u64, n.ledger.height) {
+        if n.history.change(n.ledger.height - i) is .Some(change) {
+            newest[i] = .Some((change.block.header.number, change.block.header.slot))
+        }
+    }
+    let fetched = n.block_delays.fetched(window_ms, newest)
+    // Like Dingo, show no delay before a block came at the tip.
+    state.block_delay_ms = if fetched.tip.blocks > 0 { n.delay_ms } else { .Some(0) }
+    state.fetched = .Some(fetched)
+    if now.mono_ms >= n.samples.next_ms || n.samples.usage is .None { state.usage = .Some(monitor.usage(n.samples.path)) }
 }

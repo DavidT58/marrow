@@ -66,6 +66,25 @@ pub fn Change.delegations(c: Change) -> staking.Delegations {
     out
 }
 
+/// Adds the pool registrations that the block changed, as they were before it.
+pub fn Change.collect_registrations(c: Change, mut out: staking.Registrations) {
+    c.journal.effects.stake.collect_registrations(mut out)
+    c.journal.effects.voters.collect_registrations(mut out)
+}
+
+/// [[Change.collect_registrations]] for the mempool's overlay, which is newer than every block:
+/// collect it last.
+pub fn State.collect_pending_registrations(s: State, mut out: staking.Registrations) {
+    if s.pending is .Some(pending) {
+        pending.tick.effects.stake.collect_registrations(mut out)
+        pending.tick.effects.voters.collect_registrations(mut out)
+    }
+    for changed in s.staged {
+        changed.stake.collect_registrations(mut out)
+        changed.voters.collect_registrations(mut out)
+    }
+}
+
 pub fn Change.committee_changed(c: Change) -> bool {
     c.crossed_epoch || c.journal.effects.voters.committee_changed()
 }
@@ -201,6 +220,15 @@ pub fn State.prepare(s: State, header: [u8]) -> forecast.Prepared needs { header
     .Praos { proof: headerstate.prepare(header, view.kind, nonce, s.header_params) }
 }
 
+/// Which checks a block needs. Only [[State.reapply]] makes `Reapply`: the type is private.
+@derive(Copy)
+priv enum Mode {
+    /// A block from anywhere: every rule.
+    Validate
+    /// A block that this node validated and committed with the header hash `expected`.
+    Reapply { expected: [u8; 32] }
+}
+
 /// Apply a single original, disk-format block. The caller checks wall-clock
 /// admission for live inputs and publishes this branch only after a durable commit.
 pub fn State.apply(mut s: State, raw: [u8]) -> Change
@@ -211,13 +239,30 @@ pub fn State.apply(mut s: State, raw: [u8]) -> Change
 /// Prepared data for another block, era or nonce cannot authorize this block.
 pub fn State.apply_prepared(mut s: State, raw: [u8], prepared: forecast.Prepared) -> Change
     needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
+    s.transition(raw, prepared, .Validate)?
+}
+
+/// [[State.apply]] for a block that this node validated and committed (the reference's reapply).
+/// The header hash must be `expected_hash` and the body must match the header; the state changes,
+/// the [[Change]] and its undo are those of `apply`. It skips the header's VRF proof, KES and
+/// certificate signatures and leader threshold, the Byron header and delegation certificate
+/// signatures, the witness signatures, Plutus evaluation and the classification of stored
+/// programs; `phase2_valid` is the block's. A block from a peer, a local client, an import or
+/// `--validate-db` takes [[State.apply]].
+pub fn State.reapply(mut s: State, raw: [u8], expected_hash: [u8; 32]) -> Change
+    needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
+    s.transition(raw, .Direct, .Reapply { expected: expected_hash })?
+}
+
+priv fn State.transition(mut s: State, raw: [u8], prepared: forecast.Prepared, mode: Mode) -> Change
+    needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
     if s.pending.is_some() { fail .Internal { reason: "clear pending transactions before applying a block" } }
     let info = blocks.inspect(raw, s.byron_slots) catch { cbor.Error { at, fault } => fail malformed(at, fault) }
     let prior = s.time.current_era()
     let epoch = s.account.epoch()
     let j = journal(mut s)
     let link = try {
-        advance(mut s, info, raw, prior, mut j, prepared)?
+        advance(mut s, info, raw, prior, mut j, prepared, mode)?
     } catch {
         problem => {
             rollback(mut s, move j)?
@@ -233,7 +278,15 @@ pub fn State.apply_prepared(mut s: State, raw: [u8], prepared: forecast.Prepared
     Change { hash, block: info, transactions: s.transactions - j.transactions, crossed_epoch, journal: j }
 }
 
-priv fn advance(mut s: State, info: blocks.Block, raw: [u8], prior: u64, mut j: Journal, prepared: forecast.Prepared) -> consensus.Link
+// A committed block must be the one that the store recorded.
+priv fn check_committed(mode: Mode, hash: [u8; 32]) fails { Error } {
+    if mode is .Reapply { expected } && hash != expected {
+        fail .Refused { rule: "hash", detail: "the header differs from that of the committed block" }
+    }
+}
+
+priv fn advance(mut s: State, info: blocks.Block, raw: [u8], prior: u64, mut j: Journal, prepared: forecast.Prepared,
+    mode: Mode) -> consensus.Link
     needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault } {
     let h = info.header
     s.time.advance(h.slot) catch { e => fail .Refused { rule: "clock", detail: "$e" } }
@@ -241,22 +294,26 @@ priv fn advance(mut s: State, info: blocks.Block, raw: [u8], prior: u64, mut j: 
     if h.kind.to_u64().saturating_sub(1) != era {
         fail .Refused { rule: "era", detail: "kind ${h.kind} at slot ${h.slot}, active era index $era" }
     }
-    if era == 0 { return byron_block(mut s, info, raw, mut j, prepared)? }
+    if era == 0 { return byron_block(mut s, info, raw, mut j, prepared, mode)? }
     let at = s.time.epoch_of(h.slot) catch { e => fail .Refused { rule: "epoch", detail: "$e" } }
     let position = begin_slot(mut s, prior, h.kind, h.slot, at, mut j)?
     if s.view.is_none() { s.view = .Some(leader_view(s.time, s.protocol, s.stake, s.account.leader_snapshot())?) }
     let .Some(view) = s.view else { fail .Internal { reason: "no ledger view after tick" } }
     let bytes = raw[info.start..info.end]
     let headerstate.Applied { header, delta } = try {
-        match prepared {
-            .Direct | .Byron { .. } => s.headers.apply(bytes, view, s.header_params)?,
-            .Praos { proof } => s.headers.apply_prepared(bytes, proof, view, s.header_params)?,
+        match mode {
+            .Reapply { .. } => s.headers.reapply(bytes, view, s.header_params)?,
+            .Validate => match prepared {
+                .Direct | .Byron { .. } => s.headers.apply(bytes, view, s.header_params)?,
+                .Praos { proof } => s.headers.apply_prepared(bytes, proof, view, s.header_params)?,
+            },
         }
     } catch {
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
         e => fail .Refused { rule: "header", detail: "$e" },
     }
     j.header = .Some(delta)
+    check_committed(mode, header.link.hash)?
     s.checkpoints.check(header.link.number, header.link.hash) catch { e => fail .Refused { rule: "checkpoint", detail: "$e" } }
     consensus.check_body_version(header.link.kind, header.protocol_major, s.protocol.current.protocol_version.major,
         s.network == .Mainnet, s.node) catch { e => fail .Refused { rule: "header version", detail: "$e" } }
@@ -266,7 +323,7 @@ priv fn advance(mut s: State, info: blocks.Block, raw: [u8], prior: u64, mut j: 
         e => fail .Refused { rule: "TxSeq", detail: "$e" },
     }
     let total = if transactions.is_empty() { Totals {} } else {
-        apply_transactions(mut s, position, transactions, mut j.effects)?
+        apply_transactions(mut s, position, transactions, mode, mut j.effects)?
     }
     let producer: Option<[u8; 28]> = if header.leader is .Pool { .. } { .Some(header.pool) } else { .None }
     s.account.record(producer, total.fees, total.donations, mut j.account) catch {
@@ -282,7 +339,8 @@ priv fn advance(mut s: State, info: blocks.Block, raw: [u8], prior: u64, mut j: 
     move header.link
 }
 
-priv fn byron_block(mut s: State, info: blocks.Block, raw: [u8], mut j: Journal, prepared: forecast.Prepared) -> consensus.Link
+priv fn byron_block(mut s: State, info: blocks.Block, raw: [u8], mut j: Journal, prepared: forecast.Prepared,
+    mode: Mode) -> consensus.Link
     needs { headers.Native } fails { Error, headers.NativeFault } {
     let h = info.header
     let bytes = raw[info.start..info.end]
@@ -303,13 +361,14 @@ priv fn byron_block(mut s: State, info: blocks.Block, raw: [u8], mut j: Journal,
         fail .Refused { rule: "genesis", detail: "missing boundary block" }
     }
     let hash = headers.header_hash(h.kind, bytes)?
+    check_committed(mode, hash)?
     let link = consensus.Link {
         kind: if ebb { .Boundary } else { .Byron },
         slot: h.slot, number: h.number, hash, previous: h.previous,
     }
     consensus.check_link(s.tip, link, s.byron_slots, .None) catch { e => fail .Refused { rule: "link", detail: "$e" } }
     s.checkpoints.check(h.number, hash) catch { e => fail .Refused { rule: "checkpoint", detail: "$e" } }
-    let delta = s.byron.apply(mut s.coins, info, raw, prepared) catch {
+    let delta = s.byron.apply(mut s.coins, info, raw, prepared, mode) catch {
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
         e => fail .Refused { rule: "Byron", detail: "$e" },
     }

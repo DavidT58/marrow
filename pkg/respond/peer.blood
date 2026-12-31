@@ -3,11 +3,9 @@ namespace respond
 
 priv const SECOND_NS: u64 = 1_000_000_000
 // The reference waits of the server for the peer's next message (ouroboros-network
-// f4bf3dd066553e48695800a4df0c5b0870060400): `ChainSyncIdleTimeout` of the inbound side and
-// `timeLimitsKeepAlive`. TxSubmission2 gives its own limit.
-priv const CHAIN_SYNC_IDLE_NS: u64 = 3_373 * SECOND_NS
+// f4bf3dd066553e48695800a4df0c5b0870060400): `timeLimitsKeepAlive`, and the two waits of [[Config]].
+// TxSubmission2 gives its own limit.
 priv const KEEP_ALIVE_NS: u64 = 97 * SECOND_NS
-priv const INBOUND_IDLE_NS: u64 = 5 * SECOND_NS
 // The input that the reference holds for KeepAlive while a reply is due (`keepAliveProtocolLimits`,
 // same revision): 1280 bytes and one SDU header, plus 10 %. Each message counts as one SDU.
 priv const KEEP_ALIVE_QUEUE_BYTES: u64 = 1_416
@@ -38,12 +36,17 @@ struct PeerConn {
     work: Work
     mode: Activation
     active: u16 = 0
+    /// Since when no protocol is active: the handshake or the last MsgDone.
+    quiet_ns: u64
     initiating: bool
     idle_deadline: Option<u64> = .None
     /// Both sides offered peer sharing.
     sharing_agreed: bool
     sync: stream.ChainSyncServer
     sync_deadline: Option<u64>
+    /// [[Config.idle_ns]] and [[Config.chain_sync_idle_ns]].
+    idle_ns: u64
+    chain_sync_idle_ns: u64
     fetch: stream.BlockFetchServer
     inbound: poolwire.Inbound
     // A local timer, not a peer timeout. Backpressure does not extend it.
@@ -57,15 +60,19 @@ struct PeerConn {
     keepalive_deadline: Option<u64>
     paused_since: Option<u64>
     sharing: sharing.State
+    /// The protocol and the reason of the error that ends the connection.
+    failure: Option<(u16, Reason)> = .None
 }
 
 fn PeerConn.new(conn: u64, config: Config, sharing_agreed: bool, start: Start) -> PeerConn {
     let p = PeerConn {
-        mode: start.mode, initiating: start.initiating,
+        mode: start.mode, initiating: start.initiating, quiet_ns: start.now_ns,
         work: Work.new(conn),
         sharing_agreed,
         sync: stream.ChainSyncServer.headers(config.epoch_slots),
         sync_deadline: .None,
+        idle_ns: config.idle_ns,
+        chain_sync_idle_ns: config.chain_sync_idle_ns,
         fetch: stream.BlockFetchServer.new(),
         inbound: match config.pull {
             .Cardano { .. } => poolwire.Inbound.cardano(conn),
@@ -87,7 +94,7 @@ fn PeerConn.new(conn: u64, config: Config, sharing_agreed: bool, start: Start) -
 
 fn PeerConn.idle(mut p: PeerConn, now_ns: u64) {
     if p.active == 0 && !p.initiating && (p.mode is .Managed | .ManagedAny) {
-        p.idle_deadline = .Some(now_ns + INBOUND_IDLE_NS)
+        p.idle_deadline = .Some(now_ns.saturating_add(p.idle_ns))
     }
 }
 
@@ -121,6 +128,7 @@ fn PeerConn.settle(mut p: PeerConn, protocol: u16, now_ns: u64) {
     }
     if !done { return }
     p.active &= ~bit
+    if p.active == 0 { p.quiet_ns = now_ns }
     if p.mode == .Legacy { p.idle_deadline = .Some(now_ns) }
     else { p.idle(now_ns) }
 }
@@ -152,6 +160,14 @@ fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 
 /// Takes one message; `.Some` says why the connection has to be closed.
 fn PeerConn.receive(
+    mut p: PeerConn, protocol: u16, message: [u8], config: Config, mut intake: poolwire.Intake, now_ns: u64,
+) -> Option<Reason> needs { headers.Native } fails { headers.NativeFault } {
+    let refused = p.take_message(protocol, message, config, mut intake, now_ns)?
+    if refused is .Some(reason) { p.failure = .Some((protocol, reason)) }
+    refused
+}
+
+priv fn PeerConn.take_message(
     mut p: PeerConn, protocol: u16, message: [u8], config: Config, mut intake: poolwire.Intake, now_ns: u64,
 ) -> Option<Reason> needs { headers.Native } fails { headers.NativeFault } {
     // The reactor delivers buffered messages before the next expiry pass.
@@ -235,13 +251,30 @@ fn PeerConn.drain(
     mut out: cbor.Encoder,
     now_ns: u64,
 ) -> Result<bool, Reason> needs { store.Native } fails { store.Error } {
+    let wrote = p.append_payload(protocol, mut window, intake, candidates, mut sticky, mut db, pool, mut out, now_ns)?
+    if wrote is .Err(reason) { p.failure = .Some((protocol, reason)) }
+    wrote
+}
+
+priv fn PeerConn.append_payload(
+    mut p: PeerConn,
+    protocol: u16,
+    mut window: stream.ChainWindow,
+    intake: poolwire.Intake,
+    candidates: [sharing.Candidate],
+    mut sticky: sharing.Sticky,
+    mut db: store.Store,
+    pool: mempool.Pool,
+    mut out: cbor.Encoder,
+    now_ns: u64,
+) -> Result<bool, Reason> needs { store.Native } fails { store.Error } {
     let wrote: bool = try {
         match protocol {
             CHAIN_SYNC => {
                 if p.sync.next(mut window, db, mut out)? { return .Ok(true) }
                 // The server waits for the peer's next request: its limit runs.
-                if p.active & (1u16 << CHAIN_SYNC) != 0 && !p.sync.awaiting() && !p.sync.is_done() && p.sync_deadline is .None {
-                    p.sync_deadline = .Some(now_ns + CHAIN_SYNC_IDLE_NS)
+                if p.chain_sync_idle_ns != 0 && p.active & (1u16 << CHAIN_SYNC) != 0 && !p.sync.awaiting() && !p.sync.is_done() && p.sync_deadline is .None {
+                    p.sync_deadline = .Some(now_ns.saturating_add(p.chain_sync_idle_ns))
                 }
                 false
             },
@@ -291,4 +324,12 @@ fn PeerConn.drain(
         _ => ?,
     }
     .Ok(wrote)
+}
+
+/// The protocol and the reason of the error that ends the peer connection `conn`, until
+/// [[Responder.close]].
+pub fn Responder.failure(r: Responder, conn: u64) -> Option<(u16, Reason)> {
+    let .Some(slot) = r.index.lookup(conn) else { return .None }
+    if slot.kind != .Peer { return .None }
+    r.peers[slot.at].failure
 }

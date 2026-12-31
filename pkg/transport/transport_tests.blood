@@ -893,3 +893,146 @@ test "peer names the far end of a TCP connection and fails for a Unix or a gone 
         let _ = r.shutdown(0, mut events)
     }
 }
+
+/// Turns `r` until `n` connections were accepted, and answers the time then.
+priv fn until_accepted(mut r: Reactor, n: u64, mut events: Vec<Event>) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+    while accepted(events).len() < n {
+        assert std.perf.now_ns() < deadline
+        echo_turn(mut r, mut events)?
+    }
+    std.perf.now_ns()
+}
+
+/// Turns `r` for `ns`.
+priv fn turn_for(mut r: Reactor, ns: u64, mut events: Vec<Event>)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let end: u64 = std.perf.now_ns() + ns
+    while std.perf.now_ns() < end {
+        echo_turn(mut r, mut events)?
+    }
+}
+
+priv const MS: u64 = 1_000_000
+
+@timeout(ms: 20000)
+test "a paced listener delays its accepts from the soft limit and stops at the hard one" {
+    provide { std.sys.Host } {
+        let events: Vec<Event> = []
+        let r = Reactor.open(Limits {})?
+        defer { let _ = r.shutdown(0, mut events) }
+        let port: u16 = r.listen_tcp(std.sys.SocketAddr.localhost(0))?
+        // After the third accept the reference waits 100 ms, after the next ones 200 and 300 ms.
+        r.pace(0, Pacing { hard: 6, soft: 2, delay_ns: 400 * MS })?
+        let clients: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        defer { Vec.drain_with<std.os.Fd>(move clients) { move fd => std.sys.Net.close_quiet(move fd) } }
+        for _ in 0..7 { clients.push_linear(dial_tcp(port)?) }
+
+        let start: u64 = std.perf.now_ns()
+        let third: u64 = until_accepted(mut r, 3, mut events)?
+        assert third - start < 100 * MS
+        let fourth: u64 = until_accepted(mut r, 4, mut events)?
+        assert fourth - third >= 99 * MS
+        let fifth: u64 = until_accepted(mut r, 5, mut events)?
+        assert fifth - fourth >= 199 * MS
+        let sixth: u64 = until_accepted(mut r, 6, mut events)?
+        assert sixth - fifth >= 299 * MS
+        // At the hard limit the seventh waits in the kernel, also after the delay.
+        turn_for(mut r, 600 * MS, mut events)?
+        assert accepted(events).len() == 6 && r.stats().refused == 0
+        // A place after the delay: it is accepted at once.
+        assert r.drop_conn(accepted(events)[0], mut events)
+        let freed: u64 = std.perf.now_ns()
+        assert until_accepted(mut r, 7, mut events)? - freed < 200 * MS
+    }
+}
+
+@timeout(ms: 20000)
+test "outbound connections count, and a connection accepted at the hard limit is closed" {
+    provide { std.sys.Host } {
+        let events: Vec<Event> = []
+        let r = Reactor.open(Limits {})?
+        defer { let _ = r.shutdown(0, mut events) }
+        let port: u16 = r.listen_tcp(std.sys.SocketAddr.localhost(0))?
+        r.pace(0, Pacing { hard: 3, soft: 3, delay_ns: 100 * MS })?
+        r.set_outbound_count(1)
+        let first = dial_tcp(port)?
+        defer std.sys.Net.close_quiet(move first)
+        let _ = until_accepted(mut r, 1, mut events)?
+        // Two count now, and the listener is open. A third outbound one fills the limit, so the
+        // next connection is accepted and closed.
+        r.set_outbound_count(2)
+        let refused = dial_tcp(port)?
+        defer std.sys.Net.close_quiet(move refused)
+        let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+        while r.stats().refused == 0 {
+            assert std.perf.now_ns() < deadline
+            echo_turn(mut r, mut events)?
+        }
+        let got = std.bytes.Bytes.new()
+        while pull(refused, mut got)? {
+            assert std.perf.now_ns() < deadline
+        }
+        // Now full: the next one waits until a connection leaves the count.
+        let waits = dial_tcp(port)?
+        defer std.sys.Net.close_quiet(move waits)
+        turn_for(mut r, 300 * MS, mut events)?
+        assert accepted(events).len() == 1 && r.stats().refused == 1
+        r.set_outbound_count(1)
+        let _ = until_accepted(mut r, 2, mut events)?
+    }
+}
+
+@timeout(ms: 20000)
+test "a held connection is not read until its release, and closes when its peer goes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "mt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = tmp.join("s")?
+        let events: Vec<Event> = []
+        let r = Reactor.open(Limits {})?
+        defer { let _ = r.shutdown(0, mut events) }
+        r.listen_unix(path, 384)?
+        let client = dial_unix(path)?
+        // The hang-up below moves `client`, so a failure before it closes it here.
+        let run: Result<(), std.sys.IoError> = try {
+            let _ = until_accepted(mut r, 1, mut events)?
+            let id: u64 = accepted(events)[0]
+            r.hold(id, true)?
+            let message = frame(100, 7)
+            std.sys.Net.send(client, message.view_of())?
+            turn_for(mut r, 50 * MS, mut events)?
+            assert r.stats().received_bytes == 0
+            r.hold(id, false)?
+            let got = std.bytes.Bytes.new()
+            let deadline: u64 = std.perf.now_ns() + PATIENCE_NS
+            while got.len() < message.len() {
+                assert std.perf.now_ns() < deadline
+                echo_turn(mut r, mut events)?
+                let _ = pull(client, mut got)?
+            }
+            r.hold(id, true)?
+        }
+        std.sys.Net.close_quiet(move client)
+        run?
+        until_closed(mut r, .Eof, 1, mut events)?
+    }
+}
+
+test "a shared listener refuses a port that another listener holds" {
+    provide { std.sys.Host, std.os.Libc } {
+        let events: Vec<Event> = []
+        let first = Reactor.open(Limits {})?
+        defer { let _ = first.shutdown(0, mut events) }
+        let unused: Vec<Event> = []
+        let second = Reactor.open(Limits {})?
+        defer { let _ = second.shutdown(0, mut unused) }
+        let port: u16 = first.listen_tcp(std.sys.SocketAddr.localhost(0), true)?
+        // SO_REUSEPORT alone would let the two share the port.
+        let taken: Result<u16, std.sys.IoError> = try second.listen_tcp(std.sys.SocketAddr.localhost(port), true)
+        assert taken is .Err(_)
+    }
+}

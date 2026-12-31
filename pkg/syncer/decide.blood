@@ -1,0 +1,245 @@
+// Which peers fetch a body near the tip, and how long a ChainSync session may wait for the next
+// header, as the reference that the node stands in for does.
+//
+// cardano-node 10.1.4 to 11.2.4 (`Ouroboros.Network.BlockFetch.Decision`, deadline mode): a body
+// goes to at most `MaxConcurrencyDeadline` peers at once, ordered by the KeepAlive round trip
+// (`comparePeerGSV`: a peer with requests counts as 20 % faster, round trips within 5 % by a
+// salt), and one of the best may ask past that limit. The reference waits for the 60 s BlockFetch
+// limit when the chosen peer goes silent; here the next peer is asked after twice the expected
+// delivery and 500 ms.
+//
+// Dingo 0.103.3 (`ledger/chainsync.go`, `chainsync/blockfetch_select.go`): one peer, the one that
+// delivers fastest, and a second one ("shadow") when that one is slow; a silent one loses the
+// range after 5 s, doubled for each miss up to 30 s.
+namespace syncer
+
+/// The reference behaviour that a node stands in for.
+@derive(Copy, Eq, Show)
+pub enum Release {
+    /// cardano-node 10: one limit of 135 to 269 s for each connection.
+    Node10
+    /// cardano-node 11: 601 to 911 s drawn for each wait, none for a trustable local root.
+    Node11
+    /// Dingo 0.103.3: 601 to 911 s drawn for each wait, and its own BlockFetch choice.
+    Dingo
+}
+
+/// How the reference of a node waits and fetches.
+@derive(Copy)
+pub struct Rules {
+    pub release: Release = .Node10
+    /// `MaxConcurrencyDeadline`: the peers that fetch one body at once near the tip. Dingo has
+    /// its own rule.
+    pub deadline_peers: u64 = 1
+    /// Orders peers of like round trip and draws the ChainSync limits.
+    pub seed: u64 = 0
+}
+
+// The reference's `defaultGSV`, 500 ms each way, until the first KeepAlive response.
+priv const UNKNOWN_NS: u64 = 1_000_000_000
+// The reference's serialisation time of a byte, 4 Mbit/s.
+priv const NS_PER_BYTE: u64 = 2_000
+priv const SLACK_MS: u64 = 500
+// Dingo `blockfetchNearTipTimeout`, `blockfetchBusyTimeout` and
+// `shadowBlockfetchPrimarySlowThreshold`.
+priv const DINGO_FIRST_MS: u64 = 5_000
+priv const DINGO_LAST_MS: u64 = 30_000
+priv const DINGO_SLOW_NS: u64 = 250_000_000
+
+// The ChainSync limit after AwaitReply of a new session, as `pipeline.Config` takes it: the base
+// and the spread of the draws of each wait, in milliseconds.
+fn await_limits(release: Release, trusted: bool, mut rng: std.rand.Rng) -> (Option<u64>, u64) {
+    match release {
+        .Node10 => (.Some(135_000 + rng.below(134_001)), 0),
+        .Node11 if trusted => (.None, 0),
+        .Node11 | .Dingo => (.Some(601_000), 310_000),
+    }
+}
+
+// One peer as the choice sees it, for one block.
+@derive(Copy)
+struct Contender {
+    id: u64
+    /// The expected delivery, without the transfer of bytes.
+    latency_ns: u64
+    /// Has a range in flight.
+    busy: bool
+    /// Was late with a body.
+    slow: bool
+    /// Has a chain and no range that is overdue.
+    live: bool
+    /// The block is on its way from this peer, or came just now.
+    holds: bool
+    /// Would ask for the block at its next turn.
+    can: bool
+    /// Dingo: delivers fast enough that no second peer is asked.
+    fast: bool
+}
+
+@derive(Copy, Eq, Show)
+enum Choice {
+    Ask
+    /// A faster peer is to ask: if it does not, this one asks at its next turn.
+    Leave
+    /// The block is with as many peers as it goes to.
+    Held
+}
+
+// Whether the peer at `me` asks for the block now.
+fn choose(rules: Rules, peers: [Contender], me: u64) -> Choice {
+    let holders: u64 = 0
+    let fast = false
+    let better: u64 = 0
+    let served = false
+    for i in 0..peers.len() {
+        if i == me { continue }
+        let p = peers[i]
+        if p.holds {
+            holders += 1
+            served = true
+            if p.fast { fast = true }
+        } else if p.can {
+            served = true
+            if faster(rules, p, peers[me]) { better += 1 }
+        }
+    }
+    // The next body of a late peer waits behind the one that it still owes. It asks only for a
+    // block that no other peer holds or can ask for, and after a turn.
+    if !peers[me].live { return if served { .Held } else { .Leave } }
+    let limit: u64 = if rules.release != .Dingo { rules.deadline_peers }
+        else if holders > 0 && !fast { 2 }
+        else { 1 }
+    if holders + better < limit || holders > 0 && preferred(rules, peers, me) { return .Ask }
+    if holders < limit { .Leave } else { .Held }
+}
+
+// One of the reference's preferred peers, which may ask past the limit (`nPreferedPeers`).
+priv fn preferred(rules: Rules, peers: [Contender], me: u64) -> bool {
+    if rules.release == .Dingo || peers[me].slow || !peers[me].live { return false }
+    let ahead: u64 = 0
+    for i in 0..peers.len() {
+        if i != me && peers[i].live && faster(rules, peers[i], peers[me]) { ahead += 1 }
+    }
+    ahead < rules.deadline_peers
+}
+
+// `comparePeerGSV`: peers that were late last, then by latency, within 5 % by the salt.
+priv fn faster(rules: Rules, a: Contender, b: Contender) -> bool {
+    if a.slow != b.slow { return b.slow }
+    // The reference prefers a peer that it fetches from by 20 %.
+    let x = if rules.release != .Dingo && a.busy { a.latency_ns / 5 * 4 } else { a.latency_ns }
+    let y = if rules.release != .Dingo && b.busy { b.latency_ns / 5 * 4 } else { b.latency_ns }
+    if std.num.max(x, y) - std.num.min(x, y) < std.num.max(x, y) / 20 {
+        return std.rand.splitmix_mix(rules.seed ^ a.id) < std.rand.splitmix_mix(rules.seed ^ b.id)
+    }
+    x < y
+}
+
+/// The KeepAlive round trip of `id`, at the caller's time in milliseconds. Call it whenever it may
+/// have changed: it is smoothed as the reference smooths `PeerGSV`, with a time constant of
+/// 1000 s.
+pub fn Coordinator.latency(mut c: Coordinator, now: u64, id: u64, rtt_ns: u64) {
+    let .Some(i) = c.index.lookup(id) else { return }
+    if c.peers[i].rtt_seen_ns == rtt_ns { return }
+    let smoothed = match c.peers[i].rtt_ns {
+        .None => rtt_ns,
+        .Some(old) => {
+            let alpha = std.num.min(now.saturating_sub(c.peers[i].rtt_at_ms), 1_000_000)
+            if rtt_ns >= old { old + (rtt_ns - old) * alpha / 1_000_000 }
+            else { old - (old - rtt_ns) * alpha / 1_000_000 }
+        },
+    }
+    c.peers[i].rtt_ns = .Some(smoothed)
+    c.peers[i].rtt_seen_ns = rtt_ns
+    c.peers[i].rtt_at_ms = now
+}
+
+// A peer whose range is silent for too long is asked last until a range comes in time.
+// Dingo also counts the wait as its delivery time.
+fn lapse(mut p: Remote, release: Release, now: u64) {
+    if p.slow || !p.pipe.late(now) { return }
+    p.slow = true
+    if release == .Dingo { deliver_sample(mut p, DINGO_FIRST_MS) }
+}
+
+// Dingo's EWMA of the time to the first block, factor 0.2.
+fn deliver_sample(mut p: Remote, ms: u64) {
+    let ns = ms * 1_000_000
+    p.delivery_ns = .Some(match p.delivery_ns { .None => ns, .Some(old) => old / 5 * 4 + ns / 5 })
+}
+
+// Dingo asks a second peer unless the first delivers faster than 1.5 times the median of at least
+// three peers, else 250 ms.
+fn shadow_cutoff(peers: [Remote]) -> u64 {
+    let samples: Vec<u64> = []
+    for p in peers { if p.delivery_ns is .Some(ns) { samples.push(ns) } }
+    if samples.len() < 3 { return DINGO_SLOW_NS }
+    samples.sort()
+    samples[samples.len() / 2] / 2 * 3
+}
+
+priv fn estimate(release: Release, p: Remote) -> u64 {
+    if release == .Dingo && p.delivery_ns is .Some(ns) { return ns }
+    p.rtt_ns ?? UNKNOWN_NS
+}
+
+// How long the peer at `i` may be silent after a request before another peer is asked. `misses`
+// counts the late peers that already hold the block.
+fn Coordinator.patience(c: Coordinator, i: u64, misses: u64) -> u64 {
+    if c.rules.release == .Dingo {
+        return std.num.min(DINGO_FIRST_MS << std.num.min(misses, 3u64), DINGO_LAST_MS)
+    }
+    let p = c.peers[i]
+    SLACK_MS + 2 * (estimate(c.rules.release, p) + p.pipe.inflight().saturating_mul(NS_PER_BYTE)) / 1_000_000
+}
+
+// A candidate that loses the tie against our chain of equal length is not fetched.
+fn Coordinator.ties_lost(c: Coordinator, i: u64) -> bool {
+    let .Some(tip) = c.peers[i].pipe.candidate_tip() else { return true }
+    tip.number == c.peers[i].pipe.official_tip().number && c.choice.loses_tie(c.peers[i].id, tip.point)
+}
+
+priv fn Coordinator.contender(c: Coordinator, i: u64, block: pipeline.Marker, now: u64) -> Contender {
+    let p = c.peers[i]
+    let live = p.pipe.base().is_some() && !p.pipe.late(now)
+    Contender {
+        id: p.id,
+        latency_ns: estimate(c.rules.release, p),
+        busy: p.pipe.busy(),
+        slow: p.slow,
+        live,
+        holds: p.pipe.holds(block, now, c.patience(i, 0)),
+        can: live && p.pipe.can_fetch(block) && !c.ties_lost(i),
+        fast: p.delivery_ns is .Some(ns) && ns < c.cutoff_ns,
+    }
+}
+
+// The entries of the candidate of the peer at `i` that it may ask for now, near the tip, and the
+// patience for them.
+fn Coordinator.fetch_bound(mut c: Coordinator, i: u64, now: u64) -> (u64, u64) {
+    let .Some((_, head)) = c.peers[i].pipe.next_missing(0) else { return (std.u64.MAX, c.patience(i, 0)) }
+    let misses: u64 = 0
+    if c.rules.release == .Dingo {
+        for p in c.peers { if p.pipe.late(now) && p.pipe.requested(head) { misses += 1 } }
+    }
+    let from: u64 = 0
+    while c.peers[i].pipe.next_missing(from) is .Some((at, block)) {
+        let others: Vec<Contender> = []
+        let me: u64 = 0
+        for j in 0..c.peers.len() {
+            if c.peers[j].failed { continue }
+            if j == i { me = others.len() }
+            others.push(c.contender(j, block, now))
+        }
+        match choose(c.rules, others.view_of(), me) {
+            .Ask => {},
+            .Held => return (at, c.patience(i, misses)),
+            .Leave => if !(c.peers[i].deferred is .Some((point, turn)) && point == block.point && turn < c.turn) {
+                c.peers[i].deferred = .Some((block.point, c.turn))
+                return (at, c.patience(i, misses))
+            },
+        }
+        from = at + 1
+    }
+    (std.u64.MAX, c.patience(i, misses))
+}

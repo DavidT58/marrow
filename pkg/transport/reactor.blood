@@ -22,6 +22,36 @@ pub struct Limits {
     pub out_low: u64 = 65_536,
 }
 
+/// The reference `AcceptedConnectionsLimit` (`Ouroboros.Network.Server.RateLimiting` of
+/// ouroboros-network, the same from df3431f9 to f4bf3dd0). The paced listeners of one reactor share
+/// one count: their open connections and [[Reactor.set_outbound_count]]. After each accept a
+/// listener decides when it accepts the next one: below `soft` at once; from `soft` on, after
+/// `(count - soft) * delay / (hard - soft)`; from `hard` on, once fewer than `hard` are counted and
+/// `delay` has passed. Meanwhile new connections stay in the kernel's queue. A connection that is
+/// accepted while `hard` are counted is closed at once, as the reference does.
+@derive(Copy, Eq, Show)
+pub struct Pacing {
+    pub hard: u64,
+    pub soft: u64,
+    pub delay_ns: u64,
+}
+
+/// When a paced listener accepts its next connection.
+@derive(Copy, Eq)
+priv enum Gate {
+    Open,
+    /// At this time on the clock of `std.perf.now_ns`.
+    After(u64),
+    /// The hard limit: once fewer than `hard` connections are counted, and not before this time.
+    Full(u64),
+}
+
+@derive(Copy)
+priv struct Accepting {
+    pacing: Option<Pacing> = .None,
+    gate: Gate = .Open,
+}
+
 /// What the input handler did with the front of a connection's input.
 @derive(Copy)
 pub enum Step {
@@ -94,6 +124,8 @@ pub struct Stats {
     pub received_bytes: u64 = 0,
     /// Bytes that the sockets took. Output that only waits, or that a close discards, is not sent.
     pub sent_bytes: u64 = 0,
+    /// Connections that a paced listener closed at the accept, at its hard limit.
+    pub refused: u64 = 0,
 }
 
 /// What [[Reactor.shutdown]] did with the open connections.
@@ -116,6 +148,10 @@ priv const SLOT: u64 = 16_777_215
 priv const SLOT_BITS: u64 = 24
 priv const READ_CHUNK: u64 = 65_536
 priv const ACCEPT_BURST: u64 = 64
+/// The accept queue of a TCP listener. It holds what [[Pacing]] keeps waiting and a reconnect of
+/// many peers at once: cardano-node asks for 8, which drops most of them, and Dingo takes
+/// `somaxconn` (4096).
+priv const TCP_BACKLOG: i32 = 1_024
 
 priv struct Peer {
     id: u64 = 0,
@@ -126,6 +162,8 @@ priv struct Peer {
     /// Cumulative socket writes for the output stall clock; independent of compaction.
     written: u64 = 0,
     paused: bool = false,
+    /// The owner reads nothing until [[Reactor.hold]] releases it.
+    held: bool = false,
     /// Why to close once `tx` is written. `None` while the connection is open both ways.
     closing: Option<CloseReason> = .None,
     /// Index of the accepting listener. `None` for an adopted socket.
@@ -144,6 +182,12 @@ pub linear struct Reactor {
     priv poller: std.sys.Poller,
     priv ready: Vec<std.sys.PollEvent>,
     priv listeners: Vec<std.os.Fd>,
+    /// The pacing of each listener, at its index.
+    priv accepting: Vec<Accepting>,
+    /// Open connections of the paced listeners.
+    priv paced: u64,
+    /// Connections outside them that count toward their limits.
+    priv outbound: u64,
     priv claims: Vec<UnixClaim>,
     priv fds: Vec<Option<std.os.Fd>>,
     priv peers: Vec<Peer>,
@@ -183,6 +227,9 @@ pub fn Reactor.open(limits: Limits) -> Reactor
         poller,
         ready: [],
         listeners: Vec.new_linear<std.os.Fd>(),
+        accepting: [],
+        paced: 0,
+        outbound: 0,
         claims: Vec.new_linear<UnixClaim>(),
         fds: Vec.new_linear<Option<std.os.Fd>>(),
         peers: [],
@@ -231,13 +278,21 @@ pub fn Reactor.watch_inputs(mut r: Reactor, source: Reactor, mut seen: ReadWatch
     seen.serial = source.serial
 }
 
-/// Listens on `addr` (port `0` picks a free one) and answers the bound port.
-pub fn Reactor.listen_tcp(mut r: Reactor, addr: std.sys.SocketAddr) -> u16
+/// Listens on `addr` (port `0` picks a free one) and answers the bound port. `shared` sets
+/// SO_REUSEPORT, so that the node can also dial from the port ([[uplink.Uplink.dial_from]]); a port
+/// that another listener holds is still refused.
+pub fn Reactor.listen_tcp(mut r: Reactor, addr: std.sys.SocketAddr, shared: bool = false) -> u16
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
 {
     // Node settings bind the families separately. A dual-stack wildcard would
     // take the IPv4 port too, or fail when that listener is already active.
-    let options = std.sys.ListenOptions { backlog: 128, v6_only: if addr.is_v6() { .Some(true) } else { .None } }
+    let v6_only: Option<bool> = if addr.is_v6() { .Some(true) } else { .None }
+    if shared && addr.port() != 0 {
+        // SO_REUSEPORT would let a second process of this user share the port without a word.
+        let probe: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: TCP_BACKLOG, v6_only })?
+        std.sys.Net.close_quiet(move probe)
+    }
+    let options = std.sys.ListenOptions { backlog: TCP_BACKLOG, v6_only, reuse_port: shared }
     let fd: std.os.Fd = std.sys.Net.listen(addr, options)?
     let found: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(fd)
     match found {
@@ -265,6 +320,76 @@ pub fn Reactor.listen_unix(mut r: Reactor, path: str, mode: u32)
         fail e
     }
     r.claims.push_linear(move claim)
+}
+
+/// Paces the accepts of the listener of the `listen_tcp` or `listen_unix` call `listener`, counted
+/// from 0, as [[Pacing]] says. Call it once for each paced listener, before its first accept.
+pub fn Reactor.pace(mut r: Reactor, listener: u64, pacing: Pacing)
+    needs { std.sys.Poll } fails { std.sys.IoError }
+    requires listener < r.accepting.len()
+{
+    r.accepting[listener].pacing = .Some(pacing)
+    r.decide(listener, pacing, std.perf.now_ns())?
+}
+
+/// Connections outside the paced listeners that count toward their limits, such as the outbound
+/// ones that the peer uses.
+pub fn Reactor.set_outbound_count(mut r: Reactor, n: u64) { r.outbound = n }
+
+/// The reference `getRateLimitDecision` for the next accept of `listener`.
+priv fn Reactor.decide(mut r: Reactor, listener: u64, pacing: Pacing, now: u64)
+    needs { std.sys.Poll } fails { std.sys.IoError }
+{
+    let n = r.paced + r.outbound
+    let gate: Gate = if n < pacing.soft {
+        .Open
+    } else if n >= pacing.hard {
+        .Full(now.saturating_add(pacing.delay_ns))
+    } else {
+        // Here `soft <= n < hard`.
+        let wait = std.u64.saturating_mul(n - pacing.soft, pacing.delay_ns) / (pacing.hard - pacing.soft)
+        if wait == 0 { .Open } else { .After(now.saturating_add(wait)) }
+    }
+    r.set_gate(listener, gate)?
+}
+
+/// A listener is watched while its gate is open, unless [[Reactor.stop_accept]] stopped all.
+priv fn Reactor.set_gate(mut r: Reactor, listener: u64, gate: Gate) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let was_open: bool = r.accepting[listener].gate is .Open
+    r.accepting[listener].gate = gate
+    if r.full_at is .Some(_) || was_open == (gate is .Open) { return }
+    if was_open {
+        std.sys.Poll.deregister_fd(mut r.poller, r.listeners[listener].borrow())?
+    } else {
+        register_listener(mut r.poller, r.listeners[listener], listener)?
+    }
+}
+
+/// Opens the listeners whose wait is over, and answers `timeout_ns` cut to the next opening.
+priv fn Reactor.open_due(mut r: Reactor, timeout_ns: Option<u64>) -> Option<u64>
+    needs { std.sys.Poll } fails { std.sys.IoError }
+{
+    let wait = timeout_ns
+    for i in 0..r.accepting.len() {
+        let held = r.accepting[i]
+        let .Some(pacing) = held.pacing else { continue }
+        if held.gate is .Open { continue }
+        let now = std.perf.now_ns()
+        match held.gate {
+            .Open => {},
+            .After(at) => if now >= at { r.set_gate(i, .Open)? },
+            // As the reference: once there is a place, the rest of `delay` and then the accept,
+            // without another look at the count.
+            .Full(at) => if r.paced + r.outbound < pacing.hard {
+                r.set_gate(i, if now >= at { .Open } else { .After(at) })?
+            },
+        }
+        if r.accepting[i].gate is .After(at) {
+            let left = at.saturating_sub(now)
+            wait = .Some(if wait is .Some(t) { std.num.min(t, left) } else { left })
+        }
+    }
+    wait
 }
 
 /// Takes over a connected stream socket, such as an outbound dial, and answers its id.
@@ -351,6 +476,14 @@ pub fn Reactor.input_paused(r: Reactor, conn: u64) -> bool {
     r.holds(conn) && r.peers[conn & SLOT].paused
 }
 
+/// Stops reading `conn` while `held`, so TCP backpressure reaches its peer. Output goes on. A peer
+/// that hangs up while nothing waits for it is closed.
+pub fn Reactor.hold(mut r: Reactor, conn: u64, held: bool) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if !r.holds(conn) || r.peers[conn & SLOT].held == held { return }
+    r.peers[conn & SLOT].held = held
+    r.watch(conn & SLOT)?
+}
+
 /// Closes `conn` now and discards what is pending. `false` when it is already gone.
 pub fn Reactor.drop_conn(mut r: Reactor, conn: u64, mut events: Vec<Event>) -> bool
     needs { std.sys.Net, std.sys.Poll }
@@ -421,10 +554,11 @@ pub fn Reactor.stop_requested(r: Reactor) -> bool {
     r.stopping
 }
 
-/// Waits up to `timeout_ns` (`None`: until something is ready, a [[Control]] wakes the reactor or
-/// the task scope is cancelled), then accepts, reads, sends and closes what is ready and queues what
-/// [[Control.send]] handed over. `on_input(conn, input, mut out)` sees the unread input of a
-/// connection and appends its reply to `out`. Appends what changed to `events`.
+/// Waits up to `timeout_ns` (`None`: until something is ready, a paced listener opens, a
+/// [[Control]] wakes the reactor or the task scope is cancelled), then accepts, reads, sends and
+/// closes what is ready and queues what [[Control.send]] handed over. `on_input(conn, input, mut
+/// out)` sees the unread input of a connection and appends its reply to `out`. Appends what changed
+/// to `events`.
 ///
 /// A connection accepted in a turn gets no `on_input` call before the next turn: the turn collects
 /// what is ready before it accepts. So the owner sees `.Accepted`, and can ask
@@ -440,7 +574,8 @@ pub fn Reactor.turn(
     if r.full_at is .Some(n) && r.live < n {
         r.resume_accept()?
     }
-    let _ = std.sys.Poll.wait(mut r.poller, mut r.ready, timeout_ns)?
+    let wait = r.open_due(timeout_ns)?
+    let _ = std.sys.Poll.wait(mut r.poller, mut r.ready, wait)?
     for i in 0..r.ready.len() {
         let ready: std.sys.PollEvent = r.ready[i]
         let tag: u64 = ready.token.raw
@@ -449,7 +584,13 @@ pub fn Reactor.turn(
         } else if tag & LISTENER != 0 {
             r.accept(tag & SLOT, mut events)?
         } else if r.holds(tag) {
-            r.service(tag & SLOT, ready.readable, mut events, on_input)
+            let slot = tag & SLOT
+            if r.peers[slot].held && (ready.hangup || ready.error) && r.peers[slot].pending() == 0 {
+                // Nothing is read from it, so no read would end it.
+                r.close(slot, if ready.error { .Failed } else { .Eof }, mut events)
+            } else {
+                r.service(slot, ready.readable, mut events, on_input)
+            }
         }
     }
 }
@@ -556,6 +697,7 @@ priv fn Reactor.add_listener(mut r: Reactor, move fd: std.os.Fd)
         fail e
     }
     r.listeners.push_linear(move fd)
+    r.accepting.push(Accepting {})
 }
 
 priv fn register_listener(mut poller: std.sys.Poller, fd: std.os.Fd, index: u64)
@@ -567,14 +709,16 @@ priv fn register_listener(mut poller: std.sys.Poller, fd: std.os.Fd, index: u64)
 
 priv fn Reactor.stop_accept(mut r: Reactor) needs { std.sys.Poll } fails { std.sys.IoError } {
     for i in 0..r.listeners.len_linear() {
-        std.sys.Poll.deregister_fd(mut r.poller, r.listeners[i].borrow())?
+        if r.accepting[i].gate is .Open {
+            std.sys.Poll.deregister_fd(mut r.poller, r.listeners[i].borrow())?
+        }
     }
     r.full_at = .Some(r.live)
 }
 
 priv fn Reactor.resume_accept(mut r: Reactor) needs { std.sys.Poll } fails { std.sys.IoError } {
     for i in 0..r.listeners.len_linear() {
-        register_listener(mut r.poller, r.listeners[i], i)?
+        if r.accepting[i].gate is .Open { register_listener(mut r.poller, r.listeners[i], i)? }
     }
     r.full_at = .None
 }
@@ -583,7 +727,8 @@ priv fn Reactor.accept(mut r: Reactor, index: u64, mut events: Vec<Event>)
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
 {
     for _ in 0..ACCEPT_BURST {
-        if r.full_at is .Some(_) {
+        // An earlier accept of this turn can have closed the gate of this listener.
+        if r.full_at is .Some(_) || !(r.accepting[index].gate is .Open) {
             return
         }
         if r.live >= r.limits.max_conns {
@@ -592,8 +737,16 @@ priv fn Reactor.accept(mut r: Reactor, index: u64, mut events: Vec<Event>)
         }
         match (try std.sys.Net.accept_nonblocking(r.listeners[index])) {
             .Ok(fd) => {
-                let id: u64 = r.insert(move fd, .Some(index))?
-                events.push(.Accepted(id))
+                let pacing = r.accepting[index].pacing
+                if pacing is .Some(limit) && r.paced + r.outbound >= limit.hard {
+                    // As the reference, which checks the hard limit again with the connection.
+                    r.stats.refused += 1
+                    r.discard(move fd)
+                } else {
+                    let id: u64 = r.insert(move fd, .Some(index))?
+                    events.push(.Accepted(id))
+                }
+                if pacing is .Some(limit) { r.decide(index, limit, std.perf.now_ns())? }
             },
             .Err(e) => match e.kind {
                 .WouldBlock => return,
@@ -634,9 +787,11 @@ priv fn Reactor.insert(mut r: Reactor, move fd: std.os.Fd, listener: Option<u64>
     r.peers[slot].id = id
     r.peers[slot].written = 0
     r.peers[slot].paused = false
+    r.peers[slot].held = false
     r.peers[slot].closing = .None
     r.peers[slot].watch = std.sys.Interest.of(.Readable)
     r.live += 1
+    if listener is .Some(l) && r.accepting[l].pacing is .Some(_) { r.paced += 1 }
     r.stats.conns += 1
     id
 }
@@ -697,7 +852,7 @@ priv fn Reactor.service(
     mut events: Vec<Event>,
     on_input: (u64, [u8], mut std.bytes.Bytes) -> Step,
 ) needs { std.sys.Net, std.sys.Poll } {
-    if readable && !r.peers[slot].paused && r.peers[slot].closing is .None {
+    if readable && !r.peers[slot].paused && !r.peers[slot].held && r.peers[slot].closing is .None {
         r.read(slot, mut events, on_input)
     }
     // Send what the socket takes now. A queue at `out_low` lets a paused peer go on.
@@ -830,15 +985,16 @@ priv fn Reactor.settle(mut r: Reactor, slot: u64, mut events: Vec<Event>)
     }
 }
 
-/// A live connection reads, writes, or both: a paused or closing one always has pending output.
+/// A live connection reads, writes, both or, while held without output, neither: then an
+/// edge-triggered write watch reports a hang-up, and not the writable socket again and again.
 priv fn Reactor.watch(mut r: Reactor, slot: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
-    let reading: bool = !r.peers[slot].paused && r.peers[slot].closing is .None
-    let want: std.sys.Interest = if !reading {
-        std.sys.Interest.of(.Writable)
-    } else if r.peers[slot].pending() > 0 {
-        std.sys.Interest.of(.Readable).with(.Writable)
-    } else {
+    let reading: bool = !r.peers[slot].paused && !r.peers[slot].held && r.peers[slot].closing is .None
+    let want: std.sys.Interest = if r.peers[slot].pending() > 0 {
+        if reading { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Writable) }
+    } else if reading {
         std.sys.Interest.of(.Readable)
+    } else {
+        std.sys.Interest.of(.Writable).with(.Edge)
     }
     if want != r.peers[slot].watch && r.fds[slot] is .Some(fd) {
         std.sys.Poll.modify_fd(mut r.poller, fd.borrow(), std.sys.Token { raw: r.peers[slot].id }, want)?
@@ -860,6 +1016,7 @@ priv fn Reactor.close(mut r: Reactor, slot: u64, why: CloseReason, mut events: V
         r.peers[slot].sent = 0
         r.free.push(slot)
         r.live -= 1
+        if r.peers[slot].listener is .Some(l) && r.accepting[l].pacing is .Some(_) { r.paced -= 1 }
         events.push(.Closed { conn: r.peers[slot].id, why })
     }
 }

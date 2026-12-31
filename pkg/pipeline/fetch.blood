@@ -10,6 +10,11 @@ struct Want {
 
 struct Range {
     wants: Vec<Want>
+    /// When it was asked for, and the longest silence after that before its peer is late.
+    asked_ms: u64
+    patience_ms: u64
+    /// No other range was in flight: its first block tells the delivery time.
+    alone: bool
 }
 
 /// During catch-up one peer can supply an extension for every peer that
@@ -33,16 +38,14 @@ pub fn Pipeline.supplies(p: Pipeline, other: Pipeline, now: u64, grace_ms: u64) 
 }
 
 /// Appends the next BlockFetch request to `out`; false when none is due. Skip it for a peer
-/// whose blocks the caller takes from another runner.
-pub fn Pipeline.next_fetch(mut p: Pipeline, now: u64, mut out: cbor.Encoder) -> bool fails { Error } {
-    // A batch cannot be preferred before the candidate reaches the number that it must reach.
-    if !p.anchored || p.ranges.len() >= p.config.range_window || p.chain.tip().number < p.required() {
-        return false
-    }
-    let length = p.chain.entries.len()
-    let first = p.chain.shared
-    while first < length && !p.missing(first) { first += 1 }
-    if first == length { return false }
+/// whose blocks the caller takes from another runner. Asks for entries of the candidate before
+/// `until` only. After `patience_ms` without a block the runner counts as late
+/// ([[Pipeline.late]]).
+pub fn Pipeline.next_fetch(mut p: Pipeline, now: u64, mut out: cbor.Encoder, until: u64 = std.u64.MAX,
+    patience_ms: u64 = 60_000) -> bool fails { Error } {
+    let .Some(first) = p.first_wanted() else { return false }
+    let length = std.num.min(until, p.chain.entries.len())
+    if first >= length { return false }
     let end = first + 1
     let bytes = p.chain.entries[first].size
     while end < length && end - first < p.config.range_blocks && p.missing(end) &&
@@ -56,7 +59,7 @@ pub fn Pipeline.next_fetch(mut p: Pipeline, now: u64, mut out: cbor.Encoder) -> 
         if p.inflight + bytes > p.config.inflight_bytes { return false }
         // While more headers are on the way, a short range at the candidate's tip can grow.
         let short = end - first < p.config.range_blocks && bytes < p.config.range_bytes
-        if short && end == length && p.sync.pending() > 0 && !p.near_tip() { return false }
+        if short && end == p.chain.entries.len() && p.sync.pending() > 0 && !p.near_tip() { return false }
     }
     if !needed && p.ready + p.inflight + bytes > p.config.buffer_bytes { return false }
     let request = exchange.BlockFetch.Request.RequestRange {
@@ -70,10 +73,20 @@ pub fn Pipeline.next_fetch(mut p: Pipeline, now: u64, mut out: cbor.Encoder) -> 
     }
     if first == p.chain.shared { p.body_progress_ms = now }
     if p.ranges.is_empty() { p.fetch_deadline = .Some(now.saturating_add(p.config.fetch_ms)) }
-    p.ranges.push_back(Range { wants })
+    p.ranges.push_back(Range { wants, asked_ms: now, patience_ms, alone: p.ranges.is_empty() })
     p.inflight += bytes
     request.put(mut out)
     true
+}
+
+// The first entry that [[Pipeline.next_fetch]] asks for, when it asks at all.
+fn Pipeline.first_wanted(p: Pipeline) -> Option<u64> {
+    // A batch cannot be preferred before the candidate reaches the number that it must reach.
+    if !p.anchored || p.ranges.len() >= p.config.range_window || p.chain.tip().number < p.required() {
+        return .None
+    }
+    let .Some((first, _)) = p.next_missing(0) else { return .None }
+    .Some(first)
 }
 
 /// Takes one complete BlockFetch reply.
@@ -88,7 +101,13 @@ pub fn Pipeline.receive_fetch(mut p: Pipeline, now: u64, message: [u8]) -> Fetch
         .Block { block } => p.block(block)?,
         .NoBlocks | .BatchDone => p.finish_range()?,
     }
-    if p.received == 1 && reply is .Block { .. } { p.first_body_ms = now }
+    if reply is .Block { .. } {
+        p.block_ms = now
+        if p.received == 1 {
+            p.first_body_ms = now
+            if p.ranges.front() is .Some(range) && range.alone { p.sample_ms = .Some(now.saturating_sub(range.asked_ms)) }
+        }
+    }
     if event is .Block { .. } { p.body_progress_ms = now }
     p.fetch_deadline = if p.fetch.pending() == 0 { .None } else { .Some(now.saturating_add(p.config.fetch_ms)) }
     event
@@ -156,7 +175,7 @@ priv fn Pipeline.finish_range(mut p: Pipeline) -> FetchEvent fails { Error } {
     .Refused { first: range.wants[from].at.point, last: range.wants[range.wants.len() - 1].at.point }
 }
 
-priv fn Pipeline.missing(p: Pipeline, i: u64) -> bool {
+fn Pipeline.missing(p: Pipeline, i: u64) -> bool {
     match p.chain.entries[i].body {
         .Missing => true,
         .Refused { news } => p.news > news,
@@ -169,7 +188,7 @@ priv fn Pipeline.near_tip(p: Pipeline) -> bool {
 }
 
 // Whether a range that is still in flight holds the block.
-fn Pipeline.requested(p: Pipeline, at: Marker) -> bool {
+pub fn Pipeline.requested(p: Pipeline, at: Marker) -> bool {
     for r in 0..p.ranges.len() {
         let .Some(range) = p.ranges.get(r) else { continue }
         // A normal roll forward lies beyond all outstanding ranges. Only

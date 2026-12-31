@@ -4,7 +4,8 @@ namespace chainstore
 // (`ledgerindex`), so queries can read the state at each retained height. On restart,
 // check the stored prefix of an immutable local checkpoint and apply the suffix, or
 // replay from genesis. The journals of blocks still open to rollback stay in memory.
-// Check independent header proofs in parallel before applying blocks in order.
+// The relay's restart reapplies the committed blocks, without signatures or scripts
+// ([[Recovery.reapply]]); a validating replay checks independent header proofs in parallel.
 
 // Bounds for a page of stored blocks. A larger block gets a page of its own.
 priv const RUN_BLOCKS: u64 = 2048
@@ -99,6 +100,16 @@ pub struct Recovery {
     priv restore: Option<Restore> = .None
     priv page: Option<store.HistoryPage> = .None
     priv refresh: bool = false
+    priv mode: Mode = .Validate
+}
+
+/// How stored blocks go back into the ledger.
+@derive(Copy, Eq)
+priv enum Mode {
+    /// Every rule: [[ledger.State.apply]].
+    Validate
+    /// Committed by this node: [[ledger.State.reapply]].
+    Reapply
 }
 
 pub fn Recovery.new(state: ledger.State, k: u64) -> Recovery fails { Error } {
@@ -131,6 +142,12 @@ pub fn Recovery.restore(mut r: Recovery, db: store.Store, mut state: ledger.Stat
     true
 }
 
+/// The relay's restart: this node validated and committed the stored blocks under the rules that
+/// the store's identity names, which [[store.open]] checked. The replay then reapplies them
+/// ([[ledger.State.reapply]]): it checks each header hash, parent link and body hash, and no
+/// signature or script. `--validate-db` and an archive import never call this.
+pub fn Recovery.reapply(mut r: Recovery) { r.mode = .Reapply }
+
 /// Return to the supervisor between groups of blocks. A private rollback
 /// in a running node still restores its whole branch before returning.
 pub fn Recovery.advance(mut r: Recovery, db: store.Store, mut state: ledger.State) -> bool
@@ -146,7 +163,7 @@ pub fn Recovery.advance(mut r: Recovery, db: store.Store, mut state: ledger.Stat
         let anchor = r.refresh && height < floor && floor <= last && floor >= r.history.recorder.next
         if anchor { last = floor }
         let page = if r.page.take() is .Some(buffer) { move buffer } else { store.HistoryPage.new(PAGE_BYTES) }
-        r.history.replay(db, mut state, height + 1, last, floor, mut page)?
+        r.history.replay(db, mut state, height + 1, last, floor, mut page, r.mode)?
         r.page = .Some(move page)
         if anchor { r.history.recorder.stage(db, state)? }
     }
@@ -345,7 +362,8 @@ priv fn History.restore(
     let first = h.base + h.journals.len() + 1
     if first <= height {
         let page = store.HistoryPage.new(std.num.min(PAGE_BYTES, (height - first + 1) * 4096))
-        h.replay(db, mut state, first, height, db.immutable_height(), mut page)?
+        // The stored branch, which this node validated before it committed it.
+        h.replay(db, mut state, first, height, db.immutable_height(), mut page, .Reapply)?
     }
     if state.point() != h.head { fail .Corrupt { height, reason: "the replayed tip is not the stored tip" } }
 }
@@ -353,17 +371,18 @@ priv fn History.restore(
 /// Read the bytes and the corresponding chain entries together. Check the full
 /// tip at each height, including the block number that defines the rollback window.
 priv fn History.replay(mut h: History, db: store.Store, mut state: ledger.State,
-    from: u64, to: u64, floor: u64, mut page: store.HistoryPage)
+    from: u64, to: u64, floor: u64, mut page: store.HistoryPage, mode: Mode)
     needs { store.Native, headers.Native, plutus.Native, std.tasks.Tasks } fails { Error } {
     let height = from
     while height <= to {
         let last = std.num.min(to, height.saturating_add(RUN_BLOCKS - 1))
         page.read(db, height, last) catch { e => fail Error.Store { error: e } }
-        let proofs = prepare_page(state, page)
+        // A reapply checks no header proof, so it prepares none ahead.
+        let proofs = if mode == .Validate { prepare_page(state, page) } else { [] }
         for i in 0..page.len() {
             let raw = page.block(i)
-            if proofs.is_empty() { h.replay_block(mut state, height, page.tip(i), raw, .Direct)? }
-            else { h.replay_block(mut state, height, page.tip(i), raw, proofs[i])? }
+            if proofs.is_empty() { h.replay_block(mut state, height, page.tip(i), raw, .Direct, mode)? }
+            else { h.replay_block(mut state, height, page.tip(i), raw, proofs[i], mode)? }
             h.trim(state.point().number, floor)
             height += 1
         }
@@ -377,8 +396,12 @@ priv fn History.replay_block(
     recorded: wire.Tip,
     raw: [u8],
     proof: forecast.Prepared,
+    mode: Mode,
 ) needs { headers.Native, plutus.Native } fails { Error } {
-    let change = try { state.apply_prepared(raw, proof)? } catch {
+    let .At { hash, .. } = recorded.point else { fail .Corrupt { height, reason: "a stored block cannot be origin" } }
+    let change = try {
+        if mode == .Reapply { state.reapply(raw, hash)? } else { state.apply_prepared(raw, proof)? }
+    } catch {
         headers.NativeFault { call, code } => fail .Native { call, code },
         ledger.Error.Refused { rule, detail } => fail .Corrupt { height, reason: "$rule: $detail" },
         e => fail .Ledger { error: e },
@@ -397,10 +420,10 @@ priv fn prepare(state: ledger.State, raw: [u8], slots: u64) -> forecast.Prepared
     }
 }
 
-/// Check the headers of a stored page ahead of replay. An empty result
-/// means to check each one on its turn. The ledger checks the context
-/// again when it consumes a prepared header.
-pub fn prepare_page(state: ledger.State, page: store.HistoryPage) -> Vec<forecast.Prepared>
+// Check the headers of a stored page ahead of a validating replay. An empty
+// result means to check each one on its turn. The ledger checks the context
+// again when it consumes a prepared header.
+priv fn prepare_page(state: ledger.State, page: store.HistoryPage) -> Vec<forecast.Prepared>
     needs { headers.Native, std.tasks.Tasks } {
     if page.len() < MIN_PARALLEL || std.tasks.Tasks.width() < 2 { return [] }
     let .At { slot, .. } = page.tip(0).point else { return [] }

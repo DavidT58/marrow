@@ -1,6 +1,8 @@
 namespace ledgerindex
 
 priv const OUTPUT_PAGE: u64 = 128
+// The query tag of GetNonMyopicMemberRewards.
+priv const NON_MYOPIC_REWARDS: u64 = 2
 
 /// A scan borrows nothing from the request. The session holds the same pin
 /// for all pages, even if the current chain changes during the answer.
@@ -47,15 +49,76 @@ priv enum Projection {
     Dreps { scan: govanswers.DrepScan }
     Frozen { version: localquery.Version, raw: Vec<u8> }
     Sending { bytes: Vec<u8>, at: u64 }
+    /// GetUTxOByTxIn of more inputs than one page reads, from `at` of them.
+    Inputs { inputs: Vec<acquire.TxIn>, at: u64, writer: localanswers.Utxos }
+    /// The delegations and rewards, or the deposits, of more credentials than one page reads.
+    Accounts { scan: AccountScan }
+    /// GetNonMyopicMemberRewards: the index is read, then the rewards from `at` are written.
+    Rewards { ranking: epochanswers.Ranking, at: u64 }
+}
+
+// The records of the named accounts, a page of lookups at a time, then their entries.
+priv struct AccountScan {
+    credentials: Vec<acquire.Credential>
+    // GetStakeDelegDeposits; else the delegations and rewards.
+    deposits: bool
+    found: Vec<localanswers.Registered> = []
+    // The credentials that are looked up, and the found accounts that delegate.
+    read: u64 = 0
+    delegating: u64 = 0
+    // The entries that are written.
+    written: u64 = 0
+}
+
+priv fn AccountScan.next(mut s: AccountScan, db: store.Store, pin: store.Pin, mut out: cbor.Encoder) -> bool
+    needs { store.Native } fails { Error } {
+    if s.read < s.credentials.len() {
+        let end = std.num.min(s.read + PAGE, s.credentials.len())
+        for i in s.read..end {
+            if account(db, pin, s.credentials[i])? is .Some(held) {
+                if held.pool.is_some() { s.delegating += 1 }
+                s.found.push(held)
+            }
+        }
+        s.read = end
+        return false
+    }
+    if !s.deposits { return localanswers.delegations_page(s.found.view_of(), s.delegating, mut s.written, PAGE, mut out) }
+    let end = std.num.min(s.written + PAGE, s.found.len())
+    let done = end == s.found.len()
+    localanswers.deposit_page(s.found.view_of()[s.written..end], s.written == 0, done, mut out)
+    s.written = end
+    done
 }
 
 /// Whether this scan needs the server's large-record reader.
 pub fn MapScan.exclusive(s: MapScan) -> bool {
     match s.projection {
-        .None | .Some(.Dreps { .. }) => false,
+        .None | .Some(.Dreps { .. }) | .Some(.Inputs { .. }) | .Some(.Accounts { .. }) | .Some(.Rewards { .. }) => false,
         .Some(.Live { scan }) => scan.exclusive(),
         .Some(_) => true,
     }
+}
+
+// The paged form of a query whose work grows with its request: more inputs or credentials than a
+// page reads, or GetNonMyopicMemberRewards, which reads the whole reward index.
+priv fn named_scan(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest) -> Option<Projection>
+    needs { store.Native } fails { Error } {
+    let projection: Projection = match request.query {
+        .UtxoByTxIn { inputs } if inputs.len() > OUTPUT_PAGE =>
+            .Inputs { inputs: inputs.clone(), at: 0, writer: buffer(request.era)? },
+        .DelegationsAndRewards { credentials } if credentials.len() > PAGE =>
+            .Accounts { scan: AccountScan { credentials: credentials.clone(), deposits: false } },
+        .StakeDeposits { credentials } if credentials.len() > PAGE =>
+            .Accounts { scan: AccountScan { credentials: credentials.clone(), deposits: true } },
+        .Other => {
+            if request.era == .Byron || tag_of(request.raw)? != NON_MYOPIC_REWARDS { return .None }
+            let ranking = epochanswers.Ranking.unbounded(db, pin, request) catch { e => fail reward(move e) }
+            .Rewards { ranking, at: 0 }
+        },
+        _ => return .None,
+    }
+    .Some(projection)
 }
 
 priv fn filter(era: localquery.Era, addresses: [[u8]]) -> localanswers.Addresses fails { Error } {
@@ -73,12 +136,18 @@ priv fn buffer(era: localquery.Era) -> localanswers.Utxos fails { Error } {
     }
 }
 
-/// Open a query whose work can grow with the number of outputs, accounts or votes.
+/// Open a query whose work can grow with the number of outputs, accounts or votes, or with the
+/// size of its request.
 pub fn map_scan(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest, version: localquery.Version)
     -> Option<MapScan> needs { store.Native } fails { Error } {
     if request.query is .StakeDeposits { credentials } && all_deposits(credentials, version) {
         check_era(db, pin, request.era)?
         return .Some(MapScan { era: request.era, from: [ACCOUNT] })
+    }
+    let named = named_scan(db, pin, request)?
+    if named.is_some() {
+        check_era(db, pin, request.era)?
+        return .Some(MapScan { era: request.era, from: [], projection: named })
     }
     if request.query is .Other && request.era == .Conway && version.number() >= 23 {
         let scan = govanswers.delegation_scan(request, version) catch { e => fail governance(move e) }
@@ -163,6 +232,9 @@ pub fn MapScan.rewind(mut s: MapScan) fails { Error } {
             .Live { scan } => { scan.rewind(); Projection.Live { scan } },
             .Dreps { scan } => { scan.rewind(); Projection.Dreps { scan } },
             .Sending { bytes, .. } => .Sending { bytes, at: 0 },
+            .Inputs { inputs, .. } => .Inputs { inputs, at: 0, writer: buffer(s.era)? },
+            .Accounts { scan } => { scan.written = 0; Projection.Accounts { scan } },
+            .Rewards { ranking, .. } => .Rewards { ranking, at: 0 },
             pending => pending,
         })
         return
@@ -195,6 +267,27 @@ pub fn MapScan.next(mut s: MapScan, db: store.Store, pin: store.Pin, mut out: cb
             .Dreps { scan } => {
                 let done = scan.next(db, pin, mut out) catch { e => fail governance(move e) }
                 s.projection = .Some(.Dreps { scan })
+                return done
+            },
+            .Inputs { inputs, at, writer } => {
+                let end = std.num.min(at + OUTPUT_PAGE, inputs.len())
+                visit_inputs(db, pin, s.era, inputs.view_of()[at..end], live, { row => try add_output(mut writer, row) })?
+                let done = end == inputs.len()
+                writer.drain(done, mut out)
+                s.projection = .Some(.Inputs { inputs, at: end, writer })
+                return done
+            },
+            .Accounts { scan } => {
+                let done = scan.next(db, pin, mut out)?
+                s.projection = .Some(.Accounts { scan })
+                return done
+            },
+            .Rewards { ranking, at } => {
+                let ready = ranking.step(db, pin) catch { e => fail reward(move e) }
+                let next = at
+                let done = false
+                if ready { done = ranking.write_rewards(mut next, mut out) catch { e => fail reward(move e) } }
+                s.projection = .Some(.Rewards { ranking, at: next })
                 return done
             },
             .Frozen { version, raw } => {

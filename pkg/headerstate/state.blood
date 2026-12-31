@@ -5,9 +5,11 @@ namespace headerstate
 // `validateHeader`: the envelope (`consensus.check_link` and `check_limits`), then
 // `updateChainDepState`: the overlay schedule or the stake distribution names the expected issuer,
 // `headers` checks its signatures, `leader` the threshold, and the counter must not go back.
+// [[State.reapply]], for a header that this node committed, makes the same change without the
+// signatures, the VRF proof and the threshold.
 
 /// A header state: the tip, nonces and certificate counters after some header of one branch. Only
-/// [[State.apply]] and [[State.revert]] change it.
+/// [[State.apply]], [[State.reapply]] and [[State.revert]] change it.
 pub struct State {
     priv tip: Option<consensus.Link>
     priv nonces: nonces.State
@@ -136,10 +138,25 @@ pub fn State.apply(mut s: State, header: [u8], view: View, params: Params) -> Ap
 pub fn State.apply_prepared(mut s: State, header: [u8], prepared: Prepared, view: View, params: Params) -> Applied
     needs { headers.Native } fails { Refusal, headers.NativeFault }
 {
-    let checked = s.check(header, prepared, view, params)?
-    // The counter change is the last check: from here on nothing fails.
+    let checked = s.check(header, prepared, .Validate { ahead: .None }, view, params)?
+    s.advance(view.kind, move checked)?
+}
+
+/// [[State.apply]] for a header that this node validated and committed: the same change of the tip,
+/// nonces and counters after the view, link, limit, issuer, VRF key and counter rules, with no VRF
+/// proof, no KES or operational certificate signature and no leader threshold. A header from
+/// anywhere else takes [[State.apply]]. The caller checks that the result has the committed hash.
+pub fn State.reapply(mut s: State, header: [u8], view: View, params: Params) -> Applied
+    needs { headers.Native } fails { Refusal, headers.NativeFault }
+{
+    let checked = s.check(header, unprepared(), .Reapply, view, params)?
+    s.advance(view.kind, move checked)?
+}
+
+// The counter change is the last check: from here on nothing fails.
+priv fn State.advance(mut s: State, kind: consensus.Kind, move checked: Checked) -> Applied fails { Refusal } {
     let Checked { verified, nonces: next, issuer, issue_number } = checked
-    let counter = try { s.counters.apply(view.kind, issuer, issue_number)? } catch {
+    let counter = try { s.counters.apply(kind, issuer, issue_number)? } catch {
         error => fail Refusal.Counter { error },
     }
     let point = wire.Point.At { slot: verified.link.slot, hash: verified.link.hash }
@@ -161,6 +178,15 @@ pub fn State.revert(mut s: State, move delta: Delta) fails { RevertError } {
     s.nonces = nonces
 }
 
+/// Which proofs of a header are checked.
+@derive(Copy)
+priv enum Mode {
+    /// A header from anywhere: every check. `ahead` holds what [[prepare]] already proved.
+    Validate { ahead: Option<Proofs> }
+    /// Only [[State.reapply]]: no VRF proof, KES or certificate signature, or leader threshold.
+    Reapply
+}
+
 /// A header that passed every check but the counter, and what applying it changes.
 priv struct Checked {
     verified: Verified
@@ -169,7 +195,7 @@ priv struct Checked {
     issue_number: u64
 }
 
-priv fn State.check(s: State, data: [u8], prepared: Prepared, view: View, params: Params) -> Checked
+priv fn State.check(s: State, data: [u8], prepared: Prepared, mode: Mode, view: View, params: Params) -> Checked
     needs { headers.Native } fails { Refusal, headers.NativeFault }
 {
     let is_praos = praos(view.kind)?
@@ -177,19 +203,19 @@ priv fn State.check(s: State, data: [u8], prepared: Prepared, view: View, params
     headers.blake2b(data, mut hash)?
     // Work ahead counts only for the same bytes in the same format.
     if prepared.work is .Some(work) && work.hash == hash && (work.parsed.form is .Praos { .. }) == is_praos {
-        return s.validate(data.len(), hash, work.parsed, .Some(work.proofs), view, params)?
+        return s.validate(data.len(), hash, work.parsed, .Validate { ahead: .Some(work.proofs) }, view, params)?
     }
     let parsed = try { parse(is_praos, data)? } catch {
         headers.Malformed { at, what } => fail Refusal.Malformed { at, what },
         _ => ?,
     }
-    s.validate(data.len(), hash, parsed, .None, view, params)?
+    s.validate(data.len(), hash, parsed, mode, view, params)?
 }
 
-/// Every check of a parsed header but the counter, in the order of the reference. `proofs` from
+/// Every check of a parsed header but the counter, in the order of the reference. Proofs from
 /// [[prepare]] are reused when they were made in the context that the state and view give now.
 priv fn State.validate(
-    s: State, size: u64, hash: [u8; 32], parsed: Parsed, proofs: Option<Proofs>, view: View, params: Params,
+    s: State, size: u64, hash: [u8; 32], parsed: Parsed, mode: Mode, view: View, params: Params,
 ) -> Checked
     needs { headers.Native } fails { Refusal, headers.NativeFault }
 {
@@ -233,28 +259,30 @@ priv fn State.validate(
 
     let protocol: nonces.Protocol = if is_praos { .Praos } else { .TPraos }
     let ticked = s.nonces.tick(protocol, context(view, params))?
-    let epoch_nonce: [u8; 32] = match ticked.epoch_nonce {
-        .Hash { bytes } => bytes,
-        // Every state starts from the hash of a genesis file.
-        .Neutral => [0; 32],
-    }
     // The keys that the header names must be those that the view authorizes.
     if pool != expected.pool_id { fail .Header { refusal: .WrongIssuer } }
     if parsed.keys.vrf_key_hash != expected.vrf_key_hash { fail .Header { refusal: .WrongVrfKey } }
-    let proving = proof_context(epoch_nonce, params)
-    let refused = match proofs {
-        .Some(done) if done.context == proving => done.refused,
-        _ => prove(parsed.form, proving)?,
-    }
-    if refused is .Some(refusal) { fail .Header { refusal } }
-    if leading is .Pool { stake } {
-        let protocol: leader.Protocol = if is_praos { .Praos } else { .TPraos }
-        let eligible = try { leader.eligible(protocol, header.vrf_output, stake, params.threshold)? } catch {
-            headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
-            // Only a stake share outside [0, 1].
-            _ => fail Refusal.WrongView,
+    if mode is .Validate { ahead } {
+        let epoch_nonce: [u8; 32] = match ticked.epoch_nonce {
+            .Hash { bytes } => bytes,
+            // Every state starts from the hash of a genesis file.
+            .Neutral => [0; 32],
         }
-        if !eligible { fail .NotLeader }
+        let proving = proof_context(epoch_nonce, params)
+        let refused = match ahead {
+            .Some(done) if done.context == proving => done.refused,
+            _ => prove(parsed.form, proving)?,
+        }
+        if refused is .Some(refusal) { fail .Header { refusal } }
+        if leading is .Pool { stake } {
+            let protocol: leader.Protocol = if is_praos { .Praos } else { .TPraos }
+            let eligible = try { leader.eligible(protocol, header.vrf_output, stake, params.threshold)? } catch {
+                headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+                // Only a stake share outside [0, 1].
+                _ => fail Refusal.WrongView,
+            }
+            if !eligible { fail .NotLeader }
+        }
     }
 
     let protocol: nonces.Protocol = if is_praos { .Praos } else { .TPraos }

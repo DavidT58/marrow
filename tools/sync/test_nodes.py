@@ -41,6 +41,11 @@ class DelegatedUnit(unittest.TestCase):
         with self.assertRaises(reference.Failure):
             nodes.delegated_unit(self.unit, 16 * GIB)
 
+    def test_a_login_session_does_not_hold_only_the_lab(self):
+        for own, unit in ((self.harness, self.unit), (self.unit, self.unit),
+                          (self.slice / "session-4.scope", None)):
+            self.assertEqual(nodes.lab_unit(own), unit)
+
 
 if __name__ == "__main__":
     unittest.main()

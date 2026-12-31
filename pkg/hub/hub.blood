@@ -88,6 +88,8 @@ priv struct State {
     output: transport.OutputWatch,
     /// The reactor reads nothing until the output drains. Sends wait too, so that it can.
     paused: bool,
+    /// [[Hub.hold]] stops the reads.
+    held: bool,
 }
 
 /// Everything but the sockets.
@@ -97,6 +99,8 @@ priv struct Core {
     /// The enabled mini-protocols of each profile.
     protocols: Vec<Vec<ingress.Protocol>>,
     listeners: Vec<Listener>,
+    /// The profile and bound address of each TCP listener, in call order.
+    bound: Vec<(u64, std.sys.SocketAddr)>,
     states: Vec<State>,
     /// Connection id to its place in `states`.
     index: Map<u64, u64>,
@@ -121,6 +125,7 @@ pub fn Hub.open(move profiles: Vec<ingress.Profile>, limits: Limits) -> Hub
         stall_ns: limits.mux.stall_ns,
         protocols,
         listeners: [],
+        bound: [],
         states: [],
         index: Map.new(),
         turned_away: 0,
@@ -131,14 +136,39 @@ pub fn Hub.open(move profiles: Vec<ingress.Profile>, limits: Limits) -> Hub
 /// Listens on `addr` (port `0` picks a free one) for `profile` and answers the bound port. More than
 /// `max_conns` connections of this listener at once are closed at the accept, without notices. So is
 /// a connection whose peer the kernel cannot name, for example one that was reset before its accept.
-pub fn Hub.listen_tcp(mut h: Hub, addr: std.sys.SocketAddr, profile: u64, max_conns: u64) -> u16
-    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+/// `shared` as in [[transport.Reactor.listen_tcp]].
+pub fn Hub.listen_tcp(mut h: Hub, addr: std.sys.SocketAddr, profile: u64, max_conns: u64, shared: bool = false)
+    -> u16 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
     requires profile < h.core.protocols.len() && max_conns > 0
 {
-    let port: u16 = h.reactor.listen_tcp(addr)?
+    let port: u16 = h.reactor.listen_tcp(addr, shared)?
     h.core.listeners.push(Listener { profile, max_conns, live: 0, unix: false })
+    h.core.bound.push((profile, addr.with_port(port)))
     port
 }
+
+/// As [[Hub.listen_tcp]], without a limit of its own and paced as [[transport.Pacing]] says. All
+/// paced listeners count their connections together.
+pub fn Hub.listen_tcp_paced(mut h: Hub, addr: std.sys.SocketAddr, profile: u64, pacing: transport.Pacing,
+    shared: bool = false) -> u16
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+    requires profile < h.core.protocols.len()
+{
+    let index: u64 = h.core.listeners.len()
+    let port: u16 = h.listen_tcp(addr, profile, std.u64.MAX, shared)?
+    h.reactor.pace(index, pacing)?
+    port
+}
+
+/// The addresses of the TCP listeners of `profile`, in call order.
+pub fn Hub.tcp_addresses(h: Hub, profile: u64) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = []
+    for entry in h.core.bound { if entry.0 == profile { out.push(entry.1) } }
+    out
+}
+
+/// Outbound connections that count toward the limits of the paced listeners.
+pub fn Hub.set_outbound_count(mut h: Hub, n: u64) { h.reactor.set_outbound_count(n) }
 
 /// Claims `path` and listens on it with permission bits `mode`, as [[transport.UnixClaim.listen]]
 /// does. `max_conns` as in [[Hub.listen_tcp]].
@@ -227,6 +257,18 @@ pub fn Hub.needs_poll(h: Hub) -> bool {
 /// Whether backpressure prevents the caller from seeing incoming messages.
 pub fn Hub.input_paused(h: Hub, id: u64) -> bool { h.reactor.input_paused(id) }
 
+/// Stops reading `id` while `held`, as [[transport.Reactor.hold]], and stops the clocks of its
+/// unfinished input. Output goes on. Call it again while `id` stays held: input that was already
+/// buffered can still be delivered and start a clock.
+pub fn Hub.hold(mut h: Hub, id: u64, held: bool) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let .Some(i) = h.core.index.lookup(id) else { return }
+    if held { h.core.mux.input_paused(id, std.perf.now_ns()) }
+    if h.core.states[i].held == held { return }
+    h.core.states[i].held = held
+    h.reactor.hold(id, held)?
+    if !held && !h.core.states[i].paused { h.core.mux.input_resumed(id, std.perf.now_ns()) }
+}
+
 /// When the hub read the latest whole SDU of `id`, on the clock of `std.perf.now_ns`. `0` before
 /// the first one, and for an unknown `id`. Part of an SDU does not count, and the SDUs that wait
 /// while the output of `id` drains count only when they are read.
@@ -271,9 +313,10 @@ pub fn Hub.stop_requested(h: Hub) -> bool {
     h.reactor.stop_requested()
 }
 
-/// Connections closed at the accept because their listener was full.
+/// Connections closed at the accept because their listener was full, or a paced one at its hard
+/// limit.
 pub fn Hub.turned_away(h: Hub) -> u64 {
-    h.core.turned_away
+    h.core.turned_away + h.reactor.stats().refused
 }
 
 /// The totals of its sockets since [[Hub.open]], of open and closed connections.
@@ -440,6 +483,7 @@ priv fn Core.add(mut c: Core, conn: Conn, now_ns: u64) {
         cause: .None,
         output: transport.OutputWatch.new(),
         paused: false,
+        held: false,
     })
 }
 
@@ -480,7 +524,9 @@ priv fn Core.mark(mut c: Core, id: u64, cause: Cause) {
 }
 
 priv fn Core.pause(mut c: Core, id: u64, paused: bool, now_ns: u64) {
-    if paused {
+    let at: Option<u64> = c.index.lookup(id)
+    let held: bool = if at is .Some(i) { c.states[i].held } else { false }
+    if paused || held {
         c.mux.input_paused(id, now_ns)
     } else {
         c.mux.input_resumed(id, now_ns)

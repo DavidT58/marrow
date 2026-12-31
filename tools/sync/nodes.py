@@ -148,20 +148,20 @@ def cgroup_of(pid):
 
 
 def lab_unit(own):
-    """The delegated service that holds this lab and nothing else: the parent of the harness's
-    cgroup `own`, or None when that is not a subgroup of a service."""
-    unit = own.parent
-    if own.name.endswith((".service", ".scope", ".slice")) or not unit.name.endswith(
-            (".service", ".scope")):
+    """The unit that holds this lab and nothing else: the service that is the harness's cgroup
+    `own`, or the delegated unit of which it is a subgroup. None in a login session."""
+    if own.name.endswith(".service"):
+        return own
+    if own.name.endswith((".scope", ".slice")) or not own.parent.name.endswith((".service", ".scope")):
         return None
-    return unit
+    return own.parent
 
 
 def delegated_unit(own, memory):
     """The unit cgroup in which each candidate gets `memory` bytes of its own, beside the
     harness's cgroup `own`, a subgroup of a delegated service. Failure if there is none."""
     unit = lab_unit(own)
-    if unit is None:
+    if unit in (None, own):
         raise reference.Failure(f"{own} is not a subgroup of a delegated service "
                                 "(-p Delegate=yes -p DelegateSubgroup=harness)")
     check_parent_limits(unit, memory)
@@ -186,7 +186,7 @@ def isolation(memory):
     """Where each candidate gets `memory` bytes and no swap of its own: the delegated unit of this
     lab, or None for a user systemd scope. Failure if neither."""
     own = cgroup_of("self")
-    if lab_unit(own) is None and scopes_available():
+    if lab_unit(own) in (None, own) and scopes_available():
         return None
     try:
         return delegated_unit(own, memory)

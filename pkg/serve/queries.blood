@@ -1,11 +1,18 @@
 namespace serve
 
-/// A bad message, a full snapshot table or a lost point ends one session.
+/// A bad message, a limit of the node or a lost point ends one session.
 /// A corrupt store or an invariant failure must instead stop the node.
 priv enum QueryError {
     Close
+    /// A limit of the node ends the session, and the log gets the reason.
+    Limit { reason: str }
     Stop { detail: str }
 }
+
+// A client that sends more than this ahead of its answers is not read until they are sent, as
+// the reference reads the next message only then.
+priv const WAITING_MESSAGES: u64 = 64
+priv const WAITING_BYTES: u64 = 1_048_576
 
 // Origin has no block and all of its answers come from the immutable
 // genesis data. It needs the protocol lease but no RocksDB snapshot.
@@ -33,6 +40,16 @@ pub struct Client {
     priv started_ns: Option<u64> = .None
     priv view_ns: u64
     priv expires_ns: u64 = 0
+    /// Messages that came while an answer was on its way, in the order to take them.
+    priv waiting: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    priv waiting_bytes: u64 = 0
+}
+
+// Whether an answer takes more turns: the messages behind it wait.
+priv fn Client.busy(c: Client) -> bool { c.paged.is_some() || c.detail.is_some() }
+
+priv fn Client.backlogged(c: Client) -> bool {
+    c.waiting.len() > WAITING_MESSAGES || c.waiting_bytes > WAITING_BYTES
 }
 
 /// LocalStateQuery results completed at the mux, including time waiting for
@@ -52,7 +69,8 @@ priv fn finish_query(mut totals: Queries, mut c: Client) {
 
 priv fn stop(e: store.Error) -> QueryError {
     match e {
-        .SnapshotLimit | .SnapshotGone => .Close,
+        .SnapshotLimit => .Limit { reason: "the store has no room for another ledger state" },
+        .SnapshotGone => .Limit { reason: "the acquired ledger state was released" },
         _ => .Stop { detail: e.describe() },
     }
 }
@@ -61,7 +79,8 @@ priv fn index_error(e: ledgerindex.Error) -> QueryError {
     match e {
         .Store { error } => stop(error),
         .Ledger { .. } | .Corrupt { .. } => .Stop { detail: e.describe() },
-        .TooLarge | .Query { .. } | .Unsupported => .Close,
+        .TooLarge => .Limit { reason: "an answer passes its size limit" },
+        .Query { .. } | .Unsupported => .Close,
     }
 }
 
@@ -91,28 +110,33 @@ fn Client.expire_view(mut c: Client, mut db: store.Store, now: u64) needs { stor
 
 priv fn Client.refresh(mut c: Client, mut db: store.Store, now: u64, message: [u8])
     needs { store.Native } fails { QueryError, cbor.Error } {
-    if c.view_ns == 0 { return }
-    c.expire_view(mut db, now)
+    if c.view_ns != 0 { c.expire_view(mut db, now) }
     let .Some(old) = c.server.pin() else { return }
-    if c.expires_ns != 0 && (old is .Genesis || old is .Stored(block) && block.active(db)) { return }
+    let active = old is .Genesis || old is .Stored(block) && block.active(db)
+    // A view of `serve` also expires. One of `run` lasts until the store releases it.
+    if active && (c.view_ns == 0 || c.expires_ns != 0) { return }
     // Only inspect the request here after expiry. Release and ReAcquire
     // must still work when there is no way to reopen the old view.
     if !(localquery.Request.decode(message)? is .Query { .. }) { return }
     let point = old.tip().point
     // Reopening origin or substituting a different block is not legal.
     if point == .Origin { fail .Close }
-    let .Ok(height) = select_height(db, .SpecificPoint { point })? else { fail .Close }
+    let .Ok(height) = select_height(db, .SpecificPoint { point })? else {
+        fail .Limit { reason: "the acquired ledger state was released" }
+    }
     let fresh = db.pin(height) catch { e => fail stop(e) }
+    if c.view_ns == 0 { db.keep(fresh.snapshot()) }
     let tip = fresh.tip()
     match move c.server.repin(tip, QueryPin.Stored(move fresh)) {
         .Ok(stale) => unpin(mut db, move stale),
         .Err(unused) => { unpin(mut db, move unused); fail .Close },
     }
-    c.expires_ns = std.perf.now_ns().saturating_add(c.view_ns)
+    if c.view_ns != 0 { c.expires_ns = std.perf.now_ns().saturating_add(c.view_ns) }
 }
 
 priv fn select(mut c: Client, mut db: store.Store, time: eras.Timeline, start: localquery.SystemStart,
     target: localquery.Target, mut out: cbor.Encoder) needs { store.Native } fails { QueryError } {
+    let volatile = target is .VolatileTip
     let height = match select_height(db, target)? {
         .Ok(h) => h,
         .Err(reason) => {
@@ -121,7 +145,22 @@ priv fn select(mut c: Client, mut db: store.Store, time: eras.Timeline, start: l
         },
     }
     let pin: QueryPin = if height == 0 { .Genesis } else {
-        .Stored(db.pin(height) catch { e => fail stop(e) })
+        let found = try db.pin(height)
+        match move found {
+            .Ok(block) => {
+                // As in the reference, a view of `run` lasts until the client gives it up.
+                if c.view_ns == 0 { db.keep(block.snapshot()) }
+                .Stored(move block)
+            },
+            // In `run` a failed acquisition is a better answer than the end of the session. The
+            // protocol has none for the volatile tip.
+            .Err(.SnapshotLimit) => {
+                if c.view_ns != 0 || volatile { fail stop(store.Error.SnapshotLimit) }
+                c.server.unavailable(.PointTooOld, mut out) catch { _ => fail QueryError.Close }
+                return
+            },
+            .Err(e) => fail stop(e),
+        }
     }
     let view = acquire.view_at(time, pin.tip(), start) catch {
         _ => {
@@ -147,7 +186,7 @@ priv fn answer(db: store.Store, pin: QueryPin, origin: Origin, request: acquire.
     }
     if request.query is .Other && request.era != .Byron {
         let raw = request.raw
-        let d = cbor.Decoder.standard(raw)?
+        let d = acquire.query_reader(raw)?
         let length = d.array(raw)?
         let tag = d.u64(raw)?
         // Node 10.1.4, with local versions 9 to 18, has no GetLedgerPeerSnapshot. Node 10.4.1 and
@@ -176,11 +215,11 @@ priv fn answer(db: store.Store, pin: QueryPin, origin: Origin, request: acquire.
             return .None
         }
         if length == .Some(2) && tag == 9 {
-            if depth >= 8 { fail QueryError.Close }
+            if depth >= 8 { fail QueryError.Limit { reason: "GetCBOR is nested more than 8 deep" } }
             let nested = wire.raw(mut d, raw)?
             d.expect_end()?
             let payload = cbor.Encoder.new()
-            let inner = acquire.read_ledger_query(request.era, nested, acquire.Limits {})?
+            let inner = acquire.read_ledger_query(request.era, nested)?
             if inner is .Some(query) {
                 // Use the legacy ceiling for a legacy connection, and the
                 // version 23 form inside every wrapper of a modern connection.
@@ -209,7 +248,6 @@ priv fn answer(db: store.Store, pin: QueryPin, origin: Origin, request: acquire.
 priv fn consume(mut c: Client, mut db: store.Store, time: eras.Timeline, start: localquery.SystemStart,
     origin: Origin, message: [u8], mut out: cbor.Encoder)
     needs { store.Native } fails { QueryError, cbor.Error, localquery.Error, acquire.Error } {
-    if c.paged.is_some() || c.detail.is_some() { fail QueryError.Close }
     let start_ns = std.perf.now_ns()
     c.refresh(mut db, start_ns, message)?
     let step = c.server.receive(message, mut out)?
@@ -219,7 +257,7 @@ priv fn consume(mut c: Client, mut db: store.Store, time: eras.Timeline, start: 
         .Reply => {},
         .Config => origin.config.answer(c.version, mut out) catch { _ => fail QueryError.Close },
         .Release { pin } => unpin(mut db, move pin),
-        .Done => c.server = acquire.Server.new(c.version, acquire.Limits {}),
+        .Done => c.server = acquire.Server.new(c.version),
         .Select { target, released } => {
             if move released is .Some(pin) { unpin(mut db, move pin) }
             select(mut c, mut db, time, start, target, mut out)?
@@ -242,18 +280,31 @@ priv fn consume(mut c: Client, mut db: store.Store, time: eras.Timeline, start: 
     }
 }
 
+// [[consume]] with each refusal of the message as a [[QueryError]].
+priv fn take_message(mut c: Client, mut db: store.Store, time: eras.Timeline, start: localquery.SystemStart,
+    origin: Origin, message: [u8], mut out: cbor.Encoder) needs { store.Native } fails { QueryError } {
+    consume(mut c, mut db, time, start, origin, message, mut out) catch {
+        QueryError.Stop { detail } => fail .Stop { detail },
+        QueryError.Limit { reason } => fail .Limit { reason },
+        _ => fail .Close,
+    }
+}
+
 priv fn query(mut clients: Vec<Client>, mut totals: Queries, mut db: store.Store, time: eras.Timeline, start: localquery.SystemStart,
     origin: Origin, id: u64, message: [u8], mut reply: std.bytes.Bytes)
     needs { store.Native } fails { QueryError } {
     for i in 0..clients.len() {
         if clients[i].id != id { continue }
-        let out = cbor.Encoder.new()
-        consume(mut clients[i], mut db, time, start, origin, message, mut out) catch {
-            QueryError.Stop { detail } => fail .Stop { detail },
-            _ => fail .Close,
+        // As the reference, take the next message only once the answer before it is sent.
+        if clients[i].busy() || !clients[i].waiting.is_empty() {
+            clients[i].waiting_bytes += message.len()
+            clients[i].waiting.push_back(message.to_vec())
+            return
         }
+        let out = cbor.Encoder.new()
+        take_message(mut clients[i], mut db, time, start, origin, message, mut out)?
         reply.push_bytes(out.view_of())
-        if clients[i].paged.is_none() && clients[i].detail.is_none() { finish_query(mut totals, mut clients[i]) }
+        if !clients[i].busy() { finish_query(mut totals, mut clients[i]) }
         return
     }
     fail .Close
@@ -266,4 +317,73 @@ priv fn release(mut clients: Vec<Client>, mut db: store.Store, id: u64) needs { 
         if move c.server.close() is .Some(pin) { unpin(mut db, move pin) }
         return
     }
+}
+
+/// One log line for a node socket client that a limit closed.
+fn Server.note(mut s: Server, reason: str) {
+    if s.notices.len() < 64 { s.notices.push("closed a node socket client: $reason") }
+}
+
+/// The log lines of the limits that closed node socket clients since the last call.
+pub fn Server.take_notices(mut s: Server) -> Vec<str> { std.mem.replace<Vec<str>>(mut s.notices, []) }
+
+// The mux or the hub closed a node socket client at a limit of its input or output.
+fn Server.note_cause(mut s: Server, cause: hub.Cause) {
+    if cause is .Fault(.Overflow { .. }) { s.note("its input passed the limit of the mux") }
+    if cause == .Expired { s.note("it made no progress for the stall time of the mux") }
+}
+
+// A session of `id` refused it. Only the refusals of a limit get a line.
+fn Server.note_refusal(mut s: Server, id: u64, reason: respond.Reason) {
+    if reason is .Backlog && s.clients.find_index({ c => c.id == id }) is .Some(_) {
+        s.note("its messages ahead of the replies passed the session limit")
+    }
+}
+
+/// Whether the node socket client `id` sent more than the server takes now.
+fn Server.backlogged(s: Server, id: u64) -> bool {
+    if s.clients.find_index({ c => c.id == id }) is .Some(i) && s.clients[i].backlogged() { return true }
+    s.responder.backlogged(id)
+}
+
+fn Server.watch_backlog(mut s: Server, id: u64) {
+    if s.backlogged(id) && !s.held.contains(id) { s.held.push(id) }
+}
+
+// Stops reading the node socket clients that sent far ahead of their replies, as the reference
+// does, and reads them again once they are caught up.
+fn Server.hold_inputs(mut s: Server, mut h: hub.Hub) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let i: u64 = 0
+    while i < s.held.len() {
+        let id = s.held[i]
+        let still = s.backlogged(id)
+        h.hold(id, still)?
+        if still { i += 1 } else { let _ = (try s.held.swap_remove(i)).ok() }
+    }
+}
+
+// The next waiting message of each client whose answer is sent, as the reference reads it then.
+fn Server.take_waiting(mut s: Server, mut h: hub.Hub, mut db: store.Store, time: eras.Timeline)
+    -> bool needs { store.Native, std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let taken = false
+    for i in 0..s.clients.len() {
+        if s.clients[i].busy() || s.clients[i].waiting.is_empty() { continue }
+        let id = s.clients[i].id
+        if !h.admits(id) { continue }
+        let .Some(message) = s.clients[i].waiting.pop_front() else { continue }
+        s.clients[i].waiting_bytes -= message.len()
+        s.output.clear()
+        take_message(mut s.clients[i], mut db, time, s.start, s.genesis, message.view_of(), mut s.output) catch {
+            QueryError.Stop { detail } => fail Error { reason: detail },
+            QueryError.Limit { reason } => { s.note(reason); let _ = h.drop_conn(id); continue },
+            QueryError.Close => { let _ = h.drop_conn(id); continue },
+        }
+        if !s.output.is_empty() && !h.send(id, localquery.PROTOCOL, false, s.output.view_of())? {
+            let _ = h.drop_conn(id)
+            continue
+        }
+        if !s.clients[i].busy() { finish_query(mut s.queries, mut s.clients[i]) }
+        taken = true
+    }
+    taken
 }

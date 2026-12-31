@@ -704,7 +704,7 @@ def replay_signals(lab, db):
     """A stop while a restart replays the stored history ends the process promptly."""
     total = len(lab.chain.blocks)
     run = Relay(lab, db)
-    run.line(r'validating \d+ stored blocks')
+    run.line(r'replaying \d+ stored blocks')
     started = time.monotonic()
     assert run.listening() == total
     recovery = run.log.read_text()
@@ -717,7 +717,7 @@ def replay_signals(lab, db):
     bound = max(0.3, 0.4 * replay)  # a stop that waits for the replay takes 0.8 of it
     for sig, options in ((signal.SIGTERM, []), (signal.SIGINT, ['--validate-db'])):
         run = Relay(lab, db, *options)
-        run.line(r'validating \d+ stored blocks')
+        run.line(r'validating \d+ stored blocks' if options else r'replaying \d+ stored blocks')
         if options:
             assert 'stored blocks from genesis' in run.log.read_text()
         time.sleep(replay / 5)
@@ -726,7 +726,7 @@ def replay_signals(lab, db):
         print(f'{lab.name}: {sig.name} {" ".join(options)} {replay / 5:.2f} s into a {replay:.2f} s '
               f'replay: ended in {seconds:.2f} s', flush=True)
     run = Relay(lab, db)
-    run.line(r'validating \d+ stored blocks')
+    run.line(r'replaying \d+ stored blocks')
     time.sleep(replay / 5)
     run.stop(signal.SIGKILL)
     run = Relay(lab, db)

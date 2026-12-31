@@ -29,6 +29,10 @@ priv struct Origin {
     genesis_accounts: Vec<[u8; 28]>
 }
 
+/// A peer address and when it got its last close line.
+@derive(Copy)
+priv struct Noted { ip: std.sys.IpAddr, at: u64 }
+
 /// All incoming protocols share the same committed history. Only a writer can
 /// call `chain_changed`, after committing the index records with the new tip.
 pub struct Server {
@@ -43,6 +47,12 @@ pub struct Server {
     priv large_reader: Option<u64> = .None
     priv large_progress_ns: u64 = 0
     priv reader: Option<Reader> = .None
+    /// Node socket clients whose input waits, as they sent far ahead of their replies.
+    priv held: Vec<u64> = []
+    /// Log lines of the limits that closed node socket clients, for [[Server.take_notices]].
+    priv notices: Vec<str> = []
+    /// The peer addresses that got a close line in the last minute.
+    priv noted: Vec<Noted> = []
     priv genesis: Origin
     priv start: localquery.SystemStart
     priv fault: Option<str>
@@ -82,7 +92,13 @@ pub fn Server.new(settings: operator.Settings, config: Config, profile: profiles
     }
     Server {
         activation,
-        responder: respond.Responder.new(respond.Config { epoch_slots: config.epoch_slots, sharing_seed: config.sharing_seed, pull }),
+        responder: respond.Responder.new(respond.Config {
+            epoch_slots: config.epoch_slots, sharing_seed: config.sharing_seed, pull,
+            idle_ns: settings.protocol_idle_ns ?? 5_000_000_000,
+            // cardano-node 10 waits 3673 s for the next ChainSync request, node 11 and Dingo 3373 s.
+            chain_sync_idle_ns: settings.chain_sync_idle_ns
+                ?? if activation == .Independent || config.local_version == 23 { 3_373_000_000_000 } else { 3_673_000_000_000 },
+        }),
         admission: Admission.new(settings), view_ns: settings.query_view_ns,
         clients: [], genesis, start: localquery.SystemStart.from_unix_ms(config.system_start_s * 1000),
         fault: .None, live: 0, output: cbor.Encoder.new(),
@@ -95,8 +111,9 @@ pub fn Server.inbound(s: Server) -> u64 { s.live.saturating_sub(s.clients.len())
 pub const PEER: u64 = 0
 priv const CLIENT: u64 = 1
 // Each listener has room for the default relay workload. Higher configured
-// counts need more slots. The global transport ceiling is 2^24 sockets.
+// counts need more slots, and 0 is no limit. The global transport ceiling is 2^24 sockets.
 priv fn slots(limit: u64) -> u64 {
+    if limit == 0 { return 16_777_216 }
     std.num.min(16_777_216u64, std.num.max(64u64, limit))
 }
 
@@ -111,6 +128,12 @@ pub fn inbound_slots(limits: operator.Admission) -> u64 {
 priv fn protocol(n: u16, size: u64) -> ingress.Protocol {
     // Allow one more SDU for the bytes across a message boundary.
     ingress.Protocol { number: n, limit: size + 65_543 }
+}
+
+// The largest local state query: the size that the mux of the reference takes, and in `serve`
+// the smaller bound of this node.
+priv fn query_limit(config: Config) -> u64 {
+    if config.modern_clients { localquery.SERVE_REQUEST_LIMIT } else { localquery.REQUEST_LIMIT }
 }
 
 priv fn profiles(config: Config) -> Vec<ingress.Profile> fails { handshake.Error } {
@@ -128,20 +151,26 @@ priv fn profiles(config: Config) -> Vec<ingress.Profile> fails { handshake.Error
     }, ingress.Profile {
         offer: handshake.Offer.local(move local, config.magic)?,
         protocols: [protocol(respond.LOCAL_CHAIN_SYNC, small), protocol(respond.LOCAL_SUBMISSION, localtx.MAX_REQUEST_BYTES),
-            protocol(localquery.PROTOCOL, localquery.REQUEST_LIMIT), protocol(respond.LOCAL_MONITOR, small)],
+            protocol(localquery.PROTOCOL, query_limit(config)), protocol(respond.LOCAL_MONITOR, small)],
     }]
 }
 
-priv fn listen(mut h: hub.Hub, spec: operator.Listen, kind: u64, slots: u64)
+priv fn listen(mut h: hub.Hub, spec: operator.Listen, kind: u64, slots: u64, pacing: Option<transport.Pacing> = .None)
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, Error } {
     let port = spec.port
     for name in spec.hosts {
         let addr = std.sys.SocketAddr.parse_ip(name, port) catch {
             std.Malformed => fail Error { reason: "invalid listener address: $name" },
         }
-        port = h.listen_tcp(addr, kind, slots)?
+        // Node-to-node listeners share their port with the node's own dials.
+        let shared = kind == PEER
+        port = if pacing is .Some(limit) { h.listen_tcp_paced(addr, kind, limit, shared)? }
+            else { h.listen_tcp(addr, kind, slots, shared)? }
     }
 }
+
+/// The addresses of the node-to-node listeners of [[listen_all]], which the node dials from.
+pub fn peer_addresses(h: hub.Hub) -> Vec<std.sys.SocketAddr> { h.tcp_addresses(PEER) }
 
 /// Register only the listeners enabled by the selected operator mode. A failed
 /// bind closes all earlier listeners and releases any socket path we claimed.
@@ -151,11 +180,19 @@ pub fn listen_all(settings: operator.Settings, config: Config) -> hub.Hub
     let offers = profiles(config) catch { e => fail Error { reason: "handshake configuration: $e" } }
     let connections = hub.Hub.open(move offers, hub.Limits {
         socket: transport.Limits { max_conns: inbound_slots(settings.admission) },
-        mux: ingress.Limits { conn_bytes: localquery.REQUEST_LIMIT + 1_048_576 },
+        mux: ingress.Limits { conn_bytes: query_limit(config) + 1_048_576 },
     })?
     errdefer { let _ = connections.shutdown(0) { _, _ => .Continue } }
     let limits = settings.admission
-    if settings.relay is .Some(spec) { listen(mut connections, spec, PEER, slots(limits.peers))? }
+    if settings.relay is .Some(spec) {
+        // cardano-node delays its node-to-node accepts instead of closing connections.
+        let pacing: Option<transport.Pacing> = if settings.accept_limit is .Some(a) {
+            .Some(transport.Pacing { hard: a.hard, soft: a.soft, delay_ns: a.delay_ns })
+        } else {
+            .None
+        }
+        listen(mut connections, spec, PEER, slots(limits.peers), pacing)?
+    }
     if settings.private is .Some(spec) {
         let limit = if loopback(settings.private) { limits.trusted_clients } else { limits.clients }
         listen(mut connections, spec, CLIENT, slots(limit))?
@@ -179,7 +216,7 @@ priv fn opened(mut s: Server, session: hub.Session) -> ingress.Verdict {
     if kind == .Local {
         let .Ok(version) = try localquery.Version.new(session.version) else { return .Reject }
         s.clients.push(Client { id, trusted: trusted_client(s.admission, session.conn), version, view_ns: s.view_ns,
-            server: acquire.Server.new(version, acquire.Limits {}) })
+            server: acquire.Server.new(version) })
     } else if !session.data.initiator_only { s.two_way.push(id) }
     .Continue
 }
@@ -200,7 +237,10 @@ pub fn Server.deliver(mut s: Server, mut db: store.Store, mut pool: mempool.Pool
     notice: hub.Notice, mut reply: std.bytes.Bytes, root: (std.sys.IpAddr) -> bool) -> ingress.Verdict
     needs { headers.Native, store.Native } {
     match notice {
-        .Closed { conn, .. } => closed(mut s, mut db, mut pool, conn),
+        .Closed { conn, cause } => {
+            if conn.profile == CLIENT { s.note_cause(cause) } else { s.note_peer_close(conn, cause) }
+            closed(mut s, mut db, mut pool, conn)
+        },
         .Accepted(conn) => if !reserve(mut s.admission, conn, root) { return .Reject },
         .Opened(session) => return opened(mut s, session),
         .Message { session, protocol, ours, bytes } => {
@@ -209,14 +249,37 @@ pub fn Server.deliver(mut s: Server, mut db: store.Store, mut pool: mempool.Pool
             if session.conn.profile == CLIENT && protocol == localquery.PROTOCOL {
                 query(mut s.clients, mut s.queries, mut db, time, s.start, s.genesis, id, bytes, mut reply) catch {
                     QueryError.Close => return .Reject,
+                    QueryError.Limit { reason } => { s.note(reason); return .Reject },
                     QueryError.Stop { detail } => { s.fault = .Some(detail); return .Reject },
                 }
+                s.watch_backlog(id)
             } else {
-                return s.receive(id, protocol, bytes)
+                let verdict = s.receive(id, protocol, bytes)
+                if session.conn.profile == CLIENT { s.watch_backlog(id) }
+                return verdict
             }
         },
     }
     .Continue
+}
+
+// The close of a peer for a protocol error: one line for each address in a minute, since a peer
+// with such an error connects again at once.
+priv fn Server.note_peer_close(mut s: Server, conn: hub.Conn, cause: hub.Cause) {
+    let why: str = if s.responder.failure(conn.id) is .Some((protocol, reason)) {
+        "protocol $protocol: $reason"
+    } else if cause is .Fault(fault) && !(fault is .Caller { .. }) {
+        "$fault"
+    } else {
+        return
+    }
+    let .Some(address) = conn.address else { return }
+    let ip = sharing.host(address)
+    let now = std.perf.now_ns()
+    s.noted.retain({ n => now - n.at < 60_000_000_000 })
+    if s.noted.find_index({ n => n.ip == ip }) is .Some(_) { return }
+    s.noted.push(Noted { ip, at: now })
+    if s.notices.len() < 64 { s.notices.push("closed peer $address: $why") }
 }
 
 /// Run once after each listener turn, including a turn without input.
@@ -224,6 +287,7 @@ pub fn Server.expire(mut s: Server, mut h: hub.Hub, mut links: uplink.Uplink, mu
     needs { store.Native, std.sys.Net, std.sys.Poll } fails { Error } {
     if move s.fault.take() is .Some(reason) { fail Error { reason } }
     let now = std.perf.now_ns()
+    h.set_outbound_count(s.served_dialled())
     s.expire_idle(mut h, now)
     if s.view_ns != 0 {
         for c in mut s.clients { c.expire_view(mut db, now) }
@@ -244,17 +308,19 @@ pub fn Server.flush(mut s: Server, mut h: hub.Hub, mut links: uplink.Uplink, mut
     mut pool: mempool.Pool, live: ledger.State) -> bool
     needs { headers.Native, store.Native, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, Error } {
     let bytes: u64 = 0
+    s.hold_inputs(mut h)?
     let active = flush_pages(mut s, mut h, db, live)?
+    let taken = s.take_waiting(mut h, mut db, live.time)?
     for _ in 0..256 {
         s.output.clear()
         let channel = s.responder.next_output(mut db, mut pool, mut s.output, std.perf.now_ns(), |id| admits(h, links, id)) catch {
-            respond.Error { conn, .. } => { disconnect(mut h, mut links, conn); continue },
+            respond.Error { conn, reason, .. } => { s.note_refusal(conn, reason); disconnect(mut h, mut links, conn); continue },
             headers.NativeFault { call, code } => fail Error { reason: "native call $call failed: $code" },
             e => fail Error { reason: e.describe() },
         }
         // Queued frames go out on the next reactor turn. Do not sleep
         // between producing a response and its first write attempt.
-        let .Some(ch) = channel else { return active || bytes != 0 }
+        let .Some(ch) = channel else { return active || taken || bytes != 0 }
         if !send(mut h, mut links, ch.conn, ch.protocol, s.output.view_of())? { disconnect(mut h, mut links, ch.conn) }
         bytes += s.output.len()
         if bytes >= 4_194_304 { return true }

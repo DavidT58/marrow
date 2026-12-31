@@ -15,12 +15,15 @@ pub struct Snapshot {
 
 /// Bounds on live snapshots and pins. RocksDB keeps every value that one can still see, so one
 /// expires when its overlay plus the changes committed since exceed `bytes`, or `lease_ms`
-/// after it was taken. The overlays of all pins together also stay within `bytes`.
+/// after it was taken. The overlays of all pins together also stay within `bytes`. A view that
+/// [[Store.keep]] keeps has neither bound: [[Store.check_kept]] releases it once the store
+/// committed `retained` bytes after it was taken, and warns at half of that.
 @derive(Copy)
 pub struct SnapshotLimits {
     pub count: u64 = 32
     pub bytes: u64 = 268_435_456
     pub lease_ms: u64 = 600_000
+    pub retained: u64 = 4_294_967_296
 }
 
 /// The native handles of a live snapshot and, for a pin, the state entries that differ at the
@@ -34,6 +37,8 @@ priv struct Pinned {
     taken_ns: u64
     past: Vec<Past>
     held: u64
+    kept: bool = false
+    warned: bool = false
 }
 
 /// Pins the current tip. Release it when done; the store releases the rest when it closes.
@@ -64,7 +69,7 @@ pub fn Store.pin_stats(s: Store) -> PinStats {
     let now: u64 = std.perf.now_ns()
     let stats = PinStats { active: 0, overlay_bytes: 0, oldest_ms: 0 }
     for view in s.views {
-        if view is .Some(pinned) && !lapsed(s.limits, pinned.taken_ns) {
+        if view is .Some(pinned) && !lapsed(s.limits, pinned) {
             stats.active += 1
             stats.overlay_bytes += pinned.held
             stats.oldest_ms = std.num.max(stats.oldest_ms, now.saturating_sub(pinned.taken_ns) / 1_000_000)
@@ -77,7 +82,7 @@ pub fn Store.pin_stats(s: Store) -> PinStats {
 /// Returns that place and the overlay bytes that the new view may hold.
 priv fn reserve(mut s: Store) -> (u64, u64) needs { Native } fails { Error } {
     for slot in 0..s.views.len() {
-        let gone = s.views[slot] is .Some(pinned) && lapsed(s.limits, pinned.taken_ns)
+        let gone = s.views[slot] is .Some(pinned) && lapsed(s.limits, pinned)
         if gone { s.drop_view(slot) }
     }
     let slot: u64 = 0
@@ -126,15 +131,48 @@ priv fn Store.drop_view(mut s: Store, slot: u64) needs { Native } {
     if s.views[slot].take() is .Some(pinned) { free_native(s.db, pinned) }
 }
 
-priv fn lapsed(limits: SnapshotLimits, taken_ns: u64) -> bool {
-    std.perf.now_ns().saturating_sub(taken_ns) >= limits.lease_ms.saturating_mul(1_000_000)
+priv fn lapsed(limits: SnapshotLimits, pinned: Pinned) -> bool {
+    !pinned.kept && std.perf.now_ns().saturating_sub(pinned.taken_ns) >= limits.lease_ms.saturating_mul(1_000_000)
+}
+
+/// Keeps `snapshot`, if it is still live, until it is released or [[Store.check_kept]] releases it:
+/// neither the lease nor the bound of committed changes ends it.
+pub fn Store.keep(mut s: Store, snapshot: Snapshot) {
+    if live(s, snapshot) is .Some(slot) && s.views[slot].take() is .Some(pinned) {
+        s.views[slot] = .Some(Pinned { kept: true, ..pinned })
+    }
+}
+
+/// Releases the kept views that the store committed more than `retained` bytes after, and warns
+/// before: half of that warns once. `.Some` is a line for the log.
+pub fn Store.check_kept(mut s: Store) -> Option<str> needs { Native } {
+    let warned: u64 = 0
+    let released: u64 = 0
+    for slot in 0..s.views.len() {
+        if s.views[slot].take() is .Some(pinned) {
+            if !pinned.kept || pinned.written <= s.limits.retained / 2 {
+                s.views[slot] = .Some(pinned)
+            } else if !pinned.warned {
+                warned += 1
+                s.views[slot] = .Some(Pinned { warned: true, ..pinned })
+            } else if pinned.written <= s.limits.retained {
+                s.views[slot] = .Some(pinned)
+            } else {
+                released += 1
+                free_native(s.db, pinned)
+            }
+        }
+    }
+    if warned == 0 && released == 0 { return .None }
+    let limit = s.limits.retained >> 20
+    .Some("acquired ledger states keep old versions on disk: warned about $warned, released $released; one is released once the store committed $limit MiB after it was taken")
 }
 
 /// The slot of `snapshot` while it can still be read.
 priv fn live(s: Store, snapshot: Snapshot) -> Option<u64> {
     if snapshot.instance != s.instance || snapshot.slot >= s.views.len() { return .None }
     if s.views[snapshot.slot] is .Some(pinned) && pinned.generation == snapshot.generation &&
-        !lapsed(s.limits, pinned.taken_ns) {
+        !lapsed(s.limits, pinned) {
         .Some(snapshot.slot)
     } else {
         .None
@@ -154,12 +192,12 @@ priv fn free_native(db: DbRef, pinned: Pinned) needs { Native } {
 }
 
 /// Counts a committed change of `bytes` against every live snapshot and expires the ones
-/// that are now past their bounds.
+/// that are now past their bounds. [[Store.check_kept]] releases the kept ones.
 priv fn age_snapshots(mut s: Store, bytes: u64) needs { Native } {
     for slot in 0..s.views.len() {
         if s.views[slot].take() is .Some(pinned) {
             let written = pinned.written.saturating_add(bytes)
-            if written > s.limits.bytes || lapsed(s.limits, pinned.taken_ns) {
+            if !pinned.kept && (written > s.limits.bytes || lapsed(s.limits, pinned)) {
                 free_native(s.db, pinned)
             } else {
                 s.views[slot] = .Some(Pinned { written, ..pinned })

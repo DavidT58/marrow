@@ -146,7 +146,8 @@ priv fn Accounts.pass(mut a: Accounts) {
 }
 
 /// A paged account query on a single pin. Grouped results read the accounts through
-/// [[Accounts]]. An ungrouped result only needs the two credential ranges.
+/// [[Accounts]]. An ungrouped result only needs the two credential ranges, or one record for each
+/// named credential.
 pub struct DelegationScan {
     priv held: u64
     priv stage: Stage
@@ -155,6 +156,9 @@ pub struct DelegationScan {
     priv accounts: Accounts
     // The entries of the grouped map.
     priv size: u64
+    // The named credentials in the order of the answer, and the delegatees of those that have one.
+    priv named: Vec<address.Credential>
+    priv found: Vec<(address.Credential, Vec<u8>)>
 }
 
 @derive(Copy)
@@ -163,19 +167,27 @@ priv enum Stage {
     Count
     // Writes the accounts of one DRep after another.
     Groups
+    // Looks up the named credentials from `at`, then writes the entries from `at`.
+    Named { at: u64, writing: bool }
 }
 
-/// Open a scan for an unfiltered node 11 delegatee query or a DRep query that needs
-/// individual accounts. A set of credential DReps alone uses the registration records.
+/// Open a scan for an unfiltered node 11 delegatee query, a delegatee query of more credentials
+/// than a page, or a DRep query that needs individual accounts. A set of credential DReps alone
+/// uses the registration records.
 pub fn delegation_scan(request: acquire.LedgerRequest, version: localquery.Version) -> Option<DelegationScan> fails { Error } {
     if request.era != .Conway || !is_delegations(request.raw) { return .None }
-    let (wanted, stage): (std.BTreeSet<certificates.DRep>, Stage) = match move parse(request.raw)? {
-        .DrepDelegations { dreps } if by_accounts(dreps) => (move dreps, .Count),
-        .Delegatees { credentials } if credentials.is_empty() && version.number() >= 23 =>
-            (std.BTreeSet.new(), .Delegatees { kind: SCRIPT, length: 0 }),
-        _ => return .None,
-    }
-    .Some(DelegationScan { held: HELD, stage, from: [DELEGATEE], accounts: Accounts.of(move wanted), size: 0 })
+    let (wanted, stage, named): (std.BTreeSet<certificates.DRep>, Stage, Vec<address.Credential>) =
+        match move parse(request.raw)? {
+            .DrepDelegations { dreps } if by_accounts(dreps) => (move dreps, .Count, []),
+            .Delegatees { credentials } if credentials.is_empty() && version.number() >= 23 =>
+                (std.BTreeSet.new(), .Delegatees { kind: SCRIPT, length: 0 }, []),
+            .Delegatees { credentials } if credentials.len() > PAGE =>
+                (std.BTreeSet.new(), .Named { at: 0, writing: false }, sorted(credentials.view_of())),
+            _ => return .None,
+        }
+    .Some(DelegationScan {
+        held: HELD, stage, from: [DELEGATEE], accounts: Accounts.of(move wanted), size: 0, named, found: [],
+    })
 }
 
 /// Appends the next part of the result map, or nothing. True when the map is complete. Give the
@@ -187,15 +199,46 @@ pub fn DelegationScan.next(mut s: DelegationScan, db: store.Store, pin: store.Pi
         .Delegatees { kind, length } => s.delegatees(db, pin, kind, length, mut out)?,
         .Count => s.count(db, pin, mut out)?,
         .Groups => s.groups(db, pin, mut out)?,
+        .Named { at, writing } => s.named_page(db, pin, at, writing, mut out)?,
     }
 }
 
 /// Starts the answer again: GetCBOR must send its length before its bytes.
 pub fn DelegationScan.rewind(mut s: DelegationScan) {
-    s.stage = if s.stage is .Delegatees { .. } { .Delegatees { kind: SCRIPT, length: 0 } } else { .Count }
+    s.stage = match s.stage {
+        .Delegatees { .. } => .Delegatees { kind: SCRIPT, length: 0 },
+        // The lookups stay done: the second pass writes them again.
+        .Named { .. } => .Named { at: 0, writing: true },
+        .Count | .Groups => .Count,
+    }
     s.from = [DELEGATEE]
     s.accounts.from = [DELEGATEE]
     s.accounts.counts.clear()
+}
+
+// The delegatees of the named credentials: a page of lookups per call, then a page of entries.
+priv fn DelegationScan.named_page(mut s: DelegationScan, db: store.Store, pin: store.Pin,
+    at: u64, writing: bool, mut out: cbor.Encoder) -> bool needs { store.Native } fails { Error } {
+    if !writing {
+        let end = std.num.min(s.named.len(), at + PAGE)
+        for i in at..end {
+            let credential = s.named[i]
+            if stored(db, pin, delegatee_key(credential))? is .Some(value) { s.found.push((credential, value)) }
+        }
+        s.stage = if end == s.named.len() { .Named { at: 0, writing: true } } else { .Named { at: end, writing } }
+        return false
+    }
+    let n = s.found.len()
+    if at == 0 { open_map(n, mut out) }
+    let end = std.num.min(n, at + PAGE)
+    for i in at..end {
+        write_credential(s.found[i].0, mut out)
+        out.raw(s.found[i].1.view_of())
+    }
+    s.stage = .Named { at: end, writing }
+    if end < n { return false }
+    close(n, mut out)
+    true
 }
 
 priv fn DelegationScan.delegatees(mut s: DelegationScan, db: store.Store, pin: store.Pin,
@@ -310,7 +353,7 @@ priv fn position(found: [(certificates.DRep, u64)], drep: certificates.DRep) -> 
 
 priv fn is_delegations(raw: [u8]) -> bool {
     try {
-        let d = cbor.Decoder.standard(raw)?
+        let d = acquire.query_reader(raw)?
         let _ = d.array(raw)?
         let tag = d.u64(raw)?
         tag == DELEGATIONS || tag == 28

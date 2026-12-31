@@ -81,8 +81,6 @@ OGMIOS, CLI = "6.15.0", reference.CLI_RELEASE
 # The newest local version of each pinned Apex release and its MaxMajorProtVer
 # (cardanoProtocolVersion of its cardano-node Cardano/Node/Protocol/Cardano.hs).
 STOCK = {"10.1.4": (18, 10), "10.4.1": (20, 10), "10.5.3": (20, 10)}
-# A node may end an old acquisition (Marrow after ten minutes): the raw sessions start over.
-SESSION_SECONDS = 60
 ERAS = matrix.ERAS  # by the era index of queries: Byron 0, ..., Dijkstra 7
 BABBAGE, CONWAY = map(ERAS.index, ("Babbage", "Conway"))
 TAG_BABBAGE, TAG_CONWAY = 6, 7  # the era tags of blocks
@@ -661,14 +659,9 @@ def name_of(query):
 
 
 def session_ask(link):
-    """ask(query) on the session of a matrix.Link; a refusal drops the session. An old one is
-    opened again."""
-    opened = [-SESSION_SECONDS]
+    """ask(query) on the session of a matrix.Link; a refusal drops the session."""
 
     def ask(query):
-        if time.monotonic() - opened[0] > SESSION_SECONDS:
-            link.drop()
-            opened[0] = time.monotonic()
         session = link.get()
         try:
             write_segments(session.socket, n2c.STATE_QUERY, b"\x82\x03" + query)

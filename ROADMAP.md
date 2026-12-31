@@ -101,7 +101,9 @@ Each stock downstream reached the expected hash with only Marrow as its peer. Th
 
 On Prime testnet and Cardano preprod, both launch modes (`0a100c0`) and running stock nodes returned the origin as the immutable tip through 2,160 blocks. At block count 2,161, each returned the first block. On preprod that block is a Byron epoch boundary block. All 60 comparisons at ten chain lengths agreed, including a new acquisition from a held tip. The stock preprod control at 2,159 blocks used Praos mode. Its Genesis run did not reach that point.
 
-In the [Dingo downstream test](tests/dingo_transit.py), Marrow first took half the blocks from a stock node. It restarted without that peer. Dingo 0.103.3 then took the half chain from Marrow. After reconnection both relays had to serve every header and block of the prefix. Both launch modes passed on the Prime, Vector and preprod samples. On the 43,177-block Cardano mainnet prefix, Dingo missed the 1,200 s deadline in each mode on the first host. Both reruns on the second host passed. The cause of the timeouts is not known.
+In the [Dingo downstream test](tests/dingo_transit.py), Marrow first took half the blocks from a stock node. It restarted without that peer. Dingo 0.103.3 then took the half chain from Marrow. After reconnection both relays had to serve every header and block of the prefix. Both launch modes passed on the Prime, Vector and preprod samples.
+
+On the 43,177-block Cardano mainnet prefix, Dingo missed the 1,200 s deadline in each mode on one loaded host. The cause was the form of its Byron transactions. After its own rollbacks, Dingo offers Byron transactions without the inner kind. The earlier builds refused them at once and closed the connection. Dingo repeated the offer until the transactions left its mempool after five minutes. `serve` now accepts both forms, as a Dingo peer does. `run` still refuses them, one minute after the start, as `cardano-node` does. With the fix, two transits per mode passed on the loaded host.
 
 | Profile | Node | Last slot | Local versions | Raw checks matched | CLI and Ogmios checks passed |
 | --- | --- | ---: | --- | ---: | ---: |
@@ -334,6 +336,8 @@ Compare against the faster **eligible** result from the pinned `cardano-node` an
 | Each other v1.0 network | No slower |
 
 Alternate run order. Compare medians of repeated clean runs and publish the spread. Check that the peers have spare capacity. Record CPU time, peak memory, bytes written, validation counts, queue stalls and restarts. Report ordinary network sync, outage recovery, local replay and any future snapshot restore separately. None can replace this test.
+
+Keep other work off both hosts. Separate cores are not enough, because processes share the cache, the memory bandwidth, the clock speed and the disk. A run does not count if other processes use more than 5% of its CPUs, 5% of all CPUs of either host or 20 MB/s of its disk. Measure it again at the same place in the order, whatever its result was. Publish the void tries.
 
 ### Data APIs
 

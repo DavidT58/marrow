@@ -1,0 +1,182 @@
+namespace chainstore
+
+// The reapply of committed blocks against the full apply, on the recorded chains that start at
+// their genesis: Byron and Shelley of Vector, Prime and preprod, the Babbage Prime testnet, and
+// the Babbage and Conway private network of fixtures/epochpulse (block 62 carries a transaction).
+// The launches start from the genesis files of their profiles (`make fetch`).
+
+priv fn launched(name: str) -> (genesis.Launch, profiles.Profile)
+    needs { std.sys.Fs, std.sys.Env, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, headers.NativeFault } {
+    let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+    let devnet = name == "pulse-devnet"
+    let list = if devnet { "fixtures/epochpulse/10.5.3/manifest.json" } else { "fixtures/profiles/manifest.json" }
+    let file = if name == "cardano-preprod" { "config.json" } else { "configuration.yaml" }
+    let config = if devnet { "fixtures/epochpulse/config.json" } else { "$cache/profiles/$name/$file" }
+    let manifest = profiles.load(std.sys.Fs.read_text(list)?)?
+    let launch = genesis.load(manifest, config, .Some(name.clone()))?
+    let profile = manifest.profiles[launch.profile].clone()
+    (launch, profile)
+}
+
+priv fn stored(path: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read(path)?
+    let d = cbor.Decoder.standard(data)?
+    let chain: Vec<Vec<u8>> = []
+    while d.at() < data.len() {
+        let start = d.at()
+        d.skip(data)?
+        chain.push(data[start..d.at()].to_vec())
+    }
+    chain
+}
+
+priv fn block_hash(raw: [u8], slots: u64) -> [u8; 32] needs { headers.Native } fails { cbor.Error, headers.NativeFault } {
+    let info = blocks.inspect(raw, slots)?
+    headers.header_hash(info.header.kind, raw[info.start..info.end])?
+}
+
+// The whole ledger as a checkpoint encodes it.
+priv fn record(state: ledger.State) -> Vec<u8> fails { ledger.Error } {
+    let w = checkpoint.Writer.new()
+    state.save_resume(mut w)?
+    w.finish()
+}
+
+priv fn same_writes(a: Vec<store.Write>, b: Vec<store.Write>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let same = match a[i] {
+            .Put { key, value } => b[i] is .Put { key: k, value: v } && k == key && v == value,
+            .Delete { key } => b[i] is .Delete { key: k } && k == key,
+        }
+        if !same { return false }
+    }
+    true
+}
+
+// The rule of the refusal of a reapply, or "applied".
+priv fn rule_of(mut state: ledger.State, raw: [u8], hash: [u8; 32]) -> str
+    needs { headers.Native, plutus.Native } fails { headers.NativeFault } {
+    try {
+        let _ = state.reapply(raw, hash)?
+        "applied"
+    } catch {
+        ledger.Error.Refused { rule, .. } => rule.clone(),
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        e => "$e",
+    }
+}
+
+// Where `part` lies in `data`.
+priv fn found_at(data: [u8], part: [u8]) -> u64 {
+    for at in 0..=data.len() - part.len() {
+        if std.bytes.eq(data[at..at + part.len()], part) { return at }
+    }
+    assert false
+    0
+}
+
+priv fn reapplying(db: store.Store, mut state: ledger.State, k: u64) -> History
+    needs { store.Native, headers.Native, plutus.Native, std.tasks.Tasks } fails { Error } {
+    let r = Recovery.new(state, k)?
+    r.use_local(db)?
+    r.reapply()
+    while !r.advance(db, mut state)? {}
+    r.finish(db, state, { _ => true })?
+}
+
+test "a reapply gives the ledger, the index records and the undo of a full apply on recorded chains" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        for (name, path) in [
+            ("vector-mainnet", "pkg/chainstore/testdata/vector-mainnet-prefix.blocks"),
+            ("prime-mainnet", "fixtures/chainanswers/prime-mainnet.blocks"),
+            ("cardano-preprod", "fixtures/epochcodec/preprod-prefix.blocks"),
+            ("prime-testnet", "pkg/ledgerindex/testdata/prime-testnet-prefix.blocks"),
+            ("pulse-devnet", "fixtures/epochpulse/chain.blocks"),
+        ] {
+            let (launch, profile) = launched(name)?
+            let slots = launch.parameters.byron.per_epoch
+            let chain = stored(path)?
+            let full = ledger.start(launch, profile, [7; 16])?
+            let again = ledger.start(launch, profile, [7; 16])?
+            let changes: Vec<(ledger.Change, ledger.Change)> = []
+            for raw in chain {
+                let one = full.apply(raw.view_of())?
+                let other = again.reapply(raw.view_of(), block_hash(raw.view_of(), slots)?)?
+                assert one.hash == other.hash && one.transactions == other.transactions
+                assert one.epoch_changed() == other.epoch_changed()
+                assert same_writes(ledgerindex.writes(full, one)?, ledgerindex.writes(again, other)?)
+                assert record(again)? == record(full)?
+                changes.push((one, other))
+            }
+            while changes.try_pop() is .Some((one, other)) {
+                full.revert(move one)?
+                again.revert(move other)?
+                assert again.height == full.height && again.point() == full.point()
+                if again.height > 0 { std.test.assert_eq("$name height ${again.height}: after the undo", record(full)? == record(again)?, true) }
+            }
+            assert again.height == 0 && again.coins.total() == full.coins.total()
+        }
+    }
+}
+
+test "a changed or swapped committed block stops a reapply" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native, std.tasks.PoolTasks } {
+        let (launch, profile) = launched("pulse-devnet")?
+        let slots = launch.parameters.byron.per_epoch
+        let chain = stored("fixtures/epochpulse/chain.blocks")?
+        let state = ledger.start(launch, profile, [7; 16])?
+        for i in 0..61u64 { let _ = state.apply(chain[i].view_of())? }
+
+        // Block 62 with one byte of its header, of a transaction body or of a witness changed,
+        // and the block after it in its place.
+        let raw = chain[61].view_of()
+        let committed = block_hash(raw, slots)?
+        let info = blocks.inspect(raw, slots)?
+        let header = headers.parse(raw[info.start..info.end])?
+        let txs = txseq.parse(raw, info.header.kind, info.end, header.body_size, header.body_hash)?
+        assert txs.len() == 1
+        for (at, rule) in [
+            (info.end - 10, "hash"),
+            (found_at(raw, txs[0].body) + 8, "TxSeq"),
+            (found_at(raw, txs[0].witnesses) + txs[0].witnesses.len() - 1, "TxSeq"),
+        ] {
+            let damaged = raw.to_vec()
+            damaged[at] ^= 1
+            assert rule_of(mut state, damaged.view_of(), committed)? == rule
+        }
+        assert rule_of(mut state, chain[62].view_of(), committed)? == "header"
+        assert rule_of(mut state, raw, committed)? == "applied"
+
+        // The restart of a relay stops at the same damage in its store.
+        let dir = std.test.TempDir.with_prefix("reapply")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let writer = ledger.start(launch, profile, [7; 16])?
+        let db = store.open(dir.join("db")?, identity(10), true)?
+        defer db.close()
+        let h = reapplying(db, mut writer, 10)?
+        let tip = h.head()
+        assert h.adopt(mut db, mut writer, tip, .Origin, chain[0..64])? is .Adopted { .. }
+        let restarted = ledger.start(launch, profile, [8; 16])?
+        assert reapplying(db, mut restarted, 10)?.head() == db.tip() && restarted.point() == db.tip()
+        assert record(restarted)? == record(writer)?
+
+        let changed = chain[61].clone()
+        changed[info.end - 10] ^= 1
+        let below = db.point_at(61)? ?? .Origin
+        let rows: Vec<store.Block> = []
+        for height in 62..=64u64 {
+            let old = db.tip_at_height(height)?
+            let parent = db.point_at(height - 1)? ?? .Origin
+            if old.point is .At { slot, hash } && parent is .At { hash: previous, .. } {
+                let bytes = if height == 62 { changed.clone() } else { chain[height - 1].clone() }
+                rows.push(store.Block { slot, number: old.number, hash, parent: previous, bytes: move bytes, writes: [] })
+            }
+        }
+        let _ = db.commit(db.tip().point, below, rows)?
+        let fresh = ledger.start(launch, profile, [8; 16])?
+        let failure = try { let _ = reapplying(db, mut fresh, 10)?; "recovered" } catch { e => e.describe() }
+        assert failure.starts_with("stored block at height 62 does not replay: hash")
+    }
+}

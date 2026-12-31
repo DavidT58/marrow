@@ -103,6 +103,9 @@ priv struct Ping {
     at: u64 = 0
     /// The response was late at the last poll.
     late: bool = false
+    /// When the last ping went out, and the round trip of the last response.
+    sent_ns: u64 = 0
+    rtt_ns: Option<u64> = .None
 }
 
 /// A connection that the manager gave up and keeps for the peer.
@@ -190,12 +193,16 @@ pub fn Manager.set_snapshot(mut m: Manager, slot: u64, pools: [topology.Pool]) {
     m.dirty = true
 }
 
-/// The stake pools of the ledger that ledger and big ledger peers come from.
-pub fn Manager.set_ledger_pools(mut m: Manager, stake: staking.Snapshot) {
-    let pools = ledger_pools(stake, m.srv)
-    m.peers.set_ledger_pools(pools)
+/// The stake pools of the ledger that ledger and big ledger peers come from: see [[ledger_pools]].
+pub fn Manager.set_ledger_pools(
+    mut m: Manager, now: u64, stake: staking.Snapshot, state: staking.State, recent: staking.Registrations,
+) {
+    m.peers.set_ledger_pools(now, ledger_pools(stake, state, recent, m.srv))
     m.dirty = true
 }
+
+/// A request for ledger peers waits for [[Manager.set_ledger_pools]].
+pub fn Manager.ledger_wanted(m: Manager) -> bool { m.peers.ledger_wanted() }
 
 /// A new topology of the same dialect.
 pub fn Manager.reconfigure(mut m: Manager, now: u64, file: topology.Topology) fails { peers.Error } {
@@ -203,8 +210,8 @@ pub fn Manager.reconfigure(mut m: Manager, now: u64, file: topology.Topology) fa
     m.dirty = true
 }
 
-/// The ledger tip slot, whether the ledger is young enough and whether block fetch is in bulk
-/// sync. Before the first call the ledger counts as too old.
+/// The slot of the newest block that no rollback can undo, whether the ledger is young enough and
+/// whether block fetch is in bulk sync. Before the first call the ledger counts as too old.
 pub fn Manager.chain(mut m: Manager, now: u64, slot: Option<u64>, young: bool, bulk: bool) {
     m.peers.handle(now, .Chain { slot, young, bulk_sync: bulk })
     // The slot alone only matters when a request picks ledger peers.
@@ -215,9 +222,15 @@ pub fn Manager.chain(mut m: Manager, now: u64, slot: Option<u64>, young: bool, b
     }
 }
 
-/// The usefulness of the hot peer of `id`; churn demotes the least useful first.
-pub fn Manager.score(mut m: Manager, now: u64, id: u64, score: u64) {
-    if m.index(id) is .Some(i) { m.peers.handle(now, .Score { address: m.links[i].address, score }) }
+/// The hot peer of `id` sent the header of `slot`. Churn demotes the peers that send the fewest
+/// headers and blocks first.
+pub fn Manager.header(mut m: Manager, now: u64, id: u64, slot: u64) {
+    if m.index(id) is .Some(i) { m.peers.handle(now, .Header { address: m.links[i].address, slot }) }
+}
+
+/// The hot peer of `id` sent the block of `slot`, of `bytes`.
+pub fn Manager.body(mut m: Manager, now: u64, id: u64, slot: u64, bytes: u64) {
+    if m.index(id) is .Some(i) { m.peers.handle(now, .Body { address: m.links[i].address, slot, bytes }) }
 }
 
 /// The handshake of a connection is accepted.
@@ -329,16 +342,25 @@ pub fn Manager.pong(mut m: Manager, now: u64, id: u64, bytes: [u8]) -> bool {
     m.links[i].ping.state = state
     m.links[i].ping.at = now + KEEP_ALIVE_MS
     m.links[i].ping.late = false
+    m.links[i].ping.rtt_ns = .Some(std.perf.now_ns().saturating_sub(m.links[i].ping.sent_ns))
     // A release can go on now.
     if m.links[i].close == .Release { m.dirty = true }
     true
+}
+
+/// The last KeepAlive round trip of the connection `id` in nanoseconds: the uplink's, or with
+/// [[INCOMING]] that of the pings of this manager.
+pub fn Manager.rtt(m: Manager, links: uplink.Uplink, id: u64) -> Option<u64> {
+    if id & INCOMING == 0 { return links.rtt(id) }
+    let .Some(i) = m.index(id) else { return .None }
+    m.links[i].ping.rtt_ns
 }
 
 /// Reads the resolver, closes what the caller's turn ended, takes the decisions of `peers` and
 /// pings the incoming connections.
 pub fn Manager.poll(mut m: Manager, mut dns: resolver.Resolver, mut links: uplink.Uplink, mut h: hub.Hub, now: u64)
     -> Vec<Event>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc }
     fails { Error }
 {
     m.now = now
@@ -423,7 +445,7 @@ priv fn Manager.idle(m: Manager, address: std.sys.SocketAddr) -> Option<uplink.S
 /// just as if the dial had finished.
 priv fn Manager.reach(m: Manager, mut links: uplink.Uplink, address: std.sys.SocketAddr, initiator_only: bool)
     -> Option<(u64, Option<uplink.Session>)>
-    needs { std.sys.Net, std.sys.Poll }
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc }
 {
     if !initiator_only && m.idle(address) is .Some(session) { return .Some((session.peer.id, .Some(session))) }
     if m.peers.behind_firewall(address) { return .None }
@@ -454,7 +476,7 @@ priv fn Manager.reach(m: Manager, mut links: uplink.Uplink, address: std.sys.Soc
 
 /// Asks `peers` until it has nothing more to do, then reports the changes.
 priv fn Manager.decide(mut m: Manager, mut dns: resolver.Resolver, mut links: uplink.Uplink, mut h: hub.Hub, now: u64)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc }
 {
     m.dirty = true
     for _ in 0..4 {
@@ -475,7 +497,7 @@ priv fn Manager.decide(mut m: Manager, mut dns: resolver.Resolver, mut links: up
 priv fn Manager.act(
     mut m: Manager, mut dns: resolver.Resolver, mut links: uplink.Uplink, mut h: hub.Hub, action: peers.Action,
     now: u64,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc }
 {
     match action {
         .Resolve { id, query } => {
@@ -685,7 +707,10 @@ priv fn Manager.keep_alive(mut m: Manager, mut links: uplink.Uplink, mut h: hub.
             exchange.KeepAlive.Request.Ping { cookie }.put(mut e)
             if (try send(mut links, mut h, id, uplink.KEEP_ALIVE, e.view_of())) is .Ok(true) {
                 let next: u16 = (cookie.to_u32() + 1).to_u16()
-                m.links[i].ping = Ping { state: .Waiting { cookie }, cookie: next, at: now + KEEP_ALIVE_LIMIT_MS }
+                m.links[i].ping = Ping {
+                    state: .Waiting { cookie }, cookie: next, at: now + KEEP_ALIVE_LIMIT_MS,
+                    sent_ns: std.perf.now_ns(), rtt_ns: m.links[i].ping.rtt_ns,
+                }
             } else {
                 m.links[i].ping.at = now + KEEP_ALIVE_RETRY_MS
             }

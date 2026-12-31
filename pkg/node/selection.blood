@@ -8,6 +8,79 @@ priv fn attempt(mut n: Node, mut db: store.Store, base: wire.Point, blocks: [Vec
     }
 }
 
+/// The pool id of the newest block, as the reference's tip metrics give it: BLAKE2b-224 of the
+/// issuer's cold key. `.None` for a Byron block.
+priv fn tip_issuer(history: chainstore.History, height: u64, block: [u8]) -> Option<[u8; 28]>
+    needs { headers.Native } fails { headers.NativeFault } {
+    let .Some(change) = history.change(height) else { return .None }
+    let header = block[change.block.start..change.block.end]
+    // Byron blocks are of kind 0 and 1, TPraos ones up to Alonzo (5), then Praos.
+    let key: [u8; 32] = match change.block.header.kind {
+        0 | 1 => return .None,
+        2 | 3 | 4 | 5 => {
+            let .Some(parsed) = (try headers.parse_tpraos(header)).ok() else { return .None }
+            parsed.header.issuer_vkey
+        },
+        _ => {
+            let .Some(parsed) = (try headers.parse(header)).ok() else { return .None }
+            parsed.issuer_vkey
+        },
+    }
+    let id: [u8; 28] = [0; 28]
+    headers.blake2b(key, mut id)?
+    .Some(id)
+}
+
+priv fn stored_issuer(n: Node, db: store.Store) -> Option<[u8; 28]>
+    needs { store.Native, headers.Native } fails { Error, headers.NativeFault } {
+    let block = db.block_at(n.ledger.height) catch { e => fail Error { reason: e.describe() } }
+    let .Some(bytes) = block else { return .None }
+    tip_issuer(n.history, n.ledger.height, bytes.view_of())?
+}
+
+/// Gives the delay of each newly committed block to the block fetch metrics. The reference takes
+/// it when a block arrives, Marrow when the block is committed.
+priv fn record_delays(mut n: Node, now: density.Now, blocks: [Vec<u8>]) fails { Error } {
+    let first = n.ledger.height - blocks.len() + 1
+    for i in 0..blocks.len() {
+        // A batch longer than the rollback window has left its first blocks behind.
+        let slot = if n.history.change(first + i) is .Some(change) { change.block.header.slot } else { continue }
+        let at = n.sync.timeline().time_of(slot) catch { e => fail Error { reason: "committed slot: $e" } }
+        n.block_delays.record(slot, now.unix_ms.saturating_sub(at), blocks[i].len())
+    }
+}
+
+/// The slot of the newest block that no rollback can undo, where the reference's ledger peers
+/// start (`getImmTipSlot`).
+priv fn immutable_slot(n: Node) -> Option<u64> {
+    if n.history.immutable() is .At { slot, .. } { .Some(slot) } else { .None }
+}
+
+/// Gives the governor the stake pools as the reference reads them, from the ledger at the immutable
+/// tip (`getPeersFromCurrentLedger`): the leader stake of its epoch and the pool registrations,
+/// current and pending, without the changes of the blocks that a rollback can still undo.
+priv fn offer_ledger_pools(mut n: Node, now: u64) fails { Error } {
+    let .Some(floor) = n.history.fork_height(n.history.immutable()) else { assert false; return }
+    let recent = staking.Registrations.new(n.ledger.stake)
+    for height in floor + 1..=n.ledger.height {
+        let .Some(change) = n.history.change(height) else { assert false; return }
+        change.collect_registrations(mut recent)
+    }
+    n.ledger.collect_pending_registrations(mut recent)
+    let epoch: u64 = if immutable_slot(n) is .Some(slot) {
+        let at = n.sync.timeline().epoch_of(slot) catch { e => fail Error { reason: "immutable slot: $e" } }
+        at.epoch
+    } else { 0 }
+    // `go` holds the leader stake of the epoch before the live one. The first boundary of a chain
+    // leaves the genesis stake where it was, with `go` empty.
+    let snapshots = n.ledger.account.snapshots()
+    if epoch < n.ledger.account.epoch() && !snapshots.go.stakers.is_empty() {
+        n.network.set_ledger_pools(now, snapshots.go, n.ledger.stake, recent)
+    } else {
+        n.network.set_ledger_pools(now, n.ledger.account.leader_snapshot(), n.ledger.stake, recent)
+    }
+}
+
 /// A bad body does not implicate another peer that announced the same header.
 /// Keep a preferred valid prefix, then reconsider all other branches, even if
 /// there are no more incoming messages.
@@ -47,16 +120,8 @@ priv fn choose(mut n: Node, mut links: uplink.Uplink, mut h: hub.Hub, mut db: st
             _ => ?,
         }
         n.processed += result.removed
-        if n.ledger.account.epoch() != n.pool_epoch || outcome is .Adopted { rolled_back, .. } && rolled_back > 0 {
-            n.network.set_ledger_pools(n.ledger.account.leader_snapshot())
-            n.pool_epoch = n.ledger.account.epoch()
-        }
-        for active in mut n.active {
-            if active.id == peer {
-                active.score += count
-                n.network.score(now.mono_ms, peer, active.score)
-            }
-        }
+        n.issuer = tip_issuer(n.history, n.ledger.height, trial.batch.blocks[count - 1].view_of())?
+        record_delays(mut n, now, trial.batch.blocks.view_of()[..count])?
     } else {
         // The writer undid its private overlay even when it kept the old branch.
         n.ledger.clear_pending() catch { e => fail Error { reason: "pending ledger: $e" } }
@@ -71,7 +136,7 @@ priv fn choose(mut n: Node, mut links: uplink.Uplink, mut h: hub.Hub, mut db: st
             let at = n.sync.timeline().time_of(last.slot) catch { e => fail Error { reason: "committed slot: $e" } }
             n.delay_ms = .Some(now.unix_ms.saturating_sub(at))
         }
-        if n.ledger.height == count || n.ledger.height / 10000 != (n.ledger.height - count) / 10000 || count == 1 && young(n, now) {
+        if n.ledger.height == count || n.ledger.height / 10000 != (n.ledger.height - count) / 10000 || count == 1 && !n.bulk {
             if n.ledger.tip is .Some(tip) {
                 report(n.log, .Info, "committed block ${tip.number} at slot ${tip.slot}, ${std.enc.hex_32(tip.hash)}")
             }

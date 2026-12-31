@@ -1,9 +1,11 @@
 // The protocols that a node-to-client program starts. The reference sets no time limits on them.
 namespace respond
 
-// The monitor takes one message at a time; a client that sends ahead is limited.
-priv const MONITOR_MESSAGES: u64 = 64
-priv const MONITOR_BYTES: u64 = 65_536
+// The reference reads a monitor message only when it can answer it. Here the waiting ones are
+// kept, and the server holds the client's input once [[Responder.backlogged]]. The byte bound is
+// a safety net above what the input that one turn read can still deliver.
+priv const MONITOR_HELD: u64 = 256
+priv const MONITOR_BYTES: u64 = 4_194_304
 
 /// The sessions of one node-to-client connection. A session that the client ended with MsgDone
 /// starts again at its next message.
@@ -15,7 +17,8 @@ struct LocalConn {
     /// `.None` below version 12, which has no LocalTxMonitor.
     monitor: Option<poolwire.Monitor>
     /// Monitor messages that wait for the output of the ones before them.
-    requests: Vec<Vec<u8>>
+    requests: std.VecDeque<Vec<u8>>
+    request_bytes: u64
 }
 
 /// `.None` for a version that no session supports.
@@ -34,7 +37,8 @@ fn LocalConn.new(conn: u64, version: u16) -> Option<LocalConn> {
         sync: stream.ChainSyncServer.blocks(),
         submission,
         monitor,
-        requests: [],
+        requests: std.VecDeque.new(),
+        request_bytes: 0,
     })
 }
 
@@ -58,10 +62,9 @@ fn LocalConn.receive(mut c: LocalConn, protocol: u16, message: [u8], mut intake:
             LOCAL_MONITOR => {
                 // The reference does not run LocalTxMonitor below version 12.
                 if c.version < localtx.FIRST_MONITOR_VERSION { return .Some(.Disabled) }
-                let held: u64 = 0
-                for waiting in c.requests { held += waiting.len() }
-                if c.requests.len() >= MONITOR_MESSAGES || message.len() > MONITOR_BYTES - held { return .Some(.Backlog) }
-                c.requests.push(message.to_vec())
+                if message.len() > MONITOR_BYTES - c.request_bytes { return .Some(.Backlog) }
+                c.request_bytes += message.len()
+                c.requests.push_back(message.to_vec())
             },
             _ => return .Some(.Disabled),
         }
@@ -126,7 +129,7 @@ fn LocalConn.drain_monitor(mut c: LocalConn, mut pool: mempool.Pool, mut out: cb
     let .Some(monitor) = move held else { return false }
     let before = out.len()
     try {
-        serve_monitor(mut monitor, mut c.requests, c.version, mut pool, mut out)?
+        serve_monitor(mut monitor, mut c.requests, mut c.request_bytes, c.version, mut pool, mut out)?
     } catch {
         e => {
             c.monitor = .Some(monitor)
@@ -138,8 +141,8 @@ fn LocalConn.drain_monitor(mut c: LocalConn, mut pool: mempool.Pool, mut out: cb
 }
 
 priv fn serve_monitor(
-    mut monitor: poolwire.Monitor, mut requests: Vec<Vec<u8>>, version: u16, mut pool: mempool.Pool,
-    mut out: cbor.Encoder,
+    mut monitor: poolwire.Monitor, mut requests: std.VecDeque<Vec<u8>>, mut request_bytes: u64, version: u16,
+    mut pool: mempool.Pool, mut out: cbor.Encoder,
 ) fails { cbor.Error, localtx.Error, poolwire.Error } {
     let before = out.len()
     while out.len() == before {
@@ -153,8 +156,21 @@ priv fn serve_monitor(
             let ended = std.mem.replace(mut monitor, poolwire.Monitor.new(version)?)
             ended.close(mut pool)
         }
-        let message = std.mem.take(mut requests[0])
-        requests.drop_front(1)
+        let .Some(message) = requests.pop_front() else { break }
+        request_bytes -= message.len()
         monitor.receive(mut pool, message.view_of(), mut out)?
     }
+}
+
+// Whether the client sent so much ahead of its replies that its input is to wait.
+fn LocalConn.backlogged(c: LocalConn) -> bool {
+    !c.work.failed && (c.requests.len() > MONITOR_HELD || c.submission.backlogged()
+        || c.sync.queued() >= stream.LOCAL_WINDOW / 2)
+}
+
+/// Whether node-to-client connection `conn` sent so much ahead of its replies that its input is to
+/// wait, as the reference reads one message at a time.
+pub fn Responder.backlogged(r: Responder, conn: u64) -> bool {
+    let .Some(slot) = r.index.lookup(conn) else { return false }
+    slot.kind == .Local && r.locals[slot.at].backlogged()
 }

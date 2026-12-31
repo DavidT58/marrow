@@ -1,0 +1,177 @@
+/// The delays of the fetched blocks, kept as the reference's block fetch client metrics keep them
+/// (`calculateBlockFetchClientMetrics` of the new tracing, `traceBlockFetchClientMetrics` of the
+/// legacy one; the same arithmetic in 10.1.4, 10.4.1, 10.5.3 and 11.2.4). Nothing is kept until a
+/// block comes within 20 s of its slot, so a node that catches up shows no delay. Then one sample
+/// per slot, at most 1,080: a new one past that drops the oldest slot. The shares within 1, 3 and
+/// 5 s show once 45 samples are held.
+///
+/// Dingo 0.103.3 counts differently. It takes a block at the tip when the clock is at most 3k/f
+/// slots past the slot of the block. From the first such block on it counts every block. The
+/// window is 25,920 s on Vector and 129,600 s on Prime and Cardano, with slots of 1 s.
+namespace monitor
+
+priv const IN_STEP_MS: u64 = 20_000
+priv const SAMPLES: u64 = 1_080
+priv const WARM_UP: u64 = 45
+priv const LATE_MS: u64 = 5_000
+priv const WITHIN_MS: [u64; 3] = [1_000, 3_000, 5_000]
+priv const VECTOR_WINDOW_MS: u64 = 25_920_000
+priv const CARDANO_WINDOW_MS: u64 = 129_600_000
+/// Dingo computes its `cdf` gauges again for the first block, each 32nd and each late one.
+priv const CDF_EVERY: u64 = 32
+/// The blocks in Dingo's rings.
+priv const RECENT: u64 = 16
+/// The `le` edges of Dingo's delay histograms in ms, without `+Inf`. The ledger histogram ends
+/// at 120 s.
+priv const EDGES_MS: [u64; 17] = [100, 250, 500, 1_000, 2_000, 3_000, 5_000, 7_500, 10_000, 15_000, 20_000,
+    30_000, 45_000, 60_000, 90_000, 120_000, 300_000]
+
+@derive(Copy)
+priv struct Sample {
+    slot: u64,
+    delay_ms: u64,
+}
+
+/// The metrics after the newest sample.
+@derive(Copy)
+pub struct BlockFetch {
+    /// Of the newest sample.
+    pub delay_ms: u64,
+    pub bytes: u64,
+    /// The samples that came more than 5 s after their slot.
+    pub late: u64,
+    /// The share of the held samples within 1, 3 and 5 s, in [0, 1].
+    pub within: Option<[f64; 3]>,
+}
+
+/// What Dingo counts from its first block at the tip.
+pub struct AtTip {
+    pub blocks: u64,
+    /// The blocks that came 5 s or more after their slot.
+    pub late: u64,
+    /// The percentages of blocks within 1, 3 and 5 s, as last computed.
+    pub cdf: [f64; 3],
+    /// The blocks at or below each edge of the delay histograms.
+    pub within: [u64; 17],
+    pub sum_ms: u64,
+    priv under: [u64; 3],
+    /// The slot and delay of the newest blocks, at `blocks % 16`.
+    priv slots: [u64; 16],
+    priv delays: [u64; 16],
+}
+
+priv fn AtTip.empty() -> AtTip {
+    AtTip { blocks: 0, late: 0, cdf: [0.0; 3], within: [0; 17], sum_ms: 0, under: [0; 3], slots: [0; 16],
+        delays: [0; 16] }
+}
+
+priv fn AtTip.add(mut t: AtTip, slot: u64, delay_ms: u64) {
+    let at = t.blocks % RECENT
+    t.slots[at] = slot
+    t.delays[at] = delay_ms
+    t.blocks += 1
+    t.sum_ms = t.sum_ms.saturating_add(delay_ms)
+    for i in 0..3 { if delay_ms < WITHIN_MS[i] { t.under[i] += 1 } }
+    let late = delay_ms >= LATE_MS
+    if late { t.late += 1 }
+    for i in 0..EDGES_MS.len() { if delay_ms <= EDGES_MS[i] { t.within[i] += 1 } }
+    if t.blocks == 1 || t.blocks % CDF_EVERY == 0 || late {
+        for i in 0..3 { t.cdf[i] = t.under[i].to_f64() / t.blocks.to_f64() * 100.0 }
+    }
+}
+
+/// The delay of the block of `slot` among the newest ones; the newest record of a slot wins.
+priv fn AtTip.delay_of(t: AtTip, slot: u64) -> Option<u64> {
+    for j in 0..std.num.min(t.blocks, RECENT) {
+        let at = (t.blocks - 1 - j) % RECENT
+        if t.slots[at] == slot { return .Some(t.delays[at]) }
+    }
+    .None
+}
+
+/// One block of Dingo's rings.
+@derive(Copy)
+pub struct Recent {
+    pub number: u64,
+    pub slot: u64,
+    pub delay_ms: u64,
+}
+
+/// Dingo's view of the blocks at the tip: its counts and the blocks of its ring.
+pub struct Fetched {
+    pub tip: AtTip,
+    /// The number and slot of the newest blocks of the chain, the tip first.
+    pub newest: [Option<(u64, u64)>; 16],
+}
+
+/// Dingo's ring of the newest blocks, each at `number % 16`. A block that came before the tip has
+/// no place.
+pub fn Fetched.ring(f: Fetched) -> [Option<Recent>; 16] {
+    let out: [Option<Recent>; 16] = [.None; 16]
+    // The tip last, so that it wins its place.
+    for i in 0..f.newest.len() {
+        let .Some((number, slot)) = f.newest[f.newest.len() - 1 - i] else { continue }
+        let .Some(delay_ms) = f.tip.delay_of(slot) else { continue }
+        out[number % RECENT] = .Some(Recent { number, slot, delay_ms })
+    }
+    out
+}
+
+pub struct FetchDelays {
+    /// Dingo's counts for the window of each supported network.
+    priv vector: AtTip,
+    priv cardano: AtTip,
+    /// In slot order.
+    priv samples: Vec<Sample>,
+    /// The held samples within each limit of `WITHIN_MS`.
+    priv counts: [u64; 3],
+    priv latest: Option<BlockFetch>,
+}
+
+pub fn FetchDelays.new() -> FetchDelays {
+    FetchDelays { vector: AtTip.empty(), cardano: AtTip.empty(), samples: Vec.with_capacity(SAMPLES + 1),
+        counts: [0; 3], latest: .None }
+}
+
+/// Dingo's view. `window_ms` is 3k/f slots of the era of the tip. `newest` holds the number and
+/// slot of the newest blocks of the chain, the tip first.
+pub fn FetchDelays.fetched(f: FetchDelays, window_ms: u64, newest: [Option<(u64, u64)>; 16]) -> Fetched {
+    let tip = if window_ms >= CARDANO_WINDOW_MS { f.cardano.clone() } else { f.vector.clone() }
+    Fetched { tip, newest }
+}
+
+/// `.None` until a block came within 20 s of its slot.
+pub fn FetchDelays.metrics(f: FetchDelays) -> Option<BlockFetch> { f.latest }
+
+/// Takes one block: its slot, its delay from the start of that slot and its size.
+pub fn FetchDelays.record(mut f: FetchDelays, slot: u64, delay_ms: u64, bytes: u64) {
+    if f.vector.blocks > 0 || delay_ms <= VECTOR_WINDOW_MS { f.vector.add(slot, delay_ms) }
+    if f.cardano.blocks > 0 || delay_ms <= CARDANO_WINDOW_MS { f.cardano.add(slot, delay_ms) }
+    let held = f.samples.len()
+    if held == 0 && delay_ms > IN_STEP_MS { return }
+    // New blocks come at the end; only a fork brings an older slot.
+    let at = held
+    while at > 0 && f.samples[at - 1].slot >= slot {
+        // Only the first block of a slot counts.
+        if f.samples[at - 1].slot == slot { return }
+        at -= 1
+    }
+    // A full window drops its oldest slot, which would be this block.
+    if held == SAMPLES && at == 0 { return }
+    f.samples.insert(at, Sample { slot, delay_ms }) catch { std.NotFound {} => assert false }
+    if held == SAMPLES {
+        let oldest = f.samples.remove(0) catch { std.NotFound {} => assert false }
+        for i in 0..3 {
+            if oldest.delay_ms < WITHIN_MS[i] { f.counts[i] -= 1 }
+        }
+    }
+    for i in 0..3 {
+        if delay_ms < WITHIN_MS[i] { f.counts[i] += 1 }
+    }
+    let late = (if f.latest is .Some(last) { last.late } else { 0u64 }) + (if delay_ms > LATE_MS { 1u64 } else { 0 })
+    let within: Option<[f64; 3]> = if held >= WARM_UP {
+        let total = f.samples.len().to_f64()
+        .Some([f.counts[0].to_f64() / total, f.counts[1].to_f64() / total, f.counts[2].to_f64() / total])
+    } else { .None }
+    f.latest = .Some(BlockFetch { delay_ms, bytes, late, within })
+}

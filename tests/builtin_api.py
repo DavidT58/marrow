@@ -837,6 +837,43 @@ class Run:
             # number even when zero padding gives it the length of a hash.
             self.check_block(index, f'/blocks/{block.number:064d}')
 
+    def blockfrost_epochs(self):
+        """Group the immutable blocks by the stock era history. Include slotless boundary
+        blocks, even when the next block uses the same slot. The last epoch can be partial."""
+        blocks = self.chain.blocks
+        first = epochs = boundaries = 0
+        while first < len(blocks):
+            block = blocks[first]
+            number, offset = self.stock.epoch_of(block.slot)
+            start = block.slot - offset
+            end = start + self.stock.summary(block.slot)[2][0]
+            past = first
+            transactions = 0
+            while past < len(blocks) and blocks[past].slot < end:
+                transactions += len(blocks[past].txs)
+                past += 1
+            boundaries += block.era == 0
+            path = f'/epochs/{number}'
+            wanted = {
+                'epoch': number, 'start_time': self.stock.time(start), 'end_time': self.stock.time(end),
+                'first_block_time': self.stock.time(block.slot), 'last_block_time': self.stock.time(blocks[past - 1].slot),
+                'block_count': past - first, 'tx_count': transactions}
+            if number == 0 or block.era < 2:
+                wanted['active_stake'] = None
+            routes = (path, '/epochs/latest') if past == len(blocks) else (path,)
+            for route in routes:
+                body = blockfrost(route)
+                expect(route, {key: body[key] for key in wanted}, wanted)
+            for order, indices in (('asc', range(first, past)), ('desc', range(past - 1, first - 1, -1))):
+                route = f'{path}/blocks?order={order}&count=3'
+                expect(route, blockfrost(route), [blocks[i].hash for i in indices[:3]])
+            if 2 <= block.era < 5:
+                params = blockfrost(path + '/parameters')
+                need(params['cost_models'] is None and 'cost_models_raw' not in params, f'{path}: pre-Alonzo models')
+            epochs += 1
+            first = past
+        return f'{epochs} epochs, {boundaries} boundary blocks'
+
     def tx_json(self, tx):
         block = self.chain.blocks[tx.block]
         totals = defaultdict(int)
@@ -1252,6 +1289,7 @@ def exercise(args, work):
             check(label, body)
         check('Blockfrost index', lambda: wait_for_index(process, tip, args.index_timeout))
         for label, body in (('Blockfrost blocks', run.blockfrost_blocks),
+                            ('Blockfrost epochs', run.blockfrost_epochs),
                             ('Blockfrost transactions', run.blockfrost_txs),
                             ('Blockfrost genesis', lambda: run.blockfrost_genesis(files['byron']['hash'])),
                             ('Blockfrost address UTxO', run.blockfrost_addresses),

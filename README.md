@@ -102,7 +102,9 @@ Use `ws://127.0.0.1:1337/` for Ogmios chain sync, acquired ledger states and mem
 
 Blockfrost builds its history under `blockfrost/` in the Marrow database. It follows the blocks that the relay commits. A new index format starts a separate history and keeps the old one. Allow space for both. The first build can take longer than sync. A history request returns HTTP 503 while the index is behind or on a different branch. The relay can still serve peers. Check the log if the index stops.
 
-Format 4 includes the initial funds, pool registrations and delegations. Their records have no signed transaction bytes. For epoch 0 the stake lists are empty, even if the network starts with delegated funds. The `/network` route reports the ledger stake.
+Format 5 includes Byron boundary blocks in epoch counts, times and block lists. A boundary block has a hash but no slot or block number in Blockfrost. Before Alonzo, epoch parameters have `cost_models: null` and no `cost_models_raw` field.
+
+The history includes the initial funds, pool registrations and delegations. Their records have no signed transaction bytes. For epoch 0 the stake lists are empty, even if the network starts with delegated funds. The `/network` route reports the ledger stake.
 
 For `POST /api/v0/utils/txs/evaluate/utxos`, use one value format per output. Marrow accepts `coins` with an `assets` map, `ada.lovelace` with policy maps (Lucid), or `coins` with policy maps (Mesh). Do not mix an `assets` map with policy maps.
 

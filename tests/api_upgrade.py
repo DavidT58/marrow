@@ -24,6 +24,8 @@ size, times, content), and in step 5 nothing of the new history. Both builds wri
 database, so it is checked by answers only: under each build Ogmios equals the stock node.
 Use a prefix where the only expected differences are the initial certificates. Format 3
 added CIP-68 metadata. Format 4 adds initial transaction records and changes stake pages.
+Format 5 includes Byron boundary blocks in epoch totals and pages. It omits cost_models_raw
+before Alonzo. The Prime testnet prefix starts in Babbage.
 The Prime testnet prefix above has no CIP-68 datum. Each unexpected difference is printed.
 
 Exit status: 0 passed; 1 a check failed; 2 wrong arguments, not run in reference.py, or a prefix

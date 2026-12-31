@@ -4,9 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"math"
+	"os"
+	"reflect"
+	"runtime/debug"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/blinklabs-io/plutigo/builtin"
 	"github.com/blinklabs-io/plutigo/cek"
@@ -29,6 +37,7 @@ var ledgerLanguages = [...]lang.LanguageVersion{
 
 // request is one evaluation. evaluate keeps references to the slices.
 type request struct {
+	release       uint32
 	language      uint32
 	protocolMajor uint32
 	program       []byte
@@ -44,16 +53,17 @@ type verdict struct {
 }
 
 func evaluate(req request) (res verdict) {
-	// A panic in a decoder or the cost model must not take down the host
+	// A panic in the decoder or the cost model must not take down the host
 	// process. The machine reports its own panics as InternalError.
 	defer func() {
-		if recover() != nil {
+		if r := recover(); r != nil {
+			logFault("evaluation", r, req.program)
 			res = verdict{status: statusEngineFault}
 		}
 	}()
 
-	if req.language < 1 || int(req.language) > len(ledgerLanguages) ||
-		req.protocolMajor == 0 || req.budget.Cpu < 0 || req.budget.Mem < 0 ||
+	r, ok := newRules(req.release, req.language, uint64(req.protocolMajor))
+	if !ok || req.protocolMajor == 0 || req.budget.Cpu < 0 || req.budget.Mem < 0 ||
 		req.timeoutMs < 0 {
 		return verdict{status: statusMalformedInput}
 	}
@@ -75,31 +85,71 @@ func evaluate(req request) (res verdict) {
 	if !ok {
 		return verdict{status: statusMalformedInput}
 	}
-	version := ledgerLanguages[req.language-1]
-	programContext := syn.ProgramContext{LedgerLanguage: version, ProtocolMajor: uint(req.protocolMajor)}
-	// Decoding applies the ledger's phase-1 rules: the language and every
-	// builtin must exist at this protocol version. See wellFormed for the
-	// decoder limits that must not become a verdict.
-	program, err := cek.PrepareProgram(req.program, programContext)
-	if err != nil {
-		if undecidable(err, uint64(req.protocolMajor)) {
-			return verdict{status: statusEngineFault}
-		}
-		return verdict{status: statusMalformedInput}
-	}
-	// The ledger checks the UPLC version at execution time: phase 2.
-	if syn.ValidateTermVersionForExecution(program.Version(), programContext) != nil {
+	d := decoder{rules: r, data: req.program, build: true}
+	version, term, ok := d.script()
+	// A program that does not decode fails in phase 2 (CodecError), and so does one of a UPLC
+	// version that the language does not run or with a free variable (mkTermToEvaluate).
+	if !ok || !r.runs(version) || d.open {
 		return verdict{status: statusScriptFailure}
 	}
 
-	machine := cek.NewMachine[syn.DeBruijn](version, cek.DefaultSlippage, evalContext)
+	ledger := ledgerLanguages[req.language-1]
+	machine := cek.NewMachine[syn.DeBruijn](ledger, cek.DefaultSlippage, evalContext)
 	machine.ExBudget = req.budget
-	resultIsUnit, err := cek.RunPreparedScriptContext(ctx, machine, program, arguments...)
-	status := classify(err, version, resultIsUnit)
+	resultIsUnit, err := cek.RunPreparedScriptContext(ctx, machine, prepared(version, term), arguments...)
+	status := classify(err, ledger, resultIsUnit)
 	if status == statusInterrupted || status == statusEngineFault {
+		logFault("evaluation", err, req.program)
 		return verdict{status: status}
 	}
 	return verdict{status: status, used: req.budget.Sub(&machine.ExBudget)}
+}
+
+// The bounds of the fault log: enough to reproduce a script that a transaction can hold, and
+// no more lines than an operator can read, however many such scripts arrive.
+const (
+	maxLoggedProgram = 32 << 10 // bytes, 64 KiB of hex
+	maxFaultsLogged  = 8        // per minute
+)
+
+var faultLog = struct {
+	sync.Mutex
+	out    io.Writer
+	window time.Time
+	lines  int
+}{out: os.Stderr}
+
+// logFault records on stderr a fault of this library, or an evaluation that exceeded its
+// wall-clock bound, with the program that reproduces it. The caller gets no verdict.
+func logFault(what string, cause any, program []byte) {
+	faultLog.Lock()
+	defer faultLog.Unlock()
+	if now := time.Now(); now.Sub(faultLog.window) >= time.Minute {
+		faultLog.window, faultLog.lines = now, 0
+	}
+	if faultLog.lines++; faultLog.lines > maxFaultsLogged {
+		return
+	}
+	fmt.Fprintf(faultLog.out, "marrow_plutus: %s fault: %.1024v\nprogram of %d bytes %x\n%s",
+		what, cause, len(program), program[:min(len(program), maxLoggedProgram)], debug.Stack())
+}
+
+// prepared lets plutigo run a decoded program without its structure walk. The walk refuses
+// more than 1,000,000 nodes and depth 100,000, limits that the ledger does not have, and
+// plutigo has no public switch. The decoder makes only what the walk checks for: a tree of
+// typed constants and no free variable where the reference looks for one.
+func prepared(version lang.LanguageVersion, term syn.Term[syn.DeBruijn]) *cek.PreparedProgram {
+	program := &cek.PreparedProgram{}
+	fields := reflect.ValueOf(program).Elem()
+	set := func(name string, value any) {
+		field := fields.FieldByName(name)
+		reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Set(reflect.ValueOf(value))
+	}
+	set("term", term)
+	set("version", version)
+	set("validated", true)
+	set("fullScope", true)
+	return program
 }
 
 // classify separates the script's verdict from the faults of this host.
@@ -115,11 +165,20 @@ func classify(err error, version lang.LanguageVersion, resultIsUnit bool) int32 
 		return statusInterrupted
 	case cek.IsBudgetError(err):
 		return statusBudgetExhausted
-	case cek.IsScriptError(err), cek.IsTypeError(err), cek.IsBuiltinError(err):
-		return statusScriptFailure
-	default:
+	case recovered(err):
 		return statusEngineFault
+	default:
+		// Every other error comes from the script.
+		return statusScriptFailure
 	}
+}
+
+// recovered reports a panic that the machine turned into an error. An InternalError alone does
+// not: the machine also makes one from each plain error of a builtin, such as mkCons on a list
+// of another type (normalizeEvalError).
+func recovered(err error) bool {
+	var internal *cek.InternalError
+	return errors.As(err, &internal) && strings.HasPrefix(internal.Message, "panic during evaluation")
 }
 
 // cachedModel is the last cost model context of a language. The protocol

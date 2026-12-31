@@ -15,7 +15,7 @@ import "C"
 
 //export marrow_plutus_go_eval
 func marrow_plutus_go_eval(
-	language, protocolMajor C.uint32_t,
+	release, language, protocolMajor C.uint32_t,
 	program *C.marrow_plutus_byte, programLen C.size_t,
 	arguments *C.marrow_plutus_byte, argumentsLen C.size_t,
 	costs *C.marrow_plutus_byte, costsLen C.size_t,
@@ -34,7 +34,7 @@ func marrow_plutus_go_eval(
 
 //export marrow_plutus_go_well_formed
 func marrow_plutus_go_well_formed(
-	language C.uint32_t,
+	release, language C.uint32_t,
 	protocolMajor C.uint64_t,
 	program *C.marrow_plutus_byte, programLen C.size_t,
 ) (status C.int32_t) {

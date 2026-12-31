@@ -236,7 +236,8 @@ def truth_runs(vectors, fixture):
             cpu, memory = case["exunits"]["steps"], case["exunits"]["mem"]
             vectors.runs.append(run(name, model, cpu, memory, "Valid", "node", (cpu, memory)))
         elif case["outcome"] == "phase1-reject":
-            vectors.runs.append(run(name, model, *TX_LIMIT, "MalformedInput", "node"))
+            # A program that does not decode is a script failure when it is evaluated.
+            vectors.runs.append(run(name, model, *TX_LIMIT, "ScriptFailure", "node"))
         elif case.get("budget"):
             # It never terminates, so the node's phase-2 failure is exhaustion.
             cpu, memory = case["budget"]["steps"], case["budget"]["mem"]
@@ -346,15 +347,16 @@ def wrapper_checks(vectors):
 
 
 def verdict_checks(vectors):
-    """Cases without a verdict: unknown rules, bounds the ledger has from protocol 11
-    only, and a constant type that node 10.1 does not have."""
+    """An unknown protocol version, the bounds that plutus 1.71 has from protocol 11 only, and
+    the array constant as 1.71 encodes it, which older releases cannot decode. plutuscheck
+    judges a check below protocol 11 with plutus 1.45."""
     unit = vectors.script("unit-v3", 3, ledger_bytes(UNIT), "(program 1.0.0 (con unit ()))")
     vectors.check(unit, 12, "Undecided", "contract")
     for name in ("node-P-C2-type-33-tags", "node-P-C4-constr-1025-fields"):
-        vectors.check(name, 10, "Undecided", "contract")
+        vectors.check(name, 10, "WellFormed", "derived")
     array = vectors.script("array-v3", 3, ledger_bytes(ARRAY),
                            "(program 1.1.0 (con (array integer) []))")
-    vectors.check(array, 10, "Undecided", "contract")
+    vectors.check(array, 10, "Malformed", "derived")
     vectors.check(array, 11, "WellFormed", "derived")
 
 

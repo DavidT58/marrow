@@ -34,9 +34,9 @@ then error("fixtures use different cost models") else . end |
           "BI-consByteString-arg0-256-V3", "AV-multiIndexArray-V3", "F-ver-1.2.0-V3"))
       # The test network's per-transaction budget, or the declared one.
       | case_(.budget.steps // 10000000000000; .budget.mem // 10000000000)
+        # A program that does not decode (phase1-reject) is a script failure when evaluated.
         + if .outcome == "ok" then {status: 0, usedCpu: .exunits.steps, usedMemory: .exunits.mem}
-          elif .outcome == "phase2-fail" then {status: 2}
-          else {status: 5} end
+          else {status: 2} end
     ),
     (
       $bf.cases[]

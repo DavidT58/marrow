@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -73,6 +74,7 @@ func (v vectors) request(t testing.TB, c vectorCase) request {
 		args[i] = data.NewConstr(0)
 	}
 	return request{
+		release:       release171,
 		language:      c.Language,
 		protocolMajor: v.ProtocolMajor,
 		program:       program,
@@ -157,7 +159,9 @@ func TestRefusals(t *testing.T) {
 		{"language 0", func(r *request) { r.language = 0 }, statusMalformedInput},
 		{"language 4", func(r *request) { r.language = 4 }, statusMalformedInput},
 		{"protocol 0", func(r *request) { r.protocolMajor = 0 }, statusMalformedInput},
-		{"V3 before Conway", func(r *request) { r.protocolMajor = 8 }, statusMalformedInput},
+		{"unknown release", func(r *request) { r.release = 140 }, statusMalformedInput},
+		// The reference fails to deserialise the script, which is a phase-2 failure.
+		{"V3 before Conway", func(r *request) { r.protocolMajor = 8 }, statusScriptFailure},
 		{"unknown protocol", func(r *request) { r.protocolMajor = 13 }, statusEngineFault},
 		{"negative cpu", func(r *request) { r.budget.Cpu = -1 }, statusMalformedInput},
 		{"negative memory", func(r *request) { r.budget.Mem = -1 }, statusMalformedInput},
@@ -166,8 +170,8 @@ func TestRefusals(t *testing.T) {
 		{"no arguments bytes", func(r *request) { r.arguments = nil }, statusMalformedInput},
 		{"arguments not an array", func(r *request) { r.arguments = []byte{0xd8, 0x79, 0x80} }, statusMalformedInput},
 		{"arguments trailing byte", func(r *request) { r.arguments = append(array(t), 0) }, statusMalformedInput},
-		{"no program", func(r *request) { r.program = nil }, statusMalformedInput},
-		{"truncated program", func(r *request) { r.program = r.program[:len(r.program)-2] }, statusMalformedInput},
+		{"no program", func(r *request) { r.program = nil }, statusScriptFailure},
+		{"truncated program", func(r *request) { r.program = r.program[:len(r.program)-2] }, statusScriptFailure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := v.request(t, ok)
@@ -235,6 +239,7 @@ func TestArgumentsApplyInOrderAndV3MustReturnUnit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := evaluate(request{
+				release:       release171,
 				language:      tc.language,
 				protocolMajor: v.ProtocolMajor,
 				program:       tc.program,
@@ -253,6 +258,7 @@ func TestArgumentsApplyInOrderAndV3MustReturnUnit(t *testing.T) {
 func TestTimeLimitInterruptsAndBudgetStillWins(t *testing.T) {
 	v := loadVectors(t)
 	loop := request{
+		release:       release171,
 		language:      3,
 		protocolMajor: v.ProtocolMajor,
 		program:       flat(t, `(program 1.0.0 [ (lam x [ x x ]) (lam x [ x x ]) ])`),
@@ -279,6 +285,7 @@ func TestTimeLimitInterruptsAndBudgetStillWins(t *testing.T) {
 func TestCachedModelFollowsEveryCall(t *testing.T) {
 	v := loadVectors(t)
 	text := request{
+		release:       release171,
 		language:      2,
 		protocolMajor: v.ProtocolMajor,
 		program:       flat(t, `(program 1.0.0 (lam ctx [ (builtin encodeUtf8) (con string "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ]))`),
@@ -312,6 +319,125 @@ func TestCachedModelFollowsEveryCall(t *testing.T) {
 	}
 }
 
+// A script that the release does not decode or run fails in phase 2 before it spends a unit;
+// one that runs spends at least the startup cost.
+func TestEvaluationRunsWhatTheReleaseDecodes(t *testing.T) {
+	v := loadVectors(t)
+	r := v.request(t, v.find(t, "BI-consByteString-arg0-255-V3"))
+	r.arguments, r.protocolMajor = array(t), 10
+	for _, c := range releaseCases(t) {
+		program, err := hex.DecodeString(c.Flat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.HasPrefix(program, []byte{1, 0, 0}) && !bytes.HasPrefix(program, []byte{1, 1, 0}) {
+			continue // versions that no language runs
+		}
+		for name, release := range releases {
+			r.release, r.program = release, program
+			got := evaluate(r)
+			if ran := got.used.Cpu > 0; ran != c.Decodes[name] {
+				t.Errorf("%s, release %s: ran %v, uplc decodes %v (status %d)", c.Name, name, ran, c.Decodes[name], got.status)
+			}
+		}
+	}
+}
+
+// The reference checks the UPLC version and the scope before it runs (mkTermToEvaluate). Its
+// scope check does not look into constr and case.
+func TestVersionAndScopeBeforeRunning(t *testing.T) {
+	v := loadVectors(t)
+	open := []byte{1, 0, 0, 0x00, 0x11}                // (program 1.0.0 x1)
+	hidden := []byte{1, 1, 0, 0x80, 0x08, 0x00, 0x81}  // (program 1.1.0 (constr 0 [x1]))
+	unit11 := flat(t, "(program 1.1.0 (con unit ()))") // V1 and V2 run it from 1.71 at 11
+	for _, tc := range []struct {
+		name              string
+		release, language uint32
+		protocol          uint32
+		program           []byte
+		status            int32
+		ran               bool
+	}{
+		{"free variable", release171, 2, 10, open, statusScriptFailure, false},
+		{"free variable in constr", release171, 2, 11, hidden, statusScriptFailure, true},
+		{"1.1.0 in V2 at 10", release171, 2, 10, unit11, statusScriptFailure, false},
+		{"1.1.0 in V2 at 11", release171, 2, 11, unit11, statusOK, true},
+		{"1.1.0 in V2 at 11, older release", release145, 2, 11, unit11, statusScriptFailure, false},
+		{"1.1.0 in V3", release136, 3, 10, unit11, statusOK, true},
+	} {
+		r := v.request(t, v.find(t, "BI-consByteString-arg0-255-V3"))
+		r.release, r.language, r.protocolMajor, r.program = tc.release, tc.language, tc.protocol, tc.program
+		r.arguments, r.costs = array(t), costArray(t, v.CostModels[fmt.Sprint(tc.language)])
+		got := evaluate(r)
+		if got.status != tc.status || (got.used.Cpu > 0) != tc.ran {
+			t.Errorf("%s: status %d, used %d, want status %d, ran %v", tc.name, got.status, got.used.Cpu, tc.status, tc.ran)
+		}
+	}
+}
+
+// Programs far past any size a transaction can hold run to their result: no depth limit and
+// no stack overflow.
+func TestDeepProgramsRun(t *testing.T) {
+	v := loadVectors(t)
+	n := 60_000
+	unit := &syn.Constant{Con: &syn.Unit{}}
+	var forced syn.Term[syn.DeBruijn] = unit
+	var applied syn.Term[syn.DeBruijn] = unit
+	var sums syn.Term[syn.DeBruijn] = unit
+	for range n {
+		forced = &syn.Force[syn.DeBruijn]{Term: &syn.Delay[syn.DeBruijn]{Term: forced}}
+		applied = &syn.Apply[syn.DeBruijn]{
+			Function: &syn.Lambda[syn.DeBruijn]{Body: &syn.Var[syn.DeBruijn]{Name: 1}},
+			Argument: applied,
+		}
+		sums = &syn.Case[syn.DeBruijn]{
+			Constr:   &syn.Constr[syn.DeBruijn]{Fields: []syn.Term[syn.DeBruijn]{sums}},
+			Branches: []syn.Term[syn.DeBruijn]{&syn.Lambda[syn.DeBruijn]{Body: &syn.Var[syn.DeBruijn]{Name: 1}}},
+		}
+	}
+	for name, term := range map[string]syn.Term[syn.DeBruijn]{"force": forced, "apply": applied, "case": sums} {
+		program, err := syn.Encode[syn.DeBruijn](&syn.Program[syn.DeBruijn]{Version: lang.LanguageVersion{1, 1, 0}, Term: term})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := v.request(t, v.find(t, "BI-consByteString-arg0-255-V3"))
+		r.program, r.arguments = program, array(t)
+		r.budget = cek.ExBudget{Cpu: math.MaxInt64, Mem: math.MaxInt64}
+		if got := evaluate(r); got.status != statusOK {
+			t.Errorf("%s: status %d", name, got.status)
+		}
+	}
+}
+
+// Sixty levels of listData [d, d] make a Data value of 2^60 nodes for a few units each. The
+// costing of a builtin that reads it stops at the budget, as the reference's lazy costing does.
+func TestCostingOfSharedDataStaysWithinBudget(t *testing.T) {
+	v := loadVectors(t)
+	// shared wraps body in sixty lambdas; x60 is the value at the bottom of body.
+	shared := func(leaf, body string) string {
+		for i := 60; i >= 1; i-- {
+			pair := fmt.Sprintf("[[(force (builtin mkCons)) x%d] [[(force (builtin mkCons)) x%d] [(builtin mkNilData) (con unit ())]]]", i-1, i-1)
+			body = fmt.Sprintf("[(lam x%d %s) [(builtin listData) %s]]", i, body, pair)
+		}
+		return fmt.Sprintf("[(lam x0 %s) [(builtin iData) (con integer %s)]]", body, leaf)
+	}
+	for name, body := range map[string]string{
+		"serialiseData": shared("0", "[(builtin serialiseData) x60]"),
+		"equalsData":    shared("0", fmt.Sprintf("[(lam y [[(builtin equalsData) y] y]) %s]", shared("1", "x60"))),
+	} {
+		r := v.request(t, v.find(t, "BI-consByteString-arg0-255-V3"))
+		r.program, r.arguments = flat(t, "(program 1.0.0 "+body+")"), array(t)
+		r.budget = cek.ExBudget{Cpu: 10_000_000_000, Mem: 14_000_000}
+		start := time.Now()
+		if got := evaluate(r); got.status != statusBudgetExhausted {
+			t.Errorf("%s: status %d", name, got.status)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Errorf("%s took %v", name, elapsed)
+		}
+	}
+}
+
 func TestClassify(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
@@ -321,8 +447,9 @@ func TestClassify(t *testing.T) {
 		{&cek.BudgetError{Code: cek.ErrCodeBudgetExhausted}, statusBudgetExhausted},
 		{context.Canceled, statusInterrupted},
 		{fmt.Errorf("builtin: %w", context.DeadlineExceeded), statusInterrupted},
-		{&cek.InternalError{Code: cek.ErrCodeInternalError}, statusEngineFault},
-		{errors.New("unclassified"), statusEngineFault},
+		{&cek.InternalError{Message: "panic during evaluation: index out of range"}, statusEngineFault},
+		{&cek.InternalError{Message: "Value not a List of type *syn.TInteger"}, statusScriptFailure},
+		{errors.New("plain error"), statusScriptFailure},
 	} {
 		if got := classify(tc.err, lang.LanguageVersionV3, false); got != tc.want {
 			t.Errorf("%T %v: status %d, want %d", tc.err, tc.err, got, tc.want)

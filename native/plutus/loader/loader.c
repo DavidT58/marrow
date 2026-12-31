@@ -33,6 +33,7 @@ static void load(void) {
 }
 
 int32_t marrow_plutus_eval(
+    uint32_t release,
     uint32_t language,
     uint32_t protocol_major,
     const uint8_t *program, size_t program_len,
@@ -52,11 +53,12 @@ int32_t marrow_plutus_eval(
         }
         return MARROW_PLUTUS_ENGINE_FAULT;
     }
-    return go_eval(language, protocol_major, program, program_len, arguments, arguments_len,
+    return go_eval(release, language, protocol_major, program, program_len, arguments, arguments_len,
                    costs, costs_len, cpu, memory, timeout_ms, used_cpu, used_memory);
 }
 
 int32_t marrow_plutus_well_formed(
+    uint32_t release,
     uint32_t language,
     uint64_t protocol_major,
     const uint8_t *program, size_t program_len)
@@ -65,5 +67,5 @@ int32_t marrow_plutus_well_formed(
     if (go_well_formed == NULL) {
         return MARROW_PLUTUS_UNDECIDED;
     }
-    return go_well_formed(language, protocol_major, program, program_len);
+    return go_well_formed(release, language, protocol_major, program, program_len);
 }

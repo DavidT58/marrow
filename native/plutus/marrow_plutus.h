@@ -16,15 +16,22 @@ enum {
     MARROW_PLUTUS_SCRIPT_FAILURE = 2,   /* the script failed (phase 2) */
     MARROW_PLUTUS_BAD_COST_MODEL = 3,   /* cost model missing or invalid */
     MARROW_PLUTUS_INTERRUPTED = 4,      /* time limit: no verdict */
-    MARROW_PLUTUS_MALFORMED_INPUT = 5,  /* bad call, arguments or program */
+    MARROW_PLUTUS_MALFORMED_INPUT = 5,  /* bad call or arguments */
     MARROW_PLUTUS_ENGINE_FAULT = 6,     /* cannot decide: no verdict */
+};
+
+/* The plutus release of a node, which fixes how a script decodes and runs. */
+enum {
+    MARROW_PLUTUS_RELEASE_1_36 = 136, /* cardano-node 10.1.4 */
+    MARROW_PLUTUS_RELEASE_1_45 = 145, /* cardano-node 10.4.1 and 10.5.3 */
+    MARROW_PLUTUS_RELEASE_1_71 = 171, /* cardano-node 11.2.4 */
 };
 
 /* Results of marrow_plutus_well_formed. */
 enum {
     MARROW_PLUTUS_WELL_FORMED = 0,      /* the ledger admits the script */
     MARROW_PLUTUS_MALFORMED_SCRIPT = 1, /* the ledger refuses the script */
-    MARROW_PLUTUS_UNDECIDED = 2,        /* local fault or limit: no verdict */
+    MARROW_PLUTUS_UNDECIDED = 2,        /* bad call or local fault: no verdict */
 };
 
 /* cgo exports cannot spell const; this typedef keeps the generated prototype
@@ -32,10 +39,13 @@ enum {
 typedef const uint8_t marrow_plutus_byte;
 
 /*
+ * release         a MARROW_PLUTUS_RELEASE_* value
  * language        1, 2, 3 = PlutusV1, PlutusV2, PlutusV3
  * protocol_major  enacted protocol major version; newer than 11 is refused
  *                 with ENGINE_FAULT
- * program         FLAT De Bruijn program, without the CBOR bytestring wrapper
+ * program         FLAT De Bruijn program, without the CBOR bytestring wrapper.
+ *                 As in the reference, a program that the release does not
+ *                 decode, or does not run, is a SCRIPT_FAILURE.
  * arguments       CBOR array of Data, applied in order (0x80 = none); Data
  *                 bytestrings longer than 64 bytes must be chunked
  * costs           CBOR array of the protocol's cost model integers for the
@@ -53,6 +63,7 @@ typedef const uint8_t marrow_plutus_byte;
  * into caller memory. It is safe to call from several threads.
  */
 int32_t marrow_plutus_eval(
+    uint32_t release,
     uint32_t language,
     uint32_t protocol_major,
     const uint8_t *program, size_t program_len,
@@ -67,18 +78,22 @@ int32_t marrow_plutus_eval(
 /*
  * The ledger's phase-1 check of a script before it is stored, plutus-ledger-api
  * deserialiseScript: the language exists, the FLAT program decodes, and its
- * builtins and constants are allowed at protocol_major. Nothing is evaluated.
+ * builtins, constants and bounds are allowed at protocol_major. Nothing is
+ * evaluated. Every program is well formed or malformed; no limit of this
+ * library decides.
  *
+ * release         a MARROW_PLUTUS_RELEASE_* value
  * language        1, 2, 3 = PlutusV1, PlutusV2, PlutusV3
- * protocol_major  enacted protocol major version; 0 or newer than 11 is
- *                 UNDECIDED
+ * protocol_major  enacted protocol major version
  * program         the FLAT program inside the script's CBOR byte string; the
  *                 caller checks that wrapper
  *
- * UNDECIDED is never proof that a script is invalid. The same call rules as
- * for marrow_plutus_eval apply.
+ * UNDECIDED means an unknown release or language, an input that cannot be
+ * copied, or a fault of this library. It is never proof that a script is
+ * invalid. The same call rules as for marrow_plutus_eval apply.
  */
 int32_t marrow_plutus_well_formed(
+    uint32_t release,
     uint32_t language,
     uint64_t protocol_major,
     const uint8_t *program, size_t program_len);

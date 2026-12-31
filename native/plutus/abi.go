@@ -30,6 +30,13 @@ const (
 	statusEngineFault     int32 = C.MARROW_PLUTUS_ENGINE_FAULT
 )
 
+// Releases, defined once in marrow_plutus.h.
+const (
+	release136 uint32 = C.MARROW_PLUTUS_RELEASE_1_36
+	release145 uint32 = C.MARROW_PLUTUS_RELEASE_1_45
+	release171 uint32 = C.MARROW_PLUTUS_RELEASE_1_71
+)
+
 // Script check results, defined once in marrow_plutus.h.
 const (
 	scriptWellFormed int32 = C.MARROW_PLUTUS_WELL_FORMED
@@ -39,7 +46,7 @@ const (
 
 //export marrow_plutus_go_well_formed
 func marrow_plutus_go_well_formed(
-	language C.uint32_t,
+	release, language C.uint32_t,
 	protocolMajor C.uint64_t,
 	program *C.marrow_plutus_byte, programLen C.size_t,
 ) C.int32_t {
@@ -47,12 +54,12 @@ func marrow_plutus_go_well_formed(
 	if !ok {
 		return C.int32_t(scriptUndecided)
 	}
-	return C.int32_t(wellFormed(uint32(language), uint64(protocolMajor), programBytes))
+	return C.int32_t(wellFormed(uint32(release), uint32(language), uint64(protocolMajor), programBytes))
 }
 
 //export marrow_plutus_go_eval
 func marrow_plutus_go_eval(
-	language, protocolMajor C.uint32_t,
+	release, language, protocolMajor C.uint32_t,
 	program *C.marrow_plutus_byte, programLen C.size_t,
 	arguments *C.marrow_plutus_byte, argumentsLen C.size_t,
 	costs *C.marrow_plutus_byte, costsLen C.size_t,
@@ -71,6 +78,7 @@ func marrow_plutus_go_eval(
 		return C.int32_t(statusMalformedInput)
 	}
 	res := evaluate(request{
+		release:       uint32(release),
 		language:      uint32(language),
 		protocolMajor: uint32(protocolMajor),
 		program:       programBytes,

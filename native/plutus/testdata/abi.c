@@ -18,7 +18,7 @@ static int failures;
 
 static int32_t eval(const uint8_t *program, size_t program_len, size_t costs_len,
                     int64_t cpu, int64_t timeout_ms, int64_t *used_cpu, int64_t *used_memory) {
-    return marrow_plutus_eval(3, 11, program, program_len, no_arguments, sizeof no_arguments,
+    return marrow_plutus_eval(MARROW_PLUTUS_RELEASE_1_71, 3, 11, program, program_len, no_arguments, sizeof no_arguments,
                               costs_len ? costs : NULL, costs_len, cpu, 10, timeout_ms,
                               used_cpu, used_memory);
 }
@@ -66,7 +66,8 @@ static int fault_check(void) {
         int32_t status = eval(unit_program, sizeof unit_program, sizeof costs, 10, 1000, &cpu, &memory);
         expect("go fault", status, MARROW_PLUTUS_ENGINE_FAULT, cpu, memory, 0);
     }
-    if (marrow_plutus_well_formed(3, 11, unit_program, sizeof unit_program) != MARROW_PLUTUS_UNDECIDED) {
+    if (marrow_plutus_well_formed(MARROW_PLUTUS_RELEASE_1_71, 3, 11, unit_program,
+                                  sizeof unit_program) != MARROW_PLUTUS_UNDECIDED) {
         fputs("go fault in the script check: not undecided\n", stderr);
         failures++;
     }
@@ -98,6 +99,12 @@ int main(int argc, char **argv) {
     status = eval(unit_program, sizeof unit_program, sizeof costs, 10, 1000, NULL, &memory);
     expect("null out", status, MARROW_PLUTUS_MALFORMED_INPUT, 0, 0, 0);
 
+    if (marrow_plutus_well_formed(1, 3, 11, unit_program, sizeof unit_program) !=
+        MARROW_PLUTUS_UNDECIDED) {
+        fputs("unknown release: a verdict\n", stderr);
+        failures++;
+    }
+
     /* (program 1.1.0 (con unit ())) without its filler bits is truncated. */
     const struct {
         const char *name;
@@ -110,12 +117,13 @@ int main(int argc, char **argv) {
         {"truncated", 11, unit_program, sizeof unit_program - 1, MARROW_PLUTUS_MALFORMED_SCRIPT},
         {"empty", 11, NULL, 0, MARROW_PLUTUS_MALFORMED_SCRIPT},
         {"null program", 11, NULL, sizeof unit_program, MARROW_PLUTUS_UNDECIDED},
-        {"unknown protocol", 12, unit_program, sizeof unit_program, MARROW_PLUTUS_UNDECIDED},
+        {"newer protocol", 12, unit_program, sizeof unit_program, MARROW_PLUTUS_UNDECIDED},
         {"64-bit protocol", UINT64_C(0x10000000b), unit_program, sizeof unit_program,
          MARROW_PLUTUS_UNDECIDED},
     };
     for (size_t i = 0; i < sizeof checks / sizeof checks[0]; i++) {
-        int32_t got = marrow_plutus_well_formed(3, checks[i].protocol_major, checks[i].program,
+        int32_t got = marrow_plutus_well_formed(MARROW_PLUTUS_RELEASE_1_71, 3,
+                                                checks[i].protocol_major, checks[i].program,
                                                 checks[i].program_len);
         if (got != checks[i].want) {
             fprintf(stderr, "%s: script check %d, want %d\n", checks[i].name, got, checks[i].want);

@@ -64,25 +64,35 @@ pub fn HistoryPage.read(mut p: HistoryPage, s: Store, first: u64, last: u64, at:
     if first == end {
         p.push(chain_at(s.db, read, first)?)
     } else {
-        let chain = Native.iter_create(s.db, read)
-        defer Native.iter_destroy(chain)
-        Native.iter_seek(chain, height_key(KIND_CHAIN, first))
-        let record: [u8; 64] = [0; 64]
-        for height in first..=end {
-            expect_height(chain, height)?
-            if Native.iter_value(chain, mut record) != CHAIN_BYTES {
-                fail corrupt("wrong size of chain entry at height $height")
-            }
-            let entry = decode_chain(record)?
-            let used = p.start(p.ends.len())
-            if !p.ends.is_empty() && entry.place.len.to_u64() > p.limit - used { break }
-            p.push(entry)
-            if height == end || p.start(p.ends.len()) >= p.limit { break }
-            Native.iter_next(chain)
-        }
-        check_iter(chain)?
+        for entry in chain_entries(s, read, first, end, p.limit)? { p.push(entry) }
     }
     p.load(s)?
+}
+
+// The chain entries from `first` to at most `last`, as long as their blocks fit in `limit` bytes. The
+// first one is always there.
+priv fn chain_entries(s: Store, read: ReadRef, first: u64, last: u64, limit: u64) -> Vec<ChainEntry>
+    needs { Native } fails { Error } {
+    let chain = Native.iter_create(s.db, read)
+    defer Native.iter_destroy(chain)
+    Native.iter_seek(chain, height_key(KIND_CHAIN, first))
+    let record: [u8; 64] = [0; 64]
+    let out: Vec<ChainEntry> = []
+    let used: u64 = 0
+    for height in first..=last {
+        expect_height(chain, height)?
+        if Native.iter_value(chain, mut record) != CHAIN_BYTES {
+            fail corrupt("wrong size of chain entry at height $height")
+        }
+        let entry = decode_chain(record)?
+        if !out.is_empty() && entry.place.len.to_u64() > limit - used { break }
+        used += entry.place.len.to_u64()
+        out.push(entry)
+        if height == last || used >= limit { break }
+        Native.iter_next(chain)
+    }
+    check_iter(chain)?
+    out
 }
 
 priv fn HistoryPage.copy_offered(mut p: HistoryPage, s: Store, first: u64, last: u64) {
@@ -119,4 +129,80 @@ priv fn HistoryPage.load(mut p: HistoryPage, s: Store) needs { Native } fails { 
         }
         i = j
     }
+}
+
+/// The places of consecutive durable blocks, for a check of their bytes on several threads. It holds
+/// no handle of the database.
+pub struct BlockRun {
+    priv dir: i32
+    priv entries: Vec<ChainEntry>
+    // Where each block ends in the bytes of the run.
+    priv ends: Vec<u64>
+}
+
+/// The blocks from height `first` to at most `last`, as long as they fit in `limit` bytes. The first
+/// one is always there.
+pub fn Store.block_run(s: Store, first: u64, last: u64, limit: u64) -> BlockRun needs { Native } fails { Error } {
+    let (read, top) = view(s, .None)?
+    if first == 0 || first > last || last > top { fail .UnknownPoint }
+    let entries = chain_entries(s, read, first, last, limit)?
+    let ends: Vec<u64> = Vec.with_capacity(entries.len())
+    let end: u64 = 0
+    for entry in entries {
+        end += entry.place.len.to_u64()
+        ends.push(end)
+    }
+    BlockRun { dir: s.dir, entries, ends }
+}
+
+pub fn BlockRun.len(r: BlockRun) -> u64 { r.entries.len() }
+
+pub fn BlockRun.tip(r: BlockRun, i: u64) -> wire.Tip {
+    let entry = r.entries[i]
+    wire.Tip { point: .At { slot: entry.slot, hash: entry.hash }, number: entry.number }
+}
+
+priv fn BlockRun.start(r: BlockRun, i: u64) -> u64 { if i == 0 { 0 } else { r.ends[i - 1] } }
+
+// The first block that starts at or after `byte` of the run.
+priv fn BlockRun.block_from(r: BlockRun, byte: u64) -> u64 {
+    let low: u64 = 0
+    let high = r.ends.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if r.start(middle) < byte { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// `f` of each block of part `part` of `parts`, which have about as many bytes each. It reads the
+/// blocks from their segments and compares their checksums. Any thread can take a part.
+pub fn BlockRun.map_part<T>(r: BlockRun, part: u64, parts: u64, f: |[u8]| -> T) -> Vec<T>
+    needs { Ranges } fails { Error } requires part < parts {
+    let total = r.start(r.entries.len())
+    let first = r.block_from(total * part / parts)
+    let end = r.block_from(total * (part + 1) / parts)
+    let base = r.start(first)
+    let bytes = std.bytes.Bytes.zeroed(r.start(end) - base)
+    let out: Vec<T> = Vec.with_capacity(end - first)
+    let i = first
+    while i < end {
+        // Blocks that lie next to each other in a segment take one read.
+        let place = r.entries[i].place
+        let j = i + 1
+        while j < end && r.entries[j].place.segment == place.segment &&
+            r.entries[j].place.offset.to_u64() == place.offset.to_u64() + (r.start(j) - r.start(i)) { j += 1 }
+        let code = Ranges.read(r.dir, FILE_BLOCKS, place.segment, place.offset.to_u64(),
+            mut bytes.slice_mut(r.start(i) - base, r.start(j) - base))
+        if code == 0 - ENOENT { fail corrupt("block segment ${place.segment} is missing") }
+        if code == 0 - ENODATA { fail corrupt("block segment is cut short") }
+        if code < 0 { fail .Io { op: "read block segment", message: "errno ${0 - code}" } }
+        for k in i..j {
+            let block = bytes.view_range(r.start(k) - base, r.ends[k] - base)
+            if Ranges.crc32c(block) != r.entries[k].crc { fail corrupt("block bytes differ from their checksum") }
+            out.push(f(block))
+        }
+        i = j
+    }
+    out
 }

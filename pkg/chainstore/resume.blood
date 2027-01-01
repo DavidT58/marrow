@@ -13,7 +13,10 @@ namespace chainstore
 // holds its loop: first parts of the ledger, then its outputs in pages of the
 // index. An import and the replay of a restart write the whole one.
 priv const INTERVAL: u64 = 32_768
-priv const CHECK_BYTES: u64 = 8_388_608
+// A recovery checks the blocks below its checkpoint in runs of this many bytes, in as many parts as
+// threads can take.
+priv const CHECK_BYTES: u64 = 33_554_432
+priv const CHECK_PARTS: u64 = 16
 priv const DIGEST_BYTES: u64 = 2_097_152
 // One page of a paged capture reads this many outputs.
 priv const PAGE_OUTPUTS: u64 = 1_024
@@ -38,11 +41,10 @@ priv struct Journal {
     before: [u8; 32]
 }
 
-/// Given the original bytes, bind not just the header point but also every
+/// Given the digest of the original bytes, bind not just the header point but also every
 /// body, the block number and the ordering of boundary and regular blocks.
-priv fn extend(before: [u8; 32], tip: wire.Tip, raw: [u8]) -> [u8; 32] needs { headers.Native } fails { Error } {
+priv fn extend(before: [u8; 32], tip: wire.Tip, body: [u8; 32]) -> [u8; 32] needs { headers.Native } fails { Error } {
     let .At { slot, hash } = tip.point else { fail .Diverged { reason: "a stored block cannot be origin" } }
-    let body = digest(raw)?
     let row: [u8; 112] = [0; 112]
     for i in 0..32u64 {
         row[i] = before[i]
@@ -115,7 +117,27 @@ pub fn Recorder.new(k: u64) -> Recorder {
 }
 
 pub fn Recorder.observe(mut s: Recorder, tip: wire.Tip, raw: [u8]) needs { headers.Native } fails { Error } {
-    s.prefix = extend(s.prefix, tip, raw)?
+    s.prefix = extend(s.prefix, tip, digest(raw)?)?
+}
+
+/// As [[Recorder.observe]] for each block of `run`. Several threads read and digest the bytes, which
+/// takes almost all of the time.
+priv fn Recorder.observe_run(mut s: Recorder, run: store.BlockRun)
+    needs { store.Ranges, headers.Native, std.tasks.Tasks } fails { Error } {
+    let made = std.tasks.for_n_bounded(CHECK_PARTS, CHECK_PARTS, { part =>
+        try run.map_part(part, CHECK_PARTS, { raw => try digest(raw) })
+    })
+    let at: u64 = 0
+    for part in move made {
+        let digests = match move part {
+            .Ok(found) => found,
+            .Err(error) => fail Error.Store { error },
+        }
+        for body in move digests {
+            s.prefix = extend(s.prefix, run.tip(at), body?)?
+            at += 1
+        }
+    }
 }
 
 /// Continue a local import only if the archive and the recovered database
@@ -414,7 +436,6 @@ priv struct Restore {
     // After a clean stop: the blocks below the checkpoint are not read.
     trusted: bool
     checked: u64 = 0
-    page: store.HistoryPage = store.HistoryPage.new(CHECK_BYTES)
     record: Vec<u8> = []
     // The next byte of the record: of a checksum block, then of the prefix and the ledger,
     // which end at `end`.
@@ -472,20 +493,28 @@ pub fn Recovery.checkpoint_height(r: Recovery) -> u64 {
 
 priv fn bad_record(height: u64, reason: str) -> Error { .Corrupt { height, reason: reason.clone() } }
 
+/// Checks the next run of the blocks below the checkpoint, unless the last stop was clean. False
+/// when none is left.
+fn Recovery.check_blocks(mut r: Recovery, db: store.Store) -> bool
+    needs { store.Native, store.Ranges, headers.Native, std.tasks.Tasks } fails { Error } {
+    let .Some(load) = r.restore.take() else { return false }
+    let due = !load.trusted && load.checked < load.target
+    if due {
+        let run = db.block_run(load.checked + 1, load.target, CHECK_BYTES) catch { error => fail Error.Store { error } }
+        r.history.recorder.observe_run(run)?
+        load.checked += run.len()
+    }
+    r.restore = .Some(move load)
+    due
+}
+
 priv fn restore_page(mut load: Restore, db: store.Store, mut state: ledger.State, mut h: History) -> bool
     needs { store.Native, headers.Native } fails { Error } {
     let height = load.target
     if load.checked < height {
-        if load.trusted {
-            load.checked = height
-            return false
-        }
-        let until = std.num.min(height, load.checked.saturating_add(RUN_BLOCKS))
-        load.page.read(db, load.checked + 1, until) catch { error => fail Error.Store { error } }
-        for i in 0..load.page.len() {
-            h.recorder.observe(load.page.tip(i), load.page.block(i))?
-        }
-        load.checked += load.page.len()
+        // [[Recovery.check_blocks]] reads them unless the last stop was clean.
+        if !load.trusted { fail .Unusable }
+        load.checked = height
         return false
     }
     if load.input.take() is .Some(input) {

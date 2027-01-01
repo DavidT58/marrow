@@ -191,6 +191,15 @@ int64_t marrow_store_file_read(int32_t fd, uint64_t offset, uint8_t *out, size_t
     return 0;
 }
 
+// The same through a descriptor of its own, so that any thread can read.
+int64_t marrow_store_range_read(int32_t dir, uint8_t kind, uint32_t number, uint64_t offset, uint8_t *out, size_t len) {
+    int64_t fd = marrow_store_file_open(dir, kind, number, 0);
+    if (fd < 0) return fd;
+    int64_t failed = marrow_store_file_read((int32_t)fd, offset, out, len);
+    (void)close((int)fd);
+    return failed;
+}
+
 int64_t marrow_store_file_size(int32_t fd) {
     struct stat s;
     return fstat(fd, &s) ? -errno : s.st_size;

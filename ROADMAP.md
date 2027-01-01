@@ -22,18 +22,24 @@ M0 and M1 can share fixtures. Start the reference runs as soon as the profiles a
 
 ## Present results
 
-These are the results of 2026-12-31. A 12-character digest names a `bin/marrow`, a short one a commit. Database format 2 added the segment files, format 3 the checkpoint files. All results apply to the stated histories, builds and clients only.
+These are the results of 2027-01-01. A 12-character digest names a `bin/marrow`, a short one a commit. Database format 3 keeps blocks and undo records in segment files and the restart checkpoints in files of their own. All results apply to the stated histories, builds and clients only. The hosts had other work during all of them, so compare the times in a row, not across rows.
 
 | Test | Build | Result | Limit |
 | --- | --- | --- | --- |
-| Replay of the Prime and Vector chains, against the stock node | `f1c6c8d5d7dd`, format 2 | Same unspent outputs (Prime mainnet 5,201, testnet 54,243, Vector mainnet 4,454, testnet 8,020) and same epoch reports at the [fixed points](tools/state/points.json). | Not Cardano. |
-| Signature checks on other threads | `f2b277b` | Same database rows and outputs on three ranges. Cardano mainnet blocks 6.32M–6.34M with 4 threads: 103 and 122 s instead of 147 and 137 s. Median check of 261 large blocks at the tip: 5.9 ms instead of 9.2 ms. | Two runs each on 2 physical cores. |
+| Rehearsal of the functional [release gates](#performance-gates) on two hosts | `55cc3d8` | 130 of 141 gates pass. One showed a fault: the memory of the relay grew with damaged input, which `aede111` fixes. The unit tests passed 2,024 of 2,028 cases; three reached their time limit under the load and pass alone. Two tests had wrong timing rules and pass now. Ogmios 7.0.0 itself does not answer 1 to 6 of the queries in three comparisons; all other answers match. The check of equal builds refused a source tree with one changed test file. | Repeat on the release candidate. The gates that need quiet hosts did not run. |
+| Replay of the Prime and Vector chains and of preprod, against the stock nodes | `55cc3d8` | Same unspent outputs (Prime mainnet 5,201, testnet 54,243, Vector mainnet 4,454, testnet 8,020) and same epoch reports at the [fixed points](tools/state/points.json). | Not Cardano mainnet. |
+| Every check on Cardano mainnet from origin, two builds | `00b7d1d7ec02`, `3d3b79617063` | Still running: 12.3 of 14.4 million blocks with 113 million transactions. No block was refused. | The comparison with the state of the stock node comes at the end. |
+| Every builtin at the edges of its arguments ([test](tests/plutus_builtins.py)), against the official evaluators of four node releases | `d073e32` | 51,875 runs, no difference in result, failure or units. | Two programs of a full budget take just over 30 ms. |
+| Signatures and scripts on worker threads, program cache | `d073e32` | 12,885 Cardano mainnet blocks of 2022 with 547,328 transactions: 349 s of CPU time. Before the program cache: 501 s. | One range. |
+| Relay sync from a stock peer on Cardano mainnet, 20,000 blocks from block 9,579,270, two runs each | `d073e32` | 219 and 228 blocks/s, 289 and 306 s of CPU time, 5.9 GB of memory. Stock 11.2.4: 55 and 69 blocks/s, 355 and 424 s, 12.7 GB. | Not the [genesis sync gate](#genesis-sync). |
+| Start without a peer | `82104fa` | Vector mainnet, 10.25M blocks, after a clean stop: 0.2 s. Cardano mainnet, 9.58M blocks, after a clean stop: 16 to 26 s (stock 11.2.4: 53 and 54 s). After `SIGKILL`, with a check of all 158 GB: 226 to 318 s (stock: 4,387 s, one run). | The Vector files were in the page cache. |
+| [Delay of a block](tools/cluster/epoch_tip.py) through a relay at the tip, p50 / p95 / p99 in ms, medians of two or three runs | `47122f4331bd` | Preprod, 221 blocks: header 1.4 / 2.7 / 4.1, body 2.2 / 6.3 / 9.9. Stock 11.2.4: 2.5 / 3.8 / 5.5 and 3.1 / 7.3 / 10.4. Vector mainnet, 203 blocks: 1.4 / 2.6 / 3.3 and 1.7 / 3.1 / 3.9. Stock 10.5.3: 2.7 / 3.2 / 4.0 and 3.3 / 4.2 / 4.8. | One follower on the same host. The stock runs were not at the same time. |
+| The same on Cardano mainnet at the start of epoch 451, with a block every 2 s | `dfe6927` | The first block of the epoch: header after 2 ms, body after 0.9 s. The block after it: 1.3 s. Stock 11.2.4: 2.4 s for the block after the first one and 0.4 s for the next. Medians: header 1.5 to 1.7 ms (stock: 4.1 to 5.0), body 6.0 to 7.7 ms (stock: 5.8 to 7.0). | The block that starts the reward calculation has its body after 0.23 s (stock: at most 0.02 s). One run each. |
 | Kill at each file change ([store test](tests/store.py)) | format 3 | All 252 kill points of a branch switch, database creation, a segment rotation and background commits reopened at a complete state. | Process stops only. |
-| [Power loss](tests/power_loss.py) | format 3, before its last checkpoint change | 22,831 disk states, each opened at a committed point. 382 of them replayed and synced on. | A model of ext4. RocksDB 8.9.1 can write `CURRENT` before the name of its manifest. |
-| Restart on Vector mainnet, 10.25M blocks, median of 3 | `9249500`, format 2 | After a clean stop: 2.15 s (stock 10.5.3: 1.04 s, Dingo: 1.73 s). After `SIGKILL`: 172 s (stock: 463 s, Dingo: 1.83 s). | Dingo used its own database of 10.35M blocks. The host was loaded during the `SIGKILL` runs. |
+| [Power loss](tests/power_loss.py) | `55cc3d8` | 23,220 disk states, each opened at a committed point. | A model of ext4. RocksDB 8.9.1 can write `CURRENT` before the name of its manifest. |
 | Bytes written, Cardano mainnet blocks 6.30M–6.36M | format 3 | 7.0 GB. Format 2 wrote 11.0 GB, format 1 about 22 GB. | The longest write, 3–4 s at an epoch boundary, is not shorter. |
 | [50 relays](tools/cluster/crowd.py) on a private network, one hour with restarts, a split and a producer stop | `15ea14821b55`, format 1 | All 605 accepted payments reached a block. No node crashed. | 150 s after the producers stopped, 4 Marrow relays were behind, and no stock relay. |
-| [Damaged input](tests/damaged_input.py) on all sockets | `5c8c795e57d2`, format 2 | The relay passed 21,022 cases in each launch mode. Its memory rose from 55 to 62 MB. | The [flood test](tests/local_flood.py) passed a short run only. |
+| [Damaged input](tests/damaged_input.py) on all sockets | `aede111` | The relay passed 21,022 cases in each launch mode. Its memory rose from 52 to 66 MB. | The [flood test](tests/local_flood.py) passed a short run only. |
 | [Block forms](tools/cluster/block_offer.py) on stock 10.1.4, 10.4.1, 10.5.3 and 11.2.4 | after `d86993a` | No difference in 1,551 cases at protocol 10 and 9,717 cases at protocol 11. At protocol 9, 176 of 9,189 cases differ, all of them from node 10.4.1 only. | Node 10.4.1 reads some malformed hashes that node 10.5.3 and Marrow refuse. One case at protocol 9 has a verdict of node 11.2.4 only. |
 | Transactions with a value at the edge of each field, and every Babbage form, in blocks of the same lab | `a670d07` | The verdict of the stock releases in 13,641 of 13,642 cases: 4,688 such values, most of them also with a failing script, 1,919 cases at the edges of the ledger rules and 7,035 Babbage forms on node 10.1.4. | The remaining case has no stock verdict to compare. The same malformed hashes of node 10.4.1 are left out for that node. The generators are not in this tree. |
 | [Scripts with full budgets](tools/cluster/pending_load.py) from 20 peers and 5 clients | `8d16fd2` | Marrow adopts the blocks with these transactions 190 ms before their stock producer, a stock relay 33 ms after it (medians). The longest loop turn is 23 ms. | The scripts hash to a BLS curve with six times the budget of mainnet. |
@@ -43,12 +49,11 @@ These are the results of 2026-12-31. A 12-character digest names a `bin/marrow`,
 
 Open before v1.0:
 
+- Finish the validation of Cardano mainnet and compare its state with the stock node.
 - Repeat these tests and every [gate](#performance-gates) on the release candidate.
 - Measure the sync speed of all six networks on [quiet hosts](#genesis-sync) and the API speed at a full chain. The earlier speed results are superseded.
 - Repeat the hour with 50 relays. `d569543` fixed the cause of the four late relays: `serve` waited up to 300 s for a silent peer before it took a new one.
 - Run the full flood test.
-- Restart after a clean stop takes about 1 s longer than the stock node.
-- Measure the longest loop turn at an epoch boundary of a large chain, and shorten the longest database write.
 
 ## Feasibility results
 

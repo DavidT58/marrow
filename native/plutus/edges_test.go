@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha512"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"math/rand/v2"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/blinklabs-io/plutigo/cek"
 	"github.com/blinklabs-io/plutigo/data"
+	"github.com/blinklabs-io/plutigo/syn"
 	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
 )
 
@@ -382,5 +384,198 @@ func TestMultiScalarMulMatchesSum(t *testing.T) {
 		if got := evaluate(r); got.status != statusOK {
 			t.Errorf("%d points: status %d", n, got.status)
 		}
+	}
+}
+
+// insertCoin keeps its result in a persistent tree. Chains of inserts and removals agree with a
+// map, for every reader of a Value and for the values the chain started from.
+func TestValueInsertMatchesMap(t *testing.T) {
+	rng := rand.New(rand.NewPCG(9, 10))
+	key := func() []byte {
+		n := rng.IntN(40)
+		if rng.IntN(3) == 0 {
+			n = rng.IntN(4) // a few keys that the chain hits again
+		}
+		return []byte(fmt.Sprintf("%02d", n))[:1+rng.IntN(2)]
+	}
+	type pair struct{ policy, token string }
+	check := func(v *syn.Value, model map[pair]int64) {
+		t.Helper()
+		policies, negative := map[string]int{}, false
+		for k, q := range model {
+			policies[k.policy]++
+			negative = negative || q < 0
+		}
+		total, outer, inner, ok := v.Sizes()
+		most := 0
+		for _, n := range policies {
+			most = max(most, n)
+		}
+		if !ok || total != len(model) || outer != len(policies) || inner != most || v.HasNegative() != negative {
+			t.Fatalf("sizes %d %d %d %v, want %d %d %d", total, outer, inner, ok, len(model), len(policies), most)
+		}
+		for k, q := range model {
+			got, found := v.LookupCoin([]byte(k.policy), []byte(k.token))
+			if !found || got.Int64() != q {
+				t.Fatalf("lookup %q %q: %v %v, want %d", k.policy, k.token, got, found, q)
+			}
+		}
+	}
+	entries := func(v *syn.Value) map[pair]int64 {
+		out := map[pair]int64{}
+		var last []byte
+		for _, e := range v.Entries() {
+			p := e.(*syn.ProtoPair)
+			id := p.First.(*syn.ByteString).Inner
+			if last != nil && bytes.Compare(last, id) >= 0 {
+				t.Fatalf("policy %q after %q", id, last)
+			}
+			last = id
+			var lastToken []byte
+			for _, e := range p.Second.(*syn.ProtoList).List() {
+				q := e.(*syn.ProtoPair)
+				token := q.First.(*syn.ByteString).Inner
+				if lastToken != nil && bytes.Compare(lastToken, token) >= 0 {
+					t.Fatalf("token %q after %q", token, lastToken)
+				}
+				lastToken = token
+				out[pair{string(id), string(token)}] = q.Second.(*syn.Integer).Inner.Int64()
+			}
+		}
+		return out
+	}
+	for round := range 400 {
+		v, err := syn.NewValue(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		model := map[pair]int64{}
+		type old struct {
+			v     *syn.Value
+			model map[pair]int64
+		}
+		var kept []old
+		for step := range 1 + rng.IntN(300) {
+			p, q := key(), key()
+			amount := int64(rng.IntN(7) - 3)
+			if round%3 == 0 && step > 100 {
+				amount = 0 // shrink again
+			}
+			if v, err = v.Insert(p, q, big.NewInt(amount)); err != nil {
+				t.Fatal(err)
+			}
+			if amount == 0 {
+				delete(model, pair{string(p), string(q)})
+			} else {
+				model[pair{string(p), string(q)}] = amount
+			}
+			if rng.IntN(40) == 0 {
+				kept = append(kept, old{v, maps.Clone(model)})
+				if rng.IntN(2) == 0 {
+					entries(v) // the next insert starts from both forms
+				}
+			}
+		}
+		check(v, model)
+		// Contains reads the tree of v before the entries exist, then the entries.
+		for _, o := range kept {
+			check(o.v, o.model)
+			want := true
+			for k, n := range o.model {
+				want = want && model[k] >= n && model[k] > 0 && n > 0
+			}
+			positive := !o.v.HasNegative() && !v.HasNegative()
+			if positive && v.Contains(o.v) != want {
+				t.Fatalf("round %d: contains %v", round, !want)
+			}
+		}
+		if got := entries(v); !maps.Equal(got, model) {
+			t.Fatalf("round %d: entries %v, want %v", round, got, model)
+		}
+		for _, o := range kept {
+			if !v.HasNegative() && !o.v.HasNegative() {
+				want := true
+				for k, n := range o.model {
+					want = want && model[k] >= n
+				}
+				if v.Contains(o.v) != want {
+					t.Fatalf("round %d: contains on entries %v", round, !want)
+				}
+			}
+			if !maps.Equal(entries(o.v), o.model) {
+				t.Fatalf("round %d: an earlier value changed", round)
+			}
+		}
+	}
+}
+
+// The AVX2 validator agrees with utf8.Valid: every short sequence of the boundary bytes at every
+// position in and across its 32-byte blocks, and random mixtures with one changed byte.
+func TestValidUTF8MatchesUTF8(t *testing.T) {
+	alphabet := []byte{0x00, 0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf,
+		0xe0, 0xe1, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf3, 0xf4, 0xf5, 0xff}
+	check := func(input []byte) {
+		if got := validUTF8(input); got != utf8.Valid(input) {
+			t.Fatalf("%x: %v, utf8.Valid %v", input, got, !got)
+		}
+	}
+	var sequences [][]byte
+	var all func(prefix []byte, left int)
+	all = func(prefix []byte, left int) {
+		sequences = append(sequences, slices.Clone(prefix))
+		if left > 0 {
+			for _, c := range alphabet {
+				all(append(prefix, c), left-1)
+			}
+		}
+	}
+	all(nil, 3)
+	for _, filler := range []string{"a", "\u20ac", "\U0001F600"} {
+		base := []byte(strings.Repeat(filler, 96/len(filler)))
+		buffer := make([]byte, 0, 200)
+		for at := 0; at <= 70; at++ {
+			for _, sequence := range sequences {
+				// The sequence replaces bytes of the filler; then the string also ends after it.
+				buffer = append(append(append(buffer[:0], base[:at]...), sequence...), base[min(at+len(sequence), len(base)):]...)
+				check(buffer)
+				check(buffer[:at+len(sequence)])
+			}
+		}
+	}
+	rng := rand.New(rand.NewPCG(11, 12))
+	for range 300_000 {
+		var input []byte
+		for len(input) < 30+rng.IntN(200) {
+			switch rng.IntN(4) {
+			case 0:
+				input = append(input, "plain ascii text"[:rng.IntN(16)]...)
+			case 1:
+				input = utf8.AppendRune(input, rune(rng.IntN(0x110000)))
+			case 2:
+				input = append(input, "\u20ac\u00e9\U0001F600"...)
+			default:
+				input = utf8.AppendRune(input, rune(rng.IntN(0x800)))
+			}
+		}
+		check(input)
+		input[rng.IntN(len(input))] = alphabet[rng.IntN(len(alphabet))]
+		check(input)
+	}
+}
+
+// A block job reads its batch on its worker: a batch that does not read gives an engine fault for
+// its scripts. The other queues refuse it at once.
+func TestBadBatch(t *testing.T) {
+	bad := []byte{0x87, 0x18}
+	if id := startJob(bad, 16, pendingQueue, 0); id != 0 {
+		t.Fatalf("pending queue: job %d", id)
+	}
+	id := startJob(bad, 16, blockQueue, 0)
+	if id == 0 || pollJob(id, true) != jobDone {
+		t.Fatalf("block queue: job %d", id)
+	}
+	defer endJob(id)
+	if got, ok := jobResult(id, 0); !ok || got.status != statusEngineFault {
+		t.Fatalf("block queue: result %+v %v", got, ok)
 	}
 }

@@ -1191,6 +1191,29 @@ def value_cases():
             for value in [values[1], values[4], empty]:
                 yield "insertCoin", app("insertCoin", bs(policy), bs(token), num(amount), value)
     large = value_text([(i.to_bytes(2, "big"), [(j.to_bytes(2, "big"), 1) for j in range(40)]) for i in range(50)])
+    # plutigo.patch: insertCoin keeps its result in a tree, which the other builtins read.
+    rng = random.Random(2)
+    chain_keys = [b"", b"\x00", b"\x01", b"\x02", b"\xaa", b"\xfe", key32, (25).to_bytes(2, "big")]
+    for index in range(80):
+        chain = large if index % 10 == 0 else rng.choice([empty, values[1], values[3], values[8]])
+        for _ in range(rng.randrange(1, 14)):
+            amount = rng.choice([0, 0, 0, 1, 2, 3, -1, top])
+            policy, token = rng.choice(chain_keys), rng.choice(chain_keys)
+            chain = app("insertCoin", bs(policy), bs(token), num(amount), chain)
+        policy, token = rng.choice(chain_keys), rng.choice(chain_keys)
+        other = rng.choice(values)
+        yield "insertCoin", chain
+        yield "valueData", app("valueData", chain)
+        yield "lookupCoin", app("lookupCoin", bs(policy), bs(token), chain)
+        yield "unionValue", app("unionValue", chain, other)
+        yield "valueContains", app("valueContains", chain, other)
+        yield "valueContains", app("valueContains", other, chain)
+        yield "valueContains", app("valueContains", chain, chain)
+        yield "scaleValue", app("scaleValue", num(3), chain)
+        # The value that an insert started from does not change.
+        kept = app("insertCoin", bs(policy), bs(token), num(9), "v")
+        for consumer in [app("lookupCoin", bs(policy), bs(token), "v"), app("valueData", "v")]:
+            yield "insertCoin", f"[(lam v [(lam w {consumer}) {kept}]) {chain}]"
     yield "valueData", app("valueData", large)
     yield "lookupCoin", app("lookupCoin", bs((25).to_bytes(2, "big")), bs((39).to_bytes(2, "big")), large)
     yield "unionValue", app("unionValue", large, large)
@@ -1511,6 +1534,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=len(os.sched_getaffinity(0)))
     parser.add_argument("--only", default="", help="a regular expression for the builtins")
     parser.add_argument("--shard", default="0/1", help="INDEX/COUNT: run that part of the runs")
+    parser.add_argument("--skip", type=int, default=0, help="leave out the first runs of the shard, which an earlier run did")
     parser.add_argument("--report", type=Path, help="write the differences as JSON")
     options = parser.parse_args()
 
@@ -1534,7 +1558,7 @@ def main():
                 seen.add((config, program))
                 jobs.append((name, term, program, config))
     index, count = map(int, options.shard.split("/"))
-    jobs = jobs[index::count]
+    jobs = jobs[index::count][options.skip:]
 
     def check(job):
         name, term, program, config = job
@@ -1569,6 +1593,12 @@ def main():
             if status != "ok":
                 return name, config, str(program), f"the generator's check of {result[:200]!r} ends with {status}"
         got, got_used = library.evaluate(release, language, protocol, flat, costs)
+        # The library keeps a program decoded from its second use: the third run takes it.
+        for use in ["second", "third"]:
+            if (again := library.evaluate(release, language, protocol, flat, costs)) != (got, got_used):
+                return (name, config, script if isinstance(script, str) else script.hex(),
+                        f"the {use} run of the program gives {STATUS[again[0]]} {again[1]}, the first "
+                        f"{STATUS[got]} {got_used}")
         if STATUS[got] != status or used is not None and got_used != used:
             return (name, config, script if isinstance(script, str) else script.hex(),
                     f"uplc {status} {used}, library {STATUS[got]} {got_used}")

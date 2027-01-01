@@ -82,7 +82,7 @@ func evaluate(req request) (res verdict) {
 	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
 
-	evalContext, ok := evalContextFor(req.language, req.protocolMajor, req.costs)
+	model, ok := modelFor(req.language, req.protocolMajor, req.costs)
 	if !ok {
 		return verdict{status: statusBadCostModel}
 	}
@@ -90,18 +90,20 @@ func evaluate(req request) (res verdict) {
 	if !ok {
 		return verdict{status: statusMalformedInput}
 	}
-	d := decoder{rules: r, data: req.program, build: true}
-	version, term, ok := d.script()
-	// A program that does not decode fails in phase 2 (CodecError), and so does one of a UPLC
-	// version that the language does not run or with a free variable (mkTermToEvaluate).
-	if !ok || !r.runs(version) || d.open {
+	program := preparedProgram(r, req.release, req.language, req.protocolMajor, req.program)
+	if program == nil {
 		return verdict{status: statusScriptFailure}
 	}
 
 	ledger := ledgerLanguages[req.language-1]
-	machine := cek.NewMachine[syn.DeBruijn](ledger, cek.DefaultSlippage, evalContext)
+	// A machine keeps its memory from one run to the next, so a reused one allocates about a
+	// twelfth as much. One that did not end its run as a verdict is not reused.
+	machine, _ := model.machines.Get().(*cek.Machine[syn.DeBruijn])
+	if machine == nil {
+		machine = cek.NewMachine[syn.DeBruijn](ledger, cek.DefaultSlippage, model.context)
+	}
 	machine.ExBudget = req.budget
-	resultIsUnit, err := cek.RunPreparedScriptContext(ctx, machine, prepared(version, term), arguments...)
+	resultIsUnit, err := cek.RunPreparedScriptContext(ctx, machine, program, arguments...)
 	status := classify(err, ledger, resultIsUnit)
 	if status == statusInterrupted || status == statusEngineFault {
 		if parent.Err() == nil { // not the caller's own cancellation
@@ -109,7 +111,9 @@ func evaluate(req request) (res verdict) {
 		}
 		return verdict{status: status}
 	}
-	return verdict{status: status, used: req.budget.Sub(&machine.ExBudget)}
+	used := req.budget.Sub(&machine.ExBudget)
+	model.machines.Put(machine)
+	return verdict{status: status, used: used}
 }
 
 // The bounds of the fault log: enough to reproduce a script that a transaction can hold, and
@@ -188,22 +192,23 @@ func recovered(err error) bool {
 	return errors.As(err, &internal) && strings.HasPrefix(internal.Message, "panic during evaluation")
 }
 
-// cachedModel is the last cost model context of a language. The protocol
-// changes its cost models rarely, so most calls reuse it.
+// cachedModel is the last cost model context of a language, with the machines that used it. The
+// protocol changes its cost models rarely, so most calls reuse both.
 type cachedModel struct {
 	protocolMajor uint32
 	costs         []byte
 	context       *cek.EvalContext
+	machines      sync.Pool // of *cek.Machine[syn.DeBruijn]
 }
 
 var modelCache [len(ledgerLanguages)]atomic.Pointer[cachedModel]
 
-// evalContextFor builds the evaluation context from exactly the given model,
+// modelFor builds the evaluation context from exactly the given model,
 // or returns false. It never substitutes a default model.
-func evalContextFor(language, protocolMajor uint32, costs []byte) (*cek.EvalContext, bool) {
+func modelFor(language, protocolMajor uint32, costs []byte) (*cachedModel, bool) {
 	slot := &modelCache[language-1]
 	if m := slot.Load(); m != nil && m.protocolMajor == protocolMajor && bytes.Equal(m.costs, costs) {
-		return m.context, true
+		return m, true
 	}
 	items, ok := decodeList(costs)
 	// Conway preserves the exact parameter list, even an empty one. Plutigo
@@ -228,8 +233,9 @@ func evalContextFor(language, protocolMajor uint32, costs []byte) (*cek.EvalCont
 	if err != nil {
 		return nil, false
 	}
-	slot.Store(&cachedModel{protocolMajor: protocolMajor, costs: costs, context: evalContext})
-	return evalContext, true
+	model := &cachedModel{protocolMajor: protocolMajor, costs: costs, context: evalContext}
+	slot.Store(model)
+	return model, true
 }
 
 // decodeList decodes exactly one CBOR array of Data.

@@ -50,6 +50,7 @@ func init() {
 	cek.Libraries.VerifyECDSA = verifyECDSA
 	cek.Libraries.VerifySchnorr = verifySchnorr
 	cek.Libraries.HashToG2 = hashToG2
+	cek.Libraries.ValidUTF8 = validUTF8
 }
 
 func bytesPointer(b []byte) *C.uchar { return (*C.uchar)(unsafe.SliceData(b)) }

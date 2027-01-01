@@ -47,6 +47,7 @@ type jobRun struct {
 type job struct {
 	queue  uint32
 	digest [sha256.Size]byte // of the batch
+	batch  []byte            // of a block job, until its worker reads it
 	runs   []jobRun
 	full   int64 // the full budgets that the scripts may take together
 	ctx    context.Context
@@ -55,6 +56,7 @@ type job struct {
 	results []verdict
 	micros  int64 // how long the scripts ran outside the calls of the caller
 	over    bool
+	bad     bool // the batch of a block job does not read
 	done    chan struct{}
 }
 
@@ -94,24 +96,24 @@ func startWorkers() {
 
 // startJob queues the runs of the batch, a CBOR sequence. A job of the pending or the block queue
 // is done at once with the kept verdicts of its batch, and one of the pending queue also when its
-// scripts run in this call within quick ms; else a worker runs them from the start. 0 means a bad
-// batch or queue, or a full queue.
+// scripts run in this call within quick ms; else a worker runs them from the start. The worker
+// reads the batch of the block queue, so that the block loop only copies the bytes. 0 means a bad
+// batch of another queue, a bad queue, or a full queue.
 func startJob(batch []byte, full uint64, queue, quick uint32) uint64 {
 	if queue >= uint32(len(queueLimits)) {
 		return 0
 	}
-	var runs []jobRun
-	for rest := batch; len(rest) > 0; {
-		var r jobRun
-		var err error
-		if rest, err = cbor.UnmarshalFirst(rest, &r); err != nil {
+	ctx, cancel := context.WithCancel(context.Background())
+	j := &job{queue: queue, full: int64(min(full, 1<<32)), ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	if queue == blockQueue {
+		j.batch = batch
+	} else {
+		var ok bool
+		if j.runs, ok = readBatch(batch); !ok {
+			cancel()
 			return 0
 		}
-		runs = append(runs, r)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	j := &job{queue: queue, runs: runs, full: int64(min(full, 1<<32)), ctx: ctx, cancel: cancel,
-		done: make(chan struct{})}
 	jobs.Lock()
 	startWorkers()
 	// Before the first pending transaction, as in a sync, no block has a kept verdict.
@@ -148,6 +150,19 @@ func startJob(batch []byte, full uint64, queue, quick uint32) uint64 {
 	return jobs.last
 }
 
+// readBatch reads the runs of a batch, a CBOR sequence.
+func readBatch(batch []byte) (runs []jobRun, ok bool) {
+	for rest := batch; len(rest) > 0; {
+		var r jobRun
+		var err error
+		if rest, err = cbor.UnmarshalFirst(rest, &r); err != nil {
+			return nil, false
+		}
+		runs = append(runs, r)
+	}
+	return runs, true
+}
+
 // quickly runs the scripts in the calling goroutine, which spares a worker's thread switches. It
 // keeps nothing and returns false when they do not end within limit.
 func (j *job) quickly(limit time.Duration) bool {
@@ -177,6 +192,11 @@ func work(queue uint32) {
 		jobs.queues[queue] = slices.Delete(jobs.queues[queue], 0, 1)
 		jobs.Unlock()
 		began := time.Now()
+		if j.batch != nil {
+			var ok bool
+			j.runs, ok = readBatch(j.batch)
+			j.batch, j.bad = nil, !ok
+		}
 		j.run()
 		j.micros = time.Since(began).Microseconds()
 		j.runs = nil
@@ -260,6 +280,9 @@ func jobResult(id, i uint64) (verdict, bool) {
 	}
 	select {
 	case <-j.done:
+		if j.bad {
+			return verdict{status: statusEngineFault}, true
+		}
 		if i < uint64(len(j.results)) {
 			return j.results[i], true
 		}

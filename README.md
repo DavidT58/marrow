@@ -18,7 +18,7 @@ Ubuntu 24.04 is the tested system. Debian 13, Fedora 40 and RHEL 10 also have th
 
 ### Build
 
-There is no published release. Build the files from a git checkout on a build host: Ubuntu 24.04 on an x86-64-v3 CPU with the standard build tools, Git, curl, Python 3.12, `dpkg-deb`, `xz`, `zstd`, `iproute2` and `util-linux`. The isolated checks need unprivileged user and network namespaces. If the host does not permit them, use an isolated build host. Do not weaken the host policy.
+There is no published release. Build the files from a git checkout on a build host: Ubuntu 24.04 on an x86-64-v3 CPU with the standard build tools, Git, curl, `patch`, Python 3.12, `dpkg-deb`, `xz`, `zstd`, `iproute2` and `util-linux`. The isolated checks need unprivileged user and network namespaces. If the host does not permit them, use an isolated build host. Do not weaken the host policy.
 
 ```sh
 make fetch   # download and check the pinned inputs

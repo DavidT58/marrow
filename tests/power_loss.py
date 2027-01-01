@@ -1265,6 +1265,8 @@ def record_recovery(shim, work, picks):
     for number, (lane, index, spec) in enumerate(picks):
         for _, disk in walk(lane, [index]):
             image = disk.state(spec)
+            # Where CURRENT names a lost manifest, start with that manifest: see the module text.
+            image = disk.with_current_manifest(image) or image
         recorder = recorder_at(shim, work, f'recovery-{number}', image)
         blob, _ = Checker.lib.dump(recorder.db)
         content = records(blob) if blob is not None else None

@@ -932,6 +932,12 @@ static void *scan_run(void *arg) {
         (void)pthread_mutex_unlock(&s->lock);
         char *error = NULL;
         int64_t failed = scan_page(s, page, &error);
+        // Dropping the last iterator can reclaim many obsolete table files.
+        // Finish that work here before the reader can see the end of the scan.
+        if (page->len == 0 || failed != 0 || error != NULL) {
+            rocksdb_iter_destroy(s->iter);
+            s->iter = NULL;
+        }
         (void)pthread_mutex_lock(&s->lock);
         if (failed != 0 || error != NULL) {
             s->failed = failed;
@@ -947,7 +953,7 @@ static void *scan_run(void *arg) {
 }
 
 static void scan_free(struct marrow_store_scan *s) {
-    rocksdb_iter_destroy(s->iter);
+    if (s->iter != NULL) rocksdb_iter_destroy(s->iter);
     for (unsigned i = 0; i < SCAN_PAGES; i++) free(s->pages[i].data);
     free(s->from.data);
     if (s->error != NULL) rocksdb_free(s->error);

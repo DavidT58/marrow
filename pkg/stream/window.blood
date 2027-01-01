@@ -17,6 +17,10 @@ pub enum Error {
 /// height that was immutable when it last looked, which is on every later chain.
 priv const MAX_FORKS: u64 = 64
 
+// The first bytes of a stored block that hold its header, which takes about 1 KiB. A larger one
+// needs the whole block.
+priv const HEADER_PREFIX: u64 = 4_096
+
 /// The height that a switch kept: every block above it was replaced.
 @derive(Copy)
 priv struct Fork {
@@ -31,15 +35,17 @@ struct Announced {
     point: wire.Point
     /// The block as the store holds it once it adopts it.
     block: Vec<u8>
+    /// The header field of MsgRollForward for it, cut out once for every node-to-node peer.
+    header: Vec<u8>
     /// The store does not adopt it: no peer gets its header any more. BlockFetch still serves it.
     withdrawn: bool
 }
 
 /// The recent part of one store's chain as last seen, shared by every ChainSync cursor of that
 /// store. It gives a cursor whose block left the chain the point to roll back to. It holds one
-/// point for each height above the immutable height, at most about two rollback windows, and a
-/// few records of recent switches. A new block costs it a constant number of reads. Make one for
-/// each open store.
+/// point for each height above the immutable height, at most about two rollback windows, a few
+/// records of recent switches and the header that it read last. A new block costs it a constant
+/// number of reads. Make one for each open store.
 pub struct ChainWindow {
     /// Height of `points[0]`, at most the immutable height at the last sync.
     priv low: u64
@@ -56,21 +62,31 @@ pub struct ChainWindow {
     priv forks: Vec<Fork>
     /// Switches up to this version were dropped from `forks`.
     priv forgotten: u64
+    /// The header field of the stored block at `field_at`, which the peers at that block share.
+    priv field: cbor.Encoder
+    priv field_at: Option<wire.Point>
+    /// The buffer for the first bytes of a stored block.
+    priv prefix: std.bytes.Bytes
 }
 
 pub fn ChainWindow.new() -> ChainWindow {
     ChainWindow {
         low: 0, points: [], tip: wire.Tip { point: .Origin, number: 0 }, told: .None,
         version: 0, reported: 0, forks: [], forgotten: 0,
+        field: cbor.Encoder.new(), field_at: .None, prefix: std.bytes.Bytes.zeroed(HEADER_PREFIX),
     }
 }
 
 /// Keeps a copy of `block` at `point`, on top of `parent`, the tip of the store, for the
 /// node-to-node peers: a ChainSync server sends its header and a BlockFetch server serves it before
-/// the store holds it. Call [[ChainWindow.withdraw]] when the store does not adopt it. The block of
-/// an earlier call is dropped.
-pub fn ChainWindow.announce(mut w: ChainWindow, parent: wire.Point, point: wire.Point, block: [u8]) {
-    w.told = .Some(Announced { parent, point, block: block.to_vec(), withdrawn: false })
+/// the store holds it. `block` must be a well-formed block `[kind, block]`, as the store takes it.
+/// Call [[ChainWindow.withdraw]] when the store does not adopt it. The block of an earlier call is
+/// dropped.
+pub fn ChainWindow.announce(mut w: ChainWindow, parent: wire.Point, point: wire.Point, block: [u8], epoch_slots: u64) {
+    let .Ok(info) = try blocks.inspect_start(block, epoch_slots) else { assert false; return }
+    let header = cbor.Encoder.new()
+    blocks.put_chain_sync(mut header, block, info)
+    w.told = .Some(Announced { parent, point, block: block.to_vec(), header: header.finish(), withdrawn: false })
 }
 
 /// The store does not adopt the block of [[ChainWindow.announce]]: the clients that have its header
@@ -83,6 +99,54 @@ pub fn ChainWindow.withdraw(mut w: ChainWindow) {
 
 /// The block that was announced last.
 fn ChainWindow.announced(w: ChainWindow) -> view Option<Announced> from { w } { w.told }
+
+/// Puts into `w.field` the header field of MsgRollForward for the stored block at `height`, whose
+/// point is `point`. The peers at one block share one read.
+fn ChainWindow.load_header(mut w: ChainWindow, s: store.Store, height: u64, point: wire.Point, epoch_slots: u64)
+    needs { store.Native, headers.Native } fails { Error, store.Error, headers.NativeFault }
+{
+    if w.field_at != .Some(point) {
+        if w.told is .Some(told) && told.point == point {
+            w.field.clear()
+            w.field.raw(told.header.view_of())
+            w.field_at = .Some(point)
+        } else {
+            w.read_header(s, height, point, epoch_slots)?
+        }
+    }
+}
+
+// Reads only the first bytes of the block and checks the header against the hash of the point, so
+// that a damaged file does not give a header.
+priv fn ChainWindow.read_header(
+    mut w: ChainWindow, s: store.Store, height: u64, point: wire.Point, epoch_slots: u64,
+) needs { store.Native, headers.Native } fails { Error, store.Error, headers.NativeFault } {
+    let .At { hash, .. } = point else { fail .Diverged }
+    w.field_at = .None
+    let .Some((count, len)) = s.block_start(height, mut w.prefix.slice_mut(0, HEADER_PREFIX))? else { fail .Diverged }
+    if !cut_header(mut w.field, w.prefix.view_range(0, count), len, hash, epoch_slots)? {
+        // The first bytes do not hold the header, or the file is damaged: the whole block tells,
+        // with its checksum.
+        let .Some(block) = s.block_at(height)? else { fail .Diverged }
+        if !cut_header(mut w.field, block.view_of(), len, hash, epoch_slots)? {
+            fail store.Error.Corrupt { reason: "the header of a stored block does not have the hash of its point" }
+        }
+    }
+    w.field_at = .Some(point)
+}
+
+// Writes the header field of the block of `len` bytes that `data` starts, when `data` holds its
+// header and the header has `hash`.
+priv fn cut_header(mut field: cbor.Encoder, data: [u8], len: u64, hash: [u8; 32], epoch_slots: u64)
+    -> bool needs { headers.Native } fails { headers.NativeFault }
+{
+    let .Ok(info) = try blocks.inspect_start(data, epoch_slots) else { return false }
+    let header = data[info.start..info.end]
+    if !std.bytes.eq(headers.header_hash(info.header.kind, header)?, hash) { return false }
+    field.clear()
+    blocks.put_header(mut field, info.header.kind, header, len)
+    true
+}
 
 /// Returns whether the store's head changed since the last call, even if a cursor saw the change
 /// first: then give the awaiting peers more messages.

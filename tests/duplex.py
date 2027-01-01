@@ -32,6 +32,8 @@ the reverse direction. A duplex target dials from its listening port.
 
 With --stock-peer a stock node of the profile is the direct other side, on P2P profiles. It
 sees the target dial from its listening port, also directly after a restart of the target. A
+stock node that has the target as its one local root, and that the target has as a local root,
+syncs from origin over the one connection between them. A
 node 11 peer matches the target as a behindFirewall local root and syncs from it over the
 target's dial. When both sides dial at once (iptables holds the SYNs in a nested network
 namespace until both are sent), the two dials make one connection that both use. An
@@ -535,10 +537,10 @@ def running(args, work, config, topology, sock, env):
 
 
 def sockets():
-    """(local port, remote port, state) of each IPv4 TCP socket of this namespace."""
+    """(local port, remote port, state, inode) of each IPv4 TCP socket of this namespace."""
     for line in Path('/proc/net/tcp').read_text().splitlines()[1:]:
         fields = line.split()
-        yield int(fields[1].split(':')[1], 16), int(fields[2].split(':')[1], 16), fields[3]
+        yield int(fields[1].split(':')[1], 16), int(fields[2].split(':')[1], 16), fields[3], fields[9]
 
 
 def group(port, **extra):
@@ -637,7 +639,7 @@ def direct(args, work):
     other.mkdir()
     settings, timeout = peer_config(other), max(args.timeout, 600)
     write_roots(topology, [group(PEER_PORT)])
-    seen = lambda: {remote for local, remote, state in sockets()  # the peer dials the reference itself
+    seen = lambda: {remote for local, remote, state, _ in sockets()  # the peer dials the reference itself
                     if local == PEER_PORT and state == ESTABLISHED and remote != info['port']}
     with stock_peer(other / 'peer', settings, [group(info['port'])]) as peer:
         wait_for(lambda: at_point(other / 'peer/node.socket', *chain), 'chain in the stock peer', [peer], timeout)
@@ -647,10 +649,11 @@ def direct(args, work):
                 assert ports == {relay.RELAY_PORT}, f'{start} start: the stock peer sees source ports {ports}'
                 wait_for(lambda: at_point(sock, *chain), 'target tip', [peer, process], timeout)
                 assert seen() == {relay.RELAY_PORT}, f'{start} start: the stock peer sees source ports {seen()}'
-            left = sorted({state for local, remote, state in sockets()
+            left = sorted({state for local, remote, state, _ in sockets()
                            if (local, remote) == (relay.RELAY_PORT, PEER_PORT)})
             print(f'{info["profile"]}: {start} start: the stock peer sees the source port {relay.RELAY_PORT}; '
                   f'kernel states of that connection after the stop: {left}', flush=True)
+    follow(args, work, config, topology, sock, env, info, chain, settings, timeout)
     if cardano:  # only node 11 reads behindFirewall
         write_roots(topology, [group(PEER_PORT), group(info['port'])])
         folder = other / 'firewall'
@@ -673,6 +676,28 @@ def direct(args, work):
                         os.path.abspath(__file__), *sys.argv[1:], '--nested', case, str(folder)], check=True)
 
 
+def follow(args, work, config, topology, sock, env, info, chain, settings, timeout):
+    """A stock node that syncs from origin from the target, its one local root. The target has the
+    stock node as a local root too, so one connection serves both directions. The chain of the
+    follower gives the target nothing: the connection stays while the follower syncs."""
+    folder = work / 'other/follower'
+    linked = lambda: {inode for local, remote, state, inode in sockets()
+                      if state == ESTABLISHED and {local, remote} == {relay.RELAY_PORT, PEER_PORT}}
+    write_roots(topology, [group(PEER_PORT)])
+    with stock_peer(folder, settings, [group(relay.RELAY_PORT)]) as peer, \
+            running(args, work, config, topology, sock, env) as process:
+        first = wait_for(lambda: linked() if len(linked()) == 2 else None,
+                         'connection with the follower', [peer, process], timeout)
+        wait_for(lambda: at_point(folder / 'node.socket', *chain), 'chain in the follower', [peer, process], timeout)
+        assert linked() == first, f'the connection with the follower changed: {first} became {linked()}'
+        # Beyond k blocks, the points of the target are all unknown to a follower at origin.
+        if not args.stock and info['tip']['block'] > 2160:
+            assert 'the connection stays' in (work / 'marrow.log').read_text(errors='replace'), \
+                'the target did not end its ChainSync with the follower'
+    print(f'{info["profile"]}: a stock node synced from origin to block {info["tip"]["block"]} from the target '
+          f'over the one connection between them, which did not change', flush=True)
+
+
 def crossed(args, work):
     """Both sides dial at once: the SYNs wait until both are sent, so that the kernel makes one
     connection of the two dials (TCP simultaneous open). Runs in its own network namespace."""
@@ -688,12 +713,12 @@ def crossed(args, work):
     topology, sock = work / 'topology.json', work / 'node.socket'
     write_roots(topology, [group(PEER_PORT)])
     dials = {(relay.RELAY_PORT, PEER_PORT), (PEER_PORT, relay.RELAY_PORT)}
-    link = lambda: {(local, remote) for local, remote, state in sockets()
+    link = lambda: {(local, remote) for local, remote, state, _ in sockets()
                     if state == ESTABLISHED and {local, remote} & {relay.RELAY_PORT, PEER_PORT}}
     timeout = max(args.timeout, 600)
     with stock_peer(other / 'peer', peer_config(other), [group(relay.RELAY_PORT)]) as peer, \
             running(args, work, config, topology, sock, env) as process:
-        wait_for(lambda: dials <= {(local, remote) for local, remote, state in sockets() if state == SYN_SENT},
+        wait_for(lambda: dials <= {(local, remote) for local, remote, state, _ in sockets() if state == SYN_SENT},
                  'dials of both sides', [peer, process], timeout)
         for rule in rules:
             subprocess.run(['iptables', '-D', *rule], check=True)
@@ -720,7 +745,7 @@ def one_way(args, work):
     config = peer_config(work, args.sharing) if args.stock else configure(work, False, args.sharing)
     topology, sock = work / 'topology.json', work / 'node.socket'
     write_roots(topology, [group(PEER_PORT, diffusionMode='InitiatorOnly')])
-    link = lambda: {(local, remote) for local, remote, state in sockets()
+    link = lambda: {(local, remote) for local, remote, state, _ in sockets()
                     if state == ESTABLISHED and {local, remote} & {relay.RELAY_PORT, PEER_PORT}}
     with stock_peer(other / 'producer', peer_config(other), [group(relay.RELAY_PORT)]) as peer, \
             running(args, work, config, topology, sock, env) as process:

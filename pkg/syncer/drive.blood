@@ -17,6 +17,9 @@ priv const BULK_WAIT_MS: u64 = 10
 // Allow for mux scheduling and a disk sync; each peer adds its round trip. This is a retry delay
 // for duplicate ranges only, not a reason to close or demote a peer.
 priv const FETCH_GRACE_MS: u64 = 200
+// The reference's `bulkSyncGracePeriod`: how long the peer that supplies the bodies has before a
+// ledger without a body counts against it.
+priv const STARVE_GRACE_MS: u64 = 10_000
 
 pub struct Coordinator {
     priv choice: selector.Selector
@@ -31,10 +34,18 @@ pub struct Coordinator {
     priv delivered: Option<u64> = .None
     /// The headers that passed every check since the last [[Coordinator.take_arrived]].
     priv arrived: Vec<HeaderArrival> = []
+    /// The sessions that ended while their connections stay, until [[Coordinator.take_exits]].
+    priv exits: Vec<Exit> = []
     priv flush_by: Option<u64> = .None
     /// The writer has enough blocks that wait to become durable.
     priv held: bool = false
     priv bulk: bool = false
+    /// When a supplier last went behind the others for a body that the ledger waited for.
+    priv rotated_ms: u64 = 0
+    /// How often a supplier let the ledger run out of bodies.
+    priv starvations: u64 = 0
+    /// What [[Coordinator.complete]] excused since the last step.
+    priv excused_ms: u64 = 0
     priv k: u64
     priv epoch_slots: u64
     priv jumps: Jumping
@@ -128,6 +139,8 @@ pub fn Coordinator.hold(mut c: Coordinator, full: bool) { c.held = full }
 /// The node read nothing from its peers for `away_ms` until `now`: see [[pipeline.Pipeline.postpone]].
 pub fn Coordinator.postpone(mut c: Coordinator, now: u64, away_ms: u64) {
     for p in mut c.peers { p.pipe.postpone(now, away_ms) }
+    // The validation in that time is excused already.
+    c.choice.excuse(now, away_ms.saturating_sub(c.excused_ms))
 }
 
 /// `trusted`: the peer is a local root that the topology marks `trustable`.
@@ -135,7 +148,7 @@ pub fn Coordinator.connect(mut c: Coordinator, now: density.Now, id: u64, truste
     c.choice.connect(now, id) catch { error => fail Error.Policy { error } }
     let (await_ms, await_spread_ms) = await_limits(c.rules.release, trusted, mut c.rng)
     let limits = pipeline.Config {
-        k: c.k, epoch_slots: c.epoch_slots,
+        k: c.k, epoch_slots: c.epoch_slots, lookahead: c.rules.lookahead,
         range_blocks: 128, batch_blocks: BULK_BLOCKS, batch_bytes: 4_194_304,
         await_ms, await_spread_ms, seed: c.rng.next(),
     }
@@ -232,6 +245,14 @@ pub fn Coordinator.sync(mut c: Coordinator, id: u64, now: density.Now, state: le
     let .Ok(reply) = try exchange.ChainSync.Reply.decode(bytes) else { return false }
     let event = c.peers[i].pipe.receive_sync(now.mono_ms, reply) catch {
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        pipeline.Error.NoIntersection => {
+            c.leave(id, NO_INTERSECTION_MS, "its chain has none of the points of ours")
+            return true
+        },
+        pipeline.Error.ForkTooDeep => {
+            c.leave(id, NO_INTERSECTION_MS, "its chain leaves ours more than k blocks behind our tip")
+            return true
+        },
         e => return invalid(mut c.peers[i], e),
     }
     let payload: [u8] = match reply { .RollForward { header, .. } => header, _ => [] }
@@ -242,6 +263,10 @@ pub fn Coordinator.sync(mut c: Coordinator, id: u64, now: density.Now, state: le
             return false
         },
         _ => ?,
+    }
+    if c.peers[i].leaving.is_some() {
+        c.depart(id)
+        return true
     }
     !c.peers[i].failed
 }
@@ -266,12 +291,6 @@ pub fn Coordinator.fetch(mut c: Coordinator, id: u64, now: u64, bytes: [u8]) -> 
         if !late { c.peers[i].slow = false }
     }
     if c.peers[i].pipe.take_sample() is .Some(ms) { deliver_sample(mut c.peers[i], ms) }
-    // This is a live range on the peer's own branch. Reconnect from an
-    // intersection rather than sit forever in AwaitReply at a withheld tip.
-    if event is .Refused { .. } {
-        c.peers[i].closing = .Some("it has none of a range of its own chain")
-        return false
-    }
     true
 }
 
@@ -298,7 +317,12 @@ pub fn Coordinator.requests(mut c: Coordinator, id: u64, now: u64, stream: pipel
             let until = if c.choice.barred(id) is .Some(point) && c.peers[i].pipe.index_of(point) is .Some(at) {
                 std.num.min(until, at)
             } else { until }
-            while !(shared && c.supplied(i, now)) && c.peers[i].pipe.next_fetch(now, mut out, until, patience)? {}
+            let busy = c.peers[i].pipe.busy()
+            let asked = false
+            while !(shared && (c.supplied(i, now) || c.outranked(i, now))) &&
+                c.peers[i].pipe.next_fetch(now, mut out, until, patience)? { asked = true }
+            // As in the reference, the grace period starts with a request of a peer that had none out.
+            if asked && !busy { c.peers[i].supplying_ms = now }
         },
     }
     !out.is_empty()
@@ -310,9 +334,45 @@ priv fn Coordinator.supplied(c: Coordinator, i: u64, now: u64) -> bool {
     for peer in c.peers {
         // A far peer pauses for up to a round trip between its ranges.
         let grace = FETCH_GRACE_MS + (peer.rtt_ns ?? 0) / 500_000
-        if peer.id != c.peers[i].id && !peer.failed && peer.pipe.supplies(c.peers[i].pipe, now, grace) { return true }
+        // A peer that let the ledger starve later than this one reserves no request from it.
+        if peer.id != c.peers[i].id && !peer.failed &&
+            peer.pipe.supplies(c.peers[i].pipe, now, grace, peer.starved <= c.peers[i].starved) { return true }
     }
     false
+}
+
+// Whether a peer that comes before the one at `i` in the order of supply has the next body that it
+// wants.
+priv fn Coordinator.outranked(c: Coordinator, i: u64, now: u64) -> bool {
+    let rank = c.peers[i].starved
+    if rank == 0 { return false }
+    let .Some((_, block)) = c.peers[i].pipe.next_missing(0) else { return false }
+    for peer in c.peers {
+        if peer.starved < rank && !peer.failed && !peer.pipe.late(now) && peer.pipe.carries(block) { return true }
+    }
+    false
+}
+
+/// The ledger waits for the body of a chain that it would take, as the chain selection of the
+/// reference does when its queue of blocks is empty: each such wait counts, also the one for a block
+/// that is still arriving. Peers share the bodies, so the one to blame has the request for that body
+/// out. Once it has had requests out for the grace period without a break, it goes behind the others
+/// and gives up the part of the dynamo (`checkLastChainSelStarvation`). One peer goes in each grace
+/// period.
+priv fn starve(mut c: Coordinator, now: u64) {
+    if !c.bulk || now.saturating_sub(c.rotated_ms) < STARVE_GRACE_MS { return }
+    let .Some(candidate) = c.choice.ready(|_, _| std.u64.MAX) else { return }
+    let .Some(i) = c.index.lookup(candidate.peer) else { return }
+    let .Some(wanted) = c.peers[i].pipe.awaited() else { return }
+    for j in 0..c.peers.len() {
+        if c.peers[j].failed || now.saturating_sub(c.peers[j].supplying_ms) < STARVE_GRACE_MS ||
+            !c.peers[j].pipe.requested(wanted) { continue }
+        c.starvations += 1
+        c.peers[j].starved = c.starvations
+        c.rotated_ms = now
+        if c.peers[j].engaged { c.jumps.rotate(c.peers[j].id) }
+        return
+    }
 }
 
 /// Reconsider a previously received prefix after a clock, ledger or network
@@ -330,6 +390,7 @@ pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.Stat
     let close: Vec<u64> = []
     if c.jumping { jump_answers(mut c, now, state, history)? }
     c.turn += 1
+    c.excused_ms = 0
     // A full writer takes no bodies: a silent wait for it is no fault of a peer.
     if c.held {
         let busy = now.mono_ms.saturating_sub(c.stepped_ms)
@@ -337,6 +398,8 @@ pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.Stat
     }
     c.stepped_ms = now.mono_ms
     if c.rules.release == .Dingo { c.cutoff_ns = shadow_cutoff(c.peers) }
+    // A session that ends while its connection stays.
+    let leaving: Vec<u64> = []
     for p in mut c.peers {
         lapse(mut p, c.rules.release, now.mono_ms)
         if p.dirty && !p.failed {
@@ -348,6 +411,10 @@ pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.Stat
                 _ => ?,
             }
         }
+        if p.leaving.is_some() {
+            leaving.push(p.id)
+            continue
+        }
         if !p.failed && p.pipe.expired(now.mono_ms) is .Some(stream) {
             p.closing = .Some("no $stream reply within its time limit")
         }
@@ -357,7 +424,7 @@ pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.Stat
             close.push(p.id)
         } else {
             let collecting = !p.engaged || p.pipe.base().is_none() || c.jumps.runs(p.id)
-            let requesting = collecting && !p.pipe.holds_headers(!p.backlog.is_empty())
+            let requesting = collecting && !p.pipe.holds_headers(!p.backlog.is_empty()) && !p.pipe.window_full()
             if p.requesting != requesting {
                 let reason = c.choice.set_requesting(now, p.id, requesting) catch { error => fail Error.Policy { error } }
                 p.requesting = requesting
@@ -366,6 +433,7 @@ pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.Stat
         }
         p.paused = false
     }
+    for id in leaving { c.depart(id) }
     let decision = c.choice.evaluate(now, c.views.time) catch { error => fail Error.Policy { error } }
     c.bulk = decision.fetch != .Deadline
     // A header-count limit can stop both contenders before density can decide.
@@ -385,7 +453,13 @@ pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.Stat
         } else { p.pipe.extend_to(contest_end) }
     }
     for d in decision.disconnects {
-        if c.index.lookup(d.peer) is .Some(i) { c.peers[i].failed = true }
+        if c.index.lookup(d.peer) is .Some(i) {
+            end_session(mut c.peers[i], d.reason, "${d.reason}")
+            if c.peers[i].leaving.is_some() {
+                c.depart(d.peer)
+                continue
+            }
+        }
         close.push(d.peer)
     }
     for hold in decision.holds {
@@ -398,7 +472,11 @@ pub fn Coordinator.step(mut c: Coordinator, now: density.Now, state: ledger.Stat
     let out = Step { close, trial: .None, mode: decision.mode, availability: decision.haa,
         fetch: decision.fetch, deadline_ms: decision.deadline_ms }
     if c.held { return out }
-    let .Some(candidate) = ready(c.choice, c.peers, c.index) else { c.flush_by = .None; return out }
+    let .Some(candidate) = ready(c.choice, c.peers, c.index) else {
+        c.flush_by = .None
+        starve(mut c, now.mono_ms)
+        return out
+    }
     let .Some(i) = c.index.lookup(candidate.peer) else { fail Error.History }
     if c.peers[i].pipe.endpoint(candidate.count) != .Some(candidate.to) {
         // ChainSync rolled back behind an earlier, future-dated message.
@@ -470,9 +548,11 @@ pub fn Coordinator.complete(mut c: Coordinator, now: density.Now, mut state: led
     for j in 0..headers.len() {
         keep_proof(mut c.proofs, headers[j].link, std.mem.replace(mut proofs[j], .Direct))
     }
-    // The node read no body while it validated the batch.
+    // The node read no body and no header while it validated the batch.
     let busy = now.mono_ms.saturating_sub(started_ms)
     for p in mut c.peers { p.pipe.excuse(now.mono_ms, busy) }
+    c.choice.excuse(now.mono_ms, busy)
+    c.excused_ms += busy
     let change = c.peers[i].pipe.commit(move batch, count)
     if count == 0 { return }
     let .Some(applied) = change else { fail .History }

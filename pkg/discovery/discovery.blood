@@ -8,7 +8,8 @@
 /// then on, and a caller that cannot start them drops the connection. A demotion to warm keeps the
 /// connection: after `.Quiesce` the caller ends its hot protocols in order and calls
 /// [[Manager.quiesced]]; KeepAlive, PeerSharing and the peer's own protocols go on, and `peers`
-/// sees the peer warm from then on.
+/// sees the peer warm from then on. The caller does the same without `.Quiesce` when the hot
+/// protocols end by themselves, after [[Manager.exited]].
 ///
 /// A duplex incoming connection takes the place of a dial when `peers` connects its exact address,
 /// so a local root behind a firewall connects only this way. Nothing goes out on it before that.
@@ -33,6 +34,9 @@ priv const KEEP_ALIVE_LIMIT_MS: u64 = 60_000
 priv const KEEP_ALIVE_RETRY_MS: u64 = 100
 /// The reference `deactivateTimeout`: how long the hot protocols that `.Quiesce` ends get.
 priv const DEACTIVATE_MS: u64 = 300_000
+/// The addresses of the host's interfaces are read again after this time: they change while the
+/// node runs.
+priv const HOST_ADDRESSES_MS: u64 = 10_000
 /// A released connection without input for this long closes: the reference server waits 97 s for
 /// the next KeepAlive message, so a peer that uses the connection sends one before that.
 priv const RELEASED_IDLE_MS: u64 = 97_000
@@ -87,6 +91,8 @@ priv struct Link {
     active: bool = false
     /// The deadline of [[Manager.quiesced]] after `.Quiesce`.
     quiesce_by: Option<u64> = .None
+    /// The delay of [[Manager.exited]], which [[Manager.quiesced]] gives to `peers`.
+    repromote: Option<u64> = .None
     close: Close = .No
     /// The amount and time of the PeerSharing request without a reply.
     asked: Option<(u8, u64)> = .None
@@ -151,6 +157,10 @@ pub struct Manager {
     /// The shareable addresses that the caller knows about.
     priv shared: Vec<std.sys.SocketAddr> = []
     priv scratch: Vec<std.sys.SocketAddr> = []
+    /// Where this node listens.
+    priv listening: Vec<std.sys.SocketAddr> = []
+    /// When the addresses of the host's interfaces were read.
+    priv host_at: Option<u64> = .None
 }
 
 /// `config` is the profile's; its seed must be secret and random.
@@ -160,6 +170,13 @@ pub fn Manager.new(move config: peers.Config, file: topology.Topology) -> Manage
 
 /// Whether to offer PeerSharing in [[uplink.Config]] and to serve it.
 pub fn Manager.shares(m: Manager) -> bool { m.peers.shares() }
+
+/// Where this node listens. An address that reaches one of these listeners is no peer
+/// ([[peers.Peers.set_self]]).
+pub fn Manager.listen_at(mut m: Manager, move listening: Vec<std.sys.SocketAddr>) {
+    m.listening = listening
+    m.host_at = .None
+}
 
 pub fn Manager.counts(m: Manager) -> peers.Counts { m.peers.counts() }
 
@@ -283,16 +300,33 @@ pub fn Manager.closed(mut m: Manager, now: u64, peer: uplink.Peer) {
     m.ended(now, peer.id)
 }
 
-/// The caller ended the hot protocols of `.Quiesce`: each of its requests has its reply, and the
-/// MsgDone of each protocol is queued. The peer is warm on the same connection, and a later
-/// `.Active` may name `id` again. An `id` that does not quiesce changes nothing.
+/// The hot protocols of `id` end by themselves: the chain of the peer gives this node nothing. The
+/// caller ends them as after `.Quiesce` and calls [[Manager.quiesced]]; `peers` then hears that
+/// the peer is warm, and starts them again after `delay_ms` at the earliest. An `id` whose hot
+/// protocols do not run changes nothing.
+pub fn Manager.exited(mut m: Manager, now: u64, id: u64, delay_ms: u64) {
+    let .Some(i) = m.index(id) else { return }
+    if !m.links[i].active { return }
+    m.links[i].active = false
+    m.links[i].quiesce_by = .Some(now + DEACTIVATE_MS)
+    m.links[i].repromote = .Some(delay_ms)
+    m.dirty = true
+}
+
+/// The caller ended the hot protocols of `.Quiesce` or [[Manager.exited]]: each of its requests has
+/// its reply, and the MsgDone of each protocol is queued. The peer is warm on the same connection,
+/// and a later `.Active` may name `id` again. An `id` that does not quiesce changes nothing.
 pub fn Manager.quiesced(mut m: Manager, now: u64, id: u64) {
     let .Some(i) = m.index(id) else { return }
     if m.links[i].quiesce_by is .None { return }
     m.links[i].quiesce_by = .None
     m.dirty = true
+    let address = m.links[i].address
     // A peer that went cold meanwhile does not change here.
-    m.peers.handle(now, .Deactivated { address: m.links[i].address })
+    match m.links[i].repromote.take() {
+        .Some(delay_ms) => m.peers.handle(now, .Demoted { address, delay_ms }),
+        .None => m.peers.handle(now, .Deactivated { address }),
+    }
 }
 
 priv fn Manager.ended(mut m: Manager, now: u64, id: u64) {
@@ -366,6 +400,10 @@ pub fn Manager.poll(mut m: Manager, mut dns: resolver.Resolver, mut links: uplin
     fails { Error }
 {
     m.now = now
+    if !m.listening.is_empty() && (m.host_at is .None || m.host_at is .Some(at) && now >= at + HOST_ADDRESSES_MS) {
+        m.host_at = .Some(now)
+        m.peers.set_self(m.listening.clone(), host_addresses())
+    }
     if m.lookups > 0 {
         let answers = dns.poll(now, 0) catch {
             error => fail Error.Resolver { error },
@@ -550,13 +588,19 @@ priv fn Manager.act(
             true
         },
         .Deactivate { address } => {
-            if m.find(address) is .Some(i) && m.links[i].active {
+            let .Some(i) = m.find(address) else {
+                m.peers.handle(now, .Deactivated { address })
+                return true
+            }
+            if m.links[i].active {
                 // The connection stays. `peers` hears of it from [[Manager.quiesced]].
                 m.links[i].active = false
                 m.links[i].quiesce_by = .Some(now + DEACTIVATE_MS)
                 m.events.push(.Quiesce { id: m.links[i].id })
                 return false
             }
+            // Its hot protocols end already ([[Manager.exited]]).
+            if m.links[i].quiesce_by.is_some() { return false }
             m.peers.handle(now, .Deactivated { address })
             true
         },

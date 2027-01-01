@@ -1,0 +1,311 @@
+namespace syncer
+
+// Bulk sync in Genesis mode on the private devnet of fixtures/epochpulse (k = 10), with the helpers
+// of refused_tests: the Limit on Patience, ChainSync Jumping and the supply of bodies.
+
+/// [[node]] with Genesis consensus at slot 400 by the clock. With `trusted` local roots only, the node syncs at
+/// once; else it stays in PreSyncing.
+priv fn genesis_node(mut db: store.Store, chain: [Vec<u8>], patience: density.Patience = density.Patience.reference(),
+    trusted: bool = true, rules: Rules = Rules {}, jumps: Option<u64> = .None) -> Node
+    needs { std.sys.Fs, store.Native, store.Ranges, headers.Native, plutus.Native, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error,
+        headers.NativeFault, eras.Error, chainstore.Error, Error } {
+    let n = node(mut db, chain)?
+    // 340 slots of 400 ms after slot 60: later than every header of these tests.
+    n.unix_ms += 340 * 400
+    let config = selector.Config.reference(.Genesis, 10, n.slots)
+    config.topology.local_roots_only = trusted
+    config.chain.patience = .Some(patience)
+    n.sync = Coordinator.new(move config, density.Now { mono_ms: 0, unix_ms: n.unix_ms }, mut n.state, n.history,
+        jumps, false, rules)?
+    n
+}
+
+/// The next reading of the clock of `n`, one millisecond later.
+priv fn clock(mut n: Node) -> density.Now {
+    n.mono_ms += 1
+    density.Now { mono_ms: n.mono_ms, unix_ms: n.unix_ms }
+}
+
+/// A tip far beyond every header of these tests, so that requests stay out.
+priv fn far() -> wire.Tip { wire.Tip { point: .At { slot: 2_000, hash: [1; 32] }, number: 200 } }
+
+/// [[intersect_at_tip]] with a peer whose tip is at `tip`: the pipeline asks for the headers up to
+/// it at once.
+priv fn intersect_below(mut n: Node, id: u64, tip: wire.Tip) needs { headers.Native } fails { Error, pipeline.Error, headers.NativeFault } {
+    let now = clock(mut n)
+    n.sync.connect(now, id)?
+    let head = n.history.head()
+    assert hear(mut n, id, .IntersectFound { point: head.point, tip })?
+    assert hear(mut n, id, .RollBackward { point: head.point, tip })?
+}
+
+/// Peer `id` sends the headers of `chain[from..to]`.
+priv fn headers_of(mut n: Node, id: u64, chain: [Vec<u8>], from: u64, to: u64, tip: wire.Tip)
+    needs { headers.Native } fails { cbor.Error, Error, pipeline.Error, headers.NativeFault } {
+    for i in from..to {
+        let wrapped = field(chain[i].view_of(), n.slots)?
+        assert hear(mut n, id, .RollForward { header: wrapped.view_of(), tip })?
+    }
+}
+
+/// The ChainSync request that peer `id` sends now.
+priv fn sent(mut n: Node, id: u64) -> Option<exchange.ChainSync.Request> fails { cbor.Error, pipeline.Error } {
+    let now = clock(mut n)
+    let out = cbor.Encoder.new()
+    if !n.sync.requests(id, now.mono_ms, .ChainSync, mut out)? { return .None }
+    .Some(exchange.ChainSync.Request.decode(out.view_of())?)
+}
+
+/// Peer `id` answers a request that it has already.
+priv fn replied(mut n: Node, id: u64, message: exchange.ChainSync.Reply) -> bool
+    needs { headers.Native } fails { Error, headers.NativeFault } {
+    let e = cbor.Encoder.new()
+    message.put(mut e)
+    let now = clock(mut n)
+    n.sync.sync(id, now, n.state, n.history, e.view_of())?
+}
+
+/// Peer `id` sends one BlockFetch reply.
+priv fn fetched(mut n: Node, id: u64, message: exchange.BlockFetch.Reply) -> bool
+    needs { headers.Native } fails { headers.NativeFault } {
+    let e = cbor.Encoder.new()
+    exchange.BlockFetch.Reply.put(message, mut e)
+    let now = clock(mut n)
+    n.sync.fetch(id, now.mono_ms, e.view_of())?
+}
+
+/// Peer `id` sends `blocks` for its range.
+priv fn bodies(mut n: Node, id: u64, blocks: [Vec<u8>]) needs { headers.Native } fails { headers.NativeFault } {
+    assert fetched(mut n, id, .StartBatch)?
+    for block in blocks { assert fetched(mut n, id, .Block { block: block.view_of() })? }
+    assert fetched(mut n, id, .BatchDone)?
+}
+
+/// The ledger adopts the blocks of the next trial, which takes `busy_ms`, and gives their number.
+priv fn adopt(mut n: Node, mut db: store.Store, busy_ms: u64 = 0) -> u64
+    needs { store.Native, headers.Native, plutus.Native, std.tasks.Tasks }
+    fails { Error, chainstore.Error, headers.NativeFault } {
+    let found = step(mut n)?
+    let .Some(trial) = move found.trial else { return 0 }
+    let head = n.history.head()
+    let count = trial.batch.blocks.len()
+    let outcome = n.history.adopt(mut db, mut n.state, head, trial.batch.base, trial.batch.blocks, trial.proofs)?
+    assert outcome is .Adopted { applied, .. } && applied == count
+    n.mono_ms += busy_ms
+    let now = clock(mut n)
+    n.sync.complete(now, mut n.state, n.history, move trial, count)?
+    count
+}
+
+test "the time in which the node validates counts against no peer" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native, store.Ranges, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("genesis")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let chain = recorded(HELD + 3)?
+        // Five tokens, one of which leaks each second.
+        let n = genesis_node(mut db, chain.view_of(), density.Patience { capacity: 5, rate: 1 })?
+        intersect_below(mut n, 1, far())?
+        headers_of(mut n, 1, chain.view_of(), HELD, HELD + 3, far())?
+        assert step(mut n)?.trial is .None
+        assert asked(mut n, 1)? is .Some(_)
+        bodies(mut n, 1, chain.view_of()[HELD..HELD + 3])?
+        // The ledger takes 1000 s for the blocks, and the node reads nothing meanwhile.
+        assert adopt(mut n, mut db, 1_000_000)? == 3
+        n.sync.postpone(n.mono_ms, 1_000_000)
+        assert step(mut n)?.close.is_empty()
+        // The time in which the node reads still counts.
+        n.mono_ms += 6_000
+        assert step(mut n)?.close == [1]
+        assert n.sync.closing(1) == .Some("Reason.EmptyBucket")
+    }
+}
+
+test "a peer whose window is full keeps its tokens, and a silent one goes at its reply limit" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native, store.Ranges, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("genesis")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let chain = recorded(HELD + 5)?
+        // Each candidate holds k + 2 = 12 headers.
+        let n = genesis_node(mut db, chain.view_of(), density.Patience { capacity: 5, rate: 1 }, true,
+            Rules { lookahead: 2 })?
+        // Five headers arrive, and the requests for seven more are out: the window is full.
+        intersect_below(mut n, 1, far())?
+        headers_of(mut n, 1, chain.view_of(), HELD, HELD + 5, far())?
+        let _ = step(mut n)?
+        n.mono_ms += 6_000
+        assert step(mut n)?.close.is_empty()
+        n.mono_ms += 5_000
+        assert step(mut n)?.close == [1]
+        assert n.sync.closing(1) == .Some("no Stream.ChainSync reply within its time limit")
+    }
+}
+
+test "a refused range is asked again, and a peer that refuses it again and again goes" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native, store.Ranges, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("genesis")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let chain = recorded(HELD + 1)?
+        let n = node(mut db, chain.view_of())?
+        intersect_at_tip(mut n, 1)?
+        headers_of(mut n, 1, chain.view_of(), HELD, HELD + 1, n.history.head())?
+        let _ = step(mut n)?
+        let .Some(first) = asked(mut n, 1)? else { assert false; return }
+        // No ChainSync reply comes: the range is asked for again after a second.
+        for _ in 0..4u64 {
+            assert fetched(mut n, 1, .NoBlocks)?
+            assert asked(mut n, 1)? is .None
+            n.mono_ms += 1_000
+            assert asked(mut n, 1)? == .Some(first)
+        }
+        assert !fetched(mut n, 1, .NoBlocks)?
+    }
+}
+
+test "the loss of the dynamo keeps the other peers jumpers, also those with a jump in flight" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native, store.Ranges, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("genesis")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let chain = recorded(HELD + 5)?
+        let n = genesis_node(mut db, chain.view_of(), density.Patience.reference(), true, Rules {}, .Some(1))?
+        for id in 1..=4u64 { intersect_at_tip(mut n, id)? }
+        let tip = n.history.head()
+        // Each header after the jump size moves the target of the jumpers to the one before it.
+        headers_of(mut n, 1, chain.view_of(), HELD, HELD + 5, tip)?
+        let _ = step(mut n)?
+        let points: Vec<wire.Point> = []
+        for id in 2..=4u64 {
+            let .Some(.FindIntersect { points: offered }) = sent(mut n, id)? else { assert false; return }
+            assert offered.len() == 1 && offered[0] != tip.point
+            points.push(offered[0])
+        }
+        n.sync.close(1)
+        for id in 2..=4u64 { assert replied(mut n, id, .IntersectFound { point: points[id - 2], tip })? }
+        // Only the new dynamo reads headers; the others wait for its next jump.
+        let running: Vec<u64> = []
+        for _ in 0..3u64 {
+            let _ = step(mut n)?
+            for id in 2..=4u64 {
+                match sent(mut n, id)? {
+                    .Some(.FindIntersect { points: offered }) =>
+                        assert replied(mut n, id, .IntersectFound { point: offered[0], tip })?,
+                    .Some(.RequestNext) => running.push(id),
+                    _ => {},
+                }
+            }
+        }
+        assert running == [2]
+    }
+}
+
+test "a slow supplier that starves the ledger loses the bodies and the part of the dynamo" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native, store.Ranges, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("genesis")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let chain = recorded(40)?
+        let n = genesis_node(mut db, chain.view_of(), density.Patience.reference(), true, Rules {}, .Some(1))?
+        // Peer 1 is asked for the 31 headers after the tip; no request of it stays out.
+        let tip = wire.Tip { point: .At { slot: 2_000, hash: [1; 32] }, number: 39 }
+        intersect_below(mut n, 1, tip)?
+        intersect_at_tip(mut n, 2)?
+        // With a round trip of 10 s its bodies can be quiet that long.
+        n.sync.latency(n.mono_ms, 1, 10_000_000_000)
+        headers_of(mut n, 1, chain.view_of(), HELD, 40, tip)?
+        let _ = step(mut n)?
+        let .Some(.FindIntersect { points }) = sent(mut n, 2)? else { assert false; return }
+        assert replied(mut n, 2, .IntersectFound { point: points[0], tip })?
+        let _ = step(mut n)?
+        let started = n.mono_ms
+        assert asked(mut n, 1)? is .Some(_)
+        assert asked(mut n, 2)? is .None
+        assert fetched(mut n, 1, .StartBatch)?
+        // One block a second. The node takes one turn between two of them, in which the ledger waits.
+        let taken: Option<u64> = .None
+        for i in HELD..HELD + 15 {
+            n.mono_ms += 1_000
+            assert fetched(mut n, 1, .Block { block: chain[i].view_of() })?
+            assert adopt(mut n, mut db)? == 1
+            let _ = step(mut n)?
+            if asked(mut n, 2)? is .Some(_) {
+                taken = .Some(n.mono_ms)
+                break
+            }
+            while sent(mut n, 2)? is .Some(.FindIntersect { points: target }) {
+                assert replied(mut n, 2, .IntersectFound { point: target[0], tip })?
+                let _ = step(mut n)?
+            }
+        }
+        let .Some(at) = taken else { assert false; return }
+        assert at >= started + 10_000 && at < started + 12_000
+        assert n.sync.jumps.dynamo() == .Some(2)
+    }
+}
+
+test "the peer that holds the awaited body goes behind, also when another has asked since" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native, store.Ranges, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("genesis")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let chain = recorded(40)?
+        let n = genesis_node(mut db, chain.view_of())?
+        let tip = wire.Tip { point: .At { slot: 2_000, hash: [1; 32] }, number: 39 }
+        for id in [1u64, 2] {
+            intersect_below(mut n, id, tip)?
+            headers_of(mut n, id, chain.view_of(), HELD, 40, tip)?
+        }
+        let _ = step(mut n)?
+        assert asked(mut n, 1)? is .Some(_)
+        assert asked(mut n, 2)? is .None
+        // Peer 1 is quiet for a while: peer 2 asks for the same bodies, and then sends none.
+        n.mono_ms += 1_000
+        assert asked(mut n, 2)? is .Some(_)
+        assert fetched(mut n, 1, .StartBatch)?
+        let .Some(first) = n.sync.index.lookup(1) else { assert false; return }
+        let .Some(second) = n.sync.index.lookup(2) else { assert false; return }
+        for i in HELD..HELD + 15 {
+            n.mono_ms += 1_000
+            assert fetched(mut n, 1, .Block { block: chain[i].view_of() })?
+            assert adopt(mut n, mut db)? == 1
+            let _ = step(mut n)?
+            if n.sync.peers[first].starved > 0 || n.sync.peers[second].starved > 0 { break }
+        }
+        assert n.sync.peers[first].starved == 1 && n.sync.peers[second].starved == 0
+    }
+}
+
+test "while the selection is held, one peer downloads the bodies" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native, store.Ranges, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("genesis")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let chain = recorded(HELD + 5)?
+        // Without big ledger peers the node stays in PreSyncing.
+        let n = genesis_node(mut db, chain.view_of(), density.Patience.reference(), false)?
+        let tip = n.history.head()
+        for id in [1u64, 2] {
+            intersect_at_tip(mut n, id)?
+            headers_of(mut n, id, chain.view_of(), HELD, HELD + 5, tip)?
+        }
+        assert step(mut n)?.mode == .PreSyncing
+        assert asked(mut n, 1)? is .Some(_)
+        assert asked(mut n, 2)? is .None
+        bodies(mut n, 1, chain.view_of()[HELD..HELD + 5])?
+        // The selection takes one block, to k past the immutable tip.
+        assert adopt(mut n, mut db)? == 1
+        n.mono_ms += 60_000
+        assert step(mut n)?.trial is .None
+        assert asked(mut n, 2)? is .None
+    }
+}

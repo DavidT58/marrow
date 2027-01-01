@@ -135,6 +135,33 @@ def exercise(binary, mode, info, work):
             assert relay.sync_metrics()['validated_slot'] == tip['slot']
         relay.check_blocks(info, relay.RELAY_PORT)
 
+    if mode == 'run':
+        # A dial before genesis can put a new network's only peers into backoff.
+        with socket.create_server(('127.0.0.1', 0)) as root:
+            topology.write_text(json.dumps(relay.topology(name, root.getsockname()[1])))
+            clock.set(when(0) - FAR)
+            with relay.running(node, work, 'before-genesis', env=clock.env) as process:
+                until = time.monotonic() + 15
+                while not (db / 'CURRENT').exists():
+                    relay.check_running(process)
+                    assert time.monotonic() < until, 'the store did not open'
+                    time.sleep(0.02)
+                root.settimeout(1)
+                try:
+                    early, _ = root.accept()
+                except TimeoutError:
+                    pass
+                else:
+                    early.close()
+                    raise AssertionError('a peer was dialed before genesis')
+                assert not sock.exists(), 'the local socket opened before genesis'
+                clock.set(when(0) + 1)
+                root.settimeout(15)
+                peer, _ = root.accept()
+                with peer:
+                    relay.wait_tip(process, sock, magic, version, [], 15)
+        print(f'{name} run: first dial and local socket after the clock reaches genesis', flush=True)
+
     # Catch up from origin while the wall clock is in the pause after `due`.
     topology.write_text(upstream)
     clock.set(when(due[0]) + SKEW)

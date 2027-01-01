@@ -5,7 +5,8 @@
 
 NAME is vector-mainnet, vector-testnet or prime-testnet. DIR is the closed ImmutableDB of that
 network (only read). Run from the repository root on a build host; the pinned Ogmios is fetched
-once into $MARROW_CACHE, the node and cardano-cli are those of tools/reference.
+once into $MARROW_CACHE (6.14.0, and 7.0.0 for the cases of OGMIOS_7), the node and cardano-cli
+are those of tools/reference.
 
 Each case of CASES is a transaction of the chain at (chunk, slot, index), as the chain wrote it
 or with the listed changes (a derived transaction, named as such in its record). For each block
@@ -56,9 +57,12 @@ def load(name, path):
 chain = load("purposes_fetch", ROOT / "fixtures/purposes/fetch.py")
 reference = load("reference", ROOT / "tools/reference/reference.py")
 
-OGMIOS_URL = ("https://github.com/CardanoSolutions/ogmios/releases/download/"
-              "v6.14.0/ogmios-v6.14.0-x86_64-linux.zip")
-OGMIOS_SHA256 = "63633ac44a2e284885e08e6ce0d8012696739e057d0a1fd7383d3d750c5d2027"
+OGMIOS = {release: (f"https://github.com/CardanoSolutions/ogmios/releases/download/v{release}/"
+                    f"ogmios-v{release}-x86_64-linux.zip", digest) for release, digest in (
+    ("6.14.0", "63633ac44a2e284885e08e6ce0d8012696739e057d0a1fd7383d3d750c5d2027"),
+    ("7.0.0", "a4d07112dbbacf9a302970b6f6f7d35aa06c9a9edf013dff5547f6a7afee295e"))}
+# The cases whose error texts only Ogmios 7.0.0 gives as Marrow does; 6.14.0 answers the others.
+OGMIOS_7 = {"derived-failing-scripts"}
 
 ENTRY = 56  # bytes of one entry of a secondary index
 # The network argument of cardano-cli, and whether the cli of the network's node release has the
@@ -278,6 +282,74 @@ MIXED = [
     ("add-redeemer", 1, MINT_INDEX[PROBE_V2_HASH], "d87980", 1, 1),
 ]
 
+
+# ---------------------------------------------------------------------------------------------
+# Plutus V3 scripts that fail, each with another form of error text. A mint of each runs them.
+
+def natural(value):
+    """A FLAT natural: groups of 7 bits, the lowest first, each but the last with the top bit."""
+    groups = [value & 0x7f]
+    while value := value >> 7:
+        groups.append(value & 0x7f)
+    return "".join("1" + format(group, "07b") for group in groups[:-1]) + format(groups[-1], "08b")
+
+
+def encode(bits, term):
+    """`bits` followed by the FLAT bits of `term`, a (kind, part...) tuple."""
+    kind, *parts = term
+    if kind == "var":  # a de Bruijn index
+        return bits + "0000" + natural(parts[0])
+    if kind in ("delay", "lam", "force"):
+        return encode(bits + {"delay": "0001", "lam": "0010", "force": "0101"}[kind], parts[0])
+    if kind == "app":
+        return encode(encode(bits + "0011", parts[0]), parts[1])
+    if kind == "error":
+        return bits + "0110"
+    if kind == "builtin":
+        return bits + "0111" + format(parts[0], "07b")
+    if kind == "integer":  # a constant of type [integer], zigzag
+        return bits + "0100" + "1" + "0000" + "0" + natural(2 * parts[0])
+    assert kind == "string"  # a constant of type [string]: bytes that start at a byte boundary
+    bits += "0100" + "1" + "0010" + "0"
+    text = parts[0].encode()
+    return (bits + "0" * (7 - len(bits) % 8) + "1"
+            + "".join(format(byte, "08b") for byte in (len(text), *text, 0)))
+
+
+def logged(message, then):
+    """`force (trace message (delay then))`, which logs before `then` runs."""
+    return ("force", ("app", ("app", ("force", ("builtin", 28)), ("string", message)),
+                      ("delay", then)))
+
+
+# `\x -> x x`, which applied to itself runs until the budget ends.
+SELF = ("lam", ("app", ("var", 1), ("var", 1)))
+
+
+def script(body, version=(1, 1, 0)):
+    """A script of Plutus V3: the term `\\context -> body` as its CBOR byte string."""
+    return bstr(bytes(version) + flat(encode("", ("lam", body))))
+
+
+FAILING = [
+    script(logged("first", logged('a "quoted"\nsecond', ("error",)))),
+    script(logged("loop", ("app", SELF, SELF))),
+    script(logged("divide", ("app", ("app", ("builtin", 3), ("integer", 1)), ("integer", 0)))),
+    script(("integer", 1)),  # a V3 script returns unit
+    # Scripts that the ledger cannot read or run: a byte after the CBOR byte string, no CBOR byte
+    # string, a byte string that ends early, a Plutus Core version 2.0.0 and a free variable. (The
+    # text of FLAT that does not decode holds heap addresses of Ogmios, so no record has one.)
+    ALWAYS + b"\x00",
+    b"\x01\x01\x00",
+    b"\x44\x01\x01",
+    script(("integer", 1), (2, 0, 0)),
+    script(("var", 2)),
+]
+FAILING_HASHES = [blake2b(b"\x03" + code, 28) for code in FAILING]
+FAILURES = [("add-script", 3, code.hex()) for code in FAILING]
+for index, policy in enumerate(sorted(FAILING_HASHES)):
+    FAILURES += [("add-mint", policy.hex(), "61"), ("add-redeemer", 1, index, "d87980", 1, 1)]
+
 # name: (network, (chunk, slot, index), changes, offline variants)
 CASES = {
     "vector-testnet-babbage-v1": ("vector-testnet", (585, 12652568, 0), [], []),
@@ -315,6 +387,7 @@ CASES = {
     "derived-prime-mint-bytes": ("prime-testnet", (2006, 43344775, 0),
                                  [("set-redeemer", 1, 0, "4100")], []),
     "derived-mixed-languages": ("vector-testnet", (983, 21242518, 0), MIXED, []),
+    "derived-failing-scripts": ("vector-testnet", (983, 21242518, 0), FAILURES, []),
     # An input that no transaction made: before the script input, it takes its pointer; after
     # it, or as a reference input, the script keeps the pointer but has no context.
     "derived-unknown-input": ("vector-mainnet", (1793, 38733330, 0),
@@ -428,13 +501,14 @@ def run_cli(cli, args, out=None):
     return result
 
 
-def fetch_ogmios():
+def fetch_ogmios(release):
+    url, digest = OGMIOS[release]
     root = Path(os.environ.get("MARROW_CACHE") or Path.home() / ".cache/marrow/m0")
-    folder = root / "reference" / f"ogmios-6.14.0-{OGMIOS_SHA256[:8]}"
+    folder = root / "reference" / f"ogmios-{release}-{digest[:8]}"
     binary = folder / "bin/ogmios"
     if not binary.is_file():
         folder.mkdir(parents=True, exist_ok=True)
-        archive = reference.pinned(OGMIOS_URL, OGMIOS_SHA256, folder / "ogmios.zip", folder / "ogmios.zip")
+        archive = reference.pinned(url, digest, folder / "ogmios.zip", folder / "ogmios.zip")
         with zipfile.ZipFile(archive) as z:
             z.extract("bin/ogmios", folder)
         binary.chmod(0o755)
@@ -492,10 +566,10 @@ def at_tip(node, spec, block, work):
         if done["exit"]:
             raise SystemExit(f"{query}: {done['error']}")
         answers[name] = done["answer"]
-    ogmios = Ogmios(spec["ogmios"], work, node)
+    ogmios = Ogmios(block["ogmios"], work, node)
     try:
         answers["ogmios-version"] = subprocess.run(
-            [spec["ogmios"], "--version"], capture_output=True, text=True, check=True).stdout.strip()
+            [block["ogmios"], "--version"], capture_output=True, text=True, check=True).stdout.strip()
         answers["cli-version"] = subprocess.run(
             [cli, "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0]
         answers["eras"] = ogmios.call("queryLedgerState/eraSummaries")["result"]
@@ -663,7 +737,7 @@ def write_record(name, partial, answers, tip_era):
     print(f"recorded {name}", flush=True)
 
 
-def record(network, immutable, names, ogmios):
+def record(network, immutable, names):
     extracted = {}
     for name in names:
         _, place, changes, offline = CASES[name]
@@ -683,16 +757,17 @@ def record(network, immutable, names, ogmios):
     found = resolve(immutable, wanted, max(case["place"][0] for case in extracted.values()))
     with tempfile.TemporaryDirectory(prefix="estimate.") as temporary:
         net, cli_cost = NETWORKS[network]
-        spec = {"network": network, "net": net, "cli-cost": cli_cost, "ogmios": str(ogmios),
-                "blocks": []}
+        spec = {"network": network, "net": net, "cli-cost": cli_cost, "blocks": []}
         blocks = {}
         for name, case in extracted.items():
             chunk, slot, _ = case["place"]
-            blocks.setdefault((slot, chunk, case["position"]), []).append(name)
-        for (slot, chunk, position), cases in sorted(blocks.items()):
-            work = Path(temporary) / str(slot)
+            release = "7.0.0" if name in OGMIOS_7 else "6.14.0"
+            blocks.setdefault((slot, chunk, case["position"], release), []).append(name)
+        for (slot, chunk, position, release), cases in sorted(blocks.items()):
+            work = Path(temporary) / f"{slot}-{release}"
             chunks, (tip_slot, tip_hash) = prefix(immutable, chunk, position, work / "immutable")
             block = {"chunks": chunks, "immutable": str(work / "immutable"), "work": str(work),
+                     "ogmios": str(fetch_ogmios(release)),
                      "tip": {"slot": tip_slot, "hash": tip_hash.hex()}, "cases": {}}
             for name in cases:
                 case = extracted[name]
@@ -741,7 +816,7 @@ def main():
             parser.error(f"{name} is not a {args.network} case")
     reference_inputs(args.network)  # fetch before the network is gone
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    record(args.network, args.immutable, names, fetch_ogmios())
+    record(args.network, args.immutable, names)
 
 
 if __name__ == "__main__":

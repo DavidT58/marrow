@@ -19,6 +19,7 @@ static __typeof__(&marrow_plutus_well_formed) go_well_formed;
 static __typeof__(&marrow_plutus_job_start) go_job_start;
 static __typeof__(&marrow_plutus_job_poll) go_job_poll;
 static __typeof__(&marrow_plutus_job_result) go_job_result;
+static __typeof__(&marrow_plutus_job_report) go_job_report;
 static __typeof__(&marrow_plutus_job_micros) go_job_micros;
 static __typeof__(&marrow_plutus_job_end) go_job_end;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -37,6 +38,8 @@ static void load(void) {
             (__typeof__(go_job_poll))dlsym(library, "marrow_plutus_go_job_poll");
         go_job_result =
             (__typeof__(go_job_result))dlsym(library, "marrow_plutus_go_job_result");
+        go_job_report =
+            (__typeof__(go_job_report))dlsym(library, "marrow_plutus_go_job_report");
         go_job_micros =
             (__typeof__(go_job_micros))dlsym(library, "marrow_plutus_go_job_micros");
         go_job_end =
@@ -113,6 +116,15 @@ int32_t marrow_plutus_job_result(uint64_t job, uint64_t index,
         return MARROW_PLUTUS_ENGINE_FAULT;
     }
     return go_job_result(job, index, used_cpu, used_memory);
+}
+
+size_t marrow_plutus_job_report(uint64_t job, uint64_t index, uint8_t *report, size_t capacity)
+{
+    pthread_once(&once, load);
+    if (go_job_report == NULL) {
+        return 0;
+    }
+    return go_job_report(job, index, report, capacity);
 }
 
 uint64_t marrow_plutus_job_micros(uint64_t job)

@@ -24,20 +24,200 @@ test "a mainnet script passes at its measured budget; cancellation is never a sc
         let models = integrity.CostModels { v1: .Some(costs.view_of()), v2: .None, v3: .None }
         let redeemer = witnesses.Redeemer { purpose: 0, index: 1, data: args[1], memory: 468430, steps: 112946394 }
         let run = purposes.Run { purpose: 0, index: 1, hash: [0; 28], language: 1, script, datum: .Some(args[0]), redeemer }
-        let ok = run_script(run, args, blocks.CONWAY, .Plutus171, 11, models, 120000)?
+        let ok = run_script(run, args, blocks.CONWAY, .Plutus171, 11, models)?
         assert ok.status == .Valid && ok.used.cpu == 112946394 && ok.used.memory == 468430
         let less = purposes.Run { redeemer: witnesses.Redeemer { steps: 112946393, ..redeemer }, ..run }
-        assert run_script(less, args, blocks.CONWAY, .Plutus171, 11, models, 120000)?.status == .BudgetExhausted
-        assert (try run_script(run, args, blocks.CONWAY, .Plutus171, 11, models, 0)) is .Err(.Internal { .. })
+        assert run_script(less, args, blocks.CONWAY, .Plutus171, 11, models)?.status == .BudgetExhausted
+        let cancelled = plutus.Outcome { status: .Interrupted, used: plutus.ExUnits { cpu: 0, memory: 0 } }
+        assert (try judged(run, blocks.CONWAY, .Plutus171, 11, models, .Some(cancelled))) is .Err(.Internal { .. })
         let missing = integrity.CostModels { v1: .None, ..models }
-        assert (try run_script(run, args, blocks.CONWAY, .Plutus171, 11, missing, 120000)) is .Err(.Refused { .. })
+        assert (try run_script(run, args, blocks.CONWAY, .Plutus171, 11, missing)) is .Err(.Refused { .. })
         // Only Alonzo treats a program that cannot deserialize as a phase-2
         // failure. A Babbage ledger must never charge collateral for it.
         let broken = purposes.Run { script: b"\x43\x01\x00\x00", ..run }
-        assert run_script(broken, args, blocks.ALONZO, .Plutus145, 8, models, 120000)?.status == .ScriptFailure
+        assert run_script(broken, args, blocks.ALONZO, .Plutus145, 8, models)?.status == .ScriptFailure
         assert !admitted(.Plutus145, 1, 6, broken.script, "reference")?
         // A script that this library cannot classify is a local fault, never a verdict.
         assert (try admitted(.Plutus171, 1, 12, broken.script, "reference")) is .Err(.Unsupported { .. })
+    }
+}
+
+// The verdict on one run with the arguments `args`, from a job of its own.
+priv fn run_script(run: purposes.Run, args: Vec<Vec<u8>>, kind: u8, release: plutus.Release, version: u32,
+    models: integrity.CostModels) -> plutus.Outcome needs { plutus.Native } fails { Error } {
+    let nodes: Vec<scriptctx.Node> = []
+    for item in args { nodes.push(.Item(item.clone())) }
+    let arguments = scriptctx.Arguments { shared: [], runs: [scriptctx.RunArguments { count: args.len(), nodes }] }
+    let (batch, batched) = script_batch([run], arguments, kind, release, version, models)
+    let here = Deferral {}
+    let found = verdicts(batch, batched.view_of(), [run], mut here)?
+    let .Some(all) = move found else { fail Error.Internal { reason: "the script did not run" } }
+    judged(run, kind, release, version, models, all[0])?
+}
+
+// `(program 1.1.0 (lam context (con unit ())))` in its CBOR wrapper: a Plutus V3 script that
+// always holds.
+priv const ALWAYS: [u8; 6] = [0x45, 0x01, 0x01, 0x00, 0x24, 0x99]
+
+// The bytes of a transaction of [[wide]] and of the outputs of its inputs.
+priv struct Wide {
+    body: Vec<u8>
+    witnesses: Vec<u8>
+    spent: Vec<Vec<u8>>
+    read: Vec<Vec<u8>>
+}
+
+// A transaction that spends `spends` outputs of [[ALWAYS]], each with the inline datum `datum` if
+// there is one, and reads `reads` outputs that each hold `items` small integers.
+priv fn wide(spends: u64, reads: u64, items: u64, datum: [u8]) -> Wide
+    needs { headers.Native } fails { headers.NativeFault }
+{
+    let address: Vec<u8> = [0x70]
+    address.push_bytes(integrity.script_hash(3, ALWAYS)?)
+    let body = cbor.Encoder.new()
+    body.map(4)
+    body.u64(0)
+    body.array(spends)
+    for n in 0..spends { put_outref(mut body, n) }
+    body.u64(18)
+    body.array(reads)
+    for n in 0..reads { put_outref(mut body, spends + n) }
+    body.u64(1)
+    body.array(1)
+    body.raw(output_of(address.view_of(), b"").view_of())
+    body.u64(2)
+    body.u64(1_000_000)
+    let witness = cbor.Encoder.new()
+    witness.map(2)
+    witness.u64(5)
+    witness.map(spends)
+    for n in 0..spends {
+        witness.array(2)
+        witness.u64(0)
+        witness.u64(n)
+        // The redeemer `()` with 10,000 units of memory and 400,000 steps.
+        witness.array(2)
+        witness.raw(b"\xd8\x79\x80")
+        witness.array(2)
+        witness.u64(10_000)
+        witness.u64(400_000)
+    }
+    witness.u64(7)
+    witness.array(1)
+    witness.bytes(ALWAYS)
+    let numbers = cbor.Encoder.new()
+    numbers.begin_array()
+    for _ in 0..items { numbers.u64(0) }
+    numbers.end_indef()
+    let spent: Vec<Vec<u8>> = []
+    for _ in 0..spends { spent.push(output_of(address.view_of(), datum)) }
+    let read: Vec<Vec<u8>> = []
+    for _ in 0..reads { read.push(output_of(address.view_of(), numbers.view_of())) }
+    Wide { body: body.finish(), witnesses: witness.finish(), spent, read }
+}
+
+priv fn put_outref(mut e: cbor.Encoder, n: u64) {
+    let id: [u8; 32] = [n.to_u8(); 32]
+    e.array(2)
+    e.bytes(id)
+    e.u64(0)
+}
+
+// A Conway output of `address`, with the inline datum `datum` if it is not empty.
+priv fn output_of(address: [u8], datum: [u8]) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.map(if datum.is_empty() { 2 } else { 3 })
+    e.u64(0)
+    e.bytes(address)
+    e.u64(1)
+    e.u64(1_000_000)
+    if !datum.is_empty() {
+        e.u64(2)
+        e.array(2)
+        e.u64(1)
+        e.tag(24)
+        e.bytes(datum)
+    }
+    e.finish()
+}
+
+priv fn parsed_outputs(of: Vec<Vec<u8>>) -> Vec<outputs.Output> from { of } fails { cbor.Error } {
+    let found = Vec.with_capacity<outputs.Output>(of.len())
+    for i in 0..of.len() { found.push(outputs.parse(blocks.CONWAY, of[i].view_of())?) }
+    found
+}
+
+test "the batch holds the TxInfo and a datum of several spends once" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let examples = std.json.decode<Samples>(std.sys.Fs.read_text("fixtures/plutus/vectors.json")?)?
+        let .Some(costs) = examples.cost_models.get_view("PlutusV3-mainnet-first297") else { fail Error.Internal("missing prices") }
+        let models = integrity.CostModels { v1: .None, v2: .None, v3: .Some(costs.view_of()) }
+        // 64 spends that share one datum of 16,000 integers, and 64 outputs of that size to read.
+        let datum = cbor.Encoder.new()
+        datum.begin_array()
+        for _ in 0..16_000u64 { datum.u64(1) }
+        datum.end_indef()
+        let sample = wide(64, 64, 16_000, datum.view_of())?
+        let body = transaction.parse_body(blocks.CONWAY, sample.body.view_of())?
+        let w = witnesses.parse(blocks.CONWAY, sample.witnesses.view_of())?
+        let spent = parsed_outputs(sample.spent)?
+        let read = parsed_outputs(sample.read)?
+        let created = Vec.with_capacity<outputs.Output>(body.outputs.len())
+        for span in body.outputs { created.push(outputs.parse(body.kind, span.of(sample.body.view_of()))?) }
+        let owners: Vec<Option<authorise.Resolved>> = []
+        for i in 0..spent.len() {
+            owners.push(.Some(authorise.Resolved { kind: blocks.CONWAY, address: spent[i].address, datum: spent[i].datum }))
+        }
+        let needed = authorise.script_needs(body, sample.body.view_of(), owners)?
+        let interval = nativescript.Interval { invalid_before: .None, invalid_hereafter: .None }
+        let plan = purposes.plan(w, spent, read, needed, [], interval, blocks.CONWAY)?
+        let id: [u8; 32] = [0; 32]
+        headers.blake2b(sample.body.view_of(), mut id)?
+        let s = prime_origin()?
+        let arguments = scriptctx.arguments(body, sample.body.view_of(), id, w, spent, read, created, plan.runs, 10, s.time)?
+        let (batch, batched) = script_batch(plan.runs.view_of(), arguments, blocks.CONWAY, .Plutus171, 10, models)
+        assert batch.len() == 64 && batched.len() == 64
+        let info = scriptctx.tx_info(body, sample.body.view_of(), id, w, spent, read, created, 3, 10, s.time)?
+        assert info.len() > 2_000_000 && batch.size() < info.len() + 64 * 1024
+    }
+}
+
+// 60 spends and 100 outputs to read of 15,900 integers each, in 6.8 kB of transaction with 24M
+// steps: each of its contexts has 1.6 MB.
+test "a pending transaction with many inputs to show its scripts runs them on a worker" {
+    provide { std.sys.Host, headers.Native, plutus.Native } {
+        let examples = std.json.decode<Samples>(std.sys.Fs.read_text("fixtures/plutus/vectors.json")?)?
+        let .Some(costs) = examples.cost_models.get_view("PlutusV3-mainnet-first297") else { fail Error.Internal("missing prices") }
+        let models = integrity.CostModels { v1: .None, v2: .None, v3: .Some(costs.view_of()) }
+        let sample = wide(60, 100, 15_900, b"")?
+        assert sample.body.len() + sample.witnesses.len() < 7_000
+        let body = transaction.parse_body(blocks.CONWAY, sample.body.view_of())?
+        let w = witnesses.parse(blocks.CONWAY, sample.witnesses.view_of())?
+        let spent = parsed_outputs(sample.spent)?
+        let read = parsed_outputs(sample.read)?
+        let created = Vec.with_capacity<outputs.Output>(body.outputs.len())
+        for span in body.outputs { created.push(outputs.parse(body.kind, span.of(sample.body.view_of()))?) }
+        let owners: Vec<Option<authorise.Resolved>> = []
+        for i in 0..spent.len() {
+            owners.push(.Some(authorise.Resolved { kind: blocks.CONWAY, address: spent[i].address, datum: spent[i].datum }))
+        }
+        let needed = authorise.script_needs(body, sample.body.view_of(), owners)?
+        let interval = nativescript.Interval { invalid_before: .None, invalid_hereafter: .None }
+        let plan = purposes.plan(w, spent, read, needed, [], interval, blocks.CONWAY)?
+        let id: [u8; 32] = [0; 32]
+        headers.blake2b(sample.body.view_of(), mut id)?
+        let s = prime_origin()?
+        let tx = txseq.Tx { body: sample.body.view_of(), witnesses: sample.witnesses.view_of(), auxiliary: .None, phase2_valid: true }
+        let first = Deferral { allowed: true }
+        assert execute(s, tx, body, id, w, spent, read, created, plan, 10, models, .Check, mut first)? == .None
+        let .Some(job) = first.job else { fail Error.Internal("no job") }
+        let state = job.poll(true)
+        job.end()
+        assert state is .Done(outcomes) && outcomes.len() == 60 && outcomes.all({ o => o.status == .Valid })
+        // The next judgment takes the verdicts of the job.
+        let again = Deferral { allowed: true }
+        assert execute(s, tx, body, id, w, spent, read, created, plan, 10, models, .Check, mut again)? == .Some(true)
+        assert again.job.is_none()
     }
 }
 
@@ -71,6 +251,8 @@ test "a historical Alonzo script beyond the forecast runs with its own budget an
             owners.push(.Some(authorise.Resolved { kind: resolved[i].kind, address: out.address, datum: out.datum }))
             spent.push(out)
         }
+        let created = Vec.with_capacity<outputs.Output>(body.outputs.len())
+        for span in body.outputs { created.push(outputs.parse(body.kind, span.of(tx.body))?) }
         let w = witnesses.parse(r.era, tx.witnesses)?
         let verified = witnesses.verify(w, tx.body)?
         let needed = authorise.script_needs(body, tx.body, owners)?
@@ -85,12 +267,12 @@ test "a historical Alonzo script beyond the forecast runs with its own budget an
         let here = Deferral {}
         for policy in [Policy.Check, .Peer] {
             let refused = try {
-                let _ = execute(s, tx, body, verified.id, w, spent, [], plan, c.protocol_major, c.models, policy, mut here)?
+                let _ = execute(s, tx, body, verified.id, w, spent, [], created, plan, c.protocol_major, c.models, policy, mut here)?
                 false
             } catch { Predicate.Context { .. } => true, _ => ? }
             assert refused
         }
-        assert execute(s, tx, body, verified.id, w, spent, [], plan, c.protocol_major, c.models, .Block, mut here)? == .Some(true)
+        assert execute(s, tx, body, verified.id, w, spent, [], created, plan, c.protocol_major, c.models, .Block, mut here)? == .Some(true)
         // With the scripts on workers, the ledger takes what the block states, and the settling finds
         // a wrong statement.
         for stated in [true, false] {
@@ -98,7 +280,7 @@ test "a historical Alonzo script beyond the forecast runs with its own budget an
             claim.phase2_valid = stated
             s.run_scripts_ahead()
             let run = Deferral { ahead: s.ahead.take() }
-            assert execute(s, claim, body, verified.id, w, spent, [], plan, c.protocol_major, c.models, .Block, mut run)? == .Some(stated)
+            assert execute(s, claim, body, verified.id, w, spent, [], created, plan, c.protocol_major, c.models, .Block, mut run)? == .Some(stated)
             s.ahead = run.ahead.take()
             assert s.settle_scripts().is_none() == stated && s.ahead.is_none()
         }
@@ -107,7 +289,7 @@ test "a historical Alonzo script beyond the forecast runs with its own budget an
         // If validation skipped the script, or took a verdict on another budget, this would also succeed.
         plan.runs[0].redeemer.steps = 1
         let over = try {
-            let _ = execute(s, tx, body, verified.id, w, spent, [], plan, c.protocol_major, c.models, .Block, mut here)?
+            let _ = execute(s, tx, body, verified.id, w, spent, [], created, plan, c.protocol_major, c.models, .Block, mut here)?
             false
         } catch {
             Error.Refused { rule, detail } => rule == "phase 2" && detail.contains("BudgetExhausted"),
@@ -116,7 +298,7 @@ test "a historical Alonzo script beyond the forecast runs with its own budget an
         assert over
         s.run_scripts_ahead()
         let run = Deferral { ahead: s.ahead.take() }
-        assert execute(s, tx, body, verified.id, w, spent, [], plan, c.protocol_major, c.models, .Block, mut run)? == .Some(true)
+        assert execute(s, tx, body, verified.id, w, spent, [], created, plan, c.protocol_major, c.models, .Block, mut run)? == .Some(true)
         s.ahead = run.ahead.take()
         assert s.settle_scripts() is .Some(difference) && difference.contains("a script fails")
     }

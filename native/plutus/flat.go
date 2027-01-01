@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"math/bits"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/blinklabs-io/plutigo/builtin"
 	"github.com/blinklabs-io/plutigo/data"
@@ -57,10 +58,13 @@ type decoder struct {
 	data  []byte
 	at    int // the next bit
 	build bool
+	// The bytes that the term holds so far; past limit, if not 0, the decoder gives up.
+	held, limit int
 
-	sums          bool // the program version has constr and case
-	scope, hidden int  // the lambdas and the constr or case terms around the current term
-	open          bool // a variable outside constr and case is free (Check.Scope)
+	sums          bool   // the program version has constr and case
+	scope, hidden int    // the lambdas and the constr or case terms around the current term
+	open          bool   // a variable outside constr and case is free (Check.Scope)
+	free          uint64 // the index of the first such variable
 
 	frames  []frame
 	tags    []byte // the type of the current constant
@@ -102,10 +106,12 @@ type arena[T any] struct {
 	size int
 }
 
-func (a *arena[T]) new() *T {
+// new hands out a node, and adds to held what a new chunk takes.
+func (a *arena[T]) new(held *int) *T {
 	if len(a.free) == 0 {
 		a.size = min(max(2*a.size, 16), 1024)
 		a.free = make([]T, a.size)
+		*held += a.size * int(unsafe.Sizeof(a.free[0]))
 	}
 	node := &a.free[0]
 	a.free = a.free[1:]
@@ -260,7 +266,7 @@ type frame struct {
 func (d *decoder) term() (syn.Term[syn.DeBruijn], bool) {
 	for {
 		tag, ok := d.take(4)
-		if !ok {
+		if !ok || d.full() {
 			return nil, false
 		}
 		var t syn.Term[syn.DeBruijn]
@@ -271,7 +277,9 @@ func (d *decoder) term() (syn.Term[syn.DeBruijn], bool) {
 				return nil, false
 			}
 			if d.build {
-				d.open = d.open || d.hidden == 0 && (index == 0 || index > uint64(d.scope))
+				if !d.open && d.hidden == 0 && (index == 0 || index > uint64(d.scope)) {
+					d.open, d.free = true, index
+				}
 				t = d.variable(index)
 			}
 		case tagDelay, tagForce, tagLambda:
@@ -291,7 +299,7 @@ func (d *decoder) term() (syn.Term[syn.DeBruijn], bool) {
 				return nil, false
 			}
 			if d.build {
-				node := d.constants.new()
+				node := d.constants.new(&d.held)
 				node.Con = value
 				t = node
 			}
@@ -325,7 +333,7 @@ func (d *decoder) term() (syn.Term[syn.DeBruijn], bool) {
 				continue
 			}
 			if d.build {
-				t = &syn.Constr[syn.DeBruijn]{Tag: index, Fields: []syn.Term[syn.DeBruijn]{}}
+				t = d.constr(index, []syn.Term[syn.DeBruijn]{})
 			}
 		case tagCase:
 			if !d.sums {
@@ -346,15 +354,15 @@ func (d *decoder) term() (syn.Term[syn.DeBruijn], bool) {
 			f := &d.frames[len(d.frames)-1]
 			switch f.tag {
 			case tagDelay:
-				node := d.delays.new()
+				node := d.delays.new(&d.held)
 				node.Term = t
 				t = node
 			case tagForce:
-				node := d.forces.new()
+				node := d.forces.new(&d.held)
 				node.Term = t
 				t = node
 			case tagLambda:
-				node := d.lambdas.new()
+				node := d.lambdas.new(&d.held)
 				node.Body = t
 				t = node
 				d.scope--
@@ -364,7 +372,7 @@ func (d *decoder) term() (syn.Term[syn.DeBruijn], bool) {
 					break attach
 				}
 				if d.build {
-					node := d.applies.new()
+					node := d.applies.new(&d.held)
 					node.Function, node.Argument = f.term, t
 					t = node
 				}
@@ -391,8 +399,9 @@ func (d *decoder) term() (syn.Term[syn.DeBruijn], bool) {
 				switch {
 				case !d.build:
 				case f.tag == tagConstr:
-					t = &syn.Constr[syn.DeBruijn]{Tag: f.index, Fields: f.list}
+					t = d.constr(f.index, f.list)
 				default:
+					d.held += int(unsafe.Sizeof(syn.Case[syn.DeBruijn]{})) + cap(f.list)*int(unsafe.Sizeof(f.term))
 					t = &syn.Case[syn.DeBruijn]{Constr: f.term, Branches: f.list}
 				}
 			}
@@ -401,11 +410,20 @@ func (d *decoder) term() (syn.Term[syn.DeBruijn], bool) {
 	}
 }
 
+// full reports whether the term holds more than the limit.
+func (d *decoder) full() bool { return d.limit != 0 && d.held > d.limit }
+
+func (d *decoder) constr(index uint64, fields []syn.Term[syn.DeBruijn]) syn.Term[syn.DeBruijn] {
+	var field syn.Term[syn.DeBruijn]
+	d.held += int(unsafe.Sizeof(syn.Constr[syn.DeBruijn]{})) + cap(fields)*int(unsafe.Sizeof(field))
+	return &syn.Constr[syn.DeBruijn]{Tag: index, Fields: fields}
+}
+
 func (d *decoder) variable(index uint64) syn.Term[syn.DeBruijn] {
 	if index < uint64(len(sharedVariables)) {
 		return &sharedVariables[index]
 	}
-	node := d.variables.new()
+	node := d.variables.new(&d.held)
 	// An index above MaxInt is free in every scope, as MaxInt is.
 	node.Name = syn.DeBruijn(min(index, math.MaxInt))
 	return node
@@ -515,6 +533,9 @@ func (d *decoder) typeOf(tag byte) (typeNode, bool) {
 		return node, true
 	}
 	node.typ = d.syntaxType(node)
+	if node.tag == typeList || node.tag == typeArray || node.tag == typePair {
+		d.held += 32
+	}
 	switch {
 	case node.tag == typeUnit:
 		node.shared = &syn.Unit{}
@@ -570,6 +591,9 @@ func (d *decoder) value(root int32) (syn.IConstant, bool) {
 	d.values = d.values[:0]
 	node := root
 	for {
+		if d.full() {
+			return nil, false
+		}
 		t := &d.types[node]
 		var value syn.IConstant
 		switch {
@@ -724,12 +748,15 @@ func (d *decoder) recall(node, inner int32) (syn.IConstant, bool) {
 }
 
 func (d *decoder) sequence(t *typeNode, items []syn.IConstant) syn.IConstant {
+	var item syn.IConstant
 	switch {
 	case !d.build:
 		return nil
 	case t.tag == typeList:
+		d.held += 64 + cap(items)*int(unsafe.Sizeof(item))
 		return syn.WrapProtoList(d.types[t.a].typ, items)
 	default:
+		d.held += 64 + cap(items)*int(unsafe.Sizeof(item))
 		return &syn.ProtoArray{ATyp: d.types[t.a].typ, Array: items}
 	}
 }
@@ -738,7 +765,7 @@ func (d *decoder) pair(t *typeNode, first, second syn.IConstant) syn.IConstant {
 	if !d.build {
 		return nil
 	}
-	pair := d.pairs.new()
+	pair := d.pairs.new(&d.held)
 	*pair = syn.ProtoPair{FstType: d.types[t.a].typ, SndType: d.types[t.b].typ, First: first, Second: second}
 	return pair
 }
@@ -756,6 +783,7 @@ func (d *decoder) atom(tag uint8) (syn.IConstant, bool) {
 		if !ok || !d.build {
 			return nil, ok
 		}
+		d.held += 32 + len(content)
 		return &syn.ByteString{Inner: append([]byte{}, content...)}, true
 	case typeString:
 		content, ok := d.byteString()
@@ -765,12 +793,14 @@ func (d *decoder) atom(tag uint8) (syn.IConstant, bool) {
 		if !d.build {
 			return nil, true
 		}
+		d.held += 16 + len(content)
 		return &syn.String{Inner: string(content)}, true
 	case typeBool:
 		set, ok := d.bit()
 		if !ok || !d.build {
 			return nil, ok
 		}
+		d.held += 8
 		return &syn.Bool{Inner: set}, true
 	case typeData:
 		content, ok := d.byteString()
@@ -782,6 +812,7 @@ func (d *decoder) atom(tag uint8) (syn.IConstant, bool) {
 		if err != nil || !d.build {
 			return nil, err == nil
 		}
+		d.held += 16 + dataSize(item)
 		return &syn.Data{Inner: item}, true
 	case typeValue:
 		return d.ledgerValue()
@@ -793,11 +824,41 @@ func (d *decoder) atom(tag uint8) (syn.IConstant, bool) {
 
 // integer builds the constant of the zigzag groups of an integer.
 func (d *decoder) integer(groups []byte) *syn.Integer {
-	n := d.integers.new()
+	n := d.integers.new(&d.held)
 	n.value.SetBits(n.words[:0])
 	zigzag(&n.value, groups)
 	n.SetInner(&n.value)
+	if len(groups) > 18 { // the words beyond the two of the node
+		d.held += len(groups)
+	}
 	return &n.Integer
+}
+
+// dataSize is about what the tree of a Data constant holds.
+func dataSize(item data.PlutusData) int {
+	size := 0
+	for open := []data.PlutusData{item}; len(open) > 0; {
+		item, open = open[len(open)-1], open[:len(open)-1]
+		switch item := item.(type) {
+		case *data.Constr:
+			fields := item.Fields()
+			size, open = size+96+16*len(fields), append(open, fields...)
+		case *data.List:
+			items := item.Items()
+			size, open = size+64+16*len(items), append(open, items...)
+		case *data.Map:
+			pairs := item.Pairs()
+			size += 64 + 32*len(pairs)
+			for _, pair := range pairs {
+				open = append(open, pair[0], pair[1])
+			}
+		case *data.Integer:
+			size += 48 + item.Inner.BitLen()/8
+		case *data.ByteString:
+			size += 40 + len(item.Inner)
+		}
+	}
+	return size
 }
 
 // zigzag sets z to the integer of the 7-bit groups, the least significant first.
@@ -861,6 +922,7 @@ func (d *decoder) ledgerValue() (syn.IConstant, bool) {
 				return nil, false
 			}
 			if d.build {
+				d.held += 192 + len(token)
 				tokens = append(tokens, &syn.ProtoPair{
 					FstType: &syn.TByteString{}, SndType: &syn.TInteger{},
 					First: &syn.ByteString{Inner: bytes.Clone(token)}, Second: d.integer(quantity),
@@ -868,6 +930,7 @@ func (d *decoder) ledgerValue() (syn.IConstant, bool) {
 			}
 		}
 		if d.build {
+			d.held += 384 + len(currency)
 			token := &syn.TPair{First: &syn.TByteString{}, Second: &syn.TInteger{}}
 			entries = append(entries, &syn.ProtoPair{
 				FstType: &syn.TByteString{}, SndType: &syn.TList{Typ: token},

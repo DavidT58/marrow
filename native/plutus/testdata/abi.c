@@ -131,6 +131,34 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* A job of the estimate queue reports its failed script. Its batch holds the parts of
+     * (program 1.1.0 (error)) and of the costs, and a run of release 171, V3, protocol 11, a
+     * budget, parts 0 and 1 and no arguments. */
+    static const uint8_t error_part[] = {0x44, 0x01, 0x01, 0x00, 0x61};
+    static const uint8_t run[] = {0x88, 0x18, 0xab, 0x03, 0x0b, 0x1a, 0x00, 0x0f, 0x42, 0x40,
+                                  0x1a, 0x00, 0x0f, 0x42, 0x40, 0x00, 0x01, 0x80};
+    uint8_t batch[sizeof error_part + 3 + sizeof costs + sizeof run];
+    size_t at = 0;
+    memcpy(batch + at, error_part, sizeof error_part);
+    at += sizeof error_part;
+    batch[at++] = 0x59;
+    batch[at++] = sizeof costs >> 8;
+    batch[at++] = sizeof costs & 0xff;
+    memcpy(batch + at, costs, sizeof costs);
+    at += sizeof costs;
+    memcpy(batch + at, run, sizeof run);
+    at += sizeof run;
+    uint64_t job = marrow_plutus_job_start(batch, at, 16, MARROW_PLUTUS_QUEUE_ESTIMATE, 0);
+    uint8_t report[1024];
+    size_t len = 0;
+    if (job == 0 || marrow_plutus_job_poll(job, 1) != MARROW_PLUTUS_JOB_DONE ||
+        (len = marrow_plutus_job_report(job, 0, NULL, 0)) == 0 || len > sizeof report ||
+        marrow_plutus_job_report(job, 0, report, sizeof report) != len || report[0] != 0x82) {
+        fprintf(stderr, "job report: job %llu, %zu bytes\n", (unsigned long long)job, len);
+        failures++;
+    }
+    marrow_plutus_job_end(job);
+
     /* Calls from threads that Go did not create, at the same time. */
     pthread_t threads[4];
     int failed[4] = {0};

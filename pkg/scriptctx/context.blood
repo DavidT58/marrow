@@ -42,7 +42,6 @@ priv struct Shared {
     votes: Vec<governance.VoterBallots>
     proposals: Vec<governance.Entry>
     signers: Vec<[u8; 28]>
-    created: Vec<outputs.Output>
     // The witness data in hash order, without repeats.
     datums: Vec<Datum>
     // The validity bounds, in Unix milliseconds.
@@ -57,19 +56,69 @@ priv struct Datum {
     at: u64
 }
 
-priv struct Info {
-    language: u8
-    bytes: Vec<u8>
+/// One node of the arguments of a script. The nodes of a script are in prefix order: each of its
+/// arguments, and after a constructor the fields of that constructor.
+pub enum Node {
+    /// One `Data` item in CBOR.
+    Item(Vec<u8>)
+    /// The item at this place of [[Arguments.shared]].
+    Shared(u64)
+    /// The constructor `tag`, whose fields are the next `fields` nodes.
+    Constr { tag: u64, fields: u64 }
+}
+
+/// The arguments of one script.
+pub struct RunArguments {
+    /// How many arguments the script takes.
+    pub count: u64
+    pub nodes: Vec<Node>
+}
+
+/// The arguments of the scripts of a transaction. What several of them hold is stored once: the
+/// TxInfo of each language and each datum of a spend.
+pub struct Arguments {
+    pub shared: Vec<Vec<u8>>
+    /// One for each run, in their order.
+    pub runs: Vec<RunArguments>
+}
+
+/// The arguments of run `i`, one `Data` item each, as `plutus.evaluate_bytes` takes them. Each
+/// holds a copy of what the run shares with others.
+pub fn Arguments.list(a: Arguments, i: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(a.runs[i].count)
+    let at: u64 = 0
+    while at < a.runs[i].nodes.len() {
+        let e = cbor.Encoder.new()
+        at = a.encode(mut e, i, at)
+        out.push(e.finish())
+    }
+    out
+}
+
+// Writes the node at `at` of run `i` with its fields, and gives the place of the next node.
+priv fn Arguments.encode(a: Arguments, mut e: cbor.Encoder, i: u64, at: u64) -> u64 {
+    match a.runs[i].nodes[at] {
+        .Item(item) => e.raw(item.view_of()),
+        .Shared(place) => e.raw(a.shared[place].view_of()),
+        .Constr { tag, fields } => {
+            scriptdata.constr(mut e, tag, fields)
+            let next = at + 1
+            for _ in 0..fields { next = a.encode(mut e, i, next) }
+            scriptdata.end(mut e, fields)
+            return next
+        },
+    }
+    at + 1
 }
 
 /// The arguments of each script of `runs`, in the same order: datum (of a spend that has one),
-/// redeemer and context for Plutus V1 and V2, the context alone for V3. Each is one `Data` item in
-/// CBOR, as `plutus.evaluate_bytes` takes them. The TxInfo of each language is built once.
+/// redeemer and context for Plutus V1 and V2, the context alone for V3.
 ///
 /// - `body` is `transaction.parse_body` of `data`, the exact body bytes, and `id` their hash.
 /// - `w` is the witness set and `runs` the scripts that `purposes.plan` gives for it.
 /// - `spent` are the outputs of `body.inputs` and `referenced` those of `body.reference_inputs`,
 ///   in order, as the UTxO holds them.
+/// - `created` starts with the parsed outputs of `body.outputs`.
 /// - `protocol_major` is that of the parameters in force; it need not be a major that usually
 ///   brings the era of `body`.
 /// - `timeline` is the era history of the chain at the slot of the validation.
@@ -80,48 +129,125 @@ pub fn arguments(
     w: witnesses.Witnesses,
     spent: [outputs.Output],
     referenced: [outputs.Output],
+    created: [outputs.Output],
     runs: [purposes.Run],
     protocol_major: u32,
     timeline: eras.Timeline,
-) -> Vec<Vec<Vec<u8>>>
+) -> Arguments
     needs { headers.Native }
     fails { Refusal, scriptdata.Error, scriptgov.Refusal, cbor.Error, headers.NativeFault }
     requires spent.len() == body.inputs.len() && referenced.len() == body.reference_inputs.len()
+        && created.len() >= body.outputs.len()
 {
-    let results: Vec<Vec<Vec<u8>>> = Vec.with_capacity(runs.len())
+    let found = Arguments { shared: [], runs: Vec.with_capacity(runs.len()) }
     // The ledger builds no context, and so meets no refusal, without a script.
-    if runs.is_empty() { return results }
+    if runs.is_empty() { return found }
     check_era(body.kind, protocol_major)?
     let shared = read_shared(body, data, w, timeline)?
-    let infos: Vec<Info> = []
-    for run in runs {
+    // The places in `found.shared` of the TxInfo of each language and of each datum, by number.
+    let infos: [Option<u64>; 3] = [.None; 3]
+    let numbers = datum_numbers(runs)
+    let datums = Vec.with_capacity<Option<u64>>(runs.len())
+    for _ in 0..runs.len() { datums.push(.None) }
+    for i in 0..runs.len() {
+        let run = runs[i]
         let lang = language_of(body.kind, protocol_major, run.language)?
-        let at = info_of(infos, run.language) ?? infos.len()
-        if at == infos.len() {
+        let slot = (run.language - 1).to_u64()
+        let info = if infos[slot] is .Some(place) { place } else {
             let e = cbor.Encoder.new()
-            put_tx_info(mut e, lang, body, id, w, spent, referenced, shared, protocol_major)?
-            infos.push(Info { language: run.language, bytes: e.finish() })
+            put_tx_info(mut e, lang, body, id, w, spent, referenced, created, shared, protocol_major)?
+            found.shared.push(e.finish())
+            infos[slot] = .Some(found.shared.len() - 1)
+            found.shared.len() - 1
         }
-        let args: Vec<Vec<u8>> = []
-        let context = cbor.Encoder.with_capacity(infos[at].bytes.len() + 256)
+        let nodes: Vec<Node> = Vec.with_capacity(6)
+        let count: u64 = 1
         if lang is .V3 {
-            scriptdata.constr(mut context, 0, 3)
-            context.raw(infos[at].bytes.view_of())
-            scriptdata.data(mut context, run.redeemer.data)?
-            put_script_info(mut context, body, shared, protocol_major, run)?
-            scriptdata.end(mut context, 3)
+            nodes.push(.Constr { tag: 0, fields: 3 })
+            nodes.push(.Shared(info))
+            nodes.push(.Item(data_bytes(run.redeemer.data)?))
+            if run.purpose != purposes.SPEND {
+                nodes.push(.Item(purpose_data(lang, body, shared, protocol_major, run)?))
+            } else {
+                // `SpendingScript`: the output that the run spends and its datum.
+                let at = run.index.to_u64()
+                if at >= body.inputs.len() { fail Refusal.Pointer { purpose: run.purpose, index: run.index } }
+                nodes.push(.Constr { tag: 1, fields: 2 })
+                let input = cbor.Encoder.new()
+                scriptdata.out_ref(mut input, .V3, body.inputs[at])
+                nodes.push(.Item(input.finish()))
+                if run.datum is .Some(datum) {
+                    // `Just datum`
+                    nodes.push(.Constr { tag: 0, fields: 1 })
+                    nodes.push(.Shared(datum_place(mut found.shared, mut datums, numbers[i], datum)?))
+                } else {
+                    nodes.push(.Constr { tag: 1, fields: 0 })
+                }
+            }
         } else {
-            if run.datum is .Some(datum) { args.push(data_bytes(datum)?) }
-            args.push(data_bytes(run.redeemer.data)?)
-            scriptdata.constr(mut context, 0, 2)
-            context.raw(infos[at].bytes.view_of())
-            put_purpose(mut context, lang, body, shared, protocol_major, run.purpose, run.index)?
-            scriptdata.end(mut context, 2)
+            count = 2
+            if run.datum is .Some(datum) {
+                count = 3
+                nodes.push(.Shared(datum_place(mut found.shared, mut datums, numbers[i], datum)?))
+            }
+            nodes.push(.Item(data_bytes(run.redeemer.data)?))
+            nodes.push(.Constr { tag: 0, fields: 2 })
+            nodes.push(.Shared(info))
+            nodes.push(.Item(purpose_data(lang, body, shared, protocol_major, run)?))
         }
-        args.push(context.finish())
-        results.push(args)
+        found.runs.push(RunArguments { count, nodes })
     }
-    results
+    found
+}
+
+// The `ScriptPurpose` of `run`, which in V3 is also the `ScriptInfo` of a purpose other than a
+// spend.
+priv fn purpose_data(
+    lang: scriptdata.Language,
+    body: transaction.Body,
+    shared: Shared,
+    protocol_major: u32,
+    run: purposes.Run,
+) -> Vec<u8>
+    fails { Refusal, scriptgov.Refusal, cbor.Error }
+{
+    let e = cbor.Encoder.new()
+    put_purpose(mut e, lang, body, shared, protocol_major, run.purpose, run.index)?
+    e.finish()
+}
+
+// A number for the datum of each run, the same for runs with equal datum bytes.
+priv fn datum_numbers(runs: [purposes.Run]) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..runs.len()]
+    order.sort_by { a, b => datum_order(runs[a], runs[b]) }
+    let numbers = Vec.filled<u64>(runs.len(), 0)
+    let number: u64 = 0
+    for k in 1..order.len() {
+        if datum_order(runs[order[k - 1]], runs[order[k]]) != .Equal { number += 1 }
+        numbers[order[k]] = number
+    }
+    numbers
+}
+
+// By length first, so that only datums of one length are read. A run without a datum compares as
+// one of no bytes, which no datum has.
+priv fn datum_order(a: purposes.Run, b: purposes.Run) -> Ordering {
+    let left: [u8] = a.datum ?? b""
+    let right: [u8] = b.datum ?? b""
+    match left.len().cmp(right.len()) {
+        .Equal => std.bytes.cmp(left, right),
+        other => other,
+    }
+}
+
+// The place in `held` of the datum with this number, written once for the runs that share it.
+priv fn datum_place(mut held: Vec<Vec<u8>>, mut places: Vec<Option<u64>>, number: u64, datum: [u8]) -> u64
+    fails { cbor.Error }
+{
+    if places[number] is .Some(place) { return place }
+    held.push(data_bytes(datum)?)
+    places[number] = .Some(held.len() - 1)
+    held.len() - 1
 }
 
 /// The `TxInfo` of a transaction for `language` (1 to 3 for Plutus V1 to V3) as `Data` in CBOR.
@@ -133,6 +259,7 @@ pub fn tx_info(
     w: witnesses.Witnesses,
     spent: [outputs.Output],
     referenced: [outputs.Output],
+    created: [outputs.Output],
     language: u8,
     protocol_major: u32,
     timeline: eras.Timeline,
@@ -140,12 +267,13 @@ pub fn tx_info(
     needs { headers.Native }
     fails { Refusal, scriptdata.Error, scriptgov.Refusal, cbor.Error, headers.NativeFault }
     requires spent.len() == body.inputs.len() && referenced.len() == body.reference_inputs.len()
+        && created.len() >= body.outputs.len()
 {
     check_era(body.kind, protocol_major)?
     let lang = language_of(body.kind, protocol_major, language)?
     let shared = read_shared(body, data, w, timeline)?
     let e = cbor.Encoder.new()
-    put_tx_info(mut e, lang, body, id, w, spent, referenced, shared, protocol_major)?
+    put_tx_info(mut e, lang, body, id, w, spent, referenced, created, shared, protocol_major)?
     e.finish()
 }
 
@@ -163,13 +291,6 @@ priv fn language_of(kind: u8, protocol_major: u32, language: u8) -> scriptdata.L
         3 if kind >= CONWAY && protocol_major >= 9 => .V3,
         _ => fail Refusal.Language { language },
     }
-}
-
-priv fn info_of(infos: Vec<Info>, language: u8) -> Option<u64> {
-    for i in 0..infos.len() {
-        if infos[i].language == language { return .Some(i) }
-    }
-    .None
 }
 
 priv fn data_bytes(item: [u8]) -> Vec<u8> fails { cbor.Error } {
@@ -212,8 +333,6 @@ priv fn read_shared(
     if body.proposal_procedures is .Some(span) { proposed = governance.parse_proposals(span.of(data))? }
     let signers: Vec<[u8; 28]> = []
     if body.required_signers is .Some(span) { signers = witnesses.required_signers(kind, span.of(data))? }
-    let created = Vec.with_capacity<outputs.Output>(body.outputs.len())
-    for span in body.outputs { created.push(outputs.parse(kind, span.of(data))?) }
     let datums = Vec.with_capacity<Datum>(w.data.len())
     for i in 0..w.data.len() { datums.push(Datum { hash: integrity.data_hash(w.data[i])?, at: i }) }
     datums.sort_by { a, b => std.bytes.cmp(a.hash, b.hash) }
@@ -231,7 +350,6 @@ priv fn read_shared(
         votes: ballots,
         proposals: proposed,
         signers,
-        created,
         datums,
         from,
         to,

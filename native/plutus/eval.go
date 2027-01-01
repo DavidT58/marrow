@@ -53,26 +53,44 @@ type verdict struct {
 	used   cek.ExBudget
 }
 
-func evaluate(req request) (res verdict) {
+// source gives a request its arguments and program, once its rules and cost model pass.
+type source struct {
+	arguments func() ([]data.PlutusData, bool) // false: bytes that are not Data
+	program   func(rules) program
+	explain   bool // a failure gets a report
+}
+
+func evaluate(req request) verdict {
+	res, _ := judge(req, source{
+		arguments: func() ([]data.PlutusData, bool) { return decodeList(req.arguments) },
+		program: func(r rules) program {
+			return preparedProgram(r, req.release, req.language, req.protocolMajor, req.program, 0)
+		},
+	})
+	return res
+}
+
+// judge evaluates req with the arguments and program of from.
+func judge(req request, from source) (res verdict, why *report) {
 	// A panic in the decoder or the cost model must not take down the host
 	// process. The machine reports its own panics as InternalError.
 	defer func() {
 		if r := recover(); r != nil {
 			logFault("evaluation", r, req.program)
-			res = verdict{status: statusEngineFault}
+			res, why = verdict{status: statusEngineFault}, nil
 		}
 	}()
 
 	r, ok := newRules(req.release, req.language, uint64(req.protocolMajor))
 	if !ok || req.protocolMajor == 0 || req.budget.Cpu < 0 || req.budget.Mem < 0 ||
 		req.timeoutMs < 0 {
-		return verdict{status: statusMalformedInput}
+		return verdict{status: statusMalformedInput}, nil
 	}
 	if req.protocolMajor > maxProtocolMajor {
-		return verdict{status: statusEngineFault}
+		return verdict{status: statusEngineFault}, nil
 	}
 	if req.timeoutMs == 0 {
-		return verdict{status: statusInterrupted}
+		return verdict{status: statusInterrupted}, nil
 	}
 	limit := time.Duration(min(req.timeoutMs, int64(math.MaxInt64/time.Millisecond))) * time.Millisecond
 	parent := req.ctx
@@ -84,15 +102,21 @@ func evaluate(req request) (res verdict) {
 
 	model, ok := modelFor(req.language, req.protocolMajor, req.costs)
 	if !ok {
-		return verdict{status: statusBadCostModel}
+		return verdict{status: statusBadCostModel}, nil
 	}
-	arguments, ok := decodeList(req.arguments)
+	arguments, ok := from.arguments()
 	if !ok {
-		return verdict{status: statusMalformedInput}
+		return verdict{status: statusMalformedInput}, nil
 	}
-	program := preparedProgram(r, req.release, req.language, req.protocolMajor, req.program)
-	if program == nil {
-		return verdict{status: statusScriptFailure}
+	script := from.program(r)
+	if script.tooLarge {
+		return verdict{status: statusInterrupted}, nil
+	}
+	if script.prepared == nil {
+		if from.explain {
+			why = &report{Error: script.failure}
+		}
+		return verdict{status: statusScriptFailure}, why
 	}
 
 	ledger := ledgerLanguages[req.language-1]
@@ -102,18 +126,29 @@ func evaluate(req request) (res verdict) {
 	if machine == nil {
 		machine = cek.NewMachine[syn.DeBruijn](ledger, cek.DefaultSlippage, model.context)
 	}
+	var step *failedStep
+	if from.explain {
+		machine.OnFailure = func(err error, value, argument cek.Value[syn.DeBruijn], forced bool, branches int) {
+			step = describe(err, value, argument, forced, branches, req.protocolMajor)
+		}
+	}
 	machine.ExBudget = req.budget
-	resultIsUnit, err := cek.RunPreparedScriptContext(ctx, machine, program, arguments...)
+	resultIsUnit, err := cek.RunPreparedScriptContext(ctx, machine, script.prepared, arguments...)
+	machine.OnFailure = nil
 	status := classify(err, ledger, resultIsUnit)
 	if status == statusInterrupted || status == statusEngineFault {
 		if parent.Err() == nil { // not the caller's own cancellation
 			logFault("evaluation", err, req.program)
 		}
-		return verdict{status: status}
+		return verdict{status: status}, nil
+	}
+	if from.explain && status != statusOK {
+		explained := explain(status, err, step, machine.Logs, machine.ExBudget)
+		why = &explained
 	}
 	used := req.budget.Sub(&machine.ExBudget)
 	model.machines.Put(machine)
-	return verdict{status: status, used: used}
+	return verdict{status: status, used: used}, why
 }
 
 // The bounds of the fault log: enough to reproduce a script that a transaction can hold, and

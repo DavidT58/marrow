@@ -5,7 +5,8 @@
 
 Each line holds the conditions and the estimate that Marrow's committed state gives the record's
 transaction. The conditions must equal the stock parameters of the record, and the estimate what
-stock Ogmios answered: the same budgets, or the same failed redeemers for the same reasons.
+stock Ogmios answered: the same budgets, or the same failed redeemers for the same reasons, with
+the same `validationError` and `traces` for a script that failed.
 Ogmios 6 does not evaluate Alonzo transactions. Only with --alonzo-cli, the record of an Alonzo
 transaction without an Ogmios answer is compared with the budgets of its stock CLI answer
 (fixtures/estimate/record_alonzo.py). A record with an Ogmios answer is always compared with it.
@@ -22,8 +23,10 @@ import minicbor  # noqa: E402
 ALONZO = 5  # the block kind of `era`
 PURPOSES = ("spend", "mint", "publish", "withdraw", "vote", "propose")
 
-# The codes of the per-script errors of Ogmios's `ScriptExecutionFailure` (3010).
-KINDS = {3004: "Context", 3011: "MissingScript", 3012: "ScriptFailure", 3110: "UnknownPointer"}
+# The codes that Ogmios gives the per-script errors of `ScriptExecutionFailure` (3010), by the
+# kind that estimatecheck states.
+CODES = {"Context": 3004, "MissingScript": 3011, "ScriptFailure": 3012, "BudgetExceeded": 3012,
+         "UnknownPointer": 3110}
 
 
 def pointer(validator):
@@ -32,6 +35,21 @@ def pointer(validator):
 
 def budgets(items):
     return sorted((*pointer(i["validator"]), i["budget"]["memory"], i["budget"]["cpu"]) for i in items)
+
+
+def stock_failures(items):
+    """((purpose, index), (code, validationError, traces)) of each redeemer that stock Ogmios
+    failed; the texts only for a script that failed (3012)."""
+    for item in items:
+        error = item["error"]
+        texts = error["data"] if error["code"] == 3012 else {}
+        yield pointer(item["validator"]), (error["code"], texts.get("validationError"), texts.get("traces"))
+
+
+def our_failures(items):
+    """The same of a line of estimatecheck."""
+    for item in items:
+        yield pointer(item["validator"]), (CODES[item["kind"]], item.get("validationError"), item.get("traces"))
 
 
 def redeemers(record):
@@ -86,11 +104,11 @@ def differences(got, record, alonzo_cli):
         if got.get("failed") or budgets(got.get("result", [])) != budgets(ogmios["result"]):
             yield f"estimate {got.get('result')} failed {got.get('failed')}, stock {ogmios['result']}"
     elif ogmios["error"]["code"] == 3010:
-        stock = sorted((*pointer(i["validator"]), KINDS.get(i["error"]["code"], str(i["error"]["code"])))
-                       for i in ogmios["error"]["data"])
-        ours = sorted((*pointer(i["validator"]), i["kind"]) for i in got.get("failed", []))
-        if ours != stock:
-            yield f"failures {ours}, stock {stock}"
+        stock = dict(stock_failures(ogmios["error"]["data"]))
+        ours = dict(our_failures(got.get("failed", [])))
+        for at in sorted(stock.keys() | ours.keys()):
+            if ours.get(at) != stock.get(at):
+                yield f"failure of {at}: {ours.get(at)}, stock {stock.get(at)}"
     else:
         yield f"stock refused the transaction: {ogmios['error']['message']}"
 

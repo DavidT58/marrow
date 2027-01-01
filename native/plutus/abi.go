@@ -127,6 +127,15 @@ func marrow_plutus_go_job_result(job, index C.uint64_t, usedCPU, usedMemory *C.i
 	return C.int32_t(res.status)
 }
 
+//export marrow_plutus_go_job_report
+func marrow_plutus_go_job_report(job, index C.uint64_t, report *C.uint8_t, capacity C.size_t) C.size_t {
+	why := jobReport(uint64(job), uint64(index))
+	if report != nil && uint64(capacity) >= uint64(len(why)) {
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(report)), len(why)), why)
+	}
+	return C.size_t(len(why))
+}
+
 //export marrow_plutus_go_job_micros
 func marrow_plutus_go_job_micros(job C.uint64_t) C.uint64_t {
 	return C.uint64_t(jobMicros(uint64(job)))

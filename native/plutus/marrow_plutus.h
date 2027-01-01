@@ -114,21 +114,35 @@ enum {
     MARROW_PLUTUS_QUEUE_BLOCK = 2,    /* the scripts of the blocks that the ledger applies */
 };
 
+/* The quick_ms of a job of the pending queue that runs all its scripts in the
+ * starting call, however long they take. */
+#define MARROW_PLUTUS_IN_CALL UINT32_MAX
+
 /*
  * Scripts that run in order on a worker thread of the library, so that the
  * caller does not wait. The jobs of one queue start in the order of arrival.
  *
- * batch           CBOR sequence of one array per script: release, language,
- *                 protocol_major, cpu, memory (the budget), program, arguments
- *                 and costs, as marrow_plutus_eval takes them
+ * batch           CBOR sequence of parts and runs, all of definite length. A
+ *                 part is a byte string that several runs use, such as a
+ *                 program, a cost model or the TxInfo of a language; the parts
+ *                 are numbered from 0 in their order. A run is the array of
+ *                 release, language, protocol_major, cpu, memory (the budget),
+ *                 the part of its program, the part of its costs and the array
+ *                 of its arguments, with the program and costs as
+ *                 marrow_plutus_eval takes them. An argument is a byte string
+ *                 that holds one Data item, the number of a part that holds
+ *                 one, or the array of a constructor and its fields (at least
+ *                 one). The runs of a job share what they decode of a part.
  * full_budgets    the scripts stop when together they take more than this many
  *                 times the budget of one
  * queue           a MARROW_PLUTUS_QUEUE_* value. A job of the pending or the
  *                 block queue whose batch has the bytes of a recent finished
  *                 pending one is done at once, with its verdicts.
  * quick_ms        a job of the pending queue first runs its scripts in this
- *                 call, for at most quick_ms, and is done at once if they end;
- *                 else a worker runs them from the start
+ *                 call, for at most quick_ms and with at most 2 MiB of programs
+ *                 to decode, and is done at once if they end; else a worker
+ *                 runs them from the start. MARROW_PLUTUS_IN_CALL runs them
+ *                 all in this call.
  *
  * The result is a job handle for the calls below, or 0 when too many jobs wait
  * or the batch does not read. End each job once.
@@ -146,6 +160,16 @@ int32_t marrow_plutus_job_poll(uint64_t job, int32_t wait);
  * marrow_plutus_eval returns them. */
 int32_t marrow_plutus_job_result(uint64_t job, uint64_t index,
                                  int64_t *used_cpu, int64_t *used_memory);
+
+/*
+ * The report of script `index` of a done job of the estimate queue whose
+ * verdict is not OK: the CBOR array of the EvaluationError of plutus-ledger-api
+ * as `show (pretty err)` writes it, and the array of the messages that the
+ * script and its failed builtin logged, all UTF-8 text. Returns its length, 0
+ * for a script without one, and copies it into report when capacity is at least
+ * that length.
+ */
+size_t marrow_plutus_job_report(uint64_t job, uint64_t index, uint8_t *report, size_t capacity);
 
 /* How long the scripts of a done job ran, in microseconds, but not in the call
  * that started it: by a worker or a waiting caller, or in an earlier job whose

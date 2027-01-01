@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -71,5 +73,50 @@ func TestProgramsRunConcurrently(t *testing.T) {
 	defer programs.Unlock()
 	if programs.order.Len() == 0 {
 		t.Fatal("no program was kept")
+	}
+}
+
+// countingLeaf is an integer leaf of a pair shape that gives another value each time.
+func countingLeaf() pairLeaf {
+	n := uint64(0)
+	return pairLeaf{0, func(w *flatBits) {
+		for z := 2 * n; ; z >>= 7 {
+			if z < 128 {
+				w.add(z, 8)
+				break
+			}
+			w.add(0x80|z&0x7f, 8)
+		}
+		n++
+	}}
+}
+
+// A decoded program counts about what it holds in memory, and one that holds too much is not
+// kept: a program of 3 kB can hold more than 10 MB.
+func TestKeptProgramsCountWhatTheyHold(t *testing.T) {
+	r, _ := newRules(release145, 3, 10)
+	script := pairList(3<<10, false, leafUnit, countingLeaf())
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	d := decoder{rules: r, data: script, build: true}
+	_, term, ok := d.script()
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	heap := int(after.HeapAlloc) - int(before.HeapAlloc)
+	runtime.KeepAlive(term)
+	if !ok || d.held < heap/2 || d.held > 2*heap || d.held <= keptMax {
+		t.Fatalf("decoded %v, counts %d bytes of %d", ok, d.held, heap)
+	}
+	for range 3 { // the second decode would keep it
+		if !preparedProgram(r, release145, 3, 10, script, 0).decoded {
+			t.Fatal("kept")
+		}
+	}
+	small := flat(t, "(program 1.1.0 (lam x [(builtin appendByteString) x (con bytestring #0102)]))")
+	preparedProgram(r, release145, 3, 10, small, 0)
+	preparedProgram(r, release145, 3, 10, bytes.Clone(small), 0)
+	if kept := preparedProgram(r, release145, 3, 10, small, 0); kept.decoded || kept.held <= 0 {
+		t.Fatalf("kept %v of %d bytes", !kept.decoded, kept.held)
 	}
 }

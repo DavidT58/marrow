@@ -18,9 +18,9 @@ pub enum Failure {
     /// `ContextError`: the ledger cannot show the transaction to a script of this language.
     Context { reason: str }
     /// `ValidationFailure`: the script fails on its arguments.
-    ScriptFailure
+    ScriptFailure { report: plutus.Report }
     /// `ValidationFailure` out of budget: the script needs more than `maxTxExecutionUnits`.
-    BudgetExceeded
+    BudgetExceeded { report: plutus.Report }
 }
 
 @derive(Eq, Show)
@@ -113,20 +113,29 @@ pub fn Running.poll(mut r: Running, wait: bool) -> Option<Vec<Estimate>> needs {
     if r.job is .Some(job) {
         let state = job.poll(wait)
         if state is .Running { return .None }
-        job.end()
         r.job = .None
-        match state {
-            .OverBound => fail .Refused {
-                rule: "evaluation",
-                detail: "the scripts take more than $MAX_FULL_SCRIPTS times the budget of a transaction",
-            },
-            .Done(outcomes) => {
-                for k in 0..r.at.len() { r.found[r.at[k]].cost = cost_of(outcomes[k])? }
-            },
-            .Running => {},
-        }
+        // The reports go with the job.
+        let settled = try settle(mut r.found, r.at.view_of(), job, state)
+        job.end()
+        settled?
     }
     .Some(std.mem.take(mut r.found))
+}
+
+// Sets the costs of the redeemers at `at`, whose scripts the done job ran in that order.
+priv fn settle(mut found: Vec<Estimate>, at: [u64], job: plutus.Job, state: plutus.JobState)
+    needs { plutus.Native } fails { Error }
+{
+    match state {
+        .OverBound => fail .Refused {
+            rule: "evaluation",
+            detail: "the scripts take more than $MAX_FULL_SCRIPTS times the budget of a transaction",
+        },
+        .Done(outcomes) => {
+            for k in 0..at.len() { found[at[k]].cost = cost_of(job, k, outcomes[k])? }
+        },
+        .Running => {},
+    }
 }
 
 /// Stops an estimate whose answer no one waits for.
@@ -140,13 +149,22 @@ priv fn finished(move running: Option<Running>) -> Vec<Estimate> needs { plutus.
     found
 }
 
-priv fn cost_of(outcome: plutus.Outcome) -> Cost fails { Error } {
+priv fn cost_of(job: plutus.Job, k: u64, outcome: plutus.Outcome) -> Cost needs { plutus.Native } fails { Error } {
     match outcome.status {
         .Valid => .Units(outcome.used),
-        .BudgetExhausted => .Failed(.BudgetExceeded),
-        .ScriptFailure => .Failed(.ScriptFailure),
+        .BudgetExhausted => .Failed(.BudgetExceeded { report: report_of(job, k)? }),
+        .ScriptFailure => .Failed(.ScriptFailure { report: report_of(job, k)? }),
         _ => fail .Internal { reason: "Plutus evaluator: ${outcome.status}" },
     }
+}
+
+// The report of the failed script `k` of the job.
+priv fn report_of(job: plutus.Job, k: u64) -> plutus.Report needs { plutus.Native } fails { Error } {
+    let found = job.report(k) catch {
+        cbor.Error { at, fault } => fail Error.Internal { reason: "a script report: $fault at byte $at" },
+    }
+    let .Some(report) = move found else { fail .Internal { reason: "a failed script has no report" } }
+    report
 }
 
 /// [[estimate]] at the committed tip of this branch: its UTxO, protocol parameters and era
@@ -176,11 +194,18 @@ priv fn estimate_body(era: u8, data: [u8]) -> transaction.Body fails { Error } {
     transaction.parse_body(era, data) catch { cbor.Error { at, fault } => fail malformed(at, fault) }
 }
 
-priv fn resolution(resolved: [Resolved], key: transaction.Input) -> Option<u64> {
-    for i in 0..resolved.len() {
-        if resolved[i].input == key { return .Some(i) }
-    }
-    .None
+// The places in `resolved`, by input. Of equal inputs the first stays.
+priv fn by_input(resolved: [Resolved]) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..resolved.len()]
+    order.sort_by { a, b => resolved[a].input.cmp(resolved[b].input) }
+    order.dedup_by { a, b => resolved[a].input == resolved[b].input }
+    order
+}
+
+// The place in `resolved` of the output of `key`, with `order` from [[by_input]].
+priv fn resolution(resolved: [Resolved], order: [u64], key: transaction.Input) -> Option<u64> {
+    let found = try order.binary_search_by { i => resolved[i].input.cmp(key) }
+    .Some(order[found.ok()?])
 }
 
 priv fn given_output(given: Resolved) -> outputs.Output from { given } fails { Error } {
@@ -201,13 +226,14 @@ priv fn start_redeemers(c: Conditions, time: eras.Timeline, tx: txseq.Tx, body: 
     resolved: [Resolved]) -> Option<Running>
     needs { headers.Native, plutus.Native } fails { Error, headers.NativeFault }
 {
+    let order = by_input(resolved)
     // `owners` follows `body.inputs`, with `.None` for an input without an output.
     let owners = Vec.with_capacity<Option<authorise.Resolved>>(body.inputs.len())
     let spent: Vec<outputs.Output> = []
     let refs: Vec<outputs.Output> = []
     let unknown: Option<transaction.Input> = .None
     for key in body.inputs {
-        let .Some(at) = resolution(resolved, key) else {
+        let .Some(at) = resolution(resolved, order.view_of(), key) else {
             owners.push(.None)
             if unknown.is_none() { unknown = .Some(key) }
             continue
@@ -217,7 +243,7 @@ priv fn start_redeemers(c: Conditions, time: eras.Timeline, tx: txseq.Tx, body: 
         spent.push(output)
     }
     for key in body.reference_inputs {
-        let .Some(at) = resolution(resolved, key) else {
+        let .Some(at) = resolution(resolved, order.view_of(), key) else {
             if unknown.is_none() { unknown = .Some(key) }
             continue
         }
@@ -249,6 +275,7 @@ priv fn start_redeemers(c: Conditions, time: eras.Timeline, tx: txseq.Tx, body: 
     // The ledger builds the context of each language once, for all its scripts, and a language
     // whose context fails leaves the others as they are.
     let batch = plutus.Batch.new()
+    let parts = no_parts()
     let ran: Vec<u64> = []
     let languages: [u8; 3] = [1, 2, 3]
     for language in languages {
@@ -273,6 +300,7 @@ priv fn start_redeemers(c: Conditions, time: eras.Timeline, tx: txseq.Tx, body: 
         }
         match translate_runs(c, time, tx, body, id, w, spent, refs, runs)? {
             .Arguments(arguments) => {
+                let shared = share(mut batch, arguments)
                 for k in 0..at.len() {
                     let run = runs[k]
                     let .Some(lang) = plutus.Language.from_tag(run.language.to_u32()) else {
@@ -280,12 +308,11 @@ priv fn start_redeemers(c: Conditions, time: eras.Timeline, tx: txseq.Tx, body: 
                     }
                     // A program that the ledger cannot read makes the script fail.
                     let .Some(program) = plutus.flat_program(lang, run.script) else {
-                        found[at[k]].cost = .Failed(.ScriptFailure)
+                        found[at[k]].cost = .Failed(.ScriptFailure { report: plutus.Report.from_wrapper(run.script) })
                         continue
                     }
-                    batch.add(c.release, lang, c.protocol_major, program, arguments[k].view_of(), model, c.max_units) catch {
-                        plutus.MalformedArgument { index } => fail .Internal { reason: "malformed translated argument $index" },
-                    }
+                    add_script(mut parts, mut batch, run, c.release, lang, c.protocol_major, program, model, arguments, k,
+                        shared.view_of(), c.max_units)
                     ran.push(at[k])
                 }
             },
@@ -301,7 +328,7 @@ priv fn start_redeemers(c: Conditions, time: eras.Timeline, tx: txseq.Tx, body: 
 
 // The script arguments of the runs of one language, or why the ledger cannot build them.
 priv enum Translation {
-    Arguments(Vec<Vec<Vec<u8>>>)
+    Arguments(scriptctx.Arguments)
     Untranslatable { reason: str }
 }
 
@@ -309,7 +336,13 @@ priv fn translate_runs(c: Conditions, time: eras.Timeline, tx: txseq.Tx, body: t
     w: witnesses.Witnesses, spent: [outputs.Output], refs: [outputs.Output], runs: Vec<purposes.Run>)
     -> Translation needs { headers.Native } fails { Error, headers.NativeFault }
 {
-    let arguments = script_arguments(time, tx, body, id, w, spent, refs, runs, c.protocol_major) catch {
+    let created = Vec.with_capacity<outputs.Output>(body.outputs.len())
+    for span in body.outputs {
+        created.push(outputs.parse(body.kind, span.of(tx.body)) catch {
+            cbor.Error { at, fault } => fail malformed(at, fault),
+        })
+    }
+    let arguments = script_arguments(time, tx, body, id, w, spent, refs, created, runs, c.protocol_major) catch {
         cbor.Error { at, fault } => fail malformed(at, fault),
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
         NoContext { reason } => return .Untranslatable { reason },

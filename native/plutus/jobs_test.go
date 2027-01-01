@@ -2,36 +2,69 @@ package main
 
 import (
 	"math"
+	"math/big"
+	"os"
+	"runtime"
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/plutigo/data"
 	"github.com/fxamacker/cbor/v2"
 )
 
+// testRun is one script of a test batch: its program and cost model become parts.
+type testRun struct {
+	language, protocol uint32
+	cpu, memory        int64
+	program, costs     []byte
+	arguments          []any // []byte: a Data item; uint64: a shared part; []any: a constructor
+}
+
 // endlessRun is a V1 script that never ends, under this budget.
-func endlessRun(t *testing.T, budget int64) jobRun {
+func endlessRun(t *testing.T, budget int64) testRun {
 	v := loadVectors(t)
-	return jobRun{
-		Release: release171, Language: 1, ProtocolMajor: 10, CPU: budget, Memory: budget,
-		Program:   flat(t, `(program 1.0.0 [ (lam x [ x x ]) (lam x [ x x ]) ])`),
-		Arguments: array(t), Costs: costArray(t, v.CostModels["1"]),
+	return testRun{
+		language: 1, protocol: 10, cpu: budget, memory: budget,
+		program: flat(t, `(program 1.0.0 [ (lam x [ x x ]) (lam x [ x x ]) ])`),
+		costs:   costArray(t, v.CostModels["1"]),
 	}
 }
 
-func batchOf(t *testing.T, runs ...jobRun) []byte {
+// batchWith writes the batch of the shared parts, which the runs refer to by number, and of runs.
+func batchWith(t *testing.T, shared [][]byte, runs ...testRun) []byte {
 	t.Helper()
 	var batch []byte
-	for _, r := range runs {
-		item, err := cbor.Marshal(r)
+	parts := uint64(0)
+	add := func(item any) {
+		raw, err := cbor.Marshal(item)
 		if err != nil {
 			t.Fatal(err)
 		}
-		batch = append(batch, item...)
+		batch = append(batch, raw...)
+	}
+	for _, part := range shared {
+		add(part)
+		parts++
+	}
+	for _, r := range runs {
+		add(r.program)
+		add(r.costs)
+		arguments := r.arguments
+		if arguments == nil {
+			arguments = []any{}
+		}
+		add([]any{uint32(release171), r.language, r.protocol, r.cpu, r.memory, parts, parts + 1, arguments})
+		parts += 2
 	}
 	return batch
 }
 
-func start(t *testing.T, full uint64, runs ...jobRun) uint64 {
+func batchOf(t *testing.T, runs ...testRun) []byte {
+	t.Helper()
+	return batchWith(t, nil, runs...)
+}
+
+func start(t *testing.T, full uint64, runs ...testRun) uint64 {
 	t.Helper()
 	id := startJob(batchOf(t, runs...), full, estimateQueue, 0)
 	if id == 0 {
@@ -88,11 +121,18 @@ func TestJobRunsScriptsUpToItsBound(t *testing.T) {
 	v := loadVectors(t)
 	c := v.find(t, "BI-consByteString-arg0-255-V3")
 	r := v.request(t, c)
-	exact := jobRun{
-		Release: release171, Language: 3, ProtocolMajor: 11, CPU: r.budget.Cpu, Memory: r.budget.Mem,
-		Program: r.program, Arguments: r.arguments, Costs: r.costs,
+	arguments, ok := decodeList(r.arguments)
+	if !ok {
+		t.Fatal("arguments")
 	}
-	runs := []jobRun{exact, endlessRun(t, 1_000_000)}
+	exact := testRun{
+		language: 3, protocol: 11, cpu: r.budget.Cpu, memory: r.budget.Mem,
+		program: r.program, costs: r.costs,
+	}
+	for _, item := range arguments {
+		exact.arguments = append(exact.arguments, encoded(t, item))
+	}
+	runs := []testRun{exact, endlessRun(t, 1_000_000)}
 	id := start(t, 16, runs...)
 	defer endJob(id)
 	if got := pollJob(id, true); got != jobDone {
@@ -103,7 +143,7 @@ func TestJobRunsScriptsUpToItsBound(t *testing.T) {
 	if first != evaluate(r) || !ok || second.status != statusBudgetExhausted {
 		t.Fatalf("verdicts %+v %+v", first, second)
 	}
-	endless := make([]jobRun, 3)
+	endless := make([]testRun, 3)
 	for i := range endless {
 		endless[i] = endlessRun(t, 1_000_000)
 	}
@@ -213,4 +253,80 @@ func pollWithin(id uint64, limit time.Duration) int32 {
 			return got
 		}
 	}
+}
+
+// The runs of a job build their arguments from shared parts, and each run gives the verdict of the
+// Data that its arguments describe.
+func TestRunsShareThePartsOfABatch(t *testing.T) {
+	v := loadVectors(t)
+	run := func(redeemer int64) testRun {
+		return testRun{
+			language: 3, protocol: 10, cpu: 1e9, memory: 1e8,
+			program: flat(t, `(program 1.1.0 (lam ctx (force [[[(force (builtin ifThenElse)) `+
+				`[[(builtin equalsData) ctx] (con data (Constr 0 [I 1, I 42, Constr 1 [I 2]]))]] `+
+				`(delay (con unit ()))] (delay (error))])))`),
+			costs: costArray(t, v.CostModels["3"]),
+			arguments: []any{[]any{uint64(0), uint64(0), encoded(t, data.NewInteger(big.NewInt(redeemer))),
+				[]any{uint64(1), encoded(t, data.NewInteger(big.NewInt(2)))}}},
+		}
+	}
+	info := encoded(t, data.NewInteger(big.NewInt(1)))
+	id := startJob(batchWith(t, [][]byte{info}, run(42), run(43)), 16, estimateQueue, 0)
+	defer endJob(id)
+	if got := pollJob(id, true); got != jobDone {
+		t.Fatalf("state %d", got)
+	}
+	first, _ := jobResult(id, 0)
+	second, ok := jobResult(id, 1)
+	if first.status != statusOK || !ok || second.status != statusScriptFailure {
+		t.Fatalf("verdicts %+v %+v", first, second)
+	}
+}
+
+// A program that takes more than a few milliseconds to decode runs on a worker, also when the
+// quick time would allow it, and in the call when the caller asks for that.
+func TestQuickBatchLeavesLargeProgramsToAWorker(t *testing.T) {
+	v := loadVectors(t)
+	large := testRun{
+		language: 3, protocol: 10, cpu: 1e10, memory: 1e10,
+		program: pairList(4<<10, false, leafUnit, countingLeaf()), costs: costArray(t, v.CostModels["3"]),
+	}
+	quick := startJob(batchOf(t, large), 16, pendingQueue, 5_000)
+	defer endJob(quick)
+	if got := pollJob(quick, false); got != jobRunning {
+		t.Fatalf("state %d of a large program", got)
+	}
+	if got := pollJob(quick, true); got != jobDone {
+		t.Fatalf("state %d", got)
+	}
+	want, _ := jobResult(quick, 0)
+	large.cpu++
+	inside := startJob(batchOf(t, large), 16, pendingQueue, inCall)
+	defer endJob(inside)
+	if got, ok := jobResult(inside, 0); pollJob(inside, false) != jobDone || !ok || got != want {
+		t.Fatalf("verdict %+v in the call, %+v on a worker", got, want)
+	}
+}
+
+// With fewer processors of Go than workers, a call into the library can wait for one of them.
+func TestProcessorsLeaveRoomForTheCaller(t *testing.T) {
+	if _, set := os.LookupEnv("GOMAXPROCS"); set {
+		t.Skip("GOMAXPROCS is set")
+	}
+	workers := 0
+	for _, limits := range queueLimits {
+		workers += limits.workers
+	}
+	if got := runtime.GOMAXPROCS(0); got <= workers {
+		t.Fatalf("%d processors for %d workers", got, workers)
+	}
+}
+
+func encoded(t *testing.T, item data.PlutusData) []byte {
+	t.Helper()
+	raw, err := data.Encode(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }

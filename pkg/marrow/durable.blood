@@ -24,7 +24,8 @@ priv fn binding(p: profiles.Profile, launch: genesis.Launch) -> store.Identity
 
 /// An ordinary replay checks any existing prefix from genesis. `--resume`
 /// checks the prefix against the recovered store before the first append.
-/// The remaining write group is private until the synchronous commit succeeds.
+/// The remaining write group is private until its commit, which goes on while the next blocks are
+/// validated.
 priv linear struct Destination {
     db: Option<store.Store>
     batch: Vec<store.Block>
@@ -39,6 +40,10 @@ priv fn open_destination(opts: Options, p: profiles.Profile, launch: genesis.Lau
     if opts.database.is_empty() { return Destination { db: .None, batch: [], recorder } }
     let id = binding(p, launch)?
     let db = store.open(opts.database, id, !opts.resume) catch { e => fail ReplayError { detail: e.describe() } }
+    if (try db.commit_in_background()) is .Err(e) {
+        db.close()
+        fail ReplayError { detail: e.describe() }
+    }
     Destination { db: .Some(db), batch: [], recorder }
 }
 
@@ -87,6 +92,7 @@ priv fn verify_tip(db: store.Store, state: ledger.State) needs { store.Native } 
 
 priv fn publish(mut d: Destination, mut state: ledger.State, raw: [u8], change: ledger.Change)
     needs { store.Native, headers.Native, plutus.Native } fails { ReplayError } {
+    d.pump(false)?
     let .Some(db) = d.db else { return }
     d.recorder.observe(state.point(), raw) catch { e => fail ReplayError { detail: e.describe() } }
     if state.height <= db.height() {
@@ -117,30 +123,49 @@ priv fn publish(mut d: Destination, mut state: ledger.State, raw: [u8], change: 
     }
 }
 
+// Takes the commit that runs to its next step, or with `all` to its end.
+priv fn Destination.pump(mut d: Destination, all: bool) needs { store.Native } fails { ReplayError } {
+    let .Some(db) = d.db.take() else { return }
+    let result = if all { try db.settle() } else { try db.pump() }
+    // An empty Option<Store> remains linear after take().
+    close_target(std.mem.replace(mut d.db, .Some(db)))
+    if result is .Err(e) { fail ReplayError { detail: e.describe() } }
+}
+
 priv fn Destination.flush(mut d: Destination, state: ledger.State) needs { store.Native, headers.Native } fails { ReplayError } {
     // A matching --resume with no new blocks can still have a new immutable checkpoint.
     if d.db.is_none() && d.batch.is_empty() { return }
     let .Some(db) = d.db.take() else { fail ReplayError { detail: "missing replay destination" } }
-    let result = try store_batch(mut db, d.batch, mut d.recorder, state)
-    // An empty Option<Store> remains linear after take().
+    let result = try store_batch(mut db, std.mem.replace(mut d.batch, []), mut d.recorder, state)
     close_target(std.mem.replace(mut d.db, .Some(db)))
     if result is .Err(e) { fail ReplayError { detail: e.describe() } }
-    d.batch.clear()
     d.bytes = 0
 }
 
-priv fn store_batch(mut db: store.Store, batch: Vec<store.Block>, mut recorder: chainstore.Recorder, state: ledger.State)
-    needs { store.Native, headers.Native } fails { chainstore.Error } {
-    if !batch.is_empty() {
-        let base = db.tip().point
-        let _ = db.commit(base, base, batch) catch { error => fail chainstore.Error.Store { error } }
-        recorder.capture(db, state)?
+// One commit runs at a time, so that two groups of blocks at most are in memory. A checkpoint is
+// written without the worker, in one go: the blocks wait for it.
+priv fn store_batch(mut db: store.Store, move batch: Vec<store.Block>, mut recorder: chainstore.Recorder,
+    state: ledger.State) needs { store.Native, headers.Native } fails { chainstore.Error } {
+    let more = !batch.is_empty()
+    let checkpoint = recorder.has_checkpoint(state.height)
+    try {
+        if checkpoint { db.commit_in_foreground()? } else { db.settle()? }
+        if more {
+            let base = db.tip().point
+            let _ = db.commit_soon(base, base, move batch)?
+        }
+    } catch {
+        error => fail chainstore.Error.Store { error },
     }
+    if !checkpoint { return }
+    if more { recorder.capture(db, state)? }
     while recorder.write_part(mut db, state)? {}
+    db.commit_in_background() catch { error => fail chainstore.Error.Store { error } }
 }
 
 priv fn finish_destination(mut d: Destination, state: ledger.State) needs { store.Native, headers.Native } fails { ReplayError } {
     d.flush(state)?
+    d.pump(true)?
     if d.db is .Some(db) && (db.height() != state.height || db.tip() != state.point()) {
         fail ReplayError { detail: "the database continues past the requested history" }
     }

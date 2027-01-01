@@ -470,6 +470,11 @@ class Cluster:
             self.tx["refused_by_relay"] = result.stderr.strip()[-2000:]
         log(f"submitted {txid} to the relay at {now:.1f} s: status {result.returncode}")
 
+    def conway(self):
+        """Whether the chain has a Conway block: before the first one, a node refuses the payment."""
+        chain = self.observers["reference"].snapshot()
+        return bool(chain) and reference.ERA_NAMES.get(chain[-1]["era"]) == "Conway"
+
     def find_tx(self, now):
         for block in reversed(self.observers["reference"].snapshot()):
             if self.tx["id"] in block["txs"]:
@@ -531,7 +536,7 @@ class Cluster:
             while events and events[0][0] <= now:
                 events.pop(0)[1]()
             self.heal_when_forked(now)
-            if self.args.tx and self.tx is None and now >= self.args.tx_after:
+            if self.args.tx and self.tx is None and now >= self.args.tx_after and self.conway():
                 self.submit(now)
             if self.tx and "included" not in self.tx:
                 self.find_tx(now)

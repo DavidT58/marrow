@@ -463,7 +463,7 @@ Require A1, A2, P1 and the [producer safeguards](DESIGN.md#producer-safety). Rev
 
 ## Deployment is a separate decision
 
-Before the first Vector mainnet relay switch, follow the live chain without serving production traffic for **at least seven days and three epoch changes**. Compare common points with an independent stock node. Rehearse peer loss, restart and rollback in isolation. Resolve every unexpected difference. Keep a stock relay as the second path. Move one relay at a time only with operator approval.
+Before the first Vector mainnet relay switch, follow the live chain without serving production traffic for **at least seven days and three epoch changes**. Compare common points with an independent stock node. The [follow tool](tools/live/follow.py) runs both nodes outbound only, compares their chains, ledger states and mempools, and judges the record. In seven runs on private networks, with epochs of 100 slots, a fork, a restart and a kill, Marrow (`13770a0`) gave the same bytes as the stock node in all 119 state comparisons and adopted a block 5 ms earlier (median). It has not run on a live chain yet. Rehearse peer loss, restart and rollback in isolation. Resolve every unexpected difference. Keep a stock relay as the second path. Move one relay at a time only with operator approval.
 
 If the candidate stalls, disagrees with the reference or misses its timing limits, remove it from service. Restore the stock binary and untouched volume. Check catch-up and peer health before resuming traffic. For a producer, fence the signer first. Never start the old producer merely because the new one stopped answering.
 

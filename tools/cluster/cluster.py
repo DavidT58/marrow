@@ -1056,8 +1056,9 @@ class Cluster:
         (target / "report.json").write_text(json.dumps(report, indent=1) + "\n")
 
 
-def inside(args, run):
-    """Runs in the private namespaces."""
+def isolate(run):
+    """The network and folder of a run inside its namespaces: loopback only, a tmpfs at `run`
+    that goes away with them, no capabilities and a private umask."""
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.mount(b"tmpfs", os.fsencode(run), b"tmpfs", 0, b"mode=700,size=4g"):
@@ -1065,6 +1066,11 @@ def inside(args, run):
     # --keep-caps made the capabilities ambient; the nodes and the CLI get none.
     libc.prctl(47, 4, 0, 0, 0)  # PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL
     os.umask(0o077)  # the node refuses keys that others can read
+
+
+def inside(args, run):
+    """Runs in the private namespaces."""
+    isolate(run)
     cluster = Cluster(args, run, *pinned_inputs())
     header = {"relay": args.relay, "producers": args.producers, "scenario": args.scenario,
               "k": args.k, "f": args.f, "epoch_slots": args.epoch,

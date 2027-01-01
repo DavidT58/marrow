@@ -27,14 +27,14 @@ def txid(tx):
 
 
 class Session:
-    def __init__(self, path, magic, era=CONWAY, timeout=30):
+    def __init__(self, path, magic, era=CONWAY, timeout=30, versions=VERSIONS):
         self.era = era  # of the transactions it submits and asks about
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             self.sock.settimeout(timeout)
             self.sock.connect(str(path))
             self.raw, self.streams = bytearray(), {}
-            self.send(HANDSHAKE, peers.encode([0, {0x8000 | v: [magic, False] for v in VERSIONS}]))
+            self.send(HANDSHAKE, peers.encode([0, {0x8000 | v: [magic, False] for v in versions}]))
             reply = self.expect(HANDSHAKE, timeout)
             if reply[0] != 1:
                 raise ValueError(f"node-to-client handshake refused: {reply}")

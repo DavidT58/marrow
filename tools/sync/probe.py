@@ -185,8 +185,8 @@ def commitment(immutable, chunks):
 class Watcher:
     """One LocalStateQuery connection that reacquires the volatile tip for each sample."""
 
-    def __init__(self, path, magic, version):
-        self.path, self.magic, self.version = path, magic, version
+    def __init__(self, path, magic, version, timeout=30):
+        self.path, self.magic, self.version, self.timeout = path, magic, version, timeout
         self.client = None
 
     def close(self):
@@ -201,7 +201,7 @@ class Watcher:
             if self.client is None:
                 if not self.path.exists():
                     return None
-                self.client = n2c.Client(self.path, self.magic, timeout=30,
+                self.client = n2c.Client(self.path, self.magic, timeout=self.timeout,
                                          version=self.version)
             else:
                 self.client.send(n2c.STATE_QUERY, [9])  # reacquire the volatile tip

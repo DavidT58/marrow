@@ -420,19 +420,24 @@ def copy_chunks(immutable, target, chunks):
             shutil.copyfile(immutable / name, target / name)
 
 
+def without_keys(text, replaced):
+    """The flat YAML `text` without the top-level keys of `replaced` and their values."""
+    out, skip = [], False
+    for line in text.splitlines():
+        key = re.match(r"([A-Za-z_][A-Za-z0-9_-]*)\s*:", line)
+        if key:
+            skip = key[1] in replaced
+        if not skip:
+            out.append(line)
+    return "\n".join(out) + "\n"
+
+
 def lab_config(text):
     if text.lstrip().startswith("{"):  # the configuration envelope of node 11
         config = json.loads(text)
         config["Configuration"]["HermodTracing"] = LAB_TRACING
         return json.dumps(config, indent=1) + "\n"
-    out, skip = [], False
-    for line in text.splitlines():
-        key = re.match(r"([A-Za-z_][A-Za-z0-9_-]*)\s*:", line)
-        if key:
-            skip = key[1] in REPLACED_KEYS
-        if not skip:
-            out.append(line)
-    return "\n".join(out) + "\n" + LAB_KEYS
+    return without_keys(text, REPLACED_KEYS) + LAB_KEYS
 
 
 def era_starts(immutable, chunks):

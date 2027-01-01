@@ -232,24 +232,35 @@ class Observer(threading.Thread):
                 self.failures.append(str(error))  # the node is down or closed the session
                 self.stopping.wait(0.5)
 
+    def versions(self):
+        """The versions that the handshake proposes."""
+        return ({0x8000 + v: [self.magic, False] for v in range(16, 20)} if self.local
+                else {v: [self.magic, True, 0, False] for v in (14, 15)})
+
+    def intersect(self, protocol):
+        """ChainSync FindIntersect, before the first block is asked for."""
+        self.send(protocol, [4, self.points()])
+        if (reply := self.receive(protocol))[0] != 5:
+            raise ValueError("no intersection")
+
+    def at_tip(self):
+        """The node has no further block for now (MsgAwaitReply)."""
+
     def follow(self):
         with socket.socket(socket.AF_UNIX if self.local else socket.AF_INET) as self.sock:
             self.sock.settimeout(0.5)
             self.sock.connect(self.address)
             self.raw, self.streams, self.pinged = bytearray(), {}, time.monotonic()
-            versions = ({0x8000 + v: [self.magic, False] for v in range(16, 20)} if self.local
-                        else {v: [self.magic, True, 0, False] for v in (14, 15)})
-            self.send(0, [0, versions])
+            self.send(0, [0, self.versions()])
             if (reply := self.receive(0))[0] != 1:
                 raise ValueError(f"handshake refused: {reply}")
             protocol = LOCAL_CHAIN_SYNC if self.local else REMOTE_CHAIN_SYNC
-            self.send(protocol, [4, self.points()])
-            if (reply := self.receive(protocol))[0] != 5:
-                raise ValueError("no intersection")
+            self.intersect(protocol)
             while True:
                 self.send(protocol, [0])
                 message = self.receive(protocol)
                 if message[0] == 1:  # await reply
+                    self.at_tip()
                     message = self.receive(protocol)
                 if message[0] == 2:
                     self.forward(message[1])

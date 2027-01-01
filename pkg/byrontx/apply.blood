@@ -8,8 +8,6 @@ priv const NANO: u64 = 1_000_000_000
 // `signTag` of the reference: `SignTx` and `SignRedeemTx`, then the protocol magic.
 priv const SIGN_TX: u8 = 1
 priv const SIGN_REDEEM_TX: u8 = 2
-priv const KEY_ADDRESS: u64 = 0
-priv const REDEEM_ADDRESS: u64 = 2
 // Unknown attribute values must take fewer bytes than this.
 priv const MAX_UNKNOWN_BYTES: u64 = 128
 
@@ -99,7 +97,16 @@ priv enum Place {
 pub fn resolve(txs: [Tx], utxo: [Entry], rules: Rules) -> Vec<Applied>
     needs { headers.Native } fails { Rejected, headers.NativeFault }
 {
-    apply_all(txs, utxo, rules, .Validate)?
+    let none = witnesses.Ready.none()
+    apply_all(txs, utxo, rules, .Validate, mut none)?
+}
+
+/// [[resolve]] with the witness verdicts that `ready` holds, as [[claims]] asks for them: the same
+/// changes and the same refusals.
+pub fn resolve_ready(txs: [Tx], utxo: [Entry], rules: Rules, mut ready: witnesses.Ready) -> Vec<Applied>
+    needs { headers.Native } fails { Rejected, headers.NativeFault }
+{
+    apply_all(txs, utxo, rules, .Validate, mut ready)?
 }
 
 /// [[resolve]] for the transactions of a block that this node validated and committed: every rule
@@ -108,13 +115,25 @@ pub fn resolve(txs: [Tx], utxo: [Entry], rules: Rules) -> Vec<Applied>
 pub fn reapply(txs: [Tx], utxo: [Entry], rules: Rules) -> Vec<Applied>
     needs { headers.Native } fails { Rejected, headers.NativeFault }
 {
-    apply_all(txs, utxo, rules, .Reapply)?
+    let none = witnesses.Ready.none()
+    apply_all(txs, utxo, rules, .Reapply, mut none)?
+}
+
+/// Adds the signature claims of the witnesses of `txs` on the network of `magic`, in the order in
+/// which [[resolve_ready]] checks them.
+pub fn claims(txs: [Tx], magic: u32, mut out: Vec<witnesses.Claim>) {
+    for tx in txs {
+        for witness in tx.witnesses {
+            let (tag, key, signature) = signature_of(witness)
+            out.push(witnesses.claim(message(tag, magic, tx.signing_hash).view_of(), key, signature))
+        }
+    }
 }
 
 @derive(Copy, Eq)
 priv enum Mode { Validate, Reapply }
 
-priv fn apply_all(txs: [Tx], utxo: [Entry], rules: Rules, mode: Mode) -> Vec<Applied>
+priv fn apply_all(txs: [Tx], utxo: [Entry], rules: Rules, mode: Mode, mut ready: witnesses.Ready) -> Vec<Applied>
     needs { headers.Native } fails { Rejected, headers.NativeFault }
 {
     let unspent: Map<Key, Place> = Map.new()
@@ -122,7 +141,7 @@ priv fn apply_all(txs: [Tx], utxo: [Entry], rules: Rules, mode: Mode) -> Vec<App
     let applied: Vec<Applied> = []
     for index in 0..txs.len() {
         let one = try {
-            apply(txs[index], utxo, applied, mut unspent, rules, mode)?
+            apply(txs[index], utxo, applied, mut unspent, rules, mode, mut ready)?
         } catch {
             headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
             reason => fail Rejected { index, reason },
@@ -132,8 +151,8 @@ priv fn apply_all(txs: [Tx], utxo: [Entry], rules: Rules, mode: Mode) -> Vec<App
     applied
 }
 
-priv fn apply(tx: Tx, utxo: [Entry], applied: [Applied], mut unspent: Map<Key, Place>, rules: Rules, mode: Mode)
-    -> Applied needs { headers.Native } fails { Refusal, headers.NativeFault }
+priv fn apply(tx: Tx, utxo: [Entry], applied: [Applied], mut unspent: Map<Key, Place>, rules: Rules, mode: Mode,
+    mut ready: witnesses.Ready) -> Applied needs { headers.Native } fails { Refusal, headers.NativeFault }
 {
     // Stricter than the reference, which pairs witnesses with inputs up to the shorter list and
     // spends a repeated input once: as in Dingo, each input has its own witness and stands once, so
@@ -156,16 +175,16 @@ priv fn apply(tx: Tx, utxo: [Entry], applied: [Applied], mut unspent: Map<Key, P
         spent.push(Entry { input, output })
     }
 
-    let owners: Vec<Address> = Vec.with_capacity(spent.len())
+    let owners: Vec<address.Canonical> = Vec.with_capacity(spent.len())
     for entry in spent { owners.push(spent_address(entry)?) }
     for i in 0..owners.len() {
-        check_witness(tx.witnesses[i], i, owners[i], tx.signing_hash, rules.protocol_magic, mode)?
+        check_witness(tx.witnesses[i], i, owners[i], tx.signing_hash, rules.protocol_magic, mode, mut ready)?
     }
 
     if tx.size > rules.max_tx_size { fail .TooLarge { size: tx.size, max: rules.max_tx_size } }
     // A transaction that spends only redeem outputs pays no minimum fee.
     let redeem = true
-    for owner in owners { redeem = redeem && owner.kind == REDEEM_ADDRESS }
+    for owner in owners { redeem = redeem && owner.address.kind == .Redeem }
     let min = if redeem { 0 } else { min_fee(rules, tx.size)? }
     let fee = balance(spent, tx.outputs)?
     if fee < min { fail .FeeTooSmall { min, fee } }
@@ -207,64 +226,63 @@ priv fn check_attributes(tx: Tx, rules: Rules) fails { Refusal } {
 
 priv fn key_of(input: transaction.Input) -> Key { Key { id: input.id, index: input.index } }
 
-priv fn spent_address(entry: Entry) -> Address fails { Refusal } {
-    let data: [u8] = entry.output.address
-    try {
-        let d = decoder(data)?
-        let address = read_address(mut d, data)?
-        d.expect_end()?
-        address
-    } catch {
-        cbor.Error { .. } => fail .BadSpentAddress(entry.input),
-    }
+priv fn spent_address(entry: Entry) -> address.Canonical fails { Refusal } {
+    address.parse_byron(entry.output.address) catch { _ => fail .BadSpentAddress(entry.input) }
 }
 
-priv fn check_witness(witness: Witness, index: u64, owner: Address, signed: [u8; 32], magic: u32, mode: Mode)
-    needs { headers.Native } fails { Refusal, headers.NativeFault }
+priv fn check_witness(witness: Witness, index: u64, owner: address.Canonical, signed: [u8; 32], magic: u32,
+    mode: Mode, mut ready: witnesses.Ready) needs { headers.Native } fails { Refusal, headers.NativeFault }
 {
+    let (tag, public, signature) = signature_of(witness)
+    if mode == .Validate && !ready.check(message(tag, magic, signed).view_of(), public, signature)? {
+        fail .WrongSignature { witness: index }
+    }
+    let owned = match witness {
+        .Key { key, .. } => owns(key, .VerificationKey, owner)?,
+        .Redeem { key, .. } => owns(key, .Redeem, owner)?,
+    }
+    if !owned { fail .WrongKey { witness: index } }
+}
+
+// The tag of the signed message, the Ed25519 key and the signature of a witness.
+priv fn signature_of(witness: Witness) -> (u8, [u8; 32], [u8; 64]) {
     match witness {
         .Key { key, signature } => {
-            if mode == .Validate && !signed_by(key[0..32], signature, SIGN_TX, magic, signed)? {
-                fail .WrongSignature { witness: index }
-            }
-            if !owns(key, KEY_ADDRESS, owner)? { fail .WrongKey { witness: index } }
+            // The chain code that follows the key signs nothing.
+            let public: [u8; 32] = [0; 32]
+            let _ = std.slice.copy_bytes(mut public, key[0..32])
+            (SIGN_TX, public, signature)
         },
-        .Redeem { key, signature } => {
-            if mode == .Validate && !signed_by(key, signature, SIGN_REDEEM_TX, magic, signed)? {
-                fail .WrongSignature { witness: index }
-            }
-            if !owns(key, REDEEM_ADDRESS, owner)? { fail .WrongKey { witness: index } }
-        },
+        .Redeem { key, signature } => (SIGN_REDEEM_TX, key, signature),
     }
 }
 
-priv fn signed_by(key: [u8], signature: [u8], tag: u8, magic: u32, hash: [u8; 32]) -> bool
-    needs { headers.Native } fails { headers.NativeFault }
-{
-    let message = cbor.Encoder.new()
-    message.raw([tag])
-    message.u64(magic.to_u64())
-    message.bytes(hash)
-    headers.ed25519_verify(key, signature, message.view_of())?
+// What a witness signs: `tag, CBOR(protocolMagic), CBOR(signing_hash)`.
+priv fn message(tag: u8, magic: u32, hash: [u8; 32]) -> Vec<u8> {
+    let e = cbor.Encoder.with_capacity(witnesses.MAX_MESSAGE)
+    e.raw([tag])
+    e.u64(magic.to_u64())
+    e.bytes(hash)
+    e.finish()
 }
 
 // `checkAddrSpendingData`: the root is BLAKE2b-224(SHA3-256(CBOR [type, [keyType, key],
 // attributes])), and the type of the address is that of the key.
-priv fn owns(key: [u8], kind: u64, address: Address) -> bool
+priv fn owns(key: [u8], kind: address.ByronType, owner: address.Canonical) -> bool
     needs { headers.Native } fails { headers.NativeFault }
 {
     let preimage = cbor.Encoder.new()
     preimage.array(3)
-    preimage.u64(address.kind)
+    preimage.u64(owner.address.kind.code())
     preimage.array(2)
-    preimage.u64(kind)
+    preimage.u64(kind.code())
     preimage.bytes(key)
-    preimage.raw(address.attributes.canonical)
+    preimage.raw(owner.attributes())
     let hashed: [u8; 32] = [0; 32]
     headers.sha3_256(preimage.view_of(), mut hashed)?
     let root: [u8; 28] = [0; 28]
     headers.blake2b(hashed, mut root)?
-    address.kind == kind && root == address.root
+    owner.address.kind == kind && root == owner.address.root
 }
 
 // `calculateTxSizeLinear`: summand + ceiling(multiplier * size), at most the Lovelace maximum.

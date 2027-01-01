@@ -64,13 +64,14 @@ pub fn Change.byron_updates(c: Change) -> Option<view byronupdate.State> from { 
 /// checked origin, magic, parent, slot order, block number and checkpoint. Tick the
 /// delegation map before using it for either a signature or an update vote.
 /// A committed block ([[State.reapply]]) has no signature check but those of update votes.
-fn Byron.apply(mut s: Byron, mut coins: utxo.Utxo, info: blocks.Block, raw: [u8], prepared: forecast.Prepared, mode: Mode)
-    -> ByronUndo needs { headers.Native } fails { ByronError, headers.NativeFault } {
+/// `ready` holds the witness verdicts that threads made ahead.
+fn Byron.apply(mut s: Byron, mut coins: utxo.Utxo, info: blocks.Block, raw: [u8], prepared: forecast.Prepared, mode: Mode,
+    mut ready: witnesses.Ready) -> ByronUndo needs { headers.Native } fails { ByronError, headers.NativeFault } {
     if info.header.kind > blocks.BYRON_MAIN { fail .WrongEra }
     let tick = s.delegates.tick(info.header.slot) catch { reason => fail .Delegation { reason } }
     let undo = ByronUndo { tick, fees: s.fees, updates: s.updates.clone() }
     try {
-        apply_byron(mut s, mut coins, info, raw, prepared, mode, mut undo)?
+        apply_byron(mut s, mut coins, info.header.slot, raw, prepared, mode, mut ready, mut undo)?
     } catch {
         problem => {
             s.revert(mut coins, move undo)?
@@ -95,65 +96,71 @@ pub fn Byron.revert(mut s: Byron, mut coins: utxo.Utxo, move undo: ByronUndo) fa
     s.fees = undo.fees
 }
 
-priv fn apply_byron(mut s: Byron, mut coins: utxo.Utxo, info: blocks.Block, raw: [u8], prepared: forecast.Prepared,
-    mode: Mode, mut undo: ByronUndo) needs { headers.Native } fails { ByronError, headers.NativeFault } {
-    let body = byronbody.verify(raw) catch {
+priv fn apply_byron(mut s: Byron, mut coins: utxo.Utxo, slot: u64, raw: [u8], prepared: forecast.Prepared,
+    mode: Mode, mut ready: witnesses.Ready, mut undo: ByronUndo)
+    needs { headers.Native } fails { ByronError, headers.NativeFault } {
+    // The block is decoded once, for every part of the ledger.
+    let block = byronbody.verify(raw) catch {
         byronbody.Malformed { at, what } => fail .Decode { at, what },
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
         reason => fail .Proof { reason },
     }
-    let slot = info.header.slot
-    let boundary = info.header.kind == blocks.BYRON_BOUNDARY
-    let signed: Option<byroncert.Verified> = if !boundary {
-        let header = raw[info.start..info.end]
-        let verified = try {
-            match mode {
-                .Reapply { .. } => byroncert.reapply(header, s.magic, s.delegates.map())?,
-                .Validate => match prepared {
-                    .Byron { proof } => byroncert.verify_prepared(header, s.magic, s.delegates.map(), proof)?,
-                    .Praos { .. } | .Direct => byroncert.verify(header, s.magic, s.delegates.map())?,
-                },
+    match block {
+        .Boundary { epoch, number, size } => {
+            s.updates.apply_boundary(epoch, number, size) catch {
+                byronbody.Malformed { at, what } => fail .Decode { at, what },
+                reason => fail .Votes { reason },
             }
-        } catch {
-            byroncert.Malformed { at, what } => fail .Decode { at, what },
-            headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
-            reason => fail .Header { reason },
-        }
-        let delta = s.window.apply(consensus.Signer { slot, genesis: verified.genesis }) catch {
-            reason => fail .SignatureWindow { reason },
-        }
-        undo.window = .Some(delta)
-        .Some(verified)
-    } else { .None }
-    try {
-        if signed is .Some(header) {
-            s.updates.apply_verified(s.delegates.map(), header, raw)?
-        } else {
-            s.updates.apply_block(s.delegates.map(), raw)?
-            return
+        },
+        .Main(main) => apply_main_block(mut s, mut coins, slot, main, prepared, mode, mut ready, mut undo)?,
+    }
+}
+
+priv fn apply_main_block(mut s: Byron, mut coins: utxo.Utxo, slot: u64, block: byronbody.MainBlock,
+    prepared: forecast.Prepared, mode: Mode, mut ready: witnesses.Ready, mut undo: ByronUndo)
+    needs { headers.Native } fails { ByronError, headers.NativeFault } {
+    let verified = try {
+        match mode {
+            .Reapply { .. } | .Again => byroncert.reapply(block.header, s.magic, s.delegates.map())?,
+            .Validate => match prepared {
+                .Byron { proof } => byroncert.verify_prepared(block.header, s.magic, s.delegates.map(), proof)?,
+                .Praos { .. } | .Direct => byroncert.verify(block.header, s.magic, s.delegates.map())?,
+            },
         }
     } catch {
-        byronupdate.Malformed { at, what } => fail .Decode { at, what },
+        byroncert.Malformed { at, what } => fail .Decode { at, what },
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        reason => fail .Header { reason },
+    }
+    let delta = s.window.apply(consensus.Signer { slot, genesis: verified.genesis }) catch {
+        reason => fail .SignatureWindow { reason },
+    }
+    undo.window = .Some(delta)
+    try { s.updates.apply_verified(s.delegates.map(), verified, block)? } catch {
+        byronbody.Malformed { at, what } => fail .Decode { at, what },
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
         reason => fail .Votes { reason },
     }
     try {
-        let payload = byroncert.delegation_payload(raw)?
+        let payload = block.delegation
         undo.scheduled = .Some(if mode is .Validate { s.delegates.apply(slot, payload)? } else { s.delegates.reapply(slot, payload)? })
     } catch {
         byroncert.Malformed { at, what } => fail .Decode { at, what },
         headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
         reason => fail .Delegation { reason },
     }
-    if body.tx_count == 0 { return }
+    if block.txs.is_empty() { return }
     let rules = s.payment_rules(s.updates.parameters())?
     try {
-        let txs = byrontx.parse_block(raw)?
         // Give the validator only the inputs on this branch. It resolves dependencies
         // inside the block, and checks every witness before we change the output set.
         let external = Vec.new<byrontx.Entry>()
-        for tx in txs { known_outputs(coins, tx.inputs, mut external)? }
-        let effects = if mode is .Validate { byrontx.resolve(txs, external, rules)? } else { byrontx.reapply(txs, external, rules)? }
+        for tx in block.txs { known_outputs(coins, tx.inputs, mut external)? }
+        let effects = if mode is .Validate {
+            byrontx.resolve_ready(block.txs, external, rules, mut ready)?
+        } else {
+            byrontx.reapply(block.txs, external, rules)?
+        }
         for effect in effects {
             undo.txs.push(spend_payment(mut coins, effect)?)
             s.fees += effect.fee

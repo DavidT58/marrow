@@ -299,6 +299,10 @@ struct marrow_store_worker {
     rocksdb_writebatch_t *batch;
     int32_t dir;
     uint8_t sync;
+    // The file of the last append of each kind, or -1. It stays open, so that a commit needs no free
+    // descriptor, unless it begins a segment.
+    int fd[2];
+    uint32_t segment[2];
     int quit;
     // The result of the last job: a negated errno, or the message of RocksDB.
     int64_t failed;
@@ -333,38 +337,39 @@ static int64_t job_read(struct marrow_store_worker *w, char **error) {
     return 0;
 }
 
-static int64_t sync_close(int *fd) {
-    if (*fd < 0) return 0;
-    int64_t failed = fdatasync(*fd) ? -errno : 0;
-    (void)close(*fd);
+static int64_t sync_file(int fd) { return fdatasync(fd) ? -errno : 0; }
+
+static void close_file(int *fd) {
+    if (*fd >= 0) (void)close(*fd);
     *fd = -1;
-    return failed;
 }
 
 static int64_t job_write(struct marrow_store_worker *w, char **error) {
-    // The open file of each kind of segment.
-    int fd[2] = {-1, -1};
-    uint32_t segment[2] = {0, 0};
-    int created = 0;
+    // Whether this job appended to the open file of each kind, and whether it made a file.
+    int appended[2] = {0, 0}, created = 0;
     int64_t failed = 0;
     for (size_t at = 0; failed == 0 && at < w->in.len;) {
         struct append a;
         memcpy(&a, w->in.data + at, sizeof a);
         at += sizeof a;
-        if (fd[a.kind] >= 0 && segment[a.kind] != a.segment) failed = sync_close(&fd[a.kind]);
-        if (failed == 0 && fd[a.kind] < 0) {
+        int *fd = &w->fd[a.kind];
+        if (a.create || w->segment[a.kind] != a.segment) {
+            if (appended[a.kind]) failed = sync_file(*fd);
+            close_file(fd);
+            appended[a.kind] = 0;
+        }
+        if (failed == 0 && *fd < 0) {
             int64_t opened = marrow_store_file_open(w->dir, a.kind, a.segment, a.create ? 2 : 1);
             if (opened < 0) failed = opened;
-            else fd[a.kind] = (int)opened, segment[a.kind] = a.segment;
+            else *fd = (int)opened, w->segment[a.kind] = a.segment;
             created |= a.create;
         }
-        if (failed == 0) failed = marrow_store_file_write(fd[a.kind], a.offset, w->in.data + at, a.len);
+        if (failed == 0) failed = marrow_store_file_write(*fd, a.offset, w->in.data + at, a.len);
+        appended[a.kind] = 1;
         at += a.len;
     }
-    for (int i = 0; i < 2; i++) {
-        int64_t synced = sync_close(&fd[i]);
-        if (failed == 0) failed = synced;
-    }
+    for (int i = 0; failed == 0 && i < 2; i++)
+        if (appended[i]) failed = sync_file(w->fd[i]);
     if (failed == 0 && created && fsync(w->dir)) failed = -errno;
     // A record must not reach the disk before the bytes that it names.
     if (failed == 0) rocksdb_write(w->db, w->sync ? w->write : w->unsynced, w->batch, error);
@@ -394,6 +399,7 @@ static void *worker_run(void *arg) {
 }
 
 static void worker_free(struct marrow_store_worker *w) {
+    for (int i = 0; i < 2; i++) close_file(&w->fd[i]);
     rocksdb_writeoptions_destroy(w->write);
     rocksdb_writeoptions_destroy(w->unsynced);
     rocksdb_readoptions_destroy(w->read);
@@ -410,6 +416,7 @@ struct marrow_store_worker *marrow_store_worker_start(rocksdb_t *db) {
     struct marrow_store_worker *w = calloc(1, sizeof *w);
     if (w == NULL) return NULL;
     w->db = db;
+    w->fd[0] = w->fd[1] = -1;
     w->write = rocksdb_writeoptions_create();
     rocksdb_writeoptions_set_sync(w->write, 1);
     w->unsynced = rocksdb_writeoptions_create();

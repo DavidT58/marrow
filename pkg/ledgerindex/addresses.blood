@@ -1,7 +1,7 @@
 // The address index: for each unspent output a record without a value, under its address as the
 // ledger keeps it. A query for a few addresses reads their ranges of the index and merges them in
 // input order. The length of the address precedes it in the key, so a range holds no output of
-// another address.
+// another address. An [[AddressCache]] holds the same keys in memory for the tip of a small ledger.
 namespace ledgerindex
 
 /// A query for more distinct addresses filters one scan of the whole set instead: each address
@@ -11,11 +11,19 @@ priv const MAX_RANGES: u64 = 1024
 // addresses reads little ahead, and a long range soon reads by pages.
 priv const FIRST_SCAN: u64 = 4
 priv const RANGE_SCAN: u64 = 128
+// The largest set of outputs that an [[AddressCache]] indexes, and the most bytes of its keys.
+priv const CACHED_OUTPUTS: u64 = 65_536
+priv const CACHED_BYTES: u64 = 8_388_608
+// One call of a build indexes pages of this many outputs until this time has passed.
+priv const BUILD_PAGE: u64 = 256
+priv const BUILD_NS: u64 = 4_000_000
 
 priv fn address_prefix(address: [u8]) -> Vec<u8> fails { Error } {
     if !indexable(address) { fail .Ledger { reason: "an address that the index cannot hold" } }
-    let length = address.len().to_u16()
-    let key: Vec<u8> = [ADDRESS, (length >> 8).to_u8(), (length & 0xff).to_u8()]
+    // Room for the input that completes an index key.
+    let key = Vec.with_capacity<u8>(3 + address.len() + INPUT_BYTES)
+    key.push(ADDRESS)
+    key.push_u16_be(address.len().to_u16())
     key.push_bytes(address)
     key
 }
@@ -34,6 +42,70 @@ priv fn address_key(input: transaction.Input, cell: utxo.Cell) -> Vec<u8> fails 
     key
 }
 
+/// The address index of the ledger at one point, in memory: the keys of the stored index, so that a
+/// query by address at that point reads no index record of the store. Only such a query builds it,
+/// from the committed set of the live ledger, in parts. It stays for its point while the ledger
+/// holds pending transactions or moves on. A query at another committed point replaces it.
+pub struct AddressCache {
+    priv at: Option<wire.Tip> = .None
+    priv keys: std.BTreeSet<Vec<u8>> = std.BTreeSet.new()
+    // The bytes of the keys. Past `max_bytes` the set of `at` is not indexed.
+    priv bytes: u64 = 0
+    // The last output that is indexed; `whole` once all are.
+    priv last: Option<transaction.Input> = .None
+    priv whole: bool = false
+    priv max_outputs: u64 = CACHED_OUTPUTS
+    priv max_bytes: u64 = CACHED_BYTES
+    priv build_ns: u64 = BUILD_NS
+}
+
+pub fn AddressCache.new() -> AddressCache { AddressCache {} }
+
+// Indexes a further part of `set`, the committed outputs at `at`, into `c`. True while parts are
+// left. A set past the bounds is not indexed: its queries read the store.
+priv fn extend_cache(mut c: AddressCache, at: wire.Tip, set: utxo.Utxo) -> bool fails { Error } {
+    if set.len() > c.max_outputs { return false }
+    // Dropping the index of another point counts to the time of this part.
+    let deadline = std.perf.now_ns() + c.build_ns
+    if c.at != .Some(at) {
+        c.keys.clear()
+        c.bytes = 0
+        c.last = .None
+        c.whole = false
+        c.at = .Some(at)
+    }
+    while !c.whole && c.bytes <= c.max_bytes {
+        c.add_page(set)?
+        if std.perf.now_ns() >= deadline { break }
+    }
+    !c.whole && c.bytes <= c.max_bytes
+}
+
+priv fn AddressCache.add_page(mut c: AddressCache, set: utxo.Utxo) fails { Error } {
+    let lower: std.Bound<transaction.Input> = if c.last is .Some(input) { .Excluded { value: input } } else { .Unbounded }
+    let count: u64 = 0
+    try {
+        set.ordered().for_each_range(lower, .Unbounded) { input, cell =>
+            let key = address_key(input, cell)?
+            c.bytes += key.len()
+            let _ = c.keys.insert(move key)
+            count += 1
+            if count == BUILD_PAGE || c.bytes > c.max_bytes { fail PageEnd { last: input } }
+        }
+        c.whole = true
+    } catch {
+        PageEnd { last } => c.last = .Some(last),
+        _ => ?,
+    }
+    if c.bytes > c.max_bytes { c.keys.clear() }
+}
+
+// The keys of `c`, once they are the whole index at `at`.
+priv fn cached_keys(c: AddressCache, at: wire.Tip) -> Option<view std.BTreeSet<Vec<u8>>> from { c } {
+    if c.whole && c.at == .Some(at) { return .Some(c.keys) }
+    .None
+}
+
 // The range of one address of a query, and the inputs that its last scan read ahead.
 priv struct Range {
     prefix: Vec<u8>
@@ -44,6 +116,16 @@ priv struct Range {
     size: u64
     done: bool
 }
+
+// Takes the entry `key` of the range into the inputs that wait.
+priv fn Range.take(mut r: Range, key: [u8]) fails { Error } {
+    if key.len() != r.prefix.len() + INPUT_BYTES { fail .Corrupt { reason: "a bad address index key" } }
+    r.waiting.push_back(read_input(key[r.prefix.len()..]))
+}
+
+// A read of a range from memory stops: at a key of another address, or `full`.
+@derive(Copy)
+priv struct RangeEnd { full: bool }
 
 // The first input of a range that is not written yet.
 @derive(Copy, Eq, Ord)
@@ -80,26 +162,42 @@ priv fn merge_of(wanted: Option<localanswers.Addresses>, coins: Option<view utxo
     .Some(Merge { ranges, heads: std.BinaryHeap.new(), opened: 0 })
 }
 
-priv fn read_range(db: store.Store, pin: store.Pin, mut range: Range) needs { store.Native } fails { Error } {
-    let page = pin.scan(db, range.from.view_of(), range.size, .Prefix(range.prefix.len())) catch { e => fail .Store { error: e } }
-    for entry in page {
-        let key = entry.key.view_of()
-        if key.len() != range.prefix.len() + INPUT_BYTES { fail .Corrupt { reason: "a bad address index key" } }
-        range.waiting.push_back(read_input(key[range.prefix.len()..]))
-    }
-    // Nothing waited before: fewer entries than asked for end the range.
-    if range.waiting.len() < range.size {
-        range.done = true
+// Reads the next entries of `range` from `keys`, the index at the pin's point, when it is in memory,
+// else from the store. Both hold the same keys, so either continues where the other stopped.
+priv fn read_range(db: store.Store, pin: store.Pin, keys: Option<view std.BTreeSet<Vec<u8>>>, mut range: Range)
+    needs { store.Native } fails { Error } {
+    // Nothing waited before: the read ends the range unless it takes all that it asks for.
+    if keys is .Some(held) {
+        let lower: std.Bound<Vec<u8>> = .Included { value: range.from.clone() }
+        range.done = try {
+            held.for_each_range(lower, .Unbounded) { key =>
+                let at = key.view_of()
+                if !std.bytes.starts_with(at, range.prefix.view_of()) { fail RangeEnd { full: false } }
+                range.take(at)?
+                if range.waiting.len() == range.size { fail RangeEnd { full: true } }
+            }
+            true
+        } catch {
+            RangeEnd { full } => !full,
+            _ => ?,
+        }
     } else {
-        range.from = std.mem.take(mut page[page.len() - 1].key)
+        let page = pin.scan(db, range.from.view_of(), range.size, .Prefix(range.prefix.len())) catch { e => fail .Store { error: e } }
+        for entry in page { range.take(entry.key.view_of())? }
+        range.done = range.waiting.len() < range.size
+    }
+    if !range.done && range.waiting.back() is .Some(last) {
+        range.from.truncate(range.prefix.len())
+        push_input(mut range.from, last)
         range.from.push(0)
         range.size = std.num.min(range.size * 2, RANGE_SCAN)
     }
 }
 
 // Takes the next input of range `at` into the heads, reading on when none waits.
-priv fn advance(db: store.Store, pin: store.Pin, mut merge: Merge, at: u64) needs { store.Native } fails { Error } {
-    if merge.ranges[at].waiting.is_empty() && !merge.ranges[at].done { read_range(db, pin, mut merge.ranges[at])? }
+priv fn advance(db: store.Store, pin: store.Pin, keys: Option<view std.BTreeSet<Vec<u8>>>, mut merge: Merge, at: u64)
+    needs { store.Native } fails { Error } {
+    if merge.ranges[at].waiting.is_empty() && !merge.ranges[at].done { read_range(db, pin, keys, mut merge.ranges[at])? }
     if merge.ranges[at].waiting.pop_front() is .Some(input) {
         merge.heads.push(std.Reverse.new(Head { input, range: at }))
     }
@@ -108,11 +206,11 @@ priv fn advance(db: store.Store, pin: store.Pin, mut merge: Merge, at: u64) need
 // Visits at most `limit` of the next outputs in input order. True when none is left. The
 // first calls only read the ranges, at most `limit` of them each, so a page does bounded work.
 priv fn merge_page(db: store.Store, pin: store.Pin, coins: Option<view utxo.Utxo>,
-    mut merge: Merge, limit: u64, visit: StoredOutput -> Result<(), Error>)
+    keys: Option<view std.BTreeSet<Vec<u8>>>, mut merge: Merge, limit: u64, visit: StoredOutput -> Result<(), Error>)
     -> bool needs { store.Native } fails { Error } {
     if merge.opened < merge.ranges.len() {
         let end = std.num.min(merge.opened + limit, merge.ranges.len())
-        for at in merge.opened..end { advance(db, pin, mut merge, at)? }
+        for at in merge.opened..end { advance(db, pin, keys, mut merge, at)? }
         merge.opened = end
         if end < merge.ranges.len() { return false }
     }
@@ -122,7 +220,7 @@ priv fn merge_page(db: store.Store, pin: store.Pin, coins: Option<view utxo.Utxo
         if !visit_input(db, pin, coins, head.input, visit)? {
             fail .Corrupt { reason: "the address index names a missing output" }
         }
-        advance(db, pin, mut merge, head.range)?
+        advance(db, pin, keys, mut merge, head.range)?
     }
     merge.heads.is_empty()
 }

@@ -238,3 +238,221 @@ test "the address index answers as the ledger does, at each height and after a r
         db.unpin(move pin)
     }
 }
+
+// Outputs for a live ledger: of 600, every sixth at `b`, the others at `a`, half of those with
+// trailing bytes that the ledger drops. With the genesis set they take three pages of a build.
+priv fn crowd() -> Vec<utxo.Entry> {
+    let a = enterprise(0xaa)
+    let trailing = enterprise(0xaa)
+    trailing.push_bytes(b"\x01\x02")
+    let b = base_address(0xbb)
+    let entries: Vec<utxo.Entry> = []
+    for i in 0..600u64 {
+        let at: [u8] = if i % 6 == 0 { b.view_of() } else if i % 2 == 0 { a.view_of() } else { trailing.view_of() }
+        entries.push(made(i, at, 1 + i))
+    }
+    entries
+}
+
+// Applies the stored block `raw` to `state`, then changes its outputs by `spent` and `new`.
+priv fn grow(mut state: ledger.State, raw: [u8], spent: [transaction.Input], move new: Vec<utxo.Entry>)
+    -> (ledger.Change, utxo.Undo) needs { headers.Native, plutus.Native }
+    fails { ledger.Error, utxo.Error, headers.NativeFault } {
+    let change = state.apply(raw)?
+    let undo = state.coins.replace(spent, move new)?
+    (change, undo)
+}
+
+// [[grow]], and commits the block to `db` with its index records.
+priv fn adopt(mut db: store.Store, mut state: ledger.State, raw: [u8], spent: [transaction.Input], move new: Vec<utxo.Entry>)
+    needs { headers.Native, plutus.Native, store.Native }
+    fails { ledger.Error, utxo.Error, store.Error, Error, headers.NativeFault } {
+    let (change, undo) = grow(mut state, raw, spent, move new)?
+    let changes = writes(state, change)?
+    // The records of the first block list the whole set.
+    if state.height > 1 { put_outputs(state.coins, [undo], false, mut changes)? }
+    let tip = db.tip().point
+    let _ = db.commit(tip, tip, [stored(raw, change, move changes)])?
+}
+
+priv fn address_scan(db: store.Store, pin: store.Pin, addresses: [Vec<u8>]) -> OutputScan
+    needs { store.Native } fails { Error } {
+    let list: Vec<[u8]> = []
+    for data in addresses { list.push(data.view_of()) }
+    let raw: Vec<u8> = [0x81, 0x06]
+    let request = acquire.LedgerRequest { era: .Babbage, query: .UtxoByAddress { addresses: list }, raw: raw.view_of() }
+    let .Some(scan) = output_scan(db, pin, request)? else { fail .Unsupported }
+    scan
+}
+
+priv fn record(row: StoredOutput, mut found: Vec<(transaction.Input, Vec<u8>)>) -> Result<(), Error> {
+    found.push((row.input, row.data.to_vec()))
+    .Ok(())
+}
+
+// The answer that the store gives at `pin`.
+priv fn from_store(db: store.Store, pin: store.Pin, addresses: [Vec<u8>]) -> Vec<(transaction.Input, Vec<u8>)>
+    needs { store.Native } fails { Error } {
+    let scan = address_scan(db, pin, addresses)?
+    let found: Vec<(transaction.Input, Vec<u8>)> = []
+    while !scan.next(db, pin, .None, { row => record(row, mut found) })? {}
+    found
+}
+
+// The answer of a scan that keeps `cache`, with the live ledger at hand, and the calls that it took.
+priv fn from_cache(db: store.Store, pin: store.Pin, state: ledger.State, mut cache: AddressCache, addresses: [Vec<u8>])
+    -> (Vec<(transaction.Input, Vec<u8>)>, u64) needs { store.Native } fails { Error } {
+    let scan = address_scan(db, pin, addresses)?
+    let found: Vec<(transaction.Input, Vec<u8>)> = []
+    let calls: u64 = 1
+    while !scan.next_cached(db, pin, .Some(state), mut cache, { _ => false }, { row => record(row, mut found) })? { calls += 1 }
+    (found, calls)
+}
+
+test "the index in memory answers as the store does, across a new block and a rollback" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("cache")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let chain = prefix()?
+        let state = prime()?
+        adopt(mut db, mut state, chain[0].view_of(), [], crowd())?
+        let first = db.pin(1)?
+        let at_a: Vec<Vec<u8>> = [enterprise(0xaa)]
+        let at_b: Vec<Vec<u8>> = [base_address(0xbb)]
+        let both: Vec<Vec<u8>> = [base_address(0xbb), enterprise(0xaa)]
+        let cache = AddressCache.new()
+        cache.build_ns = 0
+
+        // The first query builds the index, a page a call; the next one at the point only reads it.
+        assert state.coins.len() > 2 * BUILD_PAGE && state.coins.len() <= 3 * BUILD_PAGE
+        let (found, calls) = from_cache(db, first, state, mut cache, at_b.view_of())?
+        assert found == from_store(db, first, at_b.view_of())? && found.len() == 100 && calls == 3
+        let (found, calls) = from_cache(db, first, state, mut cache, at_b.view_of())?
+        assert found == from_store(db, first, at_b.view_of())? && calls == 1
+        assert from_cache(db, first, state, mut cache, both.view_of())?.0 == from_store(db, first, both.view_of())?
+
+        // A scan of `a` has read part of its range when a block replaces the tip and the index.
+        let half = address_scan(db, first, at_a.view_of())?
+        let kept: Vec<(transaction.Input, Vec<u8>)> = []
+        assert !half.next_cached(db, first, .Some(state), mut cache, { _ => false }, { row => record(row, mut kept) })?
+        assert kept.len() == OUTPUT_PAGE
+        let a = enterprise(0xaa)
+        adopt(mut db, mut state, chain[1].view_of(), [nth(1), nth(6)], [made(600, a.view_of(), 7)])?
+        let second = db.pin(2)?
+        for addresses in [at_a.view_of(), at_b.view_of(), both.view_of()] {
+            assert from_cache(db, second, state, mut cache, addresses)?.0 == from_store(db, second, addresses)?
+        }
+        // The rest of it comes from the store, where the range goes on.
+        while !half.next_cached(db, first, .Some(state), mut cache, { _ => false }, { row => record(row, mut kept) })? {}
+        assert kept == from_store(db, first, at_a.view_of())? && kept.len() == 500
+
+        // A rollback brings back the first point, and the index of it.
+        let _ = db.commit(db.tip().point, first.tip().point, [])?
+        let restored = prime()?
+        let _ = grow(mut restored, chain[0].view_of(), [], crowd())?
+        let third = db.pin(1)?
+        assert from_cache(db, third, restored, mut cache, at_a.view_of())?.0 == kept
+        // The pin of the dropped block reads the store and leaves the index to the live ledger.
+        assert from_cache(db, second, restored, mut cache, at_a.view_of())?.0 == from_store(db, second, at_a.view_of())?
+        let (found, calls) = from_cache(db, third, restored, mut cache, at_b.view_of())?
+        assert found == from_store(db, third, at_b.view_of())? && calls == 1
+        db.unpin(move first)
+        db.unpin(move second)
+        db.unpin(move third)
+    }
+}
+
+test "the index in memory stands in for the store while the live ledger holds pending transactions" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("cache")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let state = prime()?
+        let chain = prefix()?
+        let raw = chain[0].clone()
+        let (change, _) = grow(mut state, raw.view_of(), [], crowd())?
+        // A store without its address index lists nothing at an address.
+        let changes: Vec<store.Write> = []
+        for write in move writes(state, change)? {
+            if write is .Put { key, .. } && key[0] == ADDRESS { continue }
+            changes.push(move write)
+        }
+        let _ = db.commit(db.tip().point, db.tip().point, [stored(raw.view_of(), change, move changes)])?
+        let pin = db.pin(1)?
+        let at_a: Vec<Vec<u8>> = [enterprise(0xaa)]
+        assert from_store(db, pin, at_a.view_of())?.is_empty()
+        let cache = AddressCache.new()
+        let found = from_cache(db, pin, state, mut cache, at_a.view_of())?.0
+        assert found.len() == 500
+        // A prospective spend changes neither the index nor the answer at the committed point.
+        let _ = state.begin_pending(change.block.header.slot + 1)?
+        let undo = state.coins.replace([nth(2)], [])?
+        assert from_cache(db, pin, state, mut cache, at_a.view_of())?.0 == found
+        state.coins.revert(move undo)?
+        state.clear_pending()?
+        // With an empty block above the durable point, a fresh cache must
+        // still use the live set. This store has no address keys to fall back to.
+        let change = state.apply(chain[1].view_of())?
+        assert change.outputs().is_empty()
+        let other = AddressCache.new()
+        let scan = address_scan(db, pin, at_a.view_of())?
+        let kept: Vec<(transaction.Input, Vec<u8>)> = []
+        while !scan.next_cached(db, pin, .Some(state), mut other, { p => p == pin.tip().point },
+            { row => record(row, mut kept) })? {}
+        assert kept == found
+        db.unpin(move pin)
+    }
+}
+
+test "pending transactions, a tip that moves and the bounds leave the answer to the store" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native } {
+        let dir = std.test.TempDir.with_prefix("cache")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity(), true)?
+        defer db.close()
+        let chain = prefix()?
+        let state = prime()?
+        adopt(mut db, mut state, chain[0].view_of(), [], crowd())?
+        let first = db.pin(1)?
+        let at_a: Vec<Vec<u8>> = [enterprise(0xaa)]
+        let want = from_store(db, first, at_a.view_of())?
+
+        // No build from a ledger with pending transactions.
+        let cache = AddressCache.new()
+        let _ = state.begin_pending(232)?
+        let undo = state.coins.replace([nth(2)], [])?
+        assert from_cache(db, first, state, mut cache, at_a.view_of())?.0 == want && cache.at is .None
+        state.coins.revert(move undo)?
+        state.clear_pending()?
+
+        // The ledger moves on while the index is half built.
+        cache.build_ns = 0
+        let scan = address_scan(db, first, at_a.view_of())?
+        let found: Vec<(transaction.Input, Vec<u8>)> = []
+        assert !scan.next_cached(db, first, .Some(state), mut cache, { _ => false }, { row => record(row, mut found) })?
+        assert found.is_empty() && !cache.whole
+        adopt(mut db, mut state, chain[1].view_of(), [nth(1)], [])?
+        while !scan.next_cached(db, first, .Some(state), mut cache, { _ => false }, { row => record(row, mut found) })? {}
+        assert found == want && !cache.whole
+
+        // A set past a bound is not indexed, and no call waits for its index.
+        let second = db.pin(2)?
+        let at_b: Vec<Vec<u8>> = [base_address(0xbb)]
+        let few = AddressCache.new()
+        few.max_outputs = 10
+        let (found, calls) = from_cache(db, second, state, mut few, at_b.view_of())?
+        assert found == from_store(db, second, at_b.view_of())? && calls == 1 && few.at is .None
+        let small = AddressCache.new()
+        small.max_bytes = 1_000
+        small.build_ns = 0
+        for _ in 0..2u64 {
+            let (found, calls) = from_cache(db, second, state, mut small, at_b.view_of())?
+            assert found == from_store(db, second, at_b.view_of())? && calls == 1 && small.keys.is_empty()
+        }
+        db.unpin(move first)
+        db.unpin(move second)
+    }
+}

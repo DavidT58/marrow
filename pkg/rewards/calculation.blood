@@ -1,0 +1,194 @@
+// The calculation of one epoch's reward update in parts (`startStep`, `pulseStep` and
+// `completeRupd`). The result does not depend on the parts.
+namespace rewards
+
+// What one pool of the snapshot made and holds.
+@derive(Copy)
+priv struct Tally {
+    blocks: u64
+    stake: u64
+    // The stake of the owners that delegate to it.
+    owned: u64
+}
+
+// What the rewards of each pool come from.
+@derive(Copy)
+priv struct Round {
+    pot: Pot,
+    // The blocks of all pools in the epoch before.
+    made: u64,
+    active: u64,
+    // `d >= 0.8`.
+    full: bool,
+    // The lovelace outside the reserves.
+    total: u64,
+}
+
+// What a part goes through: the stakers of the snapshot, its pools, and the stakers again.
+@derive(Copy, Eq)
+priv enum Phase {
+    Stake
+    Pools
+    Members
+    Finished
+}
+
+// No pool whose member rewards the staker gets, or no member reward in the pool.
+priv const NONE: u32 = 0xffff_ffff
+
+// A pool takes about as long as this many stakers.
+priv const POOL_WEIGHT: u64 = 64
+
+/// A [[calculate]] that goes on in parts. Each call gets the same snapshot.
+pub struct Calculation {
+    priv params: Params
+    priv epoch: Epoch
+    priv phase: Phase = .Stake
+    // Where the next part of the phase starts.
+    priv at: u64 = 0
+    priv index: staking.PoolIndex
+    priv tallies: Vec<Tally>
+    // The blocks of all pools.
+    priv made: u64
+    // The stake of the stakers so far.
+    priv active: u64 = 0
+    // For each staker the position of the pool whose member rewards it can get.
+    priv member_of: Vec<u32>
+    // From the end of the stake phase on.
+    priv round: Option<Round> = .None
+    priv performance: Vec<Performance> = []
+    priv pools: Vec<PoolReward> = []
+    priv splits: Vec<Split> = []
+    // For each pool the position of its split.
+    priv split_of: Vec<u32>
+    // The leader rewards; from the end of the pool phase on in the order of `rewards`, where the
+    // first `placed` of them are.
+    priv leaders: Vec<Reward> = []
+    priv placed: u64 = 0
+    priv rewards: Vec<Reward> = []
+}
+
+/// The start of a [[calculate]] with these inputs.
+pub fn Calculation.new(params: Params, epoch: Epoch, snapshot: staking.Snapshot, blocks: [Blocks])
+    -> Calculation fails { Error }
+{
+    check(params, epoch)?
+    let index = staking.PoolIndex.new([pool.id for pool in snapshot.pools])
+    let tallies: Vec<Tally> = Vec.filled(snapshot.pools.len(), Tally { blocks: 0, stake: 0, owned: 0 })
+    let made = count_blocks(snapshot.pools, index, blocks, mut tallies)?
+    Calculation {
+        params: params.clone(), epoch, index, tallies, made,
+        member_of: Vec.with_capacity(snapshot.stakers.len()),
+        split_of: Vec.filled(snapshot.pools.len(), NONE),
+    }
+}
+
+/// Goes on with at most `most` stakers, or as many pools as take that long. True when only
+/// [[Calculation.finish]] is left. `registered` is that of [[calculate]].
+pub fn Calculation.step(
+    mut c: Calculation, snapshot: staking.Snapshot, most: u64, registered: address.Credential -> bool,
+) -> bool fails { Error } {
+    let (all, part) = if c.phase == .Pools {
+        (snapshot.pools.len(), std.num.max(most / POOL_WEIGHT, 1))
+    } else {
+        (snapshot.stakers.len(), most)
+    }
+    let end = c.at + std.num.min(part, all - c.at)
+    match c.phase {
+        .Stake => c.active = count_stake(snapshot, c.index, c.at, end, c.active, mut c.tallies, true, mut c.member_of)?,
+        .Pools => c.share(snapshot.pools, end, registered)?,
+        .Members => c.pay(snapshot.stakers, end, registered)?,
+        .Finished => return true,
+    }
+    c.at = end
+    if end < all { return false }
+    c.at = 0
+    match c.phase {
+        .Stake => {
+            c.round = .Some(round(c.params, c.epoch, c.made, c.active)?)
+            c.phase = .Pools
+        }
+        .Pools => {
+            c.leaders.sort_by { a, b =>
+                match std.Ord.cmp(a.credential, b.credential) {
+                    .Equal => std.bytes.cmp(a.pool, b.pool),
+                    other => other,
+                }
+            }
+            c.rewards = Vec.with_capacity(snapshot.stakers.len() + c.leaders.len())
+            c.phase = .Members
+        }
+        _ => c.phase = .Finished,
+    }
+    c.phase == .Finished
+}
+
+/// The update, after [[Calculation.step]] returned true.
+pub fn Calculation.finish(move c: Calculation) -> Update fails { Error } {
+    let done = c
+    assert done.phase == .Finished
+    let .Some(round) = done.round else { fail Error.Overflow }
+    let rewards = std.mem.take(mut done.rewards)
+    // The operators after the last member.
+    for i in done.placed..done.leaders.len() { rewards.push(done.leaders[i].clone()) }
+    let paid = delivered(rewards, done.params.protocol_major)?
+    Update {
+        treasury: round.pot.treasury,
+        reserves: reserves_change(round.pot, paid)?,
+        fees: done.epoch.fees,
+        pot: round.pot.rewards,
+        rewards,
+        protocol_major: done.params.protocol_major,
+        performance: std.mem.take(mut done.performance),
+        pools: std.mem.take(mut done.pools),
+    }
+}
+
+// The performance, the pot and the operator's reward of the pools from `c.at` to `end`.
+priv fn Calculation.share(
+    mut c: Calculation, pools: [staking.PoolSnapshot], end: u64, registered: address.Credential -> bool,
+) fails { Error } {
+    let .Some(round) = c.round else { fail Error.Overflow }
+    let prefilter = c.params.asks_accounts()
+    let supply = big(round.total)
+    let d = c.params.d ?? updates.Ratio { num: 0, den: 1 }
+    let decentralisation = nearest_f64(big(d.num), big(d.den))
+    for at in c.at..end {
+        let pool = pools[at]
+        let tally = c.tallies[at]
+        let t = leader_probability(c.epoch.active_slots, nearest_f64(big(tally.stake), supply), decentralisation)
+        c.performance.push(Performance { pool: pool.id, likelihood: likelihood(tally.blocks, t, c.epoch.slots) })
+        if tally.blocks == 0 { continue }
+        let reward = pool_reward(c.params, round, pool, tally)?
+        c.pools.push(reward)
+        let account = pool.params.reward_account.credential
+        if !prefilter || registered(account) {
+            c.leaders.push(Reward { credential: account, kind: .Leader, pool: pool.id, amount: reward.leader })
+        }
+        if reward.pot > pool.params.cost {
+            c.split_of[at] = c.splits.len().to_u32()
+            c.splits.push(split(reward.pot, pool.params.cost, pool.params.margin, tally.stake))
+        }
+    }
+}
+
+// The member rewards of the stakers from `c.at` to `end`, with the operators before each of them.
+priv fn Calculation.pay(
+    mut c: Calculation, stakers: [staking.Staker], end: u64, registered: address.Credential -> bool,
+) fails { Error } {
+    let prefilter = c.params.asks_accounts()
+    for i in c.at..end {
+        let at = c.member_of[i]
+        if at == NONE { continue }
+        let of = c.split_of[at.to_u64()]
+        if of == NONE { continue }
+        let staker = stakers[i]
+        let amount = member_reward(c.splits[of.to_u64()], staker.stake)?
+        if amount == 0 || (prefilter && !registered(staker.credential)) { continue }
+        while c.placed < c.leaders.len() && c.leaders[c.placed].credential <= staker.credential {
+            c.rewards.push(c.leaders[c.placed].clone())
+            c.placed += 1
+        }
+        c.rewards.push(Reward { credential: staker.credential, kind: .Member, pool: staker.pool, amount })
+    }
+}

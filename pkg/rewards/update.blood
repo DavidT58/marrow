@@ -1,5 +1,4 @@
-// The calculation of one epoch's reward update (`startStep` and `completeRupd` in one pass) and
-// what it pays.
+// The inputs and the result of one epoch's reward calculation, and what it pays.
 namespace rewards
 
 /// The protocol parameters of the epoch before the one that calculates (`prevPParams`). Ratios are
@@ -29,6 +28,10 @@ pub fn Params.from_updates(params: updates.Params) -> Params {
         protocol_major: params.protocol_version.major,
     }
 }
+
+/// Whether only a registered account gets a reward, so that [[calculate]] asks for the accounts. From
+/// protocol 7 on, only the boundary that pays looks at them.
+pub fn Params.asks_accounts(p: Params) -> bool { p.protocol_major <= 6 }
 
 /// The values of the epoch that calculates, besides the parameters, the stake and the blocks.
 @derive(Copy, Eq, Show)
@@ -156,31 +159,6 @@ pub enum Error {
     Overflow
 }
 
-// What one pool of the snapshot made and holds.
-@derive(Copy)
-priv struct Tally {
-    blocks: u64
-    stake: u64
-    // The stake of the owners that delegate to it.
-    owned: u64
-}
-
-// What the rewards of each pool come from.
-@derive(Copy)
-priv struct Round {
-    pot: Pot,
-    // The blocks of all pools in the epoch before.
-    made: u64,
-    active: u64,
-    // `d >= 0.8`.
-    full: bool,
-    // The lovelace outside the reserves.
-    total: u64,
-}
-
-// No pool whose member rewards the staker gets, or no member reward in the pool.
-priv const NONE: u32 = 0xffff_ffff
-
 /// The reward update of an epoch. `snapshot` is the go snapshot, `blocks` the blocks of the epoch
 /// before in ascending order of pool, and `registered` tells which credentials have an account when
 /// the calculation starts. Only rounds before protocol 7 ask it.
@@ -191,61 +169,9 @@ pub fn calculate(
     blocks: [Blocks],
     registered: address.Credential -> bool,
 ) -> Update fails { Error } {
-    let tallies: Vec<Tally> = Vec.filled(snapshot.pools.len(), Tally { blocks: 0, stake: 0, owned: 0 })
-    // For each staker the position of the pool whose member rewards it can get.
-    let member_of: Vec<u32> = Vec.with_capacity(snapshot.stakers.len())
-    let round = begin(params, epoch, snapshot, blocks, mut tallies, true, mut member_of)?
-    let pot = round.pot
-    let prefilter = params.protocol_major <= 6
-
-    let performance = performances(params, epoch, snapshot.pools, tallies)
-
-    let leaders: Vec<Reward> = []
-    let pools: Vec<PoolReward> = []
-    let splits: Vec<Split> = []
-    let split_of: Vec<u32> = Vec.filled(snapshot.pools.len(), NONE)
-    let i: u64 = 0
-    for pool in snapshot.pools {
-        let tally = tallies[i]
-        let at = i
-        i += 1
-        if tally.blocks == 0 { continue }
-        let reward = pool_reward(params, round, pool, tally)?
-        pools.push(reward)
-        let account = pool.params.reward_account.credential
-        if !prefilter || registered(account) {
-            leaders.push(Reward { credential: account, kind: .Leader, pool: pool.id, amount: reward.leader })
-        }
-        if reward.pot > pool.params.cost {
-            split_of[at] = splits.len().to_u32()
-            splits.push(split(reward.pot, pool.params.cost, pool.params.margin, tally.stake))
-        }
-    }
-
-    let members: Vec<Reward> = []
-    for i in 0..snapshot.stakers.len() {
-        let at = member_of[i]
-        if at == NONE { continue }
-        let of = split_of[at.to_u64()]
-        if of == NONE { continue }
-        let staker = snapshot.stakers[i]
-        let amount = member_reward(splits[of.to_u64()], staker.stake)?
-        if amount == 0 || (prefilter && !registered(staker.credential)) { continue }
-        members.push(Reward { credential: staker.credential, kind: .Member, pool: staker.pool, amount })
-    }
-
-    let rewards = merge(move leaders, move members)
-    let paid = delivered(rewards, params.protocol_major)?
-    Update {
-        treasury: pot.treasury,
-        reserves: reserves_change(pot, paid)?,
-        fees: epoch.fees,
-        pot: pot.rewards,
-        rewards,
-        protocol_major: params.protocol_major,
-        performance,
-        pools,
-    }
+    let c = Calculation.new(params, epoch, snapshot, blocks)?
+    while !c.step(snapshot, std.u64.MAX, registered)? {}
+    c.finish()?
 }
 
 /// [[Update]] `treasury`, `pot` and `pools` of [[calculate]] with the same inputs. It computes no
@@ -254,9 +180,13 @@ pub fn calculate(
 pub fn pool_totals(params: Params, epoch: Epoch, snapshot: staking.Snapshot, blocks: [Blocks])
     -> PoolTotals fails { Error }
 {
+    check(params, epoch)?
+    let index = staking.PoolIndex.new([pool.id for pool in snapshot.pools])
     let tallies: Vec<Tally> = Vec.filled(snapshot.pools.len(), Tally { blocks: 0, stake: 0, owned: 0 })
+    let made = count_blocks(snapshot.pools, index, blocks, mut tallies)?
     let unused: Vec<u32> = []
-    let round = begin(params, epoch, snapshot, blocks, mut tallies, false, mut unused)?
+    let active = count_stake(snapshot, index, 0, snapshot.stakers.len(), 0, mut tallies, false, mut unused)?
+    let round = round(params, epoch, made, active)?
     let pools: Vec<PoolReward> = []
     for i in 0..snapshot.pools.len() {
         if tallies[i].blocks == 0 { continue }
@@ -265,24 +195,11 @@ pub fn pool_totals(params: Params, epoch: Epoch, snapshot: staking.Snapshot, blo
     PoolTotals { treasury: round.pot.treasury, pot: round.pot.rewards, active: round.active, pools }
 }
 
-// The checks of the inputs, the stake and blocks of each pool in `tallies`, and the pots.
-// `record` and `member_of` are those of [[count_stake]].
-priv fn begin(
-    params: Params,
-    epoch: Epoch,
-    snapshot: staking.Snapshot,
-    blocks: [Blocks],
-    mut tallies: Vec<Tally>,
-    record: bool,
-    mut member_of: Vec<u32>,
-) -> Round fails { Error } {
-    check(params, epoch)?
-    let index = staking.PoolIndex.new([pool.id for pool in snapshot.pools])
-    let made = count_blocks(snapshot.pools, index, blocks, mut tallies)?
-    let active = count_stake(snapshot, index, mut tallies, record, mut member_of)?
+// The pots of a round whose stakers hold `active`.
+priv fn round(params: Params, epoch: Epoch, made: u64, active: u64) -> Round fails { Error } {
     let full = if params.d is .Some(d) { big(d.num).mul(big(5)) >= big(d.den).mul(big(4)) } else { false }
     let pot = pot(params, epoch, made, full)?
-    Round { pot, made, active, full, total: epoch.max_supply - epoch.reserves }
+    Round { pot, made, active: std.num.max(active, 1), full, total: epoch.max_supply - epoch.reserves }
 }
 
 // The pot of a pool that made blocks and the share of its operator.
@@ -303,22 +220,6 @@ priv fn pool_reward(params: Params, round: Round, pool: staking.PoolSnapshot, ta
     let pool_pot = performed(max, round.full, tally.blocks, round.made, tally.stake, round.active)?
     let leader = leader_reward(pool_pot, pool.params.cost, margin, tally.owned, tally.stake)?
     PoolReward { pool: pool.id, pot: pool_pot, leader }
-}
-
-// The likelihood of each pool from its blocks and its share of the stake outside the reserves.
-priv fn performances(params: Params, epoch: Epoch, pools: [staking.PoolSnapshot], tallies: [Tally])
-    -> Vec<Performance>
-{
-    let total = big(epoch.max_supply - epoch.reserves)
-    let d = params.d ?? updates.Ratio { num: 0, den: 1 }
-    let decentralisation = nearest_f64(big(d.num), big(d.den))
-    let out: Vec<Performance> = Vec.with_capacity(pools.len())
-    for i in 0..pools.len() {
-        let sigma = nearest_f64(big(tallies[i].stake), total)
-        let t = leader_probability(epoch.active_slots, sigma, decentralisation)
-        out.push(Performance { pool: pools[i].id, likelihood: likelihood(tallies[i].blocks, t, epoch.slots) })
-    }
-    out
 }
 
 /// What the ledger pays each credential, in ascending order: from protocol 3 on the sum of its
@@ -372,20 +273,20 @@ priv fn count_blocks(pools: [staking.PoolSnapshot], index: staking.PoolIndex, bl
     made
 }
 
-// The stake of each pool and of its owners, and the active stake (at least 1). With `record`,
-// `member_of` gets for each staker the position of its pool, or NONE for an owner and for a pool
-// outside the snapshot.
-priv fn count_stake(snapshot: staking.Snapshot, index: staking.PoolIndex, mut tallies: Vec<Tally>, record: bool,
-    mut member_of: Vec<u32>) -> u64 fails { Error }
+// The stake of each pool and of its owners from the stakers `from` to `to`, and `active` with the
+// stake of these. With `record`, `member_of` gets for each staker the position of its pool, or NONE
+// for an owner and for a pool outside the snapshot.
+priv fn count_stake(snapshot: staking.Snapshot, index: staking.PoolIndex, from: u64, to: u64, active: u64,
+    mut tallies: Vec<Tally>, record: bool, mut member_of: Vec<u32>) -> u64 fails { Error }
 {
-    let active: u64 = 0
-    for i in 0..snapshot.stakers.len() {
+    let sum = active
+    for i in from..to {
         let staker = snapshot.stakers[i]
         if i > 0 && snapshot.stakers[i - 1].credential >= staker.credential { fail Error.Order }
-        active = add(active, staker.stake)?
+        sum = add(sum, staker.stake)?
         let of = NONE
         if index.position(staker.pool) is .Some(at) {
-            // No larger than `active`.
+            // No larger than `sum`.
             tallies[at].stake += staker.stake
             if owns(snapshot.pools[at], staker.credential) {
                 tallies[at].owned += staker.stake
@@ -395,37 +296,12 @@ priv fn count_stake(snapshot: staking.Snapshot, index: staking.PoolIndex, mut ta
         }
         if record { member_of.push(of) }
     }
-    std.num.max(active, 1)
+    sum
 }
 
 // Whether `credential` is the key of an owner of `pool`.
 priv fn owns(pool: staking.PoolSnapshot, credential: address.Credential) -> bool {
     if credential is .Key(hash) { pool.params.owners.contains(hash) } else { false }
-}
-
-// Both lists in one, in the order of [[Update]] `rewards`; `members` is in ascending order of
-// credential.
-priv fn merge(move leaders: Vec<Reward>, move members: Vec<Reward>) -> Vec<Reward> {
-    leaders.sort_by { a, b =>
-        match std.Ord.cmp(a.credential, b.credential) {
-            .Equal => std.bytes.cmp(a.pool, b.pool),
-            other => other,
-        }
-    }
-    let rewards: Vec<Reward> = Vec.with_capacity(leaders.len() + members.len())
-    let next: u64 = 0
-    for member in move members {
-        while next < leaders.len() && leaders[next].credential <= member.credential {
-            rewards.push(leaders[next].clone())
-            next += 1
-        }
-        rewards.push(member)
-    }
-    while next < leaders.len() {
-        rewards.push(leaders[next].clone())
-        next += 1
-    }
-    rewards
 }
 
 // The sum of what [[Update.credits]] pays (`sumRewards`).

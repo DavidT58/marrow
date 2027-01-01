@@ -62,6 +62,14 @@ priv struct BeforeBoundary {
     circulation: u64
 }
 
+// The reward update of the epoch before the block that needs it: the work so far, or its result.
+priv struct Ahead {
+    params: rewards.Params
+    values: rewards.Epoch
+    work: Option<rewards.Calculation>
+    result: Option<Result<rewards.Update, rewards.Error>>
+}
+
 /// The accounting state of a ledger. Every change is recorded in an [[Undo]].
 pub struct State {
     priv constants: Constants
@@ -86,6 +94,8 @@ pub struct State {
     priv prior_version: updates.Version
     // Whether a boundary has happened, after which `set` elects the leaders.
     priv rotated: bool
+    // Not a part of the state: a boundary and its rollback drop it.
+    priv ahead: Option<Ahead> = .None
 }
 
 /// The translation starts with no stake. With genesis stake, node 10
@@ -175,6 +185,31 @@ pub fn State.tick(
     }
 }
 
+/// Goes on with the reward update of this epoch by at most `most` stakers, so that the block that
+/// needs it does not wait for all of it. True while more of it is left. `params` is the state after
+/// the last block. An update that depends on the accounts at that block cannot start before it.
+pub fn State.prepare_reward(mut s: State, params: updates.State, most: u64) -> bool {
+    if s.reward is .Some(_) { return false }
+    let next = rewards.Params.from_updates(params.previous)
+    if next.asks_accounts() { return false }
+    let values = s.reward_values()
+    let ahead = if s.ahead.take() is .Some(a) && a.params == next && a.values == values { a } else {
+        match try rewards.Calculation.new(next, values, s.snapshots.go, s.previous) {
+            .Ok(work) => Ahead { params: next, values, work: .Some(work), result: .None },
+            .Err(e) => Ahead { params: next, values, work: .None, result: .Some(.Err(e)) },
+        }
+    }
+    if ahead.work.take() is .Some(work) {
+        match try work.step(s.snapshots.go, most, { _ => true }) {
+            .Ok(whole) => if whole { ahead.result = .Some(try work.finish()) } else { ahead.work = .Some(work) },
+            .Err(e) => ahead.result = .Some(.Err(e)),
+        }
+    }
+    let more = ahead.work.is_some()
+    s.ahead = .Some(ahead)
+    more
+}
+
 /// What a block adds after its transactions. `producer` is the pool id of its issuer, `.None` for a
 /// block in an overlay slot; `fees` are the fees of its valid transactions and the collateral that
 /// its invalid ones lose; `donations` are its Conway donations.
@@ -207,6 +242,26 @@ pub fn State.govern(mut s: State, withdrawn: u64, unclaimed: u64, mut undo: Undo
     let pots = s.pots
     pots.treasury = sub(add(pots.treasury, unclaimed)?, withdrawn)?
     s.set_pots(mut undo, pots)
+}
+
+/// A copy without what [[State.prepare_reward]] made.
+pub fn State.duplicate(s: State) -> State {
+    State {
+        constants: s.constants,
+        epoch: s.epoch,
+        pots: s.pots,
+        snapshots: s.snapshots.clone(),
+        previous: s.previous.clone(),
+        current: s.current.clone(),
+        reward: s.reward.clone(),
+        pending: s.pending.clone(),
+        age: s.age,
+        completed: s.completed,
+        nonmyopic: s.nonmyopic.clone(),
+        prior: s.prior.clone(),
+        prior_version: s.prior_version,
+        rotated: s.rotated,
+    }
 }
 
 pub fn State.pots(s: State) -> Pots { s.pots }
@@ -246,22 +301,43 @@ pub fn State.reward_age(s: State) -> Option<u64> {
     if s.reward is .None { .None } else { .Some(s.age) }
 }
 
-// The reward update from the go snapshot, the blocks of the epoch before and the current accounts.
-priv fn State.calculate(s: State, stake: staking.State, params: rewards.Params) -> rewards.Update fails { Error } {
-    let epoch = rewards.Epoch {
+priv fn State.reward_values(s: State) -> rewards.Epoch {
+    rewards.Epoch {
         reserves: s.pots.reserves,
         fees: s.snapshots.fees,
         max_supply: s.constants.max_supply,
         active_slots: s.constants.active_slots,
         slots: s.constants.epoch_slots,
     }
-    let update = try {
-        rewards.calculate(params, epoch, s.snapshots.go, s.previous, { c => stake.account(c).is_some() })?
-    } catch {
-        e => fail Error.Rewards(e),
+}
+
+// The reward update from the go snapshot, the blocks of the epoch before and the current accounts:
+// what is left of it after [[State.prepare_reward]].
+priv fn State.calculate(mut s: State, stake: staking.State, params: rewards.Params) -> rewards.Update fails { Error } {
+    let values = s.reward_values()
+    let work: Option<rewards.Calculation> = .None
+    let ready: Option<Result<rewards.Update, rewards.Error>> = .None
+    if s.ahead.take() is .Some(ahead) && ahead.params == params && ahead.values == values {
+        work = ahead.work.take()
+        ready = ahead.result.take()
     }
-    update.registered = stake.listed_credentials()
-    update
+    let result: Result<rewards.Update, rewards.Error> = if ready.take() is .Some(result) { result } else {
+        try {
+            let c = if work.take() is .Some(started) { started } else {
+                rewards.Calculation.new(params, values, s.snapshots.go, s.previous)?
+            }
+            while !c.step(s.snapshots.go, std.u64.MAX, { c => stake.account(c).is_some() })? {}
+            c.finish()?
+        }
+    }
+    match move result {
+        .Ok(update) => {
+            let out = update
+            out.registered = stake.listed_credentials()
+            out
+        },
+        .Err(e) => fail Error.Rewards(e),
+    }
 }
 
 // What the pulser of a boundary block reads of the state before the boundary.
@@ -343,6 +419,7 @@ priv fn State.rotate(mut s: State, move mark: staking.Snapshot, epoch: u64, mut 
     undo.changes.push(.Boundary { epoch: s.epoch, rotated: s.rotated, go, fees, previous })
     s.epoch = epoch
     s.rotated = true
+    s.ahead = .None
 }
 
 priv fn State.set_pots(mut s: State, mut undo: Undo, pots: Pots) {

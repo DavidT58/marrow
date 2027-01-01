@@ -922,9 +922,9 @@ class Soak(cluster.Cluster):
             link.delays = {}
             link.up()
         up = time.monotonic()
-        for entry in self.pending.values():
+        for txid, entry in self.pending.items():
             if entry["to"] == "relay" and "forged_after" not in entry:
-                self.resubmit(entry)
+                self.resubmit(txid, entry)
         self.verdict(CAUGHT_UP, self.until(
             lambda: self.follows_since("relay", up), CATCHUP_LIMIT,
             f"the relay catches up after the {label} kill", observe=True), label)

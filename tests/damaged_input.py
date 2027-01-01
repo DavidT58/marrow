@@ -32,6 +32,16 @@ doubled items, boundary values, bytes after the end, segment and framing damage,
 headers and blocks (for the relay as initiator), damaged HTTP and WebSocket frames, and random
 changes from the case seed.
 
+A relay that still waits for the rest of a damaged message gets zero bytes on the same mini
+protocol: as many as end the message, and no more than its ingress limit plus 1 KiB. The limits
+are those of Marrow's transport: the message limit plus 128 KiB for node to node (pkg/uplink,
+protocols) and plus 65,543 bytes for node to client (pkg/serve, profiles). The local state query
+of `run` may hold 4 GB there; its zeros stop at 2.5 MB. The mux of cardano-node has ingress limits
+too. Closed then: the verdict is `held`, on the level of a close and counted apart. At most four
+sends of more than 1 MiB run at a time, so that the memory check stays meaningful. A `sdulen`
+case moves the next segment header, so its verdict depends on the clock in that header: the
+compare does not count it.
+
 Checks after each group of cases: the relay process is the same and runs; no healthy client has
 lost its connection; the relay takes the next block of the honest producer in the usual time, the
 block is byte for byte the producer's, and the stock node behind it takes it too. At the end:
@@ -44,6 +54,7 @@ import argparse
 import asyncio
 import base64
 import collections
+import contextlib
 import ctypes
 import hashlib
 import http.client
@@ -328,6 +339,70 @@ def sdu(protocol, payload, responder=False, stamp=0, length=None):
 def frames(protocol, message, responder=False):
     return [sdu(protocol, message[i:i + 12288], responder) for i in range(0, len(message), 12288)] or \
         [sdu(protocol, b"", responder)]
+
+# Marrow's ingress limits of a connection: the message limit of the mini protocol (pkg/exchange,
+# pkg/handshake) and 128 KiB of segments node to node (pkg/uplink, SDU_ROOM) or 65,543 bytes node to
+# client (pkg/serve). SERVED: the relay answers (a client of this script); DIALED: the relay asks (a
+# scripted upstream). The local state query of `run` holds 4 GB; its zeros stop at LARGE.
+SMALL, LARGE, PEER_ROOM, LOCAL_ROOM = 65_535, 2_500_000, 131_072, 65_543
+SERVED = {0: 5_760, 2: SMALL + PEER_ROOM, 3: SMALL + PEER_ROOM, 4: LARGE + PEER_ROOM, 8: SMALL + PEER_ROOM,
+          10: SMALL + PEER_ROOM, 5: SMALL + LOCAL_ROOM, 6: LARGE + LOCAL_ROOM, 7: LARGE, 9: SMALL + LOCAL_ROOM}
+DIALED = {0: 5_760, 2: SMALL + PEER_ROOM, 3: LARGE + PEER_ROOM, 4: SMALL + PEER_ROOM, 8: SMALL + PEER_ROOM,
+          10: SMALL + PEER_ROOM}
+
+
+def open_bytes(data):
+    """How many zero bytes end the CBOR items of `data`: 0 when they all end or when the bytes are
+    not CBOR, None when no zeros end the last one (only a break byte ends an indefinite item)."""
+    at, size = 0, len(data)
+    while at < size:
+        levels = [1]  # items still to come at each level; None: until a break byte
+        while levels:
+            if at >= size:
+                return None if None in levels else at + sum(levels) - size
+            first, at = data[at], at + 1
+            if first == 0xFF:
+                if levels[-1] is not None:
+                    return 0
+                levels.pop()
+            else:
+                major, info = first >> 5, first & 31
+                if 24 <= info < 28:
+                    width = 1 << info - 24
+                    arg = int.from_bytes(bytes(data[i] if i < size else 0 for i in range(at, at + width)))
+                    at += width
+                elif 27 < info < 31 or info == 31 and major not in (2, 3, 4, 5):
+                    return 0
+                else:
+                    arg = None if info == 31 else info
+                if levels[-1] is not None:
+                    levels[-1] -= 1
+                if major == 6:
+                    levels.append(1)
+                elif arg is None:
+                    levels.append(None)
+                elif major in (2, 3):
+                    at += arg
+                elif major in (4, 5):
+                    levels.append(arg * (2 if major == 5 else 1))
+            while levels and levels[-1] == 0:
+                levels.pop()
+    return max(0, at - size)
+
+
+def padding(chunks, protocol, limits):
+    """The zero bytes that end the message of `protocol` that `chunks` leave open: 0 when there is
+    none or the frames are damaged, the ingress limit and 1 KiB when zeros do not end it within that."""
+    raw, payload, at = b"".join(chunks), bytearray(), 0
+    while at + 8 <= len(raw):
+        size = int.from_bytes(raw[at + 6:at + 8])
+        if int.from_bytes(raw[at + 4:at + 6]) & 0x7FFF == protocol:
+            payload += raw[at + 8:at + 8 + size]
+        at += 8 + size
+    if at != len(raw):
+        return 0  # a damaged or cut frame: the zeros would be a part of it
+    need, limit = open_bytes(payload), limits.get(protocol, SMALL + PEER_ROOM)
+    return limit + 1024 if need is None or need > limit else need
 
 
 class Wire:
@@ -1636,7 +1711,8 @@ def case_list(seed, versions, total, initiator):
 
 # Verdicts -------------------------------------------------------------------------------------
 
-LEVEL = {"accept": 0, "open": 0, "waiting": 0, "reject": 1, "refused": 2, "closed": 2}
+# "held": the relay waited for the rest of a message and refused it once zero bytes ended it.
+LEVEL = {"accept": 0, "open": 0, "waiting": 0, "reject": 1, "refused": 2, "closed": 2, "held": 2}
 CONSENSUS = re.compile(r"submit|txsubmission\.txs|evaluate|rollforward|blockfetch\.block|up\.")
 
 
@@ -1917,12 +1993,15 @@ class Lab(cluster.Cluster):
         self.fires = []  # (when, the upstream case that sent its damaged message), for late blocks
         self.relayed_faults = []  # envelopes that the relay passed on in another form than cardano-node
         self.submit_failures, self.submitted = [], 0
+        self.large = asyncio.Semaphore(4)  # sends of more than 1 MiB of zeros at a time
 
     def node_config(self, initiator_only):
         config = super().node_config(initiator_only)
+        # A reference run logs only critical messages. The log level does not change what the node sends.
+        severity = "Critical" if self.options.target == "stock" else "Notice"
         config.update(PeerSharing=True, TargetNumberOfRootPeers=150, TargetNumberOfKnownPeers=200,
                       TargetNumberOfEstablishedPeers=150, TargetNumberOfActivePeers=100,
-                      TraceOptions={"": {"backends": ["Stdout HumanFormatUncoloured"], "severity": "Notice"}})
+                      TraceOptions={"": {"backends": ["Stdout HumanFormatUncoloured"], "severity": severity}})
         if not self.options.node.startswith("10"):
             config["TxSubmissionInitDelay"] = 0
         return config
@@ -2306,7 +2385,7 @@ class Session:
         self.finished = asyncio.Event()
         waiting = upstreams.queues[kind]
         self.case = waiting.popleft() if waiting else None
-        self.fired = None
+        self.fired, self.sent = None, None
         self.limit = upstreams.lab.adopted if upstreams.open else -1
         self.designated = False
         self.read = None  # index of the last header that the relay got
@@ -2389,6 +2468,7 @@ class Session:
         if UPSTREAM[case.name][0] == "block":
             self.lab.damaged_blocks.append((case.n, case.change, extra))
         await self.wire.send(chunks)
+        self.sent = (protocol, chunks) if after is None else None  # zeros can end an open message
         if after == "halfclose":
             self.wire.writer.write_eof()
         elif after == "reset":
@@ -2415,7 +2495,23 @@ class Session:
                 await asyncio.wait_for(self.wake.wait(), deadline - time.monotonic())
             except asyncio.TimeoutError:
                 break
-        return "open", " ".join(f"{p}:{short(m).split(':')[0]}" for _, p, m in replies[:4])
+        detail = " ".join(f"{p}:{short(m).split(':')[0]}" for _, p, m in replies[:4])
+        if self.sent and (zeros := padding(self.sent[1], self.sent[0], DIALED)):
+            async with self.lab.large if zeros > 1 << 20 else contextlib.nullcontext():
+                await self.wire.send(frames(self.sent[0], bytes(zeros), True))
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline and not self.wire.closed:
+                    self.wake.clear()
+                    try:
+                        await asyncio.wait_for(self.wake.wait(), deadline - time.monotonic())
+                    except asyncio.TimeoutError:
+                        break
+            if self.wire.closed:
+                return "held", f"closed after {zeros} zeros; {detail}"
+            detail = f"open after {zeros} zeros; {detail}"
+        if self.sent:
+            detail = f"{detail} | sent {b''.join(self.sent[1]).hex()[:400]}"
+        return "open", detail
 
     async def run(self):
         pump = asyncio.ensure_future(self.pump())
@@ -2655,7 +2751,21 @@ class Runner:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                 return "dropped", after
             limit = 75 if hold else (1.5 if aligned else 0.5)
-            return await self.observe(wire, channel, t, probe, limit)
+            verdict, detail = await self.observe(wire, channel, t, probe, limit)
+            # A relay that waits for the rest of a message refuses it when it is complete or too long:
+            # zero bytes end it. A relay that took a complete message gets no zeros.
+            if verdict in ("open", "waiting") and not hold and after is None:
+                if zeros := padding(chunks, t.proto, SERVED):
+                    async with self.lab.large if zeros > 1 << 20 else contextlib.nullcontext():
+                        await wire.send(frames(t.proto, bytes(zeros)))
+                        then, text = await self.observe(wire, channel, t, None, 1.5)
+                    if then == "waiting":
+                        detail = f"{verdict} after {zeros} zeros; {detail}"
+                    else:
+                        verdict = "held" if then in ("closed", "refused") else then
+                        detail = f"{then} after {zeros} zeros; {text}"
+                detail = f"{detail} | sent {b''.join(chunks).hex()[:400]}"
+            return verdict, detail
         finally:
             self.done(wire)
 
@@ -3123,18 +3233,22 @@ async def execute(lab, options, cases, held, report):
     end["cpu_per_s"] = await idle_cpu(lab)
     report.update(after_10000=after_10000, end=end, control_leaked=len(runner.leaked))
     final = Checks(lab)
-    for name, sample in (("after 10,000 cases", after_10000), ("end", end)):
-        if sample and sample["rss_mb"] - start["rss_mb"] > MEMORY_MB:
-            final.fail(name, f"memory grew from {start['rss_mb']} to {sample['rss_mb']} MB")
-    for kind in set(start["fds"]) | set(end["fds"]):
-        if kind != "database" and end["fds"].get(kind, 0) > start["fds"].get(kind, 0):
-            final.fail("end", f"{kind} descriptors: {start['fds'].get(kind, 0)} at the start, "
-                              f"{end['fds'].get(kind, 0)} at the end")
-    if end["cpu_per_s"] > max(2 * start["cpu_per_s"], start["cpu_per_s"] + 0.15):
-        final.fail("end", f"CPU when idle: {start['cpu_per_s']} at the start, {end['cpu_per_s']} at the end")
+    # The limits are for the relay under test. A stock control only reports its numbers.
+    if options.target != "stock":
+        for name, sample in (("after 10,000 cases", after_10000), ("end", end)):
+            if sample and sample["rss_mb"] - start["rss_mb"] > MEMORY_MB:
+                final.fail(name, f"memory grew from {start['rss_mb']} to {sample['rss_mb']} MB")
+        for kind in set(start["fds"]) | set(end["fds"]):
+            if kind != "database" and end["fds"].get(kind, 0) > start["fds"].get(kind, 0):
+                final.fail("end", f"{kind} descriptors: {start['fds'].get(kind, 0)} at the start, "
+                                  f"{end['fds'].get(kind, 0)} at the end")
+        if end["cpu_per_s"] > max(2 * start["cpu_per_s"], start["cpu_per_s"] + 0.15):
+            final.fail("end", f"CPU when idle: {start['cpu_per_s']} at the start, {end['cpu_per_s']} at the end")
     if options.target == "marrow" and lab.relayed_faults:
         final.fail("end", f"{len(lab.relayed_faults)} relayed envelopes in another form: {lab.relayed_faults[:3]}")
     report["failures"] = checks.results + final.results
+    if options.target == "stock":  # a control: its health is recorded, its verdicts are compared
+        report["control_health"], report["failures"] = report["failures"], []
     report["cases"] = recorder.count
     report["verdicts"] = dict(recorder.verdicts)
     report["groups"] = dict(collections.Counter(r["g"] for r in recorder.by_n.values()))
@@ -3207,19 +3321,23 @@ def compare(mine, theirs):
     a, b = load(mine), load(theirs)
     counts = collections.Counter()
     differences = collections.defaultdict(list)
+    held = collections.Counter()  # counted apart: on the level of a close
     for n in sorted(set(a) & set(b)):
         x, y = a[n], b[n]
-        if x["r"] not in LEVEL or y["r"] not in LEVEL:
+        # A sdulen case moves the next segment header: its verdict depends on the clock in it.
+        if x["c"][0] == "sdulen" or x["r"] not in LEVEL or y["r"] not in LEVEL:
             counts["not comparable"] += 1
             continue
         lx, ly = LEVEL[x["r"]], LEVEL[y["r"]]
         kind = "same" if lx == ly else "stricter" if lx > ly else "more tolerant"
         counts[kind] += 1
+        held["marrow"] += x["r"] == "held"
+        held["stock"] += y["r"] == "held"
         if kind != "same":
             change = "/".join(map(str, x["c"][:2] if x["c"][0] in ("inner", "sem") else x["c"][:1]))
             differences[(kind, x["t"], change, x["r"], y["r"])].append(n)
     consensus = {key: ns for key, ns in differences.items() if key[0] == "more tolerant" and CONSENSUS.search(key[1])}
-    print(json.dumps({"compared": sum(counts.values()), "counts": dict(counts),
+    print(json.dumps({"compared": sum(counts.values()), "counts": dict(counts), "held": dict(held),
                       "more_tolerant_on_consensus_objects": sum(map(len, consensus.values()))}))
     for (kind, name, change, x, y), ns in sorted(differences.items(), key=lambda item: (item[0][0], -len(item[1]))):
         example = a[ns[0]]

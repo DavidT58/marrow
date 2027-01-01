@@ -30,6 +30,10 @@ pub struct Staging {
     priv fresh: bool = false
     // The key of a row, with its kind byte.
     priv key: Vec<u8> = []
+    // Write positions in key order and, for a first write that needs the old value, its position
+    // in the read job. No pointer into a write goes to the worker.
+    priv page: Vec<(u64, Option<u64>)> = []
+    priv read_job: u64 = 0
     // The undo entries of one step, on their way into the record.
     priv entries: std.bytes.Bytes
     priv done: bool = false
@@ -64,9 +68,17 @@ pub fn Store.stage_history(s: Store, move block: Block, parent_immutable: u64) -
 }
 
 /// The next part of the block: first the order of its keys, then the rows of about `limit` of its
-/// writes. True once all are staged. The durable chain must not change meanwhile.
-pub fn Staging.step(mut st: Staging, s: Store, limit: u64) -> bool needs { Native } fails { Error } {
-    if st.instance != s.instance || st.base != s.tip { fail .StaleTip }
+/// writes. With a worker a step can start a page of reads and a later step consumes it. True once
+/// all rows are staged. The durable chain must not change meanwhile.
+pub fn Staging.step(mut st: Staging, mut s: Store, limit: u64) -> bool needs { Native } fails { Error } {
+    if s.unusable { fail .Unusable }
+    if st.instance != s.instance || st.base != s.tip || !s.flying.is_empty() { fail .StaleTip }
+    if !s.derived && (s.waiting != s.height + 1 || !std.bytes.eq(s.queued[0].hash, st.block[0].hash)) { fail .StaleTip }
+    if !st.page.is_empty() && st.read_job != s.read_job { fail .StaleTip }
+    if s.flight.is_some() && s.worker is .Some(worker) {
+        if Native.worker_busy(worker) != 0 { return false }
+        s.land(worker)?
+    }
     if st.round == 0 {
         st.round = Native.staging_begin(s.staging)
         st.kept = s.height + 1 > new_immutable(s, s.height, st.block.view_of(), st.parent_immutable)?
@@ -76,14 +88,28 @@ pub fn Staging.step(mut st: Staging, s: Store, limit: u64) -> bool needs { Nativ
     }
     if st.done { return true }
     if !st.order.sort(st.block[0].writes.view_of()) { return false }
-    for _ in 0..limit {
-        let .Some(at) = st.order.next(st.block[0].writes.view_of()) else {
-            // The row of the last key. Then the writes go.
-            st.emit(s)?
-            st.release()
-            break
+    if st.kept && s.worker is .Some(worker) {
+        if st.page.is_empty() && st.request(worker, limit)? {
+            s.read_job += 1
+            st.read_job = s.read_job
+            Native.worker_fetch(worker)
+            s.flight = .Some(.Page)
+            return false
         }
-        st.stage(s, at)?
+        for i in 0..st.page.len() {
+            let (at, old) = st.page[i]
+            st.stage(s, at, old)?
+        }
+        st.page.clear()
+    } else {
+        for _ in 0..limit {
+            let .Some(at) = st.order.next(st.block[0].writes.view_of()) else { break }
+            st.stage(s, at, .None)?
+        }
+    }
+    if st.order.rest.is_empty() {
+        st.emit(s)?
+        st.release()
     }
     if !st.entries.is_empty() {
         if Native.staging_record(s.staging, st.entries.view_of()) == 0 { fail out_of_memory() }
@@ -92,13 +118,36 @@ pub fn Staging.step(mut st: Staging, s: Store, limit: u64) -> bool needs { Nativ
     st.done
 }
 
+// Read only the first old value of a key. A run of equal keys can span two pages: `last`
+// still holds the value left by the previous page.
+priv fn Staging.request(mut st: Staging, worker: WorkerRef, limit: u64) -> bool needs { Native } fails { Error } {
+    let previous = st.last
+    let reads: u64 = 0
+    Native.worker_begin(worker)
+    for _ in 0..limit {
+        let .Some(at) = st.order.next(st.block[0].writes.view_of()) else { break }
+        let old: Option<u64> = .None
+        if !st.same_key(previous, at) && st.block[0].writes[at] is .Put { .. } | .Delete { .. } {
+            state_key(mut st.key, st.block[0].writes[at].key())
+            if Native.worker_key(worker, st.key.view_of()) == 0 { fail out_of_memory() }
+            old = .Some(reads)
+            reads += 1
+        }
+        st.page.push((at, old))
+        previous = .Some(at)
+    }
+    reads != 0
+}
+
+priv fn Staging.same_key(st: Staging, previous: Option<u64>, at: u64) -> bool {
+    let .Some(before) = previous else { return false }
+    std.bytes.eq(st.block[0].writes[before].key(), st.block[0].writes[at].key())
+}
+
 // Takes write `at`, the next in key order: the row of the key before once this one differs, and its
 // undo entry.
-priv fn Staging.stage(mut st: Staging, s: Store, at: u64) needs { Native } fails { Error } {
-    let again = if st.last is .Some(before) {
-        std.bytes.eq(st.block[0].writes[before].key(), st.block[0].writes[at].key())
-    } else { false }
-    if !again {
+priv fn Staging.stage(mut st: Staging, s: Store, at: u64, old: Option<u64>) needs { Native } fails { Error } {
+    if !st.same_key(st.last, at) {
         st.emit(s)?
         st.fresh = false
     }
@@ -108,6 +157,8 @@ priv fn Staging.stage(mut st: Staging, s: Store, at: u64) needs { Native } fails
         // The value of an earlier write of the key, the one that the caller knows, or the stored one.
         if st.last is .Some(before) {
             push_undo_old(mut st.entries, st.block[0].writes[before].value())
+        } else if old is .Some(i) && s.worker is .Some(worker) {
+            st.fresh = !push_worker_old(worker, i, mut st.entries)
         } else {
             match st.block[0].writes[at] {
                 .Create { .. } => {
@@ -224,7 +275,7 @@ priv fn item_order(writes: [Write], a: (u64, u32), b: (u64, u32)) -> std.Orderin
 /// Writes the block of `st` as [[Store.append_history]] does, synced: on the worker thread once
 /// [[Store.commit_in_background]] started it.
 pub fn Store.append_staged(mut s: Store, move st: Staging) needs { Native } fails { Error } {
-    if !s.settled() { fail .StaleTip }
+    if !s.settled() || s.flight.is_some() { fail .StaleTip }
     let head = s.staged_head(st)?
     let Staging { block, parent_immutable, .. } = move st
     let .Some(worker) = s.worker else {

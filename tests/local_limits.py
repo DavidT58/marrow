@@ -361,11 +361,14 @@ class Lab:
         return f'{len(message)} B query: closed, and the next client got an answer'
 
     def spent_transaction(self):
-        """A transaction of the chain in the era of the tip: its inputs are spent."""
+        """The latest transaction of the chain whose form the era of the tip decodes: of that era, or
+        of an earlier one from Alonzo on, since a short prefix can end in an era without one. Its
+        inputs are spent."""
         immutable = Path(os.environ['REFERENCE_IMMUTABLE'])
         for chunk in reversed(range(self.info['chunks'])):
             for _, block in reversed(list(reference.chunk_blocks(immutable, chunk))):
-                if block[1] - 1 != self.era:
+                era = block[1] - 1
+                if not 4 <= era <= self.era:  # Alonzo on: [body, witnesses, valid, auxiliary data]
                     continue
                 outer = peers.elements(block)
                 inner = peers.elements(block, outer[1][0])
@@ -378,7 +381,7 @@ class Lab:
                 body = block[bodies[0][0]:bodies[0][1]]
                 witness = block[witnesses[0][0]:witnesses[0][1]]
                 return body, b'\x84' + body + witness + b'\xf5\xf6'
-        raise AssertionError('the harness: no transaction in the tip era')
+        raise AssertionError('the harness: no transaction from Alonzo on')
 
     def submissions(self):
         _, tx = self.spent_transaction()

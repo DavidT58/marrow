@@ -104,14 +104,18 @@ priv fn escaped(text: str) -> str {
 
 priv struct Samples {
     path: str
+    /// Whether the samples take the `Stat` measures of the process.
+    stat: bool
     next_ms: u64 = 0
     last: lifecycle.Resources = lifecycle.Resources {}
     usage: Option<monitor.Usage> = .None
+    process: monitor.Process = monitor.Process {}
+    process_next_ms: u64 = 0
 }
 
 // Never read procfs or stat the filesystem for each block. A wholly full
 // data volume is not ready for the next commit, even if the tip is current.
-priv fn sample_resources(mut samples: Samples, now: u64, mut state: monitor.State) needs { lifecycle.Native } {
+priv fn sample_resources(mut samples: Samples, now: u64, mut state: monitor.State) needs { lifecycle.Native, std.sys.Fs } {
     if now >= samples.next_ms {
         samples.last = lifecycle.resources(samples.path)
         samples.next_ms = now.saturating_add(5000)
@@ -123,14 +127,29 @@ priv fn sample_resources(mut samples: Samples, now: u64, mut state: monitor.Stat
     state.disk_available_bytes = samples.last.available_bytes
     state.disk_capacity_bytes = samples.last.capacity_bytes
     state.database_ok = samples.last.available_bytes != .Some(0)
+    if samples.stat {
+        // cardano-node samples these each second.
+        if now >= samples.process_next_ms {
+            samples.process = monitor.process()
+            samples.process_next_ms = now.saturating_add(1000)
+        }
+        state.process = .Some(samples.process)
+    }
 }
 
 priv fn tier(t: peers.Tier) -> monitor.Tier {
     monitor.Tier { known: t.known, established: t.established, active: t.active }
 }
 
-priv fn health(n: Node, now: density.Now, db: store.Store, front: transport.Stats, upstream: transport.Stats)
+priv fn moving(m: peers.Moving) -> monitor.Moving {
+    monitor.Moving { cold_promotions: m.connecting, warm_demotions: m.closing, warm_promotions: m.activating,
+        hot_demotions: m.deactivating }
+}
+
+priv fn health(n: Node, now: density.Now, db: store.Store, inbound: hub.Hub, links: uplink.Uplink)
     -> monitor.State needs { std.sys.Fs } fails { Error } {
+    let front = inbound.stats()
+    let upstream = links.stats()
     let counts = n.network.counts()
     let incoming = n.front.inbound()
     let connected = counts.established + counts.established_big
@@ -145,6 +164,9 @@ priv fn health(n: Node, now: density.Now, db: store.Store, front: transport.Stat
         split: .Some(monitor.Split {
             local: tier(counts.local), bootstrap: tier(counts.bootstrap), non_root: tier(counts.non_root),
             big: monitor.Tier { known: counts.known_big, established: counts.established_big, active: counts.active_big },
+            moves: monitor.Moves { all: moving(counts.moves.all), big: moving(counts.moves.big),
+                local: moving(counts.moves.local), bootstrap: moving(counts.moves.bootstrap),
+                non_root: moving(counts.moves.non_root) },
         }),
         // The reference counts a dialled connection that still serves its peer as inbound, and
         // each established peer once as outbound, over whichever connection it uses.
@@ -223,14 +245,45 @@ priv fn health(n: Node, now: density.Now, db: store.Store, front: transport.Stat
         state.epoch_length = .Some(first.params.epoch_length)
         window_ms = first.params.epoch_length * 3 / 10 * first.params.slot_length_ms
     }
-    if dingo { dingo_facts(n, now, window_ms, mut state) }
+    if dingo { dingo_facts(n, now, window_ms, inbound, mut state) } else { cardano_facts(n, inbound, links, mut state) }
     state
 }
 
-/// What Dingo's metrics need beyond the common facts: the block fetch counts with the newest
-/// blocks for the rings, and, in the turns in which [[sample_resources]] samples, the process and
-/// data directory measures. `window_ms` is 3k/f slots, at which Dingo takes a block at the tip.
-priv fn dingo_facts(n: Node, now: density.Now, window_ms: u64, mut state: monitor.State) needs { std.sys.Fs } {
+/// `blockReplayProgress` of the reference: the slot of the replayed tip `at` over the slot of the
+/// stored tip `goal`, in percent.
+priv fn replay_percent(at: wire.Point, goal: wire.Point) -> Option<f64> {
+    let .At { slot, .. } = at else { return .None }
+    let .At { slot: end, .. } = goal else { return .None }
+    .Some(slot.to_f64() * 100.0 / std.num.max(std.num.max(slot, end), 1).to_f64())
+}
+
+/// What cardano-node's metrics alone need: the transactions of peers, the time of the pool's
+/// checks, the replay progress and the mux bytes.
+priv fn cardano_facts(n: Node, inbound: hub.Hub, links: uplink.Uplink, mut state: monitor.State) {
+    let seen = n.front.responder.submissions()
+    state.submissions = .Some(monitor.Submissions { submitted: seen.submitted, accepted: seen.accepted,
+        rejected: seen.rejected })
+    state.mempool_sync = n.mempool_sync.times()
+    state.replay_progress = n.replay_progress
+    let traffic = inbound.traffic().plus(links.traffic())
+    state.mux = .Some(monitor.Mux { sent: traffic.sent, received: traffic.received })
+}
+
+/// What Dingo's metrics need beyond the common facts: the changes of its peers, the bytes that the
+/// clients' unfinished messages hold, the block fetch counts with the newest blocks for the rings,
+/// and, in the turns in which [[sample_resources]] samples, the process and data directory
+/// measures. `window_ms` is 3k/f slots, at which Dingo takes a block at the tip.
+priv fn dingo_facts(n: Node, now: density.Now, window_ms: u64, inbound: hub.Hub, mut state: monitor.State)
+    needs { std.sys.Fs } {
+    let c = n.network.changes()
+    state.peers.changes = .Some(monitor.Changes {
+        cold_promotions: c.cold_promotions, hot_promotions: c.hot_promotions, hot_demotions: c.hot_demotions,
+        known_added: c.known_added, known_removed: c.known_removed,
+        non_root_hot_promotions: c.non_root_hot_promotions, non_root_hot_demotions: c.non_root_hot_demotions,
+        non_root_warm_demotions: c.non_root_warm_demotions,
+    })
+    let (trusted, remote) = n.front.client_buffered(inbound)
+    state.client_buffered = .Some(monitor.Buffered { trusted, remote })
     let newest: [Option<(u64, u64)>; 16] = [.None; 16]
     for i in 0..std.num.min(16u64, n.ledger.height) {
         if n.history.change(n.ledger.height - i) is .Some(change) {

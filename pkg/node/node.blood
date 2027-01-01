@@ -63,6 +63,10 @@ priv struct Node {
     /// The Genesis State Machine after the last selection round.
     gsm: density.Mode = .PreSyncing
     block_delays: monitor.FetchDelays = monitor.FetchDelays.new()
+    /// The time that the pool takes to check its transactions again after the tip moved.
+    mempool_sync: monitor.MempoolSync = monitor.MempoolSync.new()
+    /// `blockReplayProgress` of the start.
+    replay_progress: Option<f64> = .None
 }
 
 priv fn timeout(now: u64, deadline: Option<u64>, maximum: u64) -> u64 {
@@ -228,7 +232,9 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
         if move step.trial is .Some(trial) {
             // Diffusion pipelining: the header goes out before the block is judged.
             let announced = announce(mut n, mut links, mut inbound, mut db, trial)?
+            let base = n.pool.base()
             choose(mut n, mut links, mut inbound, mut db, move trial)?
+            if n.pool.base() != base { n.mempool_sync.start(std.perf.now_ns()) }
             if announced is .Some(point) {
                 // The peers that have the header of a block that was not adopted roll back.
                 if n.history.head().point != point { n.front.responder.withdraw() }
@@ -272,6 +278,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
                 _ => ?,
             }
         }
+        if n.pool.backlog() == 0 { n.mempool_sync.finish(std.perf.now_ns()) }
         let outputs = n.front.flush(mut inbound, mut links, mut db, mut n.pool, n.ledger) catch {
             serve.Error { reason } => fail Error { reason },
             _ => ?,
@@ -296,7 +303,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
         forward_turn(mut forward, mut n.log)
         let asked = forward.wanted()
         let state = if metrics.has_clients() || asked {
-            let current = health(n, end, db, inbound.stats(), links.stats())?
+            let current = health(n, end, db, inbound, links)?
             current.blockfrost_slot = api_work.indexed
             current.blockfrost_current = api_work.current
             current.data_api = data.activity()
@@ -326,6 +333,7 @@ priv struct Starting {
     samples: Samples
     next_ns: u64 = 0
     fault: Option<std.sys.IoError> = .None
+    replayed: Option<f64> = .None
 }
 
 priv fn startup_turn(mut boot: Starting, mut guard: lifecycle.Guard, mut metrics: monitor.Server,
@@ -338,7 +346,8 @@ priv fn startup_turn(mut boot: Starting, mut guard: lifecycle.Guard, mut metrics
     try {
         if guard.stopping()? { return false }
         let now = clock()
-        let progress = monitor.State { recovery_height: .Some(height), recovery_target: .Some(boot.target) }
+        let progress = monitor.State { recovery_height: .Some(height), recovery_target: .Some(boot.target),
+            replay_progress: boot.replayed }
         forward_turn(mut forward, mut log)
         let asked = forward.wanted()
         if metrics.has_clients() || asked { sample_resources(mut boot.samples, now.mono_ms, mut progress) }
@@ -422,7 +431,7 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     let info = monitor.Info {
         release: profile.reference.node.clone(), network: profile.name.clone(), version: version.clone(),
         revision: revision.clone(), tree: tree.clone(), p2p: dialect != .Legacy, started_unix_ms: started.unix_ms,
-        system_start_unix_ms: .Some(p.system_start * 1000),
+        system_start_unix_ms: .Some(p.system_start * 1000), local_clients: settings.socket.is_some(),
     }
     let metrics = monitor.Server.open(settings, info) catch {
         std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
@@ -432,7 +441,8 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     defer { let _ = metrics.shutdown(drain_budget(mut draining, settings.shutdown_ns)) }
     metrics.set_fd_ceiling(ceiling)
     for warning in metrics.warnings() { report(mut log, .Warn, warning) }
-    let boot = Starting { target: db.height(), samples: Samples { path: settings.database_path.clone() } }
+    let boot = Starting { target: db.height(), samples: Samples { path: settings.database_path.clone(),
+        stat: !(settings.entry is .Dingo | .DingoImage) } }
     let checking = std.perf.now_ns()
     if settings.validate_db {
         let _ = db.verify_while({ _ => startup_turn(mut boot, mut guard, mut metrics, mut forward, mut log, info, 0) }) catch {
@@ -464,6 +474,8 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
             return
         }
         let complete = replay.advance(db, mut state) catch { e => fail Error { reason: e.describe() } }
+        // Only a replayed block counts, as in the reference: to load the checkpoint is no replay.
+        if state.height > saved { boot.replayed = replay_percent(state.point().point, db.tip().point) }
         if complete { break }
     }
     let history = replay.finish(db, state, { height => startup_turn(mut boot, mut guard, mut metrics, mut forward, mut log, info, height) }) catch {
@@ -512,7 +524,7 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
         indexed: settings.blockfrost.is_some(),
         gsm: if caught_up { .CaughtUp } else { .PreSyncing },
         release: admit.release(profile.reference.node), pool_policy,
-        log: move log, samples: move boot.samples,
+        log: move log, samples: move boot.samples, replay_progress: boot.replayed,
         last_progress_ms: clock().mono_ms,
     }
     n.issuer = stored_issuer(n, db)?

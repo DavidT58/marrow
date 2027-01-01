@@ -182,8 +182,8 @@ A block without a verdict is a block that Marrow cannot check, for example becau
 
 - Marrow does not produce blocks. It refuses producer settings.
 - Marrow writes its own log lines. The trace settings of the node configuration change only the metrics listeners and what goes to `cardano-tracer`.
-- These stock metrics are absent in `run`: the GHC runtime (`rts_gc_*`, `cardano_node_metrics_RTS_*` and `haskell_compiler_*`), `cardano_node_metrics_Stat_*`, `txsSyncDuration` and its total, the counts of peer promotions and demotions, the `mux_*` and `localMux_*` counts of node 11, and `ekg_server_timestamp_ms`.
-- These Dingo metrics are absent in `serve`: `cardano_node_metrics_RTS_*`, the `connectionManager_ntc*BufferedBytes` gauges and some `peerSelection_*` counts.
+- These stock metrics are absent in `run`: the GHC runtime (`rts_gc_*`, `haskell_compiler_*` and `cardano_node_metrics_RTS_*` except the thread count), the churn counts of the peer selection (`peerSelection_churn_*`) and the failure counts of the `mux_*` and `localMux_*` metrics of node 11.
+- Of Dingo's `cardano_node_metrics_*`, the `RTS_*` gauges are absent in `serve`.
 - There is no `cardano-cli`. The cardano image refuses the `cli` command and the `NETWORK` variable. The Dingo image refuses `RESTORE_SNAPSHOT` and `DINGO_LOG_FILE`.
 - Marrow serves Ogmios and Blockfrost only, not the other Dingo APIs.
 - Marrow cannot read a `cardano-node` or Dingo database.

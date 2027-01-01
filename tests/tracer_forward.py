@@ -212,7 +212,7 @@ def turns(out):
 TRACE_OPTIONS = {"": {"severity": "Notice", "detail": "DNormal",
                       "backends": ["Stdout MachineFormat", "EKGBackend", "Forwarder"]}}
 # Stock names that Marrow has no value for: the GHC runtime and compiler.
-RUNTIME = re.compile(r"rts|RTS|Stat_|haskell_compiler|cardano_node_metrics_(Stat|RTS)")
+RUNTIME = re.compile(r"rts|RTS(?![._]threads)|haskell_compiler")
 
 
 def forwarding_config(source, folder, release):

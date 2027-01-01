@@ -30,6 +30,13 @@ after 180 s. (c) SIGHUP changes the bootstrap peers of c (not caught up) and g (
 `marrow_bulk_fetch`; the stock 10.1.4 has no such metric, so it is bulk sync with bootstrap
 peers configured and no marker. stdout: a JSON report with the hot and open connections of each
 subject by kind at each step. Exit status: 0 all checks pass, 1 a check fails, 125 the lab fails.
+
+In (b) the leave and the return of a `serve` subject come from its log, not from the samples, and
+its marker must follow the log within 1 s. `serve` keeps the longer wait of Dingo for a hot peer.
+When it leaves "caught up", those waits are already past the limit of the node release, so the peers
+close at once, only the trusted peers stay, and it can be caught up again in under 1 s (Dingo has
+no such state). `serve` must leave at the age of the reference, stay out no longer than the stock
+node, and then have its peers again.
 """
 
 import argparse
@@ -38,6 +45,7 @@ import ctypes
 import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -87,6 +95,42 @@ CHAIN_SYNC = 2
 
 def log(message):
     print(f"caught-up {time.strftime('%T')}: {message}", file=sys.stderr, flush=True)
+
+
+TRANSITION = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z marrow info: "
+                        r"(caught up with the network|the tip is too old: not caught up)")
+
+
+def serve_events(transitions, samples, start, stopped, forged, last_slot):
+    """What (b) reports for a `serve` subject. `transitions` [(unix second, caught up)] come from
+    its log. `samples` [(unix second, marker, peers as before, fewer public and ledger peers)]
+    come from the samples, once a second. The producers stopped at `stopped` and went on at
+    `forged` (unix seconds)."""
+    def age(at):  # of the tip, as in the samples: after the stall the chain has a new tip
+        return int(at - start) - last_slot if at < forged else round(at - forged)
+
+    events = {}
+    left = next((at for at, caught in transitions if at >= stopped and not caught), None)
+    again = next((at for at, caught in transitions if left is not None and at > left and caught), None)
+    if left is not None:
+        events |= {"left caught up at age": age(left), "left caught up at": round(left - start, 1)}
+        dropped = next((at for at, _, _, fewer in samples if at >= left and fewer), None)
+        if dropped is not None:
+            events["dropped peers at age"] = age(dropped)
+    if again is not None:
+        events |= {"caught up again at age": age(again), "caught up again at": round(again - start, 1)}
+        back = next((at for at, _, held, _ in samples if at >= again and held), None)
+        if back is not None:
+            events["all back at age"] = age(back)
+    wrong = []
+    for at, marker, _, _ in samples:
+        if any(abs(at - changed) < 1 for changed, _ in transitions):
+            continue
+        said = [caught for changed, caught in transitions if changed < at]
+        if marker != (said[-1] if said else samples[0][1]):
+            wrong.append(round(at - start))
+    events["samples against the log"] = wrong
+    return events
 
 
 class Zone(threading.Thread):
@@ -301,11 +345,21 @@ class Subject:
         folder = self.database / "gsm" if self.mode == "stock" else self.database
         return (folder / "CaughtUpMarker").exists()
 
+    def transitions(self):
+        """[(unix second, caught up)] for each change of the state that Marrow logged."""
+        out = []
+        for line in self.log.read_text(errors="replace").splitlines():
+            if match := TRANSITION.fullmatch(line):
+                second, fraction, message = match.groups()
+                at = calendar.timegm(time.strptime(second, "%Y-%m-%dT%H:%M:%S")) + float(f"0{fraction or ''}")
+                out.append((at, message == "caught up with the network"))
+        return out
+
     def state(self, tip_slot):
         metrics = self.metrics() if self.mode != "stock" else {}
         chain = self.observer.snapshot()
         slot = chain[-1]["slot"] if chain else None
-        marker = self.marker()
+        marker, at = self.marker(), time.time()
         if self.mode != "stock":
             bulk = metrics.get("marrow_bulk_fetch")
             fetch = None if bulk is None else ("bulk" if float(bulk) else "deadline")
@@ -313,7 +367,7 @@ class Subject:
             old = slot is None or int(time.time() - self.lab.start) - slot >= 1000
             fetch = "bulk" if old or (self.bootstrap and not marker) else "deadline"
         return {"links": self.lab.forwarders.count(self.name), "marker": marker, "fetch": fetch,
-                "slot": slot}
+                "slot": slot, "at": at}
 
 
 def shown(state, field=1):
@@ -586,10 +640,12 @@ class Lab(cluster.Cluster):
         self.checkpoint("b before", ["g", "p", "h", "h2"])
         states = self.sample()
         had = {s.name: {kind: states[s.name]["links"][kind][1] for kind in KINDS} for s in watched}
+        stopped = time.time()
         self.forging(False)
         stopped_at = int(time.time() - self.start)
         last_slot = self.observers["upstream"].snapshot()[-1]["slot"]
         events = {s.name: {} for s in watched}
+        sampled = {s.name: [] for s in watched if s.mode == "serve"}
 
         def holds(name, state):
             """Whether `name` has at least its hot peers of before, bootstrap peers aside."""
@@ -602,15 +658,20 @@ class Lab(cluster.Cluster):
             for subject in watched:
                 state, seen, held = states[subject.name], events[subject.name], had[subject.name]
                 counts = state["links"]
-                if not state["marker"]:
-                    seen.setdefault("left caught up at age", age)
-                elif "left caught up at age" in seen:
-                    seen.setdefault("caught up again at age", age)
-                others = counts["public"][1] + counts["ledger"][1]
-                if "left caught up at age" in seen and others < held["public"] + held["ledger"]:
-                    seen.setdefault("dropped peers at age", age)
-                if "caught up again at age" in seen and holds(subject.name, state):
-                    seen.setdefault("all back at age", age)
+                fewer = counts["public"][1] + counts["ledger"][1] < held["public"] + held["ledger"]
+                if subject.mode == "serve":  # see serve_events
+                    sampled[subject.name].append((state["at"], state["marker"], holds(subject.name, state), fewer))
+                else:
+                    if not state["marker"]:
+                        seen.setdefault("left caught up at age", age)
+                        seen.setdefault("left caught up at", round(state["at"] - self.start, 1))
+                    elif "left caught up at age" in seen:
+                        seen.setdefault("caught up again at age", age)
+                        seen.setdefault("caught up again at", round(state["at"] - self.start, 1))
+                    if "left caught up at age" in seen and fewer:
+                        seen.setdefault("dropped peers at age", age)
+                    if "caught up again at age" in seen and holds(subject.name, state):
+                        seen.setdefault("all back at age", age)
                 if held["local"] and not counts["local"][1]:
                     seen.setdefault("producer lost at age", age)
                 elif counts["local"][1] and "producer lost at age" in seen:
@@ -619,7 +680,7 @@ class Lab(cluster.Cluster):
 
         self.watch(self.lab_args.stall, note)
         self.checkpoint("b end of stall", ["g", "p", "h", "h2"])
-        forged_at = time.monotonic()
+        forged_at, forged = time.monotonic(), time.time()
         self.forging(True)
         resumed, at_tip_after = {}, {}
 
@@ -638,6 +699,9 @@ class Lab(cluster.Cluster):
         self.watch(self.lab_args.recovery, back)
         self.checkpoint("b after resume", ["g", "p", "h", "h2"])
         for subject in watched:
+            if subject.mode == "serve":
+                events[subject.name] |= serve_events(subject.transitions(), sampled[subject.name],
+                                                     self.start, stopped, forged, last_slot)
             events[subject.name]["links as before, seconds after resume"] = resumed.get(subject.name)
             events[subject.name]["seconds to the new tip"] = at_tip_after.get(subject.name)
             events[subject.name]["closes after resume"] = self.forwarders.closed(subject.name, forged_at)
@@ -713,7 +777,15 @@ class Lab(cluster.Cluster):
             mine, theirs = names
             if mine in point and theirs in point:
                 a, b = point[mine], point[theirs]
-                out[f"{label}: {mine} as stock"] = (a["hot"], a["fetch"]) == (b["hot"], b["fetch"])
+                equal = (a["hot"], a["fetch"]) == (b["hot"], b["fetch"])
+                if label == "b end of stall" and mine.endswith("-serve") and a["caught_up"] != b["caught_up"]:
+                    # One of the two is back. `serve` that is back has its peers of before; `serve`
+                    # that is still out has no public or ledger peer. The times are judged below.
+                    hot = dict(zip(KINDS, map(int, a["hot"].split("/"))))
+                    before = dict(zip(KINDS, map(int, self.points["b before"][mine]["hot"].split("/"))))
+                    equal = (all(hot[k] >= before[k] for k in KINDS if k != "boot") if a["caught_up"]
+                             else hot["public"] == hot["ledger"] == 0)
+                out[f"{label}: {mine} as stock"] = equal
 
         for group in chain_groups(self.lab_args.groups):
             for mode in self.lab_args.modes:
@@ -731,11 +803,23 @@ class Lab(cluster.Cluster):
                 stall = self.points.get("b stall", {})
                 if theirs in stall:
                     a, b = stall[mine], stall[theirs]
-                    for label, facts in (("leaves and enters caught up", ("left caught up at age",
-                                                                          "caught up again at age")),
-                                         ("drops and takes back peers", ("dropped peers at age",
-                                                                         "all back at age"))):
-                        out[f"b: {mine} {label} as stock"] = [f in a for f in facts] == [f in b for f in facts]
+
+                    def alike(*facts):
+                        return [f in a for f in facts] == [f in b for f in facts]
+
+                    out[f"b: {mine} leaves and enters caught up as stock"] = alike("left caught up at age",
+                                                                                   "caught up again at age")
+                    if mode == "serve":
+                        # The samples can miss the drop: see the docstring.
+                        out[f"b: {mine} takes back its peers as stock"] = alike("all back at age")
+                        times = "left caught up at", "caught up again at"
+                        if all(t in a and t in b for t in times):
+                            out_of, stock_out_of = (x[times[1]] - x[times[0]] for x in (a, b))
+                            out[f"b: {mine} is out no longer than stock"] = out_of <= max(stock_out_of, 30) + 30
+                        out[f"b: {mine} has the marker that its log says"] = not a["samples against the log"]
+                    else:
+                        out[f"b: {mine} drops and takes back peers as stock"] = alike("dropped peers at age",
+                                                                                     "all back at age")
                     # 20 minutes and a delay of at most 300 s, as the reference.
                     out[f"b: {mine} leaves at the reference's age"] = (
                         1190 <= a.get("left caught up at age", 0) <= 1520)
@@ -837,7 +921,9 @@ def parse_args(argv):
                         help="release of the stock nodes and of Marrow's profile")
     parser.add_argument("--groups", type=chosen("gpchr"), default=["g", "p", "c"])
     parser.add_argument("--modes", type=chosen(("stock", "run", "serve")), default=["stock", "run", "serve"])
-    parser.add_argument("--stall", type=float, default=1560, help="seconds without a block (0: skip (b))")
+    # A node leaves "caught up" 1,200 s plus 0 to 300 s after the last block; a demotion ends at most
+    # 269 s later (release 10). The sample at the end of the stall comes after both.
+    parser.add_argument("--stall", type=float, default=1800, help="seconds without a block (0: skip (b))")
     parser.add_argument("--warm-blocks", type=int, default=8, help="blocks before the subjects start")
     parser.add_argument("--first-sync", type=float, default=300, help="limit of the first sync")
     # The stock node reconnects a dropped peer only after the TIME_WAIT of its listening port.

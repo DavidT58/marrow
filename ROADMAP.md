@@ -28,7 +28,7 @@ These are the results of 2027-01-01. A 12-character digest names a `bin/marrow`,
 | --- | --- | --- | --- |
 | Rehearsal of the functional [release gates](#performance-gates) on two hosts | `55cc3d8` | 130 of 141 gates pass. One showed a fault: the memory of the relay grew with damaged input, which `aede111` fixes. The unit tests passed 2,024 of 2,028 cases; three reached their time limit under the load and pass alone. Two tests had wrong timing rules and pass now. Ogmios 7.0.0 itself does not answer 1 to 6 of the queries in three comparisons; all other answers match. The check of equal builds refused a source tree with one changed test file. | Repeat on the release candidate. The gates that need quiet hosts did not run. |
 | Replay of the Prime and Vector chains and of preprod, against the stock nodes | `55cc3d8` | Same unspent outputs (Prime mainnet 5,201, testnet 54,243, Vector mainnet 4,454, testnet 8,020) and same epoch reports at the [fixed points](tools/state/points.json). | Not Cardano mainnet. |
-| Every check on Cardano mainnet from origin, two builds | `00b7d1d7ec02`, `3d3b79617063` | Still running: 12.3 of 14.4 million blocks with 113 million transactions. No block was refused. | The comparison with the state of the stock node comes at the end. |
+| Every check on Cardano mainnet from origin to the end of 2026, one run on each host | `00b7d1d7ec02`; `00b7d1d7ec02`, `3c7a628c2c35` and `3d3b79617063` in turn | 14,399,030 blocks with 128,559,618 transactions and 62,989,688 script purposes, to slot 207,122,355 (epoch 677, protocol 11.0). No block was refused. All 10,708,533 unspent outputs and the whole epoch report equal those of node 11.2.4, and both hosts wrote the same bytes. | A replay of the archive, not the [genesis sync gate](#genesis-sync). The stock node started from a certified snapshot, not from origin. |
 | Every builtin at the edges of its arguments ([test](tests/plutus_builtins.py)), against the official evaluators of four node releases | `d073e32` | 51,875 runs, no difference in result, failure or units. | Two programs of a full budget take just over 30 ms. |
 | Signatures and scripts on worker threads, program cache | `d073e32` | 12,885 Cardano mainnet blocks of 2022 with 547,328 transactions: 349 s of CPU time. Before the program cache: 501 s. | One range. |
 | Relay sync from a stock peer on Cardano mainnet, 20,000 blocks from block 9,579,270, two runs each | `d073e32` | 219 and 228 blocks/s, 289 and 306 s of CPU time, 5.9 GB of memory. Stock 11.2.4: 55 and 69 blocks/s, 355 and 424 s, 12.7 GB. | Not the [genesis sync gate](#genesis-sync). |
@@ -49,7 +49,6 @@ These are the results of 2027-01-01. A 12-character digest names a `bin/marrow`,
 
 Open before v1.0:
 
-- Finish the validation of Cardano mainnet and compare its state with the stock node.
 - Repeat these tests and every [gate](#performance-gates) on the release candidate.
 - Measure the sync speed of all six networks on [quiet hosts](#genesis-sync) and the API speed at a full chain. The earlier speed results are superseded.
 - Repeat the hour with 50 relays. `d569543` fixed the cause of the four late relays: `serve` waited up to 300 s for a silent peer before it took a new one.
@@ -99,8 +98,9 @@ Marrow replayed each prefix from genesis. At the same slot and block hash, the [
 | Prime testnet | 3,821 | 82,533,577 | Babbage | 3,060,563 | 54,243 |
 | Cardano preprod | 6,605 | 142,667,964 | Conway | 5,578,362 | 4,652,940 |
 | Cardano mainnet | 3,349 | 72,338,378 | Babbage | 7,792,926 | 8,576,912 |
+| Cardano mainnet | 9,589 | 207,122,355 | Conway | 14,399,030 | 10,708,533 |
 
-These are fixed points, not today's heads. Vector mainnet used node 10.5.3. On Vector testnet, the published 10.4.1 release and 10.5.3 both matched Marrow at epoch 534, including all 8,020 outputs. Of these, 18 held V2 scripts and 1,287 held V3 scripts. The Prime control was 10.1.4. Cardano used 11.2.4 and [pinned block archives](tools/reference/prefixes.json). Its control used `db-analyser` to validate the original blocks, not a downloaded ledger snapshot.
+These are fixed points, not today's heads. Vector mainnet used node 10.5.3. On Vector testnet, the published 10.4.1 release and 10.5.3 both matched Marrow at epoch 534, including all 8,020 outputs. Of these, 18 held V2 scripts and 1,287 held V3 scripts. The Prime control was 10.1.4. Cardano used 11.2.4 and [pinned block archives](tools/reference/prefixes.json). Its control used `db-analyser` to validate the original blocks, not a downloaded ledger snapshot. The control at mainnet chunk 9,589 is an exception: node 11.2.4 took the ledger state of a Mithril snapshot and validated only the last blocks.
 
 The Cardano mainnet comparison also matched at the Shelley, Allegra, Mary and Alonzo points. At the end of the first Babbage chunk, the two epoch reports matched at epoch 365. The reports covered 1,262,882 accounts and 3,196 pools. The independent count of the archive agreed on 50,471,413 transactions, 7,487,288 script purposes and two transactions that took the collateral path. The [transition checks](tools/transitions) record changes that share a boundary. For Byron, the [reference reader](tools/state/byron.py) reads the stock node's ledger snapshot instead of using a Shelley query.
 

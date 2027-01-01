@@ -35,8 +35,14 @@ In (b) the leave and the return of a `serve` subject come from its log, not from
 its marker must follow the log within 1 s. `serve` keeps the longer wait of Dingo for a hot peer.
 When it leaves "caught up", those waits are already past the limit of the node release, so the peers
 close at once, only the trusted peers stay, and it can be caught up again in under 1 s (Dingo has
-no such state). `serve` must leave at the age of the reference, stay out no longer than the stock
-node, and then have its peers again.
+no such state). `serve` must leave at the age of the reference and then have its peers again. Its
+time out of "caught up" is at most the stock node's time, or the longest wait that the stock node
+draws after AwaitReply (269 s), and 30 s: that draw is random, so one stock run does not bound
+another.
+
+The slots for bootstrap and ledger peers move on their own, also in the stock node. So a read
+compares the most of each that a side held in the 60 s around it; the other counts and the "caught
+up" state are those of the read.
 """
 
 import argparse
@@ -90,6 +96,9 @@ ENDPOINTS += [("bootstrap.prime.mainnet.apexfusion.org", 5521, "boot", UPSTREAM)
 ENDPOINTS += [("silent.lab", 3001, "local", SILENT_PORT)]
 ADDRESSES = {name: f"127.1.{i // 250}.{i % 250 + 1}" for i, (name, *_) in enumerate(ENDPOINTS)}
 KINDS = ("boot", "public", "local", "trusted", "ledger")
+# The longest wait that the stock node draws after AwaitReply (ChainSync, release 10): a peer that
+# stops to send is dropped only after it.
+STOCK_AWAIT = 269
 CHAIN_SYNC = 2
 
 
@@ -548,13 +557,26 @@ class Lab(cluster.Cluster):
     def checkpoint(self, label, groups):
         states = self.sample()
         chosen = {s.name: states[s.name] for s in self.group(*groups) if s.name in states}
+        at = round(time.monotonic() - self.began)
         self.points[label] = {
-            name: {"hot": shown(state), "open": shown(state, 0), "caught_up": state["marker"],
+            name: {"at": at, "hot": shown(state), "open": shown(state, 0), "caught_up": state["marker"],
                    "fetch": state["fetch"],
                    "behind_slots": None if state["slot"] is None else self.upstream_tip - state["slot"]}
             for name, state in chosen.items()}
         log(f"{label}: " + ", ".join(f"{n} {p['hot']} {p['fetch']}{'*' if p['caught_up'] else ''}"
                                      for n, p in self.points[label].items()))
+        self.watch(30)  # the samples of the 30 s after it, for most()
+
+    def most(self, name, at, kind):
+        """The most hot peers of `kind` that `name` held in the 60 s around second `at`."""
+        held, before = [], "0/0/0/0/0"
+        for when, subject, hot, *_ in self.timeline:
+            if subject == name and when <= at + 30:
+                if when < at - 30:
+                    before = hot
+                else:
+                    held.append(hot)
+        return max(int(hot.split("/")[KINDS.index(kind)]) for hot in [before, *held])
 
     # The steps
 
@@ -777,13 +799,17 @@ class Lab(cluster.Cluster):
             mine, theirs = names
             if mine in point and theirs in point:
                 a, b = point[mine], point[theirs]
-                equal = (a["hot"], a["fetch"]) == (b["hot"], b["fetch"])
+
+                def counts(name, p):  # the slots for bootstrap and ledger peers move on their own
+                    read = dict(zip(KINDS, map(int, p["hot"].split("/"))))
+                    return read | {kind: self.most(name, p["at"], kind) for kind in ("boot", "ledger")}
+                equal = (counts(mine, a), a["fetch"]) == (counts(theirs, b), b["fetch"])
                 if label == "b end of stall" and mine.endswith("-serve") and a["caught_up"] != b["caught_up"]:
                     # One of the two is back. `serve` that is back has its peers of before; `serve`
                     # that is still out has no public or ledger peer. The times are judged below.
                     hot = dict(zip(KINDS, map(int, a["hot"].split("/"))))
-                    before = dict(zip(KINDS, map(int, self.points["b before"][mine]["hot"].split("/"))))
-                    equal = (all(hot[k] >= before[k] for k in KINDS if k != "boot") if a["caught_up"]
+                    held, before = counts(mine, a), counts(mine, self.points["b before"][mine])
+                    equal = (all(held[k] >= before[k] for k in KINDS if k != "boot") if a["caught_up"]
                              else hot["public"] == hot["ledger"] == 0)
                 out[f"{label}: {mine} as stock"] = equal
 
@@ -815,7 +841,8 @@ class Lab(cluster.Cluster):
                         times = "left caught up at", "caught up again at"
                         if all(t in a and t in b for t in times):
                             out_of, stock_out_of = (x[times[1]] - x[times[0]] for x in (a, b))
-                            out[f"b: {mine} is out no longer than stock"] = out_of <= max(stock_out_of, 30) + 30
+                            out[f"b: {mine} is out no longer than stock"] = \
+                                out_of <= max(stock_out_of, STOCK_AWAIT) + 30
                         out[f"b: {mine} has the marker that its log says"] = not a["samples against the log"]
                     else:
                         out[f"b: {mine} drops and takes back peers as stock"] = alike("dropped peers at age",

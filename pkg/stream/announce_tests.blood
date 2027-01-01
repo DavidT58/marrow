@@ -1,0 +1,192 @@
+namespace stream
+
+// Diffusion pipelining on the Vector testnet Shelley sample of stream_tests.blood: a node-to-node
+// peer gets a block before the store holds it. Mostly `chain[6]`, slot 43212, is announced on top
+// of `chain[5]`.
+
+/// A store with `chain[..6]` and its window.
+priv fn six(path: str, chain: [Sample]) -> (store.Store, ChainWindow)
+    needs { store.Native, std.sys.Fs } fails { Error, store.Error, cbor.Error }
+{
+    let db = store.open(path, lab(2160), true)?
+    errdefer db.close()
+    append(mut db, chain[0..6])?
+    let w = ChainWindow.new()
+    let _ = w.sync(db)?
+    (db, w)
+}
+
+/// A node-to-node peer that waits at the head of `db`.
+priv fn at_head(mut w: ChainWindow, db: store.Store) -> ChainSyncServer
+    needs { store.Native } fails { Error, store.Error, cbor.Error, exchange.Error }
+{
+    let c = ChainSyncServer.headers(EPOCH_SLOTS)
+    assert ask(mut c, mut w, db, 8)?.len() == 8
+    assert c.awaiting() && c.waits_at(db.tip().point)
+    c
+}
+
+priv fn announce(mut w: ChainWindow, db: store.Store, sample: Sample) fails { cbor.Error } {
+    w.announce(db.tip().point, point_of(sample)?, sample.bytes.view_of())
+}
+
+test "a peer at the head gets the announced header once, and nothing when the store adopts it" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = samples("shelley")?
+        let (db, w) = six(dir.join("db")?, chain.view_of())?
+        defer db.close()
+        let peer = at_head(mut w, db)?
+        let local = ChainSyncServer.blocks()
+        assert ask(mut local, mut w, db, 8)?.len() == 8
+        let tip = db.tip()
+        announce(mut w, db, chain[6])?
+        let bytes = message(mut peer, mut w, db)? ?? []
+        let reply = exchange.ChainSync.Reply.decode(bytes.view_of())?
+        assert reply is .RollForward { .. }
+        if reply is .RollForward { header, tip: seen } {
+            assert seen == tip
+            assert field_slot(header)? == 43212
+        }
+        // A node-to-client never gets it, and an intersection knows the store only.
+        assert message(mut local, mut w, db)? is .None
+        assert !local.waits_at(tip.point)
+        let other = ChainSyncServer.headers(EPOCH_SLOTS)
+        other.request(find([point_of(chain[6])?, tip.point]))?
+        assert heard(mut other, mut w, db)? == ["found ${label(tip.point)}"]
+        // A request behind the announced header waits for the verdict.
+        assert ask(mut peer, mut w, db, 1)? == ["await"]
+        append(mut db, chain.view_of()[6..7])?
+        assert heard(mut peer, mut w, db)? == []
+        assert peer.awaiting()
+        assert heard(mut local, mut w, db)? == ["forward 43212"]
+        append(mut db, chain.view_of()[7..8])?
+        assert heard(mut peer, mut w, db)? == ["forward 43216"]
+    }
+}
+
+test "a withdrawn block rolls back the peers that have it" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = samples("shelley")?
+        let other = samples("origin")?
+        let (db, w) = six(dir.join("db")?, chain.view_of())?
+        defer db.close()
+        let early = at_head(mut w, db)?
+        let late = at_head(mut w, db)?
+        let kept = label(db.tip().point)
+        announce(mut w, db, chain[6])?
+        assert heard(mut early, mut w, db)? == ["forward 43212"]
+        assert heard(mut late, mut w, db)? == ["forward 43212"]
+        // One asks for the next header before the block goes, one after it.
+        assert ask(mut early, mut w, db, 1)? == ["await"]
+        w.withdraw()
+        assert heard(mut early, mut w, db)? == ["back $kept"]
+        assert ask(mut late, mut w, db, 1)? == ["back $kept"]
+        assert ask(mut early, mut w, db, 1)? == ["await"]
+        assert ask(mut late, mut w, db, 1)? == ["await"]
+        // The store takes a sibling.
+        let _ = fork(mut db, 0xB0, db.height(), other.view_of()[1..2])?
+        assert heard(mut early, mut w, db)? == ["forward 0"]
+        assert heard(mut late, mut w, db)? == ["forward 0"]
+    }
+}
+
+test "a peer with the announced header rolls back when the store takes another branch" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = samples("shelley")?
+        let other = samples("origin")?
+        let (db, w) = six(dir.join("db")?, chain.view_of())?
+        defer db.close()
+        let peer = at_head(mut w, db)?
+        let kept = label(db.tip().point)
+        announce(mut w, db, chain[6])?
+        assert heard(mut peer, mut w, db)? == ["forward 43212"]
+        // A block beside it, without a withdrawal.
+        let _ = fork(mut db, 0xB0, db.height(), other.view_of()[1..2])?
+        assert ask(mut peer, mut w, db, 3)? == ["back $kept", "forward 0", "await"]
+        // A switch below the parent of the announced block.
+        announce(mut w, db, chain[7])?
+        assert heard(mut peer, mut w, db)? == ["forward 43216"]
+        let lower = db.point_at(3)? ?? .Origin
+        let _ = fork(mut db, 0xC0, 3, other.view_of()[2..3])?
+        assert ask(mut peer, mut w, db, 3)? == ["back ${label(lower)}", "forward 2", "await"]
+        // A new intersection drops the announced header that the peer had.
+        announce(mut w, db, chain[7])?
+        assert heard(mut peer, mut w, db)? == ["forward 43216"]
+        peer.request(find([lower]))?
+        assert heard(mut peer, mut w, db)? == ["found ${label(lower)}"]
+        assert ask(mut peer, mut w, db, 4)? == ["back ${label(lower)}", "forward 2", "forward 43216", "await"]
+    }
+}
+
+test "a peer behind gets the announced header once it reaches the head" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = samples("shelley")?
+        let (db, w) = six(dir.join("db")?, chain.view_of())?
+        defer db.close()
+        let peer = ChainSyncServer.headers(EPOCH_SLOTS)
+        assert ask(mut peer, mut w, db, 3)? == ["back origin", "forward 43197", "forward 43198"]
+        assert !peer.waits_at(db.tip().point)
+        announce(mut w, db, chain[6])?
+        assert ask(mut peer, mut w, db, 6)? == [
+            "forward 43199", "forward 43200", "forward 43204", "forward 43208", "forward 43212", "await",
+        ]
+        append(mut db, chain.view_of()[6..8])?
+        assert heard(mut peer, mut w, db)? == ["forward 43216"]
+    }
+}
+
+test "BlockFetch serves the announced block before, across and after its adoption and withdrawal" {
+    provide { std.sys.Host, store.Native } {
+        let dir = std.test.TempDir.with_prefix("stream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = samples("shelley")?
+        let (db, w) = six(dir.join("db")?, chain.view_of())?
+        defer db.close()
+        let f = BlockFetchServer.new()
+        let told = point_of(chain[6])?
+        // Alone and behind stored blocks.
+        announce(mut w, db, chain[6])?
+        f.request(range(told, told))?
+        f.request(range(point_of(chain[3])?, told))?
+        assert pull_with(mut f, w, mut db, 100)? == [
+            "start", "block 43212", "done",
+            "start", "block 43200", "block 43204", "block 43208", "block 43212", "done",
+        ]
+        // Adopted during the batch.
+        f.request(range(point_of(chain[4])?, told))?
+        assert pull_with(mut f, w, mut db, 2)? == ["start", "block 43204"]
+        append(mut db, chain.view_of()[6..7])?
+        assert pull_with(mut f, w, mut db, 100)? == ["block 43208", "block 43212", "done"]
+        f.request(range(told, told))?
+        assert pull_with(mut f, w, mut db, 100)? == ["start", "block 43212", "done"]
+        // Withdrawn and another announced during the batch.
+        let next = point_of(chain[7])?
+        announce(mut w, db, chain[7])?
+        f.request(range(told, next))?
+        assert pull_with(mut f, w, mut db, 1)? == ["start"]
+        w.withdraw()
+        let beside: wire.Point = .At { slot: 43216, hash: [9; 32] }
+        w.announce(told, beside, chain[5].bytes.view_of())
+        assert pull_with(mut f, w, mut db, 100)? == ["block 43212", "block 43216", "done"]
+        // A withdrawn block is still served while its parent is stored.
+        announce(mut w, db, chain[7])?
+        w.withdraw()
+        f.request(range(next, next))?
+        assert pull_with(mut f, w, mut db, 100)? == ["start", "block 43216", "done"]
+        // Not when the range starts on another branch, nor when the parent left the chain.
+        f.request(range(beside, next))?
+        assert pull_with(mut f, w, mut db, 100)? == ["no blocks"]
+        let _ = db.commit(db.tip().point, point_of(chain[5])?, [])?
+        f.request(range(next, next))?
+        assert pull_with(mut f, w, mut db, 100)? == ["no blocks"]
+        f.close(mut db)
+    }
+}

@@ -32,6 +32,9 @@ pub struct ChainSyncServer {
     /// The points of a FindIntersect that has no reply yet.
     priv find: Vec<wire.Point>
     priv cursor: Cursor
+    /// The client also has the header of this announced block on top of the cursor, which the
+    /// store does not hold yet.
+    priv ahead: Option<wire.Point>
     /// Client messages that wait for the replies before them. The reference node reads one
     /// message at a time, so a client may pipeline any of them behind RequestNext.
     priv later: Backlog
@@ -61,7 +64,7 @@ priv fn Backlog.pop(mut q: Backlog) -> Option<exchange.ChainSync.Request> {
 pub fn ChainSyncServer.new(content: Content, window: u64) -> ChainSyncServer {
     ChainSyncServer {
         content, state: exchange.ChainSync.with_window(window), window, find: [], cursor: Cursor.origin(),
-        later: Backlog { older: [], newer: [], points: 0 }, ended: false,
+        ahead: .None, later: Backlog { older: [], newer: [], points: 0 }, ended: false,
     }
 }
 
@@ -131,6 +134,13 @@ pub fn ChainSyncServer.next(
 /// The client has AwaitReply: call [[ChainSyncServer.next]] again after the chain changes.
 pub fn ChainSyncServer.awaiting(c: ChainSyncServer) -> bool { c.state.phase() == .MustReply }
 
+/// A RequestNext of a node-to-node client waits at `point`: it gets the announced block on top of
+/// it ([[ChainWindow.announce]]).
+pub fn ChainSyncServer.waits_at(c: ChainSyncServer, point: wire.Point) -> bool {
+    c.content is .Headers { .. } && c.state.phase() is .CanAwait | .MustReply && !c.cursor.rollback
+        && c.cursor.point == point
+}
+
 /// The client sent Done; the instance takes no more messages.
 pub fn ChainSyncServer.is_done(c: ChainSyncServer) -> bool { c.state.phase() == .Done }
 
@@ -162,6 +172,7 @@ priv fn ChainSyncServer.intersect(
             c.send(.IntersectFound { point, tip }, mut out)?
             c.cursor.move_to(height, point, w, s)
             c.cursor.rollback = true
+            c.ahead = .None
             return
         }
     }
@@ -174,6 +185,7 @@ priv fn ChainSyncServer.advance(
 ) -> bool needs { store.Native } fails { Error, store.Error, cbor.Error, exchange.Error } {
     w.refresh(s)?
     c.cursor.follow(w, s)?
+    if c.ahead is .Some(block) { c.settle_ahead(block, w, s)? }
     if c.cursor.rollback {
         c.send(.RollBackward { point: c.cursor.point, tip: s.tip() }, mut out)?
         c.cursor.rollback = false
@@ -183,9 +195,37 @@ priv fn ChainSyncServer.advance(
         c.forward(w, s, mut out)?
         return true
     }
+    if c.content is .Headers { .. } && c.ahead is .None && w.announced() is .Some(told) && !told.withdrawn
+        && told.parent == c.cursor.point {
+        c.roll_forward(told.block.view_of(), s.tip(), mut out)?
+        c.ahead = .Some(told.point)
+        return true
+    }
     if c.state.phase() == .MustReply { return false }
     c.send(.AwaitReply, mut out)?
     true
+}
+
+/// The client has the announced `block` on top of the cursor. Once the store holds it there, the
+/// cursor moves on without a message. When the store does not take it, the client rolls back.
+priv fn ChainSyncServer.settle_ahead(mut c: ChainSyncServer, block: wire.Point, w: ChainWindow, s: store.Store)
+    needs { store.Native } fails { store.Error }
+{
+    // A rollback of the cursor removes the block, too.
+    if !c.cursor.rollback {
+        if c.cursor.height < s.height() {
+            if s.point_at(c.cursor.height + 1)? == .Some(block) {
+                c.cursor.move_to(c.cursor.height + 1, block, w, s)
+            } else {
+                c.cursor.rollback = true
+            }
+        } else if w.announced() is .Some(told) && told.point == block && !told.withdrawn {
+            return
+        } else {
+            c.cursor.rollback = true
+        }
+    }
+    c.ahead = .None
 }
 
 /// Sends the block after the cursor.
@@ -195,11 +235,18 @@ priv fn ChainSyncServer.forward(mut c: ChainSyncServer, w: ChainWindow, s: store
     let height = c.cursor.height + 1
     let .Some(block) = s.block_at(height)? else { fail .Diverged }
     let .Some(point) = s.point_at(height)? else { fail .Diverged }
+    c.roll_forward(block.view_of(), s.tip(), mut out)?
+    c.cursor.move_to(height, point, w, s)
+}
+
+/// Appends RollForward with `block`, stored or announced, and the store's `tip`.
+priv fn ChainSyncServer.roll_forward(mut c: ChainSyncServer, block: [u8], tip: wire.Tip, mut out: cbor.Encoder)
+    fails { cbor.Error, exchange.Error }
+{
     let header: Option<blocks.Block> = match c.content {
         .Headers { epoch_slots } => .Some(blocks.inspect(block, epoch_slots)?),
         .Blocks => .None,
     }
-    let tip = s.tip()
     // Written here: `ChainSync.Reply.put` takes the header field already encoded, which would
     // copy the whole block once more for node-to-client.
     out.array(3)
@@ -214,5 +261,4 @@ priv fn ChainSyncServer.forward(mut c: ChainSyncServer, w: ChainWindow, s: store
     let end = out.len()
     wire.put_tip(mut out, tip)
     c.state = c.state.reply(.RollForward { header: out.view_of()[start..end], tip })?
-    c.cursor.move_to(height, point, w, s)
 }

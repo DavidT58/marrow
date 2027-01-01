@@ -97,6 +97,51 @@ priv fn stall(mut n: Node, now: u64, number: u64, slot: u64, hash: [u8; 32], rea
         "no verdict on block $number at slot $slot, ${std.enc.hex_32(hash)}: $reason; the node keeps its tip")
 }
 
+/// Whether the body of `block` is the one that its header commits to, by the check of the ledger
+/// ([[txseq.parse]]). `false` for a Byron block, which has no such check here.
+priv fn body_fits(block: [u8], slots: u64) -> bool needs { headers.Native } fails { headers.NativeFault } {
+    try {
+        let info = blocks.inspect(block, slots)?
+        let kind = info.header.kind
+        if kind < blocks.SHELLEY { return false }
+        let header = block[info.start..info.end]
+        let parsed = if kind >= blocks.BABBAGE { headers.parse(header)? } else { headers.parse_tpraos(header)?.header }
+        let _ = txseq.parse(block, kind, info.end, parsed.body_size, parsed.body_hash)?
+        true
+    } catch {
+        cbor.Error { .. } => false,
+        headers.Malformed { .. } => false,
+        headers.NativeFault { call, code } => fail headers.NativeFault { call, code },
+        txseq.Malformed { .. } => false,
+        txseq.Mismatch.BodySize { .. } => false,
+        txseq.Mismatch.BodyHash => false,
+    }
+}
+
+/// Diffusion pipelining, as the reference does it: when the trial is one block on top of the selected
+/// tip, its body is the one of its header, the trap rule allows it and a node-to-node peer waits at
+/// the tip, that peer gets the header now, before [[choose]] judges the block. Gives the point of the
+/// announced block. Read no input from the step of the trial to [[choose]]:
+/// [[syncer.Coordinator.complete]] needs the pipeline of the trial's peer unchanged.
+priv fn announce(mut n: Node, mut links: uplink.Uplink, mut h: hub.Hub, mut db: store.Store, trial: syncer.Trial)
+    -> Option<wire.Point>
+    needs { std.sys.Net, std.sys.Poll, store.Native, headers.Native }
+    fails { Error, std.sys.IoError, headers.NativeFault } {
+    let tip = n.history.head().point
+    if n.bulk || trial.batch.blocks.len() != 1 || trial.batch.base != tip { return .None }
+    let header = trial.header(0)
+    if !n.front.responder.announces(tip, header) { return .None }
+    // A body that does not fit is the fault of the peer, which [[choose]] finds.
+    if !body_fits(trial.batch.blocks[0].view_of(), n.epoch_slots)? { return .None }
+    let point = header.point()
+    let waiting = n.front.responder.announce(tip, header, trial.batch.blocks[0].view_of())
+    n.front.push_headers(mut h, mut links, mut db, mut n.pool, waiting.view_of()) catch {
+        serve.Error { reason } => fail Error { reason },
+        _ => ?,
+    }
+    .Some(point)
+}
+
 /// A bad body does not implicate another peer that announced the same header.
 /// Keep a preferred valid prefix, then reconsider all other branches, even if
 /// there are no more incoming messages.
@@ -130,8 +175,14 @@ priv fn choose(mut n: Node, mut links: uplink.Uplink, mut h: hub.Hub, mut db: st
         let index: u64 = match outcome {
             .Invalid { index, rule, detail } => {
                 n.rejected += 1
-                discard = true
                 report(mut n.log, .Warn, "block refused at batch offset $index: $rule: $detail")
+                // A body that is not the one of its header is the fault of the peer and says nothing
+                // about the block. Each other refusal holds for every copy of the block.
+                if body_fits(trial.batch.blocks[index].view_of(), slots)? {
+                    n.sync.refused(trial, index) catch { e => fail Error { reason: "chain selection: $e" } }
+                } else {
+                    discard = true
+                }
                 index
             },
             .Undecided { index, reason } => {

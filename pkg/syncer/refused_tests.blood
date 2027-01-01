@@ -1,0 +1,320 @@
+namespace syncer
+
+// Refused blocks at the head on the recorded private devnet of fixtures/epochpulse (Babbage and
+// Conway). The ledger judges nothing here: [[Coordinator.refused]] tells that it refused a block, as
+// the node does. A refused block is a copy of a real one with another byte of its signature, which
+// the test passes as checked, as the header checks pass a block of its producer.
+
+/// The blocks that the ledger holds before each test.
+priv const HELD: u64 = 9
+
+/// The first [[HELD]] blocks and the two after them.
+priv fn recorded() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let data = std.sys.Fs.read("fixtures/epochpulse/chain.blocks")?
+    let d = cbor.Decoder.standard(data)?
+    let chain: Vec<Vec<u8>> = []
+    while chain.len() < HELD + 2 {
+        let start = d.at()
+        d.skip(data)?
+        chain.push(data[start..d.at()].to_vec())
+    }
+    chain
+}
+
+priv fn pulse() -> (ledger.State, u64)
+    needs { std.sys.Fs, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, headers.NativeFault } {
+    let manifest = profiles.load(std.sys.Fs.read_text("fixtures/epochpulse/10.5.3/manifest.json")?)?
+    let launch = genesis.load(manifest, "fixtures/epochpulse/config.json", .Some("pulse-devnet"))?
+    let slots = launch.parameters.byron.per_epoch
+    (ledger.start(launch, manifest.profiles[launch.profile], [7; 16])?, slots)
+}
+
+/// A ledger and its history, which hold the first [[HELD]] blocks, and a coordinator.
+priv struct Node {
+    state: ledger.State
+    history: chainstore.History
+    sync: Coordinator
+    slots: u64
+    /// Unix time well after the slots of the blocks.
+    unix_ms: u64
+    /// The monotonic time, one millisecond later at each reading.
+    mono_ms: u64 = 0
+}
+
+priv fn Node.now(mut n: Node) -> density.Now {
+    n.mono_ms += 1
+    density.Now { mono_ms: n.mono_ms, unix_ms: n.unix_ms }
+}
+
+priv fn open_db(path: str) -> store.Store needs { store.Native, std.sys.Fs } fails { store.Error } {
+    let digest: [u8; 32] = [0x4F; 32]
+    store.open(path, store.Identity { network: "syncer/pulse-devnet", magic: 42, genesis: [digest], rollback_window: 10 }, true)?
+}
+
+priv fn node(mut db: store.Store, chain: [Vec<u8>]) -> Node
+    needs { std.sys.Fs, store.Native, store.Ranges, headers.Native, plutus.Native, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error,
+        headers.NativeFault, eras.Error, chainstore.Error, Error } {
+    let (state, slots) = pulse()?
+    let recovery = chainstore.Recovery.new(state, 10)?
+    while !recovery.advance(db, mut state)? {}
+    let history = recovery.finish(db, state, { _ => true })?
+    let tip = history.head()
+    let outcome = history.adopt(mut db, mut state, tip, .Origin, chain[0..HELD])?
+    assert outcome is .Adopted { .. }
+    let unix_ms = state.time.time_of(60)?
+    let sync = Coordinator.new(selector.Config.reference(.Praos, 10, slots), density.Now { mono_ms: 0, unix_ms },
+        mut state, history, .None, false)?
+    Node { state, history, sync, slots, unix_ms }
+}
+
+/// Peer `id` gets `message` as the reply to its next ChainSync request.
+priv fn hear(mut n: Node, id: u64, message: exchange.ChainSync.Reply) -> bool
+    needs { headers.Native } fails { Error, pipeline.Error, headers.NativeFault } {
+    let out = cbor.Encoder.new()
+    let now = n.now()
+    let _ = n.sync.requests(id, now.mono_ms, .ChainSync, mut out)?
+    let e = cbor.Encoder.new()
+    message.put(mut e)
+    n.sync.sync(id, now, n.state, n.history, e.view_of())?
+}
+
+/// Peer `id` connects and intersects at the tip.
+priv fn intersect_at_tip(mut n: Node, id: u64) needs { headers.Native } fails { Error, pipeline.Error, headers.NativeFault } {
+    let now = n.now()
+    n.sync.connect(now, id)?
+    let tip = n.history.head()
+    assert hear(mut n, id, .IntersectFound { point: tip.point, tip })?
+    assert hear(mut n, id, .RollBackward { point: tip.point, tip })?
+}
+
+/// The header field of a RollForward with `block`.
+priv fn field(block: [u8], slots: u64) -> Vec<u8> fails { cbor.Error } {
+    let e = cbor.Encoder.new()
+    blocks.put_chain_sync(mut e, block, blocks.inspect(block, slots)?)
+    e.finish()
+}
+
+/// `block` with another byte of its signature: its parent and body stay, its hash changes.
+priv fn resigned(block: [u8], back: u64, slots: u64) -> Vec<u8> fails { cbor.Error } {
+    let info = blocks.inspect(block, slots)?
+    let out = block.to_vec()
+    out[info.end - back] = out[info.end - back] ^ 1
+    out
+}
+
+priv fn block_hash(block: [u8], slots: u64) -> [u8; 32] needs { headers.Native } fails { cbor.Error, headers.NativeFault } {
+    let info = blocks.inspect(block, slots)?
+    headers.header_hash(info.header.kind, block[info.start..info.end])?
+}
+
+/// The header of `block` on the tip, once it passed every check.
+priv fn checked(n: Node, block: [u8]) -> density.Header
+    needs { headers.Native } fails { cbor.Error, Error, headers.NativeFault } {
+    let info = blocks.inspect(block, n.slots)?
+    let branch = branch_at(n.state, n.history, n.history.head().point)?
+    let kind = consensus.Kind.from_code(info.header.kind) ?? .Conway
+    let verdict = branch.extend_prepared(n.sync.chain, n.sync.views, kind, block[info.start..info.end], .Direct)?
+    let .Accepted { header } = move verdict else { assert false; fail .History }
+    header
+}
+
+/// `header` for `block`, a copy of its block with another hash.
+priv fn renamed(header: density.Header, block: [u8], slots: u64) -> density.Header
+    needs { headers.Native } fails { cbor.Error, headers.NativeFault } {
+    let link = header.link.clone()
+    link.hash = block_hash(block, slots)?
+    density.Header { link, view: header.view.clone(), time_ms: header.time_ms }
+}
+
+/// Peer `id` sends `block` as its next header, which counts as checked with `header`.
+priv fn told(mut n: Node, id: u64, block: [u8], move header: density.Header) -> Option<density.Reason>
+    needs { headers.Native } fails { cbor.Error, Error, pipeline.Error, headers.NativeFault } {
+    let now = n.now()
+    let out = cbor.Encoder.new()
+    let _ = n.sync.requests(id, now.mono_ms, .ChainSync, mut out)?
+    let .Some(i) = n.sync.index.lookup(id) else { assert false; fail .History }
+    let tip = n.history.head()
+    let wrapped = field(block, n.slots)?
+    let _ = n.sync.peers[i].pipe.receive_sync(now.mono_ms, .RollForward { header: wrapped.view_of(), tip })?
+    n.sync.choice.roll_forward(now, n.sync.views.time, id, header) catch { e => fail Error.Policy { error: e } }
+}
+
+/// The first block of the range that peer `id` asks for now.
+priv fn asked(mut n: Node, id: u64) -> Option<wire.Point> fails { cbor.Error, pipeline.Error } {
+    let now = n.now()
+    let out = cbor.Encoder.new()
+    if !n.sync.requests(id, now.mono_ms, .BlockFetch, mut out)? { return .None }
+    let request = exchange.BlockFetch.Request.decode(out.view_of())?
+    if request is .RequestRange { first, .. } { return .Some(first) }
+    .None
+}
+
+/// The one of the peers 1 and 2 that asks for the block at `point` now; the other one does not.
+priv fn supplier(mut n: Node, point: wire.Point) -> u64 fails { cbor.Error, pipeline.Error } {
+    let one = asked(mut n, 1)?
+    let two = asked(mut n, 2)?
+    if one is .Some(first) {
+        assert first == point && two is .None
+        return 1
+    }
+    assert two == .Some(point)
+    2
+}
+
+/// Peer `id` sends `block` for its range.
+priv fn body(mut n: Node, id: u64, block: [u8]) needs { headers.Native } fails { headers.NativeFault } {
+    let now = n.now()
+    let start = cbor.Encoder.new()
+    exchange.BlockFetch.Reply.put(.StartBatch, mut start)
+    assert n.sync.fetch(id, now.mono_ms, start.view_of())?
+    let sent = cbor.Encoder.new()
+    exchange.BlockFetch.Reply.put(.Block { block }, mut sent)
+    assert n.sync.fetch(id, now.mono_ms, sent.view_of())?
+    let done = cbor.Encoder.new()
+    exchange.BlockFetch.Reply.put(.BatchDone, mut done)
+    assert n.sync.fetch(id, now.mono_ms, done.view_of())?
+}
+
+priv fn step(mut n: Node) -> Step needs { headers.Native, std.tasks.Tasks } fails { Error, headers.NativeFault } {
+    let now = n.now()
+    n.sync.step(now, n.state, n.history)?
+}
+
+/// Peer `id` sends the body of `block`, and the ledger refuses the trial of it.
+priv fn refuse(mut n: Node, id: u64, block: [u8])
+    needs { headers.Native, std.tasks.Tasks } fails { Error, headers.NativeFault } {
+    body(mut n, id, block)?
+    let found = step(mut n)?
+    let .Some(trial) = move found.trial else { assert false; return }
+    assert trial.peer == id && trial.batch.blocks.len() == 1
+    n.sync.refused(trial, 0)?
+    let now = n.now()
+    n.sync.complete(now, mut n.state, n.history, move trial, 0)?
+}
+
+test "a refused block of two chains is fetched once, and both peers go on with the next block" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native, store.Ranges, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("refused")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let chain = recorded()?
+        let n = node(mut db, chain.view_of())?
+        intersect_at_tip(mut n, 1)?
+        intersect_at_tip(mut n, 2)?
+        let next = chain[HELD].view_of()
+        let bad = resigned(next, 1, n.slots)?
+        let header = renamed(checked(n, next)?, bad.view_of(), n.slots)?
+        for id in [1u64, 2] { assert told(mut n, id, bad.view_of(), header.clone())? is .None }
+        assert step(mut n)?.trial is .None
+        let from = supplier(mut n, header.point())?
+        refuse(mut n, from, bad.view_of())?
+        let after = step(mut n)?
+        assert after.close.is_empty() && after.trial is .None
+        assert asked(mut n, 1)? is .None && asked(mut n, 2)? is .None
+        // Both roll the refused block back and send the block that the ledger takes.
+        let tip = n.history.head()
+        let wrapped = field(next, n.slots)?
+        for id in [1u64, 2] {
+            assert hear(mut n, id, .RollBackward { point: tip.point, tip })?
+            assert hear(mut n, id, .RollForward { header: wrapped.view_of(), tip })?
+        }
+        assert step(mut n)?.trial is .None
+        let good: wire.Point = .At { slot: header.link.slot, hash: block_hash(next, n.slots)? }
+        let again = supplier(mut n, good)?
+        body(mut n, again, next)?
+        let found = step(mut n)?
+        assert found.close.is_empty()
+        let .Some(trial) = move found.trial else { assert false; return }
+        let head = n.history.head()
+        let outcome = n.history.adopt(mut db, mut n.state, head, trial.batch.base, trial.batch.blocks, trial.proofs)?
+        assert outcome is .Adopted { applied, .. } && applied == 1
+        let now = n.now()
+        n.sync.complete(now, mut n.state, n.history, move trial, 1)?
+        assert n.history.head().point == good
+        assert step(mut n)?.close.is_empty()
+        assert n.sync.choice.checked(1) is .Some(_) && n.sync.choice.checked(2) is .Some(_)
+    }
+}
+
+test "a peer with blocks after a refused block goes, and one that builds on it is refused" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native, store.Ranges, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("refused")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let chain = recorded()?
+        let n = node(mut db, chain.view_of())?
+        intersect_at_tip(mut n, 1)?
+        intersect_at_tip(mut n, 2)?
+        let next = chain[HELD].view_of()
+        let bad = resigned(next, 1, n.slots)?
+        let real = checked(n, next)?
+        let header = renamed(real.clone(), bad.view_of(), n.slots)?
+        // The recorded block after it, with the refused one as its parent.
+        let child = chain[HELD + 1].view_of()
+        let info = blocks.inspect(child, n.slots)?
+        let over = child.to_vec()
+        let parent = block_hash(next, n.slots)?
+        let at = info.start
+        while !std.bytes.eq(over[at..at + 32], parent) { at += 1 }
+        for i in 0..32u64 { over[at + i] = header.link.hash[i] }
+        let above = density.Header {
+            link: consensus.Link {
+                kind: real.link.kind, slot: info.header.slot, number: info.header.number,
+                hash: block_hash(over.view_of(), n.slots)?, previous: .Some(header.link.hash),
+            },
+            view: .Praos(consensus.PraosTip {
+                number: info.header.number, slot: info.header.slot, issuer: [9; 32], issue_number: 0,
+                vrf: [9; 64], conway: false,
+            }),
+            time_ms: real.time_ms,
+        }
+        for id in [1u64, 2] { assert told(mut n, id, bad.view_of(), header.clone())? is .None }
+        let _ = step(mut n)?
+        let from = supplier(mut n, header.point())?
+        let other = 3 - from
+        // The other peer also has a block on top of it.
+        assert told(mut n, other, over.view_of(), above.clone())? is .None
+        refuse(mut n, from, bad.view_of())?
+        let after = step(mut n)?
+        assert after.close == [other]
+        assert n.sync.closing(other) == .Some("it has blocks after the refused block at ${header.point()}")
+        assert n.sync.closing(from) is .None
+        // The supplier builds on the refused block now.
+        assert told(mut n, from, over.view_of(), above)? == .Some(.InvalidBlock)
+    }
+}
+
+test "a second refused block of the same number and identity closes its peer" {
+    provide { std.sys.Host, headers.Native, plutus.Native, store.Native, store.Ranges, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("refused")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_db(dir.join("db")?)?
+        defer db.close()
+        let chain = recorded()?
+        let n = node(mut db, chain.view_of())?
+        intersect_at_tip(mut n, 1)?
+        let next = chain[HELD].view_of()
+        let real = checked(n, next)?
+        let tip = n.history.head()
+        for back in [1u64, 2] {
+            let bad = resigned(next, back, n.slots)?
+            let header = renamed(real.clone(), bad.view_of(), n.slots)?
+            assert told(mut n, 1, bad.view_of(), header.clone())? is .None
+            let _ = step(mut n)?
+            assert asked(mut n, 1)? == .Some(header.point())
+            refuse(mut n, 1, bad.view_of())?
+            let after = step(mut n)?
+            if back == 1 {
+                assert after.close.is_empty()
+                assert hear(mut n, 1, .RollBackward { point: tip.point, tip })?
+            } else {
+                assert after.close == [1]
+                assert n.sync.closing(1) == .Some("the ledger refused its block at ${header.point()}")
+            }
+        }
+    }
+}

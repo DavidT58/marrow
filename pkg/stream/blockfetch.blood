@@ -14,7 +14,8 @@ priv struct Range {
 /// message per call, reading one block at a time. A range comes from a single branch: a batch
 /// that reaches above the immutable height pins the store (`Store.snapshot`), so it completes on
 /// the branch it started on. Without a pin (the store's limit, or an expired snapshot), a switch
-/// below the range end fails the batch with `Error.BranchGone`.
+/// below the range end fails the batch with `Error.BranchGone`. A range may end with the announced
+/// block of the window ([[ChainWindow.announce]]), which the store need not hold.
 ///
 /// Call [[BlockFetchServer.close]] when the session ends, so that no pin is left behind.
 pub struct BlockFetchServer {
@@ -29,6 +30,9 @@ pub struct BlockFetchServer {
     priv settled: bool
     /// Keeps the blocks of the range's branch readable through a switch.
     priv pin: Option<store.Snapshot>
+    /// The announced block that ends the batch above `end`, until it is sent: a copy, so that a
+    /// later announcement does not take it from the batch.
+    priv announced: Option<Vec<u8>>
     /// The client sent Done: finish the ranges before it, as the reference node does.
     priv ended: bool
 }
@@ -36,7 +40,7 @@ pub struct BlockFetchServer {
 pub fn BlockFetchServer.new(window: u64 = RANGE_REQUESTS) -> BlockFetchServer {
     BlockFetchServer {
         state: exchange.BlockFetch.with_window(window), ranges: std.VecDeque.new(), height: 0, end: 0, settled: false,
-        pin: .None, ended: false,
+        pin: .None, announced: .None, ended: false,
     }
 }
 
@@ -60,13 +64,14 @@ pub fn BlockFetchServer.request(mut c: BlockFetchServer, message: [u8])
 }
 
 /// Appends the next server message to `out`. Returns false when there is nothing to send: no
-/// range is waiting, or the client is done. On a failure, close the session.
-pub fn BlockFetchServer.next(mut c: BlockFetchServer, mut s: store.Store, mut out: cbor.Encoder) -> bool
-    needs { store.Native } fails { Error, store.Error, exchange.Error }
+/// range is waiting, or the client is done. On a failure, close the session. `w` is the window of
+/// `s`.
+pub fn BlockFetchServer.next(mut c: BlockFetchServer, w: ChainWindow, mut s: store.Store, mut out: cbor.Encoder)
+    -> bool needs { store.Native } fails { Error, store.Error, exchange.Error }
 {
     match c.state.phase() {
         .Idle | .Done => return false,
-        .Busy => c.start(mut s, mut out)?,
+        .Busy => c.start(w, mut s, mut out)?,
         .Streaming => c.stream(mut s, mut out)?,
     }
     c.end_if_idle()?
@@ -92,8 +97,9 @@ priv fn BlockFetchServer.send(mut c: BlockFetchServer, reply: exchange.BlockFetc
     reply.put(mut out)
 }
 
-/// Answers the oldest range: StartBatch when it is on the current chain, else NoBlocks.
-priv fn BlockFetchServer.start(mut c: BlockFetchServer, mut s: store.Store, mut out: cbor.Encoder)
+/// Answers the oldest range: StartBatch when it is on the current chain, or on it up to the parent
+/// of the announced block with which it ends; else NoBlocks.
+priv fn BlockFetchServer.start(mut c: BlockFetchServer, w: ChainWindow, mut s: store.Store, mut out: cbor.Encoder)
     needs { store.Native } fails { Error, store.Error, exchange.Error }
 {
     let .Some(range) = c.ranges.pop_front() else { fail exchange.Error.Unexpected }
@@ -103,15 +109,27 @@ priv fn BlockFetchServer.start(mut c: BlockFetchServer, mut s: store.Store, mut 
         // Only an epoch boundary block and the block after it share a slot. Asked in the wrong
         // order, the reference node closes the connection.
         if from > to { fail .InvalidRange }
-        c.send(.StartBatch, mut out)?
-        c.height = from
-        c.end = to
-        c.last = range.last
-        c.settled = to <= s.immutable_height()
-        if !c.settled { c.pin = try_pin(mut s)? }
+        c.batch(from, to, range.last, mut s, mut out)?
+    } else if last is .None && w.announced() is .Some(told) && told.point == range.last &&
+        s.height_of(told.parent)? is .Some(to) && (range.first == range.last || first is .Some(from) && from <= to) {
+        // The stored blocks up to the parent, if any, then the announced block.
+        c.announced = .Some(told.block.clone())
+        c.batch(first ?? (to + 1), to, told.parent, mut s, mut out)?
     } else {
         c.send(.NoBlocks, mut out)?
     }
+}
+
+/// Starts a batch of the stored blocks from height `from` to `to`, where `last` is.
+priv fn BlockFetchServer.batch(
+    mut c: BlockFetchServer, from: u64, to: u64, last: wire.Point, mut s: store.Store, mut out: cbor.Encoder,
+) needs { store.Native } fails { store.Error, exchange.Error } {
+    c.send(.StartBatch, mut out)?
+    c.height = from
+    c.end = to
+    c.last = last
+    c.settled = to <= s.immutable_height()
+    if !c.settled && from <= to { c.pin = try_pin(mut s)? }
 }
 
 /// Sends the next block of the batch, or BatchDone.
@@ -122,6 +140,10 @@ priv fn BlockFetchServer.stream(mut c: BlockFetchServer, mut s: store.Store, mut
         let .Some(block) = c.read(s)? else { fail .BranchGone }
         c.send(.Block { block: block.view_of() }, mut out)?
         c.height += 1
+        return
+    }
+    if c.announced.take() is .Some(block) {
+        c.send(.Block { block: block.view_of() }, mut out)?
         return
     }
     c.send(.BatchDone, mut out)?

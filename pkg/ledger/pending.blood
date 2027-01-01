@@ -23,10 +23,11 @@ pub enum Predicate {
     Script(purposes.Refusal)
     Integrity(integrity.Refusal)
     Auxiliary(auxiliary.Rejection)
-    /// Stored Plutus programs that do not deserialize: the reference scripts of new outputs, by
-    /// hash (`MalformedReferenceScripts`), and `metadata` for one in the auxiliary data
+    /// Stored Plutus programs that do not deserialize: those of the witness set from Babbage on
+    /// (`MalformedScriptWitnesses`) and the reference scripts of new outputs
+    /// (`MalformedReferenceScripts`), each by hash, and `metadata` for one in the auxiliary data
     /// (`InvalidMetadata`).
-    MalformedPrograms { scripts: Vec<[u8; 28]>, metadata: bool }
+    MalformedPrograms { witnessed: Vec<[u8; 28]>, scripts: Vec<[u8; 28]>, metadata: bool }
     WithdrawalMissing
     WithdrawalIncomplete
     WithdrawalNotDelegated
@@ -57,8 +58,9 @@ pub fn Predicate.refusal(e: Predicate) -> Error {
             .ScriptDataHash { .. } => .Refused { rule: "integrity", detail: "wrong script data hash" },
         },
         .Auxiliary(error) => .Refused { rule: "auxiliary", detail: "$error" },
-        .MalformedPrograms { scripts, .. } => {
-            let source = if scripts.is_empty() { "auxiliary" } else { "reference" }
+        .MalformedPrograms { witnessed, scripts, .. } => {
+            let source = if !witnessed.is_empty() { "witness" } else if !scripts.is_empty() { "reference" }
+                else { "auxiliary" }
             .Refused { rule: "script", detail: "malformed $source program" }
         },
         .WithdrawalMissing => .Refused { rule: "withdrawal", detail: "unregistered reward account" },
@@ -101,6 +103,46 @@ priv struct Pending {
     slot: u64
     /// `.None` while the slot is in Byron, where nothing that a payment reads moves.
     position: Option<updates.Position>
+}
+
+/// The era, protocol version and cost models of a prospective ledger: what decides the verdict of a
+/// script besides its transaction and the outputs that it names.
+priv struct ScriptRules {
+    /// A later value of the same rules has another number only when they changed in between.
+    number: u64
+    era: u8
+    version: updates.Version
+    models: Option<updates.CostModels>
+    v3: Option<Vec<i64>>
+}
+
+/// The number of the script rules of the prospective ledger: it changes with the era, the protocol
+/// version or a cost model. A pending transaction that passed under the same number can take
+/// [[State.restage]]. 0 before the first prospective ledger after Byron.
+pub fn State.pending_rules(s: State) -> u64 {
+    if s.rules is .Some(rules) { rules.number } else { 0 }
+}
+
+priv fn State.holds_rules(s: State, old: ScriptRules) -> bool {
+    let p = s.protocol.current
+    let models = match (old.models, p.scripts) {
+        (.Some(before), .Some(scripts)) => before == scripts.cost_models,
+        (.None, .None) => true,
+        _ => false,
+    }
+    models && old.era == s.protocol.era && old.version == p.protocol_version && old.v3 == s.gov.params().plutus_v3
+}
+
+// Numbers the rules of the prospective tick that was just made.
+priv fn State.number_rules(mut s: State) {
+    if s.rules is .Some(old) && s.holds_rules(old) { return }
+    let number = s.pending_rules() + 1
+    let p = s.protocol.current
+    let models: Option<updates.CostModels> = if p.scripts is .Some(scripts) { .Some(scripts.cost_models.clone()) }
+        else { .None }
+    s.rules = .Some(ScriptRules {
+        number, era: s.protocol.era, version: p.protocol_version, models, v3: s.gov.params().plutus_v3.clone(),
+    })
 }
 
 pub fn State.pending_count(s: State) -> u64 { s.staged.len() }
@@ -150,6 +192,7 @@ pub fn State.begin_pending(mut s: State, slot: u64) -> u8 fails { Error } {
         },
     }
     s.pending = .Some(Pending { tick, slot, position: .Some(position) })
+    s.number_rules()
     kind
 }
 
@@ -168,6 +211,22 @@ pub fn State.stage(mut s: State, tx: txseq.Tx, policy: Policy) -> Receipt
 /// a job runs them, and nothing changed then.
 pub fn State.stage_deferred(mut s: State, tx: txseq.Tx, policy: Policy, mut deferral: Deferral) -> Option<Receipt>
     needs { headers.Native, plutus.Native } fails { Error, Predicate, headers.NativeFault } {
+    s.stage_as(tx, policy, .Validate, mut deferral)?
+}
+
+/// [[State.stage]] for a pending transaction that passed under [[State.pending_rules]], as
+/// `reapplyTx` of the reference judges it again: it takes the signatures and, in `tx.phase2_valid`,
+/// the script verdict of that validation, and checks every other rule on the prospective ledger.
+pub fn State.restage(mut s: State, tx: txseq.Tx) -> Receipt
+    needs { headers.Native, plutus.Native } fails { Error, Predicate, headers.NativeFault } {
+    let here = Deferral {}
+    let staged = s.stage_as(tx, .Check, .Again, mut here)?
+    let .Some(receipt) = move staged else { fail Error.Internal { reason: "the scripts did not run" } }
+    receipt
+}
+
+priv fn State.stage_as(mut s: State, tx: txseq.Tx, policy: Policy, mode: Mode, mut deferral: Deferral)
+    -> Option<Receipt> needs { headers.Native, plutus.Native } fails { Error, Predicate, headers.NativeFault } {
     let position = if s.pending is .Some(p) && p.position is .Some(position) { position } else {
         fail Error.Internal { reason: "no prospective ledger" }
     }
@@ -177,9 +236,13 @@ pub fn State.stage_deferred(mut s: State, tx: txseq.Tx, policy: Policy, mut defe
     let env = stake_env(s, position)
     let delegates = genesis_delegates(s.stake)
     let none = witnesses.Ready.none()
+    // A peer cannot dictate the script flag: its transaction is judged as a valid one ([[transact]]).
+    let offered = tx
+    if policy == .Peer { offered.phase2_valid = true }
     let receipt = try {
         // mkMempoolEnv uses the minimum transaction index, not a block offset.
-        transact(mut s, position, env, delegates, tx, 0, policy, .Validate, mut none, mut meter, mut changed, mut deferral)?
+        transact(mut s, position, env, delegates, offered, 0, policy, mode, mut none, mut meter, mut changed,
+            mut deferral)?
     } catch {
         e => {
             undo_effects(mut s, move changed)?

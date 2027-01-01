@@ -27,16 +27,19 @@ priv fn stake_key(cell: utxo.Cell) -> address.StakeRef fails { Error } {
     addr.stake()
 }
 
-priv fn transfer_stake(mut stake: staking.State, coins: utxo.Utxo, change: utxo.Undo, mut undo: staking.Undo)
-    fails { Error } {
+// Takes the stake of the spent outputs away and adds that of `made`, the outputs that `change`
+// created.
+priv fn transfer_stake(mut stake: staking.State, kind: u8, change: utxo.Undo, made: [outputs.Output],
+    mut undo: staking.Undo) fails { Error } {
     for prior in change.spent {
         let key = stake_key(prior.cell)?
         stake.remove_stake(key, prior.cell.coin, mut undo) catch { e => fail .Internal { reason: "stake debit: $e" } }
     }
-    for added in change.created {
-        let cell = coins.lookup(added) catch { _ => fail .Internal { reason: "missing new output" } }
-        let key = stake_key(cell)?
-        stake.add_stake(key, cell.coin, mut undo) catch { e => fail .Internal { reason: "stake credit: $e" } }
+    for output in made {
+        let addr = address.parse(kind, output.address) catch { e => fail .Internal { reason: "new address: $e" } }
+        stake.add_stake(addr.stake(), output.value.coin, mut undo) catch {
+            e => fail .Internal { reason: "stake credit: $e" },
+        }
     }
 }
 
@@ -48,25 +51,12 @@ priv fn genesis_delegates(stake: staking.State) -> Vec<updates.GenesisDelegate> 
     delegates
 }
 
-/// A single transaction uses precisely the same accounting for a pending
-/// overlay as for a block. The caller owns the meter and rolls back on failure.
-/// `.None` while a worker runs the scripts ([[Deferral]]): nothing changed then.
-priv fn transact(mut s: State, position: updates.Position, env: staking.Env, delegates: [updates.GenesisDelegate],
-    item: txseq.Tx, index: u16, policy: Policy, mode: Mode, mut ready: witnesses.Ready, mut meter: limits.Block,
-    mut j: Effects, mut deferral: Deferral) -> Option<Receipt>
-    needs { headers.Native, plutus.Native } fails { Error, Predicate, headers.NativeFault } {
-    let tx = item
-    if policy == .Peer { tx.phase2_valid = true }
-    let body = transaction.parse_body(s.protocol.era, tx.body) catch {
-        cbor.Error { at, fault } => fail malformed(at, fault),
-    }
-    let found = validate(s, tx, body, position.slot, delegates, policy, mode, mut ready, mut meter, mut deferral) catch {
-        cbor.Error { at, fault } => fail malformed(at, fault),
-        _ => ?,
-    }
-    let .Some(checked) = move found else { return .None }
-    tx.phase2_valid = checked.context.phase2_valid
-    let moved = certificates_and_votes(mut s, tx, body, checked.id, index, env, policy, mut j) catch {
+// The certificate, withdrawal, governance and update rules, which a transaction that fails a script
+// skips, and what they move besides its inputs and outputs.
+priv fn state_rules(mut s: State, tx: txseq.Tx, body: transaction.Body, id: [u8; 32], index: u16,
+    position: updates.Position, env: staking.Env, delegates: [updates.GenesisDelegate], policy: Policy,
+    mut j: Effects) -> outputs.Balance fails { Error, Predicate } {
+    let moved = certificates_and_votes(mut s, tx, body, id, index, env, policy, mut j) catch {
         cbor.Error { at, fault } => fail malformed(at, fault),
         _ => ?,
     }
@@ -78,16 +68,57 @@ priv fn transact(mut s: State, position: updates.Position, env: staking.Env, del
             e => fail Predicate.Update(e),
         }
     }
-    let applied = s.coins.apply(checked.id, body, tx.body, checked.context, moved) catch {
+    moved
+}
+
+/// A single transaction uses precisely the same accounting for a pending
+/// overlay as for a block. The caller owns the meter and rolls back on failure.
+/// `.None` while a worker runs the scripts ([[Deferral]]): nothing changed then.
+priv fn transact(mut s: State, position: updates.Position, env: staking.Env, delegates: [updates.GenesisDelegate],
+    tx: txseq.Tx, index: u16, policy: Policy, mode: Mode, mut ready: witnesses.Ready, mut meter: limits.Block,
+    mut j: Effects, mut deferral: Deferral) -> Option<Receipt>
+    needs { headers.Native, plutus.Native } fails { Error, Predicate, headers.NativeFault } {
+    let body = transaction.parse_body(s.protocol.era, tx.body) catch {
+        cbor.Error { at, fault } => fail malformed(at, fault),
+    }
+    // [[validate]] decodes the new outputs into it, and gives no view back: the compiler would take
+    // a view in its result to come from `s` too, which the rules below change.
+    let created = Vec.with_capacity<outputs.Output>(body.outputs.len() + 1)
+    let found = validate(s, tx, body, position.slot, delegates, policy, mode, mut ready, mut meter, mut deferral,
+        mut created) catch {
+        cbor.Error { at, fault } => fail malformed(at, fault),
+        _ => ?,
+    }
+    let .Some(checked) = move found else { return .None }
+    let Checked { id, context, runs, used, spent, collateral } = move checked
+    // The flag that the ledger computed, which for a peer can differ from the transaction's claim.
+    let judged = tx
+    judged.phase2_valid = context.phase2_valid
+    // As the reference judges a peer's transaction (`applyAlonzoBasedTx` of its consensus layer):
+    // as a valid one, and as a failed one only when its failing scripts are all that is wrong. So
+    // the rules that a failed transaction skips must pass too.
+    if policy == .Peer && !judged.phase2_valid {
+        // A peer's `tx` claims that every script passes ([[State.stage_as]]). Under this policy `j`
+        // holds this transaction alone, and the caller rolls it back on a failure.
+        let _ = state_rules(mut s, tx, body, id, index, position, env, delegates, policy, mut j)?
+        undo_effects(mut s, std.mem.replace(mut j, move Effects {}))?
+    }
+    let moved = state_rules(mut s, judged, body, id, index, position, env, delegates, policy, mut j)?
+    // All that the transaction takes in: its spending inputs and what these rules move.
+    let consumed = move spent
+    consumed.append(move moved)
+    let applied = s.coins.apply(id, body, judged.body, context, move consumed, collateral, created.view_of()) catch {
         cbor.Error { at, fault } => fail malformed(at, fault),
         e => fail Predicate.Unspent(e),
     }
     let fee = applied.fee
     j.coins.push(move applied.undo)
-    transfer_stake(mut s.stake, s.coins, j.coins[j.coins.len() - 1], mut j.stake)?
+    let own = body.outputs.len()
+    let made = if judged.phase2_valid { created.view_of()[..own] } else { created.view_of()[own..] }
+    transfer_stake(mut s.stake, body.kind, j.coins[j.coins.len() - 1], made, mut j.stake)?
     .Some(Receipt {
-        id: checked.id, used: checked.used, phase2_valid: tx.phase2_valid, fee,
-        donation: if tx.phase2_valid { body.donation ?? 0 } else { 0 }, runs: checked.runs,
+        id, used, phase2_valid: judged.phase2_valid, fee,
+        donation: if judged.phase2_valid { body.donation ?? 0 } else { 0 }, runs,
     })
 }
 

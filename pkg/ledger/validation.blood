@@ -5,6 +5,10 @@ priv struct Checked {
     context: utxo.Context
     runs: u64
     used: limits.Used
+    // The value of the spending inputs and what the collateral inputs hold: [[utxo.Utxo.apply]]
+    // takes them.
+    spent: outputs.Balance
+    collateral: utxo.Collateral
 }
 
 /// Models in the ledger of this era. A configured transition can change the
@@ -35,21 +39,22 @@ priv fn admitted(release: plutus.Release, language: u8, version: u64, bytes: [u8
     }
 }
 
-priv fn stored_program(release: plutus.Release, language: u8, version: u64, bytes: [u8], source: str)
-    needs { plutus.Native } fails { Error }
-{
-    if !admitted(release, language, version, bytes, source)? {
-        fail .Refused { rule: "script", detail: "malformed $source program (V$language)" }
-    }
-}
-
 /// The UTXOW rules on what a transaction stores: its auxiliary data, and the Plutus programs of
-/// that data and of the new outputs, the collateral return included. They read no ledger state
-/// and run before every rule that does, so that a local reply can state them beside any failure.
-/// A committed block ([[State.reapply]]) skips the classification of the programs.
-priv fn check_stored(tx: txseq.Tx, body: transaction.Body, release: plutus.Release, version: updates.Version,
-    created: [outputs.Output], mode: Mode)
+/// that data, of the new outputs, the collateral return included, and, from Babbage on, of the
+/// witness set. They read no ledger state and run before every rule that does, so that a local
+/// reply can state them beside any failure. Only [[Mode.Validate]] classifies the programs: a
+/// transaction that the ledger took before passed that.
+priv fn check_stored(tx: txseq.Tx, body: transaction.Body, w: witnesses.Witnesses, release: plutus.Release,
+    version: updates.Version, created: [outputs.Output], mode: Mode)
     needs { headers.Native, plutus.Native } fails { Error, Predicate, headers.NativeFault, cbor.Error } {
+    let witnessed: Vec<[u8; 28]> = []
+    if mode is .Validate && body.kind >= blocks.BABBAGE {
+        for program in w.plutus_scripts {
+            if !admitted(release, program.language, version.major, program.bytes, "witness")? {
+                witnessed.push(integrity.script_hash(program.language, program.bytes)?)
+            }
+        }
+    }
     let scripts: Vec<[u8; 28]> = []
     for out in created {
         if mode is .Validate && out.script is .Some(program) && program.language != 0
@@ -80,7 +85,9 @@ priv fn check_stored(tx: txseq.Tx, body: transaction.Body, release: plutus.Relea
             }
         }
     }
-    if !scripts.is_empty() || metadata { fail Predicate.MalformedPrograms { scripts, metadata } }
+    if !witnessed.is_empty() || !scripts.is_empty() || metadata {
+        fail Predicate.MalformedPrograms { witnessed, scripts, metadata }
+    }
     if refusal is .Some(e) { fail Predicate.Auxiliary(e) }
 }
 
@@ -96,16 +103,13 @@ priv fn check_integrity(kind: u8, w: witnesses.Witnesses, plan: purposes.Plan, m
     }
 }
 
-priv fn resolve(coins: utxo.Utxo, key: transaction.Input) -> view utxo.Cell from { coins } fails { Predicate } {
-    coins.lookup(key) catch { e => fail Predicate.Unspent(e) }
-}
-
-/// Resolve every input against the same branch before changing any of its state.
+/// Resolve every input against the same branch before changing any of its state, and decode the
+/// outputs that the body creates into `created`, the collateral return last.
 /// None of these views outlive this transaction or its original block bytes.
 /// `.None` while a worker runs the scripts: see [[Deferral]].
 priv fn validate(s: State, tx: txseq.Tx, body: transaction.Body, slot: u64,
     delegates: [updates.GenesisDelegate], policy: Policy, mode: Mode, mut ready: witnesses.Ready,
-    mut meter: limits.Block, mut deferral: Deferral) -> Option<Checked>
+    mut meter: limits.Block, mut deferral: Deferral, mut created: Vec<outputs.Output>) -> Option<Checked>
     needs { headers.Native, plutus.Native } fails { Error, Predicate, headers.NativeFault, cbor.Error } {
     let p = s.protocol.current
     let w = witnesses.parse(body.kind, tx.witnesses)?
@@ -118,40 +122,52 @@ priv fn validate(s: State, tx: txseq.Tx, body: transaction.Body, slot: u64,
             fail .Refused { rule: "proposals", detail: "the reference node does not read this major version" }
         }
     }
-    // The new outputs from Alonzo on, the collateral return last.
-    let created = Vec.with_capacity<outputs.Output>(if body.kind >= blocks.ALONZO { body.outputs.len() + 1 } else { 0 })
+    // Before Alonzo, the new outputs have no datum or script: the size rules below decode them and
+    // report what does not decode.
     if body.kind >= blocks.ALONZO {
         for span in body.outputs { created.push(outputs.parse(body.kind, span.of(tx.body))?) }
         if body.collateral_return is .Some(span) { created.push(outputs.parse(body.kind, span.of(tx.body))?) }
     }
-    check_stored(tx, body, s.plutus_release, p.protocol_version, created, mode)?
+    check_stored(tx, body, w, s.plutus_release, p.protocol_version, created, mode)?
     let context = utxo.Context {
         slot, network: s.network, protocol_major: p.protocol_version.major,
         has_redeemers: !w.redeemers.is_empty(), phase2_valid: tx.phase2_valid,
     }
-    utxo.check_inputs(s.coins, body, context) catch { e => fail Predicate.Unspent(e) }
+    // Each output that the body names is looked up here, and decoded below, once: every rule takes
+    // it from these.
+    let named = utxo.resolve(s.coins, body, context) catch { e => fail Predicate.Unspent(e) }
     let signatures = if mode is .Validate { witnesses.verify_ready(w, tx.body, mut ready)? }
         else { witnesses.reapply(w, tx.body)? }
-    let price = s.gov.params().ref_script_fee
-    let per_byte = fees.Price { numerator: price.num, denominator: price.den }
-    let used = limits.charge(mut meter, p, per_byte, signatures.id, tx, body, w, s.coins) catch {
-        e => fail Predicate.Limits(e),
+    if body.kind < blocks.ALONZO {
+        for span in body.outputs {
+            created.push(outputs.parse(body.kind, span.of(tx.body)) catch { e => fail Predicate.Limits(.Malformed(e)) })
+        }
     }
+    let balance = outputs.Balance.new()
     let spent = Vec.with_capacity<outputs.Output>(body.inputs.len())
     let owners = Vec.with_capacity<authorise.Resolved>(body.inputs.len())
-    for key in body.inputs {
-        let cell = resolve(s.coins, key)?
+    for cell in named.spent {
         let output = cell.output()?
+        balance.add(output.value)
         owners.push(authorise.Resolved { kind: cell.kind, address: output.address, datum: output.datum })
         spent.push(output)
     }
-    let collateral = Vec.with_capacity<authorise.Resolved>(body.collateral.len())
-    for key in body.collateral {
-        let cell = resolve(s.coins, key)?
-        let out = cell.output()?
-        collateral.push(authorise.Resolved { kind: cell.kind, address: out.address, datum: out.datum })
+    let pledged = utxo.Collateral.new()
+    let guards = Vec.with_capacity<authorise.Resolved>(body.collateral.len())
+    for cell in named.collateral {
+        let output = cell.output()?
+        pledged.add(cell.kind, output)
+        guards.push(authorise.Resolved { kind: cell.kind, address: output.address, datum: output.datum })
     }
-    let needed = authorise.authorise(body, tx.body, owners, collateral, signatures, delegates, s.protocol.quorum) catch {
+    let refs = Vec.with_capacity<outputs.Output>(body.reference_inputs.len())
+    for cell in named.referenced { refs.push(cell.output()?) }
+    let price = s.gov.params().ref_script_fee
+    let per_byte = fees.Price { numerator: price.num, denominator: price.den }
+    let used = limits.charge(mut meter, p, per_byte, signatures.id, tx, body, w, spent, refs, pledged.coin(),
+        created) catch {
+        e => fail Predicate.Limits(e),
+    }
+    let needed = authorise.authorise(body, tx.body, owners, guards, signatures, delegates, s.protocol.quorum) catch {
         cbor.Error { at, fault } => fail cbor.Error { at, fault },
         authorise.Refusal.BadSignature { hash } => fail Predicate.Witness(.BadSignature { hash }),
         authorise.Refusal.BadBootstrap { root } => fail Predicate.Witness(.BadBootstrap { root }),
@@ -159,8 +175,6 @@ priv fn validate(s: State, tx: txseq.Tx, body: transaction.Body, slot: u64,
         authorise.Refusal.MirQuorum { signed, quorum } => fail Predicate.Witness(.MirQuorum { signed, quorum }),
         e => fail .Internal { reason: "stored address: $e" },
     }
-    let refs = Vec.with_capacity<outputs.Output>(body.reference_inputs.len())
-    for key in body.reference_inputs { refs.push(resolve(s.coins, key)?.output()?) }
     let interval = nativescript.Interval { invalid_before: body.invalid_before, invalid_hereafter: body.invalid_hereafter }
     let plan = purposes.plan(w, spent, refs, needed, signatures.key_hashes(), interval, body.kind) catch {
         cbor.Error { at, fault } => fail cbor.Error { at, fault },
@@ -169,21 +183,22 @@ priv fn validate(s: State, tx: txseq.Tx, body: transaction.Body, slot: u64,
     }
     if body.kind >= blocks.ALONZO {
         let version = p.protocol_version.major
-        if body.kind >= blocks.BABBAGE && mode is .Validate {
-            for program in w.plutus_scripts {
-                stored_program(s.plutus_release, program.language, version, program.bytes, "witness")?
-            }
-        }
         let models = cost_models(body.kind, p, s.gov.params())
         check_integrity(body.kind, w, plan, models, body.script_data_hash, spent, refs, created)?
-        // A committed block states the verdict that this node computed when it validated it, which
-        // `context` already holds.
+        // A committed block states the verdict that this node computed when it validated it, and a
+        // pending transaction that of its admission: `context` already holds it.
         if mode is .Validate {
             let ran = execute(s, tx, body, signatures.id, w, spent, refs, plan, version.to_u32(), models, policy,
                 mut deferral)?
             let .Some(phase2_valid) = ran else { return .None }
             context.phase2_valid = phase2_valid
+        } else if mode is .Again && !plan.runs.is_empty() {
+            // Its scripts do not run again, but their times must still be in the safe zone.
+            try { let _ = script_clock(s, body, policy)? } catch {
+                NoContext { reason } => fail Predicate.Context { reason },
+                e => fail e,
+            }
         }
     }
-    .Some(Checked { id: signatures.id, context, runs: plan.runs.len(), used })
+    .Some(Checked { id: signatures.id, context, runs: plan.runs.len(), used, spent: balance, collateral: pledged })
 }

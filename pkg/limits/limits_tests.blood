@@ -93,9 +93,34 @@ priv fn state(places: [Place]) -> utxo.Utxo fails { cbor.Error, utxo.Error } {
         let (id, kind) = producers[n]
         let raw = setup(places, id, kind, funding(n))?
         let body = transaction.parse_body(kind, raw)?
-        let _ = s.apply(id, body, raw, ctx, outputs.Balance.new())?
+        let funded = outputs.Balance.new()
+        funded.add(s.lookup(funding(n))?.output()?.value)
+        let _ = s.apply(id, body, raw, ctx, move funded, utxo.Collateral.new(), decoded(body, raw)?)?
     }
     s
+}
+
+// The decoded outputs of `body`, the collateral return last.
+priv fn decoded(body: transaction.Body, raw: [u8]) -> Vec<outputs.Output> from { raw } fails { cbor.Error } {
+    let found: Vec<outputs.Output> = []
+    for span in body.outputs { found.push(outputs.parse(body.kind, span.of(raw))?) }
+    if body.collateral_return is .Some(span) { found.push(outputs.parse(body.kind, span.of(raw))?) }
+    found
+}
+
+// The outputs of `keys`, which the state of the test holds.
+priv fn resolved(s: utxo.Utxo, keys: [transaction.Input]) -> Vec<outputs.Output> from { s } {
+    let found: Vec<outputs.Output> = []
+    for key in keys {
+        try { found.push(s.lookup(key)?.output()?) } catch { _ => assert false }
+    }
+    found
+}
+
+priv fn coins(s: utxo.Utxo, keys: [transaction.Input]) -> u64 {
+    let total: u64 = 0
+    for output in resolved(s, keys) { total += output.value.coin }
+    total
 }
 
 // A state with the output of input(1), which every draft spends.
@@ -332,14 +357,23 @@ priv fn params(kind: u8) -> updates.Params {
 
 priv fn script_price() -> fees.Price { fees.Price { numerator: 15, denominator: 1 } }
 
-// [[check]] of a transaction without auxiliary data.
+// [[check]] of a transaction without auxiliary data, on the outputs that `s` holds.
 priv fn run(pp: updates.Params, kind: u8, body_bytes: [u8], wits_bytes: [u8], valid: bool, s: utxo.Utxo)
     -> Used fails { Error }
 {
     let tx = txseq.Tx { body: body_bytes, witnesses: wits_bytes, auxiliary: .None, phase2_valid: valid }
     let body = transaction.parse_body(kind, tx.body) catch { e => fail .Malformed(e) }
     let wits = witnesses.parse(kind, tx.witnesses) catch { e => fail .Malformed(e) }
-    check(pp, script_price(), tx, body, wits, s)?
+    let created = decoded(body, tx.body) catch { e => fail .Malformed(e) }
+    check(pp, script_price(), tx, body, wits, resolved(s, body.inputs), resolved(s, body.reference_inputs),
+        coins(s, body.collateral), created)?
+}
+
+// [[Block.add]] of a transaction on the outputs that `s` holds.
+priv fn add_next(mut block: Block, pp: updates.Params, id: [u8; 32], body: transaction.Body, used: Used, s: utxo.Utxo)
+    fails { Error }
+{
+    block.add(pp, id, body, used, resolved(s, body.inputs), resolved(s, body.reference_inputs))?
 }
 
 // The result of [[run]] on a draft of a Conway body with its redeemer.
@@ -371,7 +405,9 @@ test "real transactions of each era pass with the size, fee and budget of their 
             }
             let body = transaction.parse_body(row.kind, tx.body)?
             let wits = witnesses.parse(row.kind, tx.witnesses)?
-            let used = charge(mut block, params(row.kind), script_price(), hash(row.id)?, tx, body, wits, s)?
+            let used = charge(mut block, params(row.kind), script_price(), hash(row.id)?, tx, body, wits,
+                resolved(s, body.inputs), resolved(s, body.reference_inputs), coins(s, body.collateral),
+                decoded(body, tx.body)?)?
             assert used == Used {
                 size: row.size,
                 min_fee: row.min_fee,
@@ -393,7 +429,18 @@ test "the reference's size-bug transaction pays too little" {
         let pp = params(blocks.ALONZO)
         pp.min_fee_a = 44
         pp.min_fee_b = 155_381
-        let got = try run(pp, blocks.ALONZO, unhex(golden.body)?, unhex(golden.witnesses)?, true, state([])?)
+        let body = unhex(golden.body)?
+        // The rules take an output for each input; the fee rule fails before it reads one.
+        let places: Vec<Place> = []
+        let named = transaction.parse_body(blocks.ALONZO, body)?
+        for input in named.inputs {
+            places.push(Place { id: input.id, index: input.index.to_u64(), kind: blocks.ALONZO, bytes: plain(1_000_000) })
+        }
+        for input in named.collateral {
+            if named.inputs.contains(input) { continue }
+            places.push(Place { id: input.id, index: input.index.to_u64(), kind: blocks.ALONZO, bytes: plain(1_000_000) })
+        }
+        let got = try run(pp, blocks.ALONZO, body, unhex(golden.witnesses)?, true, state(places)?)
         assert got.err() == .Some(.FeeTooSmall { fee: 1_001_829, least: uint.U256.from_u64(1_006_053) })
     }
 }
@@ -431,8 +478,6 @@ test "collateral covers the percentage of the fee, less the return" {
         == .Some(.InsufficientCollateral { inputs: 3_000_000, returned: 1_500_001, required })
     d.returned = .Some(plain(1_500_000))
     assert conway(d, units, s)?.size > 0
-    d.collateral = [input(5)]
-    assert (try conway(d, units, s)).err() == .Some(.MissingInput(input(5)))
 }
 
 test "each output and the collateral return carry the minimum coin of their bytes" {
@@ -614,14 +659,14 @@ test "a block bounds the execution units of its transactions and keeps its total
     let wits_60 = witness_set(.Some(fees.ExUnits { memory: 60, steps: 1 }))
     let wits_40 = witness_set(.Some(fees.ExUnits { memory: 40, steps: 99 }))
     let first = run(pp, blocks.CONWAY, body_bytes, wits_60, true, s)?
-    block.add(pp, [1; 32], body, first, s)?
-    let again = try block.add(pp, [2; 32], body, first, s)
+    add_next(mut block, pp, [1; 32], body, first, s)?
+    let again = try add_next(mut block, pp, [2; 32], body, first, s)
     let over: Error = .BlockExUnitsTooBig {
         units: fees.ExUnits { memory: 120, steps: 2 }, max: fees.ExUnits { memory: 100, steps: 100 },
     }
     assert again.err() == .Some(over)
     assert block.ex_units == fees.ExUnits { memory: 60, steps: 1 }
-    block.add(pp, [3; 32], body, run(pp, blocks.CONWAY, body_bytes, wits_40, true, s)?, s)?
+    add_next(mut block, pp, [3; 32], body, run(pp, blocks.CONWAY, body_bytes, wits_40, true, s)?, s)?
     assert block.ex_units == fees.ExUnits { memory: 100, steps: 100 }
 }
 
@@ -635,9 +680,9 @@ test "a block bounds its reference scripts, and before protocol 11 only those fr
     let pp = params(blocks.CONWAY)
     let used = run(pp, blocks.CONWAY, body_bytes, witness_set(.None), true, s)?
     let block = Block.new()
-    for n in 0..5u8 { block.add(pp, [n + 100; 32], body, used, s)? }
+    for n in 0..5u8 { add_next(mut block, pp, [n + 100; 32], body, used, s)? }
     assert block.ref_script_bytes == 1_000_000
-    let got = try block.add(pp, [200; 32], body, used, s)
+    let got = try add_next(mut block, pp, [200; 32], body, used, s)
     assert got.err() == .Some(.BlockRefScriptsTooBig { bytes: 1_200_000, max: 1_048_576 })
     assert block.ref_script_bytes == 1_000_000
 
@@ -656,24 +701,15 @@ test "a block bounds its reference scripts, and before protocol 11 only those fr
         let first_bytes = encode(first)
         let first_body = transaction.parse_body(blocks.CONWAY, first_bytes)?
         let none = run(versioned, blocks.CONWAY, first_bytes, witness_set(.None), true, s)?
-        block.add(versioned, [5; 32], first_body, none, s)?
-        block.add(versioned, [6; 32], small_body, spends, s)?
+        add_next(mut block, versioned, [5; 32], first_body, none, s)?
+        add_next(mut block, versioned, [6; 32], small_body, spends, s)?
         assert block.ref_script_bytes == (if major == 10 { 0 } else { 1_000 })
     }
 }
 
 test "what stops a rule from running has its own error" {
-    let s = ledger([place(3, plain(20_000_000))])?
+    let s = ledger([])?
     let d = draft()
-    d.references = [input(9)]
-    assert (try conway(d, .None, s)).err() == .Some(.MissingInput(input(9)))
-    assert (try ref_script_bytes(s, transaction.parse_body(blocks.CONWAY, encode(d))?)).err()
-        == .Some(.MissingInput(input(9)))
-    d.references = []
-    d.outputs = [[0x81, 0x40]]
-    let got = try conway(d, .None, s)
-    assert got.err() is .Some(.Malformed(_))
-    d.outputs = [plain(2_000_000)]
     let pp = params(blocks.CONWAY)
     pp.coins_per_utxo_byte = .Some(std.u64.MAX)
     let got = try run(pp, blocks.CONWAY, encode(d), witness_set(.None), true, s)

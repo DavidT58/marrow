@@ -90,6 +90,10 @@ SCENARIOS = {
     "near-tip-stall": Scenario("stall", live=True),
 }
 STALLED = "stalled: "
+# The stock node is the control. With a silent peer it waits for that peer before it asks another one
+# (10.4.1: 60 s near the tip, 360 s in a sync from the start), so it gets this long and its results of
+# the silent scenarios are recorded without a pass rule.
+STOCK_SILENT_SECONDS = 1500
 
 
 class Stalled(Exception):
@@ -142,7 +146,7 @@ def node(system, folder, ports, env):
             yield process
 
 
-def wait_point(process, path, magic, version, wanted, meter, args):
+def wait_point(process, path, magic, version, wanted, meter, stall, timeout):
     """Poll the chain point of the system until it is `wanted`."""
     started = moved = time.monotonic()
     point = None
@@ -161,10 +165,10 @@ def wait_point(process, path, magic, version, wanted, meter, args):
         if meter and meter.progress:
             moved = max(moved, meter.progress)
         slot = point[0] if point else "origin"
-        if now - moved > args.stall:
-            raise Stalled(f"{STALLED}no new block for {args.stall:g} s, at slot {slot}")
-        if now - started > args.timeout:
-            raise Stalled(f"{STALLED}not at the tip after {args.timeout:g} s, at slot {slot}")
+        if now - moved > stall:
+            raise Stalled(f"{STALLED}no new block for {stall:g} s, at slot {slot}")
+        if now - started > timeout:
+            raise Stalled(f"{STALLED}not at the tip after {timeout:g} s, at slot {slot}")
         time.sleep(0.05)
 
 
@@ -177,7 +181,7 @@ def prefix_database(args, system, chain, info, version, work):
     try:
         with node(system, folder, [link.port], system.env) as process:
             wait_point(process, folder / "node.socket", info["magic"], version,
-                       list(chain.points[-args.tail - 1]), None, args)
+                       list(chain.points[-args.tail - 1]), None, args.stall, args.timeout)
     finally:
         link.close()
     return folder / "db"
@@ -204,6 +208,8 @@ def lab_clock(info, version, work):
 def scenario_run(args, name, system, chain, info, version, work, prefix, clock):
     """One scenario with one system; its facts and what is wrong with them."""
     scenario = SCENARIOS[name]
+    recorded = system.stock and scenario.fault == "silent"
+    limits = (STOCK_SILENT_SECONDS,) * 2 if recorded else (args.stall, args.timeout)
     folder = work / f"{name}-{system.name}"
     folder.mkdir()
     if scenario.tail:
@@ -220,7 +226,7 @@ def scenario_run(args, name, system, chain, info, version, work, prefix, clock):
     try:
         with node(system, folder, [link.port for link in paths], env) as process:
             wait_point(process, folder / "node.socket", info["magic"], version,
-                       list(chain.points[-1]), meter, args)
+                       list(chain.points[-1]), meter, *limits)
             reached = time.monotonic()
             meter.drain()
             facts["sync_seconds"] = round(reached - started, 3)
@@ -263,6 +269,8 @@ def scenario_run(args, name, system, chain, info, version, work, prefix, clock):
     judged = system.name == args.systems[-1].name and not (scenario.near or scenario.fault == "slow")
     if judged and limit is not None and ratio and ratio > limit:
         problems.append(f"duplicate ratio {ratio} above {limit}")
+    if recorded:
+        facts["recorded"], problems = problems, []
     facts["problems"] = problems
     return facts
 
@@ -277,7 +285,8 @@ def row(facts):
         return (facts["scenario"], facts["system"], "skipped") + ("-",) * (len(COLUMNS) - 3)
     ratio = facts["duplicate_ratio"]
     faulty = facts.get("fault_link")
-    return (facts["scenario"], facts["system"], "FAIL" if facts["problems"] else "pass",
+    result = "record" if "recorded" in facts else "FAIL" if facts["problems"] else "pass"
+    return (facts["scenario"], facts["system"], result,
             f"{facts['fetch_seconds']:.2f}" if "fetch_seconds" in facts else "-",
             facts["requests"], facts["requested_blocks"], facts["delivered_blocks"],
             facts["unique_blocks"], f"{ratio:.2f}" if ratio else "-",
@@ -419,7 +428,8 @@ def main(argv):
                 facts = scenario_run(args, scenario, system, chain, info, version, work,
                                      prefixes.get(system.name), clock)
                 results.append(facts)
-                print(table([facts]), *facts["problems"], sep="\n", flush=True)
+                print(table([facts]), *facts["problems"],
+                      *(f"recorded, no pass rule: {p}" for p in facts.get("recorded", [])), sep="\n", flush=True)
     if args.require_max_slowdown is not None:
         judge_slowdown(results, args.systems[-1].name, args.require_max_slowdown)
     print(table(results), flush=True)

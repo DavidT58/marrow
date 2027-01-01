@@ -5,7 +5,7 @@ Marrow, cardano-node and Dingo v0.103.3 (ROADMAP M6, "Genesis sync").
     bench.py --network NAME [--source DIR] [--chunks N] [--node NODE]...
              [--runs R] [--tracing quiet|pinned] [--state full|light] [--cores N]
              [--memory GIB] [--timeout S] [--stall S] [--source-timeout S] [--retries N] [--work DIR]
-             [--report FILE] [--env NODE:NAME=VALUE]... [--keep]
+             [--report FILE] [--env NODE:NAME=VALUE]... [--keep] [--stop-slower]
              [--publish LOCAL PEER PORT | --connect LOCAL PEER PORT] [--token-file FILE]
 
 NODE is cardano-node, dingo or marrow=PATH (.build/bin/marrow of a workspace, or bin/marrow
@@ -39,6 +39,12 @@ Then SIGKILL, and a restart without an upstream: the node must come back to the 
 ledger answers with the source's, follows its whole chain over ChainSync from origin and
 fetches the blocks at both ends of each chunk; then SIGINT.
 
+With --stop-slower, first complete a sync and all recovery checks for each control. On later
+runs, stop a control still making progress below the target after the slowest Marrow ready time
+so far (1.5 times that on Vector mainnet), rounded up to whole seconds, at least 60 s. Use only
+a lower bound for that run. A bound cannot show that a control finished or recovered. The final
+median comparison can still be unproven. Without the option, run every node to completion.
+
 Every node runs in a cgroup of its own (MemoryMax, no swap) on the same physical cores; the
 source and the harness use the others. The cgroup is a user systemd scope or, without a user
 bus, one that the harness makes under its own service: start that system service with
@@ -70,8 +76,8 @@ no Mithril.
 The lab gate compares Marrow's median ready time with the faster eligible control: at most
 two thirds on Vector mainnet (aim: half), no slower elsewhere. It is unproven when anything
 is missing. The release gate is never awarded here. --report (default report.json in the
-work folder) is rewritten after every run. Exit status: 0 only if every run completed every
-measurement and check, 1 otherwise, 125 if the reference lab failed or no candidate can have
+work folder) is rewritten after every run. Exit status: 0 if each planned run gave a complete
+measurement or a requested time bound, 1 otherwise, 125 if the reference lab failed or no candidate can have
 a memory limit of its own.
 """
 
@@ -156,6 +162,8 @@ def parse_args(argv):
     parser.add_argument("--source-timeout", type=float, default=600)
     parser.add_argument("--retries", type=int, default=0,
                         help="new tries of a run that other work on the hosts disturbed")
+    parser.add_argument("--stop-slower", action="store_true",
+                        help="stop slower repeats of a verified control and report lower time bounds")
     parser.add_argument("--work", type=Path, help="folder of the data volumes and logs")
     parser.add_argument("--report", type=Path, help="JSON report")
     parser.add_argument("--env", type=env_spec, action="append", default=[])
@@ -168,6 +176,8 @@ def parse_args(argv):
         parser.error("the chain directory belongs on the publisher, not on the candidate")
     if bool(args.publish) == bool(kinds):
         parser.error("--publish runs no candidate; all other runs need at least one --node")
+    if args.stop_slower and kinds and ("marrow" not in kinds or len(kinds) < 2):
+        parser.error("--stop-slower needs Marrow and a control")
     if args.publish and args.runs is not None:
         parser.error("set --runs on the candidate host only")
     if min(args.source_timeout, args.timeout, args.stall) <= 0:
@@ -287,6 +297,7 @@ def prepare(args):
         "config": profile["config"]["path"], "peers": profile["peers"],
         "published_node": profile["reference"]["node"], "port": NODE_PORT,
         "tracing": args.tracing, "state": args.state, "order": order,
+        "stop_slower": args.stop_slower,
         "cpus": cpus, "source_cpus": others, "memory": args.memory << 30,
         "timeout": args.timeout, "stall": args.stall, "retries": args.retries, "work": str(work),
         "report": str((args.report or work / "report.json").resolve()), "keep": args.keep,
@@ -462,8 +473,8 @@ def until(lab, process, check, what):
         time.sleep(POLL)
 
 
-def sync(lab, process, run, record):
-    """Follow the node from its start to a fetchable, queryable synced tip."""
+def sync(lab, process, run, record, cutoff):
+    """Return True at a readable and fetchable tip, False only for a measured control bound."""
     times = record["times"]
     watcher = probe.Watcher(run / "node.socket", lab.magic, lab.version)
     samples, step = [], 1.0
@@ -472,22 +483,32 @@ def sync(lab, process, run, record):
 
     def at_tip():
         nonlocal last, changed, longest, step, reported, previous
+        # A reply that arrives late can describe a tip from before the cutoff.
+        past = cutoff is not None and process.elapsed() > cutoff
         sample = watcher.sample()
         now = process.elapsed()
         if sample:
             times.setdefault("n2c_s", now)
             point, block = sample
             reached = lab.reached(point, block)
-            if block > last:
+            advanced = block > last
+            stop = (past and advanced and bool(samples) and point is not None
+                    and block < lab.end["block"] and point[0] < lab.end["slot"]
+                    and now <= lab.plan["timeout"] and now - changed <= lab.plan["stall"])
+            if advanced:
                 longest = max(longest, now - changed)
                 last, changed = block, now
-            if reached or not samples or now - samples[-1][0] >= step:
+            if reached or stop or not samples or now - samples[-1][0] >= step:
                 samples.append([now, point[0] if point else None, block])
                 if len(samples) > 1000:  # keep the report small on long syncs
                     del samples[1::2]
                     step *= 2
             if reached:
-                return now
+                times["tip_s"] = now
+                return True
+            if stop:
+                process.check()
+                return False
             if now - reported >= PROGRESS_SECONDS:
                 rate = (block - previous) / (now - reported)
                 say(f"{record['node']} after {now:.0f} s: block {block} of {lab.end['block']}, "
@@ -498,7 +519,8 @@ def sync(lab, process, run, record):
         return None
 
     try:
-        times["tip_s"] = until(lab, process, at_tip, "synced tip")
+        if not until(lab, process, at_tip, "synced tip"):
+            return False
     finally:
         watcher.close()
         record["progress"] = samples
@@ -533,6 +555,7 @@ def sync(lab, process, run, record):
 
     times["query_s"] = until(lab, process, queried, "ledger answers")
     times["ready_s"] = max(times["tip_s"], times["fetch_s"], times["query_s"])
+    return True
 
 
 def recover(lab, process, run):
@@ -582,15 +605,17 @@ def verify(lab, node, run, record):
 def counters(lab):
     """Running totals of the source, the streams, and all other work on the hosts."""
     others = nodes.other_cpu_seconds(lab.unit)
+    disk = nodes.other_disk_bytes(lab.unit, lab.disk)
     if lab.remote:
-        source, relay, source_busy, source_others, streams = lab.remote.sample()
+        source, relay, source_busy, source_others, source_disk, streams = lab.remote.sample()
     else:  # the same host
         source, relay, streams = nodes.cpu_seconds(lab.source_pid), 0, 0
         source_busy, source_others = nodes.busy_seconds(lab.source_cpus), others
+        source_disk = disk
     return {"source": source, "relay": relay, "source_busy": source_busy, "streams": streams,
             "source_others": source_others, "others": others, "lo": loopback_bytes(),
             "busy": nodes.busy_seconds(lab.plan["cpus"]),
-            "disk": nodes.other_disk_bytes(lab.unit, lab.disk)}
+            "disk": disk, "source_disk": source_disk}
 
 
 def stop_and_measure(lab, process, run, before):
@@ -601,10 +626,10 @@ def stop_and_measure(lab, process, run, before):
     process.kill()  # do not leave a candidate running for a remote counter round trip
     spent = {name: total - before[name] for name, total in counters(lab).items()}
     if lab.remote and not spent["streams"]:
-        raise reference.Failure("a candidate reached the tip without a connection to the remote peer")
+        raise reference.Failure("a candidate had no connection to the remote peer")
 
     def share(seconds, cpus):
-        return None if math.isnan(seconds) else round(max(0.0, seconds) / window / cpus, 3)
+        return None if math.isnan(seconds) else max(0.0, seconds) / window / cpus
 
     if lab.remote:
         out.update(remote_sessions=spent["streams"], source_forward_cpu_s=round(spent["relay"], 3))
@@ -617,12 +642,13 @@ def stop_and_measure(lab, process, run, before):
                host_foreign_cpu_fraction=share(spent["others"], lab.plan["host"]["cpus"]),
                source_host_foreign_cpu_fraction=share(spent["source_others"], lab.source_host["cpus"]),
                foreign_disk_mb_s=share(spent["disk"], 1e6),
+               source_foreign_disk_mb_s=share(spent["source_disk"], 1e6),
                load_average=os.getloadavg()[0])
     return out
 
 
-def run_once(lab, node, sequence):
-    """One node from an empty volume to the tip, a kill, a recovery and the checks."""
+def run_once(lab, node, sequence, cutoff):
+    """One sync from an empty volume. Only a control repeat can stop before recovery."""
     plan = lab.plan
     run = Path(plan["work"]) / f"{sequence:02}-{node}"
     run.mkdir()  # fails if the data volume is not new
@@ -641,8 +667,14 @@ def run_once(lab, node, sequence):
         before = counters(lab)
         process = lab.start(argv, env, run, sequence, "sync")
         processes.append(process)
-        sync(lab, process, run, record)
+        complete = sync(lab, process, run, record, cutoff)
         record["resources"] = stop_and_measure(lab, process, run, before)
+        if not complete:
+            if process.child.returncode != -signal.SIGKILL or record["resources"]["oom_kills"]:
+                raise reference.Failure("the control failed before the requested stop")
+            record["stop"] = {"status": process.child.returncode}
+            record["ready_lower_bound_s"] = cutoff
+            return record
         say(f"{node} reached a readable and fetchable tip in {record['times']['ready_s']:.2f} s; restarting")
         argv, env = nodes.configure(run, plan, node, None)
         process = lab.start(argv, env, run, sequence, "recovery")
@@ -677,6 +709,8 @@ def notes(lab):
            "work counts the frozen inputs, not node-internal operations. A failed transaction "
            "can stop at its first failing redeemer",
            "durability is a SIGKILL and a restart, not a power loss"]
+    if plan["stop_slower"]:
+        out.append("a stopped control gives only a lower bound, not a ready time or recovery check")
     if plan["available_chunks"] is not None:
         out.append(f"the prefix is {plan['chunks']} of {plan['available_chunks']} source "
                    "chunks; a release gate needs the pinned end block")
@@ -698,7 +732,7 @@ def save(document, path):
 def inside(plan, source=None):
     lab = Lab(plan, source)
     document = {
-        "schema": "marrow-sync-bench/2", "network": plan["network"], "chunks": plan["chunks"],
+        "schema": report.SCHEMA, "network": plan["network"], "chunks": plan["chunks"],
         "harness": plan["harness"],
         "source": {"node": lab.info["node"], "tip": lab.end, "prefix_sha256": lab.digest,
                    "served_chunks": plan["served_chunks"], "served_tip": lab.info["tip"],
@@ -708,6 +742,7 @@ def inside(plan, source=None):
         "limits": {"candidate_cpus": plan["cpus"], "source_cpus": lab.source_cpus,
                    "harness_cpus": plan["source_cpus"], "link": "wireguard" if source else "loopback",
                    "memory_bytes": plan["memory"], "filesystem": plan["filesystem"],
+                   "stop_slower": plan["stop_slower"],
                    "timeout_s": plan["timeout"], "stall_s": plan["stall"]},
         "tracing": plan["tracing"], "state_check": plan["state"], "nodes": plan["nodes"],
         "order": plan["order"], "runs": [], "void": [], "notes": notes(lab),
@@ -724,22 +759,22 @@ def inside(plan, source=None):
             for position, node in enumerate(order):
                 sequence = len(document["runs"])
                 place = {"sequence": sequence, "round": turn, "position": position}
+                cutoff = report.stop_after(document, node, document["runs"])
 
                 def once():
                     say(f"run {sequence + 1}/{planned}: {node}")
-                    return {**place, **run_once(lab, node, next(tries))}
+                    return {**place, **run_once(lab, node, next(tries), cutoff)}
 
                 def keep(record, why):
-                    say(f"run {sequence + 1}/{planned}: {node} ready in {record['times']['ready_s']:.2f} s, "
+                    say(f"run {sequence + 1}/{planned}: {node} {report.timing(record)}, "
                         f"void: {'; '.join(why)}")
                     document["void"].append({**record, "void": why})
                     save(report.evaluate(document, planned), path)
 
                 record = report.settled(once, plan["retries"], keep)
-                if record["ok"]:
-                    say(f"run {sequence + 1}/{planned}: {node} ready in "
-                        f"{record['times']['ready_s']:.2f} s, recovered in "
-                        f"{record['times']['recovered_s']:.2f} s; other work: {report.other_work([record])}")
+                if report.measured(record):
+                    say(f"run {sequence + 1}/{planned}: {node} {report.timing(record)}; "
+                        f"other work: {report.other_work([record])}")
                 else:
                     say(f"run {sequence + 1}/{planned}: {node} FAILED: "
                         f"{record['failure'][:2000]}")

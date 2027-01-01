@@ -8,6 +8,7 @@ never names a file, process or address. No local node socket crosses the link.
 
 import contextlib
 import json
+import os
 import socket
 import struct
 import threading
@@ -17,11 +18,11 @@ import bridge
 import nodes
 import reference
 
-SCHEMA = "marrow-frozen-peer/4"
+SCHEMA = "marrow-frozen-peer/5"
 MAX_RECORD = 256 << 20
 MAX_CHANNELS = 4
 CONNECT_SECONDS = 15
-STATS = struct.Struct("!ddddQ")  # CPU s of the node, the copy, the source CPUs and other work; streams
+STATS = struct.Struct("!dddddQ")  # four CPU times, bytes of other disk traffic, streams
 
 
 def identity(plan):
@@ -123,6 +124,7 @@ def publish(path, plan, info, target, source_pid):
     """Service exactly one client. A dropped control channel ends the lab."""
     streams = Streams()
     cpus, unit = plan["source_cpus"], nodes.lab_unit(nodes.cgroup_of("self"))
+    disk = nodes.disk_of(os.environ["REFERENCE_IMMUTABLE"])
     metadata = {key: info[key] for key in ("node", "profile", "magic", "chunks", "tip")}
     print("sync: frozen source ready for a private benchmark", flush=True)
     with bridge.accept(path, plan["source_timeout"]) as control:
@@ -135,7 +137,7 @@ def publish(path, plan, info, target, source_pid):
                 if command == b"S":
                     control.sendall(STATS.pack(nodes.cpu_seconds(source_pid), time.process_time(),
                                                nodes.busy_seconds(cpus), nodes.other_cpu_seconds(unit),
-                                               streams.count))
+                                               nodes.other_disk_bytes(unit, disk), streams.count))
                 elif command == b"P":
                     peer = bridge.accept(path, CONNECT_SECONDS)
                     try:

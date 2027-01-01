@@ -363,6 +363,8 @@ Run `python3 tools/release/evidence.py record --out DIR` on each of two Linux bu
 
 For a full check, add `--report FILE` for each [two-host sync](tools/sync/bench.py), `--qualification DIR` for each [client test directory](tools/qualification/qualify.py) and `--migration FILE` for each [rollback rehearsal](tools/migration/rehearse.py). Use the packaged build in every case. Each network needs a full sync comparison and both launch modes for the client and migration checks. A passing report does not authorize deployment.
 
+To save time on repeated control runs, give `--stop-slower` to the [sync benchmark](tools/sync/bench.py). It verifies each control in full first. A later run that still advances below the target can give a lower time bound instead of a completion time. See the [comparison rules](ROADMAP.md#genesis-sync). A bound does not prove recovery or state agreement.
+
 Use the same test revision on both sync hosts and for the release check. The receiver compares the hashes of the test files with those of the source before the run. The release check also checks the hashes of the migration tools. Missing hashes leave a check unproven. A different test revision fails the check.
 
 ## Release order

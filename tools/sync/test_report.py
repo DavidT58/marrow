@@ -19,7 +19,8 @@ def run(node, ready, ok=True):
                           "memory_max_bytes": 16 << 30, "swap_max_bytes": 0,
                           "cpus_allowed": "0", "source_busy_fraction": 0.1,
                           "foreign_cpu_fraction": 0.02, "host_foreign_cpu_fraction": 0.01,
-                          "source_host_foreign_cpu_fraction": 0.01, "foreign_disk_mb_s": 0.2}}
+                          "source_host_foreign_cpu_fraction": 0.01, "foreign_disk_mb_s": 0.2,
+                          "source_foreign_disk_mb_s": 0.1}}
 
 
 def document(seconds, network="vector-mainnet", rounds=3, names=NODES):
@@ -46,6 +47,21 @@ class Gate(unittest.TestCase):
         slower = {**self.seconds, "marrow": 480.0}  # 0.8 of Dingo
         self.assertEqual(gate(document(slower))["verdict"], "fail")
         self.assertEqual(gate(document(slower, "vector-testnet"))["verdict"], "pass")
+
+    def test_only_repeats_with_a_marrow_time_have_a_cutoff(self):
+        value = document(self.seconds)
+        first = value["runs"][:3]  # cardano-node, Dingo, Marrow
+        self.assertIsNone(report.stop_after(value, "dingo", first))
+        value["limits"]["stop_slower"] = True
+        self.assertIsNone(report.stop_after(value, "dingo", first[:2]))
+        self.assertIsNone(report.stop_after(value, "cardano-node", first[1:]))
+        self.assertIsNone(report.stop_after(value, "marrow", first))
+        self.assertEqual(report.stop_after(value, "dingo", first), 450)
+        first.append(run("marrow", 301))
+        self.assertEqual(report.stop_after(value, "cardano-node", first), 452)
+        value["network"] = "prime-testnet"
+        self.assertEqual(report.stop_after(value, "dingo", first), 301)
+        self.assertEqual(report.stop_after(value, "dingo", [first[1], run("marrow", 2)]), 60)
 
     def test_partial_runs_never_pass(self):
         for node in NODES:  # one failed run of any node
@@ -163,6 +179,12 @@ class Void(unittest.TestCase):
     def test_a_disturbed_run_is_measured_again_even_when_it_was_fast(self):
         fast, quiet = self.shared(100.0), run("marrow", 300.0)
         self.assertEqual(self.measure([fast, quiet], 3), (quiet, [fast]))
+
+    def test_a_stopped_repeat_is_still_void_on_a_busy_source_disk(self):
+        stopped = {"node": "dingo", "ok": False, "ready_lower_bound_s": 450,
+                   "resources": {"source_foreign_disk_mb_s": 20.01}}
+        full = run("dingo", 420)
+        self.assertEqual(self.measure([stopped, full], 1), (full, [stopped]))
 
     def test_a_slow_or_failed_run_on_quiet_hosts_counts(self):
         for first in (run("marrow", 9000.0), run("marrow", 0, ok=False)):

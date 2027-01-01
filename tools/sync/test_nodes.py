@@ -4,7 +4,10 @@ python3 -m unittest discover -s tools/sync"""
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import bench
 from bench import nodes, reference
 
 GIB = 1 << 30
@@ -45,6 +48,38 @@ class DelegatedUnit(unittest.TestCase):
         for own, unit in ((self.harness, self.unit), (self.unit, self.unit),
                           (self.slice / "session-4.scope", None)):
             self.assertEqual(nodes.lab_unit(own), unit)
+
+
+class TimedControl(unittest.TestCase):
+    def observe(self, samples):
+        """An answer can arrive after the cutoff even if the request started before it."""
+        lab = object.__new__(bench.Lab)
+        lab.end = {"block": 1000, "slot": 2000}
+        lab.magic, lab.version, lab.headroom = 42, 20, False
+        lab.plan = {"stall": 30, "timeout": 100}
+        times = iter(samples)
+        process = SimpleNamespace(now=0, check=lambda: None)
+        process.elapsed = lambda: process.now
+
+        def sample():
+            process.now, block = next(times)
+            return ((2 * block, bytes(32)), block)
+
+        record = {"node": "dingo", "times": {}}
+        with patch.object(bench.probe, "Watcher") as watcher, patch.object(bench.time, "sleep"):
+            watcher.return_value.sample = sample
+            full = bench.sync(lab, process, Path("."), record, 60)
+        return full, record
+
+    def test_stop_only_on_a_fresh_advance_after_the_cutoff(self):
+        full, record = self.observe([(25, 10), (50, 20), (61, 25), (62, 25), (63, 26)])
+        self.assertFalse(full)
+        self.assertEqual(record["progress"][-1], [63, 52, 26])
+        self.assertNotIn("tip_s", record["times"])
+
+    def test_stall_is_not_a_lower_time_bound(self):
+        with self.assertRaisesRegex(reference.Failure, "stalled"):
+            self.observe([(25, 10), (50, 20), (61, 25), (92, 25)])
 
 
 if __name__ == "__main__":

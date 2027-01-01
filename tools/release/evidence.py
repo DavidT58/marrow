@@ -65,7 +65,7 @@ import report  # noqa: E402  the lab gate
 POINTS = ROOT / "tools/state/points.json"
 SCHEMA = "marrow-release-evidence/2"
 BUILD_SCHEMA = "marrow-build-record/3"
-SYNC_SCHEMA = "marrow-sync-bench/2"
+SYNC_SCHEMA = report.SCHEMA
 BUILD = ["make", "image"]
 # The offline steps of `make image` and its pinned inputs; the bundle holds the network pins.
 INPUTS = ("Makefile", "scripts/build.sh", "tools/isolate/isolate.py",  # the offline steps
@@ -83,6 +83,7 @@ NOT_AWARDED = ("not awarded: this checks only the code artifact and its recorded
 # What a pass does not show.
 LIMITS = ("sync: Dingo requires the core state checks only. The post_restart rows also give "
           "the results of the other state checks. A timing pass does not mean all answers match.",
+          "sync: a stopped control gives only a lower time bound. Only full runs have post_restart rows.",
           f"qualification: {qualify.OUTSIDE}",
           "qualification and migration run short fixed histories in a closed lab, not a live network",
           "qualification and migration record no environment: BLOOD_THREADS of their caller reaches Marrow")
@@ -372,8 +373,17 @@ def check_control(findings, kind, spec, manifest, release):
 def unverified(run, spec, blocks, source):
     """Why a successful run does not show what bench.py checks."""
     kind, checks = run["node"], run["checks"]
+    problems = []
+    if run["argv"][0] != spec["binary"]:
+        problems.append("ran another program than the recorded one")
+    if run["resources"].get("oom_kills"):
+        problems.append("out-of-memory kills")
+    if kind == "dingo" and nodes.DINGO_STRICT not in run["dingo_yaml"]:
+        problems.append("no historical and strict UTxO validation")
+    if not run["ok"]:  # report.lab_gate verifies the lower bound and the earlier full run.
+        return problems
     required = probe.CORE if kind == "dingo" else probe.STRICT
-    problems = [f"{name} not compared" for name in required if name not in checks["state"]]
+    problems += [f"{name} not compared" for name in required if name not in checks["state"]]
     problems += probe.state_problems(checks["state"], kind)
     ready = checks.get("ready_state", {})
     for name in probe.READY:
@@ -395,12 +405,6 @@ def unverified(run, spec, blocks, source):
         problems.append("missing or inconsistent sync and recovery times")
     if run.get("stop", {}).get("status") not in (0, -signal.SIGINT):
         problems.append("no orderly stop after recovery")
-    if run["argv"][0] != spec["binary"]:
-        problems.append("ran another program than the recorded one")
-    if run["resources"].get("oom_kills"):
-        problems.append("out-of-memory kills")
-    if kind == "dingo" and nodes.DINGO_STRICT not in run["dingo_yaml"]:
-        problems.append("no historical and strict UTxO validation")
     return problems
 
 
@@ -432,7 +436,7 @@ def check_runs(findings, document):
                      "the runs are not in the planned order")
     blocks = sum(era["blocks"] for era in document["work"].values())
     for run in runs:
-        if run["ok"]:  # the lab gate judges a failed run
+        if report.measured(run):  # the lab gate judges a failed run
             problems = unverified(run, document["nodes"][run["node"]], blocks, document["source"])
             findings.require(not problems, f"run {run['sequence']} ({run['node']}): {'; '.join(problems)}")
 
@@ -447,7 +451,7 @@ def check_gate(findings, document):
     elif gate["verdict"] == "unproven":
         findings.missing += reasons
     # "controls" explains an exclusion (ROADMAP "Genesis sync").
-    return {key: gate[key] for key in ("verdict", "control", "controls", "ratio", "threshold")}
+    return {key: gate[key] for key in ("verdict", "control", "controls", "ratio", "ratio_upper_bound", "threshold")}
 
 
 def check_harness(findings, document, expected):
@@ -671,6 +675,9 @@ def check(builds, reports, qualifications=(), migrations=()):
                 check_harness(findings, document, sync)
                 facts["lab_gate"] = check_report(findings, document, profile, manifest, artifacts)
                 facts["post_restart"] = [post_restart(run) for run in document["runs"] if run["ok"]]
+                facts["stopped_controls"] = [
+                    {key: run[key] for key in ("sequence", "node", "ready_lower_bound_s")}
+                    for run in document["runs"] if "ready_lower_bound_s" in run]
             except UNREADABLE as error:
                 findings.unreadable(error)
         checks[f"sync {profile['name']}"] = findings.result(**facts)

@@ -348,6 +348,8 @@ Compare against the faster **eligible** result from the pinned `cardano-node` an
 
 Alternate run order. Compare medians of repeated clean runs and publish the spread. Check that the peers have spare capacity. Record CPU time, peak memory, bytes written, validation counts, queue stalls and restarts. Report ordinary network sync, outage recovery, local replay and any future snapshot restore separately. None can replace this test.
 
+With `--stop-slower`, each control must first complete a sync, restart and state comparison. A later run can stop if it still advances below the target after the slowest Marrow time so far. On Vector mainnet use 1.5 times that time. Round up to a whole second, with a minimum of 60 seconds. Publish only a lower bound for a stopped run. Do not count it as a restart or a state check. Use these bounds and the completed times to compute a lower bound on each control median. If the final Marrow median does not meet the target against that bound, repeat the comparison without early stops. Never stop Marrow early.
+
 Keep other work off both hosts. Separate cores are not enough, because processes share the cache, the memory bandwidth, the clock speed and the disk. A run does not count if other processes use more than 5% of its CPUs, 5% of all CPUs of either host or 20 MB/s of its disk. Measure it again at the same place in the order, whatever its result was. Publish the void tries.
 
 ### Data APIs
@@ -462,6 +464,8 @@ The [unsigned reconstruction test](pkg/forgecheck) replayed a closed history and
 Require A1, A2, P1 and the [producer safeguards](DESIGN.md#producer-safety). Review the evidence before a separate operator decision. Prove the old signer cannot act before enabling its replacement. Start with one producer. Observe acceptance, propagation, missed slots and competing blocks. Stop on uncertainty. Qualify each further network separately.
 
 ## Deployment is a separate decision
+
+After the relay passes the functional gates, it can follow Vector mainnet outbound only. The observation may run during the speed tests only within the [quiet host limits](#genesis-sync). The seven days start at the first common live tip. This does not authorize a switch.
 
 Before the first Vector mainnet relay switch, follow the live chain without serving production traffic for **at least seven days and three epoch changes**. Compare common points with an independent stock node. The [follow tool](tools/live/follow.py) runs both nodes outbound only, compares their chains, ledger states and mempools, and judges the record. In seven runs on private networks, with epochs of 100 slots, a fork, a restart and a kill, Marrow (`13770a0`) gave the same bytes as the stock node in all 119 state comparisons and adopted a block 5 ms earlier (median). It has not run on a live chain yet. Rehearse peer loss, restart and rollback in isolation. Resolve every unexpected difference. Keep a stock relay as the second path. Move one relay at a time only with operator approval.
 

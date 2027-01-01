@@ -121,13 +121,13 @@ def sync_report(network):
                            "ready_state": dict.fromkeys(probe.READY, "exact"), "utxo": dict(utxo),
                            "serving": {"chainsync_headers": point["height"], "blockfetch_blocks": 1}},
                 **({"dingo_yaml": reference.DINGO_CONFIG + nodes.DINGO_STRICT} if kind == "dingo" else {})})
-    return {"schema": "marrow-sync-bench/2", "network": network, "chunks": point["chunks"], "void": [],
+    return {"schema": report.SCHEMA, "network": network, "chunks": point["chunks"], "void": [], "notes": [],
             "harness": evidence.labfiles.hashes(evidence.labfiles.SYNC),
             "source": {"node": f"cardano-node {release}", "tip": {**point["tip"], "era": point["era"]},
                        "utxo": utxo, "sample_blocks": 1,
                        "host": dict(HOSTS["source"])},
             "work": {point["era"]: {"blocks": point["height"], "transactions": point["transactions"],
-                                    "redeemers": point["script_runs"],
+                                    "redeemers": point["script_runs"], "repeated_redeemers": 0,
                                     "collateral_transactions": point["collateral_transactions"]}},
             "host": dict(HOSTS["bench"]),
             "limits": {"candidate_cpus": [0], "source_cpus": [1], "harness_cpus": [1], "link": "wireguard",
@@ -398,6 +398,61 @@ class Eligibility(unittest.TestCase):
         self.assertEqual((row["node"], row["exact"], row["equivalent"]), ("dingo", len(probe.STRICT) - 4, 1))
         self.assertEqual(row["different"], ["chain dep state"])
         self.assertCountEqual(row["unavailable"], ["era history", "genesis config"])
+
+    def bound(self, run):
+        run.update(ok=False, ready_lower_bound_s=450, times={"n2c_s": 1}, checks={},
+                   progress=[[449, 320, 50], [450.1, 330, 51]], longest_stall_s=3,
+                   stop={"status": -9})
+        run["resources"].update(window_s=450.2)
+
+    def test_control_bounds_do_not_claim_a_restart_or_an_exact_ratio(self):
+        doc = self.reports["vector-mainnet"]
+        doc["limits"].update(stop_slower=True, timeout_s=900, stall_s=30)
+        for run in doc["runs"]:
+            if run["round"] and run["node"] != "marrow":
+                self.bound(run)
+        result = self.judge()["checks"]["sync vector-mainnet"]
+        self.assertEqual(result["verdict"], "pass", result)
+        self.assertEqual(len(result["stopped_controls"]), 4)
+        self.assertEqual([r["sequence"] for r in result["post_restart"]], [0, 1, 2, 4, 6])
+        gate = result["lab_gate"]
+        self.assertIsNone(gate["control"])
+        self.assertIsNone(gate["ratio"])
+        self.assertEqual(gate["ratio_upper_bound"], 2 / 3)
+        self.assertEqual(gate["controls"]["dingo"]["median_lower_bound_s"], 450)
+        report.evaluate(doc, 9)
+        self.assertNotIn("ready_s", doc["summary"]["cardano-node"])
+        self.assertEqual(report.render(doc).count("not ready after 450 s"), 4)
+
+    def test_final_marrow_median_can_make_an_early_bound_inconclusive(self):
+        doc = self.reports["vector-mainnet"]
+        doc["limits"].update(stop_slower=True, timeout_s=900, stall_s=30)
+        # Dingo's first run was faster than the two subsequent Marrow targets.
+        doc["runs"][1]["times"].update(tip_s=399, fetch_s=400, query_s=400, ready_s=400)
+        self.bound(doc["runs"][3])
+        for index in (4, 6):
+            doc["runs"][index]["times"].update(query_s=310, ready_s=310)
+        self.assert_verdict(self.judge(), "sync vector-mainnet", "unproven", "lower time bound")
+
+    def test_a_stop_cannot_hide_a_failure_or_replace_a_full_comparison(self):
+        for case, index, change, reason in (
+                ("first control", 1, lambda r: None, "invalid early stop"),
+                ("Marrow", 4, lambda r: None, "invalid early stop"),
+                ("no progress", 3, lambda r: r["progress"][-1].__setitem__(2, 50), "invalid early stop"),
+                ("at cutoff", 3, lambda r: r["progress"][-1].__setitem__(0, 450), "invalid early stop"),
+                ("too soon", 3, lambda r: r.update(ready_lower_bound_s=300), "invalid early stop"),
+                ("failure", 3, lambda r: r.update(failure="exit"), "invalid early stop"),
+                ("no stop", 3, lambda r: r["stop"].update(status=0), "invalid early stop"),
+                ("busy host", 3, lambda r: r["resources"].update(foreign_cpu_fraction=0.051), "quiet hosts"),
+                ("Dingo settings", 3, lambda r: r.update(dingo_yaml=""), "strict UTxO validation")):
+            with self.subTest(case=case):
+                doc = self.reports["vector-mainnet"] = sync_report("vector-mainnet")
+                doc["limits"].update(stop_slower=True, timeout_s=900, stall_s=30)
+                run = doc["runs"][index]
+                self.bound(run)
+                change(run)
+                self.assert_verdict(self.judge(), "sync vector-mainnet",
+                                    "fail" if case == "Dingo settings" else "unproven", reason)
 
     def test_a_report_that_is_not_release_evidence(self):
         def first_run(document, kind):

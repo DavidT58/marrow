@@ -240,8 +240,10 @@ def exercise(args, work, volume):
         assert recovered in points, f'recovered tip {recovered} is not on the stock chain'
         stored = points.index(recovered) + 1
         assert stored >= half, f'recovery kept {stored} of at least {half} committed blocks'
-        assert seen <= {header_hash.hex() for (_, header_hash), _ in blocks[:stored]}, \
-            f'a downstream saw blocks that the {stored} recovered blocks do not hold'
+        # A block goes to peers before it is durable (DESIGN.md, durable state): the failed commit loses
+        # at most the blocks that wait for it, and no more than 16 wait.
+        assert seen <= {header_hash.hex() for (_, header_hash), _ in blocks[:stored + 16]}, \
+            f'a downstream saw blocks past the 16 that can wait after the {stored} recovered ones'
         if serve:
             wait_for(process, 'readiness', 15, lambda: readiness(200))
             assert relay.sync_metrics()['committed_blocks_total'] == 0

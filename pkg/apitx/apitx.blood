@@ -6,6 +6,8 @@ namespace apitx
 priv const SUBMIT: str = "/tx/submit"
 priv const EVALUATE: str = "/utils/txs/evaluate"
 priv const EVALUATE_UTXOS: str = "/utils/txs/evaluate/utxos"
+/// The reason of a submission that the pool refuses above its rejection mark.
+priv const ABOVE_MARK: str = "The mempool is above its rejection watermark. Submit the transaction again later."
 
 /// What an Ogmios method answers.
 pub enum Method {
@@ -73,27 +75,42 @@ priv fn ogmios_submit(params: str, mut state: ledger.State, mut pool: mempool.Po
     let data: [u8] = params
     let doc = parse_object(data)?
     let raw = ogmios_transaction(doc.root())?
-    let current = ledger_kind(state)
-    let found = match read_era(current, admit.validity_flag(node), raw.view_of()) {
-        .Era(found) => found,
-        .Unreadable(why) => fail undecodable(why),
-    }
-    match offered(current, found, raw.view_of(), mut state, mut pool, node, defer)? {
+    let kind = ledger_kind(state)
+    let era = ogmios_era(kind, admit.validity_flag(node), raw.view_of())?
+    match offered(kind, era, raw.view_of(), mut state, mut pool, node, defer)? {
         .Accepted { id } => .Result(ogmios_accepted(id)),
         .Waits { job, id } => .Waiting { job, id },
-        .Refused { era, failures } => fail ogmios_refusal(failures.view_of(), block_kind(era)),
+        .Refused { era, failures } => fail ogmios_refusal(failures.view_of(), dialect_of(state, node, era)),
         .EraMismatch { tx, ledger } => fail .Rpc {
             code: 3005,
-            message: "Failed to submit the transaction in the current era.",
+            message: ogtexts.failure(3005),
             data: "{\"ledgerEra\":\"${era_name(block_kind(ledger))}\",\"queryEra\":\"${era_name(block_kind(tx))}\"}",
         },
         .Unstated { reason } => fail .Rpc {
             code: 3997,
-            message: message_of(3997),
+            message: ogtexts.failure(3997),
             data: "{\"error\":${std.json.encode(reason)}}",
+        },
+        .Unavailable => fail .Rpc {
+            code: 3997,
+            message: ogtexts.failure(3997),
+            data: "{\"error\":${std.json.encode(ABOVE_MARK)}}",
         },
         .Full | .Busy => fail .NotReady,
     }
+}
+
+// The era in which Ogmios submits `raw`: Conway. Ogmios 7.0.0 serves no older ledger, which refuses
+// that era. Marrow submits the transaction in the era of such a ledger.
+priv fn ogmios_era(kind: u8, flags: txenvelope.Flag, raw: [u8]) -> u8 fails { apitypes.Error } {
+    if kind < CONWAY {
+        return match read_era(kind, flags, raw) {
+            .Era(found) => found,
+            .Unreadable(why) => fail undecodable(why),
+        }
+    }
+    if unread_by_ogmios(flags, raw) is .Some(why) { fail undecodable(why) }
+    CONWAY
 }
 
 priv fn ogmios_evaluate(params: str, db: store.Store, pin: store.Pin, state: ledger.State, pool: mempool.Pool,
@@ -108,18 +125,10 @@ priv fn ogmios_evaluate(params: str, db: store.Store, pin: store.Pin, state: led
     if root.get("additionalUtxo") is .Some(list) {
         if kind >= ALONZO && !list.is_null() { given = additional_outputs(list, kind)? }
     }
-    // Ogmios 7 decodes the transaction before asking the node's era. Its
-    // evaluator selects a ledger only from Conway on. Blockfrost and the
-    // node socket still support execution on earlier ledgers.
-    if kind < CONWAY {
-        let bytes = raw.view_of()
-        if admit.unreadable(CONWAY, .Optional, bytes) is .Some(conway) {
-            fail undecodable(Unreadable {
-                conway,
-                babbage: admit.unreadable(BABBAGE, .Optional, bytes) ?? "cannot translate to Conway",
-                alonzo: admit.unreadable(ALONZO, .Optional, bytes) ?? "cannot translate to Conway",
-            })
-        }
+    // Ogmios decodes the transaction before it asks the node for its era. Ogmios 7.0.0 evaluates only
+    // from Conway on, Marrow in each era with scripts.
+    if kind < ALONZO {
+        if unread_by_ogmios(.Optional, raw.view_of()) is .Some(why) { fail undecodable(why) }
         return .Result(ogmios_evaluation(.OldLedger(kind))?)
     }
     match evaluate(raw.view_of(), given.view_of(), db, pin, state, pool, node)? {
@@ -131,6 +140,11 @@ priv fn ogmios_evaluate(params: str, db: store.Store, pin: store.Pin, state: led
 
 // The block kind of a ledger era.
 priv fn block_kind(era: localtx.Era) -> u8 { era.index().to_u8() + 1 }
+
+// The dialect in which the node release `node` states a refusal of the ledger `state` in `era`.
+priv fn dialect_of(state: ledger.State, node: rejection.Release, era: localtx.Era) -> rejection.Dialect {
+    rejection.Dialect { release: node, era, protocol: state.protocol.current.protocol_version.major }
+}
 
 // Offers a transaction of the block kind `found` to a ledger of the block kind `current`.
 priv fn offered(current: u8, found: u8, raw: [u8], mut state: ledger.State, mut pool: mempool.Pool,
@@ -157,7 +171,7 @@ priv fn blockfrost_submit(body: [u8], mut state: ledger.State, mut pool: mempool
         .Waits { job, id } => return .Waiting { job, id },
         .Refused { era, failures } => {
             let errors: Vec<str> = []
-            let stated = all_failures(failures.view_of(), block_kind(era))
+            let stated = all_failures(failures.view_of(), dialect_of(state, node, era))
             for i in 0..stated.len() {
                 let data: str = if stated[i].data.is_empty() { "" } else { " ${stated[i].data}" }
                 errors.push(std.json.encode("${stated[i].name}$data"))
@@ -167,7 +181,7 @@ priv fn blockfrost_submit(body: [u8], mut state: ledger.State, mut pool: mempool
         .Unstated { reason } => refused_submission(localtx_era(current)?, [std.json.encode(reason)]),
         .EraMismatch { tx, ledger } => bfroute.refusal(400,
             "{\"contents\":{\"contents\":{\"contents\":{\"ledgerEraName\":\"${ledger.name()}\",\"otherEraName\":\"${tx.name()}\"},\"tag\":\"EraMismatch\"},\"tag\":\"TxCmdTxSubmitValidationError\"},\"tag\":\"TxSubmitFail\"}"),
-        .Full => bfroute.refusal(425, "Mempool is full, please try resubmitting again later."),
+        .Full | .Unavailable => bfroute.refusal(425, "Mempool is full, please try resubmitting again later."),
         .Busy => fail .NotReady,
     }
     .Reply(reply)

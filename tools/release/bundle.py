@@ -230,6 +230,10 @@ def install_notices(bundle, version, manifest, packages):
         rows.append((component, license, source))
 
     add("marrow", "Apache-2.0", "this repository", ROOT / "LICENSE")
+    rows.append(("ogmios-texts", "MPL-2.0",
+                 "the message texts in pkg/ogtexts/texts.blood of this repository, copied from "
+                 "https://github.com/CardanoSolutions/ogmios at b3a830a1bf2fbfd0ce1fd0fb238aee2d73d7cdbe. "
+                 "The license text is common-licenses/MPL-2.0."))
     add("blood", "MIT", "https://github.com/anomalyco/blood: compiler runtime, std and cbor",
         *(toolchain / "blood" / name for name in ("LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt")))
 
@@ -280,7 +284,7 @@ def install_notices(bundle, version, manifest, packages):
         rows.append((f"profile {entry['name']}", source["license"],
                      f"{source['repository']} at {source['commit']}, {source['directory']}"))
 
-    referenced = {"Apache-2.0"}
+    referenced = {"Apache-2.0", "MPL-2.0"}
     for file in root.rglob("copyright"):
         referenced.update(re.findall(r"/usr/share/common-licenses/([A-Za-z0-9.+-]*[A-Za-z0-9+])",
                                      file.read_text(errors="replace")))

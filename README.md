@@ -146,7 +146,7 @@ To monitor the result, run the command once a minute with `--textfile DIR/marrow
 2. Install the new bundle or image. Use the same node release and network profile.
 3. Start the node and check the log and the metrics.
 
-This database is format version 3. Marrow refuses a database of version 1 or 2 with `unsupported schema version`: give it a new folder. The development database also records the validation rules and the index format. `ledger/9` stores live votes and frozen proposals in pages. A database from an earlier build can have an incompatible index or older withdrawal rules. Keep the old folder and [replay the original blocks](#follow-and-replay) into a new one. Neither `--resume` nor `--validate-db` converts a database.
+This database is format version 3. Marrow refuses a database of version 1 or 2 with `unsupported schema version`: give it a new folder. The development database also records the validation rules and the index format, `ledger/10`. The first start on a `ledger/9` database removes the rows that `ledger/10` no longer has and writes one line to the log. No earlier build can open the database after that, so keep the copy until you know that you stay. A database of an older format can have an incompatible index or older withdrawal rules. Keep the old folder and [replay the original blocks](#follow-and-replay) into a new one. Neither `--resume` nor `--validate-db` converts such a database.
 
 To replace `cardano-node` or Dingo, give Marrow a new folder at the same path. Keep the old database. Marrow does not read it or change it. To go back, start the old program with its own database.
 
@@ -211,17 +211,21 @@ curl -sS http://127.0.0.1:3030/api/v0/blocks/latest
 
 Use `ws://127.0.0.1:1337/` for Ogmios chain sync, acquired ledger states and mempool snapshots. An HTTP request has no previous session. Use HTTP/1.1 or WebSocket for a large UTxO result. A closed stream without a complete JSON reply is not a result.
 
+On a ledger before Conway, such as that of Prime, Ogmios 7.0.0 refuses each submission with error 3005 and each evaluation with error 3003. Marrow submits and evaluates the transaction there in the era of the ledger.
+
 An acquired Ogmios state lasts until the client releases it, acquires another or closes the connection. Marrow releases it earlier only to bound the old data that it keeps for acquired states: after the relay committed 4 GiB of changes since the acquisition, or when the state is older than 10 minutes and a newer acquisition of a past point needs its room. The next query of the connection then gets error 2003. A streamed reply keeps its state until its end, within the same bounds.
 
 Each listener takes up to 128 connections at once. One more gets HTTP 503, unless an idle HTTP connection can close for it. Ogmios 7.0.0 and Dingo have no such limit. Marrow has it to bound the memory and the work of one turn of the relay. No setting changes it. A connection that takes none of its output for 30 seconds closes.
 
 `/health` on the Ogmios port counts sessions and messages as Ogmios 7.0.0 does. Marrow computes the sync value at each request. When the chain stalls, the value falls and the status changes from 200 to 202. Ogmios 7.0.0 keeps the value of the last tip.
 
-Blockfrost builds its history under `blockfrost/` in the Marrow database. It follows the blocks that the relay commits. A new index format starts a separate history and keeps the old one. Allow space for both. The first build can take longer than sync. A history request returns HTTP 503 while the index is behind or on a different branch. The relay can still serve peers. Check the log if the index stops.
+Blockfrost builds its history under `blockfrost/` in the Marrow database. It follows the blocks that the relay commits. A new index format starts a separate history and keeps the old one. Allow space for both. The first build can take longer than sync. A history request waits while the index takes the newest blocks. It returns HTTP 503 while the index is more than 16 blocks behind. The relay can still serve peers. Check the log if the index stops.
 
 Format 5 includes Byron boundary blocks in epoch counts, times and block lists. A boundary block has a hash but no slot or block number in Blockfrost. Before Alonzo, epoch parameters have `cost_models: null` and no `cost_models_raw` field.
 
 Format 6 adds the Calidus key to `/pools/{id}`. Marrow checks the pool signature in CIP-151 metadata (CIP-88 version 2, CIP-8 method). The highest valid nonce wins. `calidus_key` is `null` if the pool has no such registration or revokes its key.
+
+Format 7 shows the rewards of an epoch from their calculation on, as db-sync does, and not from the next epoch on.
 
 For Blockfrost, a DRep expires when the number of epochs since its last certificate or vote exceeds `drep_activity`. This count includes dormant epochs. Ogmios reports the ledger mandate instead. The DRep delegators list shows current delegations, not past certificates that the ledger no longer applies.
 

@@ -1,6 +1,6 @@
 // The outputs that a client gives for an evaluation: the objects of Ogmios v7 `additionalUtxo`,
-// and the `[txIn, txOut]` pairs of Ogmios v5 that Blockfrost's `additionalUtxoSet` takes. Each is
-// written as the ledger's era writes an output, and read back with the decoder of that era.
+// and the `[txIn, txOut]` pairs of Ogmios v5 that only Blockfrost's `additionalUtxoSet` takes.
+// Each is written as the ledger's era writes an output, and read back with the decoder of that era.
 namespace apitx
 
 /// The most outputs that one request gives.
@@ -24,27 +24,28 @@ priv struct Draft {
     script: Option<Vec<u8>>
 }
 
-// A later output of an input replaces an earlier one, as in the map of the ledger.
-priv fn additional_outputs(list: std.json.DocNode, kind: u8, nested_pairs: bool = false) -> Vec<Extra> fails { apitypes.Error } {
-    if !list.is_array() { fail .Invalid { reason: "additionalUtxo must be an array" } }
+// A later output of an input replaces an earlier one, as in the map of the ledger. Without
+// `pairs`, a `[txIn, txOut]` pair is refused as Ogmios v7 refuses it.
+priv fn additional_outputs(list: std.json.DocNode, kind: u8, pairs: bool = false) -> Vec<Extra> fails { apitypes.Error } {
+    if !list.is_array() { fail .Invalid { reason: ogrpc.mismatch("[]", "Array", list) } }
     let given: Vec<Extra> = []
-    let count: u64 = 0
     let items = list.elems()
     while items.next(list) is .Some(entry) {
-        count += 1
-        if count > MAX_ADDITIONAL { fail .TooLarge }
-        let extra = if entry.is_array() { pair_entry(entry, kind, nested_pairs)? } else { object_entry(entry, kind)? }
-        let input = extra.input
-        given.retain { other => other.input != input }
-        given.push(extra)
+        if given.len() == MAX_ADDITIONAL { fail .TooLarge }
+        given.push(if pairs && entry.is_array() { pair_entry(entry, kind)? } else { object_entry(entry, kind)? })
     }
+    // The stable sort keeps the latest of each input first, which `dedup_by` keeps.
+    given.reverse()
+    given.sort_by { a, b => a.input.cmp(b.input) }
+    given.dedup_by { a, b => a.input == b.input }
     given
 }
 
 priv fn refused(reason: str) -> apitypes.Error { .Invalid { reason: "additional UTxO: $reason" } }
 
+// A member that must be present, as aeson's `.:` reads it.
 priv fn member(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { apitypes.Error } {
-    let .Some(found) = node.get(name) else { fail refused("field '$name' not found") }
+    let .Some(found) = node.get(name) else { fail .Invalid { reason: "field \"$name\" not found" } }
     found
 }
 
@@ -91,35 +92,75 @@ priv fn reference(id: str, index: std.json.DocNode) -> transaction.Input fails {
     transaction.Input { id: hash32(id, "transaction id")?, index: number.to_u16() }
 }
 
-// Ogmios v7: `{"transaction": {"id"}, "index", "address", "value", "datumHash"?, "datum"?, "script"?}`.
+// Ogmios v7: `{"transaction": {"id"}, "index", "address", "value", "datumHash"?, "datum"?, "script"?}`,
+// read in this order, with the errors of Ogmios 7.0.0.
 priv fn object_entry(entry: std.json.DocNode, kind: u8) -> Extra fails { apitypes.Error } {
-    if !entry.is_object() { fail refused("an entry must be an object or a [txIn, txOut] pair") }
-    let input = reference(string(member(entry, "transaction")?, "id")?, member(entry, "index")?)?
+    if !entry.is_object() { fail .Invalid { reason: ogrpc.mismatch("TxIn", "Object", entry) } }
+    let input = output_reference(entry)?
+    let at = member(entry, "address")?
+    let .Some(address_text) = at.as_str() else { fail .Invalid { reason: ogrpc.mismatch("Address", "String", at) } }
     let draft = Draft {
-        address: output_address(string(entry, "address")?, kind)?,
+        address: output_address(address_text, kind)?,
         coin: 0, assets: [], datum_hash: .None, datum: .None, script: .None,
     }
-    nested_value(member(entry, "value")?, mut draft)?
+    let value = member(entry, "value")?
+    if !value.is_object() { fail .Invalid { reason: ogrpc.mismatch("Value", "Object", value) } }
+    nested_value(value, mut draft)?
     let datum_hash = given_member(entry, "datumHash")
     let datum = given_member(entry, "datum")
-    if datum_hash.is_some() && datum.is_some() { fail refused("specified both 'datumHash' and 'datum'") }
+    if datum_hash.is_some() && datum.is_some() { fail .Invalid { reason: "${ogtexts.BOTH_DATUMS}" } }
     if datum_hash is .Some(node) {
-        let .Some(text) = node.as_str() else { fail refused("datumHash must be a string") }
-        draft.datum_hash = .Some(hash32(text, "datumHash")?)
+        let .Some(text) = node.as_str() else { fail .Invalid { reason: ogrpc.mismatch("Text", "String", node) } }
+        draft.datum_hash = .Some(digest(text) ?? fail .Invalid { reason: "${ogtexts.HASH_DIGEST}" })
     }
     if datum is .Some(node) {
-        let .Some(text) = node.as_str() else { fail refused("datum must be a base16 string") }
-        draft.datum = .Some(hex(text, "datum")?)
+        let .Some(text) = node.as_str() else { fail .Invalid { reason: ogrpc.mismatch("BinaryData", "String", node) } }
+        draft.datum = .Some(base16(text)?)
     }
     if given_member(entry, "script") is .Some(script) { draft.script = .Some(script_item(script)?) }
     Extra { input, output: encode_output(draft, kind)? }
 }
 
+priv fn output_reference(entry: std.json.DocNode) -> transaction.Input fails { apitypes.Error } {
+    let holder = member(entry, "transaction")?
+    if !holder.is_object() {
+        fail .Invalid { reason: "Error in $$.transaction: ${ogrpc.mismatch("KeyMap", "Object", holder)}" }
+    }
+    let written = member(holder, "id")?
+    let .Some(text) = written.as_str() else {
+        fail .Invalid { reason: "Error in $$.id: ${ogrpc.mismatch("Text", "String", written)}" }
+    }
+    let .Some(id) = digest(text) else { fail .Invalid { reason: "${ogtexts.TRANSACTION_ID}" } }
+    let position = member(entry, "index")?
+    if position.as_u64() is .Some(number) && number <= std.u16.MAX.to_u64() {
+        return transaction.Input { id, index: number.to_u16() }
+    }
+    fail .Invalid { reason: "Error in $$.index: ${ogrpc.integer_fault("Word16", position)}" }
+}
+
+priv fn digest(text: str) -> Option<[u8; 32]> {
+    let bytes = std.enc.hex_decode_vec(text) catch { std.Malformed { .. } => return .None }
+    if bytes.len() != 32 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = bytes[i] }
+    .Some(out)
+}
+
+priv fn base16(text: str) -> Vec<u8> fails { apitypes.Error } {
+    std.enc.hex_decode_vec(text) catch { _ => fail .Invalid { reason: ogrpc.base16_fault(text) } }
+}
+
 // Ogmios v7 and the output half of a Lucid Evolution Blockfrost pair use the same
 // value. Only policy IDs can accompany `ada`, so a mixed `coins` or `assets` fails.
 priv fn nested_value(value: std.json.DocNode, mut draft: Draft) fails { apitypes.Error } {
-    if !value.is_object() { fail refused("value must be an object") }
-    draft.coin = natural(member(member(value, "ada")?, "lovelace")?, "lovelace")?
+    if !value.is_object() { fail .Invalid { reason: ogrpc.mismatch("Value", "Object", value) } }
+    let ada = member(value, "ada")?
+    if !ada.is_object() { fail .Invalid { reason: "Error in $$.ada: ${ogrpc.mismatch("KeyMap", "Object", ada)}" } }
+    let amount = member(ada, "lovelace")?
+    let .Some(coin) = amount.as_u64() else {
+        fail .Invalid { reason: "Error in $$.lovelace: ${ogrpc.integer_fault("Word64", amount)}" }
+    }
+    draft.coin = coin
     policy_assets(value, "ada", mut draft.assets)?
 }
 
@@ -130,18 +171,33 @@ priv fn policy_assets(value: std.json.DocNode, base: str, mut held: Vec<outputs.
     while policies.next(value) is .Some(policy) {
         let name = policy.key_str()
         if name == base { continue }
-        let id = hash28(name, "policy id")?
+        let id = policy_id(name) ?? fail .Invalid { reason: "${ogtexts.POLICY_ID}" }
         let assets = policy.value
-        if !assets.is_object() { fail refused("the assets of a policy must be an object") }
+        if !assets.is_object() { fail .Invalid { reason: ogrpc.mismatch("Assets<$name>", "Object", assets) } }
         let names = assets.fields()
         while names.next(assets) is .Some(asset) {
-            add_asset(mut held, id, asset.key_str(), natural(asset.value, "a quantity")?)?
+            add_asset(mut held, id, asset.key_str(), quantity(asset.value)?)?
         }
     }
 }
 
+priv fn policy_id(text: str) -> Option<[u8; 28]> {
+    let bytes = std.enc.hex_decode_vec(text) catch { std.Malformed { .. } => return .None }
+    if bytes.len() != HASH_BYTES { return .None }
+    let out: [u8; 28] = [0; 28]
+    for i in 0..HASH_BYTES { out[i] = bytes[i] }
+    .Some(out)
+}
+
+// An `Integer` of Ogmios; the ledger has no negative quantity in an output.
+priv fn quantity(node: std.json.DocNode) -> u64 fails { apitypes.Error } {
+    if node.as_u64() is .Some(number) { return number }
+    if ogrpc.kind_of(node) != "Number" { fail .Invalid { reason: ogrpc.mismatch("Integer", "Number", node) } }
+    fail refused("a quantity must be a natural number")
+}
+
 // Ogmios v5: `[{"txId", "index"}, {"address", "value": {"coins", "assets"?}, ...}]`.
-priv fn pair_entry(entry: std.json.DocNode, kind: u8, nested_pairs: bool) -> Extra fails { apitypes.Error } {
+priv fn pair_entry(entry: std.json.DocNode, kind: u8) -> Extra fails { apitypes.Error } {
     let parts = entry.elems()
     let .Some(tx_in) = parts.next(entry) else { fail refused("a pair needs a txIn and a txOut") }
     let .Some(tx_out) = parts.next(entry) else { fail refused("a pair needs a txIn and a txOut") }
@@ -152,19 +208,15 @@ priv fn pair_entry(entry: std.json.DocNode, kind: u8, nested_pairs: bool) -> Ext
         coin: 0, assets: [], datum_hash: .None, datum: .None, script: .None,
     }
     let value = member(tx_out, "value")?
-    if nested_pairs && value.get("ada").is_some() {
-        nested_value(value, mut draft)?
-    } else {
-        flat_value(value, nested_pairs, mut draft)?
-    }
+    if value.get("ada").is_some() { nested_value(value, mut draft)? } else { flat_value(value, mut draft)? }
     pair_datum(tx_out, kind, mut draft)?
     if given_member(tx_out, "script") is .Some(script) { draft.script = .Some(script_item(script)?) }
     Extra { input, output: encode_output(draft, kind)? }
 }
 
-priv fn flat_value(value: std.json.DocNode, nested_pairs: bool, mut draft: Draft) fails { apitypes.Error } {
+priv fn flat_value(value: std.json.DocNode, mut draft: Draft) fails { apitypes.Error } {
     draft.coin = natural(member(value, "coins")?, "coins")?
-    if nested_pairs && value.len() > 1 {
+    if value.len() > 1 {
         if value.get("assets").is_none() { return policy_assets(value, "coins", mut draft.assets)? }
         if value.len() != 2 { fail refused("cannot mix assets and policy fields") }
     }
@@ -218,13 +270,13 @@ priv fn is_data(bytes: [u8]) -> bool {
     parsed is .Ok(_)
 }
 
+// A quantity of one asset; [[encode_output]] keeps the last of each asset.
 priv fn add_asset(mut assets: Vec<outputs.Asset>, policy: [u8; 28], name: str, quantity: u64) fails { apitypes.Error } {
-    let bytes = hex(name, "asset name")?
+    let bytes = base16(name)?
     if bytes.len() > 32 { fail refused("an asset name is longer than 32 bytes") }
     let full: [u8; 32] = [0; 32]
     for i in 0..bytes.len() { full[i] = bytes[i] }
     let id = outputs.AssetId { policy, name: full, name_len: bytes.len().to_u8() }
-    assets.retain { asset => asset.id != id }
     assets.push(outputs.Asset { id, quantity })
 }
 
@@ -233,9 +285,9 @@ priv fn output_address(text: str, kind: u8) -> Vec<u8> fails { apitypes.Error } 
     let decoded = try address.from_text(text)
     let raw = match move decoded {
         .Ok(bytes) => bytes,
-        .Err(_) => hex(text, "address")?,
+        .Err(_) => std.enc.hex_decode_vec(text) catch { _ => fail .Invalid { reason: "invalid address" } },
     }
-    let _ = address.ledger_bytes(kind, raw.view_of()) catch { _ => fail refused("not a payment address") }
+    let _ = address.ledger_bytes(kind, raw.view_of()) catch { _ => fail .Invalid { reason: "invalid address" } }
     raw
 }
 
@@ -244,9 +296,13 @@ priv fn encode_output(move draft: Draft, kind: u8) -> Vec<u8> fails { apitypes.E
     if kind < BABBAGE && (datum.is_some() || script.is_some()) {
         fail refused("inline datums and reference scripts need the Babbage era")
     }
+    // One quantity for each asset, the latest; an asset without one goes. Reversed, the stable sort
+    // keeps the latest of each asset first, which `dedup_by` keeps.
     let held = assets
-    held.retain { asset => asset.quantity != 0 }
+    held.reverse()
     held.sort_by { a, b => a.id.cmp(b.id) }
+    held.dedup_by { a, b => a.id == b.id }
+    held.retain { asset => asset.quantity != 0 }
     if kind < MARY && !held.is_empty() { fail refused("native assets need the Mary era") }
     let e = cbor.Encoder.new()
     if kind >= BABBAGE {
@@ -317,22 +373,25 @@ priv fn put_value(mut e: cbor.Encoder, coin: u64, assets: [outputs.Asset]) {
 // A string is the base16 of the whole `#6.24` item. An object is the explicit notation of v7,
 // `{"language", "cbor"?, "json"?}`, or that of v5, `{"plutus:v2": ...}` or `{"native": ...}`.
 priv fn script_item(node: std.json.DocNode) -> Vec<u8> fails { apitypes.Error } {
-    if node.as_str() is .Some(text) { return hex(text, "script")? }
-    if !node.is_object() { fail refused("a script must be a string or an object") }
+    if node.as_str() is .Some(text) { return base16(text)? }
+    if !node.is_object() { fail .Invalid { reason: ogrpc.mismatch("Script::JSON", "Object", node) } }
     let inner = cbor.Encoder.new()
     if given_member(node, "language") is .Some(language) {
-        let .Some(name) = language.as_str() else { fail refused("language must be a string") }
+        let .Some(name) = language.as_str() else {
+            fail .Invalid { reason: "Error in $$.language: ${ogrpc.mismatch("Text", "String", language)}" }
+        }
         if name == "native" {
             inner.array(2)
             inner.u64(0)
             if given_member(node, "cbor") is .Some(bytes) {
-                let .Some(text) = bytes.as_str() else { fail refused("cbor must be a base16 string") }
-                inner.raw(hex(text, "script")?.view_of())
+                inner.raw(base16(cbor_member(bytes)?)?.view_of())
+            } else if given_member(node, "json") is .Some(json) {
+                native(json, false, mut inner)?
             } else {
-                native(member(node, "json")?, false, mut inner)?
+                fail .Invalid { reason: "${ogtexts.NATIVE_SCRIPT_FIELDS}" }
             }
         } else {
-            put_plutus(language_number(name)?, string(node, "cbor")?, mut inner)?
+            put_plutus(language_number(name)?, cbor_member(member(node, "cbor")?)?, mut inner)?
         }
     } else if given_member(node, "native") is .Some(json) {
         inner.array(2)
@@ -345,7 +404,7 @@ priv fn script_item(node: std.json.DocNode) -> Vec<u8> fails { apitypes.Error } 
     } else if given_member(node, "plutus:v3") is .Some(bytes) {
         put_plutus(3, plutus_text(bytes)?, mut inner)?
     } else {
-        fail refused("missing or unknown script language")
+        fail .Invalid { reason: "${ogtexts.SCRIPT_LANGUAGE}" }
     }
     let item = cbor.Encoder.new()
     item.tag(cbor.TAG_ENCODED_CBOR)
@@ -358,8 +417,16 @@ priv fn language_number(name: str) -> u64 fails { apitypes.Error } {
         "plutus:v1" => 1,
         "plutus:v2" => 2,
         "plutus:v3" => 3,
-        _ => fail refused("missing or unknown script language"),
+        _ => fail .Invalid { reason: "${ogtexts.SCRIPT_LANGUAGE}" },
     }
+}
+
+// The `cbor` of an explicit v7 script.
+priv fn cbor_member(node: std.json.DocNode) -> str fails { apitypes.Error } {
+    let .Some(text) = node.as_str() else {
+        fail .Invalid { reason: "Error in $$.cbor: ${ogrpc.mismatch("Text", "String", node)}" }
+    }
+    text
 }
 
 priv fn plutus_text(node: std.json.DocNode) -> str fails { apitypes.Error } {
@@ -370,7 +437,7 @@ priv fn plutus_text(node: std.json.DocNode) -> str fails { apitypes.Error } {
 priv fn put_plutus(language: u64, text: str, mut inner: cbor.Encoder) fails { apitypes.Error } {
     inner.array(2)
     inner.u64(language)
-    inner.bytes(hex(text, "script")?.view_of())
+    inner.bytes(base16(text)?.view_of())
 }
 
 // A native script item from its JSON: the clauses of v7, or the v5 form with a key hash or

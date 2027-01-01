@@ -13,13 +13,13 @@ priv enum Route {
 /// `/api/v0` and `page` parsed; `network` is 0 for a test network and 1 for mainnet. `.None` for
 /// another path. The answer is of one snapshot of the pool, so while the pool validates again it
 /// shows the state before the change. Inputs of the chain are read from `history`, which keeps
-/// spent outputs too.
-pub fn query(mut pool: mempool.Pool, history: store.Store, network: u8, path: str, page: apitypes.Page)
-    -> Option<str> needs { store.Native, headers.Native } fails { apitypes.Error }
+/// spent outputs too. `cache` belongs to `pool`.
+pub fn query(mut pool: mempool.Pool, history: store.Store, mut cache: Addresses, network: u8, path: str,
+    page: apitypes.Page) -> Option<str> needs { store.Native, headers.Native } fails { apitypes.Error }
 {
     let .Some(route) = route(path, network)? else { return .None }
     let snapshot = pool.acquire()
-    let answer = try respond(pool, history, mut snapshot, route, page)
+    let answer = try respond(pool, history, mut cache, mut snapshot, route, page)
     pool.release(move snapshot)
     .Some(answer?)
 }
@@ -48,24 +48,19 @@ priv fn queried(text: str, network: u8) -> Vec<u8> fails { apitypes.Error } {
     bytes
 }
 
-priv fn respond(
-    pool: mempool.Pool, history: store.Store, mut snapshot: mempool.Snapshot, route: Route, page: apitypes.Page,
+priv fn respond(pool: mempool.Pool, history: store.Store, mut cache: Addresses, mut snapshot: mempool.Snapshot,
+    route: Route, page: apitypes.Page,
 ) -> str needs { store.Native, headers.Native } fails { apitypes.Error } {
-    let txs = Vec.with_capacity<txwire.Tx>(snapshot.count())
-    while next_payment(pool, mut snapshot)? is .Some(tx) { txs.push(tx) }
+    let all = payments(pool, mut snapshot)?
     match route {
         .All => {
             let hashes: Vec<[u8; 32]> = []
-            for i in shown(page, txs.len()) { hashes.push(txid(txs[i])?) }
+            for i in shown(page, all.len()) { hashes.push(all[i].hash) }
             listed(hashes)
         },
-        .One { hash } => content(history, identified(txs)?, hash)?,
+        .One { hash } => content(history, all, hash)?,
         .At { at } => {
-            let all = identified(txs)?
-            let found: Vec<[u8; 32]> = []
-            for entry in all {
-                if touches(history, all, entry, at)? { found.push(entry.hash) }
-            }
+            let found = matching(mut cache, history, all, at)?
             let hashes: Vec<[u8; 32]> = []
             for i in shown(page, found.len()) { hashes.push(found[i]) }
             listed(hashes)
@@ -73,12 +68,31 @@ priv fn respond(
     }
 }
 
-priv fn identified(txs: [txwire.Tx]) -> Vec<Pending> from { txs }
-    needs { headers.Native } fails { apitypes.Error }
+// The hashes of the transactions of `all` that the ledger spends from or pays to `at`, oldest
+// first. The cache keeps those of `all` only.
+priv fn matching(mut cache: Addresses, history: store.Store, all: [Pending], at: [u8]) -> Vec<[u8; 32]>
+    needs { store.Native } fails { apitypes.Error }
 {
-    let all = Vec.with_capacity<Pending>(txs.len())
-    for tx in txs { all.push(Pending { hash: txid(tx)?, tx }) }
-    all
+    // The places in `all`, in the order of the hashes, to find pending parents.
+    let parents: Vec<u64> = [i for i in 0..all.len()]
+    parents.sort_by { a, b => std.bytes.cmp(all[a].hash, all[b].hash) }
+    let kept_rows = std.Map.new<u64, Touched>()
+    let found: Vec<[u8; 32]> = []
+    for entry in all {
+        let touched = match cache.known.remove(entry.ticket) {
+            .Some(held) => held,
+            .None => Touched { created: created_by(entry)?, spent: .None },
+        }
+        let hit = among(touched.created.view_of(), at)
+        if !hit {
+            if touched.spent is .None { touched.spent = .Some(spent_by(history, all, parents.view_of(), entry)?) }
+            hit = touched.spent is .Some(spent) && among(spent.view_of(), at)
+        }
+        if hit { found.push(entry.hash) }
+        kept_rows.insert(entry.ticket, touched)
+    }
+    cache.known = kept_rows
+    found
 }
 
 // The positions on `page` among `total` items that are oldest first, in the order of the answer.
@@ -97,30 +111,60 @@ priv fn listed(hashes: [[u8; 32]]) -> str {
     "[${std.text.join(items, ",")}]"
 }
 
-// Whether the ledger spends or creates an output at `at` when it applies the transaction.
-priv fn touches(history: store.Store, all: [Pending], entry: Pending, at: [u8]) -> bool
-    needs { store.Native } fails { apitypes.Error }
-{
-    let kind = block_kind(entry.tx)?
-    let effects = effects_of(entry.tx)?
-    for made in effects.creates {
-        if holds(kind, entry.tx.wire[made.span.start..made.span.end], at)? { return true }
-    }
-    for input in effects.spends {
-        let source = resolve(history, all, input)?
-        if holds(source.kind, source.raw.view_of(), at)? { return true }
+priv fn among(addresses: [Vec<u8>], at: [u8]) -> bool {
+    for i in 0..addresses.len() {
+        if std.bytes.eq(addresses[i].view_of(), at) { return true }
     }
     false
 }
 
-// Whether the output `raw` of a block of `kind` is at the address `at`.
-priv fn holds(kind: u8, raw: [u8], at: [u8]) -> bool fails { apitypes.Error } {
+// The addresses of the outputs that the ledger creates when it applies the transaction.
+priv fn created_by(entry: Pending) -> Vec<Vec<u8>> fails { apitypes.Error } {
+    let kind = block_kind(entry.tx)?
+    let effects = effects_of(entry.tx)?
+    let addresses: Vec<Vec<u8>> = []
+    for made in effects.creates {
+        addresses.push(address_in(kind, entry.tx.wire[made.span.start..made.span.end])?)
+    }
+    addresses
+}
+
+// The addresses of the outputs that the ledger spends when it applies the transaction.
+priv fn spent_by(history: store.Store, all: [Pending], parents: [u64], entry: Pending)
+    -> Vec<Vec<u8>> needs { store.Native } fails { apitypes.Error }
+{
+    let effects = effects_of(entry.tx)?
+    let addresses: Vec<Vec<u8>> = []
+    for input in effects.spends {
+        let source = resolve(history, all, parent_among(all, parents, input.id), input)?
+        addresses.push(address_in(source.kind, source.raw.view_of())?)
+    }
+    addresses
+}
+
+// The place in `all` of the transaction `hash`; `places` are in the order of their hashes.
+priv fn parent_among(all: [Pending], places: [u64], hash: [u8; 32]) -> Option<u64> {
+    let low: u64 = 0
+    let high = places.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        match std.bytes.cmp(all[places[middle]].hash, hash) {
+            .Less => low = middle + 1,
+            .Greater => high = middle,
+            .Equal => return .Some(places[middle]),
+        }
+    }
+    .None
+}
+
+// The address of the output `raw` of a block of `kind`.
+priv fn address_in(kind: u8, raw: [u8]) -> Vec<u8> fails { apitypes.Error } {
     let written: [u8] = if kind >= blocks.SHELLEY {
         outputs.stored_address(raw) catch { _ => fail undecodable() }
     } else {
         output_of(kind, raw)?.address
     }
-    std.bytes.eq(kept(kind, written)?.view_of(), at)
+    kept(kind, written)?
 }
 
 // The output that an input of a pending transaction names, in the bytes of its block kind.
@@ -129,11 +173,12 @@ priv struct Source {
     raw: Vec<u8>
 }
 
-priv fn resolve(history: store.Store, all: [Pending], input: transaction.Input) -> Source
+// `parent` is the place in `all` of the pending transaction that the input names, if it is one.
+priv fn resolve(history: store.Store, all: [Pending], parent: Option<u64>, input: transaction.Input) -> Source
     needs { store.Native } fails { apitypes.Error }
 {
-    for entry in all {
-        if entry.hash != input.id { continue }
+    if parent is .Some(at) {
+        let entry = all[at]
         let effects = effects_of(entry.tx)?
         for made in effects.creates {
             if made.index == input.index {
@@ -141,7 +186,6 @@ priv fn resolve(history: store.Store, all: [Pending], input: transaction.Input) 
                 return Source { kind: block_kind(entry.tx)?, raw }
             }
         }
-        break
     }
     // An output of the chain. The history keeps spent ones, so an input that a new block spends
     // while the pool validates again is there too. Only a chain switch can leave it unknown.

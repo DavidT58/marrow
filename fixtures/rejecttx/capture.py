@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 """Capture what a stock cardano-node answers over LocalTxSubmission to transactions that it must
-refuse, on a private loopback-only chain. No key signs anything: the genesis funds of the devnet are
-at addresses without any private key here, setup transactions are witnessed only by native scripts
-that hold on their own, and every captured transaction is invalid.
+refuse, on a private loopback-only chain, and what Ogmios 7.0.0 in front of it answers. No key signs
+anything: the genesis funds of the devnet are at addresses without any private key here, setup
+transactions are witnessed only by native scripts that hold on their own, and every captured
+transaction is invalid.
 
     capture.py devnet --node 10.1.4|10.5.3|11.2.4 --protocol N --out DIR
     capture.py chain --out FILE     as COMMAND of `reference.py --network prime-testnet`
 
 `devnet` writes DIR/cases.json with the setup and refused transactions and their `error` bytes, and
 the configuration, genesis files and profile manifest of the chain: Babbage below protocol 9,
-Conway from it on. The node release, the genesis files of Vector testnet (the base of the devnet,
-with deposits, a genesis stake pool and two committee members of its own) and `reference.py` are
-those of tools/reference.
+Conway from it on. A DIR/cases.json that is there already is kept: its transactions are submitted
+again and the node must answer them as recorded. DIR/ogmios.json holds the `error` of Ogmios's
+`submitTransaction` for each case. DIR/evaluate.json holds requests of `evaluateTransaction` with
+`additionalUtxo` forms, on the chain before the setup, and Ogmios's `result` or `error`. The node
+release, the genesis files of Vector testnet (the base of the devnet, with deposits, a genesis
+stake pool and two committee members of its own) and `reference.py` are those of tools/reference.
 """
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -30,7 +35,9 @@ import zlib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "tools/reference"))
+sys.path[:0] = [str(REPO / "tools" / name) for name in ("reference", "clients", "apilab")]
+import ogmios  # noqa: E402  Ogmios processes and their JSON-RPC client
+import ogmios7  # noqa: E402  the pinned Ogmios 7.0.0
 import reference  # noqa: E402  the pinned node releases and profile files
 
 # The protocol magic of the Byron genesis of Vector testnet, whose delegation certificates bind it.
@@ -604,6 +611,11 @@ def pieces(tx):
     return [{"n": 1, "hex": tx[:at].hex()}, {"n": count, "hex": clause.hex()}, *rest]
 
 
+def unpieces(parts):
+    """The transaction that `pieces` wrote."""
+    return b"".join(bytes.fromhex(part["hex"]) * part["n"] for part in parts)
+
+
 def run_cases(node, era, setup, cases):
     for tx in setup:
         if (error := node.submit(era, tx)) is not None:
@@ -628,6 +640,64 @@ def answer(node, era, name, tx):
     return {"error": error.hex()}
 
 
+# --- Ogmios ---------------------------------------------------------------------------------------
+
+OGMIOS_PORT = 1337  # free: the chain has a network namespace of its own
+
+
+def connected(server):
+    """Waits until Ogmios has its connection to the node."""
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline and server.process.poll() is None:
+        try:
+            if server.health()[1].get("connectionStatus") == "connected":
+                return
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        time.sleep(0.2)
+    raise SystemExit("ogmios did not connect to the node:\n" + Path(server.log).read_text()[-4000:])
+
+
+def ogmios_reply(port, method, params):
+    """The `result` or `error` member of Ogmios's reply to one request on a connection of its own."""
+    with ogmios.Session(port, timeout=60) as session:
+        reply = session.call(method, params)
+    return {key: reply[key] for key in ("result", "error") if key in reply}
+
+
+def submit_error(port, case):
+    """The `error` of Ogmios's `submitTransaction` for a refused case, or None when it drops the
+    connection as the node did."""
+    try:
+        return ogmios_reply(port, "submitTransaction", {"transaction": {"cbor": case["tx"]}})["error"]
+    except ogmios.ClientError:
+        if not case.get("closed"):
+            raise
+        return None
+
+
+def evaluate_requests(tx):
+    """Requests of `evaluateTransaction` with forms of `additionalUtxo` that Ogmios reads or
+    refuses. `tx` spends the genesis output of the funder, which the chain holds."""
+    funder, funded = devnet_funds()["funder"]
+    held = {"transaction": {"id": blake2b(funder).hex()}, "index": 0, "address": funder.hex(),
+            "value": {"ada": {"lovelace": funded}}}
+    changed = {**held, "value": {"ada": {"lovelace": funded - 1}}}
+    lists = {
+        "pair-entry": [[{"txId": held["transaction"]["id"], "index": 0},
+                        {"address": funder.hex(), "value": {"coins": funded}}]],
+        "entry-without-transaction": [{key: value for key, value in held.items() if key != "transaction"}],
+        "additional-utxo-object": {},
+        "additional-utxo-text": "x",
+        "additional-utxo-null": None,
+        "unreadable-address": [{**held, "address": "addr_test1unreadable"}],
+        "reward-account-address": [{**held, "address": reward(key_hash(KEY1)).hex()}],
+        "repeated-entry-last-changed": [held, changed],
+        "repeated-entry-last-held": [changed, held],
+    }
+    return {name: {"transaction": {"cbor": tx.hex()}, "additionalUtxo": value} for name, value in lists.items()}
+
+
 # --- devnet --------------------------------------------------------------------------------------
 
 def devnet(args):
@@ -637,6 +707,7 @@ def devnet(args):
     pin = release["linux_x86_64"]
     tools = reference.unpacked(root, f"cardano-node-{args.node}", pin["url"], pin["sha256"],
                                ["./bin/cardano-node", "./bin/cardano-cli"])
+    oracle = ogmios7.binary(root, fetch=True)
     vector = next(p for p in manifest["profiles"] if p["name"] == "vector-testnet")
     files = dict(reference.profile_files(root, vector))
     paths = {era: files[vector["genesis"][era]["path"]] for era in ("byron", "shelley", "alonzo", "conway")}
@@ -653,6 +724,8 @@ def devnet(args):
     era = "Conway" if args.protocol >= 9 else "Babbage"
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
+    recorded = out / "cases.json"
+    previous = json.loads(recorded.read_bytes()) if recorded.exists() else None
 
     shelley = json.loads(paths["shelley"].read_bytes())
     funds = devnet_funds()
@@ -738,13 +811,32 @@ def devnet(args):
             time.sleep(0.5)
         time.sleep(1)
         client = Node(run / "node.socket", MAGIC)
-        chain = Chain(era)
-        key_deposit = shelley["protocolParams"]["keyDeposit"]
-        setup, ids = devnet_setup(chain, key_deposit, conway["dRepDeposit"])
-        cases = run_cases(client, era, setup, devnet_cases(chain, era, ids, args.node, conway["dRepDeposit"]))
-        (out / "cases.json").write_text(json.dumps(
-            {"release": args.node, "era": era, "protocol": args.protocol, "slot": 0,
-             "setup": [pieces(tx) for tx in setup], "cases": cases}, indent=1) + "\n")
+        if previous:
+            setup = [unpieces(parts) for parts in previous["setup"]]
+            refused = [(case["name"], bytes.fromhex(case["tx"])) for case in previous["cases"]]
+        else:
+            chain = Chain(era)
+            setup, ids = devnet_setup(chain, shelley["protocolParams"]["keyDeposit"], conway["dRepDeposit"])
+            refused = devnet_cases(chain, era, ids, args.node, conway["dRepDeposit"])
+        server = ogmios.Server(oracle, run / "node.socket", ogmios7.configuration(out / "config.json", run),
+                               OGMIOS_PORT, run / "ogmios.log")
+        try:
+            connected(server)
+            # Before the setup: Ogmios adds the outputs of the node's mempool to the additional ones.
+            evaluations = {name: {"params": params, **ogmios_reply(server.port, "evaluateTransaction", params)}
+                           for name, params in evaluate_requests(setup[0]).items()}
+            cases = run_cases(client, era, setup, refused)
+            if previous and cases != previous["cases"]:
+                raise SystemExit("the node does not answer the cases of cases.json as recorded there")
+            errors = {case["name"]: submit_error(server.port, case) for case in cases}
+        finally:
+            server.stop()
+        if not previous:
+            recorded.write_text(json.dumps(
+                {"release": args.node, "era": era, "protocol": args.protocol, "slot": 0,
+                 "setup": [pieces(tx) for tx in setup], "cases": cases}, indent=1) + "\n")
+        (out / "ogmios.json").write_text(json.dumps(errors, indent=1) + "\n")
+        (out / "evaluate.json").write_text(json.dumps(evaluations, indent=1) + "\n")
     finally:
         node.send_signal(signal.SIGINT)
         try:

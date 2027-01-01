@@ -1,0 +1,249 @@
+// The devnets of fixtures/rejecttx: a stock node refused their transactions, and Ogmios 7.0.0 in
+// front of that node answered them, as it answered requests of `evaluateTransaction` with
+// `additionalUtxo` forms (fixtures/rejecttx/capture.py). Marrow answers the same requests on the
+// same ledger with the same `result` or `error`.
+namespace apitx
+
+@derive(std.Json)
+priv struct Piece { n: u64, hex: str }
+
+@derive(std.Json)
+priv struct Offered { name: str, tx: str }
+
+@derive(std.Json)
+priv struct Devnet { release: str, era: str, setup: Vec<Vec<Piece>>, cases: Vec<Offered> }
+
+priv fn rebuilt(pieces: [Piece]) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    for i in 0..pieces.len() {
+        let bytes = std.enc.hex_decode_vec(pieces[i].hex)?
+        for _ in 0..pieces[i].n { out.push_bytes(bytes.view_of()) }
+    }
+    out
+}
+
+// JSON value equality: the order of the members of an object does not count.
+priv fn same_value(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Object { keys, values } => {
+            let .Object { keys: others, .. } = b else { return false }
+            if keys.len() != others.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(found) = b.get_view(keys[i]) else { return false }
+                if !same_value(values[i], found) { return false }
+            }
+            true
+        },
+        .List { items } => {
+            let .List { items: others } = b else { return false }
+            if items.len() != others.len() { return false }
+            for i in 0..items.len() { if !same_value(items[i], others[i]) { return false } }
+            true
+        },
+        _ => a == b,
+    }
+}
+
+// The reply that the server writes for a request of `method` with the JSON `params`.
+priv fn answered(method: str, params: str, db: store.Store, pin: store.Pin, mut state: ledger.State,
+    mut pool: mempool.Pool, node: rejection.Release) -> std.json.Value
+    needs { headers.Native, plutus.Native, store.Native } fails { std.json.Bad, admit.Error, headers.NativeFault } {
+    let call = apitypes.Call { method: method.clone() }
+    let reply = try {
+        let found: Option<str> = .None
+        match move ogmios(method, params, db, pin, mut state, mut pool, node, false)? {
+            .Some(.Result(result)) => found = .Some(result),
+            .Some(.Running(pending)) => {
+                let running = pending
+                while found is .None { found = running.result()? }
+            },
+            _ => {},
+        }
+        let .Some(result) = found else { fail apitypes.Error.Internal { reason: "no answer" } }
+        ogrpc.success(call, result)
+    } catch {
+        admit.Error { reason } => fail admit.Error { reason },
+        headers.NativeFault { call: failed, code } => fail headers.NativeFault { call: failed, code },
+        e => ogrpc.refuse(call, e),
+    }
+    std.json.Value.parse(reply)?
+}
+
+// Why `reply` is not the `result` or `error` that Ogmios gave in `want`.
+priv fn differs(reply: std.json.Value, want: std.json.Value) -> Option<str> {
+    for member in ["result", "error"] {
+        let .Some(recorded) = want.get_view(member) else { continue }
+        if reply.get_view(member) is .Some(found) && same_value(found, recorded) { return .None }
+        return .Some("\n  got  $reply\n  want $member $recorded")
+    }
+    .Some("no recorded answer")
+}
+
+// The texts in which each era's decoder refused the transaction are those of the reading node: only
+// the code, the message and the eras compare.
+priv fn undecodable_alike(reply: std.json.Value, want: std.json.Value) -> bool {
+    let .Some(got) = reply.get_view("error") else { return false }
+    if got.get_view("code") != want.get_view("code") || got.get_view("message") != want.get_view("message") { return false }
+    let .Some(texts) = got.get_view("data") else { return false }
+    let .Some(recorded) = want.get_view("data") else { return false }
+    for era in ["conway", "babbage", "alonzo", "dijkstra"] {
+        if texts.get_view(era).is_none() || recorded.get_view(era).is_none() { return false }
+    }
+    texts.len() == recorded.len()
+}
+
+// The ledger at the start of the devnet of `folder`, and the identity of a store for it.
+priv fn stock_devnet(folder: str) -> (ledger.State, store.Identity)
+    needs { std.sys.Fs, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error, headers.NativeFault }
+{
+    let base = "fixtures/rejecttx/$folder"
+    let manifest = profiles.load(std.sys.Fs.read_text("$base/manifest.json")?)?
+    let launch = genesis.load(manifest, "$base/config.json", .Some("reject-devnet"))?
+    let state = ledger.start(launch, manifest.profiles[launch.profile], [19; 16])?
+    let p = launch.parameters
+    let identity = store.Identity { network: "reject-devnet", magic: p.network_magic, genesis: [p.hashes.byron], rollback_window: p.security_param }
+    (move state, move identity)
+}
+
+// What a Babbage ledger refuses in the cases that the Conway chain does not have, that its decoder
+// does not read, or that it refuses by a rule of its own.
+priv const OF_BABBAGE: [(str, i64); 7] = [
+    ("shared-reference-input", 3101), ("large-reference-scripts", 3101), ("genesis-quorum", 3149),
+    ("registered-despite-failure", 3146), ("deregister-twice", 3146), ("register-again-key", 3145),
+    ("deregistered-then-delegate", 3146),
+]
+
+priv fn code_of(error: std.json.Value) -> Option<i64> {
+    let .Some(code) = error.get_view("code") else { return .None }
+    code.as_i64()
+}
+
+// One line for each request of the folder whose answer differs from the recorded one. Ogmios 7.0.0
+// serves no ledger before Conway: 3003 and 3005. Marrow evaluates and judges there, with the code of
+// Ogmios for the same case in the folder `conway`, a Conway chain of the same node release.
+priv fn replay_devnet(folder: str, conway: Option<str> = .None) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, headers.Native, plutus.Native, store.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error,
+        store.Error, admit.Error, headers.NativeFault }
+{
+    let base = "fixtures/rejecttx/$folder"
+    let (state, identity) = stock_devnet(folder)?
+    let dir = std.test.TempDir.with_prefix("stock-answers")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let db = store.open(dir.join("db")?, identity, true)?
+    defer db.close()
+    let pin = db.pin(0)?
+    defer db.unpin(move pin)
+    let pool = mempool.Pool.new(mempool.Base.from_tip(state.point().point), admit.capacity(state, .Blocks(.None)), [19; 16])
+    let seen = std.json.decode<Devnet>(std.sys.Fs.read_text("$base/cases.json")?)?
+    let node = admit.release(seen.release)
+    let differ: Vec<str> = []
+
+    // These answers are of the chain alone: Ogmios adds the outputs of the node's mempool to them.
+    let evaluations = std.json.Value.parse(std.sys.Fs.read_text("$base/evaluate.json")?)?
+    let .Object { keys, values } = evaluations else { differ.push("evaluate.json is no object"); return differ }
+    for i in 0..keys.len() {
+        let .Some(params) = values[i].get_view("params") else { differ.push("${keys[i]}: no params"); continue }
+        let reply = answered("evaluateTransaction", "$params", db, pin, mut state, mut pool, node)?
+        if values[i].get_view("error") is .Some(error) && code_of(error) == .Some(3003) {
+            if reply.get_view("error") is .Some(stated) && code_of(stated) == .Some(3003) { differ.push("${keys[i]}: $reply") }
+            continue
+        }
+        if differs(reply, values[i]) is .Some(why) { differ.push("evaluate ${keys[i]}: $why") }
+    }
+
+    let era: localtx.Era = if seen.era == "Babbage" { .Babbage } else { .Conway }
+    for pieces in seen.setup {
+        let raw = rebuilt(pieces)?
+        let taken = admit.submit_local(mut state, mut pool, node, localtx.Tx { era, payload: raw.view_of() }, false)?
+        if !(taken is .Accepted { .. }) { differ.push("a setup transaction was not accepted") }
+    }
+
+    let recorded = std.json.Value.parse(std.sys.Fs.read_text("$base/ogmios.json")?)?
+    let later = if conway is .Some(other) {
+        std.json.Value.parse(std.sys.Fs.read_text("fixtures/rejecttx/$other/ogmios.json")?)?
+    } else { std.json.Value.Null }
+    for case in seen.cases {
+        let reply = answered("submitTransaction", "{\"transaction\":{\"cbor\":\"${case.tx}\"}}", db, pin, mut state,
+            mut pool, node)?
+        let .Some(error) = recorded.get_view(case.name) else { differ.push("${case.name}: not recorded"); continue }
+        // Ogmios gave no answer: the node closed its connection. Marrow still refuses.
+        if error == .Null {
+            if reply.get_view("error").is_none() { differ.push("${case.name}: accepted: $reply") }
+            continue
+        }
+        if conway.is_some() {
+            let want: Option<i64> = if later.get_view(case.name) is .Some(same) { code_of(same) } else { .None }
+            for (name, code) in OF_BABBAGE { if name == case.name { want = .Some(code) } }
+            let got: Option<i64> = if reply.get_view("error") is .Some(stated) { code_of(stated) } else { .None }
+            if got.is_none() || got != want { differ.push("${case.name}: $reply, not ${want ?? 0}") }
+            continue
+        }
+        if reply.get_view("error") is .Some(stated) && same_value(stated, error) { continue }
+        if code_of(error) == .Some(-32602) && undecodable_alike(reply, error) { continue }
+        differ.push("${case.name}:\n  got  $reply\n  want error $error")
+    }
+    differ
+}
+
+priv fn report_differences(differ: [str]) -> bool needs { std.sys.Stdio } {
+    for i in 0..differ.len() { std.sys.Stdio.eprintln(differ[i].clone()) }
+    differ.is_empty()
+}
+
+test "a private Babbage chain: Marrow judges what Ogmios 7.0.0 refuses for its era" {
+    provide { std.sys.Host, store.Native, headers.Native, plutus.Native } {
+        assert report_differences(replay_devnet("devnet-10.1.4-pv8", .Some("devnet-10.1.4-pv10"))?)
+    }
+}
+
+test "a private Conway chain: Marrow answers as Ogmios 7.0.0 in front of node 10.1.4" {
+    provide { std.sys.Host, store.Native, headers.Native, plutus.Native } {
+        assert report_differences(replay_devnet("devnet-10.1.4-pv10")?)
+    }
+}
+
+test "a private Conway chain: Marrow answers as Ogmios 7.0.0 in front of node 10.5.3" {
+    provide { std.sys.Host, store.Native, headers.Native, plutus.Native } {
+        assert report_differences(replay_devnet("devnet-10.5.3-pv10")?)
+    }
+}
+
+test "a private Conway chain at protocol 10: Marrow answers as Ogmios 7.0.0 in front of node 11.2.4" {
+    provide { std.sys.Host, store.Native, headers.Native, plutus.Native } {
+        assert report_differences(replay_devnet("devnet-11.2.4-pv10")?)
+    }
+}
+
+test "a private Conway chain at protocol 11: Marrow answers as Ogmios 7.0.0 in front of node 11.2.4" {
+    provide { std.sys.Host, store.Native, headers.Native, plutus.Native } {
+        assert report_differences(replay_devnet("devnet-11.2.4-pv11")?)
+    }
+}
+
+// Not an answer of Ogmios: its node has no rejection mark.
+test "a submission while the pool is above its rejection mark gets 3997 with the reason" {
+    provide { std.sys.Host, store.Native, headers.Native, plutus.Native } {
+        let (state, identity) = stock_devnet("devnet-10.5.3-pv10")?
+        let dir = std.test.TempDir.with_prefix("above-mark")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = store.open(dir.join("db")?, identity, true)?
+        defer db.close()
+        let pin = db.pin(0)?
+        defer db.unpin(move pin)
+        // A pool that measures the bytes that it keeps, with a mark below any transaction.
+        let pool = mempool.Pool.new(mempool.Base.from_tip(state.point().point), admit.capacity(state, .Retained(1_000_000)),
+            [19; 16], mempool.Watermarks { reject: .Some(1) })
+        let seen = std.json.decode<Devnet>(std.sys.Fs.read_text("fixtures/rejecttx/devnet-10.5.3-pv10/cases.json")?)?
+        let valid = rebuilt(seen.setup[0].view_of())?
+        let params = "{\"transaction\":{\"cbor\":\"${std.enc.hex_str(valid.view_of())}\"}}"
+        let reply = answered("submitTransaction", params, db, pin, mut state, mut pool, .Node10_5)?
+        let .Some(error) = reply.get_view("error") else { assert false; return }
+        assert error.get_view("code") is .Some(code) && code.as_i64() == .Some(3997)
+        let why = std.json.Value.parse(
+            "{\"error\":\"The mempool is above its rejection watermark. Submit the transaction again later.\"}")?
+        assert error.get_view("data") is .Some(data) && data == why
+        assert pool.len() == 0 && state.pending_count() == 0
+    }
+}

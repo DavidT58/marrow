@@ -33,10 +33,11 @@ right after the payment of epoch 4:
   from origin;
 - Marrow's /accounts routes (summary, rewards, withdrawals, history, registrations) and the /txs
   routes of the run's transactions give what the stock ledger and blocks imply. The rewards of
-  an account are the rows of the stock reward updates of the epochs before: the update of epoch p
-  is paid into epoch p + 1 to the accounts registered then, as earned in epoch p - 1. As db-sync
-  takes the stake of an epoch from the mark snapshot of the boundary before, a history starts at
-  epoch 1; the report gives the genesis stake that the ledger holds for epoch 0.
+  an account are the rows of the stock reward updates: the update of epoch p is paid into epoch
+  p + 1 to the accounts registered then, as earned in epoch p - 1. As in db-sync, its rows show
+  once the ledger has calculated it, and the boundary removes those of the accounts that left. As
+  db-sync takes the stake of an epoch from the mark snapshot of the boundary before, a history
+  starts at epoch 1; the report gives the genesis stake that the ledger holds for epoch 0.
 
 stdout: one short JSON report, with the pools, accounts and transactions by name. Exit status:
 0 all checks pass; 1 an answer of Marrow differs; 2 the stock chain did not take the planned
@@ -113,6 +114,7 @@ class Withdrawals(api_pools.Pools):
         super().__init__(*args)
         self.funds = {}  # the stock UTxO lovelace by "key:HASH" at the last point
         self.pending = {}  # epoch: [(key, kind, pool, lovelace)] that its boundary pays
+        self.calculated = {}  # the same of its whole reward update
         self.totals = {}  # account name: its rewards and withdrawals at the last point
         self.unpaid = None  # whether the update of epoch 5 has a reward of alice
         self.balances = {}  # the stock ledger's reward balances by key hash at the point
@@ -241,6 +243,12 @@ class Withdrawals(api_pools.Pools):
                        for holder, kind, pool, amount in self.pending[number] if holder == key),
                       key=lambda row: (row[0], row[1] != "Leader"))
 
+    def earned(self, key, epoch):
+        """The credits of `key`, and its rows of the update of `epoch` once that is complete."""
+        rows = [(epoch - 1, kind, pool, amount)
+                for holder, kind, pool, amount in self.calculated.get(epoch, ()) if holder == key]
+        return self.credits(key, epoch) + sorted(rows, key=lambda row: row[1] != "Leader")
+
     def planned(self, stage, view):
         """That the stock chain holds this stage as planned, and that each reward balance is the
         reward updates that its boundaries paid, less the withdrawals."""
@@ -270,6 +278,7 @@ class Withdrawals(api_pools.Pools):
                         in (line.split() for line in self.document["rows"]["rewards"])]
                 if stage == "deregistered":
                     self.unpaid = any(row[0] == keys["alice"] for row in rows)
+                self.calculated[epoch] = rows
                 self.pending[epoch] = [row for row in rows if row[0] in rewards]
         if not self.paid_known(epoch):
             return
@@ -452,7 +461,7 @@ class Withdrawals(api_pools.Pools):
             if paid:
                 rows = [{"epoch": earned, "amount": str(coin),
                          "pool_id": chain.bech32("pool", bytes.fromhex(to)), "type": kind.lower()}
-                        for earned, kind, to, coin in self.credits(key, epoch)]
+                        for earned, kind, to, coin in self.earned(key, epoch)]
                 route(f"/accounts/{stake}/rewards?count=100", rows)
                 route(f"/accounts/{stake}/rewards?order=desc&count=100",
                       sorted(rows, key=lambda row: (-row["epoch"], row["type"] != "leader")))

@@ -42,6 +42,15 @@ class VerdictsTest(unittest.TestCase):
             "sent": 6, "accepted": 2, "first branch": 1, "replacement": 1, "either": 0,
             "stale": 1, "mixed": 0, "unavailable": 2, "failed": 1, "missed": 3})
 
+    def test_the_connection_that_a_stop_closed_fails_one_read_of_its_client(self):
+        counts, bad = self.verdicts([
+            read(1.0, 1.1, "near"),
+            read(6.0, 6.1, "closed", "failed"),  # the first one after a stop from 3.5 to 5.0
+            read(7.0, 7.1, "closed again", "failed"),
+        ], down=(3.5, 5.0))
+        self.assertEqual(bad, [("failed", "closed again")])
+        self.assertEqual((counts["unavailable"], counts["failed"]), (1, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

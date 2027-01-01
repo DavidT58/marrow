@@ -155,9 +155,11 @@ def verdicts(records, truths, older, switched=None, down=None):
     received, outcome, value]. truths: {question: [the right answer of each real chain, from
     the oldest]}; only the chains from index `older` on may be answered, and after `switched`
     not the one at `older`. No answer while the node was down, (from, until), is
-    unavailable."""
+    unavailable. So is none to the first read of a client after it: a client notices only then
+    that the stop closed its kept connection, and a fast start can be over before."""
     counts = dict.fromkeys(COUNTS, 0)
     floor, answered, bad = older, [], []  # answered: (received, its oldest chain)
+    asked = set()  # the clients that read since the node stopped
     for client, kind, sent, received, outcome, value in sorted(records, key=lambda r: r[2]):
         if outcome == "missed":
             counts["missed"] += value
@@ -177,8 +179,11 @@ def verdicts(records, truths, older, switched=None, down=None):
                     new = [i for i in fits if i >= older]
                     counts["first branch" if new[-1] == older else
                            "replacement" if new[0] > older else "either"] += 1
-        elif outcome == "failed" and down and sent <= down[1] and received >= down[0]:
+        elif outcome == "failed" and down and received >= down[0] and (
+                sent <= down[1] or client not in asked):
             outcome = "unavailable"
+        if down and sent >= down[0]:
+            asked.add(client)
         outcome = "failed" if outcome == "wrong" else outcome
         counts[outcome] += 1
         if outcome in ("stale", "mixed", "failed") and len(bad) < 3:

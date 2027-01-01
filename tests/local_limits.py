@@ -499,7 +499,12 @@ class Lab:
     def turns(self):
         """The worst wait of a trivial query while the node takes each largest query alone: the
         node has one loop, so it bounds its longest turn. No block arrives."""
+        # Query 5 reads every delegation; from local version 21 on it is query 37. Query 18 reads
+        # the whole reward index.
+        distribution = b'\x81\x05' if self.version < 21 else b'\x81\x18\x25'
         queries = dict(zip(('idle', 'addresses', 'inputs', 'delegations', 'deposits'), [None, *self.largest()]))
+        queries['stake distribution'] = block_query(self.era, distribution)
+        queries['reward info'] = block_query(self.era, b'\x81\x12')
         found = {}
         for name, message in queries.items():
             times, done = [], threading.Event()

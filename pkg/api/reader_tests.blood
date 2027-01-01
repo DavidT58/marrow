@@ -1,0 +1,231 @@
+namespace api
+
+// An Ogmios listener over a Shelley chain whose unspent outputs take more than one part of a `utxo`
+// reply, and one WebSocket client. The store's lease of a view and its bound on later commits are
+// small, so that both pass while the client is silent.
+
+// More than the 128 outputs of one part.
+priv const OUTPUTS: u64 = 300
+priv const LEASE_MS: u64 = 500
+priv const PATIENCE_NS: u64 = 10_000_000_000
+
+priv const UPGRADE: str = "GET / HTTP/1.1\r\nHost: node\r\nUpgrade: WebSocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+
+// A masked text message of a client.
+priv fn client_frame(text: str) -> Vec<u8> {
+    let out: Vec<u8> = [0x81]
+    if text.len() <= 125 {
+        out.push(0x80 | text.len().to_u8())
+    } else {
+        out.push(0xfe)
+        out.push_u16_be(text.len().to_u16())
+    }
+    let mask: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d]
+    out.push_bytes(mask)
+    for i in 0..text.len() { out.push(text.byte(i) ^ mask[i & 3]) }
+    out
+}
+
+// The next message of the server from `at` on: its text, joined from the fragments and without the
+// pings, or "closed". `.None` while it is not whole.
+priv fn server_message(got: [u8], mut at: u64) -> Option<str> {
+    let text = ""
+    let next = at
+    while next + 2 <= got.len() {
+        let first = got[next]
+        let short = (got[next + 1] & 0x7f).to_u64()
+        let extra: u64 = if short == 126 { 2 } else if short == 127 { 8 } else { 0 }
+        if next + 2 + extra > got.len() { break }
+        let length = short
+        if extra > 0 {
+            length = 0
+            for k in 0..extra { length = (length << 8) | got[next + 2 + k].to_u64() }
+        }
+        let start = next + 2 + extra
+        if start + length > got.len() { break }
+        next = start + length
+        if first & 0x0f == 8 { at = next; return .Some("closed") }
+        if first & 0x0f == 9 { continue }
+        text.push(std.text.from_utf8_lossy(got[start..next]))
+        if first & 0x80 != 0 { at = next; return .Some(text) }
+    }
+    .None
+}
+
+// Appends what `fd` holds to `into`. `false` at the end of the stream or after a reset.
+priv fn pull_into(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    match (try std.sys.Net.recv(fd, mut into)) {
+        .Ok(n) => n > 0,
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+priv fn node_turn(mut s: Server, mut db: store.Store, mut history: chainstore.History, mut live: ledger.State,
+    time: eras.Timeline, mut pool: mempool.Pool, launch: genesis.Launch, profile: profiles.Profile, now_ms: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, headers.Native, plutus.Native, store.Native, std.tasks.Tasks }
+    fails { std.sys.IoError, admit.Error, headers.NativeFault }
+{
+    let _ = s.turn(mut db, mut history, mut live, time, mut pool, .Node10_1, launch, profile, now_ms, now_ms)?
+}
+
+// Turns the node at `now_ms` until the client has a whole message.
+priv fn next_reply(mut s: Server, mut db: store.Store, mut history: chainstore.History, mut live: ledger.State,
+    time: eras.Timeline, mut pool: mempool.Pool, launch: genesis.Launch, profile: profiles.Profile, now_ms: u64,
+    client: std.os.Fd, mut got: std.bytes.Bytes, mut at: u64) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, headers.Native, plutus.Native, store.Native, std.tasks.Tasks }
+    fails { std.sys.IoError, admit.Error, headers.NativeFault }
+{
+    let deadline = std.perf.now_ns() + PATIENCE_NS
+    loop {
+        if server_message(got.view_of(), mut at) is .Some(text) { return text }
+        assert std.perf.now_ns() < deadline
+        node_turn(mut s, mut db, mut history, mut live, time, mut pool, launch, profile, now_ms)?
+        assert pull_into(client, mut got)
+    }
+}
+
+// The store's clock needs no capability, a sleep does.
+priv fn spin_ms(ms: u64) {
+    let until = std.perf.now_ns() + ms * 1_000_000
+    while std.perf.now_ns() < until {}
+}
+
+// Appends a block at `slot` with `writes`, and moves `time` with it.
+priv fn add_block(mut db: store.Store, mut time: eras.Timeline, slot: u64, move writes: Vec<store.Write>)
+    needs { store.Native } fails { store.Error, eras.Error }
+{
+    let tip = db.tip()
+    let hash: [u8; 32] = [slot.to_u8(); 32]
+    let parent: [u8; 32] = if tip.point is .At { hash: last, .. } { last } else { [0; 32] }
+    let _ = db.commit(tip.point, tip.point, [store.Block { slot, number: tip.number + 1, hash, parent, bytes: [1], writes }])?
+    time.advance(slot)?
+}
+
+// The record of the ledger index for the output `i` of a Shelley block: 1 ada at an enterprise
+// address of mainnet.
+priv fn unspent(i: u64) -> store.Write {
+    let key: Vec<u8> = [0x75]
+    key.push_u64_be(i)
+    for _ in 0..26 { key.push(0) }
+    let value: Vec<u8> = [2, 0x82, 0x58, 0x1d, 0x61]
+    for _ in 0..28 { value.push(0x11) }
+    value.push_bytes([0x1au8, 0x00, 0x0f, 0x42, 0x40])
+    .Put { key, value }
+}
+
+// 4 KiB of state that no query reads.
+priv fn padding() -> store.Write {
+    let value: Vec<u8> = []
+    for _ in 0..4_096 { value.push(7) }
+    .Put { key: [0x66], value }
+}
+
+priv fn occurrences(text: str, part: str) -> u64 {
+    let n: u64 = 0
+    let from: u64 = 0
+    while true {
+        let found = std.bytes.find(text, from, text.len(), part)
+        if found == text.len() { break }
+        n += 1
+        from = found + part.len()
+    }
+    n
+}
+
+@timeout(ms: 60000)
+test "a stream read late ends whole, and an acquired point answers after 121 s and after 20 minutes" {
+    provide { std.sys.Host, std.os.Libc, store.Native, store.Ranges, headers.Native, plutus.Native, std.tasks.PoolTasks } {
+        let name = "prime-mainnet"
+        let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+        let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+        let launch = genesis.load(manifest, "$cache/profiles/$name/configuration.yaml", .Some(name.clone()))?
+        let profile = manifest.profiles[launch.profile].clone()
+        let p = launch.parameters
+        let dir = std.test.TempDir.with_prefix("api-ogmios")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        let identity = store.Identity { network: name, magic: p.network_magic, genesis: [p.hashes.byron], rollback_window: p.security_param }
+        // 500 ms or 1 KiB of commits end a view that nothing keeps.
+        let db = store.open(path, identity, true, store.SnapshotLimits { bytes: 1_024, lease_ms: LEASE_MS })?
+        defer db.close()
+        let seed: [u8; 16] = [1; 16]
+        let live = ledger.start(launch, profile, seed)?
+        let history = chainstore.Recovery.new(live, p.security_param)?.finish(db, live, { _ => true })?
+        // Byron to slot 10, then Shelley, whose first block makes the outputs.
+        let era = eras.Params { epoch_length: 100, slot_length_ms: 1000, safe_zone: .Some(10), genesis_window: 10 }
+        let time = eras.Timeline.new(0, [era, era])?
+        add_block(mut db, mut time, 10, [])?
+        time.confirm(1, 1, .Some(10))?
+        let writes: Vec<store.Write> = [.Put { key: [0x6d], value: [7, 1] }]
+        for i in 0..OUTPUTS { writes.push(unspent(i)) }
+        add_block(mut db, mut time, 110, move writes)?
+        let pool = mempool.Pool.new(mempool.Base.from_tip(db.tip().point), mempool.Cost {
+            bytes: 65_536, ex_memory: 0, ex_steps: 0, ref_script_bytes: 0, validation_micros: 0 }, seed)
+        // A block of its own: `errdefer` must not see `bf` after `s` owns it.
+        let s = {
+            let bf = apibf.open(false, path, identity, launch, "test", bfgov.Documents.new())?
+            errdefer bf.close()
+            let network = ognetwork.Network.new(launch, profile, "test")?
+            let io = apisocket.Server.open(.Some(operator.Listen { hosts: ["127.0.0.1"], port: 0 }), .None, .None)?
+            Server {
+                io: .Some(io), bf, network: .Some(network), views: ogview.Sessions.new(), readers: Readers.new(),
+                started: 0, seed,
+            }
+        }
+        defer s.close(mut db, mut pool)
+        let port = if s.io is .Some(open) { open.port(.Ogmios) ?? 0 } else { 0 }
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sys.Net.send(client, UPGRADE)?
+        let got = std.bytes.Bytes.new()
+        let deadline = std.perf.now_ns() + PATIENCE_NS
+        while std.bytes.find(got.view_of(), 0, got.len(), b"\r\n\r\n") == got.len() {
+            assert std.perf.now_ns() < deadline
+            node_turn(mut s, mut db, mut history, mut live, time, mut pool, launch, profile, 0)?
+            assert pull_into(client, mut got)
+        }
+        let at = std.bytes.find(got.view_of(), 0, got.len(), b"\r\n\r\n") + 4
+
+        // The reply starts. The client then reads nothing for longer than the lease, while the node
+        // commits more than the byte bound.
+        std.sys.Net.send(client, client_frame("{\"jsonrpc\":\"2.0\",\"method\":\"queryLedgerState/utxo\",\"id\":1}").view_of())?
+        while s.readers.active() == 0 {
+            assert std.perf.now_ns() < deadline
+            node_turn(mut s, mut db, mut history, mut live, time, mut pool, launch, profile, 0)?
+        }
+        spin_ms(LEASE_MS + 100)
+        add_block(mut db, mut time, 120, [padding()])?
+        let utxo = next_reply(mut s, mut db, mut history, mut live, time, mut pool, launch, profile, 0, client,
+            mut got, mut at)?
+        assert utxo.starts_with("{\"jsonrpc\":\"2.0\",\"method\":\"queryLedgerState/utxo\",\"result\":[")
+        assert utxo.ends_with("],\"id\":1}") && occurrences(utxo, "{\"transaction\":{\"id\":") == OUTPUTS
+
+        // An acquired state answers however long the client is silent: the node's clock moves on by
+        // 121 s and by 20 minutes, and the lease passes.
+        let held = ogchain.point_json(db.tip().point)
+        std.sys.Net.send(client,
+            client_frame("{\"jsonrpc\":\"2.0\",\"method\":\"acquireLedgerState\",\"params\":{\"point\":$held},\"id\":2}").view_of())?
+        let acquired = next_reply(mut s, mut db, mut history, mut live, time, mut pool, launch, profile, 0, client,
+            mut got, mut at)?
+        assert acquired.contains("\"acquired\":\"ledgerState\"")
+        spin_ms(LEASE_MS + 100)
+        add_block(mut db, mut time, 130, [padding()])?
+        let tip_query = client_frame("{\"jsonrpc\":\"2.0\",\"method\":\"queryLedgerState/tip\",\"id\":3}")
+        for now_ms in [121_000u64, 1_200_000] {
+            std.sys.Net.send(client, tip_query.view_of())?
+            let answered = next_reply(mut s, mut db, mut history, mut live, time, mut pool, launch, profile, now_ms,
+                client, mut got, mut at)?
+            assert answered.contains("\"result\":$held,")
+        }
+        // Released, the same query reads the node's tip.
+        std.sys.Net.send(client, client_frame("{\"jsonrpc\":\"2.0\",\"method\":\"releaseLedgerState\",\"id\":4}").view_of())?
+        let released = next_reply(mut s, mut db, mut history, mut live, time, mut pool, launch, profile, 1_200_000,
+            client, mut got, mut at)?
+        assert released.contains("\"released\"")
+        std.sys.Net.send(client, tip_query.view_of())?
+        let latest = next_reply(mut s, mut db, mut history, mut live, time, mut pool, launch, profile, 1_200_000,
+            client, mut got, mut at)?
+        assert latest.contains("\"result\":${ogchain.point_json(db.tip().point)},") && !latest.contains(held)
+    }
+}

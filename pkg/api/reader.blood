@@ -1,7 +1,8 @@
 namespace api
 
-// Keep a bounded set of independent output cursors. A historical rewards
-// query also needs a copy of the ledger, so admit only one of those.
+// Keep a bounded set of independent output cursors. A rewards provenance query
+// computes over every staker, on a copy of the ledger for an older epoch, so
+// admit only one of those.
 const READERS: u64 = 4
 
 linear struct Readers {
@@ -19,7 +20,15 @@ priv linear struct Reader {
 priv enum Read {
     Prepare { scan: Pages, call: apitypes.Call }
     Parts { scan: Pages, first: Option<str>, suffix: str }
-    Rewards { branch: chainstore.Inspection, call: apitypes.Call }
+    Rewards { source: RewardLedger, work: Option<ogstake.Computation>, call: apitypes.Call }
+}
+
+// The ledger that a rewards provenance reads, whose values are constant within an epoch.
+priv enum RewardLedger {
+    // The live ledger, while its epoch is that of the acquired point, on its chain.
+    Live { point: wire.Point, epoch: u64 }
+    // A private copy at a point of another epoch or branch.
+    Branch(chainstore.Inspection)
 }
 
 priv enum Pages {
@@ -94,25 +103,25 @@ fn Readers.close(move r: Readers, mut views: ogview.Sessions, mut db: store.Stor
     Vec.drain_with<Reader>(move slots) { move item => item.close(mut views, mut db) }
 }
 
-fn Readers.disconnect(mut r: Readers, id: u64, mut views: ogview.Sessions, mut db: store.Store, now: u64)
+fn Readers.disconnect(mut r: Readers, id: u64, mut views: ogview.Sessions, mut db: store.Store)
     needs { store.Native } {
     for i in 0..r.slots.len_linear() {
         if r.slots[i].id == .Some(id) {
-            r.slots[i].clear(mut views, mut db, now)
+            r.slots[i].clear(mut views, mut db)
             return
         }
     }
 }
 
 // One page per turn in total. Never wait on a socket that cannot take it.
-fn Readers.more(mut r: Readers, mut views: ogview.Sessions, mut db: store.Store, live: ledger.State, mut io: apisocket.Server,
-    active_slots: updates.Ratio, now: u64, mut warning: Option<str>) -> bool
+fn Readers.more(mut r: Readers, mut views: ogview.Sessions, mut db: store.Store, live: ledger.State,
+    history: chainstore.History, mut io: apisocket.Server, active_slots: updates.Ratio, mut warning: Option<str>) -> bool
     needs { std.sys.Net, std.sys.Poll, store.Native, headers.Native, plutus.Native } {
     let n = r.slots.len_linear()
     for _ in 0..n {
         let i = r.next
         r.next = (i + 1) % n
-        if r.slots[i].more(mut views, mut db, live, mut io, active_slots, now, mut warning) { return true }
+        if r.slots[i].more(mut views, mut db, live, history, mut io, active_slots, mut warning) { return true }
     }
     false
 }
@@ -129,31 +138,31 @@ priv fn Readers.start(mut r: Readers, move item: Reader, mut views: ogview.Sessi
     r.slots.push_linear(move item)
 }
 
-priv fn give_back(move lease: Option<ogview.Lease>, mut views: ogview.Sessions, mut db: store.Store,
-    now: u64) needs { store.Native } {
-    if move lease is .Some(kept) { views.done(mut db, move kept, now) }
+priv fn give_back(move lease: Option<ogview.Lease>, mut views: ogview.Sessions, mut db: store.Store)
+    needs { store.Native } {
+    if move lease is .Some(taken) { views.done(mut db, move taken) }
 }
 
 fn Reader.close(move r: Reader, mut views: ogview.Sessions, mut db: store.Store) needs { store.Native } {
     let Reader { lease, .. } = move r
-    give_back(move lease, mut views, mut db, 0)
+    give_back(move lease, mut views, mut db)
 }
 
-fn Reader.clear(mut r: Reader, mut views: ogview.Sessions, mut db: store.Store, now: u64) needs { store.Native } {
-    give_back(std.mem.replace(mut r.lease, .None), mut views, mut db, now)
+fn Reader.clear(mut r: Reader, mut views: ogview.Sessions, mut db: store.Store) needs { store.Native } {
+    give_back(std.mem.replace(mut r.lease, .None), mut views, mut db)
     r.id = .None
     r.work = .None
 }
 
-fn Reader.more(mut r: Reader, mut views: ogview.Sessions, mut db: store.Store, live: ledger.State, mut io: apisocket.Server,
-    active_slots: updates.Ratio, now: u64, mut warning: Option<str>) -> bool
+fn Reader.more(mut r: Reader, mut views: ogview.Sessions, mut db: store.Store, live: ledger.State,
+    history: chainstore.History, mut io: apisocket.Server, active_slots: updates.Ratio, mut warning: Option<str>) -> bool
     needs { std.sys.Net, std.sys.Poll, store.Native, headers.Native, plutus.Native } {
     let .Some(id) = r.id else { return false }
     if !io.may_send(id) { return false }
     let .Some(work) = r.work.take() else { return false }
     let .Some(lease) = r.lease else { return false }
-    r.work = continue_read(move work, lease.pin(), db, live, mut io, id, active_slots, mut warning)
-    if r.work.is_none() { r.clear(mut views, mut db, now) }
+    r.work = continue_read(move work, lease.pin(), db, live, history, mut io, id, active_slots, mut warning)
+    if r.work.is_none() { r.clear(mut views, mut db) }
     true
 }
 
@@ -169,8 +178,9 @@ priv fn parts(call: apitypes.Call, move scan: Pages, value: str) -> Read {
     .Parts { scan, first: .Some(prefix), suffix }
 }
 
-priv fn continue_read(move work: Read, pin: store.Pin, db: store.Store, live: ledger.State, mut io: apisocket.Server,
-    id: u64, active_slots: updates.Ratio, mut warning: Option<str>) -> Option<Read>
+priv fn continue_read(move work: Read, pin: store.Pin, db: store.Store, live: ledger.State,
+    history: chainstore.History, mut io: apisocket.Server, id: u64, active_slots: updates.Ratio,
+    mut warning: Option<str>) -> Option<Read>
     needs { std.sys.Net, std.sys.Poll, store.Native, headers.Native, plutus.Native } {
     match move work {
         .Prepare { scan, call } => {
@@ -211,19 +221,19 @@ priv fn continue_read(move work: Read, pin: store.Pin, db: store.Store, live: le
             if done { io.finish(id); return .None }
             .Some(.Parts { scan: next, first: .None, suffix })
         },
-        .Rewards { branch, call } => {
-            let ready: Result<bool, chainstore.Error> = if pin.active(db) { try branch.advance(db) }
-                else { .Err(chainstore.Error.Store { error: .SnapshotGone }) }
+        .Rewards { source, work, call } => {
             let value = ""
-            let reply = match move ready {
-                .Ok(false) => return .Some(.Rewards { branch, call }),
-                .Ok(true) => match try ogstake.rewards_provenance(branch.state, active_slots, mut value) {
-                    .Ok(.Some(rows)) => return .Some(parts(call, .Provenance(rows), value)),
-                    .Ok(.None) => json(200, ogrpc.success(call, value)),
-                    .Err(e) => json(400, ogrpc.refuse(call, e)),
+            let reply = match reward_part(move source, move work, pin, db, live, history, active_slots, mut value) {
+                .Ok((.Some(source), work)) => return .Some(.Rewards { source, work, call }),
+                .Ok((.None, work)) => match move work {
+                    .Some(done) => if done.finish(mut value) is .Some(rows) {
+                        return .Some(parts(call, .Provenance(rows), value))
+                    } else {
+                        json(200, ogrpc.success(call, value))
+                    },
+                    .None => json(400, ogrpc.refuse(call, .NotReady)),
                 },
-                .Err(.Store { error: .SnapshotGone }) => json(400, ogrpc.refuse(call, .NotReady)),
-                .Err(e) => json(400, ogrpc.refuse(call, .Internal { reason: e.describe() })),
+                .Err(e) => json(400, ogrpc.refuse(call, e)),
             }
             io.respond(id, move reply)
             .None
@@ -231,11 +241,56 @@ priv fn continue_read(move work: Read, pin: store.Pin, db: store.Store, live: le
     }
 }
 
+// Stakers per turn of a rewards provenance: a few milliseconds.
+priv const STAKERS: u64 = 65_536
+
+// A turn of a rewards provenance: the source while more turns follow, then the finished work, or
+// neither once the point of the view can no longer be read.
+priv fn reward_part(move source: RewardLedger, move work: Option<ogstake.Computation>, pin: store.Pin, db: store.Store,
+    live: ledger.State, history: chainstore.History, active_slots: updates.Ratio, mut value: str)
+    -> Result<(Option<RewardLedger>, Option<ogstake.Computation>), apitypes.Error>
+    needs { store.Native, headers.Native, plutus.Native } {
+    match move source {
+        .Live { point, epoch } => {
+            if history.fork_height(point).is_none() || live.account.epoch() != epoch { return .Ok((.None, .None)) }
+            match try advance_work(move work, live, active_slots) {
+                .Ok((done, work)) => .Ok((if done { .None } else { .Some(.Live { point, epoch }) }, .Some(work))),
+                .Err(e) => .Err(e),
+            }
+        },
+        .Branch(branch) => {
+            if !pin.active(db) { return .Ok((.None, .None)) }
+            match try branch.advance(db, history) {
+                .Ok(.More) => .Ok((.Some(.Branch(branch)), work)),
+                .Ok(.Lost) => .Ok((.None, .None)),
+                .Ok(.Ready) => match try advance_work(move work, branch.state, active_slots) {
+                    .Ok((done, work)) => .Ok((if done { .None } else { .Some(.Branch(branch)) }, .Some(work))),
+                    .Err(e) => .Err(e),
+                },
+                .Err(.Store { error: .SnapshotGone }) => .Ok((.None, .None)),
+                .Err(e) => .Err(.Internal { reason: e.describe() }),
+            }
+        },
+    }
+}
+
+// One part of the computation over `state`: the totals of the pools first, which take the longest,
+// then the stakers. True once it took every staker.
+priv fn advance_work(move work: Option<ogstake.Computation>, state: ledger.State, active_slots: updates.Ratio)
+    -> (bool, ogstake.Computation) fails { apitypes.Error } {
+    if move work is .Some(computation) {
+        let done = computation.step(state, STAKERS)
+        return (done, computation)
+    }
+    (false, ogstake.Computation.new(state, active_slots)?)
+}
+
 priv fn ledger_answer(mut r: Readers, mut views: ogview.Sessions, id: u64, websocket: bool, call: apitypes.Call,
-    mut db: store.Store, live: ledger.State, history: chainstore.History, time: eras.Timeline,
-    network: ognetwork.Network, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16], now: u64)
+    mut db: store.Store, mut live: ledger.State, mut pool: mempool.Pool, history: chainstore.History,
+    time: eras.Timeline, network: ognetwork.Network, launch: genesis.Launch, profile: profiles.Profile,
+    seed: [u8; 16])
     -> Outcome needs { store.Native, headers.Native } fails { apitypes.Error } {
-    if views.handle(id, websocket, call, mut db, time, now)? is .Some(handled) {
+    if views.handle(id, websocket, call, mut db, time)? is .Some(handled) {
         return match move handled { .Result { value } => .Json { value }, .Building => .Acquiring }
     }
     if call.method == "queryLedgerState/dump" {
@@ -249,27 +304,30 @@ priv fn ledger_answer(mut r: Readers, mut views: ogview.Sessions, id: u64, webso
     }
     // A state of the tip is read between commits.
     if current && !db.free_to_read() { return .Wait { reason: .Commit } }
-    let lease = views.lease(id, mut db, time, now)?
-    errdefer views.done(mut db, move lease, now)
+    let lease = views.lease(id, mut db, time)?
+    errdefer views.done(mut db, move lease)
     if !current && network.query(lease.time(time)?, lease.pin().tip(), call.method, call.params)? is .Some(value) {
-        views.done(mut db, move lease, now)
+        views.done(mut db, move lease)
         return .Json { value }
     }
     let inspection = call.method == "queryLedgerState/rewardsProvenance"
     let available = r.available(inspection)
-    let result = resolve(call, lease, db, live, history, launch, profile, seed, available, mut r.parameters)?
+    let result = resolve(call, lease, db, mut live, mut pool, history, launch, profile, seed, available,
+        mut r.parameters)?
     match move result {
         .Deferred { work } => {
+            // The view lasts until the reply ends, however slowly the client reads it.
+            db.keep(lease.pin().snapshot())
             r.start(Reader { id: .Some(id), lease: .Some(lease), work: .Some(move work) }, mut views, mut db)
             .Started
         },
-        .Json { value } => { views.done(mut db, move lease, now); .Json { value } },
-        .Busy => { views.done(mut db, move lease, now); .Wait { reason: .Reader { inspection } } },
+        .Json { value } => { views.done(mut db, move lease); .Json { value } },
+        .Busy => { views.done(mut db, move lease); .Wait { reason: .Reader { inspection } } },
     }
 }
 
-priv fn resolve(call: apitypes.Call, lease: ogview.Lease, db: store.Store, live: ledger.State,
-    history: chainstore.History, launch: genesis.Launch,
+priv fn resolve(call: apitypes.Call, lease: ogview.Lease, db: store.Store, mut live: ledger.State,
+    mut pool: mempool.Pool, history: chainstore.History, launch: genesis.Launch,
     profile: profiles.Profile, seed: [u8; 16], available: bool, mut parameters: ogparams.Cache) -> Answer
     needs { store.Native, headers.Native } fails { apitypes.Error } {
     let pin = lease.pin()
@@ -303,20 +361,44 @@ priv fn resolve(call: apitypes.Call, lease: ogview.Lease, db: store.Store, live:
     }
     if method == "queryLedgerState/rewardsProvenance" {
         if !available { return .Busy }
-        if live.point() == tip && !live.has_pending() {
-            return reward_answer(call, live, fraction)?
-        }
-        let branch = history.inspect(db, live, pin, launch, profile, seed) catch {
-            chainstore.Error.Store { error: .SnapshotGone } => fail .NotReady,
-            e => fail .Internal { reason: e.describe() },
-        }
-        return .Deferred { work: .Rewards { branch, call: call.clone() } }
+        let source = reward_source(db, pin, mut live, mut pool, history, launch, profile, seed)?
+        return .Deferred { work: .Rewards { source, work: .None, call: call.clone() } }
     }
     if parameters.query(db, pin, era, method, params)? is .Some(value) { return .Json { value } }
     if ogprotocol.query(db, pin, era, method)? is .Some(value) { return .Json { value } }
     if oggov.query(db, pin, era, method, params)? is .Some(value) { return .Json { value } }
     if ogstake.query(db, pin, era, method, params)? is .Some(value) { return .Json { value } }
     fail .Invalid { reason: "unknown query name" }
+}
+
+// The provenance reads only what is constant within an epoch: the live ledger serves every point of
+// its epoch on its chain. Another point needs a private copy, without the outputs.
+priv fn reward_source(db: store.Store, pin: store.Pin, mut live: ledger.State, mut pool: mempool.Pool,
+    history: chainstore.History, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16])
+    -> RewardLedger needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let point = pin.tip().point
+    let .At { slot, .. } = point else { fail .Internal { reason: "no point" } }
+    let epoch = live.time.epoch_of(slot) catch { e => fail .Internal { reason: "epoch of $slot: $e" } }
+    // A pending tick past an epoch boundary moves what is constant within the epoch.
+    if live.has_pending() && live.account.epoch() != epoch.epoch { unpend(mut live, mut pool)? }
+    if live.account.epoch() == epoch.epoch && history.fork_height(point).is_some() {
+        return .Live { point, epoch: epoch.epoch }
+    }
+    unpend(mut live, mut pool)?
+    // Byron has outputs in its ledger state, and no rewards.
+    let byron = match try live.time.era_of(slot) { .Ok(era) => era.index == 0, .Err(_) => false }
+    let branch = history.inspect(db, live, pin, launch, profile, seed, byron) catch {
+        chainstore.Error.Store { error: .SnapshotGone } => fail .NotReady,
+        e => fail .Internal { reason: e.describe() },
+    }
+    .Branch(branch)
+}
+
+// Ends the pending transactions: the pool judges them again.
+priv fn unpend(mut live: ledger.State, mut pool: mempool.Pool) fails { apitypes.Error } {
+    if live.is_committed() { return }
+    live.clear_pending() catch { e => fail apitypes.Error.Internal { reason: "pending ledger: $e" } }
+    let _ = pool.restart()
 }
 
 priv fn reward_answer(call: apitypes.Call, state: ledger.State, fraction: updates.Ratio)

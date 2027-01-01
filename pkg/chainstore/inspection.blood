@@ -8,8 +8,22 @@ pub struct Inspection {
     priv snapshot: store.Snapshot
     priv target: u64
     priv expected: wire.Tip
+    // Blocks of the current branch above this height are taken back first, then the blocks of the
+    // acquired branch up to `target` are applied.
+    priv down_to: u64
+    // Without the outputs, the copy only takes blocks back.
+    priv outputs: bool
     // The checkpoint that [[History.inspect]] found, while it loads.
     priv loading: Option<Recovery> = .None
+}
+
+/// How far [[Inspection.advance]] got.
+pub enum Advance {
+    More
+    Ready
+    /// The history no longer holds the journal of the next block to take back: the chain switched,
+    /// or the block left the window. Inspect again.
+    Lost
 }
 
 /// The highest retained journal at which both branches agree. Hash equality
@@ -28,11 +42,17 @@ priv fn shared(h: History, db: store.Store, snapshot: store.Snapshot, target: u6
 
 /// Use this only if the requested state cannot be borrowed directly. Do not
 /// copy the writer's ledger on every acquisition, admission or block. Rewind
-/// a private copy to the intersection. If that point has since left the
-/// volatile window, start from a local checkpoint at or below it. Without one
-/// the state is gone (`SnapshotGone`): never rebuild it from origin.
+/// a private copy to the intersection, in [[Inspection.advance]]. If that point
+/// has since left the volatile window, start from a local checkpoint at or
+/// below it. Without one the state is gone (`SnapshotGone`): never rebuild it
+/// from origin.
+///
+/// `outputs` tells whether the reader needs the unspent outputs of the point. Without them, the
+/// copy of a point on the current chain leaves them out, which spares most of the ledger; `live`
+/// must then have no pending overlay. A point of another branch always gets them, to apply its
+/// blocks.
 pub fn History.inspect(h: History, db: store.Store, live: ledger.State, pin: store.Pin,
-    launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> Inspection
+    launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16], outputs: bool) -> Inspection
     needs { store.Native, headers.Native } fails { Error } {
     if h.unusable || h.head != live.point() || h.head != db.tip() { fail Error.Unusable }
     let snapshot = pin.snapshot()
@@ -45,6 +65,8 @@ pub fn History.inspect(h: History, db: store.Store, live: ledger.State, pin: sto
         shared(h, db, snapshot, target) catch { e => fail Error.Store { error: e } }
     }
     let loading: Option<Recovery> = .None
+    let keep = outputs || at != target
+    let down_to = at
     let state = if at == 0 {
         let fresh = ledger.start(launch, profile, seed) catch {
             headers.NativeFault { call, code } => fail Error.Native { call, code },
@@ -55,31 +77,44 @@ pub fn History.inspect(h: History, db: store.Store, live: ledger.State, pin: sto
             if !recovery.use_checkpoint(db, target, snapshot)? { fail Error.Store { error: .SnapshotGone } }
             loading = .Some(move recovery)
         }
+        // The checkpoint's ledger is only applied to.
+        down_to = std.u64.MAX
         fresh
-    } else {
+    } else if keep {
         let old = live.clone()
         old.clear_pending() catch { e => fail Error.Ledger { error: e } }
-        while old.height > at {
-            let .Some(change) = h.change(old.height) else { fail Error.Diverged { reason: "missing volatile journal" } }
-            old.revert(change.to_owned()) catch { e => fail Error.Ledger { error: e } }
-        }
         old
+    } else {
+        live.without_outputs()
     }
-    Inspection { state, snapshot, target, expected, loading }
+    Inspection { state, snapshot, target, expected, down_to, outputs: keep || at == 0, loading }
 }
 
 /// Work in bounded turns. Never follow the current branch to fill a gap in
 /// the acquired one. The blocks of the acquired branch were validated when
-/// this node committed them, so they are only reapplied.
-pub fn Inspection.advance(mut r: Inspection, db: store.Store) -> bool
+/// this node committed them, so they are only reapplied. `h` is the history
+/// that made the copy: it holds the journals of the blocks to take back.
+pub fn Inspection.advance(mut r: Inspection, db: store.Store, h: History) -> Advance
     needs { store.Native, headers.Native, plutus.Native } fails { Error } {
     if r.loading.take() is .Some(recovery) {
         if !recovery.restore(db, mut r.state)? {
             r.loading = .Some(move recovery)
-            return false
+            return .More
         }
     }
     let deadline = std.perf.now_ns() + 2_000_000
+    while r.state.height > r.down_to {
+        let .Some(change) = h.change(r.state.height) else { return .Lost }
+        if r.state.tip is .Some(tip) && tip.hash != change.hash { return .Lost }
+        if r.outputs {
+            r.state.revert(change.to_owned()) catch { e => fail Error.Ledger { error: e } }
+        } else {
+            r.state.revert_without_outputs(change.to_owned()) catch { e => fail Error.Ledger { error: e } }
+        }
+        if std.perf.now_ns() >= deadline { return .More }
+    }
+    // The taken back blocks stay taken back.
+    r.down_to = std.u64.MAX
     while r.state.height < r.target {
         let height = r.state.height + 1
         let block = db.block_at(height, .Some(r.snapshot)) catch { e => fail Error.Store { error: e } }
@@ -94,8 +129,11 @@ pub fn Inspection.advance(mut r: Inspection, db: store.Store) -> bool
             headers.NativeFault { call, code } => fail Error.Native { call, code },
             e => fail Error.Ledger { error: e },
         }
-        if std.perf.now_ns() >= deadline { return false }
+        if std.perf.now_ns() >= deadline { return .More }
     }
     if r.state.point() != r.expected { fail Error.Diverged { reason: "reconstructed another ledger point" } }
-    true
+    .Ready
 }
+
+/// Whether the copy holds the unspent outputs of its point.
+pub fn Inspection.has_outputs(r: Inspection) -> bool { r.outputs }

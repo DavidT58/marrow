@@ -1,0 +1,357 @@
+// The node 10 answer in parts, in the order of [[encode]]. The first stages take what blocks change,
+// while the ledger stays; the later ones read only what stays until the next epoch boundary.
+namespace classicepoch
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Collect
+    Facts
+    Dreps
+    Settle
+    Certificates
+    Accounts
+    Pointers
+    Utxo
+    Stake
+    UtxoEnd
+    Snapshots
+    NonMyopic
+    Reward
+    Distribution
+    Tail
+    Done
+}
+
+priv fn Stage.next(stage: Stage, tag: u64) -> Stage {
+    match stage {
+        .Collect => .Facts,
+        .Facts => if tag == 24 { Stage.Done } else { Stage.Dreps },
+        .Dreps => .Settle,
+        .Settle => .Certificates,
+        .Certificates => .Accounts,
+        .Accounts => .Pointers,
+        .Pointers => .Utxo,
+        .Utxo => .Stake,
+        .Stake => .UtxoEnd,
+        .UtxoEnd => .Snapshots,
+        .Snapshots => .NonMyopic,
+        .NonMyopic => if tag == 12 { Stage.Reward } else { Stage.Done },
+        .Reward => .Distribution,
+        .Distribution => .Tail,
+        .Tail => .Done,
+        .Done => .Done,
+    }
+}
+
+// The runs of the answer between its long lists, taken while the ledger stays.
+priv struct Runs {
+    // Up to the DReps of the voting state.
+    head: Vec<u8> = []
+    // After the DReps: the committee, the pool state and the head of the accounts.
+    pools: Vec<u8> = []
+    // After the accounts: genesis delegations and instantaneous rewards.
+    instant: Vec<u8> = []
+    // The head of the UTxO state up to the governance state.
+    utxo_head: Vec<u8> = []
+    governance: Vec<u8> = []
+    stake_head: Vec<u8> = []
+    // The pointer stake and the donations.
+    utxo_end: Vec<u8> = []
+    vouchers: Vec<u8> = []
+}
+
+/// The node 10 `DebugEpochState`, `DebugNewEpochState` or `GetGovState` written in parts, as
+/// [[epochcodec.Writer]] writes the node 11 form.
+pub struct Writer {
+    priv tag: u64
+    priv form: Form
+    pub field: epochcodec.GovField
+    priv out: cbor.Encoder
+    priv taken: u64 = 0
+    priv stage: Stage
+    priv next: u64 = 0
+    priv phase: u8 = 0
+    priv collected: epochcodec.Collection = epochcodec.Collection.new()
+    priv runs: Runs = Runs {}
+    priv dreps: Vec<(address.Credential, voters.Drep)> = []
+    priv drep_run: cbor.Encoder = cbor.Encoder.new()
+    priv pointed: epochcodec.Ordered<Pointed> = epochcodec.Ordered.new(1024)
+    priv stake_map: epochcodec.AmountMap = epochcodec.AmountMap.new()
+    priv snapshot: SnapshotPart = SnapshotPart {}
+    priv nonmyopic: epochcodec.NonMyopicPart = epochcodec.NonMyopicPart.new()
+    priv rewarding: bool = false
+    priv pulse: Option<epochs.Pulse> = .None
+    priv reward: RewardPart = RewardPart {}
+    priv distribution: epochcodec.Distribution = epochcodec.Distribution.new()
+}
+
+/// `indexed` leaves the governance state of Conway out of the answer and records where it belongs.
+pub fn Writer.new(s: ledger.State, version: localquery.Version, tag: u64, indexed: bool) -> Writer fails { Error } {
+    let form = form_of(s, version)?
+    if tag != 8 && tag != 12 && tag != 24 { fail .Query { tag } }
+    // Conway's GetGovState is an answer of the governance queries.
+    if tag == 24 && form.conway { fail .Query { tag } }
+    Writer {
+        tag, form, field: epochcodec.GovField { indexed }, out: cbor.Encoder.new(),
+        stage: if tag == 24 { Stage.Facts } else { Stage.Collect },
+    }
+}
+
+/// As [[epochcodec.Writer.step]].
+pub fn Writer.step(mut w: Writer, s: ledger.State, units: u64) -> bool fails { Error } {
+    let budget = epochcodec.Budget.new(units)
+    while w.stage != .Done {
+        if !w.run(s, mut budget)? { return false }
+        w.stage = w.stage.next(w.tag)
+        w.next = 0
+        w.phase = 0
+    }
+    true
+}
+
+pub fn Writer.reads_ledger(w: Writer) -> bool {
+    match w.stage { .Collect | .Facts | .Dreps => true, _ => false }
+}
+
+pub fn Writer.length(w: Writer) -> u64 { w.taken + w.out.len() }
+
+pub fn Writer.held(w: Writer) -> u64 { w.out.len() }
+
+pub fn Writer.take(mut w: Writer) -> Vec<u8> {
+    let part = std.mem.replace(mut w.out, cbor.Encoder.new()).finish()
+    w.taken += part.len()
+    part
+}
+
+priv fn Writer.run(mut w: Writer, s: ledger.State, mut budget: epochcodec.Budget) -> bool fails { Error } {
+    let conway = w.form.conway
+    match w.stage {
+        .Collect => return w.collected.take(s, false, [], mut budget) catch { e => fail .Ledger { reason: e.describe() } },
+        .Facts => w.facts(s)?,
+        .Dreps => {
+            while w.next < w.dreps.len() {
+                if budget.is_spent() { return false }
+                let (credential, drep) = w.dreps[w.next].clone()
+                let delegators = s.stake.drep_delegators(credential)
+                budget.charge(delegators.len() + 1)
+                epochcodec.drep_entry(credential, drep, delegators.view_of(), mut w.drep_run)
+                w.next += 1
+            }
+            w.dreps = []
+        },
+        .Settle => {
+            if !w.collected.settle(mut budget) { return false }
+        },
+        .Certificates => {
+            w.out.raw(w.runs.head.view_of())
+            w.out.raw(w.drep_run.view_of())
+            w.drep_run = cbor.Encoder.new()
+            w.out.raw(w.runs.pools.view_of())
+        },
+        .Accounts => return w.accounts(mut budget),
+        .Pointers => return w.pointers(mut budget),
+        .Utxo => {
+            w.out.raw(w.runs.utxo_head.view_of())
+            if conway && w.field.indexed {
+                w.field.offset = .Some(w.length())
+            } else {
+                w.out.raw(w.runs.governance.view_of())
+                w.runs.governance = []
+            }
+            w.out.raw(w.runs.stake_head.view_of())
+        },
+        .Stake => {
+            if !w.stake_map.step(w.collected.stake.items.view_of(), mut w.out, mut budget) { return false }
+            w.collected.stake.items = []
+        },
+        .UtxoEnd => w.out.raw(w.runs.utxo_end.view_of()),
+        .Snapshots => return w.snapshots(s, mut budget),
+        .NonMyopic => return w.nonmyopic.step(s.account.nonmyopic(), mut w.out, mut budget),
+        .Reward => return w.reward_update(s, mut budget)?,
+        .Distribution => {
+            // The leader election stake. A chain that started in Byron has an empty distribution
+            // of total 0 until its first epoch boundary.
+            if s.account.mark_epoch() == 0 && s.time.era(1) is .Some(shelley) && shelley.start.slot > 0 {
+                w.out.array(2)
+                w.out.map(0)
+                w.out.u64(0)
+                return true
+            }
+            return w.distribution.step(s.account.leader_snapshot(), conway, mut w.out, mut budget)
+        },
+        .Tail => {
+            // The stashed AVVM addresses: a UTxO set in Shelley, `()` later.
+            if w.form.era is .Shelley { w.out.raw(w.runs.vouchers.view_of()) } else { w.out.null() }
+        },
+        .Done => {},
+    }
+    true
+}
+
+// What the lists do not hold, which blocks change: one step, small next to them.
+priv fn Writer.facts(mut w: Writer, s: ledger.State) fails { Error } {
+    let conway = w.form.conway
+    if w.tag == 24 {
+        governance(s, w.form, mut w.out)?
+        return
+    }
+    let e = cbor.Encoder.new()
+    if w.tag == 12 {
+        e.array(7)
+        e.u64(s.account.epoch())
+        epochcodec.blocks_made(s.account.previous_blocks(), mut e)
+        epochcodec.blocks_made(s.account.current_blocks(), mut e)
+    }
+    // EpochState: the pots, then LedgerState with the certificate state first.
+    e.array(4)
+    let pots = s.account.pots()
+    e.array(2)
+    e.u64(pots.treasury)
+    e.u64(pots.reserves)
+    e.array(2)
+    e.array(3)
+    // Empty before Conway.
+    w.dreps = s.voters.dreps()
+    epochcodec.voting_head(w.dreps.len(), mut e)
+    w.runs.head = e.finish()
+
+    let certs = cbor.Encoder.new()
+    epochcodec.voting_tail(s, w.dreps.len(), mut certs)
+    pool_state(s.stake, conway, mut certs)
+    // `DState`: the unified map, the genesis delegations and the instantaneous rewards.
+    certs.array(4)
+    certs.array(2)
+    epochcodec.open_map(s.stake.account_count(), mut certs)
+    w.runs.pools = certs.finish()
+    let instant = cbor.Encoder.new()
+    epochcodec.genesis_and_instantaneous(s.stake, mut instant)
+    w.runs.instant = instant.finish()
+
+    let deposits = s.deposit_pot() catch { e => fail Error.Ledger { reason: "deposits: $e" } }
+    let utxo = cbor.Encoder.new()
+    utxo.array(6)
+    if w.form.node_10_1 {
+        try { localanswers.utxo_whole(s.coins, w.form.era, UTXO_LIMITS, mut utxo)? } catch {
+            localanswers.Error.TooLarge => fail .Ledger { reason: "the UTxO set passes its limit" },
+            _ => fail .Ledger { reason: "an unreadable unspent output" },
+        }
+    } else {
+        utxo.map(0)
+    }
+    utxo.i64(deposits)
+    utxo.i64(pots.fees)
+    w.runs.utxo_head = utxo.finish()
+    if conway {
+        if !w.field.indexed {
+            let gov = cbor.Encoder.new()
+            w.field.write(s, mut gov) catch { e => fail .Ledger { reason: e.describe() } }
+            w.runs.governance = gov.finish()
+        }
+    } else {
+        let gov = cbor.Encoder.new()
+        governance(s, w.form, mut gov)?
+        w.runs.governance = gov.finish()
+    }
+    // `IncrementalStake`, and from 10.4.1 on the instant stake of Conway: the stake of the
+    // credentials only. Conway has no pointer stake.
+    let instant_only = conway && !w.form.node_10_1
+    let stake = cbor.Encoder.new()
+    if !instant_only { stake.array(2) }
+    epochcodec.open_map(s.stake.stake_count(), mut stake)
+    w.runs.stake_head = stake.finish()
+    let end = cbor.Encoder.new()
+    if !instant_only {
+        if conway {
+            end.map(0)
+        } else {
+            let pointers = s.stake.stake_by_pointer()
+            epochcodec.open_map(pointers.len(), mut end)
+            for item in pointers {
+                epochcodec.put_pointer(item.pointer, mut end)
+                end.u64(item.amount)
+            }
+            epochcodec.close(pointers.len(), mut end)
+        }
+    }
+    end.u64(pots.donations)
+    w.runs.utxo_end = end.finish()
+
+    if w.tag == 12 {
+        w.rewarding = s.account.reward_update().is_some()
+        if w.rewarding {
+            let slot = s.time.tip() ?? 0
+            let at = try { s.time.epoch_of(slot)? } catch { e => fail .Ledger { reason: "slot $slot: $e" } }
+            w.pulse = s.account.reward_pulse_at(at.slot_in_epoch, w.form.node_10_1)
+        }
+        if w.form.era is .Shelley {
+            let stash = cbor.Encoder.new()
+            epochcodec.vouchers(s, mut stash) catch { e => fail .Ledger { reason: e.describe() } }
+            w.runs.vouchers = stash.finish()
+        }
+    }
+}
+
+priv fn Writer.accounts(mut w: Writer, mut budget: epochcodec.Budget) -> bool {
+    while w.next < w.collected.accounts.items.len() {
+        if !budget.spend() { return false }
+        let entry = w.collected.accounts.items[w.next].clone()
+        if account_entry(entry, w.form.conway, mut w.out) is .Some(pointer) {
+            let bucket = std.num.min((pointer.slot >> 18).to_u64(), 1023)
+            w.pointed.put(bucket, Pointed { pointer, credential: entry.credential })
+        }
+        w.next += 1
+    }
+    epochcodec.close(w.collected.accounts.items.len(), mut w.out)
+    w.collected.accounts.items = []
+    true
+}
+
+priv fn Writer.pointers(mut w: Writer, mut budget: epochcodec.Budget) -> bool {
+    if w.phase == 0 {
+        if !w.pointed.settle({ a, b => std.Ord.cmp(a.pointer, b.pointer) }, mut budget) { return false }
+        epochcodec.open_map(w.pointed.items.len(), mut w.out)
+        w.phase = 1
+    }
+    while w.next < w.pointed.items.len() {
+        if !budget.spend() { return false }
+        epochcodec.put_pointer(w.pointed.items[w.next].pointer, mut w.out)
+        epochcodec.put_credential(w.pointed.items[w.next].credential, mut w.out)
+        w.next += 1
+    }
+    epochcodec.close(w.pointed.items.len(), mut w.out)
+    w.pointed.items = []
+    w.out.raw(w.runs.instant.view_of())
+    true
+}
+
+priv fn Writer.snapshots(mut w: Writer, s: ledger.State, mut budget: epochcodec.Budget) -> bool {
+    let held = s.account.snapshots()
+    while w.next < 3 {
+        if w.phase == 0 {
+            if w.next == 0 { w.out.array(4) }
+            w.snapshot = SnapshotPart {}
+            w.phase = 1
+        }
+        // Each arm takes its snapshot: a value that a `match` gives would be a copy of it.
+        let done = match w.next {
+            0 => w.snapshot.step(held.mark, w.form, mut w.out, mut budget),
+            1 => w.snapshot.step(held.set, w.form, mut w.out, mut budget),
+            _ => w.snapshot.step(held.go, w.form, mut w.out, mut budget),
+        }
+        if !done { return false }
+        w.phase = 0
+        w.next += 1
+    }
+    w.out.i64(held.fees)
+    true
+}
+
+priv fn Writer.reward_update(mut w: Writer, s: ledger.State, mut budget: epochcodec.Budget) -> bool fails { Error } {
+    if !w.rewarding {
+        w.out.array(0)
+        return true
+    }
+    let .Some(update) = s.account.reward_update() else { fail .Ledger { reason: "the reward update is gone" } }
+    if w.pulse is .Some(pulse) { return w.reward.pulsing(s, update, pulse, w.form, mut w.out, mut budget) }
+    w.reward.complete(s, update, w.form.conway, mut w.out, mut budget)?
+}

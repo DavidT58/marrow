@@ -211,6 +211,10 @@ curl -sS http://127.0.0.1:3030/api/v0/blocks/latest
 
 Use `ws://127.0.0.1:1337/` for Ogmios chain sync, acquired ledger states and mempool snapshots. An HTTP request has no previous session. Use HTTP/1.1 or WebSocket for a large UTxO result. A closed stream without a complete JSON reply is not a result.
 
+An acquired Ogmios state lasts until the client releases it, acquires another or closes the connection. Marrow releases it earlier only to bound the old data that it keeps for acquired states: after the relay committed 4 GiB of changes since the acquisition, or when the state is older than 10 minutes and a newer acquisition of a past point needs its room. The next query of the connection then gets error 2003. A streamed reply keeps its state until its end, within the same bounds.
+
+Each listener takes up to 128 connections at once. One more gets HTTP 503, unless an idle HTTP connection can close for it. Ogmios 7.0.0 and Dingo have no such limit. Marrow has it to bound the memory and the work of one turn of the relay. No setting changes it. A connection that takes none of its output for 30 seconds closes.
+
 `/health` on the Ogmios port counts sessions and messages as Ogmios 7.0.0 does. Marrow computes the sync value at each request. When the chain stalls, the value falls and the status changes from 200 to 202. Ogmios 7.0.0 keeps the value of the last tip.
 
 Blockfrost builds its history under `blockfrost/` in the Marrow database. It follows the blocks that the relay commits. A new index format starts a separate history and keeps the old one. Allow space for both. The first build can take longer than sync. A history request returns HTTP 503 while the index is behind or on a different branch. The relay can still serve peers. Check the log if the index stops.

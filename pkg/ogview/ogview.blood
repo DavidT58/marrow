@@ -6,13 +6,11 @@
 // - a query without a held state acquires the current tip and releases it after the answer.
 // A held state is a `store.Pin` and the era history at its point, so new blocks and rollbacks do not
 // change it. The store builds the pin of a past point in steps; until then the acquisition waits.
-// The store can end a pin (lifetime, bytes), and `idle_ms` ends an unused one. From then on each
-// query of the connection fails with 2003 until it acquires or releases: it never reads another
-// state instead.
+// As in the reference, a held state stays until the connection releases it, acquires another or
+// closes: its pin is kept ([[store.Store.keep]]). The store releases it only to bound what the kept
+// states of all sessions hold (`store.SnapshotLimits`). From then on each query of the connection
+// fails with 2003 until it acquires or releases: it never reads another state instead.
 namespace ogview
-
-/// The default of [[Sessions.new]].
-pub const IDLE_MS: u64 = 120_000
 
 priv const ACQUIRE_FAILED: i64 = 2000
 priv const ACQUIRED_GONE: i64 = 2003
@@ -25,8 +23,8 @@ priv struct Acquired {
 }
 
 priv enum Kept {
-    /// Between requests; `used_ms` is the time of the last one.
-    Held { state: Acquired, used_ms: u64 }
+    /// Between requests.
+    Held { state: Acquired }
     /// A [[Lease]] has it.
     Lent
     /// The state at `point` is gone.
@@ -45,7 +43,6 @@ priv struct Session {
 /// The acquisitions of the open WebSocket connections, by `apitypes.Request.id`. One connection has
 /// at most one, and its requests are processed one at a time.
 pub struct Sessions {
-    priv idle_ms: u64
     priv sessions: Vec<Session>
     priv issued: u64
 }
@@ -61,7 +58,7 @@ pub linear struct Lease {
     priv owner: Option<(u64, u64)>
 }
 
-pub fn Sessions.new(idle_ms: u64 = IDLE_MS) -> Sessions { Sessions { idle_ms, sessions: [], issued: 0 } }
+pub fn Sessions.new() -> Sessions { Sessions { sessions: [], issued: 0 } }
 
 /// What [[Sessions.handle]] did.
 pub enum Handled {
@@ -82,15 +79,15 @@ pub fn Sessions.follows_tip(s: Sessions, id: u64) -> bool {
 /// HTTP request a node connection of its own, which ends with the reply. `time` is the era history
 /// of the chain of `db`; its tip is at or past the tip of the store.
 pub fn Sessions.handle(mut s: Sessions, id: u64, websocket: bool, call: apitypes.Call, mut db: store.Store,
-    time: eras.Timeline, now_ms: u64) -> Option<Handled> needs { store.Native } fails { apitypes.Error }
+    time: eras.Timeline) -> Option<Handled> needs { store.Native } fails { apitypes.Error }
 {
     match call.method {
         "acquireLedgerState" => {
             let point = point_param(call.params)?
             s.close(id, mut db)
-            s.hold(id, websocket, mut db, time, point, now_ms)?
+            s.hold(id, websocket, mut db, time, point)?
             if !websocket { return .Some(.Result { value: acquired(point) }) }
-            if s.finish(id, mut db, now_ms) is .Some(result) {
+            if s.finish(id, mut db) is .Some(result) {
                 return .Some(.Result { value: result? })
             }
             .Some(.Building)
@@ -106,7 +103,7 @@ pub fn Sessions.handle(mut s: Sessions, id: u64, websocket: bool, call: apitypes
 /// The result of the acquisition of connection `id` once its state is built, `.None` while it waits
 /// (and for a connection without a waiting acquisition). A failed one leaves the connection without
 /// a state.
-pub fn Sessions.finish(mut s: Sessions, id: u64, mut db: store.Store, now_ms: u64)
+pub fn Sessions.finish(mut s: Sessions, id: u64, mut db: store.Store)
     -> Option<Result<str, apitypes.Error>> needs { store.Native }
 {
     let .Some(i) = s.sessions.find_index({ c => c.id == id }) else { return .None }
@@ -119,7 +116,8 @@ pub fn Sessions.finish(mut s: Sessions, id: u64, mut db: store.Store, now_ms: u6
                 db.unpin(move pin)
                 return .None
             }
-            s.sessions[i].kept = .Held { state: Acquired { pin, time, era }, used_ms: now_ms }
+            db.keep(pin.snapshot())
+            s.sessions[i].kept = .Held { state: Acquired { pin, time, era } }
             return .Some(.Ok(acquired(point)))
         },
         // The point left the chain, or became too old, while its state was built.
@@ -142,13 +140,13 @@ priv fn acquire_failure(move data: str) -> apitypes.Error {
 /// The state that a query of connection `id` reads: the held one, else a temporary pin of the current
 /// tip. A held state that is gone fails 2003; `.NotReady` when the store has no free snapshot place.
 /// The pin of the origin has no records: a query there answers from the genesis configuration.
-pub fn Sessions.lease(mut s: Sessions, id: u64, mut db: store.Store, time: eras.Timeline, now_ms: u64)
+pub fn Sessions.lease(mut s: Sessions, id: u64, mut db: store.Store, time: eras.Timeline)
     -> Lease needs { store.Native } fails { apitypes.Error }
 {
     let .Some(i) = s.sessions.find_index({ c => c.id == id }) else { return temporary(mut db, time)? }
-    s.lapse(i, mut db, now_ms)
+    s.lapse(i, mut db)
     match move std.mem.replace(mut s.sessions[i].kept, .Lent) {
-        .Held { state, .. } => {
+        .Held { state } => {
             let Acquired { pin, time: history, era } = move state
             Lease { pin, time: .Some(history), era, owner: .Some((id, s.sessions[i].serial)) }
         },
@@ -186,7 +184,7 @@ pub fn Lease.time(l: Lease, live: eras.Timeline) -> view eras.Timeline from { l,
 
 /// Ends a lease: a held state stays for the next request, unless the connection released, replaced or
 /// closed it meanwhile; other pins end.
-pub fn Sessions.done(mut s: Sessions, mut db: store.Store, move lease: Lease, now_ms: u64) needs { store.Native } {
+pub fn Sessions.done(mut s: Sessions, mut db: store.Store, move lease: Lease) needs { store.Native } {
     let Lease { pin, time, era, owner } = move lease
     let slot: Option<u64> = if owner is .Some((id, serial)) {
         s.sessions.find_index({ c => c.id == id && c.serial == serial })
@@ -195,7 +193,7 @@ pub fn Sessions.done(mut s: Sessions, mut db: store.Store, move lease: Lease, no
     }
     match (slot, move time) {
         (.Some(i), .Some(time)) => {
-            s.sessions[i].kept = .Held { state: Acquired { pin, time, era }, used_ms: now_ms }
+            s.sessions[i].kept = .Held { state: Acquired { pin, time, era } }
         },
         _ => db.unpin(move pin),
     }
@@ -207,7 +205,7 @@ pub fn Sessions.close(mut s: Sessions, id: u64, mut db: store.Store) needs { sto
     let .Some(session) = (try s.sessions.swap_remove(i)).ok() else { return }
     let Session { kept, .. } = move session
     match move kept {
-        .Held { state, .. } => {
+        .Held { state } => {
             let Acquired { pin, .. } = move state
             db.unpin(move pin)
         },
@@ -216,19 +214,11 @@ pub fn Sessions.close(mut s: Sessions, id: u64, mut db: store.Store) needs { sto
     }
 }
 
-/// Ends each held state that was unused for `idle_ms` or that the store ended, and so frees its
-/// snapshot place. A leased state stays. Call it on a timer.
-pub fn Sessions.expire(mut s: Sessions, mut db: store.Store, now_ms: u64) needs { store.Native } {
-    for i in 0..s.sessions.len() { s.lapse(i, mut db, now_ms) }
-}
-
-priv fn Sessions.lapse(mut s: Sessions, i: u64, mut db: store.Store, now_ms: u64) needs { store.Native } {
-    let lapsed = match s.sessions[i].kept {
-        .Held { state, used_ms } => now_ms.saturating_sub(used_ms) >= s.idle_ms || !state.pin.active(db),
-        _ => false,
-    }
-    if !lapsed { return }
-    if std.mem.replace(mut s.sessions[i].kept, .Lent) is .Held { state, .. } {
+// A held state whose pin the store released is gone.
+priv fn Sessions.lapse(mut s: Sessions, i: u64, mut db: store.Store) needs { store.Native } {
+    let ended = if s.sessions[i].kept is .Held { state } { !state.pin.active(db) } else { false }
+    if !ended { return }
+    if std.mem.replace(mut s.sessions[i].kept, .Lent) is .Held { state } {
         let Acquired { pin, .. } = move state
         s.sessions[i].kept = .Gone { point: pin.tip().point }
         db.unpin(move pin)
@@ -238,7 +228,7 @@ priv fn Sessions.lapse(mut s: Sessions, i: u64, mut db: store.Store, now_ms: u64
 // Asks for the pin of `point` for connection `id`, which holds nothing. The reference refuses a
 // point before the immutable tip or off the chain.
 priv fn Sessions.hold(mut s: Sessions, id: u64, websocket: bool, mut db: store.Store, time: eras.Timeline,
-    point: wire.Point, now_ms: u64) needs { store.Native } fails { apitypes.Error }
+    point: wire.Point) needs { store.Native } fails { apitypes.Error }
 {
     let found = db.height_of(point) catch { e => fail store_error(e) }
     let height = if found is .Some(h) && h >= db.pin_floor() {

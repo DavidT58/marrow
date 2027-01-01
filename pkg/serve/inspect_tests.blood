@@ -23,14 +23,21 @@ priv fn Rig.open() -> Rig
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc, store.Native, headers.Native }
     fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error,
         headers.NativeFault, operator.Refused, store.Error, chainstore.Error, Error } {
-    let manifest = profiles.load(std.sys.Fs.read_text("$DEVNET/manifest.json")?)?
-    let launch = genesis.load(manifest, "$DEVNET/config.json", .Some("reject-devnet"))?
+    Rig.on(DEVNET, "$DEVNET/manifest.json", "reject-devnet")?
+}
+
+priv fn Rig.on(devnet: str, manifest_path: str, name: str) -> Rig
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc, store.Native, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error,
+        headers.NativeFault, operator.Refused, store.Error, chainstore.Error, Error } {
+    let manifest = profiles.load(std.sys.Fs.read_text(manifest_path)?)?
+    let launch = genesis.load(manifest, "$devnet/config.json", .Some(name.clone()))?
     let state = ledger.start(launch, manifest.profiles[launch.profile], [7; 16])?
     let dir = std.test.TempDir.new_in("/tmp", "in")?
     errdefer std.test.TempDir.close_quiet(move dir)
     let socket = dir.join("s")?
-    let command = operator.parse(.CardanoNode, ["run", "--config", "$DEVNET/config.json", "--topology",
-        "$DEVNET/topology.json", "--database-path", dir.join("db")?, "--socket-path", socket.clone()])?
+    let command = operator.parse(.CardanoNode, ["run", "--config", "$devnet/config.json", "--topology",
+        "$devnet/topology.json", "--database-path", dir.join("db")?, "--socket-path", socket.clone()])?
     let .Run(settings) = move command else { fail Error { reason: "not a run command" } }
     settings.relay = .None
     let p = launch.parameters
@@ -74,7 +81,8 @@ priv fn Rig.turn(mut r: Rig)
 
 priv fn Rig.inspect(mut r: Rig) -> bool
     needs { store.Native, headers.Native, plutus.Native, std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
-    r.s.inspections(mut r.h, r.db, r.history, r.state, r.launch, r.manifest.profiles[r.launch.profile], [9; 16])?
+    r.s.inspections(mut r.h, r.db, r.history, mut r.state, mut r.pool, r.launch,
+        r.manifest.profiles[r.launch.profile], [9; 16])?
 }
 
 priv fn Rig.connected(r: Rig, id: u64) -> bool {
@@ -84,6 +92,14 @@ priv fn Rig.connected(r: Rig, id: u64) -> bool {
 /// Whether the query of client `id` still waits for its answer.
 priv fn Rig.waiting(r: Rig, id: u64) -> bool {
     r.s.clients.find_index({ c => c.id == id && c.detail.is_some() }).is_some()
+}
+
+/// A reader that has written `body` whole and sent `sent` bytes of it.
+priv fn sending(client: u64, move body: Vec<u8>, sent: u64, progress_ns: u64) -> Reader {
+    let length = body.len()
+    let segments: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    segments.push_back(move body)
+    Reader { client, source: .Written, body: move segments, length, sent, progress_ns }
 }
 
 /// Connects to the node socket, acquires the tip and asks for DebugEpochState of Conway. Answers
@@ -205,12 +221,11 @@ test "a claimed inspection without room is dropped at BLOCKED_NS and not before,
         // `a` holds the only slot between two pieces of a reply, and reads nothing.
         assert r.h.send(a_id, localquery.PROTOCOL, false, Vec.filled(1_048_576, 0u8).view_of())? && !r.h.admits(a_id)
         let body: Vec<u8> = Vec.filled(262_144, 0u8)
-        r.s.reader = .Some(Reader { client: a_id, body: body.clone(), sent: 131_072,
-            progress_ns: std.perf.now_ns() - BLOCKED_NS + 30 * SECOND })
+        r.s.reader = .Some(sending(a_id, body.clone(), 131_072, std.perf.now_ns() - BLOCKED_NS + 30 * SECOND))
         assert !r.inspect()? && r.waiting(b_id)
         r.turn()?
         assert r.connected(a_id)
-        r.s.reader = .Some(Reader { client: a_id, body: move body, sent: 131_072, progress_ns: std.perf.now_ns() - BLOCKED_NS })
+        r.s.reader = .Some(sending(a_id, move body, 131_072, std.perf.now_ns() - BLOCKED_NS))
         assert r.inspect()?
         r.turn()?
         assert !r.connected(a_id) && r.s.reader.is_none() && r.waiting(b_id)
@@ -230,7 +245,7 @@ test "a reader that makes room gets its whole reply, with the limit counted from
         defer std.sys.Net.close_quiet(move b)
         // More than the queue and the socket hold together, and a last step long ago.
         let body: Vec<u8> = Vec.filled(1_048_576, 0x5au8)
-        r.s.reader = .Some(Reader { client: b_id, body: body.clone(), progress_ns: 0 })
+        r.s.reader = .Some(sending(b_id, body.clone(), 0, 0))
         // Two pieces fill the queue. The reader then has no room, but its last piece is recent.
         assert r.inspect()? && r.inspect()? && !r.inspect()?
         let got = std.bytes.Bytes.new()
@@ -559,5 +574,80 @@ test "a volatile tip acquisition that commits pass or roll back gets the new tip
         let _ = r.db.commit(offered, .At { slot: k + 7, hash: numbered(k + 7).hash }, [replaced])?
         r.acquired(b_id, time)?
         r.expect_point(b, .At { slot: k + 8, hash: fork })?
+    }
+}
+
+// fixtures/epochpulse: a Babbage devnet whose forger made these blocks. `count` of them from its
+// start, adopted into the rig's store.
+priv fn Rig.adopt(mut r: Rig, from: u64, count: u64)
+    needs { std.sys.Fs, store.Native, store.Ranges, headers.Native, plutus.Native, std.tasks.Tasks }
+    fails { std.sys.IoError, cbor.Error, chainstore.Error } {
+    let data = std.sys.Fs.read("fixtures/epochpulse/chain.blocks")?
+    let d = cbor.Decoder.standard(data)?
+    let chain: Vec<Vec<u8>> = []
+    while d.at() < data.len() && chain.len() < from + count {
+        let start = d.at()
+        d.skip(data)?
+        chain.push(data[start..d.at()].to_vec())
+    }
+    let tip = r.history.head()
+    let outcome = r.history.adopt(mut r.db, mut r.state, tip, tip.point, chain[from..from + count])?
+    assert outcome is .Adopted { .. }
+}
+
+// The basis that an answer of `request` at the point of `pin` starts from.
+priv fn Rig.basis(mut r: Rig, pin: store.Pin, request: Detail) -> Basis
+    needs { store.Native, headers.Native } fails { QueryError } {
+    choose_basis(r.db, pin, request, r.history, mut r.state, mut r.pool, mut r.s.responder, r.launch,
+        r.manifest.profiles[r.launch.profile], [9; 16])?
+}
+
+// Writes the answer of `held` for `request` turn by turn.
+priv fn Rig.answer(mut r: Rig, mut reader: Reader, held: QueryPin, request: Detail)
+    needs { store.Native, headers.Native, plutus.Native } fails { QueryError } {
+    while !build_detail(mut reader, r.db, held, request, r.history, mut r.state, mut r.pool, mut r.s.responder,
+        r.launch, r.manifest.profiles[r.launch.profile], [9; 16], r.s.genesis)? {}
+}
+
+priv fn written(reader: Reader) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..reader.body.len() {
+        if reader.body.get(i) is .Some(segment) { out.push_bytes(segment.view_of()) }
+    }
+    out
+}
+
+@timeout(ms: 60000)
+test "a whole-state answer ends the pending overlay at the tip and copies no outputs below it" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.os.Libc, std.sys.Env.Test,
+        store.Native, store.Ranges, headers.Native, plutus.Native, std.tasks.PoolTasks } {
+        let r = Rig.on("fixtures/epochpulse", "fixtures/epochpulse/10.5.3/manifest.json", "pulse-devnet")?
+        defer r.close()
+        r.adopt(0, 16)?
+        let request = Detail { version: localquery.Version.new(20)?, tag: 8, wrappers: 0 }
+        let want = classicepoch.encode(r.state, request.version, request.tag)?
+        let slot = (r.state.time.tip() ?? 0) + 1
+        let _ = r.state.begin_pending(slot)?
+        assert r.state.has_pending()
+        let pin = r.db.pin(r.db.height())?
+        // The live ledger, without its pending transactions: no private copy.
+        assert r.basis(pin, request)? is .Live { .. }
+        assert r.state.is_committed()
+        let _ = r.state.begin_pending(slot)?
+        let held: QueryPin = .Stored(pin)
+        defer unpin(mut r.db, move held)
+        let reader = Reader { client: 1 }
+        r.answer(mut reader, held, request)?
+        assert r.state.is_committed()
+        assert std.bytes.eq(written(reader).view_of(), want.view_of())
+        // The acquired point is below the tip after more blocks: a private copy without the outputs
+        // answers it.
+        r.adopt(16, 6)?
+        let .Stored(below) = held else { assert false; return }
+        assert r.basis(below, request)? is .Branch { branch, .. } && !branch.has_outputs()
+        let older = Reader { client: 2 }
+        r.answer(mut older, held, request)?
+        assert std.bytes.eq(written(older).view_of(), want.view_of())
+        assert r.state.height == 22
     }
 }

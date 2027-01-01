@@ -1,0 +1,360 @@
+// The pieces of an answer that both epoch state writers build in parts, each step bounded by a
+// [[Budget]].
+namespace epochcodec
+
+/// What one step of a resumable answer may still do, in units of about one entry.
+pub struct Budget { priv left: u64 }
+
+pub fn Budget.new(units: u64) -> Budget { Budget { left: units } }
+
+/// Takes one unit; false when none is left.
+pub fn Budget.spend(mut b: Budget) -> bool {
+    if b.left == 0 { return false }
+    b.left -= 1
+    true
+}
+
+/// Takes the units of a larger piece of work, as far as there are any.
+pub fn Budget.charge(mut b: Budget, units: u64) { b.left = b.left.saturating_sub(units) }
+
+pub fn Budget.is_spent(b: Budget) -> bool { b.left == 0 }
+
+// Entries taken or sorted in one call of a collection.
+priv const BATCH: u64 = 256
+// Credentials sort by kind and then hash, so a hash byte picks a bucket in order.
+priv const BUCKETS: u64 = 512
+
+/// Entries gathered in parts and put in order in parts: a coarse key picks one of the buckets, each
+/// small enough to sort in one step. The buckets are in the order of the entries.
+pub struct Ordered<T: std.Storable> {
+    priv buckets: Vec<Vec<T>>
+    priv next: u64 = 0
+    pub items: Vec<T> = []
+}
+
+pub fn Ordered.new<T: std.Storable>(buckets: u64 = 512) -> Ordered<T> {
+    let out: Vec<Vec<T>> = Vec.with_capacity(buckets)
+    for _ in 0..buckets { out.push([]) }
+    Ordered { buckets: out }
+}
+
+pub fn Ordered.put<T: std.Storable>(mut o: Ordered<T>, bucket: u64, move item: T) { o.buckets[bucket].push(move item) }
+
+/// Sorts buckets while the budget lasts and moves them to `items`. True once all entries are there.
+pub fn Ordered.settle<T: std.Storable>(mut o: Ordered<T>, compare: (T, T) -> std.Ordering, mut budget: Budget) -> bool {
+    if o.next == 0 {
+        // One allocation for all of them: no turn copies a list that grows.
+        let total: u64 = 0
+        for i in 0..o.buckets.len() { total += o.buckets[i].len() }
+        o.items.reserve(total)
+    }
+    while o.next < o.buckets.len() {
+        if budget.is_spent() { return false }
+        let bucket = std.mem.replace(mut o.buckets[o.next], [])
+        o.next += 1
+        budget.charge(4 * bucket.len())
+        bucket.sort_by { a, b => compare(a, b) }
+        for item in move bucket { o.items.push(move item) }
+    }
+    true
+}
+
+/// The bucket of a credential among [[Ordered]]'s 512.
+pub fn credential_bucket(c: address.Credential) -> u64 {
+    match c {
+        .Script { hash } => hash[0].to_u64(),
+        .Key { hash } => 256 + hash[0].to_u64(),
+    }
+}
+
+pub struct Registered {
+    pub credential: address.Credential
+    pub account: staking.Account
+}
+
+/// The accounts and the unspent stake of a ledger, which every block can change: they are taken in
+/// parts while the ledger stays, then put in ascending order of credential.
+pub struct Collection {
+    pub accounts: Ordered<Registered> = Ordered.new(512)
+    pub stake: Ordered<staking.CredentialAmount> = Ordered.new(512)
+    // The accounts of the genesis whose pointer, which node 11 gives them, a later certificate holds.
+    pub shadowed: Vec<address.Credential> = []
+    priv accounts_at: u64 = 0
+    priv stake_at: u64 = 0
+}
+
+pub fn Collection.new() -> Collection { Collection {} }
+
+/// With `pointed`, an account without a certificate pointer gets that of `genesis`, as node 11
+/// registers the stake keys of its genesis file.
+pub fn Collection.take(mut c: Collection, s: ledger.State, pointed: bool, genesis: [[u8; 28]],
+    mut budget: Budget) -> bool fails { Error } {
+    while c.accounts_at < s.stake.account_count() {
+        if budget.is_spent() { return false }
+        let batch: Vec<(address.Credential, staking.Account)> = []
+        s.stake.accounts_at(c.accounts_at, c.accounts_at + BATCH, mut batch)
+        c.accounts_at += batch.len()
+        budget.charge(batch.len())
+        for entry in move batch {
+            let (credential, account) = move entry
+            if pointed && account.pointer.is_none() {
+                let registered = genesis_pointer(credential, genesis)?
+                // A later certificate at the same position owns it in the map of node 11.
+                if s.stake.pointer_holder(registered).is_some() { c.shadowed.push(credential) }
+                account.pointer = .Some(registered)
+            }
+            c.accounts.put(credential_bucket(credential), Registered { credential, account: move account })
+        }
+    }
+    while c.stake_at < s.stake.stake_count() {
+        if budget.is_spent() { return false }
+        let batch: Vec<staking.CredentialAmount> = []
+        s.stake.stake_at(c.stake_at, c.stake_at + BATCH, mut batch)
+        c.stake_at += batch.len()
+        budget.charge(batch.len())
+        for entry in move batch { c.stake.put(credential_bucket(entry.credential), entry) }
+    }
+    true
+}
+
+pub fn Collection.settle(mut c: Collection, mut budget: Budget) -> bool {
+    c.accounts.settle({ a, b => std.Ord.cmp(a.credential, b.credential) }, mut budget)
+        && c.stake.settle({ a, b => std.Ord.cmp(a.credential, b.credential) }, mut budget)
+}
+
+/// A map from each credential to its amount, as [[amounts]] writes it.
+pub struct AmountMap { priv next: u64 = 0 }
+
+pub fn AmountMap.new() -> AmountMap { AmountMap {} }
+
+pub fn AmountMap.step(mut m: AmountMap, list: [staking.CredentialAmount], mut out: cbor.Encoder, mut budget: Budget) -> bool {
+    while m.next < list.len() {
+        if !budget.spend() { return false }
+        put_credential(list[m.next].credential, mut out)
+        out.u64(list[m.next].amount)
+        m.next += 1
+    }
+    close(list.len(), mut out)
+    true
+}
+
+/// `update.registered` as a set in ascending order.
+pub struct CredentialSet {
+    priv order: Ordered<address.Credential> = Ordered.new(512)
+    priv next: u64 = 0
+    priv opened: bool = false
+}
+
+pub fn CredentialSet.new() -> CredentialSet { CredentialSet {} }
+
+pub fn CredentialSet.step(mut c: CredentialSet, list: [address.Credential], tagged: bool, mut out: cbor.Encoder,
+    mut budget: Budget) -> bool {
+    while c.next < list.len() {
+        if !budget.spend() { return false }
+        c.order.put(credential_bucket(list[c.next]), list[c.next])
+        c.next += 1
+    }
+    if !c.order.settle({ a, b => std.Ord.cmp(a, b) }, mut budget) { return false }
+    if !c.opened {
+        open_set(list.len(), tagged, mut out)
+        c.opened = true
+        c.next = list.len()
+    }
+    while c.next < 2 * list.len() {
+        if !budget.spend() { return false }
+        put_credential(c.order.items[c.next - list.len()], mut out)
+        c.next += 1
+    }
+    close(list.len(), mut out)
+    true
+}
+
+/// The rewards of each credential: leader rewards first, then by pool, the order of the list.
+pub struct RewardSets {
+    priv counted: u64 = 0
+    priv credentials: u64 = 0
+    priv opened: bool = false
+    priv first: u64 = 0
+}
+
+pub fn RewardSets.new() -> RewardSets { RewardSets {} }
+
+pub fn RewardSets.step(mut r: RewardSets, list: [rewards.Reward], tagged: bool, mut out: cbor.Encoder,
+    mut budget: Budget) -> bool {
+    while r.counted < list.len() {
+        if !budget.spend() { return false }
+        if r.counted == 0 || list[r.counted].credential != list[r.counted - 1].credential { r.credentials += 1 }
+        r.counted += 1
+    }
+    if !r.opened {
+        open_map(r.credentials, mut out)
+        r.opened = true
+    }
+    while r.first < list.len() {
+        if !budget.spend() { return false }
+        let last = r.first + 1
+        while last < list.len() && list[last].credential == list[r.first].credential { last += 1 }
+        put_credential(list[r.first].credential, mut out)
+        open_set(last - r.first, tagged, mut out)
+        for i in r.first..last { reward_item(list[i], mut out) }
+        close(last - r.first, mut out)
+        r.first = last
+    }
+    close(r.credentials, mut out)
+    true
+}
+
+/// The [[Stakes]] of a snapshot, summed in parts.
+pub struct StakePass {
+    pub totals: Stakes
+    priv next: u64 = 0
+}
+
+pub fn StakePass.new(snapshot: staking.Snapshot) -> StakePass {
+    StakePass { totals: Stakes { pools: Vec.filled(snapshot.pools.len(), 0u64), total: 0 } }
+}
+
+/// The pass of no snapshot, before [[StakePass.new]] of one takes its place.
+pub fn StakePass.empty() -> StakePass { StakePass { totals: Stakes { pools: [], total: 0 } } }
+
+pub fn StakePass.step(mut p: StakePass, snapshot: staking.Snapshot, mut budget: Budget) -> bool {
+    while p.next < snapshot.stakers.len() {
+        if !budget.spend() { return false }
+        let staker = snapshot.stakers[p.next]
+        p.totals.total += staker.stake
+        let at = std.slice.partition_point(snapshot.pools.view_of()) { q => std.bytes.cmp(q.id, staker.pool) is .Less }
+        if at < snapshot.pools.len() && snapshot.pools[at].id == staker.pool { p.totals.pools[at] += staker.stake }
+        p.next += 1
+    }
+    p.totals.total = std.num.max(p.totals.total, 1)
+    true
+}
+
+/// `NonMyopic`: the likelihoods of the pools and the pot.
+pub struct NonMyopicPart {
+    priv next: u64 = 0
+    priv opened: bool = false
+}
+
+pub fn NonMyopicPart.new() -> NonMyopicPart { NonMyopicPart {} }
+
+pub fn NonMyopicPart.step(mut p: NonMyopicPart, held: rewards.NonMyopic, mut out: cbor.Encoder, mut budget: Budget) -> bool {
+    if !p.opened {
+        out.array(2)
+        open_map(held.pools.len(), mut out)
+        p.opened = true
+    }
+    while p.next < held.pools.len() {
+        if budget.is_spent() { return false }
+        budget.charge(held.pools[p.next].likelihood.bits.len())
+        likelihood(held.pools[p.next], mut out)
+        p.next += 1
+    }
+    close(held.pools.len(), mut out)
+    out.u64(held.pot)
+    true
+}
+
+/// The map of [[likelihoods]] in parts.
+pub struct Likelihoods {
+    priv next: u64 = 0
+    priv opened: bool = false
+}
+
+pub fn Likelihoods.step(mut p: Likelihoods, pools: [rewards.Performance], mut out: cbor.Encoder, mut budget: Budget) -> bool {
+    if !p.opened {
+        open_map(pools.len(), mut out)
+        p.opened = true
+    }
+    while p.next < pools.len() {
+        if budget.is_spent() { return false }
+        budget.charge(pools[p.next].likelihood.bits.len())
+        likelihood(pools[p.next], mut out)
+        p.next += 1
+    }
+    close(pools.len(), mut out)
+    true
+}
+
+/// `RewardSnapShot` of a pulsing update: the fees, the protocol version, the history it started
+/// from, deltaR1, R, deltaT1, the likelihoods and the leader rewards.
+pub struct RewardSnapshot {
+    priv phase: u8 = 0
+    priv base: NonMyopicPart = NonMyopicPart {}
+    priv performance: Likelihoods = Likelihoods {}
+    priv leaders: Vec<rewards.Reward> = []
+    priv next: u64 = 0
+    priv sets: RewardSets = RewardSets {}
+}
+
+pub fn RewardSnapshot.new() -> RewardSnapshot { RewardSnapshot {} }
+
+pub fn RewardSnapshot.step(mut r: RewardSnapshot, s: ledger.State, update: rewards.Update, tagged: bool,
+    mut out: cbor.Encoder, mut budget: Budget) -> bool {
+    if r.phase == 0 {
+        out.array(8)
+        out.i64(update.fees)
+        protocol_version(s.account.reward_version(), mut out)
+        r.phase = 1
+    }
+    if r.phase == 1 {
+        if !r.base.step(s.account.reward_base_nonmyopic(), mut out, mut budget) { return false }
+        out.i64(update.pot.to_i64() + update.treasury.to_i64() - update.fees)
+        out.u64(update.pot)
+        out.u64(update.treasury)
+        r.phase = 2
+    }
+    if r.phase == 2 {
+        if !r.performance.step(update.performance.view_of(), mut out, mut budget) { return false }
+        r.phase = 3
+    }
+    if r.phase == 3 {
+        while r.next < update.rewards.len() {
+            if !budget.spend() { return false }
+            if update.rewards[r.next].kind == .Leader { r.leaders.push(update.rewards[r.next].clone()) }
+            r.next += 1
+        }
+        r.phase = 4
+    }
+    r.sets.step(r.leaders.view_of(), tagged, mut out, mut budget)
+}
+
+/// The pools with delegators, their share of the active stake and their VRF key hash, of one
+/// snapshot, in parts.
+pub struct Distribution {
+    priv pass: StakePass = StakePass.empty()
+    priv count: u64 = 0
+    priv next: u64 = 0
+    priv phase: u8 = 0
+}
+
+pub fn Distribution.new() -> Distribution { Distribution {} }
+
+pub fn Distribution.step(mut d: Distribution, held: staking.Snapshot, tagged: bool, mut out: cbor.Encoder,
+    mut budget: Budget) -> bool {
+    if d.phase == 0 {
+        d.pass = StakePass.new(held)
+        d.phase = 1
+    }
+    if d.phase == 1 {
+        if !d.pass.step(held, mut budget) { return false }
+        for i in 0..held.pools.len() { if held.pools[i].delegators > 0 { d.count += 1 } }
+        out.array(2)
+        open_map(d.count, mut out)
+        d.phase = 2
+    }
+    while d.next < held.pools.len() {
+        if !budget.spend() { return false }
+        let i = d.next
+        d.next += 1
+        if held.pools[i].delegators == 0 { continue }
+        out.bytes(held.pools[i].id)
+        out.array(3)
+        rational(d.pass.totals.pools[i], d.pass.totals.total, tagged, mut out)
+        out.u64(d.pass.totals.pools[i])
+        out.bytes(held.pools[i].params.vrf)
+    }
+    close(d.count, mut out)
+    out.u64(d.pass.totals.total)
+    true
+}

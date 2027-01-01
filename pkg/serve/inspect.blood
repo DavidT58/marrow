@@ -1,5 +1,9 @@
 namespace serve
 
+// Whole-state answers, one client at a time. The answer of the committed tip is written from the
+// live ledger, which stays until the parts that blocks change are taken. An older point of the
+// current chain is written from a private copy without the outputs where the answer holds none.
+
 /// Only whole-state queries need a private branch when the user acquired an
 /// earlier point. Ordinary queries continue to use their own indexed pins.
 @derive(Copy)
@@ -16,79 +20,252 @@ priv struct GovSection {
     pages: Paged
 }
 
+// The work of one turn on an answer, longer while blocks and transactions wait for it.
+priv const SLICE_NS: u64 = 5_000_000
+priv const HELD_SLICE_NS: u64 = 20_000_000
+priv const UNITS: u64 = 4096
+// The body is kept in segments: no turn copies a long one, and they go as they are sent.
+priv const SEGMENT: u64 = 1_048_576
+
+// What the answer is written from.
+priv enum Basis {
+    // Not chosen yet.
+    None
+    // The live ledger at the acquired point. `revision` is that of its first parts: a change of the
+    // ledger before they are taken starts the answer again.
+    Live { point: wire.Tip, epoch: u64, revision: u64 }
+    // A private copy at an older point, ready once `ready`.
+    Branch { branch: chainstore.Inspection, ready: bool }
+    // The body is complete.
+    Written
+}
+
+priv enum Writer { Node11(epochcodec.Writer), Node10(classicepoch.Writer) }
+
 /// Only one client can hold a historical reconstruction or a whole reply.
 /// Backpressure on that client never blocks the mux or the ledger writer.
 priv struct Reader {
     client: u64
-    branch: Option<chainstore.Inspection> = .None
-    body: Vec<u8> = []
+    source: Basis = .None
+    writer: Option<Writer> = .None
+    body: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    // The bytes of the body before its first segment.
+    dropped: u64 = 0
+    length: u64 = 0
     gov: Option<GovSection> = .None
     sent: u64 = 0
     /// The end of the latest slice of work or piece of output.
     progress_ns: u64 = 0
 }
 
-priv fn Reader.encode_detail(mut r: Reader, db: store.Store, held: QueryPin, state: ledger.State,
-    request: Detail, accounts: [[u8; 28]]) needs { store.Native } fails { QueryError } {
-    // Genesis has no stored records. Every other answer reads the votes at
-    // the same acquisition as the ledger used to write the surrounding fields.
-    let field = epochcodec.GovField { indexed: held is .Stored(_) }
-    r.body = if request.version.number() == 23 {
-        epochcodec.encode_parts(state, request.version, request.tag, mut field, accounts) catch { _ => fail QueryError.Close }
+priv fn Writer.new(s: ledger.State, request: Detail, indexed: bool, genesis: [[u8; 28]])
+    -> Writer fails { QueryError } {
+    if request.version.number() == 23 {
+        .Node11(epochcodec.Writer.new(s, request.version, request.tag, indexed, genesis) catch { _ => fail QueryError.Close })
     } else {
-        classicepoch.encode_parts(state, request.version, request.tag, mut field) catch { _ => fail QueryError.Close }
+        .Node10(classicepoch.Writer.new(s, request.version, request.tag, indexed) catch { _ => fail QueryError.Close })
     }
-    if field.offset is .Some(at) {
+}
+
+priv fn Writer.step(move w: Writer, s: ledger.State) -> (Writer, bool) fails { QueryError } {
+    match move w {
+        .Node11(inner) => {
+            let done = inner.step(s, UNITS) catch { _ => fail QueryError.Close }
+            (.Node11(inner), done)
+        },
+        .Node10(inner) => {
+            let done = inner.step(s, UNITS) catch { _ => fail QueryError.Close }
+            (.Node10(inner), done)
+        },
+    }
+}
+
+priv fn Writer.reads_ledger(w: Writer) -> bool {
+    match w {
+        .Node11(inner) => inner.reads_ledger(),
+        .Node10(inner) => inner.reads_ledger(),
+    }
+}
+
+priv fn Writer.held(w: Writer) -> u64 {
+    match w {
+        .Node11(inner) => inner.held(),
+        .Node10(inner) => inner.held(),
+    }
+}
+
+priv fn Writer.take(move w: Writer) -> (Writer, Vec<u8>) {
+    match move w {
+        .Node11(inner) => {
+            let part = inner.take()
+            (.Node11(inner), part)
+        },
+        .Node10(inner) => {
+            let part = inner.take()
+            (.Node10(inner), part)
+        },
+    }
+}
+
+priv fn Writer.gov_offset(w: Writer) -> Option<u64> {
+    match w {
+        .Node11(inner) => inner.field.offset,
+        .Node10(inner) => inner.field.offset,
+    }
+}
+
+// Ends the pending transactions, which a whole-state answer of the committed tip must not see: the
+// pool judges them again.
+priv fn unpend(mut live: ledger.State, mut pool: mempool.Pool, mut responder: respond.Responder)
+    fails { QueryError } {
+    if live.is_committed() { return }
+    live.clear_pending() catch { e => fail QueryError.Stop { detail: "pending ledger: $e" } }
+    let _ = pool.restart()
+    responder.pool_changed()
+}
+
+// Whether the answer at `point` holds unspent outputs: the stashed vouchers of Shelley and the
+// UTxO set of node 10.1.4.
+priv fn reads_outputs(live: ledger.State, point: wire.Point, version: localquery.Version) -> bool {
+    let early = match point {
+        .At { slot, .. } => match try live.time.era_of(slot) { .Ok(era) => era.index <= 1, .Err(_) => true },
+        .Origin => true,
+    }
+    early || version.number() != 23 && live.local_version() == 18
+}
+
+// Starts the answer again: nothing of it was sent.
+priv fn Reader.restart(mut r: Reader) {
+    r.source = .None
+    r.writer = .None
+    r.body.clear()
+    r.dropped = 0
+    r.length = 0
+    r.gov = .None
+}
+
+// Writes for one slice from `s`, with the writer made at the first call. While blocks wait for the
+// first parts of `s`, the live ledger, the slice is longer. True once the answer is complete.
+priv fn Reader.write(mut r: Reader, s: ledger.State, request: Detail, indexed: bool, genesis: [[u8; 28]],
+    live: bool) -> bool fails { QueryError } {
+    let writer = if r.writer.take() is .Some(kept) { move kept } else { Writer.new(s, request, indexed, genesis)? }
+    let deadline = std.perf.now_ns() + if live && writer.reads_ledger() { HELD_SLICE_NS } else { SLICE_NS }
+    let done = false
+    while !done && std.perf.now_ns() < deadline {
+        let (stepped, complete) = writer.step(s)?
+        writer = stepped
+        done = complete
+        if done || writer.held() >= SEGMENT {
+            let (taken, segment) = writer.take()
+            writer = taken
+            r.length += segment.len()
+            r.body.push_back(move segment)
+        }
+    }
+    r.writer = .Some(move writer)
+    done
+}
+
+// The pages of the governance state that an indexed answer left out.
+priv fn Reader.govern(mut r: Reader, db: store.Store, held: QueryPin, request: Detail) needs { store.Native }
+    fails { QueryError } {
+    let .Some(writer) = r.writer else { fail QueryError.Close }
+    if writer.gov_offset() is .Some(at) {
         let .Stored(pin) = held else { fail .Stop { detail: "missing governance pin" } }
         let query = acquire.LedgerRequest { era: .Conway, query: .Other, raw: b"\x81\x18\x18" }
         let scan = ledgerindex.map_scan(db, pin, query, request.version) catch { e => fail index_error(e) }
         let .Some(cursor) = move scan else { fail .Stop { detail: "missing governance scan" } }
         // Count the surrounding bytes too when GetCBOR needs a length.
-        r.gov = .Some(GovSection { at, pages: Paged { scan: cursor, wrappers: request.wrappers, measured: r.body.len() } })
+        r.gov = .Some(GovSection { at, pages: Paged { scan: cursor, wrappers: request.wrappers, measured: r.length } })
     }
 }
 
+// The ledger that the answer at the point of `pin` is written from: the live one at the committed
+// tip, once its pending transactions ended, or a private copy.
+priv fn choose_basis(db: store.Store, pin: store.Pin, request: Detail, history: chainstore.History,
+    mut live: ledger.State, mut pool: mempool.Pool, mut responder: respond.Responder, launch: genesis.Launch,
+    profile: profiles.Profile, seed: [u8; 16]) -> Basis needs { store.Native, headers.Native } fails { QueryError } {
+    let tip = pin.tip()
+    let _ = db.height_of(tip.point, .Some(pin.snapshot())) catch { e => fail stop(e) }
+    unpend(mut live, mut pool, mut responder)?
+    if live.point() == tip { return .Live { point: tip, epoch: live.account.epoch(), revision: live.revision() } }
+    let outputs = reads_outputs(live, tip.point, request.version)
+    let branch = history.inspect(db, live, pin, launch, profile, seed, outputs) catch {
+        chainstore.Error.Store { error } => fail stop(error),
+        e => fail QueryError.Stop { detail: e.describe() },
+    }
+    .Branch { branch, ready: false }
+}
+
+// A part of the body. True once it is complete.
 priv fn build_detail(mut r: Reader, db: store.Store, held: QueryPin, request: Detail, history: chainstore.History,
-    live: ledger.State, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16], origin: Origin) -> bool
+    mut live: ledger.State, mut pool: mempool.Pool, mut responder: respond.Responder, launch: genesis.Launch,
+    profile: profiles.Profile, seed: [u8; 16], origin: Origin) -> bool
     needs { store.Native, headers.Native, plutus.Native } fails { QueryError } {
     let accounts = origin.genesis_accounts.view_of()
     let .Stored(pin) = held else {
         let .Shelley(initial) = origin.ledger else { fail QueryError.Close }
-        r.encode_detail(db, held, initial, request, accounts)?
+        // Genesis has no stored records: the answer holds the whole governance state.
+        while !r.write(initial, request, false, accounts, false)? {}
+        r.source = .Written
         return true
     }
-    // Most requests are at the committed tip. No copy, revalidation or
-    // assumption about the state of a pending transaction is necessary.
-    let tip = pin.tip()
-    let _ = db.height_of(tip.point, .Some(pin.snapshot())) catch { e => fail stop(e) }
-    if live.point() == tip && !live.has_pending() {
-        r.encode_detail(db, held, live, request, accounts)?
-        return true
+    if r.source is .None {
+        r.source = choose_basis(db, pin, request, history, mut live, mut pool, mut responder, launch, profile, seed)?
     }
-    try {
-        let branch = if r.branch.take() is .Some(kept) { move kept } else {
-            history.inspect(db, live, pin, launch, profile, seed)?
-        }
-        if !branch.advance(db)? {
-            r.branch = .Some(move branch)
-            return false
-        }
-        r.encode_detail(db, held, branch.state, request, accounts)?
-        true
-    } catch {
-        chainstore.Error.Store { error } => fail stop(error),
-        QueryError.Close => fail QueryError.Close,
-        QueryError.Limit { reason } => fail QueryError.Limit { reason },
-        QueryError.Stop { detail } => fail QueryError.Stop { detail },
-        e => fail QueryError.Stop { detail: e.describe() },
+    let done = match std.mem.replace(mut r.source, .None) {
+        .Live { point, epoch, revision } => {
+            if r.writer is .Some(writer) && !writer.reads_ledger() {
+                // A pending tick can cross the epoch boundary without a block.
+                if live.account.epoch() != epoch { unpend(mut live, mut pool, mut responder)? }
+                if live.account.epoch() != epoch || history.fork_height(point.point).is_none() {
+                    r.restart()
+                    return false
+                }
+            } else if live.revision() != revision {
+                r.restart()
+                return false
+            }
+            r.source = .Live { point, epoch, revision }
+            r.write(live, request, true, accounts, true)?
+        },
+        .Branch { branch, ready } => {
+            if !ready {
+                let advanced = branch.advance(db, history) catch {
+                    chainstore.Error.Store { error } => fail stop(error),
+                    e => fail QueryError.Stop { detail: e.describe() },
+                }
+                match advanced {
+                    .More => {
+                        r.source = .Branch { branch, ready: false }
+                        return false
+                    },
+                    .Lost => {
+                        r.restart()
+                        return false
+                    },
+                    .Ready => {},
+                }
+            }
+            let done = r.write(branch.state, request, true, accounts, false)?
+            if !done { r.source = .Branch { branch, ready: true } }
+            done
+        },
+        .None | .Written => fail QueryError.Close,
     }
+    if done {
+        r.govern(db, held, request)?
+        r.source = .Written
+        r.writer = .None
+    }
+    done
 }
 
 /// GetCBOR first measures the indexed part and sends the envelope.
 /// Then send the prefix, the pinned pages and the suffix, in that order.
 priv fn Reader.next(mut r: Reader, db: store.Store, held: QueryPin, mut out: cbor.Encoder) -> bool
     needs { store.Native } fails { QueryError } {
-    let limit = r.body.len()
+    let limit = r.length
     if r.gov.take() is .Some(section) {
         if section.pages.wrappers != 0 || r.sent == section.at {
             let .Stored(pin) = held else { fail .Stop { detail: "missing governance pin" } }
@@ -99,9 +276,29 @@ priv fn Reader.next(mut r: Reader, db: store.Store, held: QueryPin, mut out: cbo
         r.gov = .Some(move section)
     }
     let end = std.num.min(r.sent + 131_072, limit)
-    out.raw(r.body.view_of()[r.sent..end])
-    r.sent = end
-    end == r.body.len()
+    while r.sent < end {
+        let from = r.sent - r.dropped
+        let .Some(segment) = r.body.get(0) else { fail .Stop { detail: "missing answer segment" } }
+        let size = segment.len()
+        let count = std.num.min(end - r.sent, size - from)
+        out.raw(segment.view_of()[from..from + count])
+        r.sent += count
+        if from + count == size {
+            r.dropped += size
+            let _ = r.body.pop_front()
+        }
+    }
+    r.sent == r.length
+}
+
+/// Whether the parts of a whole-state answer that blocks and transactions change are being taken:
+/// they wait meanwhile, for the work of a few hundred milliseconds at mainnet size.
+pub fn Server.holds_ledger(s: Server) -> bool {
+    if s.reader is .Some(reader) && reader.source is .Live {
+        if reader.writer is .Some(writer) { writer.reads_ledger() } else { true }
+    } else {
+        false
+    }
 }
 
 /// At most one work slice or 128 KiB of output per turn. A disconnected
@@ -109,14 +306,15 @@ priv fn Reader.next(mut r: Reader, db: store.Store, held: QueryPin, mut out: cbo
 /// client whose socket takes nothing. One that still takes a little, but leaves
 /// no room for more output for [[BLOCKED_NS]], is dropped here.
 pub fn Server.inspections(mut s: Server, mut h: hub.Hub, db: store.Store, history: chainstore.History,
-    state: ledger.State, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> bool
+    mut state: ledger.State, mut pool: mempool.Pool, launch: genesis.Launch, profile: profiles.Profile,
+    seed: [u8; 16]) -> bool
     needs { store.Native, headers.Native, plutus.Native, std.sys.Net, std.sys.Poll } fails { Error, std.sys.IoError } {
     let i = if s.reader is .Some(reader) {
         let .Some(i) = s.clients.find_index({ c => c.id == reader.client }) else {
             s.reader = .None
             return true
         }
-        if !h.admits(reader.client) {
+        if reader.source is .Written && !h.admits(reader.client) {
             // The hub drops a socket that takes nothing. One that takes too little to leave room
             // gets the limit of the exclusive pages: the time counts from the last step.
             let client = reader.client
@@ -136,8 +334,9 @@ pub fn Server.inspections(mut s: Server, mut h: hub.Hub, db: store.Store, histor
     let .Some(pin) = s.clients[i].server.pin() else { fail Error { reason: "missing inspection pin" } }
     let reader = s.reader.take() ?? Reader { client: id }
     s.output.clear()
-    if reader.body.is_empty() {
-        let done = build_detail(mut reader, db, pin, request, history, state, launch, profile, seed, s.genesis) catch {
+    if !(reader.source is .Written) {
+        let done = build_detail(mut reader, db, pin, request, history, mut state, mut pool, mut s.responder, launch,
+            profile, seed, s.genesis) catch {
             QueryError.Close => { let _ = h.drop_conn(id); return true },
             QueryError.Limit { reason } => { s.note(reason); let _ = h.drop_conn(id); return true },
             QueryError.Stop { detail } => fail Error { reason: detail },
@@ -147,7 +346,7 @@ pub fn Server.inspections(mut s: Server, mut h: hub.Hub, db: store.Store, histor
             s.reader = .Some(move reader)
             return true
         }
-        if request.wrappers != 0 && reader.gov.is_none() { envelopes(request.wrappers, reader.body.len(), mut s.output) }
+        if request.wrappers != 0 && reader.gov.is_none() { envelopes(request.wrappers, reader.length, mut s.output) }
     }
     // Share the large-record slot with standalone governance reads.
     if reader.gov.is_some() {

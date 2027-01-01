@@ -53,6 +53,8 @@ pub linear struct Server {
     priv evaluations: Vec<Evaluating> = []
     priv submitting: Vec<Submitting> = []
     priv acquiring: Vec<Acquiring> = []
+    // A whole-state answer of the node socket reads the ledger: submissions wait.
+    priv ledger_held: bool = false
     priv views: ogview.Sessions
     priv readers: Readers
     priv totals: apitypes.Activity = apitypes.Activity {}
@@ -62,7 +64,6 @@ pub linear struct Server {
     priv last: Option<wire.Tip> = .None
     /// When the tip last changed; for the origin, when the listener first saw it.
     priv updated: u64 = 0
-    priv expire_ms: u64 = 0
     priv started: u64
     priv seed: [u8; 16]
 }
@@ -153,12 +154,14 @@ pub fn Server.close(move s: Server, mut db: store.Store, mut pool: mempool.Pool)
 }
 
 /// A disabled server opens no reactor or index. The caller runs this after
-/// publishing a branch, before pending transactions can tick the ledger.
+/// publishing a branch, before pending transactions can tick the ledger. While `ledger_held`, a
+/// submission waits.
 pub fn Server.turn(mut s: Server, mut db: store.Store, mut history: chainstore.History, mut live: ledger.State,
     time: eras.Timeline, mut pool: mempool.Pool, node: rejection.Release, launch: genesis.Launch,
-    profile: profiles.Profile, mono_ms: u64, unix_ms: u64) -> Progress
+    profile: profiles.Profile, mono_ms: u64, unix_ms: u64, ledger_held: bool = false) -> Progress
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, headers.Native, plutus.Native, store.Native, std.tasks.Tasks }
     fails { std.sys.IoError, admit.Error, headers.NativeFault } {
+    s.ledger_held = ledger_held
     let .Some(io) = s.io.take() else { return Progress {} }
     let begin = std.perf.now_ns()
     let now = Now { mono_ms, unix_ms, start_ms: s.started }
@@ -188,17 +191,13 @@ priv fn serve(mut s: Server, mut io: apisocket.Server, mut db: store.Store, mut 
     io.turn(now.mono_ms)?
     count_sessions(mut s.stats, mut io)
     while io.closed() is .Some(id) {
-        s.readers.disconnect(id, mut s.views, mut db, now.mono_ms)
+        s.readers.disconnect(id, mut s.views, mut db)
         s.bf.disconnect(id)
         s.views.close(id, mut db)
         cancel_evaluations(mut s.evaluations, id)
         cancel_submissions(mut s.submitting, id, mut pool)
         s.acquiring.retain({ a => a.id != id })
         s.clients.drop(id, mut pool)
-    }
-    if now.mono_ms >= s.expire_ms {
-        s.views.expire(mut db, now.mono_ms)
-        s.expire_ms = now.mono_ms + 1_000
     }
     let catching_up: Option<u64> = if s.bf.indexed() is .Some(at) && at != tip { .Some(std.perf.now_ns()) } else { .None }
     progress.busy = s.bf.advance(db, mut history, mut live, mut pool, launch, profile, s.seed) catch {
@@ -235,7 +234,7 @@ priv fn serve(mut s: Server, mut io: apisocket.Server, mut db: store.Store, mut 
     if s.readers.slots.len_linear() > 0 {
         let f = launch.parameters.active_slots_coeff
         let ratio = updates.Ratio { num: f.numerator, den: f.denominator }
-        if s.readers.more(mut s.views, mut db, live, mut io, ratio, now.mono_ms, mut progress.warning) { progress.busy = true }
+        if s.readers.more(mut s.views, mut db, live, history, mut io, ratio, mut progress.warning) { progress.busy = true }
     }
     let deadline = std.perf.now_ns() + SLICE_NS
     // Take the ready batch before collecting replies. ChainSync can then
@@ -281,7 +280,7 @@ priv fn serve(mut s: Server, mut io: apisocket.Server, mut db: store.Store, mut 
     if !s.submitting.is_empty() { progress.retry = true }
     let n: u64 = 0
     while n < s.acquiring.len() {
-        let .Some(result) = s.views.finish(s.acquiring[n].id, mut db, now.mono_ms) else { n += 1; continue }
+        let .Some(result) = s.views.finish(s.acquiring[n].id, mut db) else { n += 1; continue }
         let .Ok(done) = try s.acquiring.swap_remove(n) else { break }
         let .Some(i) = s.clients.list.find_index({ client => client.id == done.id }) else { continue }
         if done.job.payload is .Rpc { call } {
@@ -293,7 +292,7 @@ priv fn serve(mut s: Server, mut io: apisocket.Server, mut db: store.Store, mut 
         s.clients.complete(i, done.lane, done.job.cost, mut pool)
     }
     if !s.acquiring.is_empty() { progress.retry = true }
-    s.clients.ledger = history.reads_ledger() || s.bf.awaits_ledger(db)
+    s.clients.ledger = s.ledger_held || history.reads_ledger() || s.bf.awaits_ledger(db)
     for count in 0..PER_TURN {
         if count > 0 && std.perf.now_ns() >= deadline { progress.busy = true; break }
         if count + 1 == PER_TURN { progress.busy = true }

@@ -14,15 +14,15 @@ namespace store
 priv const QUEUE_BLOCKS: u64 = 16
 priv const QUEUE_BYTES: u64 = 16_777_216
 
-/// The running job of the worker.
+/// The running job of the worker, which frees the batch of a write job.
 priv enum Job {
     /// The reads of the old values of a commit of the flying blocks, which moves the immutable
     /// height to `immutable`.
-    Reads { fetched: Fetched, immutable: u64, parent_immutable: u64, sync: bool, head: Head, prepared_ns: u64 }
+    Reads { fetched: Fetched, immutable: u64, parent_immutable: u64, sync: bool, head: Option<Head>, prepared_ns: u64 }
     /// A commit of the flying blocks.
-    Commit { batch: BatchRef, change: Change, sync: bool, prepared_ns: u64 }
+    Commit { change: Change, sync: bool, prepared_ns: u64 }
     /// A record of a restart checkpoint.
-    Record { batch: BatchRef }
+    Record
 }
 
 /// Starts the worker of [[Store.commit_soon]].
@@ -44,16 +44,26 @@ pub fn Store.commit_in_foreground(mut s: Store) needs { Native } fails { Error }
 /// With `later`, which needs such an extension, the writes of the last block come after it: the
 /// chain shows the block at once, and [[Store.write_staged]] starts its commit. Until then the
 /// store takes extensions only, which commit after it.
+///
+/// A switch from offered blocks that the worker does not have yet drops them, with the rows staged
+/// for them: they never reach the disk. A switch to the block below them is then an extension.
 pub fn Store.commit_soon(mut s: Store, base: wire.Point, rollback_to: wire.Point, move blocks: Vec<Block>,
     later: bool = false) -> wire.Tip needs { Native } fails { Error } {
-    if s.worker.is_none() || rollback_to != base || blocks.is_empty() {
-        if later { fail .Foreign { reason: "only an extension in the background can wait for its writes" } }
+    if s.worker.is_none() || blocks.is_empty() {
+        if later { fail waits_for_extension() }
         return s.commit(base, rollback_to, blocks)?
     }
     if s.unusable { fail .Unusable }
+    if base != s.tip().point { fail .StaleTip }
+    if rollback_to != base {
+        s.withdraw(rollback_to, blocks.view_of())?
+        if s.tip().point != rollback_to {
+            if later { fail waits_for_extension() }
+            return s.commit(s.tip().point, rollback_to, blocks)?
+        }
+    }
     if later && s.waiting != 0 { fail .Foreign { reason: "a block waits for its writes" } }
     let tip = s.tip()
-    if base != tip.point { fail .StaleTip }
     let height = s.height()
     for i in 0..blocks.len() {
         check_link(tip, blocks[i], height + i + 1)?
@@ -63,6 +73,30 @@ pub fn Store.commit_soon(mut s: Store, base: wire.Point, rollback_to: wire.Point
     for block in move blocks { s.queued.push(move block) }
     s.advance()?
     tip
+}
+
+priv fn waits_for_extension() -> Error {
+    .Foreign { reason: "only an extension in the background can wait for its writes" }
+}
+
+// Drops the offered blocks above `point` that the worker does not have: nothing of them is on the
+// disk. `blocks`, which the switch puts after `point`, must link to it.
+priv fn Store.withdraw(mut s: Store, point: wire.Point, blocks: [Block]) needs { Native } fails { Error } {
+    let .Some(height) = s.height_of(point)? else { fail .UnknownPoint }
+    if height < s.immutable { fail .BeyondRollback }
+    let tip = s.tip_at_height(height)?
+    for i in 0..blocks.len() {
+        check_link(tip, blocks[i], height + i + 1)?
+        tip = block_tip(blocks[i])
+    }
+    let handed = s.handed_height()
+    let kept = std.num.max(height, handed) - handed
+    if s.waiting > handed + kept {
+        s.waiting = 0
+        // The rows staged for the block go with it.
+        let _ = Native.staging_begin(s.staging)
+    }
+    s.queued.truncate(kept)
 }
 
 /// Whether [[Store.commit_in_background]] started the worker.
@@ -133,6 +167,13 @@ pub fn Store.free_to_read(mut s: Store) -> bool {
 
 /// Whether a block waits for its writes ([[Store.commit_soon]] with `later`).
 pub fn Store.awaits_writes(s: Store) -> bool { s.waiting != 0 }
+
+/// The height of that block, 0 without one.
+pub fn Store.waiting_height(s: Store) -> u64 { s.waiting }
+
+/// The height of the durable blocks and of those that the worker has. A switch from a block above
+/// it drops that block without a write.
+pub fn Store.handed_height(s: Store) -> u64 { s.height + s.flying.len() }
 
 /// Whether the blocks before the waiting one are durable and the worker is idle:
 /// [[Store.stage_writes]] can start, and [[Store.write_staged]] can commit.
@@ -257,11 +298,9 @@ fn Store.land(mut s: Store, worker: WorkerRef) needs { Native } fails { Error } 
                 let _ = file_result(code, "read")?
                 check(error, "get")?
             }
-            s.write_flying(worker, fetched, parent_immutable, sync, move head,
-                prepared_ns + Native.worker_ns(worker))?
+            s.write_flying(worker, fetched, parent_immutable, sync, head, prepared_ns + Native.worker_ns(worker))?
         },
-        .Commit { batch, change, sync, prepared_ns } => {
-            Native.batch_destroy(batch)
+        .Commit { change, sync, prepared_ns } => {
             if code != 0 || error != 0 {
                 s.unusable = true
                 let _ = file_result(code, "write segment")?
@@ -271,31 +310,27 @@ fn Store.land(mut s: Store, worker: WorkerRef) needs { Native } fails { Error } 
             s.publish(change)
             s.flying = []
         },
-        .Record { batch } => {
-            Native.batch_destroy(batch)
-            if code != 0 || error != 0 {
-                s.unusable = true
-                check(error, "checkpoint")?
-            }
+        .Record => if code != 0 || error != 0 {
+            s.unusable = true
+            check(error, "checkpoint")?
         },
     }
 }
 
 /// Gives the worker the reads of the old values of one commit of the waiting blocks
-/// ([[Store.write_flying]] follows). A block that waits for its writes stays queued, with the
-/// blocks after it.
+/// ([[Store.write_flying]] follows). A staged block commits alone. A block that waits for its
+/// writes stays queued, with the blocks after it.
 fn Store.start(mut s: Store, worker: WorkerRef, parent_immutable: u64 = 0, sync: bool = true,
-    move head: Head = Head {}) needs { Native } fails { Error } {
+    head: Option<Head> = .None) needs { Native } fails { Error } {
     if s.unusable { fail .Unusable }
     let started = std.perf.now_ns()
+    let taken = if head is .Some(_) { 1u64 } else if s.waiting != 0 { s.before_waiting() } else { s.queued.len() }
     let rest: Vec<Block> = []
-    if s.waiting != 0 {
-        for _ in s.before_waiting()..s.queued.len() {
-            let .Some(block) = s.queued.try_pop() else { fail .Unusable }
-            rest.push(move block)
-        }
-        rest.reverse()
+    for _ in taken..s.queued.len() {
+        let .Some(block) = s.queued.try_pop() else { fail .Unusable }
+        rest.push(move block)
     }
+    rest.reverse()
     s.flying = std.mem.replace(mut s.queued, move rest)
     // Known at once: [[Store.pin_floor]] counts with it. It reads chain records that the commit
     // before it read, too.
@@ -306,7 +341,7 @@ fn Store.start(mut s: Store, worker: WorkerRef, parent_immutable: u64 = 0, sync:
         },
     }
     Native.worker_begin(worker)
-    let fetched = s.request_old(worker, immutable, head) catch {
+    let fetched = s.request_old(worker, immutable) catch {
         e => {
             s.unusable = true
             fail e
@@ -322,7 +357,7 @@ fn Store.start(mut s: Store, worker: WorkerRef, parent_immutable: u64 = 0, sync:
 // record that stays, the hash index records of the blocks, and the state keys that they write first.
 // Also the chain records from the new immutable height on: the next commit finds its immutable
 // height with them ([[new_immutable]]), from memory then.
-priv fn Store.request_old(s: Store, worker: WorkerRef, immutable: u64, head: Head) -> Fetched
+priv fn Store.request_old(s: Store, worker: WorkerRef, immutable: u64) -> Fetched
     needs { Native } fails { Error } {
     let fetched = Fetched { worker: .Some(worker) }
     if !s.derived && immutable < s.height {
@@ -336,10 +371,10 @@ priv fn Store.request_old(s: Store, worker: WorkerRef, immutable: u64, head: Hea
         Fetched.ask(mut fetched, ByteKey.new(prefixed_key(KIND_HASH, blocks[i].hash)))?
         // Only blocks that can still be undone need the values they replace.
         if s.height + i + 1 <= immutable { continue }
-        for write in (if i == 0 { head.done } else { 0 })..blocks[i].writes.len() {
+        for write in 0..blocks[i].writes.len() {
             if blocks[i].writes[write] is .Create { .. } | .Remove { .. } { continue }
             let key = ByteKey.new(prefixed_key(KIND_STATE, blocks[i].writes[write].key()))
-            if !head.staged.contains(key) { Fetched.ask(mut fetched, move key)? }
+            Fetched.ask(mut fetched, move key)?
         }
     }
     fetched
@@ -348,7 +383,7 @@ priv fn Store.request_old(s: Store, worker: WorkerRef, immutable: u64, head: Hea
 // The worker has read the old values: builds the batch of the flying blocks and gives the worker the
 // commit.
 priv fn Store.write_flying(mut s: Store, worker: WorkerRef, fetched: Fetched, parent_immutable: u64, sync: bool,
-    move head: Head, prepared_ns: u64) needs { Native } fails { Error } {
+    head: Option<Head>, prepared_ns: u64) needs { Native } fails { Error } {
     let started = std.perf.now_ns()
     Native.worker_begin(worker)
     let batch = Native.batch_create()
@@ -356,14 +391,15 @@ priv fn Store.write_flying(mut s: Store, worker: WorkerRef, fetched: Fetched, pa
     let files = s.files(.Some(worker))
     defer Files.close(mut files)
     let change = prepare(s, batch, mut files, s.tip.point, s.tip.point, s.flying.view_of(), parent_immutable,
-        move head, fetched) catch {
+        head, fetched) catch {
         e => {
             // The offered blocks cannot become durable.
             s.unusable = true
             fail e
         },
     }
+    if head is .Some(_) { Native.worker_staged(worker, s.staging) }
     let synced: u8 = if sync { 1 } else { 0 }
     Native.worker_give(worker, batch, s.dir, synced)
-    s.flight = .Some(.Commit { batch, change, sync, prepared_ns: prepared_ns + (std.perf.now_ns() - started) })
+    s.flight = .Some(.Commit { change, sync, prepared_ns: prepared_ns + (std.perf.now_ns() - started) })
 }

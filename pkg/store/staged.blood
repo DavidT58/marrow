@@ -1,9 +1,15 @@
 namespace store
 
-// A history takes a block of very many rows, such as that of an epoch boundary, in slices over
-// several turns of the node's loop: each slice reads the values that the next rows replace, for
-// the undo record. Then one commit writes the block. A ledger store does the same with the writes
-// of an offered block that waits for them.
+// A history takes a block of very many rows, such as that of an epoch boundary, in steps over
+// several turns of the node's loop, and a ledger store does the same with the writes of an offered
+// block that waits for them. The steps sort the writes by key, then put each row and the value that
+// it replaces into the staging buffers of the store (shim.c). The commit takes those buffers: on the
+// worker thread the rows join its batch and the undo record goes to its segment file, so that no
+// turn of the loop builds a batch or a record of millions of rows.
+
+// The writes whose keys one step sorts, and the writes that one step drops at the end.
+priv const SORT_PIECE: u64 = 4_096
+priv const DROP_PIECE: u64 = 65_536
 
 /// The writes of one block on the way into a store: see [[Store.stage_history]] and
 /// [[Store.stage_writes]].
@@ -12,71 +18,254 @@ pub struct Staging {
     priv base: wire.Tip
     priv block: Vec<Block>
     priv parent_immutable: u64
-    priv head: Head
+    // The number of this staging in the buffers of the store, from its first step on, 0 before. A
+    // later one takes the buffers over.
+    priv round: u64 = 0
+    // Whether an undo record keeps what the block replaces.
+    priv kept: bool = false
+    priv order: KeyOrder = KeyOrder {}
+    // The write before the one at hand, in key order: its row goes in once the next key differs.
+    priv last: Option<u64> = .None
+    // Whether the database lacks the key of `last`.
+    priv fresh: bool = false
+    // The key of a row, with its kind byte.
+    priv key: Vec<u8> = []
+    // The undo entries of one step, on their way into the record.
+    priv entries: std.bytes.Bytes
+    priv done: bool = false
 }
 
-/// The part of the first block of a change that is staged: the values of its first `done` writes,
-/// with their undo entries.
+/// What the staging buffers hold of the first block of a change: a commit takes it in place of the
+/// block's writes.
+@derive(Copy)
 priv struct Head {
-    staged: std.BTreeMap<ByteKey, Staged> = std.BTreeMap.new()
-    record: std.bytes.Bytes = std.bytes.Bytes.new()
-    done: u64 = 0
+    // The bytes of its undo record and their CRC-32C.
+    record: u64
+    crc: u32
+    // The bytes of its rows.
+    rows: u64
 }
 
-/// Starts [[Store.append_history]] of `block`: [[Staging.step]] reads the values that it replaces and
-/// [[Store.append_staged]] writes it. The store must be settled and must not change before that.
+/// The positions of the writes of a block in the order of their keys, those of one key in their
+/// order, made in parts: sorted pieces of [[SORT_PIECE]], then a merge of them.
+priv struct KeyOrder {
+    // The head of each key and the position of its write, in sorted pieces.
+    items: Vec<(u64, u32)> = []
+    // What is left of each piece, from its next item to its end: a binary heap by that item.
+    rest: Vec<(u32, u32)> = []
+}
+
+/// Starts [[Store.append_history]] of `block`: [[Staging.step]] stages its rows and
+/// [[Store.append_staged]] writes them. The store must be settled and must not change before that.
 pub fn Store.stage_history(s: Store, move block: Block, parent_immutable: u64) -> Staging fails { Error } {
     if !s.derived || !block.bytes.is_empty() { fail .Foreign { reason: "not a history index update" } }
     if !s.settled() { fail .StaleTip }
-    Staging { instance: s.instance, base: s.tip, block: [block], parent_immutable, head: Head {} }
+    Staging { instance: s.instance, base: s.tip, block: [block], parent_immutable, entries: std.bytes.Bytes.new() }
 }
 
-/// Reads the old values of the next `limit` rows. True once all are read.
+/// The next part of the block: first the order of its keys, then the rows of about `limit` of its
+/// writes. True once all are staged. The durable chain must not change meanwhile.
 pub fn Staging.step(mut st: Staging, s: Store, limit: u64) -> bool needs { Native } fails { Error } {
     if st.instance != s.instance || st.base != s.tip { fail .StaleTip }
-    let writes = st.block[0].writes.len()
-    let kept = s.height + 1 > new_immutable(s, s.height, st.block.view_of(), st.parent_immutable)?
-    if kept && st.head.record.is_empty() { start_undo(mut st.head.record, writes) }
-    let end = std.num.min(writes, st.head.done.saturating_add(limit))
-    for write in st.head.done..end {
-        stage_write(s, mut st.head.staged, st.block.view_of(), 0, write, kept, mut st.head.record)?
+    if st.round == 0 {
+        st.round = Native.staging_begin(s.staging)
+        st.kept = s.height + 1 > new_immutable(s, s.height, st.block.view_of(), st.parent_immutable)?
+        if st.kept { start_undo(mut st.entries, st.block[0].writes.len()) }
+    } else if st.round != Native.staging_round(s.staging) {
+        fail .StaleTip
     }
-    st.head.done = end
-    end == writes
+    if st.done { return true }
+    if !st.order.sort(st.block[0].writes.view_of()) { return false }
+    for _ in 0..limit {
+        let .Some(at) = st.order.next(st.block[0].writes.view_of()) else {
+            // The row of the last key. Then the writes go.
+            st.emit(s)?
+            st.release()
+            break
+        }
+        st.stage(s, at)?
+    }
+    if !st.entries.is_empty() {
+        if Native.staging_record(s.staging, st.entries.view_of()) == 0 { fail out_of_memory() }
+        st.entries.clear()
+    }
+    st.done
+}
+
+// Takes write `at`, the next in key order: the row of the key before once this one differs, and its
+// undo entry.
+priv fn Staging.stage(mut st: Staging, s: Store, at: u64) needs { Native } fails { Error } {
+    let again = if st.last is .Some(before) {
+        std.bytes.eq(st.block[0].writes[before].key(), st.block[0].writes[at].key())
+    } else { false }
+    if !again {
+        st.emit(s)?
+        st.fresh = false
+    }
+    if st.kept {
+        state_key(mut st.key, st.block[0].writes[at].key())
+        push_undo_key(mut st.entries, st.key.view_of())
+        // The value of an earlier write of the key, the one that the caller knows, or the stored one.
+        if st.last is .Some(before) {
+            push_undo_old(mut st.entries, st.block[0].writes[before].value())
+        } else {
+            match st.block[0].writes[at] {
+                .Create { .. } => {
+                    push_undo_old(mut st.entries, .None)
+                    st.fresh = true
+                },
+                .Remove { old, .. } => push_undo_old(mut st.entries, .Some(old)),
+                _ => st.fresh = !db_push_undo_old(s.db, s.read, st.key.view_of(), mut st.entries)?,
+            }
+        }
+    }
+    // The write before is done with.
+    if st.last is .Some(before) { st.block[0].writes[before] = .Delete { key: [] } }
+    st.last = .Some(at)
+}
+
+// Frees the next part of the writes and of their order: the writes in pieces, then each large
+// buffer in a step of its own. The staging is done once all are gone.
+priv fn Staging.release(mut st: Staging) {
+    let left = st.block[0].writes.len()
+    if left > 0 {
+        st.block[0].writes.truncate(left.saturating_sub(DROP_PIECE))
+    } else if !st.order.items.is_empty() {
+        st.order.items = []
+    } else {
+        st.block[0].writes = []
+        st.done = true
+    }
+}
+
+// The row of the key of `last`, with the value that the block leaves at it. A key that the block
+// makes and removes again needs none.
+priv fn Staging.emit(mut st: Staging, s: Store) needs { Native } fails { Error } {
+    let .Some(at) = st.last.take() else { return }
+    state_key(mut st.key, st.block[0].writes[at].key())
+    let added = if st.block[0].writes[at].value() is .Some(value) {
+        Native.staging_put(s.staging, st.key.view_of(), value)
+    } else if !st.fresh {
+        Native.staging_delete(s.staging, st.key.view_of())
+    } else {
+        1u8
+    }
+    if added == 0 { fail out_of_memory() }
+    st.block[0].writes[at] = .Delete { key: [] }
+}
+
+priv fn state_key(mut out: Vec<u8>, key: [u8]) {
+    out.clear()
+    out.push(KIND_STATE)
+    out.push_bytes(key)
+}
+
+priv fn out_of_memory() -> Error { .Io { op: "commit", message: "out of memory" } }
+
+// Sorts the next piece of `writes`. True once all are sorted.
+priv fn KeyOrder.sort(mut o: KeyOrder, writes: [Write]) -> bool {
+    let from = o.items.len()
+    if from >= writes.len() { return true }
+    if from == 0 { o.items = Vec.with_capacity(writes.len()) }
+    let to = std.num.min(writes.len(), from + SORT_PIECE)
+    for i in from..to { o.items.push((key_head(writes[i].key()), i.to_u32())) }
+    std.slice.sort_unstable_by(mut o.items.slice_mut(from, to), { a, b => item_order(writes, a, b) })
+    o.rest.push((from.to_u32(), to.to_u32()))
+    if to < writes.len() { return false }
+    let at = o.rest.len() / 2
+    while at > 0 {
+        at -= 1
+        o.sink(writes, at)
+    }
+    true
+}
+
+// The position of the next write in key order.
+priv fn KeyOrder.next(mut o: KeyOrder, writes: [Write]) -> Option<u64> {
+    if o.rest.is_empty() { return .None }
+    let (at, end) = o.rest[0]
+    let item = o.items[at.to_u64()]
+    if at + 1 < end {
+        o.rest[0] = (at + 1, end)
+    } else {
+        let tail = o.rest.len() - 1
+        o.rest.swap(0, tail)
+        let _ = o.rest.try_pop()
+    }
+    o.sink(writes, 0)
+    .Some(item.1.to_u64())
+}
+
+// Moves the piece at `from` of the heap down past each child whose next item comes first.
+priv fn KeyOrder.sink(mut o: KeyOrder, writes: [Write], from: u64) {
+    let at = from
+    loop {
+        let least = at
+        let child = 2 * at + 1
+        if child < o.rest.len() && o.before(writes, child, least) { least = child }
+        if child + 1 < o.rest.len() && o.before(writes, child + 1, least) { least = child + 1 }
+        if least == at { return }
+        o.rest.swap(at, least)
+        at = least
+    }
+}
+
+priv fn KeyOrder.before(o: KeyOrder, writes: [Write], a: u64, b: u64) -> bool {
+    item_order(writes, o.items[o.rest[a].0.to_u64()], o.items[o.rest[b].0.to_u64()]) is .Less
+}
+
+priv fn item_order(writes: [Write], a: (u64, u32), b: (u64, u32)) -> std.Ordering {
+    if a.0 != b.0 { return if a.0 < b.0 { .Less } else { .Greater } }
+    let keys = std.bytes.cmp(writes[a.1.to_u64()].key(), writes[b.1.to_u64()].key())
+    if !(keys is .Equal) { return keys }
+    std.Ord.cmp(a.1, b.1)
 }
 
 /// Writes the block of `st` as [[Store.append_history]] does, synced: on the worker thread once
 /// [[Store.commit_in_background]] started it.
 pub fn Store.append_staged(mut s: Store, move st: Staging) needs { Native } fails { Error } {
-    if st.instance != s.instance || st.base != s.tip || !s.settled() { fail .StaleTip }
-    let Staging { block, parent_immutable, head, .. } = move st
+    if !s.settled() { fail .StaleTip }
+    let head = s.staged_head(st)?
+    let Staging { block, parent_immutable, .. } = move st
     let .Some(worker) = s.worker else {
         let at = s.tip.point
-        let _ = write_change(mut s, at, at, block, true, parent_immutable, move head)?
+        let _ = write_change(mut s, at, at, block, true, parent_immutable, .Some(head))?
         return
     }
     s.queued = move block
-    s.start(worker, parent_immutable, true, move head)?
+    s.start(worker, parent_immutable, true, .Some(head))?
 }
 
 /// Starts the writes of the block that waits for them ([[Store.commit_soon]] with `later`):
-/// [[Staging.step]] reads the values that they replace, then [[Store.write_staged]] commits the
-/// block. The blocks before it must be durable ([[Store.ready_for_writes]]).
+/// [[Staging.step]] stages them, then [[Store.write_staged]] commits the block. The blocks before it
+/// must be durable ([[Store.ready_for_writes]]).
 pub fn Store.stage_writes(s: Store, move writes: Vec<Write>) -> Staging fails { Error } {
     if !s.ready_for_writes() { fail .StaleTip }
     let waiting = s.queued[0]
     let block = Block {
         slot: waiting.slot, number: waiting.number, hash: waiting.hash, parent: waiting.parent, bytes: [], writes,
     }
-    Staging { instance: s.instance, base: s.tip, block: [move block], parent_immutable: 0, head: Head {} }
+    Staging { instance: s.instance, base: s.tip, block: [move block], parent_immutable: 0, entries: std.bytes.Bytes.new() }
 }
 
-/// Gives the waiting block the writes that `st` staged and commits it on the worker.
+/// Gives the waiting block the writes that `st` staged and commits it on the worker, alone: later
+/// blocks can write the same keys, so they go in the next commit.
 pub fn Store.write_staged(mut s: Store, move st: Staging) needs { Native } fails { Error } {
-    if st.instance != s.instance || st.base != s.tip || !s.ready_for_writes() { fail .StaleTip }
+    if !s.ready_for_writes() { fail .StaleTip }
+    let head = s.staged_head(st)?
     let .Some(worker) = s.worker else { fail .StaleTip }
-    let Staging { block, head, .. } = move st
-    s.queued[0].writes = std.mem.replace(mut block[0].writes, [])
     s.waiting = 0
-    s.start(worker, 0, true, move head)?
+    s.start(worker, 0, true, .Some(head))?
+}
+
+// What `st`, complete and of the store as it stands, left in the buffers.
+priv fn Store.staged_head(s: Store, st: Staging) -> Head needs { Native } fails { Error } {
+    if !st.done || st.instance != s.instance || st.base != s.tip || st.round != Native.staging_round(s.staging) {
+        fail .StaleTip
+    }
+    Head {
+        record: Native.staging_record_len(s.staging),
+        crc: Native.staging_record_crc(s.staging),
+        rows: Native.staging_rows_len(s.staging),
+    }
 }

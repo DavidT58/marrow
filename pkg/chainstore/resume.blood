@@ -103,9 +103,9 @@ priv struct Paged {
     digested: u64 = 0
 }
 
-// `Wait`: the next page of outputs is not read yet.
+// `Wait`: the next page of outputs is not read yet. `Over`: the record passes the size limit.
 @derive(Copy)
-priv enum Progress { More, Wait, Closed, Gone }
+priv enum Progress { More, Wait, Closed, Gone, Over }
 
 /// Short rollback windows can mature a checkpoint long before the usual
 /// 32,768-block interval. Use at most 40 windows as the base spacing, with
@@ -175,7 +175,7 @@ pub fn Recorder.has_checkpoint(s: Recorder, height: u64) -> bool { s.writing.is_
 
 /// Capture only a committed ledger, with no prospective transaction overlay.
 /// Reduce the frequency of large writes on chains with millions of outputs.
-/// A record over the limit of the store is not written; the next turn tries again.
+/// A record over the limit of the store is not written, with a warning; a later block tries again.
 pub fn Recorder.capture(mut s: Recorder, db: store.Store, state: ledger.State)
     needs { headers.Native, store.Native } fails { Error } {
     if state.height < s.next || s.writing.is_some() { return }
@@ -194,7 +194,10 @@ fn Recorder.stage(mut s: Recorder, db: store.Store, state: ledger.State)
     w.fixed([0; 32])
     w.fixed(s.prefix)
     state.save_resume(mut w) catch { error => fail Error.Ledger { error } }
-    let .Some(data) = w.complete() else { return }
+    let .Some(data) = w.complete() else {
+        s.warn(state.height, "it passes the limit of ${s.limit} bytes")
+        return
+    }
     let check = digest(data.view_of()[32..])?
     for i in 0..32u64 { data[i] = check[i] }
     let pending = db.begin_checkpoint(state.height, state.point(), move data) catch { error => fail Error.Store { error } }
@@ -265,7 +268,7 @@ priv fn Paged.chain_block(mut p: Paged) -> bool needs { headers.Native } fails {
 
 /// Adds the next part of the ledger. Gone when the ledger is no longer the one of the view, as after
 /// a block, or changed since the first part.
-priv fn Paged.add_ledger(mut p: Paged, mut pending: store.CheckpointWrite, state: ledger.State)
+priv fn Paged.add_ledger(mut p: Paged, mut pending: store.CheckpointWrite, state: ledger.State, limit: u64)
     -> Progress needs { headers.Native, store.Native } fails { Error } {
     if !state.is_committed() || state.point() != p.tip || (p.revision is .Some(seen) && seen != state.revision()) {
         return .Gone
@@ -275,15 +278,22 @@ priv fn Paged.add_ledger(mut p: Paged, mut pending: store.CheckpointWrite, state
     let w = checkpoint.Writer.new()
     let done = state.save_resume_head_part(mut parts, mut w) catch { error => fail Error.Ledger { error } }
     let bytes = w.finish()
-    pending.append(bytes.view_of()) catch { error => fail Error.Store { error } }
+    if !append_within(mut pending, bytes.view_of(), limit)? { return .Over }
     p.block.push_bytes(bytes.view_of())
     if !done { p.head = .Some(move parts) }
     .More
 }
 
+// Adds `bytes` to the record, unless it then passes `limit`.
+priv fn append_within(mut pending: store.CheckpointWrite, bytes: [u8], limit: u64) -> bool fails { Error } {
+    if pending.len().saturating_add(bytes.len()) > limit { return false }
+    pending.append(bytes) catch { error => fail Error.Store { error } }
+    true
+}
+
 /// Adds the next page of outputs to the record, and at the end its checksum. In the node's loop, a
 /// thread of the store reads the pages ahead.
-priv fn Paged.add_page(mut p: Paged, mut db: store.Store, mut pending: store.CheckpointWrite) -> Progress
+priv fn Paged.add_page(mut p: Paged, mut db: store.Store, mut pending: store.CheckpointWrite, limit: u64) -> Progress
     needs { headers.Native, store.Native } fails { Error } {
     let read: Option<Vec<store.Entry>> = try {
         if db.in_background() {
@@ -301,7 +311,7 @@ priv fn Paged.add_page(mut p: Paged, mut db: store.Store, mut pending: store.Che
         while p.chain_block()? {}
         let rest = p.block.view_of()[p.digested..]
         if !rest.is_empty() { p.chain = chain_digest(p.chain, rest)? }
-        pending.append(p.chain) catch { error => fail Error.Store { error } }
+        if !append_within(mut pending, p.chain, limit)? { return .Over }
         pending.close()
         return .Closed
     }
@@ -316,7 +326,7 @@ priv fn Paged.add_page(mut p: Paged, mut db: store.Store, mut pending: store.Che
         p.left -= 1
     }
     let bytes = w.finish()
-    pending.append(bytes.view_of()) catch { error => fail Error.Store { error } }
+    if !append_within(mut pending, bytes.view_of(), limit)? { return .Over }
     p.block.push_bytes(bytes.view_of())
     p.from = page[page.len() - 1].key.clone()
     p.from.push(0)
@@ -356,10 +366,10 @@ priv fn Recorder.write_step(mut s: Recorder, mut db: store.Store, state: ledger.
         let progress: Progress = .More
         while progress is .More && pending.backlog() < BACKLOG_BYTES && std.perf.now_ns().saturating_sub(started) < SLICE_NS {
             if paged.head.is_none() {
-                progress = paged.add_page(mut db, mut pending)?
+                progress = paged.add_page(mut db, mut pending, s.limit)?
                 continue
             }
-            progress = paged.add_ledger(mut pending, state)?
+            progress = paged.add_ledger(mut pending, state, s.limit)?
             if paged.head.is_none() {
                 s.last = paged.height
                 s.started_ns = s.began_ns
@@ -375,6 +385,13 @@ priv fn Recorder.write_step(mut s: Recorder, mut db: store.Store, state: ledger.
             // over.
             .Gone => {
                 db.release(paged.view)
+                return false
+            },
+            // Only this checkpoint ends: the next one starts over at its time.
+            .Over => {
+                db.release(paged.view)
+                pending.discard(db)
+                s.abandon(mut db, paged.height, "it passes the limit of ${s.limit} bytes")
                 return false
             },
         }
@@ -398,12 +415,18 @@ priv fn Recorder.write_step(mut s: Recorder, mut db: store.Store, state: ledger.
     !done && !reading && (!blocked || s.paged.is_some() && backlog < BACKLOG_BYTES)
 }
 
-// A capture whose file the disk refused ends here; the next one starts over at its time.
+// A capture whose file the disk refused, or that passed the size limit, ends here; the next one
+// starts over at its time.
 priv fn Recorder.abandon(mut s: Recorder, mut db: store.Store, height: u64, reason: str) needs { store.Native } {
     if s.paged.take() is .Some(paged) { db.release(paged.view) }
     // It waits for its turn as after a written one.
     s.last = height
     s.started_ns = s.began_ns
+    s.warn(height, reason)
+}
+
+// The line that History.take_warning gives for the checkpoint after block `height`.
+priv fn Recorder.warn(mut s: Recorder, height: u64, reason: str) {
     s.warning = .Some("the checkpoint after block $height was not written: $reason")
 }
 

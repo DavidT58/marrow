@@ -644,7 +644,20 @@ def fill_and_recover(h, mount):
     h.check(db)
 
 
-def full_filesystem(h):
+def refused_checkpoint(h, mount):
+    """A checkpoint that the volume refuses gives its space back at once: the next block is stored."""
+    db = os.path.join(mount, "db")
+    h.ok(db, "apply", "lab-a", "--create", "A1", "A2", "A3")
+    code, out, err = h.run(db, "apply", "lab-a", "!32000000", "/", "A4:1048576")
+    refused = "failed checkpoint not written: No space left on device"
+    expect(code == 5 and refused in out and "committed height=4" in out, f"{code} {out}{err}")
+    size = os.path.getsize(os.path.join(db, "checkpoint-0.dat"))
+    expect(size == 0, f"the refused checkpoint keeps {size} bytes")
+    h.check(db)
+
+
+def on_small_volume(h, check, passed):
+    """Runs check(h, mount) with a 16 MiB tmpfs at mount, which only a child sees."""
     mount = h.path("small")
     os.mkdir(mount)
     sys.stdout.flush()
@@ -653,19 +666,19 @@ def full_filesystem(h):
         code = 1
         try:
             if private_tmpfs(mount, "16m"):
-                fill_and_recover(h, mount)
+                check(h, mount)
                 code = 0
             else:
                 code = SKIPPED
         except Exception as error:
-            print(f"full filesystem: {error}", flush=True)
+            print(f"small volume: {error}", flush=True)
         finally:
             os._exit(code)
     status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
     if status == SKIPPED:
         return "SKIP: no unprivileged user namespace"
-    expect(status == 0, "full filesystem check failed")
-    return "ENOSPC from a 16 MiB tmpfs, recovered after space was freed"
+    expect(status == 0, "check on the small volume failed")
+    return passed
 
 
 def flip(path, offset):
@@ -764,7 +777,10 @@ def main():
         step("segment write ENOSPC", injected_failure, switch, "segwrite", errno.ENOSPC, "No space left")
         step("crash at every file-changing call of a branch switch", crash_during_switch, switch)
         step("crash at every file-changing call of database creation", crash_during_creation)
-        step("real full disk", full_filesystem)
+        step("real full disk", on_small_volume, fill_and_recover,
+             "ENOSPC from a 16 MiB tmpfs, recovered after space was freed")
+        step("a refused checkpoint gives its space back", on_small_volume, refused_checkpoint,
+             "a 32 MB checkpoint refused on 16 MiB, the next block stored")
         step("segment rotation and undo segment removal", segment_rotation)
         step("crash at every file-changing call of a segment rotation", crash_during_rotation)
         step("damaged and missing segments refused", damaged_segments_refused)

@@ -166,6 +166,8 @@ pub linear struct Store {
     priv queued: Vec<Block>
     // The thread that writes the files of the checkpoints, once one is written (resume.blood).
     priv writing_thread: Option<FileThreadRef>
+    // The rows and the undo record of the block that is staged (staged.blood).
+    priv staging: StagingRef
     // The scan that reads pages ahead (snapshot.blood).
     priv scan: Option<Scan>
     // A reader waits for the end of the running commit, and the turn that ends it starts no other
@@ -191,6 +193,7 @@ pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits 
     if !present && !create { fail .Missing }
     // Check an existing database read-only first: a read-write open changes its files.
     if present { check_existing(path, expected, create)? } else { check_unused(path)? }
+    if !present { make_folders(path)? }
 
     let options = new_options(create, !derived)
     defer Native.options_destroy(options)
@@ -231,6 +234,7 @@ pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits 
     drop_undo_segments(dir, undo_first)
     cut_tail(dir, FILE_BLOCKS, blocks_tail)?
     cut_tail(dir, FILE_UNDO, undo_tail)?
+    let .Some(staging) = Native.staging_new() else { fail .Io { op: "open", message: "out of memory" } }
     Store {
         db,
         read,
@@ -260,6 +264,7 @@ pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits 
         flying: [],
         queued: [],
         writing_thread: .None,
+        staging,
         scan: .None,
         waits: false,
         held: false,
@@ -321,23 +326,22 @@ pub fn Store.close(move s: Store) needs { Native } {
     if s.flight is .Some(.Reads { .. }) && s.worker is .Some(worker) && !s.unusable {
         let _ = try s.land(worker)
     }
-    let Store { db, read, states, write, views, unusable, dir, worker, flight, writing_thread, scan, index, .. } = move s
+    let Store {
+        db, read, states, write, views, unusable, dir, worker, flight, writing_thread, staging, scan, index, ..
+    } = move s
     if scan is .Some(scan) { Native.scan_stop(scan.native) }
     let failed = unusable
     if worker is .Some(worker) {
-        if flight is .Some(job) {
+        if flight.is_some() {
             let error: u64 = 0
             if Native.worker_wait(worker, mut error) != 0 || error != 0 { failed = true }
             // Nothing reads the message; taking it frees it.
             let unread: [u8; 1] = [0]
             if error != 0 { let _ = Native.error_take(error, mut unread) }
-            match job {
-                .Commit { batch, .. } | .Record { batch } => Native.batch_destroy(batch),
-                .Reads { .. } => {},
-            }
         }
         Native.worker_stop(worker)
     }
+    Native.staging_free(staging)
     // It writes into the folder `dir`, so it ends before that closes. An unfinished file stays
     // without a header.
     if writing_thread is .Some(thread) { Native.writer_stop(thread) }
@@ -392,14 +396,14 @@ pub fn Store.append_history(mut s: Store, base: wire.Point, move block: Block, p
 }
 
 priv fn write_change(mut s: Store, base: wire.Point, rollback_to: wire.Point, blocks: Vec<Block>,
-    sync: bool, parent_immutable: u64 = 0, move head: Head = Head {}) -> wire.Tip needs { Native } fails { Error } {
+    sync: bool, parent_immutable: u64 = 0, head: Option<Head> = .None) -> wire.Tip needs { Native } fails { Error } {
     if s.unusable { fail .Unusable }
     let started = std.perf.now_ns()
     let batch = Native.batch_create()
     defer Native.batch_destroy(batch)
     let files = s.files()
     defer Files.close(mut files)
-    let change = prepare(s, batch, mut files, base, rollback_to, blocks.view_of(), parent_immutable, move head) catch {
+    let change = prepare(s, batch, mut files, base, rollback_to, blocks.view_of(), parent_immutable, head) catch {
         e => {
             // A failed write of a segment leaves the disk in an unknown state, as a failed batch
             // write does.
@@ -407,6 +411,7 @@ priv fn write_change(mut s: Store, base: wire.Point, rollback_to: wire.Point, bl
             fail e
         },
     }
+    if head is .Some(_) { Native.staging_apply(s.staging, batch) }
     // A record must not reach the disk before the bytes that it names.
     Files.sync(mut files, s.dir) catch {
         e => {
@@ -498,7 +503,7 @@ fn Fetched.push_undo_old(f: Fetched, db: DbRef, read: ReadRef, key: ByteKey, mut
 /// `blocks`, and appends their bytes to `files`, which the caller syncs before it writes the batch.
 /// The old values that the undo records need come from `fetched`, else from the database.
 priv fn prepare(s: Store, batch: BatchRef, mut files: Files, base: wire.Point, rollback_to: wire.Point,
-    blocks: [Block], parent_immutable: u64, move head: Head, fetched: Fetched = Fetched {}) -> Change
+    blocks: [Block], parent_immutable: u64, head: Option<Head> = .None, fetched: Fetched = Fetched {}) -> Change
     needs { Native } fails { Error } {
     if base != s.tip.point { fail .StaleTip }
     let target = if rollback_to == s.tip.point {
@@ -511,15 +516,14 @@ priv fn prepare(s: Store, batch: BatchRef, mut files: Files, base: wire.Point, r
     let height = target + blocks.len()
     let immutable = new_immutable(s, target, blocks, parent_immutable)?
 
-    let Head { staged, record, done } = move head
-    let pending = Pending { batch, staged }
+    let pending = Pending { batch, staged: std.BTreeMap.new() }
     undo_above(s, mut pending, target)?
     if target < s.height { drop_checkpoints_above(s, batch, target)? }
     // Records at or below the new immutable height are no longer needed.
     for h in s.immutable + 1..=std.num.min(immutable, target) {
         Native.batch_delete(batch, height_key(KIND_UNDO, h))
     }
-    let (tip, appended) = apply(s, mut pending, mut files, target, blocks, immutable, move record, done, fetched)?
+    let (tip, appended) = apply(s, mut pending, mut files, target, blocks, immutable, head, fetched)?
     pending.put_staged(blocks)
     Native.batch_put(batch, KEY_HEAD, head_value(height, immutable))
     if !s.derived { Native.batch_put(batch, KEY_TAIL, tail_value(files.blocks.tail, files.undo.tail)) }
@@ -532,6 +536,8 @@ priv fn prepare(s: Store, batch: BatchRef, mut files: Files, base: wire.Point, r
     }
     let written: u64 = 0
     Native.batch_data(batch, mut written)
+    // The staged rows join the batch as it is written.
+    if head is .Some(staged) { written += staged.rows + (if s.derived { staged.record } else { 0 }) }
     Change {
         height, immutable, tip, blocks_tail: files.blocks.tail, undo_tail: files.undo.tail, undo_first, written,
     }
@@ -774,6 +780,26 @@ priv fn check_unused(path: str) needs { std.sys.Fs } fails { Error } {
     }
 }
 
+/// Makes `path` and the missing folders above it, as the reference does, each durable in its parent
+/// before the next one goes into it. RocksDB makes the last one only, and syncs none.
+priv fn make_folders(path: str) needs { Native, std.sys.Fs } fails { Error } {
+    let missing: Vec<str> = []
+    let at = path.clone()
+    while at != "" && !exists(at)? {
+        missing.push(at.clone())
+        at = std.path.parent(at) ?? ""
+    }
+    while missing.try_pop() is .Some(folder) {
+        // A `..` names a folder that the step before made.
+        if !exists(folder)? {
+            std.sys.Fs.create_dir(folder) catch {
+                std.sys.IoError { kind, .. } => fail .Io { op: "create", message: "$folder: ${kind.message()}" },
+            }
+        }
+        sync_parent(folder)?
+    }
+}
+
 priv fn initialize(db: DbRef, write: WriteRef, identity: [u8]) needs { Native } fails { Error } {
     let batch = Native.batch_create()
     defer Native.batch_destroy(batch)
@@ -907,6 +933,9 @@ priv fn Pending.put_staged(p: Pending, blocks: [Block]) needs { Native } {
 /// pin reads the records, they stay raw.
 priv const RAW_UNDO_BLOCKS: u64 = 8
 
+/// A larger undo record stays raw, so that a pin build can read it in pieces.
+priv const PACKED_UNDO_MOST: u64 = 4_194_304
+
 /// The undo record of the `u` record `value`: the value itself in a derived store, else the record
 /// that it names in a segment, checked.
 priv fn read_undo(s: Store, mut files: Records, value: [u8]) -> Vec<u8> needs { Native } fails { Error } {
@@ -997,15 +1026,15 @@ priv fn apply(
     target: u64,
     blocks: [Block],
     immutable: u64,
-    // One undo record at a time is built in `record`, which holds the entries of the first `done`
-    // writes of the first block, staged before.
-    move record: std.bytes.Bytes,
-    done: u64,
+    // The first block is staged: its rows and its undo record are in the staging buffers.
+    head: Option<Head>,
     fetched: Fetched,
 ) -> (wire.Tip, Option<u32>) needs { Native } fails { Error } {
     let tip = if target == s.height { s.tip } else { tip_at(s.db, s.read, target)? }
     let compress = !s.derived && blocks.len() > RAW_UNDO_BLOCKS
     let scratch = std.compress.deflate.CompressScratch.new()
+    // One undo record at a time is built in `record`, and compressed into `packed`.
+    let record = std.bytes.Bytes.new()
     let packed: Vec<u8> = []
     let chain: Vec<ChainEntry> = Vec.with_capacity(blocks.len())
     let appended: Option<u32> = .None
@@ -1016,23 +1045,37 @@ priv fn apply(
         if pending.indexed(s, index, fetched)? { fail .DuplicateBlock { height } }
         // Only blocks that can still be undone need the values they replace.
         let kept = height > immutable
-        let from = if i == 0 { done } else { 0 }
-        if kept && from == 0 { start_undo(mut record, blocks[i].writes.len()) }
-        for write in from..blocks[i].writes.len() {
-            stage_write(s, mut pending.staged, blocks, i, write, kept, mut record, fetched)?
+        let staged: Option<Head> = if i == 0 { head } else { .None }
+        if staged is .None {
+            if kept { start_undo(mut record, blocks[i].writes.len()) }
+            for write in 0..blocks[i].writes.len() {
+                stage_write(s, mut pending.staged, blocks, i, write, kept, mut record, fetched)?
+            }
         }
         if kept && s.derived {
-            Native.batch_put(pending.batch, height_key(KIND_UNDO, height), record.view_of())
-        } else if kept {
-            if compress {
-                packed.clear()
-                let _ = std.compress.deflate.deflate_level_with_scratch_into(record.view_of(), 1, mut scratch, mut packed)
+            if staged is .Some(_) {
+                if Native.staging_put_record(s.staging, height_key(KIND_UNDO, height).view_of()) == 0 {
+                    fail .Io { op: "commit", message: "out of memory" }
+                }
+            } else {
+                Native.batch_put(pending.batch, height_key(KIND_UNDO, height), record.view_of())
             }
-            let smaller = compress && packed.len() < record.len()
-            let place = Appender.append(mut files.undo, s.dir, if smaller { packed.view_of() } else { record.view_of() })?
-            let undo = UndoPlace { place, len: record.len().to_u32(), crc: Native.crc32c(record.view_of()) }
+        } else if kept {
+            let undo = if staged is .Some(ready) {
+                let place = Appender.append_staged(mut files.undo, s.dir, s.staging, ready.record)?
+                UndoPlace { place, len: ready.record.to_u32(), crc: ready.crc }
+            } else {
+                let pack = compress && record.len() <= PACKED_UNDO_MOST
+                if pack {
+                    packed.clear()
+                    let _ = std.compress.deflate.deflate_level_with_scratch_into(record.view_of(), 1, mut scratch, mut packed)
+                }
+                let smaller = pack && packed.len() < record.len()
+                let place = Appender.append(mut files.undo, s.dir, if smaller { packed.view_of() } else { record.view_of() })?
+                UndoPlace { place, len: record.len().to_u32(), crc: Native.crc32c(record.view_of()) }
+            }
             Native.batch_put(pending.batch, height_key(KIND_UNDO, height), undo_value(undo))
-            if appended is .None { appended = .Some(place.segment) }
+            if appended is .None { appended = .Some(undo.place.segment) }
         }
         let bytes = blocks[i].bytes.view_of()
         let place = if bytes.is_empty() { Place { segment: 0, offset: 0, len: 0 } } else { Appender.append(mut files.blocks, s.dir, bytes)? }

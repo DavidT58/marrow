@@ -49,6 +49,9 @@ rocksdb_writeoptions_t *rocksdb_writeoptions_create(void);
 void rocksdb_writeoptions_set_sync(rocksdb_writeoptions_t *options, unsigned char value);
 void rocksdb_writeoptions_destroy(rocksdb_writeoptions_t *options);
 void rocksdb_write(rocksdb_t *db, const rocksdb_writeoptions_t *options, rocksdb_writebatch_t *batch, char **error);
+void rocksdb_writebatch_put(rocksdb_writebatch_t *batch, const char *key, size_t klen, const char *value, size_t vlen);
+void rocksdb_writebatch_delete(rocksdb_writebatch_t *batch, const char *key, size_t klen);
+void rocksdb_writebatch_destroy(rocksdb_writebatch_t *batch);
 rocksdb_readoptions_t *rocksdb_readoptions_create(void);
 void rocksdb_readoptions_set_verify_checksums(rocksdb_readoptions_t *options, unsigned char value);
 void rocksdb_readoptions_destroy(rocksdb_readoptions_t *options);
@@ -222,17 +225,20 @@ int64_t marrow_store_file_unlink(int32_t dir, uint8_t kind, uint32_t number) {
 
 void marrow_store_file_close(int32_t fd) { (void)close(fd); }
 
-// CRC-32C. The build targets x86-64-v3, which has the instruction.
-__attribute__((target("sse4.2"))) uint32_t marrow_store_crc32c(const uint8_t *data, size_t len) {
-    uint64_t crc = 0xffffffffu;
+// CRC-32C of `data` after bytes whose CRC-32C is `crc`. The build targets x86-64-v3, which has the
+// instruction.
+__attribute__((target("sse4.2"))) static uint32_t crc32c_extend(uint32_t crc, const uint8_t *data, size_t len) {
+    uint64_t state = crc ^ 0xffffffffu;
     for (; len >= 8; data += 8, len -= 8) {
         uint64_t word;
         memcpy(&word, data, 8);
-        crc = _mm_crc32_u64(crc, word);
+        state = _mm_crc32_u64(state, word);
     }
-    for (; len != 0; data++, len--) crc = _mm_crc32_u8((uint32_t)crc, *data);
-    return (uint32_t)crc ^ 0xffffffffu;
+    for (; len != 0; data++, len--) state = _mm_crc32_u8((uint32_t)state, *data);
+    return (uint32_t)state ^ 0xffffffffu;
 }
+
+uint32_t marrow_store_crc32c(const uint8_t *data, size_t len) { return crc32c_extend(0, data, len); }
 
 uint64_t marrow_store_errno_text(int32_t code, uint8_t *out, size_t cap) {
     char text[128];
@@ -277,11 +283,123 @@ static void buffer_reset(struct buffer *b) {
     b->data = NULL, b->cap = 0;
 }
 
-// One append to a segment file, followed in the buffer by its `len` bytes.
+static void buffer_release(struct buffer *b) {
+    free(b->data);
+    *b = (struct buffer){0};
+}
+
+// The rows and the undo record of a staged block (staged.blood), which the loop adds over several
+// turns. The commit then puts the rows into its batch and the record where it belongs: the worker
+// does it, or without one the loop. So no turn builds a batch or a record of millions of rows.
+#define ROW_DELETE UINT32_MAX
+#define ROW_RECORD (UINT32_MAX - 1)
+
+// Before the key and the value of a row. `value` is a length, ROW_DELETE or ROW_RECORD.
+struct row {
+    uint32_t key, value;
+};
+
+struct marrow_store_staging {
+    struct buffer rows;
+    // The undo record of the block, and its CRC-32C.
+    struct buffer record;
+    uint32_t crc;
+    // Counts the stagings, so that a stale one adds nothing.
+    uint64_t round;
+};
+
+// Past 1 MiB a buffer of a staging grows to this at once. malloc maps a chunk of this size, and a
+// mapped chunk grows without a copy, which the loop would pay in one turn.
+#define STAGED_MAPPED ((size_t)64 << 20)
+
+static int staged_put(struct buffer *b, const void *data, size_t n) {
+    if (n > b->cap - b->len && b->cap < STAGED_MAPPED && b->len + n > (size_t)1 << 20) {
+        uint8_t *grown = realloc(b->data, STAGED_MAPPED);
+        if (grown == NULL) return 0;
+        b->data = grown, b->cap = STAGED_MAPPED;
+    }
+    return buffer_put(b, data, n);
+}
+
+struct marrow_store_staging *marrow_store_staging_new(void) { return calloc(1, sizeof(struct marrow_store_staging)); }
+
+static void staging_release(struct marrow_store_staging *s) {
+    buffer_release(&s->rows);
+    buffer_release(&s->record);
+    s->crc = 0;
+}
+
+void marrow_store_staging_free(struct marrow_store_staging *s) {
+    staging_release(s);
+    free(s);
+}
+
+// Drops what the staging before left and returns the number of the new one.
+uint64_t marrow_store_staging_begin(struct marrow_store_staging *s) {
+    staging_release(s);
+    return ++s->round;
+}
+
+uint64_t marrow_store_staging_round(const struct marrow_store_staging *s) { return s->round; }
+
+static int staging_row(struct marrow_store_staging *s, const uint8_t *key, size_t klen, uint32_t value_len,
+                       const uint8_t *value, size_t vlen) {
+    struct row r = {(uint32_t)klen, value_len};
+    return staged_put(&s->rows, &r, sizeof r) && staged_put(&s->rows, key, klen) && staged_put(&s->rows, value, vlen);
+}
+
+// Adds a put or a delete to the rows. 0 without memory.
+uint8_t marrow_store_staging_put(struct marrow_store_staging *s, const uint8_t *key, size_t klen, const uint8_t *value,
+                                 size_t vlen) {
+    return staging_row(s, key, klen, (uint32_t)vlen, value, vlen);
+}
+
+uint8_t marrow_store_staging_delete(struct marrow_store_staging *s, const uint8_t *key, size_t klen) {
+    return staging_row(s, key, klen, ROW_DELETE, NULL, 0);
+}
+
+// A put of the undo record under `key`, as a derived store keeps it.
+uint8_t marrow_store_staging_put_record(struct marrow_store_staging *s, const uint8_t *key, size_t klen) {
+    return staging_row(s, key, klen, ROW_RECORD, NULL, 0);
+}
+
+// Adds the next entries of the undo record, 0 without memory.
+uint8_t marrow_store_staging_record(struct marrow_store_staging *s, const uint8_t *data, size_t len) {
+    if (!staged_put(&s->record, data, len)) return 0;
+    s->crc = crc32c_extend(s->crc, data, len);
+    return 1;
+}
+
+uint64_t marrow_store_staging_record_len(const struct marrow_store_staging *s) { return s->record.len; }
+uint32_t marrow_store_staging_record_crc(const struct marrow_store_staging *s) { return s->crc; }
+uint64_t marrow_store_staging_rows_len(const struct marrow_store_staging *s) { return s->rows.len; }
+
+// Puts the rows into `batch` and frees the buffers.
+void marrow_store_staging_apply(struct marrow_store_staging *s, rocksdb_writebatch_t *batch) {
+    for (size_t at = 0; at < s->rows.len;) {
+        struct row r;
+        memcpy(&r, s->rows.data + at, sizeof r);
+        at += sizeof r;
+        const char *key = (const char *)s->rows.data + at;
+        at += r.key;
+        if (r.value == ROW_DELETE) {
+            rocksdb_writebatch_delete(batch, key, r.key);
+        } else if (r.value == ROW_RECORD) {
+            rocksdb_writebatch_put(batch, key, r.key, (const char *)s->record.data, s->record.len);
+        } else {
+            rocksdb_writebatch_put(batch, key, r.key, (const char *)s->rows.data + at, r.value);
+            at += r.value;
+        }
+    }
+    staging_release(s);
+}
+
+// One append to a segment file, followed in the buffer by its `len` bytes, unless they are the
+// staged undo record.
 struct append {
     uint64_t offset, len;
     uint32_t segment;
-    uint8_t kind, create;
+    uint8_t kind, create, staged;
 };
 
 // The value of one key that a read job got: `len` bytes of `out` from `at`.
@@ -308,6 +426,8 @@ struct marrow_store_worker {
     rocksdb_writebatch_t *batch;
     int32_t dir;
     uint8_t sync;
+    // The staged block whose rows join the batch and whose undo record an append writes, or NULL.
+    struct marrow_store_staging *staged;
     // The file of the last append of each kind, or -1. It stays open, so that a commit needs no free
     // descriptor, unless it begins a segment.
     int fd[2];
@@ -373,15 +493,19 @@ static int64_t job_write(struct marrow_store_worker *w, char **error) {
             else *fd = (int)opened, w->segment[a.kind] = a.segment;
             created |= a.create;
         }
-        if (failed == 0) failed = marrow_store_file_write(*fd, a.offset, w->in.data + at, a.len);
+        const uint8_t *data = a.staged ? w->staged->record.data : w->in.data + at;
+        if (failed == 0) failed = marrow_store_file_write(*fd, a.offset, data, a.len);
         appended[a.kind] = 1;
-        at += a.len;
+        if (!a.staged) at += a.len;
     }
     for (int i = 0; failed == 0 && i < 2; i++)
         if (appended[i]) failed = sync_file(w->fd[i]);
     if (failed == 0 && created && fsync(w->dir)) failed = -errno;
+    if (failed == 0 && w->staged != NULL) marrow_store_staging_apply(w->staged, w->batch);
     // A record must not reach the disk before the bytes that it names.
     if (failed == 0) rocksdb_write(w->db, w->sync ? w->write : w->unsynced, w->batch, error);
+    // The job owns its batch: a large one is then freed here, not by the loop.
+    rocksdb_writebatch_destroy(w->batch);
     return failed;
 }
 
@@ -441,14 +565,27 @@ struct marrow_store_worker *marrow_store_worker_start(rocksdb_t *db) {
 }
 
 // Begins the next job, while the worker is idle. The values of the last read job stay.
-void marrow_store_worker_begin(struct marrow_store_worker *w) { buffer_reset(&w->in); }
+void marrow_store_worker_begin(struct marrow_store_worker *w) {
+    buffer_reset(&w->in);
+    w->staged = NULL;
+}
 
 // Adds an append of a write job: it copies `len` bytes of `data` to `offset` of a segment file,
 // which `create` makes anew. 0 without memory.
 uint8_t marrow_store_worker_append(struct marrow_store_worker *w, uint8_t kind, uint32_t segment, uint64_t offset,
                                    uint8_t create, const uint8_t *data, size_t len) {
-    struct append a = {offset, len, segment, kind, create};
+    struct append a = {offset, len, segment, kind, create, 0};
     return buffer_put(&w->in, &a, sizeof a) && buffer_put(&w->in, data, len);
+}
+
+// Gives the next write job the staged block: the rows join its batch.
+void marrow_store_worker_staged(struct marrow_store_worker *w, struct marrow_store_staging *staged) { w->staged = staged; }
+
+// As marrow_store_worker_append, of the undo record of the staged block, of `len` bytes.
+uint8_t marrow_store_worker_append_staged(struct marrow_store_worker *w, uint8_t kind, uint32_t segment,
+                                          uint64_t offset, uint8_t create, uint64_t len) {
+    struct append a = {offset, len, segment, kind, create, 1};
+    return buffer_put(&w->in, &a, sizeof a);
 }
 
 // Adds a key of a read job. 0 without memory.
@@ -465,7 +602,8 @@ static void give(struct marrow_store_worker *w, enum job job) {
     (void)pthread_mutex_unlock(&w->lock);
 }
 
-// Gives the idle worker the appends and `batch`, which it writes `sync`ed or not after them.
+// Gives the idle worker the appends and `batch`, which it writes `sync`ed or not after them, and
+// then destroys.
 void marrow_store_worker_give(struct marrow_store_worker *w, rocksdb_writebatch_t *batch, int32_t dir, uint8_t sync) {
     w->batch = batch;
     w->dir = dir;
@@ -478,6 +616,11 @@ void marrow_store_worker_fetch(struct marrow_store_worker *w) {
     buffer_reset(&w->out);
     buffer_reset(&w->values);
     give(w, READ);
+}
+
+// Writes the undo record of the staged block at `offset` of the open segment `fd`, without a worker.
+int64_t marrow_store_staging_write(const struct marrow_store_staging *s, int32_t fd, uint64_t offset) {
+    return marrow_store_file_write(fd, offset, s->record.data, s->record.len);
 }
 
 uint8_t marrow_store_worker_busy(struct marrow_store_worker *w) {
@@ -612,9 +755,12 @@ static void *writer_run(void *arg) {
             unsigned i = w->first;
             w->writing = 1;
             (void)pthread_mutex_unlock(&w->lock);
-            if (failed == 0)
+            if (failed == 0) {
                 failed = writer_piece(fd, w->buffers[i].data, w->buffers[i].offset, w->buffers[i].len, &allocated,
                                       &before, &before_len);
+                // A file that failed gives its space back at once: the next commit needs it.
+                if (failed != 0) (void)ftruncate(fd, 0);
+            }
             (void)pthread_mutex_lock(&w->lock);
             w->writing = 0;
             w->first = (i + 1) % WRITER_BUFFERS;
@@ -623,8 +769,11 @@ static void *writer_run(void *arg) {
             w->finishing = 0;
             uint64_t length = w->length;
             (void)pthread_mutex_unlock(&w->lock);
-            // The file is cut to its length and made durable with its name.
-            if (failed == 0 && (ftruncate(fd, (off_t)length) || fdatasync(fd) || fsync(w->dir))) failed = -errno;
+            // The file is cut to its length and made durable with its name; a failed one is emptied.
+            if (failed == 0 && (ftruncate(fd, (off_t)length) || fdatasync(fd) || fsync(w->dir))) {
+                failed = -errno;
+                (void)ftruncate(fd, 0);
+            }
             if (fd >= 0) (void)close(fd);
             fd = -1;
             (void)pthread_mutex_lock(&w->lock);

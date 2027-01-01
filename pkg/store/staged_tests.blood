@@ -6,6 +6,36 @@ priv fn history_block(number: u64, move writes: Vec<Write>) -> Block {
 
 priv fn second() -> Vec<Write> { [put("a", "2"), del("b"), put("d", "1")] }
 
+/// A block of another branch, or on one.
+priv fn fork_block(number: u64, hash: u8, parent: u8, move writes: Vec<Write>) -> Block {
+    Block { hash: [hash; 32], parent: [parent; 32], ..history_block(number, writes) }
+}
+
+priv fn base() -> Vec<Write> { [put("a", "1"), put("b", "1"), put("c", "1")] }
+
+/// Writes of each kind, several of a key, out of key order.
+priv fn mixed() -> Vec<Write> {
+    [
+        put("a", "2"), del("b"), .Create { key: std.bytes.of_str("e"), value: std.bytes.of_str("1") }, put("a", "3"),
+        del("e"), .Remove { key: std.bytes.of_str("c"), old: std.bytes.of_str("1") }, put("d", "1"), del("z"),
+        put("d", "2"), .Create { key: std.bytes.of_str("f"), value: std.bytes.of_str("6") }, put("b", "4"),
+    ]
+}
+
+/// `count` rows of one kind, whose keys come in no order, as those of an epoch boundary do.
+@overflow(wrap)
+priv fn many(count: u64, value: u8) -> Vec<Write> {
+    let writes: Vec<Write> = Vec.with_capacity(count)
+    for i in 0..count {
+        let key = std.bytes.Bytes.with_capacity(29)
+        key.push_byte(0x81)
+        key.push_u64_be(i * 0x9E37_79B9_7F4A_7C15)
+        key.push_u64_be(i)
+        writes.push(.Put { key: key.into_vec(), value: Vec.filled(40, value) })
+    }
+    writes
+}
+
 priv fn all(db: Store) -> str needs { Native } fails { Error } {
     let out = ""
     for entry in db.state_scan([], 100)? {
@@ -30,6 +60,126 @@ test "a history block taken in slices gives the rows and the undo of one append"
         // The slices wrote the undo entries: a rollback gives the first block back.
         let _ = db.commit(db.tip().point, first, [])?
         assert all(db)? == "a=1;b=1;c=1;"
+        // The same on the worker thread, which puts the record into the batch there.
+        db.commit_in_background()?
+        let again = db.stage_history(history_block(2, second()), 0)?
+        while !again.step(db, 1)? {}
+        db.append_staged(move again)?
+        db.settle()?
+        assert all(db)? == "a=2;c=1;d=1;"
+        let _ = db.commit(db.tip().point, first, [])?
+        assert all(db)? == "a=1;b=1;c=1;"
+    }
+}
+
+test "a staged block leaves the state and the undo of a commit of the same writes" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("staged-mixed")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = Identity { network: "ledger/lab", magic: 1, genesis: [[7; 32]], rollback_window: 4 }
+        let plain = open(dir.join("plain")?, chain, true)?
+        defer plain.close()
+        let staged = open(dir.join("staged")?, chain, true)?
+        defer staged.close()
+        let _ = plain.commit(.Origin, .Origin, [history_block(1, base())])?
+        let _ = staged.commit(.Origin, .Origin, [history_block(1, base())])?
+        let first = plain.tip().point
+        let _ = plain.commit(first, first, [history_block(2, mixed())])?
+        staged.commit_in_background()?
+        let _ = staged.commit_soon(first, first, [history_block(2, [])], true)?
+        while !staged.ready_for_writes() { staged.pump()? }
+        let st = staged.stage_writes(mixed())?
+        let steps: u64 = 0
+        while !st.step(staged, 2)? { steps += 1 }
+        // Eleven writes, two a step.
+        assert steps >= 5
+        staged.write_staged(move st)?
+        staged.settle()?
+        assert all(staged)? == "a=3;b=4;d=2;f=6;" && all(plain)? == all(staged)?
+        assert staged.verify()?.undo_records == plain.verify()?.undo_records
+        let _ = plain.commit(plain.tip().point, first, [])?
+        let _ = staged.commit(staged.tip().point, first, [])?
+        assert all(staged)? == "a=1;b=1;c=1;" && all(plain)? == all(staged)?
+    }
+}
+
+test "a switch drops the offered blocks that the worker does not have, with their staged rows" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("withdrawn")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = Identity { network: "ledger/lab", magic: 1, genesis: [[7; 32]], rollback_window: 4 }
+        let db = open(dir.join("db")?, chain, true)?
+        defer db.close()
+        let _ = db.commit(.Origin, .Origin, [history_block(1, [put("a", "1")])])?
+        let first = db.tip().point
+        db.commit_in_background()?
+        let _ = db.commit_soon(first, first, [history_block(2, [])], true)?
+        let second_point = db.tip().point
+        let _ = db.commit_soon(second_point, second_point, [history_block(3, [put("b", "3")])])?
+        while !db.ready_for_writes() { db.pump()? }
+        let st = db.stage_writes(second())?
+        let _ = st.step(db, 1)?
+        // A switch above the block that waits keeps it, and what is staged for it.
+        let _ = db.commit_soon(db.tip().point, second_point, [fork_block(3, 103, 2, [put("c", "3")])])?
+        assert db.awaits_writes() && db.height() == 3
+        while !st.step(db, 1)? {}
+        let commits = db.commits().count
+        db.write_staged(move st)?
+        db.settle()?
+        assert db.commits().count == commits + 2 && all(db)? == "a=2;c=3;d=1;"
+        // A switch from the block that waits drops it: nothing of it reaches the disk.
+        let third = db.tip().point
+        let _ = db.commit_soon(third, third, [fork_block(4, 4, 103, [])], true)?
+        while !db.ready_for_writes() { db.pump()? }
+        let dropped = db.stage_writes([put("a", "4"), put("e", "4")])?
+        let _ = dropped.step(db, 1)?
+        let before = db.commits().count
+        let _ = db.commit_soon(db.tip().point, third, [fork_block(4, 104, 103, [put("f", "4")])])?
+        assert !db.awaits_writes() && db.height() == 4
+        assert (try dropped.step(db, 1)) is .Err(.StaleTip)
+        db.settle()?
+        assert db.commits().count == before + 1 && all(db)? == "a=2;c=3;d=1;f=4;"
+        // A switch below the durable tip drops the offered blocks first, then rolls back.
+        let _ = db.commit(db.tip().point, first, [])?
+        let _ = db.commit_soon(first, first, [history_block(2, [])], true)?
+        let _ = db.commit_soon(db.tip().point, .Origin, [fork_block(1, 101, 0, [put("z", "1")])])?
+        db.settle()?
+        assert !db.awaits_writes() && db.height() == 1 && all(db)? == "z=1;"
+    }
+}
+
+@timeout(ms: 120000)
+test "no call of a staged commit of many rows holds the caller for long" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("staged-many")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = Identity { network: "ledger/lab", magic: 1, genesis: [[7; 32]], rollback_window: 4 }
+        let db = open(dir.join("db")?, chain, true)?
+        defer db.close()
+        let _ = db.commit(.Origin, .Origin, [history_block(1, many(400_000, 1))])?
+        let first = db.tip().point
+        db.commit_in_background()?
+        let _ = db.commit_soon(first, first, [history_block(2, [])], true)?
+        while !db.ready_for_writes() { db.pump()? }
+        let st = db.stage_writes(many(400_000, 2))?
+        let longest: u64 = 0
+        loop {
+            let started = std.perf.now_ns()
+            let done = st.step(db, 1_024)?
+            longest = std.num.max(longest, std.perf.now_ns() - started)
+            if done { break }
+        }
+        let started = std.perf.now_ns()
+        db.write_staged(move st)?
+        longest = std.num.max(longest, std.perf.now_ns() - started)
+        while !db.settled() {
+            let turn = std.perf.now_ns()
+            db.pump()?
+            longest = std.num.max(longest, std.perf.now_ns() - turn)
+        }
+        // A turn that builds the batch of all rows, or drops them, takes more than 100 ms here.
+        assert longest < 50_000_000
+        assert db.durable_height() == 2
     }
 }
 

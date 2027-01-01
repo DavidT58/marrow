@@ -235,10 +235,11 @@ pub fn History.change(h: History, height: u64) -> Option<view ledger.Change> fro
 
 /// Makes `fork` plus `candidate`, blocks in their original bytes, the stored branch when the
 /// ledger accepts every block and chain selection prefers the new tip to `expected`, the current
-/// one. The store changes only then, in one synced write; otherwise `state` is back on the
-/// current branch on return. Clears the ledger's pending transactions before the ledger moves:
-/// admit them again afterwards. Header proofs from the candidate are optional.
-/// The ledger rechecks the binding to each block and its actual branch.
+/// one. The store changes only then: it drops the offered blocks above `fork` that its worker does
+/// not have, and moves the rest in one synced write. Otherwise `state` is back on the current
+/// branch on return. Clears the ledger's pending transactions before the ledger moves: admit them
+/// again afterwards. Header proofs from the candidate are optional. The ledger rechecks the binding
+/// to each block and its actual branch.
 pub fn History.adopt(
     mut h: History,
     mut db: store.Store,
@@ -249,9 +250,6 @@ pub fn History.adopt(
     proofs: [forecast.Prepared] = [],
 ) -> Outcome needs { store.Native, headers.Native, plutus.Native, std.tasks.Tasks } fails { Error } {
     if h.unusable { fail .Unusable }
-    // The records of the newest block come before a change that reads them or the ledger they are
-    // built from: a rollback, and every block while they are built.
-    if h.builds_rows() || fork != h.head.point { h.finish_rows(mut db, state)? }
     if expected != h.head { fail .StaleTip }
     if db.tip() != h.head || db.height() != h.base + h.journals.len() {
         fail .Diverged { reason: "the store is not where the history left it" }
@@ -268,6 +266,13 @@ pub fn History.adopt(
     if candidate.is_empty() || (forks && claims_below(candidate[candidate.len() - 1], h.head.number)) {
         return .NotPreferred
     }
+    // The records of the newest block are built from the ledger, so they come before the next one.
+    // A switch that replaces that block instead drops them: the store withdraws the block. A
+    // builder reads the ledger that the switch moves, so it starts over if the block stays.
+    if !forks && h.builds_rows() { h.finish_rows(mut db, state)? }
+    let drops = db.waiting_height() > target
+    let rebuild = forks && h.builds_rows()
+    if rebuild { h.rows = .None }
 
     let ours = state.selection()
     let old_height = db.height()
@@ -284,14 +289,15 @@ pub fn History.adopt(
     let writes: std.VecDeque<Vec<store.Write>> = std.VecDeque.new()
     let checking = std.perf.now_ns()
     // At the tip, a block that crosses an epoch goes to the store before its index records, so
-    // that it reaches the peers first: [[History.write_rows]] builds them in the turns after.
-    let may_defer = db.in_background() && !forks && fork == h.head.point && h.rows.is_none()
+    // that it reaches the peers first: [[History.write_rows]] builds them in the turns after. So
+    // does a switch that the store takes as an extension, with no block above the fork on its
+    // worker.
+    let may_defer = db.in_background() && target >= db.handed_height() && (h.rows.is_none() || drops)
     let refused = try {
-        judge(mut state, mut db, ours, candidate, proofs, mut applied, mut writes, may_defer)?
+        judge(mut state, mut db, ours, candidate, proofs, mut applied, mut writes, forks, may_defer)?
     } catch {
         e => {
-            h.restore(db, mut state, mut applied, old_height)?
-            h.unusable = false
+            h.stay(db, mut state, mut applied, old_height, rebuild)?
             fail e
         },
     }
@@ -300,8 +306,7 @@ pub fn History.adopt(
     h.totals.max_validation_ns = std.num.max(h.totals.max_validation_ns, validation_ns)
     match move refused {
         .Some(outcome) => {
-            h.restore(db, mut state, mut applied, old_height)?
-            h.unusable = false
+            h.stay(db, mut state, mut applied, old_height, rebuild)?
             return outcome
         },
         .None => {},
@@ -331,6 +336,8 @@ pub fn History.adopt(
         keep(mut h, move change, raw.view_of())?
     }
     h.trim(head.number, db.immutable_height())
+    // The store withdrew the block whose records waited.
+    if drops { h.rows = .None }
     if later { h.rows = .Some(.Build(ledgerindex.Builder.new())) }
     // It starts once this block and its index records are durable.
     h.recorder.schedule_paged(state.height)
@@ -416,16 +423,17 @@ priv fn judge(
     proofs: [forecast.Prepared],
     mut applied: std.VecDeque<ledger.Change>,
     mut writes: std.VecDeque<Vec<store.Write>>,
+    forks: bool,
     may_defer: bool,
 ) -> Option<Outcome> needs { store.Native, headers.Native, plutus.Native, std.tasks.Tasks } fails { Error } {
     state.run_scripts_ahead()
-    let found = try judge_once(mut state, mut db, ours, candidate, proofs, mut applied, mut writes, may_defer)
+    let found = try judge_once(mut state, mut db, ours, candidate, proofs, mut applied, mut writes, forks, may_defer)
     if state.settle_scripts().is_none() { return found? }
     // The ledger went on with a wrong verdict of a block, so that any result can be wrong. Each script
     // in its turn gives the right one.
     while applied.pop_back() is .Some(change) { undo(mut state, move change)? }
     writes.clear()
-    judge_once(mut state, mut db, ours, candidate, proofs, mut applied, mut writes, may_defer)?
+    judge_once(mut state, mut db, ours, candidate, proofs, mut applied, mut writes, forks, may_defer)?
 }
 
 priv fn judge_once(
@@ -436,6 +444,7 @@ priv fn judge_once(
     proofs: [forecast.Prepared],
     mut applied: std.VecDeque<ledger.Change>,
     mut writes: std.VecDeque<Vec<store.Write>>,
+    forks: bool,
     may_defer: bool,
 ) -> Option<Outcome> needs { store.Native, headers.Native, plutus.Native, std.tasks.Tasks } fails { Error } {
     let ahead = ledger.Ahead.new(state)
@@ -446,14 +455,15 @@ priv fn judge_once(
         defer verifying.join_ok()
         defer ahead.stop()
         let ready = ahead.ready()
-        apply_candidate(mut state, mut db, ours, candidate, proofs, mut applied, mut writes, may_defer, mut ready)?
+        apply_candidate(mut state, mut db, ours, candidate, proofs, mut applied, mut writes, forks, may_defer, mut ready)?
     }
 }
 
 /// Applies `candidate` to the forked ledger, keeping the journals in `applied` and the index
 /// records of each block in `writes`; with `may_defer`, none for a last block that crosses an
 /// epoch. `.None` when chain selection prefers the result to `ours`, otherwise why the store keeps
-/// its branch. Between two blocks the commit of earlier ones goes on.
+/// its branch. Between two blocks the commit of earlier ones goes on, unless the candidate
+/// `forks`: its switch can still withdraw them.
 priv fn apply_candidate(
     mut state: ledger.State,
     mut db: store.Store,
@@ -462,11 +472,12 @@ priv fn apply_candidate(
     proofs: [forecast.Prepared],
     mut applied: std.VecDeque<ledger.Change>,
     mut writes: std.VecDeque<Vec<store.Write>>,
+    forks: bool,
     may_defer: bool,
     mut ready: ledger.Ready,
 ) -> Option<Outcome> needs { store.Native, headers.Native, plutus.Native } fails { Error } {
     for i in 0..candidate.len() {
-        if i > 0 { db.advance() catch { e => fail .Store { error: e } } }
+        if i > 0 && !forks { db.advance() catch { e => fail .Store { error: e } } }
         let next = try {
             if i < proofs.len() { state.apply_ahead(candidate[i], proofs[i], mut ready)? }
             else { state.apply_ahead(candidate[i], .Direct, mut ready)? }
@@ -497,6 +508,21 @@ priv fn apply_candidate(
         .Some(mine) => theirs is .Some(new) && consensus.prefer(mine, new).is_some(),
     }
     if preferred { .None } else { .Some(.NotPreferred) }
+}
+
+// Back on the stored branch, which a refused candidate or a failed check leaves: see
+// [[History.adopt]]. The records of its newest block are built again with `rebuild`.
+priv fn History.stay(
+    mut h: History,
+    db: store.Store,
+    mut state: ledger.State,
+    mut applied: std.VecDeque<ledger.Change>,
+    height: u64,
+    rebuild: bool,
+) needs { store.Native, headers.Native, plutus.Native, std.tasks.Tasks } fails { Error } {
+    h.restore(db, mut state, mut applied, height)?
+    if rebuild { h.rows = .Some(.Build(ledgerindex.Builder.new())) }
+    h.unusable = false
 }
 
 /// Undoes the candidate blocks and replays the original ones up to `height` from the store.

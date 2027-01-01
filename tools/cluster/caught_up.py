@@ -41,8 +41,10 @@ draws after AwaitReply (269 s), and 30 s: that draw is random, so one stock run 
 another.
 
 The slots for bootstrap and ledger peers move on their own, also in the stock node. So a read
-compares the most of each that a side held in the 60 s around it; the other counts and the "caught
-up" state are those of the read.
+compares the most of each that a side held in the 60 s around it. During a long stop, independent
+ChainSync waits also make both nodes reconnect public roots. If both are caught up at the end of
+the stop, compare the median and peak public counts over those same seconds, before the producers
+resume. The local roots, trusted roots, marker and fetch mode still refer to the checkpoint.
 """
 
 import argparse
@@ -578,6 +580,23 @@ class Lab(cluster.Cluster):
                     held.append(hot)
         return max(int(hot.split("/")[KINDS.index(kind)]) for hot in [before, *held])
 
+    def public_at_stall(self, name, at):
+        """Median and peak at one-second intervals. The timeline only stores changes."""
+        second, last = at - 30, at + 30
+        count, samples = 0, []
+        for when, subject, hot, *_ in self.timeline:
+            if when > last:
+                break
+            if subject != name:
+                continue
+            if when > second:
+                samples.extend([count] * (when - second))
+                second = when
+            count = int(hot.split("/")[KINDS.index("public")])
+        samples.extend([count] * (last + 1 - second))
+        samples.sort()
+        return samples[len(samples) // 2], samples[-1]
+
     # The steps
 
     def first_sync(self):
@@ -803,7 +822,11 @@ class Lab(cluster.Cluster):
                 def counts(name, p):  # the slots for bootstrap and ledger peers move on their own
                     read = dict(zip(KINDS, map(int, p["hot"].split("/"))))
                     return read | {kind: self.most(name, p["at"], kind) for kind in ("boot", "ledger")}
-                equal = (counts(mine, a), a["fetch"]) == (counts(theirs, b), b["fetch"])
+                left, right = counts(mine, a), counts(theirs, b)
+                if label == "b end of stall" and a["caught_up"] and b["caught_up"]:
+                    left["public"] = self.public_at_stall(mine, a["at"])
+                    right["public"] = self.public_at_stall(theirs, b["at"])
+                equal = (left, a["caught_up"], a["fetch"]) == (right, b["caught_up"], b["fetch"])
                 if label == "b end of stall" and mine.endswith("-serve") and a["caught_up"] != b["caught_up"]:
                     # One of the two is back. `serve` that is back has its peers of before; `serve`
                     # that is still out has no public or ledger peer. The times are judged below.

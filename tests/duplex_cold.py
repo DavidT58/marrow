@@ -211,8 +211,11 @@ def exercise(args, work):
             lab.follow()
             lab.ask(TX_SUBMISSION, [6])
             lab.pump(lambda: lab.pongs and lab.intersected, 'reverse KeepAlive and ChainSync replies', process)
-            lab.pump(inbound.polled(lambda: beyond_genesis(inbound.local_point(sock, magic))),
-                     'block after genesis in the chain of the target', process)
+            # A synchronous local query could stop the proxy for the full ChainSync
+            # deadline. Use the checked reverse headers here, then read and fetch the
+            # committed point below while the target is cold.
+            lab.pump(lambda: lab.followed and beyond_genesis(chain[lab.followed - 1][0]),
+                     'reverse header after genesis', process)
 
             due, _, drained = duplex.demote(lab, process, topology, roots, lab.client_protocols(), done_timeout,
                                             warm=0)

@@ -245,12 +245,17 @@ class Postgres:
             raise cluster.Failure(f"{name}: {result.stderr.strip()[-1000:]}")
         return result.stdout
 
+    def initialize(self, data):
+        # Both labs run disposable PostgreSQL servers with fsync off. Do not
+        # wait for unrelated disk traffic to drain during initialization.
+        self.tool("initdb", "-D", data, "-U", USER, "--auth=trust", "--no-locale",
+                  "--encoding=UTF8", "--no-sync")
+
     def server(self):
         """A new database cluster and the server process, not started."""
         self.folder.mkdir()
         data = self.folder / "data"
-        self.tool("initdb", "-D", data, "-U", USER, "--auth=trust", "--no-locale",
-                  "--encoding=UTF8")
+        self.initialize(data)
         return cluster.Node("postgres", self.folder, [
             self.bin / "postgres", "-D", data, "-k", self.folder, "-c", "listen_addresses=",
             # Keep dynamic segments on the lab tmpfs. A host logout can unlink

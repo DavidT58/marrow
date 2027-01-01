@@ -177,8 +177,7 @@ class Postgres(dbsync.Postgres):
         data = self.folder / "data"
         if not data.is_dir():
             self.folder.mkdir(parents=True, exist_ok=True)
-            self.tool("initdb", "-D", data, "-U", dbsync.USER, "--auth=trust", "--no-locale",
-                      "--encoding=UTF8")
+            self.initialize(data)
         return cluster.Node("postgres", self.folder, [
             self.bin / "postgres", "-D", data, "-k", self.sockets, "-c", "listen_addresses=",
             "-c", "dynamic_shared_memory_type=mmap", "-c", "jit=off", "-c", "fsync=off",

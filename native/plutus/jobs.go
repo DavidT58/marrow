@@ -14,7 +14,8 @@ import (
 
 // A job runs scripts on a worker goroutine, so that the loop of the caller stays free. The
 // caller polls it and ends it. Each queue has its own workers: a flood of estimates does not
-// delay the scripts of pending transactions.
+// delay the scripts of pending transactions. On a small host a caller that waits for a block job
+// runs waiting block jobs itself (callerHelps).
 
 const (
 	estimateQueue uint32 = 0
@@ -28,6 +29,12 @@ var queueLimits = [...]struct{ workers, waiting int }{
 	// The ledger applies the blocks meanwhile, on a processor of its own.
 	blockQueue: {workers: min(max(runtime.GOMAXPROCS(0)-1, 1), 8), waiting: 256},
 }
+
+// A caller that waits for a block job runs waiting block jobs itself when the block queue has at
+// most two workers, as on a host of up to three processors: its thread is idle then, and else the
+// jobs of a block run one or two at a time. With three workers it gained under 0.5 ms on the
+// preprod blocks that it was measured on.
+var callerHelps = queueLimits[blockQueue].workers <= 2
 
 // The verdicts of the last batches of the pending queue are kept, by the digest of their bytes:
 // the ledger validates a transaction again after its job, after each new block, and in the block
@@ -188,22 +195,54 @@ func work(queue uint32) {
 		for len(jobs.queues[queue]) == 0 {
 			jobs.queued[queue].Wait()
 		}
-		j := jobs.queues[queue][0]
-		jobs.queues[queue] = slices.Delete(jobs.queues[queue], 0, 1)
+		j := next(queue)
 		jobs.Unlock()
-		began := time.Now()
-		if j.batch != nil {
-			var ok bool
-			j.runs, ok = readBatch(j.batch)
-			j.batch, j.bad = nil, !ok
+		j.execute()
+	}
+}
+
+// next takes the oldest waiting job of a queue, or nil. The caller holds the lock.
+func next(queue uint32) *job {
+	if len(jobs.queues[queue]) == 0 {
+		return nil
+	}
+	j := jobs.queues[queue][0]
+	jobs.queues[queue] = slices.Delete(jobs.queues[queue], 0, 1)
+	return j
+}
+
+// execute reads the batch of a block job, runs its scripts and ends the job.
+func (j *job) execute() {
+	began := time.Now()
+	if j.batch != nil {
+		var ok bool
+		j.runs, ok = readBatch(j.batch)
+		j.batch, j.bad = nil, !ok
+	}
+	j.run()
+	j.micros = time.Since(began).Microseconds()
+	j.runs = nil
+	if j.queue == pendingQueue && j.ctx.Err() == nil && !j.over {
+		keep(j.digest, keptBatch{j.results, j.micros})
+	}
+	close(j.done)
+}
+
+// help runs waiting block jobs on the caller's thread while it waits for j.
+func (j *job) help() {
+	for {
+		select {
+		case <-j.done:
+			return
+		default:
 		}
-		j.run()
-		j.micros = time.Since(began).Microseconds()
-		j.runs = nil
-		if queue == pendingQueue && j.ctx.Err() == nil && !j.over {
-			keep(j.digest, keptBatch{j.results, j.micros})
+		jobs.Lock()
+		other := next(blockQueue)
+		jobs.Unlock()
+		if other == nil {
+			return
 		}
-		close(j.done)
+		other.execute()
 	}
 }
 
@@ -259,6 +298,9 @@ func pollJob(id uint64, wait bool) int32 {
 		return jobUnknown
 	}
 	if wait {
+		if callerHelps && j.queue == blockQueue {
+			j.help()
+		}
 		<-j.done
 	}
 	select {
@@ -292,7 +334,7 @@ func jobResult(id, i uint64) (verdict, bool) {
 }
 
 // jobMicros is how long the scripts of a finished job ran, but not in the call that started it:
-// by a worker, or earlier for kept verdicts.
+// by a worker or a waiting caller, or earlier for kept verdicts.
 func jobMicros(id uint64) int64 {
 	j := liveJob(id)
 	if j == nil {

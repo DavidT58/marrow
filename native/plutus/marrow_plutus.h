@@ -138,7 +138,8 @@ uint64_t marrow_plutus_job_start(const uint8_t *batch, size_t batch_len,
                                  uint32_t quick_ms);
 
 /* A MARROW_PLUTUS_JOB_* value; with wait != 0 the call first blocks until the
- * job is done. */
+ * job is done. On a host of up to three processors, while it waits for a job of
+ * the block queue, it runs waiting jobs of that queue itself. */
 int32_t marrow_plutus_job_poll(uint64_t job, int32_t wait);
 
 /* The verdict and units of script `index` of a done job, as
@@ -147,7 +148,8 @@ int32_t marrow_plutus_job_result(uint64_t job, uint64_t index,
                                  int64_t *used_cpu, int64_t *used_memory);
 
 /* How long the scripts of a done job ran, in microseconds, but not in the call
- * that started it: by a worker, or in an earlier job whose verdicts it has. */
+ * that started it: by a worker or a waiting caller, or in an earlier job whose
+ * verdicts it has. */
 uint64_t marrow_plutus_job_micros(uint64_t job);
 
 /* Stops the job and forgets it. */

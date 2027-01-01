@@ -172,6 +172,41 @@ func TestEndedWaitingJobFreesItsPlace(t *testing.T) {
 	}
 }
 
+// On a small host a caller that waits for a block job runs waiting block jobs itself: every block
+// worker here is busy with a script that never ends, so only the caller can run the next job.
+func TestWaitingCallerRunsBlockJobs(t *testing.T) {
+	defer func(helps bool) { callerHelps = helps }(callerHelps)
+	callerHelps = true
+	long := endlessRun(t, math.MaxInt64)
+	var ids []uint64
+	defer func() {
+		for _, id := range ids {
+			endJob(id)
+		}
+	}()
+	for range queueLimits[blockQueue].workers {
+		ids = append(ids, startJob(batchOf(t, long), 16, blockQueue, 0))
+	}
+	for waiting := -1; waiting != 0; time.Sleep(time.Millisecond) {
+		jobs.Lock()
+		waiting = len(jobs.queues[blockQueue])
+		jobs.Unlock()
+	}
+	// A budget that no other test keeps a verdict for, which would end the job at its start.
+	quick := startJob(batchOf(t, endlessRun(t, 1_000_123)), 16, blockQueue, 0)
+	ids = append(ids, quick)
+	done := make(chan int32, 1)
+	go func() { done <- pollJob(quick, true) }()
+	select {
+	case got := <-done:
+		if got != jobDone {
+			t.Fatalf("state %d", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the waiting caller did not run the job")
+	}
+}
+
 func pollWithin(id uint64, limit time.Duration) int32 {
 	for end := time.Now().Add(limit); ; time.Sleep(time.Millisecond) {
 		if got := pollJob(id, false); got != jobRunning || time.Now().After(end) {

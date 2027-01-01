@@ -101,8 +101,9 @@ priv struct Paged {
     digested: u64 = 0
 }
 
+// `Wait`: the next page of outputs is not read yet.
 @derive(Copy)
-priv enum Progress { More, Closed, Gone }
+priv enum Progress { More, Wait, Closed, Gone }
 
 /// Short rollback windows can mature a checkpoint long before the usual
 /// 32,768-block interval. Use at most 40 windows as the base spacing, with
@@ -258,13 +259,21 @@ priv fn Paged.add_ledger(mut p: Paged, mut pending: store.CheckpointWrite, state
     .More
 }
 
-/// Adds the next page of outputs to the record, and at the end its checksum.
-priv fn Paged.add_page(mut p: Paged, db: store.Store, mut pending: store.CheckpointWrite) -> Progress
+/// Adds the next page of outputs to the record, and at the end its checksum. In the node's loop, a
+/// thread of the store reads the pages ahead.
+priv fn Paged.add_page(mut p: Paged, mut db: store.Store, mut pending: store.CheckpointWrite) -> Progress
     needs { headers.Native, store.Native } fails { Error } {
-    let page = try { ledgerindex.output_page(db, p.view, p.from.view_of(), PAGE_OUTPUTS)? } catch {
+    let read: Option<Vec<store.Entry>> = try {
+        if db.in_background() {
+            ledgerindex.output_page_ahead(mut db, p.view, p.from.view_of(), PAGE_OUTPUTS)?
+        } else {
+            .Some(ledgerindex.output_page(db, p.view, p.from.view_of(), PAGE_OUTPUTS)?)
+        }
+    } catch {
         store.Error.SnapshotGone => return .Gone,
         e => fail Error.Store { error: e },
     }
+    let .Some(page) = read else { return .Wait }
     if page.is_empty() {
         if p.left != 0 { fail bad_record(p.height, "the index lacks outputs of the ledger") }
         while p.chain_block()? {}
@@ -294,7 +303,7 @@ priv fn Paged.add_page(mut p: Paged, db: store.Store, mut pending: store.Checkpo
 
 /// Writes the next turn of a capture: parts of its ledger or pages of outputs, and one chunk. In
 /// `bulk`, as many of those as fit in BULK_TURN_NS. True when the writer has work that it can do at
-/// once: not while only the store's file thread or worker can go on. `state` is the ledger of the
+/// once: not while only the store's threads can go on. `state` is the ledger of the
 /// writer of `db`.
 pub fn Recorder.write_part(mut s: Recorder, mut db: store.Store, state: ledger.State, bulk: bool = false) -> bool
     needs { headers.Native, store.Native } fails { Error } {
@@ -318,13 +327,14 @@ priv fn Recorder.write_step(mut s: Recorder, mut db: store.Store, state: ledger.
         s.start_paged(mut db, state)?
     }
     let .Some(pending) = s.writing.take() else { return false }
+    let reading = false
     if s.paged.take() is .Some(paged) {
         // One block at most, so that the digests spread over the turns.
         paged.chain_block()?
         let progress: Progress = .More
         while progress is .More && pending.backlog() < BACKLOG_BYTES && std.perf.now_ns().saturating_sub(started) < SLICE_NS {
             if paged.head.is_none() {
-                progress = paged.add_page(db, mut pending)?
+                progress = paged.add_page(mut db, mut pending)?
                 continue
             }
             progress = paged.add_ledger(mut pending, state)?
@@ -335,8 +345,9 @@ priv fn Recorder.write_step(mut s: Recorder, mut db: store.Store, state: ledger.
                 break
             }
         }
+        reading = progress is .Wait
         match progress {
-            .More => s.paged = .Some(move paged),
+            .More | .Wait => s.paged = .Some(move paged),
             .Closed => db.release(paged.view),
             // The ledger changed before it was written, or the view is gone: a later block starts
             // over.
@@ -362,7 +373,7 @@ priv fn Recorder.write_step(mut s: Recorder, mut db: store.Store, state: ledger.
     } else {
         s.writing = .Some(move pending)
     }
-    !done && (!blocked || s.paged.is_some() && backlog < BACKLOG_BYTES)
+    !done && !reading && (!blocked || s.paged.is_some() && backlog < BACKLOG_BYTES)
 }
 
 // A capture whose file the disk refused ends here; the next one starts over at its time.

@@ -29,6 +29,11 @@ void rocksdb_free(void *ptr);
 const char *rocksdb_pinnableslice_value(const rocksdb_pinnableslice_t *slice, size_t *len);
 const char *rocksdb_iter_key(const rocksdb_iterator_t *iter, size_t *len);
 const char *rocksdb_iter_value(const rocksdb_iterator_t *iter, size_t *len);
+unsigned char rocksdb_iter_valid(const rocksdb_iterator_t *iter);
+void rocksdb_iter_seek(rocksdb_iterator_t *iter, const char *key, size_t len);
+void rocksdb_iter_next(rocksdb_iterator_t *iter);
+void rocksdb_iter_get_error(const rocksdb_iterator_t *iter, char **error);
+void rocksdb_iter_destroy(rocksdb_iterator_t *iter);
 typedef struct rocksdb_t rocksdb_t;
 typedef struct rocksdb_options_t rocksdb_options_t;
 rocksdb_options_t *rocksdb_options_create(void);
@@ -39,6 +44,7 @@ rocksdb_t *rocksdb_open(const rocksdb_options_t *options, const char *path, char
 void rocksdb_close(rocksdb_t *db);
 typedef struct rocksdb_writeoptions_t rocksdb_writeoptions_t;
 typedef struct rocksdb_writebatch_t rocksdb_writebatch_t;
+rocksdb_iterator_t *rocksdb_create_iterator(rocksdb_t *db, const rocksdb_readoptions_t *options);
 rocksdb_writeoptions_t *rocksdb_writeoptions_create(void);
 void rocksdb_writeoptions_set_sync(rocksdb_writeoptions_t *options, unsigned char value);
 void rocksdb_writeoptions_destroy(rocksdb_writeoptions_t *options);
@@ -702,4 +708,157 @@ void marrow_store_writer_stop(struct marrow_store_writer *w) {
     (void)pthread_mutex_unlock(&w->lock);
     (void)pthread_join(w->thread, NULL);
     writer_free(w);
+}
+
+// A thread that reads ahead the pages of a scan of a snapshot: the state records from a key while
+// they keep its first byte, in order, as `merged` of pin.blood reads them. It keeps SCAN_PAGES pages
+// at most and reads on when one is taken. The iterator holds the records of its snapshot by itself.
+#define SCAN_PAGES 32
+
+struct marrow_store_scan {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    // The thread waits on it for a free page.
+    pthread_cond_t turn;
+    rocksdb_iterator_t *iter;
+    // The key of the first record, with the kind byte of the state.
+    struct buffer from;
+    uint64_t limit;
+    // `count` pages wait from `first` on. A page holds each record as a big-endian u64 of the two
+    // lengths (the key without the kind byte, then the value) and their bytes. An empty page ends
+    // the scan.
+    struct buffer pages[SCAN_PAGES];
+    unsigned first, count;
+    int quit;
+    // A failed read or a lack of memory ends the scan.
+    int64_t failed;
+    char *error;
+};
+
+static int64_t scan_page(struct marrow_store_scan *s, struct buffer *page, char **error) {
+    const uint8_t *from = s->from.data;
+    buffer_reset(page);
+    for (uint64_t rows = 0; rows < s->limit && rocksdb_iter_valid(s->iter); rows++) {
+        size_t klen, vlen;
+        const char *key = rocksdb_iter_key(s->iter, &klen);
+        if (klen < 2 || (uint8_t)key[0] != from[0] || (uint8_t)key[1] != from[1]) break;
+        const char *value = rocksdb_iter_value(s->iter, &vlen);
+        uint64_t lens = __builtin_bswap64((uint64_t)(klen - 1) << 32 | vlen);
+        if (!buffer_put(page, &lens, sizeof lens) || !buffer_put(page, key + 1, klen - 1) ||
+            !buffer_put(page, value, vlen))
+            return -ENOMEM;
+        rocksdb_iter_next(s->iter);
+    }
+    if (page->len == 0) rocksdb_iter_get_error(s->iter, error);
+    return 0;
+}
+
+static void *scan_run(void *arg) {
+    struct marrow_store_scan *s = arg;
+    rocksdb_iter_seek(s->iter, (const char *)s->from.data, s->from.len);
+    int ended = 0;
+    (void)pthread_mutex_lock(&s->lock);
+    while (!s->quit && !ended) {
+        if (s->count == SCAN_PAGES) {
+            (void)pthread_cond_wait(&s->turn, &s->lock);
+            continue;
+        }
+        struct buffer *page = &s->pages[(s->first + s->count) % SCAN_PAGES];
+        (void)pthread_mutex_unlock(&s->lock);
+        char *error = NULL;
+        int64_t failed = scan_page(s, page, &error);
+        (void)pthread_mutex_lock(&s->lock);
+        if (failed != 0 || error != NULL) {
+            s->failed = failed;
+            s->error = error;
+            ended = 1;
+        } else {
+            ended = page->len == 0;
+            s->count++;
+        }
+    }
+    (void)pthread_mutex_unlock(&s->lock);
+    return NULL;
+}
+
+static void scan_free(struct marrow_store_scan *s) {
+    rocksdb_iter_destroy(s->iter);
+    for (unsigned i = 0; i < SCAN_PAGES; i++) free(s->pages[i].data);
+    free(s->from.data);
+    if (s->error != NULL) rocksdb_free(s->error);
+    (void)pthread_cond_destroy(&s->turn);
+    (void)pthread_mutex_destroy(&s->lock);
+    free(s);
+}
+
+// Starts the scan of `options` from the state key `from`, at least two bytes, in pages of `limit`
+// records. NULL when the thread does not start.
+struct marrow_store_scan *marrow_store_scan_start(rocksdb_t *db, const rocksdb_readoptions_t *options,
+                                                  const uint8_t *from, size_t len, uint64_t limit) {
+    struct marrow_store_scan *s = calloc(1, sizeof *s);
+    if (s == NULL) return NULL;
+    (void)pthread_mutex_init(&s->lock, NULL);
+    (void)pthread_cond_init(&s->turn, NULL);
+    s->iter = rocksdb_create_iterator(db, options);
+    s->limit = limit;
+    if (!buffer_put(&s->from, from, len) || pthread_create(&s->thread, NULL, scan_run, s) != 0) {
+        scan_free(s);
+        return NULL;
+    }
+    return s;
+}
+
+// The length of the next page, -1 while it is not read, or -2 after a failure.
+int64_t marrow_store_scan_ready(struct marrow_store_scan *s) {
+    (void)pthread_mutex_lock(&s->lock);
+    int64_t len = s->count != 0 ? (int64_t)s->pages[s->first].len : s->failed != 0 || s->error != NULL ? -2 : -1;
+    (void)pthread_mutex_unlock(&s->lock);
+    return len;
+}
+
+// After -2 of marrow_store_scan_ready: the negated errno, or 0 with the message of RocksDB in
+// *error, to free with marrow_store_error_take.
+int64_t marrow_store_scan_failure(struct marrow_store_scan *s, char **error) {
+    (void)pthread_mutex_lock(&s->lock);
+    int64_t failed = s->failed;
+    *error = s->error;
+    s->error = NULL;
+    (void)pthread_mutex_unlock(&s->lock);
+    return failed;
+}
+
+// The two lengths of the record at `at` of the next page, whose length marrow_store_scan_ready
+// gave: the key length in the high half, the value length in the low one. The thread does not touch
+// a page that waits.
+uint64_t marrow_store_scan_row(const struct marrow_store_scan *s, size_t at) {
+    uint64_t lens;
+    memcpy(&lens, s->pages[s->first].data + at, sizeof lens);
+    return __builtin_bswap64(lens);
+}
+
+// Copies the key and the value of that record, of the lengths that marrow_store_scan_row gave.
+void marrow_store_scan_copy(const struct marrow_store_scan *s, size_t at, uint8_t *key, size_t klen, uint8_t *value,
+                            size_t vlen) {
+    const uint8_t *data = s->pages[s->first].data + at + sizeof(uint64_t);
+    if (klen != 0) memcpy(key, data, klen);
+    if (vlen != 0) memcpy(value, data + klen, vlen);
+}
+
+// Frees the next page and lets the thread read on.
+void marrow_store_scan_release(struct marrow_store_scan *s) {
+    (void)pthread_mutex_lock(&s->lock);
+    s->first = (s->first + 1) % SCAN_PAGES;
+    s->count--;
+    (void)pthread_cond_signal(&s->turn);
+    (void)pthread_mutex_unlock(&s->lock);
+}
+
+// Ends the scan; a page that the thread reads ends first.
+void marrow_store_scan_stop(struct marrow_store_scan *s) {
+    (void)pthread_mutex_lock(&s->lock);
+    s->quit = 1;
+    (void)pthread_cond_signal(&s->turn);
+    (void)pthread_mutex_unlock(&s->lock);
+    (void)pthread_join(s->thread, NULL);
+    scan_free(s);
 }

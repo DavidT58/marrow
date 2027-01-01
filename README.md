@@ -76,6 +76,10 @@ A node `--config` file selects one of the [six network profiles](DESIGN.md#netwo
 /opt/marrow/bin/marrow check-config --network vector-testnet
 ```
 
+As `cardano-node` does, `run` takes the consensus mode from `ConsensusMode` in the configuration file and runs Praos mode without it. The mode is your choice, not a part of the chain, so a database works in both. Node 10.1, the Prime release, has no consensus modes and runs Praos. `serve` also follows `ConsensusMode`; without it, it takes the mode of the profile, which is Genesis mode on the Cardano networks, as Dingo does. Genesis mode needs a topology of root groups and takes no bootstrap peers.
+
+Marrow starts with a topology that has keys of its own, as the stock nodes do, and names those keys in one warning. `serve` reads absent keys as Dingo does. Every list is optional. A local root without `valency` keeps all its access points. An absent `useLedgerAfterSlot` is 0.
+
 A private chain needs its own manifest. Copy the bundle and replace `share/marrow/manifest.json` in the copy. The manifest gives the network magic, the hard fork epochs and the genesis hashes, in the format of [the profile manifest](fixtures/profiles/manifest.json). [`tools/cluster/cluster.py`](tools/cluster/cluster.py) writes one for its private chain.
 
 For a private chain that starts in Conway, the Alonzo genesis can use either spelling of the execution prices (`priceMemory` and `priceSteps`, or `prMem` and `prSteps`). The same applies to the limits (`memory` and `steps`, or `exUnitsMem` and `exUnitsSteps`). Marrow accepts initial DReps and delegations. Register the stake credentials and pools first. Marrow refuses initial delegations that name unknown accounts or pools, even when a stock node starts with them.

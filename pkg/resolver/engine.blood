@@ -17,11 +17,17 @@ priv enum Found {
 
 priv struct Lookup {
     id: u64
-    /// The name of the open questions: the SRV name, then the chosen target.
+    /// The name of the open questions: one of the search list, then the chosen target of SRV records.
     name: Vec<u8>
     /// Waiting for the SRV records of `name`.
     service: bool
     port: u16
+    /// The name of the query, then the chosen target: what the hosts file and the log name.
+    written: Vec<u8>
+    /// With a search list, the names still to ask, in order.
+    later: Vec<Vec<u8>> = []
+    /// What the name as written gave without an address: the answer when no other name has one.
+    missed: Option<Outcome> = .None
     /// The TTL of the chosen SRV record.
     service_ttl: Option<u32> = .None
     v6: Option<Found> = .None
@@ -73,6 +79,23 @@ priv enum Action {
     Close { txn: u64 },
 }
 
+/// The names that gave no address, told once each until they resolve, as lines for the log.
+priv struct Failures {
+    names: Map<str, bool> = Map.new()
+    lines: Vec<str> = []
+    /// The start of the minute in which `told` lines were added, and the failures left out.
+    since: u64 = 0
+    told: u64 = 0
+    left_out: u64 = 0
+}
+
+/// Names beyond this are forgotten and can be told again.
+priv const FAILED_NAMES: u64 = 1_024
+/// At most this many names are told in a minute.
+priv const LINES_PER_MINUTE: u64 = 10
+/// Lines that nobody takes do not pile up.
+priv const WAITING_LINES: u64 = 32
+
 priv struct Engine {
     servers: Vec<std.sys.SocketAddr>
     hosts: Vec<HostEntry>
@@ -80,63 +103,112 @@ priv struct Engine {
     timing: Timing
     limits: Limits
     rng: std.rand.Rng
+    /// `.Some`: names are asked through the search list.
+    search: Option<Search> = .None
     lookups: Vec<Lookup> = []
     questions: Vec<Question> = []
     cache: Map<Key, Entry> = Map.new()
     txns: u64 = 0
     actions: Vec<Action> = []
     answers: Vec<Answer> = []
+    failures: Failures = Failures {}
 }
 
-/// Replaces the nameservers and hosts entries. Cached answers may belong to another network.
-priv fn configure(mut e: Engine, move servers: Vec<std.sys.SocketAddr>, move hosts: Vec<HostEntry>) {
+/// Replaces the nameservers, hosts entries and search list. Cached answers may belong to another
+/// network.
+priv fn configure(mut e: Engine, move servers: Vec<std.sys.SocketAddr>, move hosts: Vec<HostEntry>,
+    move search: Option<Search>)
+{
     e.servers = servers
     e.hosts = hosts
+    e.search = search
     e.cache = Map.new()
 }
 
 /// Takes one lookup; literals, hosts file names and cached names are answered at once.
 priv fn lookup(mut e: Engine, id: u64, query: peers.Query, now: u64) {
-    if e.lookups.len() >= e.limits.lookups { return give(mut e, id, .Failed { failure: .Busy }) }
     match query {
-        .Host { name, port } => {
-            if (try std.sys.IpAddr.parse(name)) is .Ok(ip) {
-                return resolved(mut e, id, [std.sys.SocketAddr.from_ip(ip, port)], MAX_TTL)
-            }
-            let .Some(wire) = encode_name(name) else { return give(mut e, id, .Failed { failure: .BadName }) }
-            e.lookups.push(Lookup { id, name: wire, service: false, port })
-            enter_addresses(mut e, e.lookups.len() - 1, now)
-        },
-        .Srv { name } => {
-            let .Some(wire) = encode_name(name) else { return give(mut e, id, .Failed { failure: .BadName }) }
-            e.lookups.push(Lookup { id, name: wire, service: true, port: 0 })
-            enter_service(mut e, e.lookups.len() - 1, now)
-        },
+        .Host { name, port } => start_lookup(mut e, id, name, port, false, now),
+        .Srv { name } => start_lookup(mut e, id, name, 0, true, now),
     }
+}
+
+/// [[lookup]] of `name`: the host part of a query, or with `service` an SRV name.
+priv fn start_lookup(mut e: Engine, id: u64, name: str, port: u16, service: bool, now: u64) {
+    if e.lookups.len() >= e.limits.lookups { return refuse(mut e, id, name, .Busy, now) }
+    if !service && (try std.sys.IpAddr.parse(name)) is .Ok(ip) {
+        let outcome = success(e, [std.sys.SocketAddr.from_ip(ip, port)], MAX_TTL)
+        return give(mut e, id, [], move outcome, now)
+    }
+    let .Some(written) = encode_name(name) else { return refuse(mut e, id, name, .BadName, now) }
+    let names: Vec<Vec<u8>> = if e.search is .Some(search) { candidates(name, search) } else { [written.clone()] }
+    let .Some(first) = names.try_remove(0) else { return refuse(mut e, id, name, .NoSuchName, now) }
+    e.lookups.push(Lookup { id, name: first, service, port, written, later: names })
+    let i = e.lookups.len() - 1
+    if service { enter_service(mut e, i, now) } else { enter_addresses(mut e, i, now) }
     pump(mut e, now)
+}
+
+/// Go's name list of a resolver with a search list: a rooted name alone; else the name with each
+/// suffix, and the name as written before them when it has `ndots` dots or more, else after them.
+/// `.onion` names are not asked.
+priv fn candidates(name: str, search: Search) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if name.ends_with(".") {
+        add_candidate(mut out, name)
+        return out
+    }
+    let dots: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dots += 1 }
+    }
+    let first = dots >= search.ndots
+    if first { add_candidate(mut out, name) }
+    for suffix in search.suffixes { add_candidate(mut out, "$name.$suffix") }
+    if !first { add_candidate(mut out, name) }
+    out
+}
+
+/// Adds the wire form of `name`, unless it is an `.onion` name or too long.
+priv fn add_candidate(mut out: Vec<Vec<u8>>, name: str) {
+    let end = if name.ends_with(".") { name.len() - 1 } else { name.len() }
+    if end >= 6 {
+        let onion = true
+        for i in 0..6 {
+            if std.text.ascii_lower(name.byte(end - 6 + i)) != ".onion".byte(i) { onion = false }
+        }
+        if onion { return }
+    }
+    if encode_name(name) is .Some(wire) { out.push(wire) }
 }
 
 /// The SRV step of lookup `i`: the cache, else a question.
 priv fn enter_service(mut e: Engine, i: u64, now: u64) {
     let key = Key { name: e.lookups[i].name.clone(), qtype: TYPE_SRV }
     if cached(e, key, now) is .Some(found) { return choose_target(mut e, i, found.clone(), now) }
-    if e.servers.is_empty() { return finish(mut e, i, .Failed { failure: .NoServers }) }
+    if e.servers.is_empty() { return finish(mut e, i, .Failed { failure: .NoServers }, now) }
     ask(mut e, move key)
 }
 
 /// The address step of lookup `i`: the hosts file, else the cache, else questions.
 priv fn enter_addresses(mut e: Engine, i: u64, now: u64) {
-    let named = hosts_addresses(e.hosts, name_text(e.lookups[i].name), e.families)
+    let named = hosts_addresses(e.hosts, name_text(e.lookups[i].written), e.families)
     if !named.is_empty() {
         let .Some(l) = e.lookups.try_remove(i) else { return }
         let addresses: Vec<std.sys.SocketAddr> = []
         for ip in named { addresses.push(std.sys.SocketAddr.from_ip(ip, l.port)) }
-        return resolved(mut e, l.id, move addresses, l.service_ttl ?? MIN_TTL)
+        let outcome = success(e, move addresses, l.service_ttl ?? MIN_TTL)
+        return give(mut e, l.id, l.written, move outcome, now)
     }
-    if e.servers.is_empty() { return finish(mut e, i, .Failed { failure: .NoServers }) }
+    if e.servers.is_empty() { return finish(mut e, i, .Failed { failure: .NoServers }, now) }
+    ask_addresses(mut e, i, now)
+}
+
+/// Asks for the addresses of the current name of lookup `i`.
+priv fn ask_addresses(mut e: Engine, i: u64, now: u64) {
     if e.families != .V4 { take_or_ask(mut e, i, TYPE_AAAA, now) }
     if e.families != .V6 { take_or_ask(mut e, i, TYPE_A, now) }
-    settle(mut e, i)
+    settle(mut e, i, now)
 }
 
 priv fn take_or_ask(mut e: Engine, i: u64, qtype: u16, now: u64) {
@@ -178,16 +250,39 @@ priv fn add(mut m: Merge, found: Found, port: u16, limit: u64) {
 }
 
 /// Answers lookup `i` once every asked family has its result: one family that fails does not fail
-/// the lookup, as in the reference.
-priv fn settle(mut e: Engine, i: u64) {
+/// the lookup, as in the reference. With a search list, a name without an address gives way to the
+/// next one.
+priv fn settle(mut e: Engine, i: u64, now: u64) {
     if e.families != .V4 && e.lookups[i].v6 is .None || e.families != .V6 && e.lookups[i].v4 is .None { return }
     let .Some(l) = e.lookups.try_remove(i) else { return }
     let merge = Merge {}
     if l.v6 is .Some(found) { add(mut merge, found, l.port, e.limits.addresses) }
     if l.v4 is .Some(found) { add(mut merge, found, l.port, e.limits.addresses) }
-    if !merge.answered { return give(mut e, l.id, .Failed { failure: merge.failure }) }
-    let ttl = if merge.addresses.is_empty() { MIN_TTL } else { l.service_ttl ?? merge.ttl }
-    resolved(mut e, l.id, move merge.addresses, ttl)
+    let empty = merge.addresses.is_empty()
+    let outcome: Outcome = if !merge.answered {
+        .Failed { failure: merge.failure }
+    } else {
+        success(e, move merge.addresses, if empty { MIN_TTL } else { l.service_ttl ?? merge.ttl })
+    }
+    if empty { return without_address(mut e, move l, move outcome, now) }
+    give(mut e, l.id, l.written, move outcome, now)
+}
+
+/// The next name of the search list of lookup `l`, whose current name gave `gave`. After the last
+/// one, the answer is what the name as written gave, as Go reports it.
+priv fn without_address(mut e: Engine, move l: Lookup, move gave: Outcome, now: u64) {
+    let .Some(next) = l.later.try_remove(0) else {
+        let outcome = if l.name != l.written && l.missed is .Some(_) { std.mem.take(mut l.missed) ?? gave } else { gave }
+        return give(mut e, l.id, l.written, move outcome, now)
+    }
+    if l.name == l.written { l.missed = .Some(move gave) }
+    l.name = next
+    l.v6 = .None
+    l.v4 = .None
+    let service = l.service
+    e.lookups.push(move l)
+    let i = e.lookups.len() - 1
+    if service { enter_service(mut e, i, now) } else { ask_addresses(mut e, i, now) }
 }
 
 /// The reference SRV selection: of the targets other than "." with the lowest priority, one drawn
@@ -213,37 +308,103 @@ priv fn pick_service(services: [Service], mut rng: std.rand.Rng) -> Option<u64> 
     .None
 }
 
-/// Replaces the SRV question of lookup `i` by the address questions of one target.
+/// Replaces the SRV question of lookup `i` by the address questions of one target. Without any SRV
+/// record, the next name of the search list.
 priv fn choose_target(mut e: Engine, i: u64, move found: Found, now: u64) {
-    match found {
-        .Failed { failure } => finish(mut e, i, .Failed { failure }),
+    let outcome: Outcome = match found {
+        .Failed { failure } => .Failed { failure },
         .Records { services, .. } => {
-            let .Some(at) = pick_service(services, mut e.rng) else {
-                return finish(mut e, i, .Resolved { addresses: [], ttl_millis: MIN_TTL.to_u64() * 1_000 })
+            if pick_service(services, mut e.rng) is .Some(at) {
+                e.lookups[i].service = false
+                e.lookups[i].name = services[at].target.clone()
+                e.lookups[i].written = services[at].target.clone()
+                e.lookups[i].later = []
+                e.lookups[i].missed = .None
+                e.lookups[i].port = services[at].port
+                e.lookups[i].service_ttl = .Some(services[at].ttl)
+                return enter_addresses(mut e, i, now)
             }
-            e.lookups[i].service = false
-            e.lookups[i].name = services[at].target.clone()
-            e.lookups[i].port = services[at].port
-            e.lookups[i].service_ttl = .Some(services[at].ttl)
-            enter_addresses(mut e, i, now)
+            // A "." target is an answer: the service is not offered here.
+            if !services.is_empty() {
+                return finish(mut e, i, .Resolved { addresses: [], ttl_millis: MIN_TTL.to_u64() * 1_000 }, now)
+            }
+            .Resolved { addresses: [], ttl_millis: MIN_TTL.to_u64() * 1_000 }
         },
     }
-}
-
-priv fn finish(mut e: Engine, i: u64, move outcome: Outcome) {
     let .Some(l) = e.lookups.try_remove(i) else { return }
-    give(mut e, l.id, move outcome)
+    without_address(mut e, move l, move outcome, now)
 }
 
-priv fn give(mut e: Engine, id: u64, move outcome: Outcome) {
+priv fn finish(mut e: Engine, i: u64, move outcome: Outcome, now: u64) {
+    let .Some(l) = e.lookups.try_remove(i) else { return }
+    give(mut e, l.id, l.written, move outcome, now)
+}
+
+/// Hands out the answer of lookup `id` of the wire name `written`, and keeps the log of failures.
+priv fn give(mut e: Engine, id: u64, written: [u8], move outcome: Outcome, now: u64) {
+    if reason(outcome) is .Some(why) {
+        tell(mut e.failures, name_text(written), why, now)
+    } else if !e.failures.names.is_empty() {
+        let _ = e.failures.names.remove(name_text(written))
+    }
     e.answers.push(Answer { id, outcome })
 }
 
+/// Fails lookup `id` of `name`, which asks nothing.
+priv fn refuse(mut e: Engine, id: u64, name: str, failure: Failure, now: u64) {
+    let outcome = Outcome.Failed { failure }
+    if reason(outcome) is .Some(why) { tell(mut e.failures, name.clone(), why, now) }
+    e.answers.push(Answer { id, outcome })
+}
+
+/// Why an answer has no address, for the log.
+priv fn reason(outcome: Outcome) -> Option<str> {
+    let failure = match outcome {
+        .Resolved { addresses, .. } => return if addresses.is_empty() { .Some("no address") } else { .None },
+        .Failed { failure } => failure,
+    }
+    .Some(match failure {
+        .NoSuchName => "no such name",
+        .Timeout => "no reply in time",
+        .Server { rcode } => "the nameserver answered with error $rcode",
+        .Malformed => "a malformed reply",
+        .Unreachable => "the nameserver cannot be reached",
+        .NoServers => "no nameserver is known",
+        .BadName => "not a DNS name",
+        .CnameChain => "a chain of CNAME records that does not end",
+        .Busy => "too many lookups are open",
+    })
+}
+
+priv fn tell(mut f: Failures, move name: str, why: str, now: u64) {
+    if f.names.contains(name) { return }
+    if f.names.len() >= FAILED_NAMES { f.names = Map.new() }
+    new_minute(mut f, now)
+    if f.told < LINES_PER_MINUTE && f.lines.len() < WAITING_LINES {
+        f.told += 1
+        f.lines.push("cannot resolve $name: $why")
+    } else {
+        f.left_out += 1
+    }
+    f.names.insert(move name, true)
+}
+
+/// Starts a new minute of lines when the last one is over, and counts the names left out in it.
+priv fn new_minute(mut f: Failures, now: u64) {
+    if now < f.since + 60_000 { return }
+    if f.left_out > 0 && f.lines.len() < WAITING_LINES {
+        f.lines.push("cannot resolve ${f.left_out} more names")
+        f.left_out = 0
+    }
+    f.since = now
+    f.told = 0
+}
+
 /// A successful answer with the reference TTL range and at most `Limits.addresses` addresses.
-priv fn resolved(mut e: Engine, id: u64, move addresses: Vec<std.sys.SocketAddr>, ttl: u32) {
+priv fn success(e: Engine, move addresses: Vec<std.sys.SocketAddr>, ttl: u32) -> Outcome {
     addresses.truncate(e.limits.addresses)
     let seconds = std.num.clamp(ttl, MIN_TTL, MAX_TTL)
-    give(mut e, id, .Resolved { addresses, ttl_millis: seconds.to_u64() * 1_000 })
+    .Resolved { addresses, ttl_millis: seconds.to_u64() * 1_000 }
 }
 
 /// Starts waiting questions while fewer than the limit are in flight.
@@ -331,7 +492,7 @@ priv fn conclude(mut e: Engine, i: u64, move found: Found, keep: u32, now: u64) 
             choose_target(mut e, j, found.clone(), now)
         } else {
             fill(mut e, j, qtype, found.clone())
-            settle(mut e, j)
+            settle(mut e, j, now)
         }
     }
 }

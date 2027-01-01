@@ -27,7 +27,7 @@ These are starting inputs, not a claim about the current tip. Links identify the
 **Network magic is not a chain identifier.** Cardano mainnet, Prime mainnet and both Vector networks also share the `Mainnet` address network ID. Do not select a profile from a `--mainnet` flag, address prefix, directory name or handshake alone.
 
 1. Bind a profile name to a reviewed manifest of genesis files, expected digests, network magic, protocol settings and hard-fork overrides. Use the reference hashing method for each file. Preserve the original bytes. A supplied name and supplied files must agree. In a launch mode with no name, require one unambiguous manifest match.
-2. Record the chain identity and storage schema in the database. Refuse a mismatched open or import. Do not include peer addresses or other mutable operating settings in the identity. Require an explicit upgrade for a new era definition.
+2. Record the chain identity and storage schema in the database. Refuse a mismatched open or import. Do not include peer addresses or other mutable operating settings in the identity: `ConsensusMode` is such a setting, which the configuration chooses with `PraosMode` as the default. Require an explicit upgrade for a new era definition.
 3. Check the peer's magic and negotiate the wire protocol. Require the expected origin, history and valid successor rules. A successful handshake does not prove that two peers are on the same chain.
 4. Keep node release, wire versions, header version, enacted protocol version, ledger era, script language and cost model distinct. Derive the current rules from genesis plus validated transitions, not the newest file present.
 

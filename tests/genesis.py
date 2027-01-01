@@ -139,6 +139,14 @@ def ratio(value):
     return f"{exact.numerator}/{exact.denominator}"
 
 
+def expected_mode(launch):
+    """cardano-node's consensus mode: the configuration's ConsensusMode, else PraosMode. Node 10.1
+    has no consensus modes."""
+    if launch.entry["reference"]["node"].startswith("10.1."):
+        return None
+    return declared(launch.config).get("ConsensusMode", "PraosMode")
+
+
 def expected_ledger(launch):
     """What `parameters.from_genesis` gives, read from the files without it."""
     shelley, alonzo, conway = (json.loads(launch.genesis(era), parse_float=str)
@@ -224,7 +232,7 @@ def expected_report(launch):
         "network_id": shelley["networkId"],
         "requires_network_magic": entry["requires_network_magic"],
         "hard_fork_epochs": {era: entry["hard_fork_epochs"].get(era) for era in pins.FORKS},
-        "consensus_mode": entry.get("consensus_mode"),
+        "consensus_mode": expected_mode(launch),
         "system_start": int(start.timestamp()),
         "security_param": shelley["securityParam"],
         "byron_slot_ms": int(byron["blockVersionData"]["slotDuration"]),
@@ -459,8 +467,9 @@ def formats(harness, launches):
 
 
 def consensus_settings(harness, launches):
-    """The consensus mode and the PBFT threshold must be the profile's, after cardano-node's
-    defaults. The lab's rewrites of a configuration change neither."""
+    """The configuration chooses the consensus mode, as in cardano-node; the PBFT threshold must be
+    the profile's, after cardano-node's defaults. The lab's rewrites of a configuration change
+    neither."""
     for name, launch in launches.items():
         lab = launch.copy()
         if lab.envelope:
@@ -473,11 +482,7 @@ def consensus_settings(harness, launches):
         pinned = launch.entry.get("consensus_mode") or "PraosMode"
         other = launch.copy()
         other.setting("Consensus", "ConsensusMode", "PraosMode" if pinned == "GenesisMode" else "GenesisMode")
-        harness.refused(f"{name} other consensus mode", other, "conflict field=ConsensusMode")
-        if pinned == "PraosMode":
-            stated = launch.copy()
-            stated.setting("Consensus", "ConsensusMode", "PraosMode")
-            harness.accepts(f"{name} PraosMode stated", harness.write(stated, harness.fresh()), stated, name)
+        harness.accepts(f"{name} other consensus mode", harness.write(other, harness.fresh()), other, name)
 
         half = launch.copy()
         half.setting("Protocol", "PBftSignatureThreshold", 0.5)
@@ -492,7 +497,7 @@ def consensus_settings(harness, launches):
     preprod = launches["cardano-preprod"]
     downgraded = preprod.copy()
     downgraded.drop_setting("Consensus", "ConsensusMode")
-    harness.refused("cardano-preprod GenesisMode dropped", downgraded, "conflict field=ConsensusMode")
+    harness.accepts("cardano-preprod without ConsensusMode", harness.write(downgraded, harness.fresh()), downgraded)
     # The envelope format has no threshold: a stated 0.22 is what the node takes anyway.
     stated = preprod.copy()
     stated.setting("Protocol", "PBftSignatureThreshold", 0.22)

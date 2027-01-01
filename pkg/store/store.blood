@@ -10,6 +10,15 @@ pub struct Identity {
     /// profile. Blocks further back are immutable. A Byron boundary block repeats the number
     /// before it, so it never shortens the window.
     pub rollback_window: u64
+    /// The layout before this one. A database of it opens and is upgraded in place ([[open]]).
+    pub former: Option<Former> = .None
+}
+
+/// What an [[Identity]] had in the layout before it.
+pub struct Former {
+    pub network: str
+    /// The first byte of the state keys that the current layout no longer holds.
+    pub retired: Option<u8> = .None
 }
 
 /// One ledger state change made by a block. Keys are the caller's.
@@ -180,19 +189,26 @@ pub linear struct Store {
     priv index: PinIndex
     // For [[Store.commits]].
     priv commits: Commits
+    // The first byte of the state keys of the former layout, which undo records can still name.
+    priv retired: Option<u8>
+    // For [[Store.upgraded]].
+    priv upgraded: bool
 }
 
 /// Opens the database at `path` for `identity`; `create` allows a new one. A database of
-/// another network, or a directory holding other files, is refused and left unmodified.
+/// another network, or a directory holding other files, is refused and left unmodified. A
+/// database of the former layout of `identity` is upgraded first: one synced batch writes the new
+/// identity and removes the retired state keys, and no build of the former layout opens it again.
 pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits = .{}, segments: Segments = .{}) -> Store
     needs { Native, std.sys.Fs } fails { Error } {
     let expected = encode_identity(identity)
+    let former = former_identity(identity)
     // A derived store can be built again, and keeps its undo records in its tables.
     let derived = identity.network.starts_with("history/")
     let present = exists("$path/CURRENT")?
     if !present && !create { fail .Missing }
     // Check an existing database read-only first: a read-write open changes its files.
-    if present { check_existing(path, expected, create)? } else { check_unused(path)? }
+    if present { check_existing(path, expected, former, create)? } else { check_unused(path)? }
     if !present { make_folders(path)? }
 
     let options = new_options(create, !derived)
@@ -210,10 +226,14 @@ pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits 
     errdefer Native.write_options_destroy(write)
     Native.write_options_set_sync(write, 1)
 
-    if binding(db, read, expected)? is .Empty {
+    let bound = binding(db, read, expected, former)?
+    if bound is .Empty {
         if !create { fail .Missing }
         initialize(db, write, expected)?
     }
+    let retired: Option<u8> = if identity.former is .Some(old) { old.retired } else { .None }
+    let upgraded = bound is .Former
+    if upgraded && former is .Some(old) { upgrade(db, read, write, old.view_of(), expected, retired)? }
     let .Some(head) = db_get(db, read, KEY_HEAD)? else { fail corrupt("head record is missing") }
     let (height, immutable) = decode_head(head)?
     let tip = tip_at(db, read, height)?
@@ -271,6 +291,8 @@ pub fn open(path: str, identity: Identity, create: bool, limits: SnapshotLimits 
         waiting: 0,
         index: PinIndex.new(),
         commits: Commits {},
+        retired,
+        upgraded,
     }
 }
 
@@ -298,6 +320,9 @@ priv fn oldest_undo(db: DbRef, read: ReadRef, height: u64, immutable: u64, tail:
     }
     decode_undo_place(value)?.place.segment
 }
+
+/// Whether this opening upgraded a database of the former layout.
+pub fn Store.upgraded(s: Store) -> bool { s.upgraded }
 
 /// Whether the chain at open was as [[Store.mark_clean]] left it: that clean stop was not followed
 /// by a commit.
@@ -598,6 +623,30 @@ pub fn Store.block_at(s: Store, height: u64, at: Option<Snapshot> = .None) -> Op
     .Some(bytes.into_vec())
 }
 
+/// Fills `out` with the first bytes of the block at `height`, as far as it reaches, and gives how
+/// many and the length of the block. Unlike [[Store.block_at]] it checks no checksum, which covers
+/// the whole block: the caller checks what it reads.
+pub fn Store.block_start(s: Store, height: u64, mut out: [u8]) -> Option<(u64, u64)>
+    needs { Native } fails { Error } {
+    let (read, tip) = view(s, .None)?
+    if height > tip && height <= s.height() {
+        let bytes = s.offered_bytes(height)
+        let count = std.num.min(bytes.len(), out.len())
+        let _ = std.slice.copy_bytes(mut out[0..count], bytes[0..count])
+        return .Some((count, bytes.len()))
+    }
+    if height == 0 || height > tip { return .None }
+    let entry = chain_at(s.db, read, height)?
+    let len = entry.place.len.to_u64()
+    let count = std.num.min(len, out.len())
+    if count > 0 {
+        let files = Records { kind: FILE_BLOCKS }
+        defer Records.close(mut files)
+        Records.read(mut files, s.dir, entry.place.segment, entry.place.offset, mut out[0..count])?
+    }
+    .Some((count, len))
+}
+
 /// Fills `out`, of the block's length, with the block bytes of `entry`, checked.
 priv fn read_block(s: Store, mut files: Records, entry: ChainEntry, mut out: [u8]) needs { Native } fails { Error } {
     if out.is_empty() { return }
@@ -630,7 +679,7 @@ pub fn Store.verify(s: Store) -> Report needs { Native } fails { Error } {
 
 /// `progress` receives the number of checked records and can stop the scan.
 pub fn Store.verify_while(s: Store, progress: (u64) -> bool) -> Report needs { Native } fails { Error } {
-    if binding(s.db, s.read, s.identity)? is .Empty { fail corrupt("database lost its binding") }
+    if binding(s.db, s.read, s.identity, .None)? is .Empty { fail corrupt("database lost its binding") }
     let .Some(head) = db_get(s.db, s.read, KEY_HEAD)? else { fail corrupt("head record is missing") }
     let (height, immutable) = decode_head(head)?
     if height != s.height || immutable != s.immutable { fail corrupt("head record changed") }
@@ -718,9 +767,20 @@ pub fn Store.verify_while(s: Store, progress: (u64) -> bool) -> Report needs { N
 priv enum Binding {
     Bound
     Empty
+    /// Bound to the former layout of the identity: [[upgrade]] makes it the current one.
+    Former
 }
 
-priv fn binding(db: DbRef, read: ReadRef, expected: [u8]) -> Binding needs { Native } fails { Error } {
+priv fn former_identity(identity: Identity) -> Option<Vec<u8>> {
+    let .Some(old) = identity.former else { return .None }
+    .Some(encode_identity(Identity {
+        network: old.network.clone(), magic: identity.magic, genesis: identity.genesis.clone(),
+        rollback_window: identity.rollback_window,
+    }))
+}
+
+priv fn binding(db: DbRef, read: ReadRef, expected: [u8], former: Option<Vec<u8>>) -> Binding
+    needs { Native } fails { Error } {
     let schema = db_get(db, read, KEY_SCHEMA)?
     let identity = db_get(db, read, KEY_IDENTITY)?
     let .Some(schema) = schema else {
@@ -735,16 +795,17 @@ priv fn binding(db: DbRef, read: ReadRef, expected: [u8]) -> Binding needs { Nat
         }
     }
     let .Some(found) = identity else { fail corrupt("identity record is missing") }
-    if !std.bytes.eq(found, expected) {
+    let older = former is .Some(old) && std.bytes.eq(found, old)
+    if !older && !std.bytes.eq(found, expected) {
         fail .Foreign {
             reason: "the database is bound to ${describe_identity(found)}; expected ${describe_identity(expected)}"
         }
     }
-    for slot in 0..SLOTS { let _ = read_header(db, read, slot, expected)? }
-    .Bound
+    for slot in 0..SLOTS { let _ = read_header(db, read, slot, found)? }
+    if older { .Former } else { .Bound }
 }
 
-priv fn check_existing(path: str, expected: [u8], create: bool) needs { Native } fails { Error } {
+priv fn check_existing(path: str, expected: [u8], former: Option<Vec<u8>>, create: bool) needs { Native } fails { Error } {
     let options = new_options(false, false)
     defer Native.options_destroy(options)
     // A read-write open of a database with other column families fails only after writing to it.
@@ -753,7 +814,28 @@ priv fn check_existing(path: str, expected: [u8], create: bool) needs { Native }
     defer Native.close(db)
     let read = Native.read_options_create()
     defer Native.read_options_destroy(read)
-    if binding(db, read, expected)? is .Empty && !create { fail .Missing }
+    if binding(db, read, expected, former)? is .Empty && !create { fail .Missing }
+}
+
+/// Makes a database of the former layout one of the current, in one synced batch: the identity,
+/// the headers of the checkpoints, and the removal of the retired state keys. A crash leaves one
+/// layout or the other.
+priv fn upgrade(db: DbRef, read: ReadRef, write: WriteRef, former: [u8], identity: [u8], retired: Option<u8>)
+    needs { Native } fails { Error } {
+    let batch = Native.batch_create()
+    defer Native.batch_destroy(batch)
+    Native.batch_put(batch, KEY_IDENTITY, identity)
+    for slot in 0..SLOTS {
+        if read_header(db, read, slot, former)? is .Some(kept) {
+            Native.batch_put(batch, header_key(slot), encode_header(kept, identity))
+        }
+    }
+    if retired is .Some(family) {
+        Native.batch_delete_range(batch, [KIND_STATE, family], [KIND_STATE, family + 1])
+    }
+    let error: u64 = 0
+    Native.batch_write(db, write, batch, mut error)
+    check(error, "upgrade")?
 }
 
 priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
@@ -971,6 +1053,8 @@ priv fn undo_above(s: Store, mut pending: Pending, target: u64) needs { Native }
         let at: u64 = 0
         for _ in 0..undo_count(record, mut at)? {
             let entry = undo_entry(record, mut at)?
+            // A record of the former layout can name state keys that this one removed.
+            if s.retired is .Some(family) && entry.key.len() > 1 && entry.key[1] == family { continue }
             ByteKey.set(mut key, entry.key)
             if pending.staged.contains(key) { continue }
             let old: Staged = if entry.old is .Some(value) { .Value(value.to_vec()) } else { .Gone }

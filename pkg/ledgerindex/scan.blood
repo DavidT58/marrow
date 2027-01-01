@@ -1,8 +1,11 @@
 namespace ledgerindex
 
 priv const OUTPUT_PAGE: u64 = 128
-// The query tag of GetNonMyopicMemberRewards.
+// The query tags of the block queries that are answered in parts.
 priv const NON_MYOPIC_REWARDS: u64 = 2
+priv const STAKE_DISTRIBUTION: u64 = 5
+priv const REWARD_INFO: u64 = 18
+priv const STAKE_DISTRIBUTION_2: u64 = 37
 
 /// A scan borrows nothing from the request. The session holds the same pin
 /// for all pages, even if the current chain changes during the answer.
@@ -48,13 +51,18 @@ priv enum Projection {
     Live { scan: ratifyanswers.GovScan }
     Dreps { scan: govanswers.DrepScan }
     Frozen { version: localquery.Version, raw: Vec<u8> }
-    Sending { bytes: Vec<u8>, at: u64 }
+    /// An answer that is whole, sent from `at` on; `large` for one of a frozen record.
+    Sending { bytes: Vec<u8>, at: u64, large: bool }
     /// GetUTxOByTxIn of more inputs than one page reads, from `at` of them.
     Inputs { inputs: Vec<acquire.TxIn>, at: u64, writer: localanswers.Utxos }
     /// The delegations and rewards, or the deposits, of more credentials than one page reads.
     Accounts { scan: AccountScan }
     /// GetNonMyopicMemberRewards: the index is read, then the rewards from `at` are written.
     Rewards { ranking: epochanswers.Ranking, at: u64 }
+    /// GetRewardInfoPools: the index is read, then the answer is written.
+    RewardInfo { ranking: epochanswers.Ranking }
+    /// GetStakeDistribution and GetStakeDistribution2: the delegations are added in pages.
+    Distribution { sums: poolanswers.Distribution }
 }
 
 // The records of the named accounts, a page of lookups at a time, then their entries.
@@ -94,16 +102,19 @@ priv fn AccountScan.next(mut s: AccountScan, db: store.Store, pin: store.Pin, mu
 /// Whether this scan needs the server's large-record reader.
 pub fn MapScan.exclusive(s: MapScan) -> bool {
     match s.projection {
-        .None | .Some(.Dreps { .. }) | .Some(.Inputs { .. }) | .Some(.Accounts { .. }) | .Some(.Rewards { .. }) => false,
+        .None | .Some(.Dreps { .. }) | .Some(.Inputs { .. }) | .Some(.Accounts { .. }) | .Some(.Rewards { .. })
+            | .Some(.RewardInfo { .. }) | .Some(.Distribution { .. }) => false,
+        .Some(.Sending { large, .. }) => large,
         .Some(.Live { scan }) => scan.exclusive(),
         .Some(_) => true,
     }
 }
 
-// The paged form of a query whose work grows with its request: more inputs or credentials than a
-// page reads, or GetNonMyopicMemberRewards, which reads the whole reward index.
-priv fn named_scan(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest) -> Option<Projection>
-    needs { store.Native } fails { Error } {
+// The paged form of a query whose work grows with its request or with the accounts: more inputs or
+// credentials than a page reads, GetNonMyopicMemberRewards and GetRewardInfoPools, which read the
+// whole reward index, and the stake distribution, which reads every delegation.
+priv fn named_scan(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest, version: localquery.Version)
+    -> Option<Projection> needs { store.Native } fails { Error } {
     let projection: Projection = match request.query {
         .UtxoByTxIn { inputs } if inputs.len() > OUTPUT_PAGE =>
             .Inputs { inputs: inputs.clone(), at: 0, writer: buffer(request.era)? },
@@ -112,9 +123,17 @@ priv fn named_scan(db: store.Store, pin: store.Pin, request: acquire.LedgerReque
         .StakeDeposits { credentials } if credentials.len() > PAGE =>
             .Accounts { scan: AccountScan { credentials: credentials.clone(), deposits: true } },
         .Other => {
-            if request.era == .Byron || tag_of(request.raw)? != NON_MYOPIC_REWARDS { return .None }
-            let ranking = epochanswers.Ranking.unbounded(db, pin, request) catch { e => fail reward(move e) }
-            .Rewards { ranking, at: 0 }
+            if request.era == .Byron { return .None }
+            let tag = tag_of(request.raw)?
+            if tag == NON_MYOPIC_REWARDS || tag == REWARD_INFO {
+                let ranking = epochanswers.Ranking.unbounded(db, pin, request) catch { e => fail reward(move e) }
+                if tag == REWARD_INFO { .RewardInfo { ranking } } else { .Rewards { ranking, at: 0 } }
+            } else if tag == STAKE_DISTRIBUTION || tag == STAKE_DISTRIBUTION_2 {
+                let sums = poolanswers.Distribution.new(db, pin, request, version) catch { e => fail pools(move e) }
+                .Distribution { sums }
+            } else {
+                return .None
+            }
         },
         _ => return .None,
     }
@@ -144,7 +163,7 @@ pub fn map_scan(db: store.Store, pin: store.Pin, request: acquire.LedgerRequest,
         check_era(db, pin, request.era)?
         return .Some(MapScan { era: request.era, from: [ACCOUNT] })
     }
-    let named = named_scan(db, pin, request)?
+    let named = named_scan(db, pin, request, version)?
     if named.is_some() {
         check_era(db, pin, request.era)?
         return .Some(MapScan { era: request.era, from: [], projection: named })
@@ -231,7 +250,7 @@ pub fn MapScan.rewind(mut s: MapScan) fails { Error } {
         s.projection = .Some(match move projection {
             .Live { scan } => { scan.rewind(); Projection.Live { scan } },
             .Dreps { scan } => { scan.rewind(); Projection.Dreps { scan } },
-            .Sending { bytes, .. } => .Sending { bytes, at: 0 },
+            .Sending { bytes, large, .. } => .Sending { bytes, at: 0, large },
             .Inputs { inputs, .. } => .Inputs { inputs, at: 0, writer: buffer(s.era)? },
             .Accounts { scan } => { scan.written = 0; Projection.Accounts { scan } },
             .Rewards { ranking, .. } => .Rewards { ranking, at: 0 },
@@ -258,7 +277,7 @@ pub fn MapScan.next(mut s: MapScan, db: store.Store, pin: store.Pin, mut out: cb
     live: Option<view ledger.State> = .None) -> bool
     needs { store.Native } fails { Error } {
     if s.projection.take() is .Some(work) {
-        let (bytes, at) = match move work {
+        let (bytes, at, large) = match move work {
             .Live { scan } => {
                 let done = scan.next(db, pin, mut out) catch { e => fail ratification(move e) }
                 s.projection = .Some(.Live { scan })
@@ -290,18 +309,36 @@ pub fn MapScan.next(mut s: MapScan, db: store.Store, pin: store.Pin, mut out: cb
                 s.projection = .Some(.Rewards { ranking, at: next })
                 return done
             },
+            .RewardInfo { ranking } => {
+                if !(ranking.step(db, pin) catch { e => fail reward(move e) }) {
+                    s.projection = .Some(.RewardInfo { ranking })
+                    return false
+                }
+                let body = cbor.Encoder.new()
+                ranking.write_reward_info(mut body)
+                (body.finish(), 0u64, false)
+            },
+            .Distribution { sums } => {
+                if !(sums.step(db, pin) catch { e => fail pools(move e) }) {
+                    s.projection = .Some(.Distribution { sums })
+                    return false
+                }
+                let body = cbor.Encoder.new()
+                sums.write(mut body) catch { e => fail pools(move e) }
+                (body.finish(), 0u64, false)
+            },
             .Frozen { version, raw } => {
                 let request = acquire.LedgerRequest { era: s.era, query: .Other, raw: raw.view_of() }
                 let body = cbor.Encoder.new()
                 answer(db, pin, request, version, mut body)?
-                (body.finish(), 0u64)
+                (body.finish(), 0u64, true)
             },
-            .Sending { bytes, at } => (move bytes, at),
+            .Sending { bytes, at, large } => (move bytes, at, large),
         }
         let end = std.num.min(at + 131_072, bytes.len())
         let done = end == bytes.len()
         out.raw(bytes.view_of()[at..end])
-        s.projection = .Some(.Sending { bytes, at: end })
+        s.projection = .Some(.Sending { bytes, at: end, large })
         return done
     }
     if s.delegations.take() is .Some(scan) {

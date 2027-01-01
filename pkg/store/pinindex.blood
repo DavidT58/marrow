@@ -16,6 +16,10 @@ priv const SORT_STEP: u64 = 4_096
 priv const RUN_SLOTS: u64 = 131_072
 /// The most new blocks that one upward build reads.
 priv const NEW_BLOCKS: u64 = 64
+/// The most bytes of new records that a pin reads at once ([[Store.catch_up]]).
+priv const CATCH_UP_BYTES: u64 = 4_194_304
+/// The most bytes of a record that one step of a build reads.
+priv const READ_STEP: u64 = 4_194_304
 /// More runs of the current chain than this are merged, the smallest neighbours first.
 priv const MOST_RUNS: u64 = 8
 /// What one slot takes in memory.
@@ -39,6 +43,21 @@ priv struct Record {
     entries: u64
     /// Empty once the record is free.
     bytes: Vec<u8>
+}
+
+/// The bytes that the record and its slots take.
+priv fn Record.weight(r: Record) -> u64 {
+    if r.bytes.is_empty() { 0 } else { r.bytes.len() + r.entries * SLOT_BYTES }
+}
+
+/// A large record on its way from a segment into memory, [[READ_STEP]] bytes a step.
+priv struct Loading {
+    files: Records
+    undo: UndoPlace
+    height: u64
+    hash: [u8; 32]
+    // The bytes that are read, of `undo.len`.
+    bytes: std.bytes.Bytes
 }
 
 /// The changes of the blocks above height `low` up to `high`.
@@ -94,6 +113,7 @@ priv struct Build {
     slots: Vec<Slot>
     /// The record whose entries become slots: its place, the next entry and how many are left.
     parsing: Option<(u32, u64, u64)>
+    loading: Option<Loading> = .None
     sort: Option<Sort>
 }
 
@@ -144,12 +164,33 @@ fn PinIndex.new() -> PinIndex {
     }
 }
 
-/// Releases the reading snapshot. Call it before the database closes.
+/// Releases the reading snapshot and the file of a record on its way. Call it before the database
+/// closes.
 fn PinIndex.close(mut x: PinIndex, db: DbRef) needs { Native } {
+    if x.build.take() is .Some(build) { drop_loading(mut build) }
+    x.release_reading(db)
+}
+
+priv fn PinIndex.release_reading(mut x: PinIndex, db: DbRef) needs { Native } {
     if x.reading.take() is .Some(reading) {
         Native.read_options_destroy(reading.read)
         Native.snapshot_release(db, reading.native)
     }
+}
+
+priv fn drop_loading(mut build: Build) needs { Native } {
+    if build.loading.take() is .Some(loading) {
+        let Loading { files, .. } = move loading
+        Records.close(mut files)
+    }
+}
+
+/// The bytes that count against `SnapshotLimits.bytes` with `new` more: those held, without the
+/// largest record and its slots.
+priv fn PinIndex.counted(x: PinIndex, new: u64) -> u64 {
+    let largest = new
+    for record in x.records { largest = std.num.max(largest, record.weight()) }
+    (x.held + new).saturating_sub(largest)
 }
 
 // The entries of the records, checked when their slots were made.
@@ -428,7 +469,8 @@ priv fn Store.add_request(mut s: Store, height: u64, newest: bool) -> PinRequest
     s.index.issued += 1
     let id = s.index.issued
     s.index.requests.push(Request { id, height, point, newest, failed: .None })
-    s.index.used_ns = std.perf.now_ns()
+    // A pin of the tip reads no index, so it does not keep it.
+    if !newest && height < s.height { s.index.used_ns = std.perf.now_ns() }
     PinRequest { id }
 }
 
@@ -459,7 +501,7 @@ pub fn Store.poll_pin(mut s: Store, request: PinRequest) -> Option<Pin> needs { 
     let newest = s.index.requests[i].newest
     s.reconcile()?
     let target = if newest { s.height } else { height }
-    if !s.covers(target) && !s.lags(target) { return .None }
+    if !s.covers(target) && !s.lags(target)? { return .None }
     // A commit that runs may have written its blocks already, and the base state of the pin would
     // hold them: its end is held for this pin.
     if !s.free_to_read() { return .None }
@@ -494,9 +536,17 @@ priv fn Store.covers(s: Store, height: u64) -> bool {
     height == s.height || s.index.top() == .Some(s.height) && (s.index.low() ?? 0) <= height
 }
 
-// Whether the current runs hold every block above `height` but those of the last commits.
-priv fn Store.lags(s: Store, height: u64) -> bool {
-    s.index.top() is .Some(top) && top >= s.pin_floor() && (s.index.low() ?? 0) <= height
+// Whether the current runs hold every block above `height` but those of the last commits, few and
+// small enough to read at once. A block at an epoch boundary has a large record.
+priv fn Store.lags(s: Store, height: u64) -> bool needs { Native } fails { Error } {
+    let .Some(top) = s.index.top() else { return false }
+    if top < s.pin_floor() || (s.index.low() ?? 0) > height || s.height - top > NEW_BLOCKS { return false }
+    let bytes: u64 = 0
+    for block in top + 1..=s.height {
+        let .Some(value) = db_get(s.db, s.read, height_key(KIND_UNDO, block))? else { return false }
+        bytes += if s.derived { value.len() } else { decode_undo_place(value.view_of())?.len.to_u64() }
+    }
+    bytes <= CATCH_UP_BYTES
 }
 
 // Takes the records of the blocks that the last commits added, at once: reading them costs less
@@ -527,7 +577,7 @@ priv fn Store.step(mut s: Store) -> bool needs { Native } fails { Error } {
         s.build_down(edge)?
         return true
     }
-    s.index.close(s.db)
+    s.index.release_reading(s.db)
     if s.index.merge.is_some() || s.index.parts.len() > MOST_RUNS {
         s.merge_step()
         return true
@@ -554,13 +604,14 @@ priv fn Store.forget_request(mut s: Store, i: u64) needs { Native } {
         false
     }
     if stale { s.abort_build() }
-    if !s.wants_below(s.index.low() ?? s.height) { s.index.close(s.db) }
+    if !s.wants_below(s.index.low() ?? s.height) { s.index.release_reading(s.db) }
 }
 
 priv fn Store.register_pin(mut s: Store, height: u64) -> Pin needs { Native } fails { Error } {
     let slot = reserve(mut s)?
     let parts: Vec<Part> = []
     let held: u64 = 0
+    let largest: u64 = 0
     if height < s.height {
         for part in s.index.parts {
             let low = s.index.runs[part.run].low
@@ -568,14 +619,15 @@ priv fn Store.register_pin(mut s: Store, height: u64) -> Pin needs { Native } fa
             if high <= height { continue }
             parts.push(part)
             for i in std.num.max(height, low) - low..high - low {
-                let record = s.index.runs[part.run].records[i].to_u64()
-                held += s.index.records[record].bytes.len() + s.index.records[record].entries * SLOT_BYTES
+                let weight = s.index.records[s.index.runs[part.run].records[i].to_u64()].weight()
+                held += weight
+                largest = std.num.max(largest, weight)
             }
         }
+        s.index.used_ns = std.perf.now_ns()
     }
     let tip = tip_at(s.db, s.read, height)?
-    let view = register(mut s, slot, move parts, held)
-    s.index.used_ns = std.perf.now_ns()
+    let view = register(mut s, slot, move parts, held, largest)
     Pin { view, tip, height }
 }
 
@@ -626,7 +678,9 @@ priv fn Store.reconcile(mut s: Store) needs { Native } fails { Error } {
             build.edge > 0 && chain_at(s.db, s.read, build.edge)?.hash != build.hash ||
             build.up && s.index.top() != .Some(build.edge) ||
             !build.up && (s.index.low() ?? build.edge) != build.edge ||
-            build.up && !build.records.is_empty() && !s.on_chain(build.records[build.records.len() - 1])?
+            build.up && !build.records.is_empty() && !s.on_chain(build.records[build.records.len() - 1])? ||
+            build.up && build.loading is .Some(loading) &&
+                (loading.height > s.height || chain_at(s.db, s.read, loading.height)?.hash != loading.hash)
     } else {
         false
     }
@@ -673,7 +727,7 @@ priv fn Store.build_down(mut s: Store, edge: u64) needs { Native } fails { Error
     // The records up to `edge` must be those of the current chain.
     if s.index.reading is .Some(reading) &&
         (reading.height < edge || !std.bytes.eq(chain_at(s.db, reading.read, edge)?.hash, hash)) {
-        s.index.close(s.db)
+        s.index.release_reading(s.db)
     }
     if s.index.reading.is_none() { s.hold_records() }
     s.index.build = .Some(Build {
@@ -681,7 +735,8 @@ priv fn Store.build_down(mut s: Store, edge: u64) needs { Native } fails { Error
     })
 }
 
-// One step of the build: takes entries of a record, sorts, reads the next record, or ends it.
+// One step of the build: takes entries of a record, sorts, reads the next record or more of it,
+// or ends it.
 priv fn Store.build_step(mut s: Store) needs { Native } fails { Error } {
     let .Some(build) = s.index.build.take() else { return }
     if build.parsing is .Some((record, from, left)) {
@@ -707,17 +762,20 @@ priv fn Store.build_step(mut s: Store) needs { Native } fails { Error } {
             return
         }
         build.sort = .Some(move sort)
-    } else if s.read_enough(build) {
+    } else if build.loading.is_none() && s.read_enough(build) {
         build.sort = .Some(Sort.new(std.mem.replace(mut build.slots, [])))
-    } else if !s.read_record(mut build)? {
-        // The index cannot hold the blocks that these pins need.
-        let edge = if build.up { s.height } else { build.edge }
-        for r in mut s.index.requests {
-            if !r.newest && r.height < edge && r.failed is .None { r.failed = .Some(.SnapshotLimit) }
+    } else {
+        let holds = if build.loading.is_some() { s.load_step(mut build)? } else { s.read_record(mut build)? }
+        if !holds {
+            // The index cannot hold the blocks that these pins need.
+            let edge = if build.up { s.height } else { build.edge }
+            for r in mut s.index.requests {
+                if !r.newest && r.height < edge && r.failed is .None { r.failed = .Some(.SnapshotLimit) }
+            }
+            s.index.held -= build.slots.len() * SLOT_BYTES
+            s.index.sweep(s.views)
+            return
         }
-        s.index.held -= build.slots.len() * SLOT_BYTES
-        s.index.sweep(s.views)
-        return
     }
     s.index.build = .Some(move build)
 }
@@ -735,7 +793,8 @@ priv fn Store.read_enough(s: Store, build: Build) -> bool {
     build.next <= wanted
 }
 
-/// Reads the record of the block at `build.next`. False when the index cannot hold it.
+/// Reads the record of the block at `build.next`, or starts to read a large one in steps. False
+/// when the index cannot hold it.
 priv fn Store.read_record(mut s: Store, mut build: Build) -> bool needs { Native } fails { Error } {
     let height = build.next
     let read = if build.up {
@@ -750,19 +809,59 @@ priv fn Store.read_record(mut s: Store, mut build: Build) -> bool needs { Native
         if height <= s.pin_floor() { return false }
         fail corrupt("undo record is missing")
     }
-    let length = if s.derived { value.len() } else { decode_undo_place(value.view_of())?.len.to_u64() }
-    if !s.has_room(length, build.records.view_of()) { return false }
+    let hash = chain_at(s.db, read, height)?.hash
+    build.next = if build.up { height + 1 } else { height - 1 }
+    // A derived store keeps the record in the value.
+    if s.derived {
+        if !s.has_room(value.len(), build.records.view_of()) { return false }
+    } else {
+        let undo = decode_undo_place(value.view_of())?
+        let length = undo.len.to_u64()
+        if !s.has_room(length, build.records.view_of()) { return false }
+        // A large record is stored raw ([[apply]]), so its parts can be read one by one.
+        if length > READ_STEP && undo.place.len == undo.len {
+            let bytes = std.bytes.Bytes.with_capacity(length)
+            build.loading = .Some(Loading { files: Records { kind: FILE_UNDO }, undo, height, hash, bytes })
+            return true
+        }
+    }
     let files = Records { kind: FILE_UNDO }
     defer Records.close(mut files)
     let bytes = read_undo(s, mut files, value.view_of())?
-    let hash = chain_at(s.db, read, height)?.hash
+    s.take_record(mut build, height, hash, move bytes)?
+}
+
+/// Reads the next bytes of the large record of the build, and takes it once it is whole. False
+/// when the index cannot hold it.
+priv fn Store.load_step(mut s: Store, mut build: Build) -> bool needs { Native } fails { Error } {
+    let .Some(loading) = build.loading.take() else { return true }
+    let done = loading.bytes.len()
+    let length = loading.undo.len.to_u64()
+    if done < length {
+        let end = std.num.min(length, done + READ_STEP)
+        loading.bytes.resize(end, 0)
+        let offset = (loading.undo.place.offset.to_u64() + done).to_u32()
+        Records.read(mut loading.files, s.dir, loading.undo.place.segment, offset, mut loading.bytes.slice_mut(done, end))?
+        build.loading = .Some(move loading)
+        return true
+    }
+    let Loading { files, undo, height, hash, bytes } = move loading
+    Records.close(mut files)
+    let record = bytes.into_vec()
+    if Native.crc32c(record.view_of()) != undo.crc { fail corrupt("undo record differs from its checksum") }
+    s.take_record(mut build, height, hash, move record)?
+}
+
+/// Adds the record of the block at `height` to the build, whose slots follow in steps. False when
+/// the index cannot hold them.
+priv fn Store.take_record(mut s: Store, mut build: Build, height: u64, hash: [u8; 32], move bytes: Vec<u8>) -> bool
+    needs { Native } fails { Error } {
     let cursor: u64 = 0
     let entries = undo_count(bytes.view_of(), mut cursor)?.to_u64()
-    if !s.has_room(length + entries * SLOT_BYTES, build.records.view_of()) { return false }
+    if !s.has_room(bytes.len() + entries * SLOT_BYTES, build.records.view_of()) { return false }
     let record = s.index.add_record(Record { height, hash, entries, bytes }).to_u32()
     build.records.push(record)
     build.parsing = .Some((record, cursor, entries))
-    build.next = if build.up { height + 1 } else { height - 1 }
     true
 }
 
@@ -770,9 +869,9 @@ priv fn Store.read_record(mut s: Store, mut build: Build) -> bool needs { Native
 /// views older than the lease, oldest first. It releases none unless that makes enough room.
 priv fn Store.has_room(mut s: Store, bytes: u64, extra: [u32]) -> bool needs { Native } {
     let limit = s.limits.bytes
-    if bytes <= limit.saturating_sub(s.index.held) { return true }
+    if s.index.counted(bytes) <= limit { return true }
     s.drop_unwanted(extra)
-    if bytes <= limit.saturating_sub(s.index.held) { return true }
+    if s.index.counted(bytes) <= limit { return true }
     let age = s.limits.lease_ms.saturating_mul(1_000_000)
     let now = std.perf.now_ns()
     // What would stay if every view older than the lease went.
@@ -781,14 +880,16 @@ priv fn Store.has_room(mut s: Store, bytes: u64, extra: [u32]) -> bool needs { N
         s.views[slot] is .Some(pinned) && now.saturating_sub(pinned.taken_ns) < age
     })
     let freed: u64 = 0
+    let largest = bytes
     for id in 0..s.index.runs.len() {
         if all_runs[id] && !runs[id] { freed += s.index.runs[id].slots.len() * SLOT_BYTES }
     }
     for id in 0..s.index.records.len() {
-        if all_records[id] && !records[id] { freed += s.index.records[id].bytes.len() }
+        if records[id] { largest = std.num.max(largest, s.index.records[id].weight()) }
+        else if all_records[id] { freed += s.index.records[id].bytes.len() }
     }
-    if bytes > limit.saturating_sub(s.index.held - freed) { return false }
-    while bytes > limit.saturating_sub(s.index.held) {
+    if (s.index.held - freed + bytes).saturating_sub(largest) > limit { return false }
+    while s.index.counted(bytes) > limit {
         let oldest: Option<(u64, u64)> = .None
         for slot in 0..s.views.len() {
             if s.views[slot] is .Some(pinned) && !pinned.parts.is_empty() && now.saturating_sub(pinned.taken_ns) >= age {
@@ -828,10 +929,11 @@ priv fn Store.finish_build(mut s: Store, move build: Build, move sort: Sort) {
     }
 }
 
-priv fn Store.abort_build(mut s: Store) {
+priv fn Store.abort_build(mut s: Store) needs { Native } {
     if s.index.build.take() is .Some(build) {
         let sorting = if build.sort is .Some(sort) { sort.slots.len() } else { 0 }
         s.index.held -= (build.slots.len() + sorting) * SLOT_BYTES
+        drop_loading(mut build)
         s.index.sweep(s.views)
     }
 }

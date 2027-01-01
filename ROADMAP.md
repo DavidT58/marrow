@@ -136,7 +136,9 @@ Each stock downstream reached the expected hash with only Marrow as its peer. Th
 
 **Start-up defect, fixed in `11975b0`.** Earlier builds dialed no peer when the topology had only bootstrap peers or public roots and the node was far behind. The official Prime mainnet topology is such a file. The relay asked the peer governor for its targets before it reported the state of the chain. The target for root peers then stayed at zero. All earlier release tests gave the relay a trusted local root, so none of them showed the defect. The fixed build connects within one second in both launch modes, with and without a local root. No earlier build can become v1.0.
 
-On Prime testnet and Cardano preprod, both launch modes (`0a100c0`) and running stock nodes returned the origin as the immutable tip through 2,160 blocks. At block count 2,161, each returned the first block. On preprod that block is a Byron epoch boundary block. All 60 comparisons at ten chain lengths agreed, including a new acquisition from a held tip. The stock preprod control at 2,159 blocks used Praos mode. Its Genesis run did not reach that point.
+The [immutable tip test](tests/immutable_tip.py) compared both launch modes (`70f3ed3`) with running stock nodes on all six networks. Up to 2,160 blocks each node returned the origin. At 2,161 blocks each returned the first block. The 2,250 replies at ten chain lengths matched byte for byte. The client acquired the immutable state from a held tip, after release and by its point.
+
+The *current* tip differed with only the first Cardano mainnet block available. The stock node kept the genesis boundary block that it made itself. Marrow took the first block of the chain. With two blocks available both nodes selected the same tip.
 
 In the [Dingo downstream test](tests/dingo_transit.py), Marrow first took half the blocks from a stock node. It restarted without that peer. Dingo 0.103.3 then took the half chain from Marrow. After reconnection both relays had to serve every header and block of the prefix. Both launch modes passed on the Prime, Vector and preprod samples.
 

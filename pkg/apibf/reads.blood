@@ -1,0 +1,239 @@
+namespace apibf
+
+// The other snapshot slots are for scans and checkpoints. Each slot has one
+// request, on either channel or at the worker, until the loop takes its answer.
+@derive(Copy)
+struct ReadSlot {
+    id: Option<u64> = .None
+    scanning: bool = false
+}
+
+priv enum Part {
+    Start
+    Balances(Balances)
+    Walk(bfrows.Walk)
+}
+
+priv struct Lookup {
+    source: Rows
+    route: bfroute.Route
+    time: eras.Timeline
+    network: u8
+    part: Part = .Start
+}
+
+pub linear struct Request {
+    priv reader: store.Reader
+    priv lookup: Lookup
+    priv slot: u64
+    priv cancelled: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub linear struct Answer {
+    priv job: Request
+    // None: retain this view and give the next slice a turn at the queue tail.
+    priv reply: Result<Option<str>, apitypes.Error>
+}
+
+priv linear struct Queue {
+    requests: std.sync.Sink<Request>
+    answers: std.sync.Channel<Answer>
+    cancelled: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// One worker per service. Neither the worker nor the caller waits for room:
+/// the channels each hold the entire limit of outstanding reads.
+pub fn Service.worker(mut s: Service) -> (std.sync.Channel<Request>, std.sync.Sink<Answer>)
+    requires s.queue.is_none() {
+    let requests = std.sync.Channel.new<Request>(s.clients.len())
+    let answers = std.sync.Channel.new<Answer>(s.clients.len())
+    let sender = answers.sink()
+    let queue = Queue { requests: requests.sink(), answers, cancelled: std.sync.Shared.new_atomic(0u64) }
+    close_queue(std.mem.replace(mut s.queue, .Some(queue)))
+    (requests, sender)
+}
+
+fn close_queue(move queue: Option<Queue>) {
+    let .Some(q) = move queue else { return }
+    let Queue { requests, answers, cancelled } = move q
+    requests.release()
+    answers.close_drain { move reply => discard(move reply) }
+    cancelled.release_atomic()
+}
+
+priv fn finish(move job: Request) -> store.Snapshot {
+    let Request { reader, cancelled, .. } = move job
+    cancelled.release_atomic()
+    reader.finish()
+}
+
+/// Drain a request during shutdown. The index closes its remaining views.
+pub fn Request.cancel(move job: Request) { let _ = finish(move job) }
+
+priv fn discard(move reply: Answer) {
+    let Answer { job, .. } = move reply
+    job.cancel()
+}
+
+// The bit stays set even if a new connection reuses the id. Only the relay
+// allocates slots, and only after receiving the old job back from the worker.
+fn Service.cancel_read(s: Service, id: u64) {
+    if s.running == 0 { return }
+    let .Some(q) = s.queue else { return }
+    for i in 0..s.clients.len() {
+        if s.clients[i].id == .Some(id) {
+            q.cancelled.with { bits => let _ = bits.fetch_or(1u64 << i, .Release) }
+        }
+    }
+}
+
+/// Do one bounded step. A closed answer channel stops the worker.
+pub fn Request.run(move job: Request, answers: std.sync.Sink<Answer>) -> bool needs { store.Native, headers.Native } {
+    let Request { reader, lookup, slot, cancelled } = move job
+    let stopped = cancelled.with { bits => (bits.load(.Acquire) & (1u64 << slot)) != 0 }
+    let reply: Result<Option<str>, apitypes.Error> = if stopped { .Err(.NotReady) } else {
+        reader.with_rows({ history => try lookup.step(history) }) ?? .Err(.NotReady)
+    }
+    let job = Request { reader, lookup, slot, cancelled }
+    match answers.try_send(Answer { job, reply }) {
+        .Ok(_) => true,
+        .Err(.Full { item }) | .Err(.Closed { item }) => { discard(move item); false },
+    }
+}
+
+priv fn Lookup.step(mut q: Lookup, history: store.Store) -> Option<str>
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let balances: Option<Balances> = match move std.mem.replace(mut q.part, .Start) {
+        .Start => start_balances(history, q.route, q.network)?,
+        .Balances(scan) => .Some(move scan),
+        .Walk(walk) => {
+            let .Some(from) = walk.step(history, std.perf.now_ns() + WALK_NS)? else {
+                q.part = .Walk(move walk)
+                return .None
+            }
+            q.route.page.from = .Some(from)
+            .None
+        },
+    }
+    if move balances is .Some(scan) {
+        let (more, body) = advance_balances(move scan, history, .None)?
+        if body.is_none() { q.part = .Balances(move more) }
+        return body
+    }
+    // A walk and the final page read the very same immutable view, so a
+    // rollback or an extension never requires a restart of the walk.
+    match try q.source.read(history, q.time, q.network, q.route) {
+        .Ok(body) => .Some(body),
+        .Err(.Deep { prefix, first, before, rows, descending }) => {
+            q.part = .Walk(bfrows.Walk.new(move prefix, move first, move before, rows, descending))
+            .None
+        },
+        .Err(e) => fail e,
+    }
+}
+
+pub fn Service.read_queue_full(s: Service) -> bool { s.running >= s.clients.len() }
+
+pub fn Service.uses_worker(s: Service, route: bfroute.Route) -> bool {
+    s.queue.is_some() && rows_for(route.path).is_some()
+}
+
+/// A coalesced wake can stand for several answers. A reader still at the
+/// disk needs no busy poll: it wakes the node when it has an answer.
+pub fn Service.poll_now(s: Service) -> bool { !s.pending.is_empty() || s.again && s.running > 0 }
+
+// These reads need only the derived rows, not a block file, a primary
+// ledger pin, mutable caches, the document set or the mempool.
+@derive(Copy)
+enum Rows { Addresses, Accounts, Assets, Scripts, Metadata }
+
+fn rows_for(path: str) -> Option<Rows> {
+    if path.starts_with("/addresses/") { .Some(.Addresses) }
+    else if path.starts_with("/accounts/") { .Some(.Accounts) }
+    else if path.starts_with("/assets") { .Some(.Assets) }
+    else if path.starts_with("/scripts") { .Some(.Scripts) }
+    else if path.starts_with("/metadata/") { .Some(.Metadata) }
+    else { .None }
+}
+
+fn Rows.read(source: Rows, history: store.Store, time: eras.Timeline, network: u8, route: bfroute.Route) -> str
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let path = route.path
+    let page = route.page
+    let body = match source {
+        .Addresses => bfaddress.query(history, time, network, path, route.query, page)?,
+        .Accounts => bfaccounts.query(history, time, network, path, route.query, page)?,
+        .Assets => bfassets.query(history, time, path, route.query, page)?,
+        .Scripts => bfscripts.query(history, path, page)?,
+        .Metadata => bfmetadata.query(history, path, page)?,
+    }
+    let .Some(answer) = move body else { fail .Missing }
+    answer
+}
+
+priv fn offer(q: Queue, move job: Request) -> Option<Request> {
+    match q.requests.try_send(move job) {
+        .Ok(_) => .None,
+        .Err(.Full { item }) | .Err(.Closed { item }) => .Some(move item),
+    }
+}
+
+fn Service.enqueue(mut s: Service, id: u64, db: store.Store, time: eras.Timeline, network: u8,
+    source: Rows, route: bfroute.Route) needs { store.Native } fails { apitypes.Error } {
+    let .Some(q) = s.queue else { fail .NotReady }
+    let slot: u64 = 0
+    while slot < s.clients.len() && s.clients[slot].id.is_some() { slot += 1 }
+    if slot == s.clients.len() { fail busy() }
+    let .Some(index) = s.index.take() else { fail s.unavailable() }
+    let result: Result<store.Reader, apitypes.Error> = if index.current(db) { try index.reader() } else { .Err(.NotReady) }
+    close_index(std.mem.replace(mut s.index, .Some(index)))
+    let lookup = Lookup { source, time: time.clone(), network, route: route.clone() }
+    let job = Request { reader: result?, lookup, slot, cancelled: q.cancelled.share() }
+    if offer(q, move job) is .Some(item) { s.release(finish(move item)); fail busy() }
+    s.clients[slot].id = .Some(id)
+    s.running += 1
+}
+
+// A query that needs more slices counts against the same scan limit as
+// readers on this thread. Count it once, only if it needs another turn.
+priv fn Service.continue_read(mut s: Service, job: Request) -> bool {
+    if job.lookup.part is .Balances(_) && !s.clients[job.slot].scanning {
+        if s.scans() >= MAX_SCANS { return false }
+        s.clients[job.slot].scanning = true
+        s.large += 1
+    }
+    true
+}
+
+fn Service.collect(mut s: Service) -> Option<(u64, Result<str, apitypes.Error>)> needs { store.Native } {
+    let .Some(q) = s.queue else { return .None }
+    let .Ok(answer) = q.answers.try_recv() else { return .None }
+    s.again = true
+    let Answer { job, reply } = move answer
+    let slot = job.slot
+    let bit = 1u64 << slot
+    let stopped = q.cancelled.with { bits => (bits.fetch_and(~bit, .AcqRel) & bit) != 0 }
+    // The old view survives a rollback, not an index rebuild. Even a
+    // finished page may have waited in the channel across a rebuild.
+    let valid = s.index is .Some(index) && job.reader.can_continue(index.store())
+    let verdict: Result<str, apitypes.Error> = if stopped || !valid { .Err(.NotReady) } else {
+        match move reply {
+            .Ok(.Some(body)) => .Ok(body),
+            .Ok(.None) => {
+                if !s.continue_read(job) { .Err(busy()) }
+                else {
+                    let .Some(back) = offer(q, move job) else { return .None }
+                    job = move back
+                    .Err(.NotReady)
+                }
+            },
+            .Err(e) => .Err(e),
+        }
+    }
+    s.release(finish(move job))
+    s.running -= 1
+    let previous = std.mem.replace(mut s.clients[slot], ReadSlot {})
+    if previous.scanning { s.large -= 1 }
+    let .Some(id) = previous.id else { return .None }
+    if stopped { .None } else { .Some((id, verdict)) }
+}

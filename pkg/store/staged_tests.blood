@@ -148,6 +148,176 @@ test "a switch drops the offered blocks that the worker does not have, with thei
     }
 }
 
+test "a read loan sees one history across a switch and cannot read a closed store" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("history-loan")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = Identity { network: "history/lab", magic: 1, genesis: [[7; 32]], rollback_window: 4 }
+        let db = open(dir.join("db")?, chain, true, SnapshotLimits { bytes: 1, count: 1 })?
+        let result = try {
+            db.append_history(.Origin, history_block(1, base()), 0, true)?
+            let loan = db.reader()?
+            defer db.release(loan.finish())
+            assert loan.can_continue(db)
+            let _ = db.commit(db.tip().point, .Origin, [])?
+            db.append_history(.Origin, fork_block(1, 101, 0, [put("a", "other")]), 0, true)?
+            assert all(db)? == "a=other;"
+            // The new writes exceed the limit. Finish this slice safely,
+            // but do not start another one on these rows.
+            assert !loan.can_continue(db)
+            let frozen = loan.with_rows { rows => try all(rows) }
+            assert frozen is .Some(.Ok(text)) && text == "a=1;b=1;c=1;"
+            assert loan.with_rows({ rows => try rows.state(std.bytes.of_str("a").view_of()) }) is
+                .Some(.Ok(.Some(value))) && value == std.bytes.of_str("1")
+        }
+        if result is .Err(e) { db.close(); fail e }
+        let pending = try db.reader()
+        db.close()
+        let reader = pending?
+        assert reader.with_rows({ rows => try all(rows) }).is_none()
+        let _ = reader.finish()
+    }
+}
+
+/// What the read that holds a view saw while its store closed. `passed`: the close went past its
+/// gate during this read.
+priv struct Held {
+    before: Result<str, Error>
+    refused: bool
+    passed: bool
+    during: Result<str, Error>
+}
+
+/// Puts `loan` into the queue of the worker, as the queue of the history reads does.
+priv fn enqueue(queue: std.sync.Channel<Reader>, move loan: Reader) {
+    match queue.try_send(move loan) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            let _ = item.finish()
+            assert false
+        },
+    }
+}
+
+/// The worker of the close test reads the first loan of `queue`; the second one waits behind it.
+/// It meets the writer at `step`, and the writer sets `closed` once the close has returned. The
+/// second value is true when both loans are refused after the close.
+priv fn hold_through_close(queue: std.sync.Channel<Reader>, step: std.sync.Barrier, closed: std.sync.WaitFlag)
+    -> (Option<Held>, bool) needs { Native } {
+    let .Ok(active) = try queue.recv() else { return (.None, false) }
+    let held = active.with_rows { rows =>
+        let _ = step.wait() // The view is held.
+        let _ = step.wait() // The writer has switched branches.
+        let before = try all(rows)
+        // The gate has one share for the store and one for each loan.
+        let shares = std.sync.Shared.strong_count(rows.access)
+        let _ = step.wait() // The close starts now.
+        // It has started once it refuses a new read. The limit ends this loop only if the guard
+        // admits a read of a closing store.
+        let limit = std.perf.now_ns() + 5_000_000_000
+        let refused = loop {
+            if active.with_rows({ _ => true }).is_none() { break true }
+            if std.perf.now_ns() >= limit { break false }
+        }
+        // The close releases its share only after the last read, and frees the handles of this
+        // view after that. One that does not wait releases it within this time. The return of the
+        // close is too late a sign: the handles are gone before it.
+        let _ = closed.wait_timeout(500_000_000)
+        let passed = std.sync.Shared.strong_count(rows.access) != shares
+        let during: Result<str, Error> = if passed { .Ok("") } else { try all(rows) }
+        Held { before, refused, passed, during }
+    }
+    // The close returns while one loan is still queued and this one is still out.
+    while !closed.wait_timeout(1_000_000_000) {}
+    let .Ok(queued) = try queue.recv() else {
+        let _ = active.finish()
+        return (held, false)
+    }
+    let late = queued.with_rows({ _ => true }).is_none() && active.with_rows({ _ => true }).is_none()
+    let _ = queued.finish()
+    let _ = active.finish()
+    (held, late)
+}
+
+@timeout(ms: 60000)
+test "a close waits for the read that holds its view, and never for a queued loan" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("history-close")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = Identity { network: "history/lab", magic: 1, genesis: [[7; 32]], rollback_window: 4 }
+        let db = open(dir.join("db")?, chain, true)?
+        assert (try db.append_history(.Origin, history_block(1, base()), 0, true)) is .Ok(_)
+        let .Ok(active) = try db.reader() else { db.close(); assert false; return }
+        let .Ok(queued) = try db.reader() else { let _ = active.finish(); db.close(); assert false; return }
+        let queue = std.sync.Channel.new<Reader>(2)
+        defer queue.close_drain { move loan => let _ = loan.finish() }
+        enqueue(queue, move active)
+        enqueue(queue, move queued)
+        // The barrier fixes the order of the writer and the reader without a sleep.
+        let step = std.sync.Barrier.new(2)
+        let closed = std.sync.WaitFlag.new()
+        scope {
+            let worker = fork { hold_through_close(queue, step, closed) }
+            let _ = step.wait()
+            let current = try {
+                let _ = db.commit(db.tip().point, .Origin, [])?
+                db.append_history(.Origin, fork_block(1, 101, 0, [put("a", "other")]), 0, true)?
+                all(db)?
+            }
+            let _ = step.wait()
+            let _ = step.wait()
+            db.close()
+            closed.notify_all()
+            let (held, late) = worker.join_ok()
+            assert current is .Ok(text) && text == "a=other;"
+            let .Some(seen) = held else { assert false; return }
+            assert seen.refused
+            assert !seen.passed
+            assert seen.before is .Ok(text) && text == "a=1;b=1;c=1;"
+            assert seen.during is .Ok(text) && text == "a=1;b=1;c=1;"
+            assert late
+        }
+    }
+}
+
+test "a read loan holds its place and its rows past every bound of views, until its release" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("history-place")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = Identity { network: "history/lab", magic: 1, genesis: [[7; 32]], rollback_window: 4 }
+        // One place, and bounds that end each view that nothing keeps at once.
+        let db = open(dir.join("db")?, chain, true, SnapshotLimits { count: 1, bytes: 1, lease_ms: 0, retained: 0 })?
+        defer db.close()
+        db.append_history(.Origin, history_block(1, base()), 0, true)?
+        let plain = db.snapshot()?
+        assert (try db.state(std.bytes.of_str("a").view_of(), .Some(plain))) is .Err(.SnapshotGone)
+        let loan = db.reader()?
+        assert !loan.can_continue(db)
+        let full = match try db.reader() {
+            .Ok(extra) => { db.release(extra.finish()); false },
+            .Err(e) => e is .SnapshotLimit,
+        }
+        let appended = try db.append_history(db.tip().point, history_block(2, second()), 0, true)
+        let kept = (db.check_kept().is_none(), db.check_kept().is_none(), db.pin_stats().active)
+        let rows = loan.with_rows { rows => try all(rows) }
+        let token = loan.finish()
+        db.release(token)
+        let freed = db.pin_stats().active
+        // The next loan takes the same place. The token of the first one does not free it.
+        let next = db.reader()?
+        db.release(token)
+        let reused = db.pin_stats().active
+        let later = next.with_rows { rows => try all(rows) }
+        // The close frees the view of a loan that never came back.
+        let _ = next.finish()
+        assert full && appended is .Ok(_)
+        assert kept == (true, true, 1)
+        assert rows is .Some(.Ok(text)) && text == "a=1;b=1;c=1;"
+        assert freed == 0 && reused == 1
+        assert later is .Some(.Ok(text)) && text == "a=2;c=1;d=1;"
+    }
+}
+
 test "a history read page keeps request order and cannot see another job or branch" {
     provide { std.sys.Host, Native } {
         let dir = std.test.TempDir.with_prefix("history-reads")?

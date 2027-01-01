@@ -8,9 +8,13 @@ priv const MAX_SCANS: u64 = 4
 priv const MAX_WALKS: u64 = 64
 priv const WALK_NS: u64 = 4_000_000
 
-priv enum Scan {
+priv enum Balances {
     Amounts(bfaddress.Amounts)
     Assets(bfaddress.AssetPage)
+}
+
+priv enum Scan {
+    Holdings(Balances)
     Dreps(bfgov.DrepPage)
 }
 
@@ -41,7 +45,40 @@ priv struct Pending {
     work: Work
 }
 
-pub fn Service.readers(s: Service) -> u64 { s.pending.len() }
+pub fn Service.readers(s: Service) -> u64 { s.pending.len() + s.running }
+
+fn Service.scans(s: Service) -> u64 { s.pending.len() - s.walks() + s.large }
+
+// Use the same route checks and slice sizes for a worker's immutable
+// history and for the single-threaded loop's snapshot.
+fn start_balances(history: store.Store, route: bfroute.Route, network: u8) -> Option<Balances>
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let path = route.path
+    if path.starts_with("/addresses/") {
+        if bfaddress.amounts_page(history, network, path)? is .Some(rows) { return .Some(.Amounts(rows)) }
+    } else if path.starts_with("/accounts/") {
+        if path.ends_with("/addresses/total") {
+            if bfaccounts.amounts_page(history, network, path)? is .Some(rows) { return .Some(.Amounts(rows)) }
+        } else if path.ends_with("/addresses/assets") {
+            if bfaccounts.asset_page(history, network, path, route.page)? is .Some(rows) { return .Some(.Assets(rows)) }
+        }
+    }
+    .None
+}
+
+fn advance_balances(move scan: Balances, history: store.Store, at: Option<store.Snapshot>)
+    -> (Balances, Option<str>) needs { store.Native, headers.Native } fails { apitypes.Error } {
+    match move scan {
+        .Amounts(rows) => {
+            let body = rows.next(history, at)?
+            (.Amounts(rows), body)
+        },
+        .Assets(rows) => {
+            let body = rows.next(history, at)?
+            (.Assets(rows), body)
+        },
+    }
+}
 
 priv fn begin(s: Service, parent: store.Store, route: bfroute.Route, network: u8)
     -> ReadPlan needs { store.Native, headers.Native } fails { apitypes.Error } {
@@ -55,23 +92,17 @@ priv fn begin(s: Service, parent: store.Store, route: bfroute.Route, network: u8
     if !index.current(parent) { fail .NotReady }
     if path == "/governance/dreps" {
         if bfgov.drep_page(route.query, route.page)? is .Some(rows) { return .Queue(.Dreps(rows)) }
-    } else if address || path.ends_with("/total") {
-        let started = if address { bfaddress.amounts_page(index.store(), network, path)? }
-            else { bfaccounts.amounts_page(index.store(), network, path)? }
-        if move started is .Some(rows) {
-            // A small account needs no slot or snapshot. No block can commit
-            // between this first part and the snapshot for the remaining parts.
-            if rows.next(index.store(), .None)? is .Some(body) { return .Answer(body) }
-            return .Queue(.Amounts(rows))
-        }
-    } else if bfaccounts.asset_page(index.store(), network, path, route.page)? is .Some(rows) {
-        return .Queue(.Assets(rows))
+    } else if start_balances(index.store(), route, network)? is .Some(rows) {
+        if rows is .Assets(_) { return .Queue(.Holdings(rows)) }
+        let (more, body) = advance_balances(move rows, index.store(), .None)?
+        if move body is .Some(answer) { return .Answer(answer) }
+        return .Queue(.Holdings(more))
     }
     .Ordinary
 }
 
 priv fn schedule(mut s: Service, id: u64, move scan: Scan) needs { store.Native } fails { apitypes.Error } {
-    if s.pending.len() - s.walks() >= MAX_SCANS { fail busy() }
+    if s.scans() >= MAX_SCANS { fail busy() }
     let .Some(own) = s.index.take() else { fail .NotReady }
     let pinned = try own.snapshot()
     close_index(std.mem.replace(mut s.index, .Some(own)))
@@ -97,7 +128,7 @@ priv fn Service.walks(s: Service) -> u64 {
     n
 }
 
-priv fn Service.release(mut s: Service, at: store.Snapshot) needs { store.Native } {
+fn Service.release(mut s: Service, at: store.Snapshot) needs { store.Native } {
     // Closing the index drops its snapshots. A rebuilt index ignores old tokens.
     if s.index.take() is .Some(index) {
         index.release(at)
@@ -106,6 +137,7 @@ priv fn Service.release(mut s: Service, at: store.Snapshot) needs { store.Native
 }
 
 pub fn Service.disconnect(mut s: Service, id: u64) needs { store.Native } {
+    s.cancel_read(id)
     let count = s.pending.len()
     for _ in 0..count {
         let .Some(item) = s.pending.pop_front() else { break }
@@ -119,17 +151,13 @@ priv fn advance(move scan: Scan, history: store.Store, at: store.Snapshot, docum
     -> (Scan, Option<str>)
     needs { store.Native, headers.Native } fails { apitypes.Error } {
     match move scan {
-        .Amounts(rows) => {
-            let body = rows.next(history, .Some(at))?
-            (.Amounts(rows), body)
+        .Holdings(rows) => {
+            let (more, body) = advance_balances(move rows, history, .Some(at))?
+            (.Holdings(more), body)
         },
         .Dreps(rows) => {
             let body = rows.next(history, .Some(at), documents)?
             (.Dreps(rows), body)
-        },
-        .Assets(rows) => {
-            let body = rows.next(history, .Some(at))?
-            (.Assets(rows), body)
         },
     }
 }
@@ -157,6 +185,12 @@ priv fn Service.reach(mut s: Service, mut deep: DeepPage, mut db: store.Store, t
 pub fn Service.poll(mut s: Service, mut db: store.Store, time: eras.Timeline, chain: genesis.Parameters)
     -> Option<(u64, Result<str, apitypes.Error>)>
     needs { store.Native, headers.Native } {
+    s.again = s.running > 0 && s.scan_next && !s.pending.is_empty()
+    if s.running > 0 && !s.again && s.collect() is .Some(reply) {
+        s.scan_next = true
+        return .Some(move reply)
+    }
+    s.scan_next = false
     let .Some(item) = s.pending.pop_front() else { return .None }
     let Pending { id, work } = move item
     match move work {

@@ -4,6 +4,10 @@ priv fn route_at(path: str) -> bfroute.Route {
     bfroute.Route { action: .Read, path: path.clone(), query: "", page: apitypes.Page {} }
 }
 
+priv fn end_requests(move requests: std.sync.Channel<Request>) {
+    requests.close_drain { move job => job.cancel() }
+}
+
 // Block 113 of Prime has five transactions. Three spend outputs of the
 // same block. It is the third Shelley block after a long Byron prefix.
 test "history stays unavailable across a partial build and retracts the real transaction after a rewind" {
@@ -81,6 +85,18 @@ test "history stays unavailable across a partial build and retracts the real tra
         assert api.readers() == MAX_SCANS - 1
         assert api.read(42, retired, mut db, state.time, mut pool, p, 0)?.is_none()
         assert api.read(5, tx, mut db, state.time, mut pool, p, 0)?.get()? == visible
+        // Delay the disk reads until after the rollback. The payment in
+        // block 115 must remain in the accepted view, not in a fresh one.
+        let address = "/addresses/addr1qy96c6zrh98j0y9dwsv38rcl2s99pg0zelzs9f423uds4vl3y0ms7s5vrtqyppkm2z479npykcl3w8nnwtfv5x6vt6jsgtwr32"
+        let paid = route_at("$address/utxos")
+        let outputs = api.read(6, paid, mut db, state.time, mut pool, p, 0)?.get()?
+        assert outputs.contains("a5e8ef4351b1d2f706476d037938c920ef56bec9479168e4a1cf8443031ac27d")
+        let (requests, answers) = api.worker()
+        defer end_requests(move requests)
+        defer answers.release()
+        assert api.read(6, paid, mut db, state.time, mut pool, p, 0)?.is_none()
+        api.disconnect(6)
+        assert api.read(6, paid, mut db, state.time, mut pool, p, 0)?.is_none()
         let height = db.tip_at_height(113)?
         let _ = db.commit(db.tip().point, height.point, [])?
         let prior = ledger.start(launch, profile, seed)?
@@ -100,6 +116,17 @@ test "history stays unavailable across a partial build and retracts the real tra
             let .Some((client, .Ok(value))) = api.poll(mut db, prior.time, p) else { assert false; return }
             assert client == id && value == "[]"
         }
+        let .Ok(gone) = requests.try_recv() else { assert false; return }
+        assert gone.run(answers)
+        assert api.poll(mut db, prior.time, p).is_none()
+        let .Ok(late) = requests.try_recv() else { assert false; return }
+        assert late.run(answers)
+        let .Some((client, .Ok(body))) = api.poll(mut db, prior.time, p) else { assert false; return }
+        assert client == 6 && body == outputs
+        assert api.read(7, paid, mut db, prior.time, mut pool, p, 0)?.is_none()
+        let .Ok(now) = requests.try_recv() else { assert false; return }
+        assert now.run(answers)
+        assert api.poll(mut db, prior.time, p) is .Some((7, .Err(.Missing)))
         assert api.readers() == 0
         if api.index is .Some(index) { assert index.store().pin_stats().active == 0 }
         assert api.indexed() == .Some(height)
@@ -108,6 +135,58 @@ test "history stays unavailable across a partial build and retracts the real tra
         assert api.read(5, tx, mut db, prior.time, mut pool, p, 0)?.get()? == visible
         assert api.read(5, initial, mut db, prior.time, mut pool, p, 0)?.get()? == spent
         assert api.read(5, supply_path, mut db, prior.time, mut pool, p, 0)?.get()? == selected
+        // A walk and its last page use the same snapshot. The connection
+        // gets no partial reply, including when there is no such page.
+        for tail in ["utxos", "transactions", "txs"] {
+            let deep = route_at("$address/$tail")
+            deep.page.number = 22
+            assert api.read(8, deep, mut db, prior.time, mut pool, p, 0)?.is_none()
+            let .Ok(job) = requests.try_recv() else { assert false; return }
+            assert job.run(answers)
+            if tail == "utxos" {
+                assert api.poll(mut db, prior.time, p).is_none()
+                let .Ok(next) = requests.try_recv() else { assert false; return }
+                assert next.run(answers)
+            }
+            assert api.poll(mut db, prior.time, p) is .Some((8, .Ok(value))) && value == "[]"
+        }
+        for path in [address.clone(), "$address/extended", "$address/total"] {
+            assert api.read(8, route_at(path), mut db, prior.time, mut pool, p, 0)?.is_none()
+            let .Ok(job) = requests.try_recv() else { assert false; return }
+            assert job.run(answers)
+            assert api.poll(mut db, prior.time, p) is .Some((8, .Ok(value))) && value.contains(address[11..])
+        }
+        // A full reader queue does not hold a transaction lookup. Coalesced
+        // wakes must drain even the cancelled requests and free their loans.
+        let count = api.clients.len()
+        for id in 0..count {
+            assert api.read(id, paid, mut db, prior.time, mut pool, p, 0)?.is_none()
+        }
+        assert api.read_queue_full()
+        assert (try api.read(count, paid, mut db, prior.time, mut pool, p, 0)) is .Err(.Rpc { code: 429, .. })
+        assert api.read(count, tx, mut db, prior.time, mut pool, p, 0)?.get()? == visible
+        for id in 0..count {
+            if id + 1 != count { api.disconnect(id) }
+            let .Ok(job) = requests.try_recv() else { assert false; return }
+            assert job.run(answers)
+        }
+        for _ in 1..count {
+            assert api.poll(mut db, prior.time, p).is_none()
+            assert api.poll_now() && !api.read_queue_full()
+        }
+        let .Some((last, .Ok(body))) = api.poll(mut db, prior.time, p) else { assert false; return }
+        assert last == count - 1 && body == outputs && !api.poll_now()
+        // A completed reply from a discarded index cannot stand for an
+        // answer from the replacement, even when its channel is still live.
+        assert api.read(9, paid, mut db, prior.time, mut pool, p, 0)?.is_none()
+        let .Ok(done) = requests.try_recv() else { assert false; return }
+        assert done.run(answers)
+        let .Some(old) = api.index.take() else { assert false; return }
+        let fresh = old.rebuild()?
+        close_index(std.mem.replace(mut api.index, .Some(fresh)))
+        assert api.poll(mut db, prior.time, p) is .Some((9, .Err(.NotReady)))
+        assert api.readers() == 0
+        if api.index is .Some(index) { assert index.store().pin_stats().active == 0 }
         assert db.pin_stats().active == 0
     }
 }

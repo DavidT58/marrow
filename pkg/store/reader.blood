@@ -1,0 +1,89 @@
+namespace store
+
+// Close and admission must see each other in the same atomic operation.
+// The low bits count active readers; the top bit never clears.
+priv const CLOSING: u64 = 1u64 << 63
+
+// Only active reads delay close. A request can still be in the queue when a
+// failed index closes, so a count of the outstanding loans would deadlock.
+priv struct Access {
+    users: std.sync.Atomic<u64>
+    drained: std.sync.WaitFlag
+}
+
+fn read_access() -> std.sync.Shared<Access> {
+    std.sync.Shared.new(Access { users: std.sync.Atomic.new(0u64), drained: std.sync.WaitFlag.new() })
+}
+
+fn close_readers(move access: std.sync.Shared<Access>) {
+    access.with { gate =>
+        let pending = gate.users.fetch_or(CLOSING, .AcqRel) != 0
+        if pending { while !gate.drained.wait_timeout(1_000_000_000) {} }
+    }
+    access.release()
+}
+
+priv fn enter(access: std.sync.Shared<Access>) -> bool {
+    access.with { gate => gate.users.fetch_add(1, .AcqRel) < CLOSING }
+}
+
+priv fn leave(access: std.sync.Shared<Access>) {
+    access.with { gate =>
+        let last = gate.users.fetch_sub(1, .AcqRel) == CLOSING + 1
+        if last { gate.drained.notify_all() }
+    }
+}
+
+/// A single read-only loan of the tip of a derived index. It can go to another
+/// thread. Only [[Reader.finish]] gives back the token that releases its view.
+pub linear struct Reader {
+    priv rows: Store
+    priv token: Snapshot
+}
+
+/// Keep the snapshot until the reader returns or this opening closes. No pin
+/// overlay and no borrowed buffers travel to the reader. A writer can commit
+/// or roll back without taking the reader lock.
+pub fn Store.reader(mut s: Store) -> Reader needs { Native } fails { Error } {
+    if s.unusable { fail .Unusable }
+    if !s.derived || !s.settled() { fail .StaleTip }
+    let slot = reserve(mut s)?
+    let token = register(mut s, slot, [], 0, 0)
+    let .Some(pinned) = s.views[slot].take() else { fail corrupt("lost a new history snapshot") }
+    let read = pinned.read
+    s.views[slot] = .Some(Pinned { kept: true, bounded: false, ..pinned })
+    // Both point reads and iterators must use the snapshot. The handles of the
+    // opening stay private: the only access to this store is a read borrow.
+    let rows = Store {
+        db: s.db, read, states: read, write: s.write, identity: s.identity.clone(), derived: true,
+        window: s.window, height: s.height, immutable: s.immutable, tip: s.tip, unusable: false,
+        instance: s.instance, limits: s.limits, views: [], taken: 0, writer: 0, clean: s.clean,
+        marked: s.marked, dir: s.dir, segments: s.segments, blocks_tail: s.blocks_tail, undo_tail: s.undo_tail,
+        undo_first: s.undo_first, worker: .None, flight: .None, flying: [], queued: [], writing_thread: .None,
+        staging: s.staging, scan: .None, waits: false, held: false, waiting: 0, index: PinIndex.new(),
+        commits: s.commits, retired: s.retired, upgraded: s.upgraded, access: s.access.share(),
+    }
+    Reader { rows, token }
+}
+
+/// None if the store closed before this read started. Close waits only for
+/// the read inside the callback, never for a queued job or a slow client.
+/// The view is for state reads only, not for staged or checkpoint writes: it
+/// shares the handles of the opening, and only database rows, not segment or
+/// checkpoint files, are in its snapshot.
+@inline
+pub fn Reader.with_rows<T>(r: Reader, read: |Store| -> T from { read }) -> Option<T> {
+    let allowed = enter(r.rows.access)
+    defer leave(r.rows.access)
+    if !allowed { return .None }
+    .Some(read(r.rows))
+}
+
+/// Give this token to [[Store.release]]. The owner, not a reader, closes
+/// all native handles, including the ones of abandoned requests.
+pub fn Reader.finish(move r: Reader) -> Snapshot {
+    let Reader { rows, token } = move r
+    let Store { access, .. } = move rows
+    access.release()
+    token
+}

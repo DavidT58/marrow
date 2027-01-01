@@ -398,7 +398,7 @@ With `--cancel-retirement`, the [pool test](tools/cluster/api_pools.py) compared
 
 On two private chains, all 862 [stake pages](tools/apilab/members.py) matched the Blockfrost SQL results for db-sync 13.6.0.4 and 13.9.0.1. The first included a delegator with zero stake. The second omitted that row and reversed the order in each group of 2,000. Each comparison used pages of 73 and 100, for both pools together and for each separately. Neither database had epoch stake rows for epoch 0.
 
-An independent check used recorded replies of the official [backend](https://github.com/blockfrost/blockfrost-backend-ryo) `97ed267` with db-sync at the pinned end points. Marrow (`66c10ba0be75`) gave the same answer to 485 of 521 requests on Vector mainnet and to 436 of 461 on preprod. Both launch modes returned the same bytes. The backend failed on 54 more requests. Each difference has a known cause:
+An independent check used recorded replies of the official [backend](https://github.com/blockfrost/blockfrost-backend-ryo) `97ed267` with db-sync at the pinned end points. Marrow (`66c10ba0be75` and `54769487616a`) gave the same answer to 485 of 521 requests on Vector mainnet and to 436 of 461 on preprod. Both launch modes returned the same bytes. The backend failed on 54 more requests. Each difference has a known cause:
 
 - The backend has the Cardano mainnet genesis values in its code. On Vector its epoch times, epoch length, start time and maximum supply are wrong.
 - Its live stake leaves out returned governance deposits. On Vector these are 2,000 AP3X. Its circulating supply includes them.
@@ -406,6 +406,8 @@ An independent check used recorded replies of the official [backend](https://git
 - db-sync adds the current epoch and the stake of the next epoch later than Marrow.
 - The last digit of some `active_size` values differs.
 - Marrow states that it did not fetch a pool metadata file.
+- On two preprod pages, the backend lists an asset twice. The two quantities add up to the one Marrow gives.
+- One preprod account registered and deregistered in the same transaction. For `order=desc` Marrow reverses the order of these two certificates. The backend does not.
 
 This check found one fault. Marrow listed reference inputs after the spent inputs of a transaction. It now lists them first, as the backend and Dingo do.
 

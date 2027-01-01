@@ -235,6 +235,8 @@ For `POST /api/v0/utils/txs/evaluate/utxos`, use one value format per output. Ma
 
 The Blockfrost listener can hold four long history reads at once. Another long read can get HTTP 429. Wait for a reader to finish before you try again. A scan reads one snapshot, even if a new block arrives. A later HTTP request, including a request for the next page, can read another point.
 
+With two or more worker threads, the server can keep 16 Blockfrost page requests in progress on a separate reader. This limit applies to address, account, asset, script and metadata requests. More requests wait for a slot. A full queue does not stop a tip query. If the node rebuilds the index, retry the request after the index catches up.
+
 These experimental interfaces target [Ogmios v7 and Blockfrost v0](ROADMAP.md#optional-apis-and-block-production). They do not provide the Ogmios dashboard, server-side file dumps, wallet key derivation or hosted services. Use the [contract checker](tools/apilab/contracts.py) to distinguish tested answers from untested routes.
 
 ### Governance documents

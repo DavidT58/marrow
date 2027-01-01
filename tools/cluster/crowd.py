@@ -115,6 +115,7 @@ PROTOCOL_NAMES = {0: "handshake", 2: "chainsync", 3: "blockfetch", 4: "txsubmiss
 SEQUENCE = 0xFFFFFFFF
 LAG_GOAL = 5.0  # seconds: a relay has a block in time when it announces it this soon
 GROWTH_RSS_MB, GROWTH_FDS, GROWTH_CONNS = 64, 32, 16
+WARM_UP = 3600  # seconds in which the peer counts of every node kind still rise to their targets
 
 
 def log(message):
@@ -1394,13 +1395,21 @@ class Crowd(cluster.Cluster):
     def event_drain(self):
         self.load.active.clear()
 
+    def dials_when_young(self, member):
+        """Whether a relay finds a peer after a restart with a young tip. It then uses no
+        bootstrap peers. While its immutable tip is before useLedgerAfterSlot it has no ledger
+        peers either: with no other root it dials nobody, stock 10.1.4, 10.5.3 and 11.2.4 alike."""
+        spec = member.spec
+        if spec.kind == "dingo" or spec.local or spec.public or not spec.bootstrap:
+            return True
+        chain = self.reference_producer().follower.snapshot()
+        return len(chain) > self.args.k and chain[-1 - self.args.k]["slot"] >= spec.ledger_slot
+
     def event_restart(self):
-        running = [m for m in self.relays() if m.up]
+        running = [m for m in self.relays() if m.up and self.dials_when_young(m)]
         chosen = self.rng.sample(running, min(len(running), max(3, round(0.16 * self.args.relays))))
-        # A stock relay with bootstrap peers and no other root restarts too, as the control of
-        # a Marrow relay of that shape. While its immutable tip is before useLedgerAfterSlot it
-        # has no ledger peers, and while its tip is young it uses no bootstrap peers: after a
-        # restart it then dials nobody, stock 10.1.4, 10.5.3 and 11.2.4 alike.
+        # A stock relay with bootstrap peers restarts too, as the control of a Marrow relay of
+        # that shape.
         control = next((m for m in running if m.spec.kind.startswith("stock")
                         and m.spec.style == "cardano" and not m.spec.slow), None)
         if control and control not in chosen:
@@ -1966,6 +1975,7 @@ def report_of(record, samples, trace):
         for incarnation, values in runs.items():
             if len(values) < 24:  # four minutes
                 continue
+            settled = [v for v in values if v["t"] - values[0]["t"] >= WARM_UP]
             first, last = values[6:12], values[-6:]
 
             def middle(key, span):
@@ -1975,6 +1985,9 @@ def report_of(record, samples, trace):
             growth.append({"incarnation": incarnation,
                            **{key: [middle(key, first), middle(key, last)]
                               for key in ("rss", "fds", "conns")},
+                           "grew": {key: middle(key, last) - middle(key, settled[:6])
+                                    for key in ("rss", "fds", "conns")}
+                           if len(settled) >= 24 else None,
                            "cpu": (values[-1]["cpu"] - values[0]["cpu"])
                            / max(1, values[-1]["t"] - values[0]["t"])})
         node["growth"] = growth
@@ -2113,10 +2126,11 @@ def report_of(record, samples, trace):
                                    median([g["fds"][1] for g in growth])]},
             "cpu_percent": round(100 * sum(g["cpu"] for g in growth) / len(growth), 1)
             if growth else None,
+            # None: no node ran long enough after its warm-up for a statement.
             "grew": sorted({m.spec.name for m in chosen for g in per_node[m.spec.name]["growth"]
-                            if g["rss"][1] - g["rss"][0] > GROWTH_RSS_MB
-                            or g["fds"][1] - g["fds"][0] > GROWTH_FDS
-                            or g["conns"][1] - g["conns"][0] > GROWTH_CONNS}),
+                            if (d := g["grew"]) and (d["rss"] > GROWTH_RSS_MB or d["fds"] > GROWTH_FDS
+                                                     or d["conns"] > GROWTH_CONNS)})
+            if any(g["grew"] for g in growth) else None,
             "shared_addresses": sum(total_shared[m.spec.ip] for m in chosen),
             "undialable_addresses": sum(bad_shared[m.spec.ip] for m in chosen),
             "tx_sent_again": sum(n - 1 for (_, src, _), n in same.items()
@@ -2141,7 +2155,8 @@ def report_of(record, samples, trace):
             entry[kind]["never"] for entry in to_tip.values() if kind in entry)
         checks[f"{kind}: every relay got every block while at the tip"] = not values["blocks_missed"]
         checks[f"{kind}: local roots stayed connected"] = not values["local_roots_lost"]
-        checks[f"{kind}: memory, descriptors and connections did not grow"] = not values["grew"]
+        if values["grew"] is not None:
+            checks[f"{kind}: memory, descriptors and connections did not grow"] = not values["grew"]
 
     # The two peer faults that need their own actors.
     stops = list(zip([t for t, e in record["timeline"] if e == "stop"],

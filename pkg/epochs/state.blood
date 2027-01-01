@@ -96,6 +96,8 @@ pub struct State {
     priv rotated: bool
     // Not a part of the state: a boundary and its rollback drop it.
     priv ahead: Option<Ahead> = .None
+    // Not a part of the state: a tick and a rollback drop it.
+    priv prepared: Option<Prepared> = .None
 }
 
 /// The translation starts with no stake. With genesis stake, node 10
@@ -132,7 +134,9 @@ pub fn State.new(
 /// snapshot, reaps pools and moves the donations. Past the randomness window it calculates the
 /// reward update of the epoch once. `params` is the state after [[updates.State.tick]] for the same
 /// block; [[staking.State.tick]] comes after. As in the reference, a block of an epoch after the next
-/// one moves no boundary.
+/// one moves no boundary. A boundary takes the payout that [[State.prepare_boundary]] made if it is
+/// ready, `prepared_for` is its revision, `params` has its era and `stake_undo` is empty; else it
+/// pays in this call, with the same result. Each call drops what was prepared.
 pub fn State.tick(
     mut s: State,
     mut stake: staking.State,
@@ -140,7 +144,9 @@ pub fn State.tick(
     at: eras.EpochSlot,
     mut stake_undo: staking.Undo,
     mut undo: Undo,
+    prepared_for: Option<u64> = .None,
 ) fails { Error } {
+    let prepared = s.prepared.take()
     if at.epoch < s.epoch { fail Error.EarlierEpoch }
     let due = at.slot_in_epoch > s.constants.randomness_window
     // Past twice the window the reference completes the reward update at once (`RewardsTooLate`).
@@ -164,7 +170,8 @@ pub fn State.tick(
             })
             stale = .Some(update)
         }
-        s.boundary(mut stake, params, at.epoch, mut stake_undo, mut undo)?
+        let ready = ready_work(prepared, prepared_for, params.era, stake_undo)
+        s.boundary(mut stake, params, at.epoch, mut stake_undo, mut undo, ready)?
         s.set_reward(mut undo, stale, history)
     } else if !due {
         s.set_reward(mut undo, .None, .None)
@@ -244,7 +251,7 @@ pub fn State.govern(mut s: State, withdrawn: u64, unclaimed: u64, mut undo: Undo
     s.set_pots(mut undo, pots)
 }
 
-/// A copy without what [[State.prepare_reward]] made.
+/// A copy without what [[State.prepare_reward]] and [[State.prepare_boundary]] made.
 pub fn State.duplicate(s: State) -> State {
     State {
         constants: s.constants,
@@ -360,19 +367,24 @@ priv fn State.boundary(
     epoch: u64,
     mut stake_undo: staking.Undo,
     mut undo: Undo,
+    move ready: Option<Work>,
 ) fails { Error } {
     let major = params.current.protocol_version.major
-    s.apply_reward(mut stake, mut stake_undo, mut undo)?
+    let taken = s.apply_reward(mut stake, mut stake_undo, mut undo, ready)?
     let pots = s.pots
-    // MIR, which Conway does not have.
+    // MIR, which Conway does not have. A ready payout has none to pay: then this only records the
+    // pot deltas, as when the boundary pays in one step.
     let held = staking.Pots { reserves: pots.reserves, treasury: pots.treasury }
     let paid = stake.apply_mir(held, params.era, mut stake_undo) catch { e => fail Error.Staking(e) }
     pots.reserves = paid.reserves
     pots.treasury = paid.treasury
     // SNAP, then POOLREAP.
-    let mark = stake.snapshot(params.era) catch { e => fail Error.Staking(e) }
+    let (mark, leaving): (staking.Snapshot, Option<staking.Departures>) = match move taken {
+        .Some((mark, plan)) => (mark, .Some(plan)),
+        .None => (stake.snapshot(params.era) catch { e => fail Error.Staking(e) }, .None),
+    }
     s.rotate(move mark, epoch, mut undo)
-    let unclaimed = stake.reap_pools(epoch, mut stake_undo) catch { e => fail Error.Staking(e) }
+    let unclaimed = stake.reap_pools(epoch, mut stake_undo, move leaving) catch { e => fail Error.Staking(e) }
     pots.treasury = add(add(pots.treasury, unclaimed)?, pots.donations)?
     pots.donations = 0
     s.set_pots(mut undo, pots)
@@ -382,17 +394,18 @@ priv fn State.boundary(
     }
 }
 
-// `applyRUpd`: the reward of a credential that is no longer registered goes to the treasury.
+// `applyRUpd`: the reward of a credential that is no longer registered goes to the treasury. With a
+// ready payout, which has the credits, it returns the snapshot that the payout took.
 priv fn State.apply_reward(
-    mut s: State, mut stake: staking.State, mut stake_undo: staking.Undo, mut undo: Undo,
-) fails { Error } {
+    mut s: State, mut stake: staking.State, mut stake_undo: staking.Undo, mut undo: Undo, move ready: Option<Work>,
+) -> Option<(staking.Snapshot, staking.Departures)> fails { Error } {
     let pots = s.pots
     let credits: Vec<rewards.Credit> = []
     if s.reward is .Some(update) {
         pots.treasury = add(pots.treasury, update.treasury)?
         pots.reserves = shift(pots.reserves, update.reserves)?
         pots.fees = pots.fees.checked_sub(update.fees) catch { std.Overflow {} => fail Error.Pots }
-        credits = update.credits()
+        if ready is .None { credits = update.credits() }
     }
     let history: Option<rewards.NonMyopic> = if s.pending is .Some(h) { .Some(h.folded.clone()) } else { .None }
     s.set_reward(mut undo, .None, .None)
@@ -400,14 +413,25 @@ priv fn State.apply_reward(
         .Some(folded) => s.set_nonmyopic(mut undo, folded),
         .None => {}
     }
-    // A boundary pays most accounts. Room for one change each, and an eighth more for the rest of
-    // the boundary and of the block, keeps the journal from doubling.
-    stake_undo.reserve(credits.len() + credits.len() / 8)
-    for credit in credits {
-        let registered = stake.credit(credit.credential, credit.amount, mut stake_undo) catch { e => fail Error.Staking(e) }
-        if !registered { pots.treasury = add(pots.treasury, credit.amount)? }
+    let mark: Option<(staking.Snapshot, staking.Departures)> = match move ready {
+        .Some(work) => {
+            let Work { payout, unclaimed, .. } = move work
+            pots.treasury = add(pots.treasury, unclaimed)?
+            .Some(payout.apply(mut stake, mut stake_undo))
+        }
+        .None => {
+            // A boundary pays most accounts. Room for one change each, and an eighth more for the
+            // rest of the boundary and of the block, keeps the journal from doubling.
+            stake_undo.reserve(credits.len() + credits.len() / 8)
+            for credit in credits {
+                let registered = stake.credit(credit.credential, credit.amount, mut stake_undo) catch { e => fail Error.Staking(e) }
+                if !registered { pots.treasury = add(pots.treasury, credit.amount)? }
+            }
+            .None
+        }
     }
     s.set_pots(mut undo, pots)
+    mark
 }
 
 // SNAP and the rotation of the block counts.

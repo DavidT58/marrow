@@ -1,0 +1,205 @@
+// The payment of a reward update and the stake snapshot of a boundary, made ahead of it in parts
+// of a bounded size: [[State.credit]] and [[State.snapshot]] on a copy of the accounts.
+namespace staking
+
+// What the parts of a payout go through, in order.
+@derive(Copy, Eq)
+priv enum Stage {
+    Copying
+    Paying
+    // The snapshot reads the accounts, sorts the delegates that it found and lists the pools.
+    Reading
+    Sorting
+    Listing
+    Made
+}
+
+// [[ascending]] in parts: `out` takes the stakers of `list` in the order of their credentials.
+priv struct Ascent {
+    list: Vec<Staker> = []
+    walk: Walk = Walk {}
+    // The positions that the walk gave; `out` has those before `at`.
+    order: Vec<u64> = []
+    at: u64 = 0
+    out: Vec<Staker> = []
+}
+
+// The next part: at most `most` stakers, besides a bounded step of the walk. True once `out` holds
+// all of them.
+priv fn Ascent.step(mut a: Ascent, most: u64) -> bool {
+    if a.at == a.order.len() && !a.walk.done() {
+        let list = a.list.view_of()
+        // Nothing while the walk counts and places them.
+        a.order = a.walk.next(list.len(), { i => rank(list[i].credential) },
+            { x, y => std.Ord.cmp(list[x].credential, list[y].credential) })
+        a.at = 0
+    }
+    let end = a.at + std.num.min(most, a.order.len() - a.at)
+    for n in a.at..end { a.out.push(a.list[a.order[n]].clone()) }
+    a.at = end
+    let done = a.walk.done() && end == a.order.len()
+    // Freed by a part, not by [[Payout.apply]].
+    if done { a.list = [] }
+    done
+}
+
+/// Delegations that the next POOLREAP removes, in the order of the account map.
+/// Valid only for the state and epoch of the payout.
+pub struct Departures {
+    priv epoch: u64
+    priv keys: Vec<CredentialKey> = []
+}
+
+/// The credits of a reward update and the stake snapshot after them, made before the boundary so
+/// that no step takes long: [[Payout.copy_accounts]] until true, [[Payout.credit]] for each credit,
+/// [[Payout.snapshot]] until true, and [[Payout.apply]] at the boundary. The state must not change
+/// from [[Payout.new]] to [[Payout.apply]], and shows nothing of the payout before. Page sizes are
+/// above 0. Drop a payout after a failure.
+pub struct Payout {
+    priv stage: Stage
+    // The era of the boundary block: from Conway on, pointer stake does not count.
+    priv era: u8
+    // The accounts of the state with the credits: [[Payout.apply]] gives them to the state.
+    priv accounts: std.SecureMap<CredentialKey, Account>
+    priv copied: u64
+    // How many of the copied accounts delegate to a pool, and how many of these have no balance:
+    // at most so many stakers and delegates without stake the snapshot has.
+    priv delegating: u64 = 0
+    priv unpaid: u64 = 0
+    // The records of the credits.
+    priv undo: Undo
+    // The pools in ascending order, and for each its delegators.
+    priv ids: Vec<[u8; 28]>
+    priv index: PoolIndex
+    priv delegators: Vec<u64>
+    priv leaving: Departures
+    // The next account that the snapshot reads, then the next pool that it lists.
+    priv at: u64 = 0
+    // The delegates with stake, and those without it that node 10 lists.
+    priv staked: Ascent = Ascent {}
+    priv idle: Ascent = Ascent {}
+    priv pools: Vec<PoolSnapshot>
+}
+
+/// A payout for a boundary block of `era`, with room for `rewards` records in its journal: one for
+/// each credit, and those that the boundary makes after [[Payout.apply]]. `.None` before Conway when
+/// [[State.apply_mir]] would move something before the snapshot: instantaneous rewards or transfers
+/// between the pots.
+pub fn Payout.new(s: State, era: u8, rewards: u64, epoch: u64) -> Option<Payout> {
+    if era < CONWAY && (s.from_reserves.len() != 0 || s.from_treasury.len() != 0
+        || s.delta_reserves != 0 || s.delta_treasury != 0)
+    {
+        return .None
+    }
+    let undo = Undo.new()
+    undo.reserve(rewards)
+    let count = s.accounts.len()
+    let ids = s.pool_ids()
+    .Some(Payout {
+        stage: .Copying,
+        era,
+        // With room for registrations after the boundary, which would else grow the map at once.
+        accounts: sized(s.seed, count + count / 8),
+        copied: 0,
+        undo,
+        index: PoolIndex.new(ids.clone()),
+        delegators: Vec.filled(ids.len(), 0),
+        leaving: Departures { epoch },
+        pools: Vec.with_capacity(ids.len()),
+        ids,
+    })
+}
+
+/// Copies at most `most` more accounts of `s`. True once all are copied; then it does nothing.
+pub fn Payout.copy_accounts(mut p: Payout, s: State, most: u64) -> bool {
+    if p.stage != .Copying { return true }
+    let keys = s.accounts.keys_view()
+    let accounts = s.accounts.values_view()
+    let end = p.copied + std.num.min(most, keys.len() - p.copied)
+    // In the order of the map of the state, which the copy keeps.
+    for i in p.copied..end {
+        let account = accounts[i]
+        if account.pool.is_some() {
+            p.delegating += 1
+            if account.balance == 0 { p.unpaid += 1 }
+        }
+        p.accounts.insert(keys[i], account.clone())
+    }
+    p.copied = end
+    if end < keys.len() { return false }
+    // At once: a list that grows is copied in one step and held twice.
+    p.staked.list.reserve(p.delegating)
+    if s.release is .Node10 { p.idle.list.reserve(p.unpaid) }
+    p.stage = .Paying
+    true
+}
+
+/// [[State.credit]] to the payout: false, with nothing changed, for a credential without an account.
+/// Only after [[Payout.copy_accounts]] ended and before the first [[Payout.snapshot]].
+pub fn Payout.credit(mut p: Payout, credential: address.Credential, amount: u64) -> bool fails { Error } {
+    assert p.stage == .Paying
+    add_reward(mut p.accounts, credential, amount, mut p.undo)?
+}
+
+/// The next part of [[State.snapshot]] of `s` with the credits: at most `most` accounts, stakers or
+/// pools, besides a bounded step of the sort. True once the snapshot is made. Only after
+/// [[Payout.copy_accounts]] ended.
+pub fn Payout.snapshot(mut p: Payout, s: State, most: u64) -> bool fails { Error } {
+    assert p.stage != .Copying
+    if p.stage == .Paying { p.stage = .Reading }
+    match p.stage {
+        .Reading => p.read_stake(s, most)?,
+        // The idle delegates after the stakers.
+        .Sorting => if p.staked.step(most) && p.idle.step(most) { p.stage = .Listing },
+        .Listing => p.list_pools(s, most),
+        _ => {}
+    }
+    p.stage == .Made
+}
+
+// The delegates of the next accounts, as [[State.snapshot]] reads them.
+priv fn Payout.read_stake(mut p: Payout, s: State, most: u64) fails { Error } {
+    let keys = p.accounts.keys_view()
+    let accounts = p.accounts.values_view()
+    let end = p.at + std.num.min(most, keys.len() - p.at)
+    for i in p.at..end {
+        let .Some(live) = s.live(keys[i].credential, accounts[i], p.era)? else { continue }
+        if p.index.position(live.pool) is .Some(pool) { p.delegators[pool] += 1 }
+        // Nothing between SNAP and POOLREAP changes the pool of an account.
+        if s.retiring.get_cloned(Hash28 { bytes: live.pool }) == .Some(p.leaving.epoch) {
+            p.leaving.keys.push(keys[i])
+        }
+        let staker = Staker { credential: keys[i].credential, stake: live.stake, pool: live.pool }
+        if live.stake > 0 { p.staked.list.push(staker) }
+        else if s.release is .Node10 { p.idle.list.push(staker) }
+    }
+    p.at = end
+    if end < keys.len() { return }
+    p.staked.out.reserve(p.staked.list.len())
+    p.idle.out.reserve(p.idle.list.len())
+    p.at = 0
+    p.stage = .Sorting
+}
+
+priv fn Payout.list_pools(mut p: Payout, s: State, most: u64) {
+    let end = p.at + std.num.min(most, p.ids.len() - p.at)
+    for i in p.at..end {
+        if s.pool_snapshot(p.ids[i], p.delegators[i]) is .Some(pool) { p.pools.push(pool) }
+    }
+    p.at = end
+    if end == p.ids.len() { p.stage = .Made }
+}
+
+/// Makes the payout part of `s`, the state of [[Payout.new]], and returns its snapshot: the
+/// accounts of `s` are those with the credits, and `undo`, which must be empty, holds the records of
+/// the credits as [[State.credit]] makes them. Only after [[Payout.snapshot]] ended. It reads no
+/// account, and frees the accounts that `s` had.
+pub fn Payout.apply(move p: Payout, mut s: State, mut undo: Undo) -> (Snapshot, Departures) {
+    assert p.stage == .Made && undo.changes.is_empty()
+    let Payout { accounts, undo: records, staked, idle, pools, leaving, .. } = move p
+    s.accounts = move accounts
+    undo = move records
+    let Ascent { out: stakers, .. } = move staked
+    let Ascent { out: idlers, .. } = move idle
+    (Snapshot { stakers, idle: idlers, pools }, leaving)
+}

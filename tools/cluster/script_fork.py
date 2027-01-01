@@ -143,6 +143,10 @@ class ScriptFork(cluster.Cluster):
         if not self.wait(in_conway, self.args.tx_after + 60):
             self.evidence["error"] = "the relay did not follow the producer into Conway"
             return
+        # The relay answers from the last block that it made durable, which its peers have before.
+        if not self.wait(lambda: self.query("relay", "tip")["era"] == "Conway", 30):
+            self.evidence["error"] = "the relay does not answer in Conway"
+            return
         seen = {name: (self.query(name, "tip")["era"], self.query(name, "protocol-parameters"))
                 for name in NODES}
         self.evidence["answers"] = {name: {"era": era, "version": params["protocolVersion"]}

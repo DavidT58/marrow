@@ -945,35 +945,43 @@ check('probes:serve:idle-clients', 'serve', stock=True)(idle_clients)
 
 
 @contextlib.contextmanager
-def held_connection(target, *, source='127.0.0.1', refused=False):
-    """Offer one valid version. A full listener closes the new socket before accepting it."""
+def held_connection(target, *, source='127.0.0.1', refused=False, wait=0):
+    """Offer one valid version. A full listener closes the new socket before accepting it. The slot of
+    a closed or refused connection is free a short time later: with `wait`, try again for that long."""
     peer = target == RELAY_PORT
     magic = PROFILES['vector-testnet']['network_magic']
     version = 14 if peer else 0x8000 + 20
     data = [magic, True, 0, False] if peer else [magic, False]
     family = socket.AF_INET if isinstance(target, int) else socket.AF_UNIX
-    with socket.socket(family, socket.SOCK_STREAM) as sock:
-        sock.settimeout(4)
-        if family == socket.AF_INET:
-            sock.bind((source, 0))
-            sock.connect(('127.0.0.1', target))
-        else:
-            sock.connect(str(target))
-        try:
-            proposal = n2c.encode([0, {version: data}])
-            sock.sendall(struct.pack('>IHH', 0, 0, len(proposal)) + proposal)
-            first = sock.recv(8, socket.MSG_WAITALL)
-        except (BrokenPipeError, ConnectionResetError):
-            first = b''
-        if refused:
-            assert not first, f'accepted one too many connections on {target}'
-        else:
-            if not first:
-                raise ConnectionRefusedError(f'no slot on {target}')
-            assert len(first) == 8 and first[4:6] == b'\x80\x00', first
-            data = sock.recv(int.from_bytes(first[6:8]), socket.MSG_WAITALL)
-            assert n2c.decode(data)[:2] == [1, version], data
-        yield sock
+    deadline = time.monotonic() + wait
+    while True:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.settimeout(4)
+            # A full listener can reset a new socket before connect returns.
+            try:
+                if family == socket.AF_INET:
+                    sock.bind((source, 0))
+                    sock.connect(('127.0.0.1', target))
+                else:
+                    sock.connect(str(target))
+                proposal = n2c.encode([0, {version: data}])
+                sock.sendall(struct.pack('>IHH', 0, 0, len(proposal)) + proposal)
+                first = sock.recv(8, socket.MSG_WAITALL)
+            except (BrokenPipeError, ConnectionResetError):
+                first = b''
+            if refused:
+                assert not first, f'accepted one too many connections on {target}'
+            else:
+                if not first and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    continue
+                if not first:
+                    raise ConnectionRefusedError(f'no slot on {target}')
+                assert len(first) == 8 and first[4:6] == b'\x80\x00', first
+                data = sock.recv(int.from_bytes(first[6:8]), socket.MSG_WAITALL)
+                assert n2c.decode(data)[:2] == [1, version], data
+            yield sock
+            return
 
 
 def new_slot(target):
@@ -1025,7 +1033,7 @@ def peer_limits(lab, exempt):
         if not exempt:
             with held_connection(RELAY_PORT, refused=True):
                 assert process.alive()
-        with held_connection(RELAY_PORT, source='127.0.0.1' if exempt else '127.0.0.2'):
+        with held_connection(RELAY_PORT, source='127.0.0.1' if exempt else '127.0.0.2', wait=2):
             with held_connection(RELAY_PORT, source='127.0.0.3', refused=True):
                 with held_connection(launch.socket):
                     assert status(HEALTH_PORT, '/health') == 200

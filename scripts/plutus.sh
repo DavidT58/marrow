@@ -16,7 +16,7 @@ recipe=$(cat scripts/plutus.sh scripts/go-asm.sh | sha256sum | cut -c1-16)
 export GOPATH=$cache/gopath GOMODCACHE=$cache/mod GOCACHE=$cache/build-$recipe
 # No path of this host in the debug records of the C code. blst chooses its assembly by the CPU
 # at run time instead of assuming ADX, which x86-64-v3 does not have.
-export CGO_CFLAGS="-O2 -g -D__BLST_PORTABLE__ '-ffile-prefix-map=$MARROW_CACHE=/marrow-cache' '-ffile-prefix-map=$PWD=/marrow'"
+export CGO_CFLAGS="-O2 -g -D__BLST_PORTABLE__ '-ffile-prefix-map=$MARROW_CACHE/=/marrow-cache/' '-ffile-prefix-map=$PWD/=/marrow/'"
 [[ $(go env GOVERSION) == go1.27.5 ]] || { echo 'plutus.sh: need Go 1.27.5' >&2; exit 1; }
 lib=$PWD/pkg/plutus/lib
 patched=native/plutus/.plutigo # go.mod replaces plutigo with it

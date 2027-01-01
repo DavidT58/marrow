@@ -1,15 +1,34 @@
 namespace apibf
 
 // Change this number when the interpretation of any indexed row changes.
-priv const FORMAT: u32 = 6
+priv const FORMAT: u32 = 7
 
-// The rows of the many accounts that an epoch boundary changes are staged in pages over several
-// turns, so that blocks go on meanwhile: for this long in a turn, and only one page in the turn
-// of a new block. The index takes them in pages too.
+// The rows of a large block, as at an epoch boundary, are built in parts over several turns, so that
+// blocks go on meanwhile: for this long in a turn, and only one part in the turn of a new block. The
+// index takes many rows in slices, too.
 priv const SLICE_NS: u64 = 10_000_000
 priv const PAGE_ROWS: u64 = 256
-// The index takes more rows than this at the tip in slices.
+// The entries of the stake journal that one step collects.
+priv const JOURNAL_ENTRIES: u64 = 262_144
+// The index takes more rows than this in slices.
 priv const SLICED_ROWS: u64 = 4096
+// The index follows the live ledger while it is at most this many blocks behind the ledger database:
+// for a block below the tip of the ledger, it takes the blocks above back, and applies them again
+// after it built its rows. Further behind, it replays on a ledger of its own.
+priv const REWIND_BLOCKS: u64 = 16
+// The first block of an epoch holds the next one while the index reads the ledger after it, and so do
+// the blocks this many slots before it: the index then takes no block back across the boundary.
+priv const EPOCH_END_SLOTS: u64 = 200
+// The time in a turn to free a private ledger that the index does not need anymore.
+priv const FREE_NS: u64 = 5_000_000
+// While it replays on its own ledger, the index saves that ledger, from which it goes on after a
+// restart: at least this many blocks and this long apart, and this many times the time that the last
+// save took.
+priv const SAVE_BLOCKS: u64 = 2048
+priv const SAVE_NS: u64 = 300_000_000_000
+priv const SAVE_SHARE: u64 = 33
+// The bytes of a save that wait for its file before it takes more.
+priv const SAVE_BACKLOG: u64 = 16 * 1024 * 1024
 
 pub linear struct Service {
     priv index: Option<bfhistory.Index>
@@ -27,51 +46,156 @@ priv struct Context {
     documents: bfgov.Documents
     blocks: bfblocks.Cache = bfblocks.Cache.new()
     epochs: bfepochs.Cache = bfepochs.Cache.new()
-    // Start the private ledger only for a gap, not on an ordinary live commit.
+    // The private ledger, only while the index replays blocks that the live one cannot give.
     source: Option<bfreplay.Source> = .None
+    // Private ledgers that are not needed anymore, freed in parts.
+    retired: Vec<bfreplay.Source> = []
+    // The checkpoint of the private ledger that is written, and the last one.
+    saving: Option<Saving> = .None
+    saved: Saved = Saved {}
     selected: Option<(wire.Tip, bfnetwork.Supply)> = .None
     supply: Option<str> = .None
-    // The block whose rows are not all staged yet.
+    // The block whose rows are not all in the index yet.
     staged: Option<Staged> = .None
     // The tip of the ledger database at the last step.
     seen: Option<wire.Tip> = .None
-    // Whether the index was current after its last step, and whether it follows a new block since
-    // then and waits only for commits: reads wait until it is current again.
-    was_current: bool = false
+    // Whether the index follows the live ledger: it is near the tip of the ledger database. None
+    // before the first step.
+    follows: Option<bool> = .None
+    // Whether it follows and is behind: reads wait until it is current again.
     lagging: bool = false
+    // What an operator must see, until [[Service.take_warning]].
+    warning: Option<str> = .None
+    // The sizes of the parts and the distances, which tests make small.
+    page: u64 = PAGE_ROWS
+    slice_ns: u64 = SLICE_NS
+    rewind: u64 = REWIND_BLOCKS
+    save_blocks: u64 = SAVE_BLOCKS
+    save_ns: u64 = SAVE_NS
 }
 
 // A block on the way into the index.
 priv struct Staged {
     job: bfhistory.Job
-    batch: bfrows.Batch
-    rows: Rows
+    // The ledger that its rows are read from.
+    reading: Reading
+    // Its rows until they are all built, then all of them until the index takes them, many of them in
+    // slices.
+    parts: Option<Parts> = .None
+    writes: Option<Vec<store.Write>> = .None
+    append: Option<store.Staging> = .None
     // The supply at the block, when it was the tip of the ledger database.
     supply: Option<(wire.Tip, bfnetwork.Supply)>
-    // All its rows, once they are staged.
-    writes: Option<Vec<store.Write>> = .None
-    // Many rows on their way into the index, in slices.
-    append: Option<store.Staging> = .None
 }
 
-// The rows that are staged in pages: what they need of the block is taken.
-priv struct Rows {
-    // The epoch of the block: its stake rows come from the snapshots of a ledger in it.
-    epoch: u64
-    live: bfepochs.Live
-    stakes: bfepochs.Stakes
-    payments: bfaccounts.Payments
-    distribution: bfaccounts.Distribution
-    delegators: bfgov.Delegators
+@derive(Copy, Eq)
+priv enum Reading { Live, Own }
+
+// The rows of a block that are built in parts, with what they need of the block. The parts before
+// [[LEDGER_PARTS]] read the ledger right after the block, the others only the history.
+priv struct Parts {
+    batch: bfrows.Batch
+    block: bfrows.Block
+    changes: Changes
+    epochs: bfepochs.Projection
+    accounts: bfaccounts.Projection
+    governance: bfgov.Projection
+    addresses: bfaddress.Projection
+    assets: bfassets.Projection
+    // The part that is built, and the writes of the batch after the last one.
+    part: u64 = 0
+    writes: Vec<store.Write> = []
 }
 
-// Stages the next page. True once all rows are in `batch`.
-priv fn Rows.step(mut r: Rows, history: store.Store, state: ledger.State, mut batch: bfrows.Batch) -> bool
-    needs { store.Native } fails { apitypes.Error } {
-    let snapshots = state.account.snapshots()
-    r.live.step(history, mut batch, PAGE_ROWS)? && r.stakes.step(snapshots.set, mut batch, PAGE_ROWS)? &&
-        r.payments.step(history, mut batch, PAGE_ROWS)? &&
-        r.distribution.step(snapshots.mark, mut batch, PAGE_ROWS) && r.delegators.step(history, mut batch, PAGE_ROWS)?
+priv const LEDGER_PARTS: u64 = 4
+priv const PARTS: u64 = 10
+
+// Builds the parts that read the ledger after the block, until `deadline`. True once all are built.
+priv fn Parts.read_ledger(mut p: Parts, history: store.Store, state: ledger.State, change: ledger.Change,
+    page: u64, deadline: u64) -> bool needs { store.Native } fails { apitypes.Error } {
+    while p.part < LEDGER_PARTS {
+        let done = match p.part {
+            0 => p.changes.step(change),
+            1 => p.accounts.read(state, p.changes.found.accounts.view_of(), p.changes.found.pools.view_of(), mut p.batch,
+                page)?,
+            2 => p.epochs.read(history, state, p.changes.found.accounts.view_of(), mut p.batch, page)?,
+            _ => p.governance.read(history, state, p.changes.found.accounts.view_of(), p.changes.found.pools.view_of(),
+                mut p.batch, page)?,
+        }
+        if done { p.part += 1 } else if std.perf.now_ns() >= deadline { return false }
+    }
+    true
+}
+
+// Builds the other parts until `deadline`. True once the writes of the block are all built.
+priv fn Parts.settle(mut p: Parts, history: store.Store, page: u64, deadline: u64) -> bool
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    while p.part < PARTS {
+        let done = match p.part {
+            4 => p.epochs.settle(history, mut p.batch, page)?,
+            5 => p.accounts.settle(history, mut p.batch, page)?,
+            6 => p.governance.settle(history, mut p.batch, page)?,
+            7 => p.addresses.step(history, p.block, mut p.batch, page)?,
+            8 => p.assets.step(history, p.block, mut p.batch, page)?,
+            _ => p.batch.drain(mut p.writes, page.saturating_mul(16)),
+        }
+        if done { p.part += 1 } else if std.perf.now_ns() >= deadline { return false }
+    }
+    true
+}
+
+priv fn Parts.into_writes(move p: Parts) -> Vec<store.Write> {
+    let Parts { writes, .. } = move p
+    writes
+}
+
+// The accounts and pools that the block changed, for every projection: those of its certificates and
+// of the stake journal of the ledger, which an epoch boundary fills with most accounts. The accounts
+// are sorted once, in parts.
+priv struct Changes {
+    found: ledger.StakeChanges
+    // The journal entries that are collected, and the sort of the accounts.
+    journal: u64 = 0
+    sorting: Option<staking.Sorting> = .None
+    done: bool = false
+}
+
+priv fn Changes.step(mut c: Changes, change: ledger.Change) -> bool {
+    if c.done { return true }
+    if c.sorting is .None {
+        let end = std.num.min(change.stake_journal_len(), c.journal + JOURNAL_ENTRIES)
+        change.collect_stake_journal(c.journal, end, mut c.found)
+        c.journal = end
+        if end < change.stake_journal_len() { return false }
+        c.found.pools.sort_by { a, b => std.bytes.cmp(a, b) }
+        c.found.pools.dedup()
+        c.sorting = .Some(staking.Sorting.new(std.mem.replace(mut c.found.accounts, [])))
+    }
+    if c.sorting.take() is .Some(sorting) {
+        if !sorting.step() {
+            c.sorting = .Some(move sorting)
+            return false
+        }
+        c.found.accounts = sorting.finish()
+    }
+    c.done = true
+    true
+}
+
+// A checkpoint of the private ledger on its way into the index.
+priv struct Saving {
+    write: store.CheckpointWrite
+    capture: chainstore.Capture
+    started_ns: u64
+}
+
+// The height and time of the last save, or of the start of the private ledger, and what the last one
+// took.
+@derive(Copy)
+priv struct Saved {
+    height: u64 = 0
+    at_ns: u64 = 0
+    cost_ns: u64 = 0
 }
 
 pub fn open(enabled: bool, database: str, identity: store.Identity, launch: genesis.Launch, version: str,
@@ -106,24 +230,51 @@ pub fn Service.indexed(s: Service) -> Option<wire.Tip> {
     if s.index is .Some(index) { .Some(index.store().tip()) } else { .None }
 }
 
-/// Whether the index publishes the block of the tip in later turns: it stages the rows of a large
-/// block, as at an epoch boundary, or waits for a commit.
-pub fn Service.publishing(s: Service) -> bool { s.data.staged.is_some() || s.data.lagging }
+/// Whether the index follows the tip and publishes its newest block in later turns: it builds the
+/// rows of a large block, as at an epoch boundary, or waits for a commit.
+pub fn Service.publishing(s: Service) -> bool { s.data.lagging }
 
 /// Whether the index writes rows: it builds the next ones once these are durable.
 pub fn Service.committing(s: Service) -> bool {
     if s.index is .Some(index) { !index.settled() } else { false }
 }
 
-/// Whether the index has yet to take the newest block from the live ledger, as while it writes
-/// the rows of an epoch boundary. The node puts no pending transaction on that ledger until then,
-/// or the index applies the block again on a ledger of its own.
+/// Whether the index takes the newest blocks from the live ledger.
+pub fn Service.follows_live(s: Service) -> bool { s.data.follows == .Some(true) }
+
+/// Whether the index has yet to read the newest block from the live ledger. The node puts no pending
+/// transaction on that ledger until then, or the index takes it back.
 pub fn Service.awaits_ledger(s: Service, db: store.Store) -> bool {
-    if !s.data.lagging { return false }
+    if !s.follows_live() { return false }
+    let .Some(index) = s.index else { return false }
+    let tip = db.tip()
+    if s.data.staged is .Some(staged) {
+        if staged.reads_live() { return true }
+        if tip.point == (wire.Point.At { slot: staged.job.slot, hash: staged.job.hash }) { return false }
+    }
     // Its rows can be on their way to the worker: the ledger is free then.
-    if s.index is .Some(index) && index.handed() == db.tip() { return false }
-    let .Some(staged) = s.data.staged else { return true }
-    db.tip().point != .At { slot: staged.job.slot, hash: staged.job.hash }
+    index.handed() != tip
+}
+
+/// Whether the node must take no block now: the index reads the live ledger, or it has yet to take
+/// the newest block while blocks follow each other quickly, as in bulk sync, or at an epoch boundary.
+pub fn Service.holds_blocks(s: Service, db: store.Store, history: chainstore.History, time: eras.Timeline, bulk: bool)
+    -> bool {
+    if s.data.staged is .Some(staged) && staged.reads_live() && s.follows_live() { return true }
+    s.awaits_ledger(db) && (bulk || history.change(db.height()) is .Some(change) && change.epoch_changed()
+        || ends_epoch(time, db.tip()))
+}
+
+// Whether the epoch of the block at `tip` ends soon.
+priv fn ends_epoch(time: eras.Timeline, tip: wire.Tip) -> bool {
+    let .At { slot, .. } = tip.point else { return false }
+    let .Ok(now) = try time.epoch_of(slot) else { return false }
+    let .Ok(soon) = try time.epoch_of(slot.saturating_add(EPOCH_END_SLOTS)) else { return false }
+    now.epoch != soon.epoch
+}
+
+priv fn Staged.reads_live(s: Staged) -> bool {
+    s.reading == .Live && s.parts is .Some(parts) && parts.part < LEDGER_PARTS
 }
 
 /// Whether the answer to `route` needs the index while it publishes. Ask it again in a later turn:
@@ -131,41 +282,45 @@ pub fn Service.awaits_ledger(s: Service, db: store.Store) -> bool {
 pub fn Service.waits(s: Service, route: bfroute.Route) -> bool fails { apitypes.Error } {
     if !s.publishing() { return false }
     match bfnetwork.route(route.path)? {
-        .Some(.Root | .Clock | .Genesis | .Eras) => false,
+        .Some(.Root | .Clock | .Genesis | .Eras | .Health) => false,
         _ => true,
     }
 }
 
+/// What an operator must see about the index.
+pub fn Service.take_warning(mut s: Service) -> Option<str> { s.data.warning.take() }
+
 /// One step per turn. If projection fails, drop the index handle and keep the relay available: the
 /// history answers 503 until a restart. No query can read a partially projected or stale branch.
-/// The rows of a large block take several turns, during which [[Service.waits]] holds the reads; a
-/// new tip of the ledger database goes before them.
-pub fn Service.advance(mut s: Service, db: store.Store, history: chainstore.History, live: ledger.State,
-    launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> bool
+///
+/// The index builds the rows of a block from the live ledger right after it, before pending
+/// transactions move that ledger. A few blocks below the tip, it takes the ledger back for the turn
+/// and applies the blocks again. The rows of a large block take several turns, during which
+/// [[Service.waits]] holds the reads and [[Service.holds_blocks]] the next block.
+pub fn Service.advance(mut s: Service, db: store.Store, mut history: chainstore.History, mut live: ledger.State,
+    mut pool: mempool.Pool, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> bool
     needs { store.Native, std.sys.Fs, headers.Native, plutus.Native } fails { apitypes.Error } {
     if s.unopened.take() is .Some(e) { fail e }
+    s.data.free()
     let .Some(index) = s.index.take() else { return false }
-    let result = step(mut index, mut s.data, db, history, live, launch, profile, seed) catch {
+    let result = step(mut index, mut s.data, db, mut history, mut live, mut pool, launch, profile, seed) catch {
         e => {
+            retire(mut s.data, index)
             index.close()
-            s.data.source = .None
             s.data.staged = .None
+            s.data.follows = .Some(false)
             s.data.lagging = false
             s.stopped = true
             fail e
         },
     }
-    if result is .Continue { .. } {
-        let current = index.current(db)
-        s.data.lagging = !current && (s.data.lagging || s.data.was_current)
-        s.data.was_current = current
-    }
     match result {
         .Rebuild => {
-            s.data.source = .None
+            retire(mut s.data, index)
             s.data.selected = .None
             s.data.supply = .None
-            s.data.was_current = false
+            s.data.staged = .None
+            s.data.follows = .Some(false)
             s.data.lagging = false
             let fresh = index.rebuild() catch {
                 e => {
@@ -177,6 +332,7 @@ pub fn Service.advance(mut s: Service, db: store.Store, history: chainstore.Hist
             true
         },
         .Continue { busy } => {
+            s.data.lagging = s.follows_live() && !index.current(db)
             close_index(std.mem.replace(mut s.index, .Some(index)))
             busy
         },
@@ -193,18 +349,23 @@ fn Service.unavailable(s: Service) -> apitypes.Error {
 @derive(Copy)
 priv enum Progress { Rebuild, Continue { busy: bool } }
 
-// One turn of the index. It first writes the rows that it holds, then builds those of the next
-// block: at the tip, in the turn that adopts the block, while the live ledger is the one right
-// after it, before pending transactions move that ledger.
-priv fn step(mut index: bfhistory.Index, mut data: Context, db: store.Store, history: chainstore.History,
-    live: ledger.State, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16])
+// One turn of the index. It first writes the rows that it holds, then builds those of the next block.
+priv fn step(mut index: bfhistory.Index, mut data: Context, db: store.Store, mut history: chainstore.History,
+    mut live: ledger.State, mut pool: mempool.Pool, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16])
     -> Progress needs { store.Native, headers.Native, plutus.Native } fails { apitypes.Error } {
     // In the node's loop the ledger store commits on a worker thread: then the index does too. Its
     // rows of a new block go in once the ledger store holds the block, or once a newer block
     // follows it, and it builds the next rows once its own are written.
     if db.in_background() { index.commit_in_background()? }
     index.pump()?
-    if !index.settled() { return .Continue { busy: false } }
+    let height = index.store().height()
+    let near = db.height() <= height + data.rewind
+    match data.follows {
+        .None => data.follows = .Some(height > 0 && near),
+        .Some(true) if !near => data.follows = .Some(false),
+        _ => {},
+    }
+    if !index.settled() { return .Continue { busy: db.height() > height + 1 } }
     let new_block = data.seen != .Some(db.tip())
     data.seen = .Some(db.tip())
     if data.staged.take() is .Some(staged) {
@@ -215,75 +376,148 @@ priv fn step(mut index: bfhistory.Index, mut data: Context, db: store.Store, his
                 data.staged = .Some(move staged)
                 return .Continue { busy: true }
             }
-            let progress = publish(mut index, mut data, db, live, move staged, std.perf.now_ns() + SLICE_NS)?
+            let deadline = std.perf.now_ns() + data.slice_ns
+            let progress = publish(mut index, mut data, db, history, mut live, mut pool, move staged, deadline)?
             if data.staged.is_some() || !index.settled() || index.current(db) { return progress }
         }
     }
     let job = match index.next(db)? {
         .Diverged => return .Rebuild,
-        .Waiting => return .Continue { busy: false },
+        .Waiting => {
+            data.follows = .Some(false)
+            return .Continue { busy: false }
+        },
         .Current => {
+            data.follows = .Some(index.store().height() > 0)
             // Includes a warm open and a pure rewind. Capture before admission.
             remember(mut data, db, live)?
+            if live.point() == db.tip() { retire(mut data, index) }
             return .Continue { busy: false }
         },
         .Block(next) => next,
     }
-    let point = wire.Point.At { slot: job.slot, hash: job.hash }
     let parent = index.store().tip()
-    let batch = bfrows.Batch.new()
-    let (rows, supply) = if job.height == live.height && live.point().point == point && !live.has_pending() &&
-        history.change(job.height) is .Some(change) {
-        let raw = job.block(db)?
-        let (rows, withdrawn) = build(index.store(), job, raw.view_of(), live, change, launch, mut batch)?
-        (move rows, capture(data.selected, parent, db, job.height, live, withdrawn)?)
+    // A new block gets one part now, so that the node forwards it first. A small block is whole.
+    let deadline = if new_block { 0u64 } else { std.perf.now_ns() + data.slice_ns }
+    let staged = if data.follows == .Some(true) && job.height <= live.height && live.height == db.height() &&
+        live.point() == db.tip() && live.height - job.height <= data.rewind && history.change(job.height).is_some() {
+        // A checkpoint or the ledger index of the node still reads the live ledger, which must then
+        // stay where it is.
+        if job.height < live.height && (history.builds_rows() || history.reads_ledger()) {
+            return .Continue { busy: false }
+        }
+        unpend(mut live, mut pool)?
+        retire(mut data, index)
+        from_live(index, data, db, mut history, mut live, move job, parent, launch)?
     } else {
         // A private replay waits for the ledger database, as the rows do. It can take many turns:
         // reads do not wait for it.
         if !db.settled() { return .Continue { busy: false } }
-        data.was_current = false
-        data.lagging = false
-        let source = if data.source.take() is .Some(held) { move held } else { bfreplay.Source.new(launch, profile, seed)? }
-        let ready = source.prepare(db, job.height, point)?
-        if !ready {
-            data.source = .Some(move source)
-            return .Continue { busy: true }
-        }
-        let .Some(change) = source.change() else { fail .Internal { reason: "missing projection journal" } }
-        let (rows, withdrawn) = build(index.store(), job, source.block(), source.state(), change, launch, mut batch)?
-        let supply = capture(data.selected, parent, db, job.height, source.state(), withdrawn)?
-        data.source = .Some(move source)
-        (move rows, supply)
+        data.follows = .Some(false)
+        let found = from_source(mut index, mut data, db, move job, parent, launch, profile, seed)?
+        let .Some(built) = move found else { return .Continue { busy: true } }
+        built
     }
-    // A new block gets one page now, so that the node forwards it first. A small block is whole.
-    let deadline = if new_block { 0u64 } else { std.perf.now_ns() + SLICE_NS }
-    publish(mut index, mut data, db, live, Staged { job, batch, rows, supply }, deadline)?
+    publish(mut index, mut data, db, history, mut live, mut pool, move staged, deadline)?
 }
 
-// Stages pages of the rows of `staged` until `deadline`, and once they are whole writes them; many
-// rows go into the index in slices until the deadline, too. The rows of the tip wait until the
-// ledger database holds it; those of an earlier block go without that wait.
-priv fn publish(mut index: bfhistory.Index, mut data: Context, db: store.Store, live: ledger.State,
-    move staged: Staged, deadline: u64) -> Progress needs { store.Native } fails { apitypes.Error } {
-    if staged.writes.is_none() && staged.append.is_none() {
-        // The live ledger, or the index's own once the live one left the epoch of the block.
-        let own = live.account.epoch() != staged.rows.epoch
-        loop {
-            let done = if !own {
-                staged.rows.step(index.store(), live, mut staged.batch)?
-            } else if data.source is .Some(source) && source.state().account.epoch() == staged.rows.epoch {
-                staged.rows.step(index.store(), source.state(), mut staged.batch)?
-            } else {
-                // Drop these rows: the next turn builds them again on a ledger of the index.
-                return .Continue { busy: true }
+// Builds the rows of the block of `job` from the live ledger, which holds that block or a few above
+// it. At the tip they are built in parts; below it, what reads the ledger is built at once, while
+// the ledger stands right after the block.
+priv fn from_live(index: bfhistory.Index, data: Context, db: store.Store, mut history: chainstore.History,
+    mut live: ledger.State, move job: bfhistory.Job, parent: wire.Tip, launch: genesis.Launch) -> Staged
+    needs { store.Native, headers.Native, plutus.Native } fails { apitypes.Error } {
+    if job.height == live.height {
+        let .Some(change) = history.change(job.height) else { fail .Internal { reason: "no journal of the tip" } }
+        let raw = job.block(db)?
+        let (parts, withdrawn) = start(index.store(), job, raw.view_of(), live, change, launch)?
+        let supply = capture(data.selected, parent, db, job.height, live, withdrawn)?
+        return Staged { job, reading: .Live, parts: .Some(move parts), supply }
+    }
+    let rewound = history.rewind(db, mut live, job.height) catch { e => fail history_failed(e) }
+    let built = try below(index.store(), db, history, live, job, launch)
+    history.redo(mut live, move rewound) catch { e => fail history_failed(e) }
+    Staged { job, reading: .Live, parts: .Some(built?), supply: .None }
+}
+
+// The rows of a block below the tip, with all that reads the ledger after it.
+priv fn below(history: store.Store, db: store.Store, chain: chainstore.History, state: ledger.State,
+    job: bfhistory.Job, launch: genesis.Launch) -> Parts
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let .Some(change) = chain.change(job.height) else { fail .Internal { reason: "no journal of the block" } }
+    let raw = job.block(db)?
+    let (parts, _) = start(history, job, raw.view_of(), state, change, launch)?
+    let _ = parts.read_ledger(history, state, change, std.u64.MAX, std.u64.MAX)?
+    parts
+}
+
+// Builds the rows of the block of `job` from the private ledger, which replays towards it in bounded
+// turns. None while it is not there.
+priv fn from_source(mut index: bfhistory.Index, mut data: Context, db: store.Store, move job: bfhistory.Job,
+    parent: wire.Tip, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> Option<Staged>
+    needs { store.Native, headers.Native, plutus.Native } fails { apitypes.Error } {
+    if data.saving.is_none() && data.save_due(index, db)? { data.begin_save(index)? }
+    if data.saving.is_some() {
+        data.save(mut index, std.perf.now_ns() + data.slice_ns)?
+        return .None
+    }
+    let source = match data.source.take() {
+        .Some(held) => move held,
+        .None => {
+            data.saved = Saved { height: index.store().height(), at_ns: std.perf.now_ns() }
+            bfreplay.Source.new(launch, profile, seed)?
+        },
+    }
+    let point = wire.Point.At { slot: job.slot, hash: job.hash }
+    if !source.prepare(db, index.store(), job.height, point)? {
+        data.source = .Some(move source)
+        return .None
+    }
+    let .Some(change) = source.change() else { fail .Internal { reason: "missing projection journal" } }
+    let (parts, withdrawn) = start(index.store(), job, source.block(), source.state(), change, launch)?
+    let supply = capture(data.selected, parent, db, job.height, source.state(), withdrawn)?
+    data.source = .Some(move source)
+    .Some(Staged { job, reading: .Own, parts: .Some(move parts), supply })
+}
+
+// Builds the rows of `staged` until `deadline`, and once they are whole writes them; many rows go
+// into the index in slices until the deadline, too. The rows of the tip wait until the ledger
+// database holds it; those of an earlier block go without that wait.
+priv fn publish(mut index: bfhistory.Index, mut data: Context, db: store.Store, history: chainstore.History,
+    mut live: ledger.State, mut pool: mempool.Pool, move staged: Staged, deadline: u64) -> Progress
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    if staged.parts.take() is .Some(parts) {
+        if parts.part < LEDGER_PARTS {
+            // A ledger that left the block drops the rows: a later turn builds them again.
+            let point = wire.Point.At { slot: staged.job.slot, hash: staged.job.hash }
+            let done = match staged.reading {
+                .Live => {
+                    unpend(mut live, mut pool)?
+                    if live.point().point != point { return .Continue { busy: true } }
+                    let .Some(change) = history.change(staged.job.height) else { return .Continue { busy: true } }
+                    parts.read_ledger(index.store(), live, change, data.page, deadline)?
+                }
+                .Own => {
+                    if data.source is .Some(source) && source.state().point().point == point &&
+                        source.change() is .Some(change) {
+                        parts.read_ledger(index.store(), source.state(), change, data.page, deadline)?
+                    } else {
+                        return .Continue { busy: true }
+                    }
+                }
             }
-            if done { break }
-            if std.perf.now_ns() >= deadline {
+            if !done {
+                staged.parts = .Some(move parts)
                 data.staged = .Some(move staged)
                 return .Continue { busy: true }
             }
         }
-        staged.writes = .Some(std.mem.replace(mut staged.batch, bfrows.Batch.new()).finish())
+        if !parts.settle(index.store(), data.page, deadline)? {
+            staged.parts = .Some(move parts)
+            data.staged = .Some(move staged)
+            return .Continue { busy: true }
+        }
+        staged.writes = .Some(parts.into_writes())
     }
     let tip = staged.job.height == db.height()
     let waits = tip && !db.settled()
@@ -300,7 +534,7 @@ priv fn publish(mut index: bfhistory.Index, mut data: Context, db: store.Store, 
         }
     }
     let .Some(append) = staged.append.take() else { fail .Internal { reason: "no rows to append" } }
-    while !index.step_staged(mut append, PAGE_ROWS)? {
+    while !index.step_staged(mut append, data.page)? {
         if std.perf.now_ns() >= deadline {
             staged.append = .Some(move append)
             data.staged = .Some(move staged)
@@ -326,8 +560,100 @@ priv fn published(mut index: bfhistory.Index, mut data: Context, db: store.Store
         data.supply = .None
     }
     if !index.current(db) { return .Continue { busy: true } }
+    data.follows = .Some(true)
     if supply.is_none() { remember(mut data, db, live)? }
+    if live.point() == db.tip() { retire(mut data, index) }
     .Continue { busy: false }
+}
+
+// The index reads the live ledger as the block left it: pending transactions wait again.
+priv fn unpend(mut live: ledger.State, mut pool: mempool.Pool) fails { apitypes.Error } {
+    if !live.has_pending() { return }
+    live.clear_pending() catch { e => fail .Internal { reason: "pending ledger: $e" } }
+    let _ = pool.restart()
+}
+
+priv fn history_failed(e: chainstore.Error) -> apitypes.Error {
+    .Internal { reason: "history ledger: ${e.describe()}" }
+}
+
+// The private ledger is not needed anymore: it is freed in parts, and a checkpoint of it is dropped.
+priv fn retire(mut data: Context, index: bfhistory.Index) needs { store.Native } {
+    if data.saving.take() is .Some(saving) {
+        let Saving { write, .. } = move saving
+        index.discard_checkpoint(move write)
+    }
+    if data.source.take() is .Some(source) { data.retired.push(move source) }
+}
+
+// Frees a part of the private ledgers that are not needed anymore.
+priv fn Context.free(mut data: Context) {
+    if data.retired.is_empty() { return }
+    let last = data.retired.len() - 1
+    if data.retired[last].release(std.perf.now_ns() + FREE_NS) { let _ = data.retired.try_pop() }
+}
+
+// Whether to save the private ledger now: it stands at the tip of the index, the replay has far to
+// go, and the last save is long enough ago.
+priv fn Context.save_due(data: Context, index: bfhistory.Index, db: store.Store) -> bool
+    needs { store.Native } fails { apitypes.Error } {
+    if data.source is .Some(source) {
+        let height = source.state().height
+        if index.store().height() != height || height < data.saved.height + data.save_blocks ||
+            db.height() <= height + data.rewind { return false }
+        let apart = std.num.max(data.save_ns, data.saved.cost_ns.saturating_mul(SAVE_SHARE))
+        return std.perf.now_ns() - data.saved.at_ns >= apart && index.checkpoint_due()?
+    }
+    false
+}
+
+priv fn Context.begin_save(mut data: Context, index: bfhistory.Index) needs { store.Native } fails { apitypes.Error } {
+    if data.source is .Some(source) {
+        let write = index.open_checkpoint()?
+        data.saved.height = source.state().height
+        data.saved.at_ns = std.perf.now_ns()
+        match try chainstore.Capture.start(source.state(), mut write) {
+            .Ok(capture) => data.saving = .Some(Saving { write: move write, capture, started_ns: data.saved.at_ns }),
+            .Err(e) => {
+                index.discard_checkpoint(move write)
+                data.warning = .Some("the history index did not save its ledger: ${e.describe()}")
+            },
+        }
+    }
+}
+
+// Writes more of the checkpoint of the private ledger, until `deadline` or the file must catch up.
+priv fn Context.save(mut data: Context, mut index: bfhistory.Index, deadline: u64)
+    needs { store.Native, headers.Native } fails { apitypes.Error } {
+    let .Some(saving) = data.saving.take() else { return }
+    if data.source is .Some(source) {
+        loop {
+            if saving.write.backlog() < SAVE_BACKLOG {
+                let added = try saving.capture.step(source.state(), mut saving.write, data.page.saturating_mul(16))
+                if added is .Err(e) {
+                    data.warning = .Some("the history index did not save its ledger: ${e.describe()}")
+                    break
+                }
+            }
+            match index.advance_checkpoint(mut saving.write)? {
+                .Done => {
+                    data.saved.cost_ns = std.perf.now_ns() - saving.started_ns
+                    return
+                }
+                .Failed { reason } => {
+                    data.warning = .Some("the history index did not save its ledger: $reason")
+                    return
+                }
+                .More => {}
+            }
+            if saving.write.blocked() || std.perf.now_ns() >= deadline {
+                data.saving = .Some(move saving)
+                return
+            }
+        }
+    }
+    let Saving { write, .. } = move saving
+    index.discard_checkpoint(move write)
 }
 
 // The supply at the block of `height`, when it is the tip of `db`, taken now: the ledger moves on
@@ -360,16 +686,17 @@ priv fn totals(state: ledger.State, update: Option<(bfnetwork.Supply, u64)>) -> 
     bfnetwork.supply(state.max_supply, state.coins.total(), state.stake, state.account, update)?
 }
 
-// Stages all rows of the block but those of [[Rows]]. The withdrawals are those of its valid
-// transactions, none at the start of an epoch and of the history.
-priv fn build(history: store.Store, job: bfhistory.Job, raw: [u8], state: ledger.State, change: ledger.Change,
-    launch: genesis.Launch, mut batch: bfrows.Batch) -> (Rows, Option<u64>)
-    needs { store.Native, headers.Native } fails { apitypes.Error } {
+// Builds the rows of the block that need no parts, from `state`, the ledger right after it, and takes
+// what the parts need. It also gives the withdrawals of its valid transactions, none at the start of
+// an epoch and of the history.
+priv fn start(history: store.Store, job: bfhistory.Job, raw: [u8], state: ledger.State, change: ledger.Change,
+    launch: genesis.Launch) -> (Parts, Option<u64>) needs { store.Native, headers.Native } fails { apitypes.Error } {
     let expected = wire.Point.At { slot: job.slot, hash: job.hash }
     if state.height != job.height || change.hash != job.hash || state.point().point != expected {
         fail .Internal { reason: "history journal does not match its block" }
     }
     let p = launch.parameters
+    let batch = bfrows.Batch.new()
     if job.height == 1 {
         let start = ledger.history(p) catch { e => fail .Internal { reason: "genesis timeline: $e" } }
         let net = origin.Network { magic: p.network_magic, requires_magic: p.requires_network_magic,
@@ -406,15 +733,17 @@ priv fn build(history: store.Store, job: bfhistory.Job, raw: [u8], state: ledger
     let txs = source.txs.view_of()
     if !block.effects.is_empty() {
         bfnetwork.project(history, block, mut batch)?
-        bfaddress.project(history, block, state.stake, mut batch)?
         // An output can name data that another transaction of this block discloses.
         bfscripts.project(history, block, txs, mut batch)?
-        bfassets.project(history, block, txs, mut batch)?
         bfmetadata.project(history, block, txs, mut batch)?
     }
-    let (live, stakes) = bfepochs.project(history, block, txs, state, change, mut batch)?
-    let (withdrawn, payments, distribution) = bfaccounts.project(history, block, txs, state, change, mut batch)?
-    let delegators = bfgov.project(history, block, txs, state, change, mut batch)?
+    let certificates = change.certificate_stake_changes(state)
+    let epochs = bfepochs.project(history, block, txs, state, certificates, mut batch)?
+    let (withdrawn, accounts) = bfaccounts.project(history, block, txs, state, change, mut batch)?
+    let governance = bfgov.project(history, block, txs, state, change, mut batch)?
+    let addresses = bfaddress.Projection.new(block, state.stake)?
+    let assets = bfassets.Projection.new(block, txs)?
     let withdrawn: Option<u64> = if job.height == 1 || change.epoch_changed() { .None } else { .Some(withdrawn) }
-    (Rows { epoch: state.account.epoch(), live, stakes, payments, distribution, delegators }, withdrawn)
+    let changes = Changes { found: move certificates }
+    (Parts { batch, block: move block, changes, epochs, accounts, governance, addresses, assets }, withdrawn)
 }

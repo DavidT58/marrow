@@ -1,41 +1,91 @@
 // What one block adds to the epoch and pool history. The blocks come in chain order from the first
 // one, each with the ledger state right after it and with its own batch, so the rows of the blocks
-// before are in `history`.
+// before are in `history`. The rows of large sets come in parts, so that an epoch boundary holds no
+// turn for long: first those that read the ledger, then those that read only the history.
 namespace bfepochs
 
-/// Adds `block` and its decoded Shelley or later transactions to the epoch and pool history.
-/// `state` is the ledger after the block and `change` records the transition. The live stake rows
-/// come from the returned [[Live]] and the active stake rows of a new epoch from the returned
-/// [[Stakes]]: call [[Live.step]] and [[Stakes.step]] until they return true, then write the batch.
-pub fn project(
-    history: store.Store, block: bfrows.Block, txs: [bfrows.Decoded], state: ledger.State, change: ledger.Change,
-    mut batch: bfrows.Batch,
-) -> (Live, Stakes) needs { store.Native } fails { apitypes.Error } {
-    // A Byron boundary block has an epoch but no slot number in db-sync.
-    // It opens the epoch and contributes one hash, no fees or transactions.
-    let (first, stakes) = record(history, block, txs, state, mut batch)?
-    // Byron changes no stake. The first block of the chain also takes the genesis delegations.
-    if first || block.kind >= blocks.SHELLEY {
-        let changed = changed_accounts(block, state, change, first)?
-        return (update_live(history, move changed, state.stake, state.protocol.era, batch)?, move stakes)
-    }
-    (no_live_rows(), move stakes)
+/// The rows of one block that [[project]] did not add yet.
+pub struct Projection {
+    // None for a Byron block after the first one: Byron changes no stake.
+    priv live: Option<Live> = .None
+    priv stakes: Stakes
+    priv rewards: Option<Rewards> = .None
+    priv reap: Option<Reap> = .None
 }
 
-// All of a block but the live stake, which needs the ledger's change of the block. It tells whether
-// the block is the first one of the history, and gives the active stake rows of a new epoch.
+/// Adds `block` and its decoded Shelley or later transactions to the epoch and pool history, but
+/// for the rows of [[Projection.read]] and [[Projection.settle]]. `state` is the ledger after the
+/// block, `changes` what its certificates changed ([[ledger.Change.certificate_stake_changes]]).
+pub fn project(
+    history: store.Store, block: bfrows.Block, txs: [bfrows.Decoded], state: ledger.State, changes: ledger.StakeChanges,
+    mut batch: bfrows.Batch,
+) -> Projection needs { store.Native } fails { apitypes.Error } {
+    // A Byron boundary block has an epoch but no slot number in db-sync.
+    // It opens the epoch and contributes one hash, no fees or transactions.
+    let (first, projection) = record(history, block, txs, state, mut batch)?
+    // The first block of the chain also takes the genesis delegations.
+    if first || block.kind >= blocks.SHELLEY {
+        let extra = touched_accounts(block, changes, state.stake, first)?
+        projection.live = .Some(Live.new(history, batch, move extra, state.stake, state.protocol.era)?)
+    }
+    projection
+}
+
+/// Adds at most about `limit` more rows of the block into `batch`, from the ledger right after it.
+/// `accounts` are all the accounts that the block changed, in order and without repeats. True once
+/// no row needs the ledger.
+pub fn Projection.read(
+    mut p: Projection, history: store.Store, state: ledger.State, accounts: [address.Credential],
+    mut batch: bfrows.Batch, limit: u64,
+) -> bool needs { store.Native } fails { apitypes.Error } {
+    if p.live.take() is .Some(live) {
+        let done = live.read(state.stake, accounts, limit)?
+        p.live = .Some(move live)
+        if !done { return false }
+    }
+    if !p.stakes.step(state.account.snapshots().set, mut batch, limit)? { return false }
+    if p.rewards.take() is .Some(rewards) {
+        if !rewards.step(history, state, mut batch, limit)? {
+            p.rewards = .Some(move rewards)
+            return false
+        }
+    }
+    true
+}
+
+/// Adds at most about `limit` more rows of the block that read only `history` into `batch`. True
+/// once all are added. Call it after [[Projection.read]] returned true.
+pub fn Projection.settle(mut p: Projection, history: store.Store, mut batch: bfrows.Batch, limit: u64) -> bool
+    needs { store.Native } fails { apitypes.Error } {
+    if p.reap.take() is .Some(reap) {
+        if !reap.step(history, mut batch, limit)? {
+            p.reap = .Some(move reap)
+            return false
+        }
+    }
+    if p.live.take() is .Some(live) {
+        let done = live.step(history, mut batch, limit)?
+        p.live = .Some(move live)
+        if !done { return false }
+    }
+    true
+}
+
+// The rows of the block that need no parts, and what the parts start with. It tells whether the
+// block is the first one of the history.
 priv fn record(
     history: store.Store, block: bfrows.Block, txs: [bfrows.Decoded], state: ledger.State, mut batch: bfrows.Batch,
-) -> (bool, Stakes) needs { store.Native } fails { apitypes.Error } {
+) -> (bool, Projection) needs { store.Native } fails { apitypes.Error } {
     let tip = read_tip(history)?
     if tip is .None { genesis(history, state, mut batch)? }
     let key = epoch_key(block.epoch)
-    let stakes = no_stake_rows()
+    let projection = Projection { stakes: no_stake_rows() }
     let epoch = match batch.get(history, key.view_of())? {
         .Some(data) => read_epoch(data.view_of())?,
         .None => {
-            let (opened, rows) = open_epoch(history, block, state, tip ?? block.epoch, mut batch)?
-            stakes = move rows
+            let (opened, rows, reap) = open_epoch(history, block, state, tip ?? block.epoch, mut batch)?
+            projection.stakes = move rows
+            projection.reap = move reap
             opened
         },
     }
@@ -44,8 +94,8 @@ priv fn record(
     transactions(history, block, txs, state, before, mut epoch, mut batch)?
     count_block(history, block, mut batch)?
     if !epoch.rewarded && block.epoch > 0 && state.account.epoch() == block.epoch {
-        if state.account.reward_update() is .Some(update) {
-            record_rewards(history, block.epoch - 1, state, update, mut batch)?
+        if state.account.reward_update() is .Some(_) {
+            projection.rewards = .Some(Rewards.new(block.epoch - 1, state))
             epoch.rewarded = true
         }
     }
@@ -55,14 +105,14 @@ priv fn record(
     epoch.transactions = add(epoch.transactions, block.effects.len())?
     batch.put(move key, epoch_value(epoch))
     batch.put(tip_key(), bfrows.number(block.epoch))
-    (tip is .None, stakes)
+    (tip is .None, projection)
 }
 
-// The first block of an epoch: the pools that retired at its boundary and its active stake.
+// The first block of an epoch: its active stake, and the pools that retired at its boundary.
 priv fn open_epoch(
     history: store.Store, block: bfrows.Block, state: ledger.State, previous: u64, mut batch: bfrows.Batch,
-) -> (Epoch, Stakes) needs { store.Native } fails { apitypes.Error } {
-    reap(history, previous, block.epoch, mut batch)?
+) -> (Epoch, Stakes, Option<Reap>) needs { store.Native } fails { apitypes.Error } {
+    let reap = Reap.new(history, previous, block.epoch)?
     let (stake, stakers, rows) = active_stake(block.epoch, state)?
     let epoch = Epoch {
         first_height: block.height,
@@ -79,7 +129,7 @@ priv fn open_epoch(
         circulation: state.max_supply.saturating_sub(state.account.pots().reserves),
         rewarded: false,
     }
-    (epoch, rows)
+    (epoch, rows, reap)
 }
 
 // The fees, the outputs and the certificates of the transactions.
@@ -122,10 +172,10 @@ priv fn transactions(
 priv fn coin_sum(coins: [bfrows.Coin]) -> u64 fails { apitypes.Error } {
     let total: u64 = 0
     for coin in coins {
-        let output = outputs.parse(coin.kind, coin.raw.view_of()) catch {
+        let lovelace = outputs.stored_coin(coin.raw.view_of()) catch {
             cbor.Error { at, fault } => fail internal("history output: $fault at byte $at"),
         }
-        total = add(total, output.value.coin)?
+        total = add(total, lovelace)?
     }
     total
 }
@@ -302,27 +352,63 @@ priv fn put_text(utf8: [u8], mut e: cbor.Encoder) fails { apitypes.Error } {
     e.text_bytes(utf8) catch { _ => fail internal("a genesis pool name is not text") }
 }
 
-// The ledger removes the pools that retire at a boundary, and their delegations with them: those
-// of the epochs after `previous` up to `epoch`.
-priv fn reap(history: store.Store, previous: u64, epoch: u64, mut batch: bfrows.Batch)
+// The ledger removes the pools that retire at a boundary, and their delegations with them: those of
+// the epochs after `previous` up to `epoch`.
+struct Reap {
+    pools: Vec<[u8; 28]>
+    // The pool whose delegators go now, and its next one.
+    next: u64 = 0
+    from: Vec<u8> = []
+}
+
+// The retiring pools; a ledger retires few in one epoch.
+priv fn Reap.new(history: store.Store, previous: u64, epoch: u64) -> Option<Reap>
     needs { store.Native } fails { apitypes.Error } {
-    if previous >= epoch { return }
+    if previous >= epoch { return .None }
+    let pools: Vec<[u8; 28]> = []
     let from = bfrows.item(RETIREMENTS, bfrows.number(previous + 1).view_of(), 0, 0, 0)
     loop {
         // The table and the length of the retiring epoch bound the scan to this table.
         let rows = scan(history, from.view_of(), 5)?
         for row in rows {
             if row.key.len() != 29 { fail corrupt("retirement") }
-            if std.bytes.load_u64_be(row.key.view_of(), 5) > epoch { return }
-            let id = hash28(row.value.view_of())?
-            for member in scan_all(history, bfrows.key(DELEGATORS, id).view_of())? {
-                batch.remove(delegation_key(credential_of(member.value.view_of())?))
-                batch.remove(member.key.clone())
-            }
+            if std.bytes.load_u64_be(row.key.view_of(), 5) > epoch { return .Some(Reap { pools }) }
+            pools.push(hash28(row.value.view_of())?)
         }
-        if rows.len() < SCAN { return }
+        if rows.len() < SCAN { return .Some(Reap { pools }) }
         from = after(rows[rows.len() - 1].key.view_of())
     }
+}
+
+// Removes the delegators of the retired pools, at most `limit` of them. A delegation that the block
+// itself made stays: it is not the one of the removed delegator.
+fn Reap.step(mut r: Reap, history: store.Store, mut batch: bfrows.Batch, limit: u64) -> bool
+    needs { store.Native } fails { apitypes.Error } {
+    let left = limit
+    while left > 0 && r.next < r.pools.len() {
+        let id = r.pools[r.next]
+        let prefix = bfrows.key(DELEGATORS, id)
+        if r.from.is_empty() { r.from = prefix.clone() }
+        let rows = scan(history, r.from.view_of(), prefix.len())?
+        let count = std.num.min(rows.len(), left)
+        for i in 0..count {
+            let key = delegation_key(credential_of(rows[i].value.view_of())?)
+            if batch.get(history, key.view_of())? is .Some(found) {
+                let mine = found.len() == DELEGATION_BYTES && hash28(found[0..28])? == id
+                    && delegator_key(id, bfrows.locate(found.view_of())?).view_of().eq(rows[i].key.view_of())
+                if mine { batch.remove(move key) }
+            }
+            batch.remove(rows[i].key.clone())
+        }
+        if count == rows.len() && rows.len() < SCAN {
+            r.next += 1
+            r.from = []
+        } else {
+            r.from = after(rows[count - 1].key.view_of())
+        }
+        left = left.saturating_sub(std.num.max(count, 1u64))
+    }
+    r.next == r.pools.len()
 }
 
 // The active stake of this epoch is the `set` snapshot. It was `mark` when
@@ -468,34 +554,49 @@ priv fn count_block(history: store.Store, block: bfrows.Block, mut batch: bfrows
 // The rewards of `earned`, from the update that the ledger calculated in the epoch after it, into
 // the histories of its pools, with the cost and margin of that epoch from the `go` snapshot. The
 // ledger pays only registered accounts, and before protocol 3 only the first reward of each.
-priv fn record_rewards(
-    history: store.Store, earned: u64, state: ledger.State, update: rewards.Update, mut batch: bfrows.Batch,
-) needs { store.Native } fails { apitypes.Error } {
+struct Rewards {
+    earned: u64
+    next: u64 = 0
+    holder: Option<address.Credential> = .None
+    registered: bool = false
+    // What each pool of the `go` snapshot pays.
+    totals: Vec<u64>
+}
+
+priv fn Rewards.new(earned: u64, state: ledger.State) -> Rewards {
+    Rewards { earned, totals: Vec.filled(state.account.snapshots().go.pools.len(), 0u64) }
+}
+
+fn Rewards.step(mut r: Rewards, history: store.Store, state: ledger.State, mut batch: bfrows.Batch, limit: u64)
+    -> bool needs { store.Native } fails { apitypes.Error } {
+    let .Some(update) = state.account.reward_update() else { fail internal("the reward update is gone") }
     let snapshots = state.account.snapshots()
-    let totals: Vec<u64> = Vec.filled(snapshots.go.pools.len(), 0u64)
-    let holder: Option<address.Credential> = .None
-    let registered = false
-    for reward in update.rewards {
-        if holder != .Some(reward.credential) {
-            holder = .Some(reward.credential)
-            registered = state.stake.account(reward.credential) is .Some(_)
+    let end = std.num.min(update.rewards.len(), r.next.saturating_add(limit))
+    for i in r.next..end {
+        let reward = update.rewards[i]
+        if r.holder != .Some(reward.credential) {
+            r.holder = .Some(reward.credential)
+            r.registered = state.stake.account(reward.credential) is .Some(_)
         } else if update.protocol_major <= 2 {
             continue
         }
-        if !registered { continue }
-        let .Some(i) = pool_position(snapshots.go.pools.view_of(), reward.pool) else { continue }
-        totals[i] = add(totals[i], reward.amount)?
+        if !r.registered { continue }
+        let .Some(pool) = pool_position(snapshots.go.pools.view_of(), reward.pool) else { continue }
+        r.totals[pool] = add(r.totals[pool], reward.amount)?
     }
+    r.next = end
+    if end < update.rewards.len() { return false }
     for i in 0..snapshots.go.pools.len() {
-        let key = history_key(snapshots.go.pools[i].id, earned)
+        let key = history_key(snapshots.go.pools[i].id, r.earned)
         // A pool without active stake in that epoch is not listed.
         let .Some(data) = batch.get(history, key.view_of())? else { continue }
         let record = read_pool_epoch(data.view_of())?
-        record.rewards = totals[i]
+        record.rewards = r.totals[i]
         record.cost = snapshots.go.pools[i].params.cost
         record.margin = snapshots.go.pools[i].params.margin
         batch.put(move key, pool_epoch_value(record))
     }
+    true
 }
 
 // A certificate that registers or removes an account after the rewards of `earned` are counted:

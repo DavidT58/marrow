@@ -13,30 +13,51 @@ priv struct Place {
     epoch: u64
 }
 
-/// Adds the governance history of one canonical block. `state` is the ledger after the block and
-/// `change` the record of the block, as `ledger.State.apply` returns it. Call it for every block
-/// in chain order; before Conway it only keeps the registered pools. The vote delegations come
-/// from the returned [[Delegators]]: call [[Delegators.step]] until it returns true, then write the
-/// batch.
+/// The rows of one block that [[project]] did not add yet.
+pub struct Projection {
+    // Whether the block keeps pools, from Shelley, and vote delegations, from Conway.
+    priv shelley: bool = false
+    priv conway: bool = false
+    priv pools_marked: bool = false
+    priv height: u64 = 0
+    // Where a delegation that no certificate of the block made goes.
+    priv tx: u64 = 0
+    // The accounts that a certificate or a DRep change delegated, besides those whose account the
+    // block changed. In order.
+    priv extra: Vec<address.Credential> = []
+    // The next account of each list.
+    priv main: u64 = 0
+    priv other: u64 = 0
+    // The delegators read from the ledger, and the next one to settle.
+    priv accounts: Vec<Delegator> = []
+    priv next: u64 = 0
+    // The delegations of the Conway genesis, at the first Conway block.
+    priv genesis: Option<Genesis> = .None
+}
+
+/// Adds the governance history of one canonical block, but for the rows of [[Projection.read]] and
+/// [[Projection.settle]]. `state` is the ledger after the block and `change` the record of the
+/// block, as `ledger.State.apply` returns it. Call it for every block in chain order; before Conway
+/// it only keeps the registered pools.
 pub fn project(
     history: store.Store, block: bfrows.Block, txs: [bfrows.Decoded], state: ledger.State, change: ledger.Change,
     mut batch: bfrows.Batch,
-) -> Delegators needs { store.Native } fails { apitypes.Error } {
-    let none = Delegators { height: block.height, tx: 0 }
+) -> Projection needs { store.Native } fails { apitypes.Error } {
     // No pool registers before Shelley.
-    if block.kind < blocks.SHELLEY { return none }
-    let stake = change.stake_changes(state)
-    record_pools(history, block, state, change.epoch_changed(), stake.pools.view_of(), mut batch)?
-    if block.kind < blocks.CONWAY { return none }
+    if block.kind < blocks.SHELLEY { return Projection {} }
+    // `/pools/{pool_id}/votes` is 404 for a pool that never registered. The genesis registers its
+    // pools without a certificate, so the boundaries list them all again.
+    if block.height == 1 || change.epoch_changed() {
+        for id in state.stake.pool_ids() { mark_pool(history, id, mut batch)? }
+    }
+    let rows = Projection { shelley: true, height: block.height, tx: block.effects.len() }
+    if block.kind < blocks.CONWAY { return rows }
+    rows.conway = true
     let first = batch.get(history, bfrows.key(LEDGER, []).view_of())?.is_none()
     record_transactions(history, block, txs, mut batch)?
     record_actions(history, block, state, change, mut batch)?
-    let delegators = touched_delegators(block, state, change, stake.accounts.view_of())
-    if first {
-        // The genesis delegations keep those that this block made.
-        let _ = delegators.step(history, mut batch, std.u64.MAX)?
-        record_genesis(history, state, mut batch)?
-    }
+    rows.extra = redelegated(change)
+    if first { rows.genesis = .Some(Genesis.new(state)) }
     if first || change.committee_changed() {
         record_committee(history, state.gov.committee(), state.gov.roots().committee, mut batch)?
     }
@@ -45,7 +66,90 @@ pub fn project(
         let now = Ledger { epoch: block.epoch, activity: state.gov.params().drep_activity.to_u64() }
         batch.put(bfrows.key(LEDGER, []), encode_ledger(now))
     }
-    delegators
+    rows
+}
+
+/// Adds at most about `limit` more rows of the block into `batch`, from the ledger right after it.
+/// `accounts` are all the accounts that the block changed, in order and without repeats, and `pools`
+/// the pools. True once no row needs the ledger.
+pub fn Projection.read(
+    mut p: Projection, history: store.Store, state: ledger.State, accounts: [address.Credential], pools: [[u8; 28]],
+    mut batch: bfrows.Batch, limit: u64,
+) -> bool needs { store.Native } fails { apitypes.Error } {
+    if p.shelley && !p.pools_marked {
+        for id in pools {
+            if state.stake.pool(id).is_some() { mark_pool(history, id, mut batch)? }
+        }
+        p.pools_marked = true
+    }
+    if !p.conway { return true }
+    for _ in 0..limit {
+        let a: Option<address.Credential> = if p.main < accounts.len() { .Some(accounts[p.main]) } else { .None }
+        let b: Option<address.Credential> = if p.other < p.extra.len() { .Some(p.extra[p.other]) } else { .None }
+        // Withdrawals, refunds and reward payments change the balance of a delegator; only a
+        // certificate or a DRep change takes its delegation away.
+        let (credential, delegated) = match (a, b) {
+            (.None, .None) => break,
+            (.Some(x), .None) => {
+                p.main += 1
+                (x, false)
+            },
+            (.None, .Some(y)) => {
+                p.other += 1
+                (y, true)
+            },
+            (.Some(x), .Some(y)) => match std.Ord.cmp(x, y) {
+                .Less => {
+                    p.main += 1
+                    (x, false)
+                }
+                .Greater => {
+                    p.other += 1
+                    (y, true)
+                }
+                .Equal => {
+                    p.main += 1
+                    p.other += 1
+                    (x, true)
+                }
+            },
+        }
+        if state.stake.account(credential) is .Some(account) {
+            if delegated || account.drep.is_some() {
+                p.accounts.push(Delegator { credential, drep: account.drep, balance: account.balance })
+            }
+        } else if delegated {
+            p.accounts.push(Delegator { credential, drep: .None, balance: 0 })
+        }
+    }
+    if p.main < accounts.len() || p.other < p.extra.len() { return false }
+    if p.genesis.take() is .Some(genesis) {
+        let done = genesis.read(state, limit)
+        p.genesis = .Some(move genesis)
+        if !done { return false }
+    }
+    true
+}
+
+/// Adds at most about `limit` more rows of the block that read only `history` into `batch`. True
+/// once all are added. Call it after [[Projection.read]] returned true.
+pub fn Projection.settle(mut p: Projection, history: store.Store, mut batch: bfrows.Batch, limit: u64) -> bool
+    needs { store.Native } fails { apitypes.Error } {
+    let end = std.num.min(p.accounts.len(), p.next.saturating_add(limit))
+    while p.next < end {
+        let i = p.next
+        let at = bfrows.Location { height: p.height, tx: p.tx, index: i }
+        p.next += 1
+        settle(history, p.accounts[i].credential, p.accounts[i].drep, p.accounts[i].balance, at, mut batch)?
+    }
+    if p.next < p.accounts.len() { return false }
+    // The genesis delegations keep those that this block made.
+    if p.genesis.take() is .Some(genesis) {
+        let done = genesis.settle(history, mut batch, limit)?
+        p.genesis = .Some(move genesis)
+        if !done { return false }
+    }
+    true
 }
 
 // --- transactions --------------------------------------------------------------------------
@@ -322,56 +426,14 @@ priv struct Delegator {
     balance: u64
 }
 
-/// The accounts whose vote delegation history a block can have changed, not staged yet. An epoch
-/// boundary changes every delegator that it pays. They no longer need the ledger.
-pub struct Delegators {
-    priv height: u64
-    // Where a delegation that no certificate of the block made goes.
-    priv tx: u64
-    priv accounts: Vec<Delegator> = []
-    priv next: u64 = 0
-}
-
-/// Stages the rows of at most `limit` more accounts into `batch`, the batch of the block. True
-/// once all are staged. `history` still holds the rows of the blocks before.
-pub fn Delegators.step(mut d: Delegators, history: store.Store, mut batch: bfrows.Batch, limit: u64) -> bool
-    needs { store.Native } fails { apitypes.Error } {
-    let end = std.num.min(d.accounts.len(), d.next.saturating_add(limit))
-    while d.next < end {
-        let i = d.next
-        let at = bfrows.Location { height: d.height, tx: d.tx, index: i }
-        d.next += 1
-        settle(history, d.accounts[i].credential, d.accounts[i].drep, d.accounts[i].balance, at, mut batch)?
-    }
-    d.next == d.accounts.len()
-}
-
-priv fn touched_delegators(
-    block: bfrows.Block, state: ledger.State, change: ledger.Change, accounts: [address.Credential],
-) -> Delegators {
-    let touched = std.BTreeSet.new<address.Credential>()
+// The accounts that a certificate or a DRep change of the block delegated, in order.
+priv fn redelegated(change: ledger.Change) -> Vec<address.Credential> {
     let delegations = change.delegations()
-    delegations.accounts.for_each { credential, _ =>
-        let _ = touched.insert(credential)
-    }
-    delegations.members.for_each { member, _ =>
-        let _ = touched.insert(member.delegator)
-    }
-    // Withdrawals, refunds and reward payments change the balance of a delegator.
-    for credential in accounts {
-        if state.stake.account(credential) is .Some(account) && account.drep.is_some() {
-            let _ = touched.insert(credential)
-        }
-    }
-    let out = Delegators { height: block.height, tx: block.effects.len() }
-    for credential in touched.to_vec_cloned() {
-        let now = if state.stake.account(credential) is .Some(account) {
-            Delegator { credential, drep: account.drep, balance: account.balance }
-        } else {
-            Delegator { credential, drep: .None, balance: 0 }
-        }
-        out.accounts.push(now)
-    }
+    let out: Vec<address.Credential> = []
+    delegations.accounts.for_each { credential, _ => out.push(credential) }
+    delegations.members.for_each { member, _ => out.push(member.delegator) }
+    out.sort_by { a, b => std.Ord.cmp(a, b) }
+    out.dedup()
     out
 }
 
@@ -405,23 +467,64 @@ priv fn settle(
 }
 
 // The DReps and vote delegations of the Conway genesis, which no certificate made.
-priv fn record_genesis(history: store.Store, state: ledger.State, mut batch: bfrows.Batch)
+priv struct Genesis {
+    dreps: Vec<address.Credential>
+    // The accounts, sorted in parts, and the next one whose delegation to read.
+    sorting: Option<staking.Sorting>
+    credentials: Vec<address.Credential> = []
+    read: u64 = 0
+    delegators: Vec<Delegator> = []
+    // The next delegator to settle, and the place in the list of the ones without a certificate.
+    next: u64 = 0
+    count: u64 = 0
+}
+
+priv fn Genesis.new(state: ledger.State) -> Genesis {
+    let dreps: Vec<address.Credential> = []
+    for (credential, _) in state.voters.dreps() { dreps.push(credential) }
+    Genesis { dreps, sorting: .Some(staking.Sorting.new(state.stake.listed_credentials())) }
+}
+
+priv fn Genesis.read(mut g: Genesis, state: ledger.State, limit: u64) -> bool {
+    if g.sorting.take() is .Some(sorting) {
+        if !sorting.step() {
+            g.sorting = .Some(move sorting)
+            return false
+        }
+        g.credentials = sorting.finish()
+    }
+    let end = std.num.min(g.credentials.len(), g.read.saturating_add(limit))
+    while g.read < end {
+        let credential = g.credentials[g.read]
+        g.read += 1
+        if state.stake.account(credential) is .Some(account) && account.drep.is_some() {
+            g.delegators.push(Delegator { credential, drep: account.drep, balance: account.balance })
+        }
+    }
+    g.read == g.credentials.len()
+}
+
+priv fn Genesis.settle(mut g: Genesis, history: store.Store, mut batch: bfrows.Batch, limit: u64) -> bool
     needs { store.Native } fails { apitypes.Error } {
-    let count: u64 = 0
-    for (credential, _) in state.voters.dreps() {
-        let at = bfrows.Location { height: 0, tx: 0, index: count }
-        let _ = known_drep(history, credential_id(credential).view_of(), at, mut batch)?
-        count += 1
+    if g.count == 0 {
+        for credential in g.dreps {
+            let at = bfrows.Location { height: 0, tx: 0, index: g.count }
+            let _ = known_drep(history, credential_id(credential).view_of(), at, mut batch)?
+            g.count += 1
+        }
+        g.dreps.clear()
     }
-    for credential in state.stake.credentials() {
-        let .Some(account) = state.stake.account(credential) else { continue }
-        let .Some(choice) = account.drep else { continue }
-        let slot = bfrows.key(DELEGATION, credential_id(credential).view_of())
+    let end = std.num.min(g.delegators.len(), g.next.saturating_add(limit))
+    while g.next < end {
+        let found = g.delegators[g.next]
+        g.next += 1
+        let slot = bfrows.key(DELEGATION, credential_id(found.credential).view_of())
         if batch.get(history, slot.view_of())?.is_some() { continue }
-        let at = bfrows.Location { height: 0, tx: 0, index: count }
-        settle(history, credential, .Some(choice), account.balance, at, mut batch)?
-        count += 1
+        let at = bfrows.Location { height: 0, tx: 0, index: g.count }
+        settle(history, found.credential, found.drep, found.balance, at, mut batch)?
+        g.count += 1
     }
+    g.next == g.delegators.len()
 }
 
 priv fn record_stake(epoch: u64, dreps: [(certificates.DRep, u64)], mut batch: bfrows.Batch) {
@@ -451,20 +554,6 @@ priv fn record_committee(
 }
 
 // --- pools ---------------------------------------------------------------------------------
-
-// `/pools/{pool_id}/votes` is 404 for a pool that never registered. The genesis registers its
-// pools without a certificate, so the boundaries list them all again.
-priv fn record_pools(
-    history: store.Store, block: bfrows.Block, state: ledger.State, boundary: bool, changed: [[u8; 28]],
-    mut batch: bfrows.Batch,
-) needs { store.Native } fails { apitypes.Error } {
-    if block.height == 1 || boundary {
-        for id in state.stake.pool_ids() { mark_pool(history, id, mut batch)? }
-    }
-    for id in changed {
-        if state.stake.pool(id).is_some() { mark_pool(history, id, mut batch)? }
-    }
-}
 
 priv fn mark_pool(history: store.Store, id: [u8; 28], mut batch: bfrows.Batch)
     needs { store.Native } fails { apitypes.Error } {

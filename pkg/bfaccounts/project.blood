@@ -1,43 +1,96 @@
 // What one canonical block changes for the accounts. The block gives the certificates and
 // withdrawals. The ledger gives what the block does not say: the accounts as it leaves them, what
-// an epoch boundary pays and the stake that it takes.
+// an epoch boundary pays and the stake that it takes. The rows of large sets come in parts, so that
+// an epoch boundary holds no turn for long: first those that read the ledger, then those that read
+// only the history.
 namespace bfaccounts
 
-/// Stages the account rows of the block at `block.height`. `txs` are its decoded transactions, in
-/// the order of `block.effects`, none for a Byron block. `history` holds the rows of the blocks
-/// before it, and `state` and `change` are the ledger right after `state.apply` of this block,
-/// before the next one. Call it for every block from the first, Byron blocks too. After a failure
-/// drop the batch. Returns the amount withdrawn by the valid transactions of this block, and the
-/// rows of many accounts that are left: call [[Payments.step]] and [[Distribution.step]] until
-/// they return true, then write the batch.
+/// The rows of one block that [[project]] did not add yet.
+pub struct Projection {
+    // The next changed account whose row is not in yet, and whether the retiring pools are.
+    priv next: u64 = 0
+    priv retired: bool = false
+    priv keeping: Option<Keeping> = .None
+    priv distribution: Distribution = Distribution {}
+    priv payments: Vec<Payments> = []
+}
+
+/// Stages the account rows of the block at `block.height`, but for those of [[Projection.read]] and
+/// [[Projection.settle]]. `txs` are its decoded transactions, in the order of `block.effects`, none
+/// for a Byron block. `history` holds the rows of the blocks before it, and `state` and `change` are
+/// the ledger right after `state.apply` of this block, before the next one. Call it for every block
+/// from the first, Byron blocks too. After a failure drop the batch. Returns the amount withdrawn by
+/// the valid transactions of this block, and the rows that are left.
 pub fn project(
     history: store.Store, block: bfrows.Block, txs: [bfrows.Decoded], state: ledger.State, change: ledger.Change,
     mut batch: bfrows.Batch,
-) -> (u64, Payments, Distribution) needs { store.Native } fails { apitypes.Error } {
+) -> (u64, Projection) needs { store.Native } fails { apitypes.Error } {
     // The accounts and pools that the chain starts with come with its first block.
     if state.height == 1 { genesis(history, state.stake, mut batch)? }
+    let rows = Projection {}
     // Byron has no accounts, no certificates and no stake.
-    if block.kind < blocks.SHELLEY { return (0, Payments { epoch: 0 }, Distribution {}) }
+    if block.kind < blocks.SHELLEY { return (0, rows) }
     let epoch = state.account.epoch()
     // The boundary pays and takes the stake before the transactions of its block.
-    let payments = if change.epoch_changed() { pay(history, epoch, mut batch)? } else { Payments { epoch: 0 } }
+    if change.epoch_changed() {
+        if pay(history, epoch, mut batch)? is .Some(payments) { rows.payments.push(payments) }
+    }
     // The `mark` snapshot that the boundary into `epoch` takes elects the leaders of `epoch + 1`:
     // it is the active stake of that epoch.
-    let distribution = Distribution {
-        epoch: if change.epoch_changed() || state.height == 1 { .Some(epoch + 1) } else { .None },
-    }
-    let changed = change.stake_changes(state)
-    accounts(state.stake, changed.accounts.view_of(), mut batch)
-    for pool in changed.pools { retirement(state.stake, pool, mut batch) }
+    if change.epoch_changed() || state.height == 1 { rows.distribution.epoch = .Some(epoch + 1) }
     let withdrawn = transactions(history, block, txs, state.protocol.current.key_deposit, mut batch)?
     // Follow the reward update that the next boundary pays. A block past a whole epoch can
     // drop it without a boundary.
-    if state.account.reward_update() is .Some(update) {
-        if state.account.reward_age() == .Some(0) { keep_pending(history, update, mut batch)? }
-    } else {
-        drop_pending(history, 0, mut batch)?
+    let updating = state.account.reward_update() is .Some(_)
+    if !updating || state.account.reward_age() == .Some(0) {
+        // Rows of an update that no boundary paid.
+        if take_head(history, mut batch)? is .Some((earned, chunks)) {
+            rows.payments.push(Payments { earned, chunks, dropped: true })
+        }
     }
-    (withdrawn, payments, distribution)
+    if updating && state.account.reward_age() == .Some(0) {
+        rows.keeping = .Some(Keeping { earned: epoch.saturating_sub(1), pending: checkpoint.Writer.new() })
+    }
+    (withdrawn, rows)
+}
+
+/// Adds at most about `limit` more rows of the block into `batch`, from the ledger right after it.
+/// `accounts` are all the accounts that the block changed, and `pools` the pools. True once no row
+/// needs the ledger.
+pub fn Projection.read(
+    mut p: Projection, state: ledger.State, accounts: [address.Credential], pools: [[u8; 28]], mut batch: bfrows.Batch,
+    limit: u64,
+) -> bool fails { apitypes.Error } {
+    if p.next < accounts.len() {
+        let end = std.num.min(accounts.len(), p.next.saturating_add(limit))
+        account_rows(state.stake, accounts[p.next..end], mut batch)
+        p.next = end
+        if end < accounts.len() { return false }
+    }
+    if !p.retired {
+        for pool in pools { retirement(state.stake, pool, mut batch) }
+        p.retired = true
+    }
+    if p.keeping.take() is .Some(keeping) {
+        let .Some(update) = state.account.reward_update() else { fail .Internal { reason: "the reward update is gone" } }
+        if !keeping.step(update, mut batch, limit) {
+            p.keeping = .Some(move keeping)
+            return false
+        }
+    }
+    p.distribution.step(state.account.snapshots().mark, mut batch, limit)
+}
+
+/// Adds at most about `limit` more rows of the block that read only `history` into `batch`. True
+/// once all are added. Call it after [[Projection.read]] returned true.
+pub fn Projection.settle(mut p: Projection, history: store.Store, mut batch: bfrows.Batch, limit: u64) -> bool
+    needs { store.Native } fails { apitypes.Error } {
+    while !p.payments.is_empty() {
+        let last = p.payments.len() - 1
+        if !p.payments[last].step(history, mut batch, limit)? { return false }
+        let _ = p.payments.try_pop()
+    }
+    true
 }
 
 /// Initial registrations have no deposit or last-action epoch. They precede
@@ -55,7 +108,7 @@ pub fn seed_staking(stakes: [staking.GenesisStake], mut batch: bfrows.Batch) {
 priv fn genesis(history: store.Store, stake: staking.State, mut batch: bfrows.Batch)
     needs { store.Native } fails { apitypes.Error } {
     let credentials = stake.credentials()
-    accounts(stake, credentials.view_of(), mut batch)
+    account_rows(stake, credentials.view_of(), mut batch)
     for credential in credentials { mark(history, credential, mut batch)? }
     for id in stake.pool_ids() {
         let .Some(pool) = stake.pool(id) else { continue }
@@ -65,7 +118,7 @@ priv fn genesis(history: store.Store, stake: staking.State, mut batch: bfrows.Ba
 }
 
 // The committed account rows follow the ledger for each credential that the block changed.
-priv fn accounts(stake: staking.State, credentials: [address.Credential], mut batch: bfrows.Batch) {
+priv fn account_rows(stake: staking.State, credentials: [address.Credential], mut batch: bfrows.Batch) {
     for credential in credentials {
         let key = bfrows.key(ACCOUNT, credential_key(credential))
         if stake.account(credential) is .Some(account) {
@@ -89,13 +142,11 @@ priv fn totals_of(history: store.Store, batch: bfrows.Batch, credential: [u8; 29
     read_totals(data.view_of())?
 }
 
-// The ledger pays the reward update of the block before at an epoch boundary, and gives back the
-// deposits of the pools that retire there, each to the accounts registered then. The reward rows
-// wait for [[Payments.step]].
-priv fn pay(history: store.Store, epoch: u64, mut batch: bfrows.Batch) -> Payments
+// The ledger pays the reward update of the block before at an epoch boundary, whose rows are then
+// those of the accounts registered there, and gives back the deposits of the pools that retire, each
+// to the accounts registered then. The rows of the others wait for [[Payments.step]].
+priv fn pay(history: store.Store, epoch: u64, mut batch: bfrows.Batch) -> Option<Payments>
     needs { store.Native } fails { apitypes.Error } {
-    // The blocks that earned these rewards were made two epochs before, as db-sync records them.
-    let payments = take_pending(history, epoch.saturating_sub(2), mut batch)?
     // The retirement rows are in pool order, not account order. Number each
     // account's refunds once at this boundary, even when other pools intervene.
     let next = std.BTreeMap.new<address.Credential, u64>()
@@ -114,134 +165,171 @@ priv fn pay(history: store.Store, epoch: u64, mut batch: bfrows.Batch) -> Paymen
         next.insert(reward, n + 1)
         batch.put(bfrows.item(REWARD, key, epoch, REFUND, n), pool_row(deposit, pool))
     }
-    payments
+    let head = take_head(history, mut batch)?
+    let .Some((earned, chunks)) = head else { return .None }
+    .Some(Payments { earned, chunks, dropped: false })
 }
 
-// The pending reward update, which the boundary pays. Its rows leave the history with the block.
-priv fn take_pending(history: store.Store, epoch: u64, mut batch: bfrows.Batch) -> Payments
+// The epoch whose rewards wait for a boundary and the number of their pending rows. Takes the row of
+// that.
+priv fn take_head(history: store.Store, mut batch: bfrows.Batch) -> Option<(u64, u64)>
     needs { store.Native } fails { apitypes.Error } {
-    let chunks: Vec<Vec<u8>> = []
-    loop (chunk: u64 = 0) {
-        let key = pending_key(chunk)
-        let .Some(data) = bfrows.get(history, key.view_of())? else { break }
-        batch.remove(move key)
-        chunks.push(data)
-        continue(chunk + 1)
+    let key = head_key()
+    let .Some(data) = batch.get(history, key.view_of())? else { return .None }
+    batch.remove(move key)
+    .Some(read_head(data.view_of())?)
+}
+
+// The rewards of `earned` that the ledger calculated, into their accounts' rows as db-sync has them
+// from then on. The pending rows keep whose they are, for the boundary that pays them.
+struct Keeping {
+    earned: u64
+    next: u64 = 0
+    // The account and kind of the last row, and how many rows of them there were.
+    previous: Option<address.Credential> = .None
+    previous_kind: u64 = LEADER
+    n: u64 = 0
+    pending: checkpoint.Writer
+    entries: u64 = 0
+    chunks: u64 = 0
+}
+
+fn Keeping.step(mut k: Keeping, update: rewards.Update, mut batch: bfrows.Batch, limit: u64) -> bool {
+    let end = std.num.min(update.rewards.len(), k.next.saturating_add(limit))
+    for i in k.next..end {
+        let reward = update.rewards[i]
+        // Before protocol 3 a credential is paid its first reward only.
+        if update.protocol_major <= 2 && k.previous == .Some(reward.credential) { continue }
+        let kind = if reward.kind == .Member { MEMBER } else { LEADER }
+        if k.previous == .Some(reward.credential) && k.previous_kind == kind { k.n += 1 } else { k.n = 0 }
+        k.previous = .Some(reward.credential)
+        k.previous_kind = kind
+        batch.put(bfrows.item(REWARD, credential_key(reward.credential), k.earned, kind, k.n),
+            pool_row(reward.amount, reward.pool))
+        k.pending.credential(reward.credential)
+        k.pending.flag(kind == MEMBER)
+        k.entries += 1
+        if k.entries == PENDING_CHUNK { k.end_chunk(mut batch) }
     }
-    Payments { epoch, chunks }
+    k.next = end
+    if end < update.rewards.len() { return false }
+    if k.entries > 0 { k.end_chunk(mut batch) }
+    batch.put(head_key(), head_row(k.earned, k.chunks))
+    true
 }
 
-/// The reward rows that an epoch boundary pays, not staged yet. An update lists them by
-/// credential and then kind, so the rows of one kind of a credential are adjacent, also across
-/// two pending rows. They no longer need the ledger.
-pub struct Payments {
-    // The epoch of the blocks that earned them.
-    priv epoch: u64
-    priv chunks: Vec<Vec<u8>> = []
-    // The next reward: byte `at` of chunk `chunk`.
-    priv chunk: u64 = 0
-    priv at: u64 = 0
-    priv previous: Option<address.Credential> = .None
-    priv previous_kind: u64 = LEADER
-    priv n: u64 = 0
+priv fn Keeping.end_chunk(mut k: Keeping, mut batch: bfrows.Batch) {
+    let data = std.mem.replace(mut k.pending, checkpoint.Writer.new()).finish()
+    batch.put(pending_key(k.earned, k.chunks), move data)
+    k.chunks += 1
+    k.entries = 0
+}
+// The reward rows of an epoch, written when the ledger calculated them, that a boundary keeps only
+// for the accounts registered there; all of them go when the ledger dropped the update. An update
+// lists its rewards by credential and then kind, so the rows of one kind of a credential are
+// adjacent, also across two pending rows.
+struct Payments {
+    earned: u64
+    // The number of pending rows.
+    chunks: u64
+    dropped: bool
+    chunk: u64 = 0
+    // The pending row that is read, and its next byte.
+    data: Option<Vec<u8>> = .None
+    at: u64 = 0
+    previous: Option<address.Credential> = .None
+    previous_kind: u64 = LEADER
+    n: u64 = 0
 }
 
-/// Stages at most `limit` more reward rows into `batch`, the batch of the block, for the accounts
-/// that `history`, still that of the blocks before, knows as registered. True once all are
-/// staged.
-pub fn Payments.step(mut p: Payments, history: store.Store, mut batch: bfrows.Batch, limit: u64) -> bool
+// Removes the rows that `history`, still that of the blocks before, does not keep, of at most
+// `limit` more rewards. True once all are read.
+fn Payments.step(mut p: Payments, history: store.Store, mut batch: bfrows.Batch, limit: u64) -> bool
     needs { store.Native } fails { apitypes.Error } {
     let left = limit
-    while p.chunk < p.chunks.len() {
+    while p.chunk < p.chunks {
         if left == 0 { return false }
-        let data = p.chunks[p.chunk].view_of()
-        let r = checkpoint.Reader.new(data[p.at..])
+        let data = match p.data.take() {
+            .Some(data) => data,
+            .None => {
+                let key = pending_key(p.earned, p.chunk)
+                let .Some(data) = bfrows.get(history, key.view_of())? else { fail corrupt() }
+                batch.remove(move key)
+                p.at = 0
+                data
+            },
+        }
+        let r = checkpoint.Reader.new(data.view_of()[p.at..])
         while left > 0 && r.remaining() > 0 {
-            let (credential, kind, pool, amount) = read_reward(mut r)?
+            let (credential, kind) = read_pending(mut r)?
             if p.previous == .Some(credential) && p.previous_kind == kind { p.n += 1 } else { p.n = 0 }
             p.previous = .Some(credential)
             p.previous_kind = kind
             let account = credential_key(credential)
-            if registered(history, account)?.is_some() {
-                batch.put(bfrows.item(REWARD, account, p.epoch, kind, p.n), pool_row(amount, pool))
+            if p.dropped || registered(history, account)?.is_none() {
+                batch.remove(bfrows.item(REWARD, account, p.earned, kind, p.n))
             }
             left -= 1
         }
         if r.remaining() > 0 {
             p.at = data.len() - r.remaining()
+            p.data = .Some(move data)
         } else {
             p.chunk += 1
-            p.at = 0
         }
     }
     true
 }
 
-priv fn pending_key(chunk: u64) -> Vec<u8> { bfrows.key(PENDING, bfrows.number(chunk).view_of()) }
-
-// Keeps what the next boundary pays, before the registrations that it will find.
-priv fn keep_pending(history: store.Store, update: rewards.Update, mut batch: bfrows.Batch)
-    needs { store.Native } fails { apitypes.Error } {
-    let chunks: u64 = 0
-    let w = checkpoint.Writer.new()
-    let entries: u64 = 0
-    let previous: Option<address.Credential> = .None
-    for reward in update.rewards {
-        // Before protocol 3 a credential is paid its first reward only.
-        if update.protocol_major <= 2 && previous == .Some(reward.credential) { continue }
-        previous = .Some(reward.credential)
-        w.credential(reward.credential)
-        w.flag(reward.kind == .Member)
-        w.fixed(reward.pool)
-        w.word(reward.amount)
-        entries += 1
-        if entries == PENDING_CHUNK {
-            batch.put(pending_key(chunks), std.mem.replace(mut w, checkpoint.Writer.new()).finish())
-            chunks += 1
-            entries = 0
-        }
-    }
-    if entries > 0 {
-        batch.put(pending_key(chunks), w.finish())
-        chunks += 1
-    }
-    // An earlier update can have left more rows, when no boundary paid it.
-    drop_pending(history, chunks, mut batch)?
+priv fn pending_key(earned: u64, chunk: u64) -> Vec<u8> {
+    let place = std.bytes.Bytes.with_capacity(16)
+    place.push_u64_be(earned)
+    place.push_u64_be(chunk)
+    bfrows.key(PENDING, place.into_vec().view_of())
 }
 
-// Removes the pending rows from `chunk` on.
-priv fn drop_pending(history: store.Store, chunk: u64, mut batch: bfrows.Batch)
-    needs { store.Native } fails { apitypes.Error } {
-    let at = chunk
-    while bfrows.get(history, pending_key(at).view_of())?.is_some() {
-        batch.remove(pending_key(at))
-        at += 1
-    }
+// The row of [[take_head]].
+priv fn head_key() -> Vec<u8> { bfrows.key(PENDING, []) }
+
+priv fn head_row(earned: u64, chunks: u64) -> Vec<u8> {
+    let w = checkpoint.Writer.new(16)
+    w.word(earned)
+    w.word(chunks)
+    w.finish()
 }
 
-priv fn read_reward(mut r: checkpoint.Reader) -> (address.Credential, u64, [u8; 28], u64) fails { apitypes.Error } {
+priv fn read_head(data: [u8]) -> (u64, u64) fails { apitypes.Error } {
     try {
-        let credential = r.credential()?
-        let kind: u64 = if r.flag()? { MEMBER } else { LEADER }
-        let pool = r.hash28()?
-        (credential, kind, pool, r.word()?)
+        let r = checkpoint.Reader.new(data)
+        let head = (r.word()?, r.word()?)
+        r.end()?
+        head
     } catch {
         _ => fail corrupt()
     }
 }
 
-/// The active stake rows that an epoch boundary takes, not staged yet: one for each delegator of
-/// the `mark` snapshot that it took.
-pub struct Distribution {
-    // The epoch that the snapshot is the active stake of, `.None` without a boundary.
-    priv epoch: Option<u64> = .None
-    // The next staker, then the next one without stake.
-    priv next: u64 = 0
+priv fn read_pending(mut r: checkpoint.Reader) -> (address.Credential, u64) fails { apitypes.Error } {
+    try {
+        let credential = r.credential()?
+        (credential, if r.flag()? { MEMBER } else { LEADER })
+    } catch {
+        _ => fail corrupt()
+    }
 }
 
-/// Stages at most `limit` more rows into `batch`, the batch of the block, from `mark`, the `mark`
-/// snapshot of the ledger in the epoch of that block. True once all are staged.
-pub fn Distribution.step(mut d: Distribution, mark: staking.Snapshot, mut batch: bfrows.Batch, limit: u64) -> bool {
+// The active stake rows that an epoch boundary takes, not staged yet: one for each delegator of
+// the `mark` snapshot that it took.
+struct Distribution {
+    // The epoch that the snapshot is the active stake of, `.None` without a boundary.
+    epoch: Option<u64> = .None
+    // The next staker, then the next one without stake.
+    next: u64 = 0
+}
+
+// Stages at most `limit` more rows into `batch`, the batch of the block, from `mark`, the `mark`
+// snapshot of the ledger in the epoch of that block. True once all are staged.
+fn Distribution.step(mut d: Distribution, mark: staking.Snapshot, mut batch: bfrows.Batch, limit: u64) -> bool {
     let .Some(epoch) = d.epoch else { return true }
     let staked = mark.stakers.len()
     let count = staked + mark.idle.len()

@@ -37,36 +37,37 @@ priv struct LiveTotal {
     conway: bool
 }
 
-/// The live stake rows of a block that are not staged yet: one for each account whose stake the
-/// block can have changed, with its stake after the block. An epoch boundary changes every
-/// account that it pays. They no longer need the ledger.
-pub struct Live {
-    priv changed: Vec<(address.Credential, Option<LiveAccount>)>
-    priv next: u64 = 0
-    priv before: LiveTotal
-    priv total: LiveTotal
+/// The live stake rows of a block: one for each account whose stake the block can have changed, with
+/// its stake after the block. An epoch boundary changes every account that it pays. [[Live.read]]
+/// takes the stakes from the ledger, and then [[Live.step]] writes the rows.
+struct Live {
+    // The accounts that the block can have changed besides those whose account it changed: holders of
+    // outputs and pointers, and at the first block the delegators. In order.
+    extra: Vec<address.Credential>
+    // The next account of each list.
+    main: u64 = 0
+    other: u64 = 0
+    changed: Vec<(address.Credential, Option<LiveAccount>)> = []
+    // The next row.
+    next: u64 = 0
+    era: u8
+    before: LiveTotal
+    total: LiveTotal
 }
 
-priv fn no_live_rows() -> Live {
-    let nothing = LiveTotal { stake: 0, conway: false }
-    Live { changed: [], before: nothing, total: nothing }
-}
-
-/// The accounts whose live stake `block` can change: those that it records a change of, those
+/// The accounts whose live stake `block` can change, besides those whose account it changed: those
 /// whose unspent stake it moves and, at the first block, the accounts that the chain starts with.
-priv fn changed_accounts(block: bfrows.Block, state: ledger.State, change: ledger.Change, first: bool)
+priv fn touched_accounts(block: bfrows.Block, changes: ledger.StakeChanges, stake: staking.State, first: bool)
     -> Vec<address.Credential> fails { apitypes.Error } {
-    let ledger.StakeChanges { accounts, holders, refresh, .. } = change.stake_changes(state)
-    let changed = move accounts
-    for credential in holders { changed.push(credential) }
+    let touched = changes.holders.clone()
     // The change of a block that starts an epoch names no holders: its outputs do.
-    if refresh { coin_holders(block.effects.view_of(), state.stake, mut changed)? }
+    if changes.refresh { coin_holders(block.effects.view_of(), stake, mut touched)? }
     if first {
-        for delegator in state.stake.delegators() {
-            if delegator.pool is .Some(_) { changed.push(delegator.credential) }
+        for delegator in stake.delegators() {
+            if delegator.pool is .Some(_) { touched.push(delegator.credential) }
         }
     }
-    changed
+    touched
 }
 
 /// Adds to `out` the accounts whose unspent stake moves with the outputs that `effects` spend and
@@ -96,12 +97,10 @@ priv fn coin_holder(coin: bfrows.Coin, stake: staking.State, mut out: Vec<addres
     }
 }
 
-/// Brings the account, pool and total rows up to date for the `changed` accounts, with their stake
-/// after a block of `era`. [[Live.step]] stages the rows.
-priv fn update_live(
-    history: store.Store, move changed: Vec<address.Credential>, stake: staking.State, era: u8,
-    batch: bfrows.Batch,
-) -> Live needs { store.Native } fails { apitypes.Error } {
+/// Starts the rows of a block of `era` for the accounts that it changed and `extra`. `history` still
+/// holds the rows of the blocks before.
+fn Live.new(history: store.Store, batch: bfrows.Batch, move extra: Vec<address.Credential>, stake: staking.State,
+    era: u8) -> Live needs { store.Native } fails { apitypes.Error } {
     let before = match batch.get(history, live_key().view_of())? {
         .Some(data) => read_live(data.view_of())?,
         .None => LiveTotal { stake: 0, conway: false },
@@ -111,28 +110,62 @@ priv fn update_live(
     if era >= blocks.CONWAY && !total.conway {
         total.conway = true
         for held in stake.stake_by_pointer() {
-            if stake.pointer_holder(held.pointer) is .Some(holder) { changed.push(holder) }
+            if stake.pointer_holder(held.pointer) is .Some(holder) { extra.push(holder) }
         }
     }
-    changed.sort_by { a, b => std.Ord.cmp(a, b) }
-    changed.dedup()
-    let after = Vec.with_capacity<(address.Credential, Option<LiveAccount>)>(changed.len())
-    for credential in changed {
-        let live = stake.live_stake(credential, era) catch { e => fail internal("live stake: $e") }
+    extra.sort_by { a, b => std.Ord.cmp(a, b) }
+    extra.dedup()
+    Live { extra: move extra, era, before, total }
+}
+
+/// Takes the live stake of at most `limit` more of the accounts, those of `main` and the extra ones,
+/// from the ledger after the block. True once all are taken.
+fn Live.read(mut l: Live, stake: staking.State, main: [address.Credential], limit: u64) -> bool
+    fails { apitypes.Error } {
+    for _ in 0..limit {
+        let a: Option<address.Credential> = if l.main < main.len() { .Some(main[l.main]) } else { .None }
+        let b: Option<address.Credential> = if l.other < l.extra.len() { .Some(l.extra[l.other]) } else { .None }
+        let credential = match (a, b) {
+            (.None, .None) => return true,
+            (.Some(x), .None) => {
+                l.main += 1
+                x
+            },
+            (.None, .Some(y)) => {
+                l.other += 1
+                y
+            },
+            (.Some(x), .Some(y)) => match std.Ord.cmp(x, y) {
+                .Less => {
+                    l.main += 1
+                    x
+                }
+                .Greater => {
+                    l.other += 1
+                    y
+                }
+                .Equal => {
+                    l.main += 1
+                    l.other += 1
+                    x
+                }
+            },
+        }
+        let live = stake.live_stake(credential, l.era) catch { e => fail internal("live stake: $e") }
         let new: Option<LiveAccount> = if live is .Some(share) {
             .Some(LiveAccount { pool: share.pool, stake: share.stake })
         } else {
             .None
         }
-        after.push((credential, new))
+        l.changed.push((credential, new))
     }
-    Live { changed: after, before, total }
+    l.main == main.len() && l.other == l.extra.len()
 }
 
 /// Stages the rows of at most `limit` more accounts into `batch`, the batch of the block, and the
 /// total after the last one. True once all are staged. `history` still holds the rows of the
-/// blocks before.
-pub fn Live.step(mut l: Live, history: store.Store, mut batch: bfrows.Batch, limit: u64) -> bool
+/// blocks before. Call it after [[Live.read]] returned true.
+fn Live.step(mut l: Live, history: store.Store, mut batch: bfrows.Batch, limit: u64) -> bool
     needs { store.Native } fails { apitypes.Error } {
     let end = std.num.min(l.changed.len(), l.next.saturating_add(limit))
     while l.next < end {

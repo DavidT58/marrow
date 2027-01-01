@@ -4,32 +4,92 @@
 // bytes first.
 namespace bfassets
 
-/// Adds one validated block to the asset tables of `history`. `history` holds the tables of the
-/// parent block: the projection reads them, and the positions of the transactions of spent outputs
-/// (`bfrows.transaction`), so each block is committed before the next one is projected. `txs` are
-/// the transactions of the block, one for each effect from Shelley on, in order. A transaction
-/// that failed phase 2 mints nothing: only its collateral moves.
-pub fn project(history: store.Store, block: bfrows.Block, txs: [bfrows.Decoded], mut batch: bfrows.Batch)
-    needs { store.Native, headers.Native } fails { apitypes.Error }
-{
+/// What one validated block adds to the asset tables, in parts: a block that moves many assets
+/// writes many rows.
+pub struct Projection {
+    // The mint field and auxiliary data of each transaction that has a mint field.
+    priv mints: Vec<Option<Mint>>
+    // The transaction that is added, its next output: those that it spends, then those that it makes,
+    // and whether one of them holds an asset.
+    priv tx: u64 = 0
+    priv coin: u64 = 0
+    priv moved: bool = false
+    // The assets that the outputs of the transaction hold.
+    priv listed: std.BTreeMap<Vec<u8>, bool> = std.BTreeMap.new()
+    priv work: Work = Work.new()
+}
+
+priv struct Mint {
+    mint: Vec<u8>
+    auxiliary: Option<Vec<u8>>
+}
+
+/// Starts the rows of `block` for the asset tables. `txs` are the transactions of the block, one for
+/// each effect from Shelley on, in order. A transaction that failed phase 2 mints nothing: only its
+/// collateral moves.
+pub fn Projection.new(block: bfrows.Block, txs: [bfrows.Decoded]) -> Projection fails { apitypes.Error } {
+    let mints: Vec<Option<Mint>> = []
     // Native assets start with Mary.
-    if block.kind < blocks.MARY { return }
-    let moves: Vec<Moves> = []
-    let any = false
-    for i in 0..block.effects.len() {
-        let found = Moves {
-            spent: moved(block.effects[i].spent.view_of(), false)?,
-            created: moved(block.effects[i].created.view_of(), true)?,
+    if block.kind >= blocks.MARY {
+        if txs.len() != block.effects.len() { fail internal("block transactions and effects differ") }
+        for item in txs {
+            mints.push(if item.body.mint is .Some(span) {
+                let auxiliary: Option<Vec<u8>> = if item.tx.auxiliary is .Some(data) { .Some(data.to_vec()) } else { .None }
+                .Some(Mint { mint: span.of(item.tx.body).to_vec(), auxiliary })
+            } else {
+                .None
+            })
         }
-        if !found.spent.is_empty() || !found.created.is_empty() { any = true }
-        moves.push(found)
     }
-    // A mint or burn moves its asset in the inputs or the outputs, so this block has none.
-    if !any { return }
-    if txs.len() != block.effects.len() { fail internal("block transactions and effects differ") }
-    let work = Work.new()
-    for i in 0..txs.len() { work.apply(history, block, i, txs[i], moves[i], mut batch)? }
-    work.finish(history, mut batch)?
+    Projection { mints: move mints }
+}
+
+/// Adds the rows of about `limit` more outputs of `block`, each counted once for itself and once
+/// for each of its assets. True once the block is added. `history` holds the tables of the parent
+/// block: the rows read them, and the positions of the transactions of spent outputs
+/// (`bfrows.transaction`), so each block is committed before the next one is added.
+pub fn Projection.step(
+    mut p: Projection, history: store.Store, block: bfrows.Block, mut batch: bfrows.Batch, limit: u64,
+) -> bool needs { store.Native, headers.Native } fails { apitypes.Error } {
+    if block.kind < blocks.MARY { return true }
+    let left = limit
+    while p.tx < block.effects.len() {
+        let effect = block.effects[p.tx]
+        let spent = effect.spent.len()
+        while p.coin < spent + effect.created.len() {
+            if left == 0 { return false }
+            let moves = if p.coin < spent {
+                moved(effect.spent[p.coin..p.coin + 1], false)?
+            } else {
+                moved(effect.created[p.coin - spent..p.coin - spent + 1], true)?
+            }
+            for m in moves {
+                if p.coin < spent {
+                    p.work.spend(history, block.height, m, mut batch)?
+                } else {
+                    p.work.create(history, block, p.tx, m, mut batch)?
+                    p.listed.insert(m.asset.clone(), true)
+                }
+            }
+            if !moves.is_empty() { p.moved = true }
+            p.coin += 1
+            left = left.saturating_sub(1 + moves.len())
+        }
+        // A mint or burn moves its asset in the inputs or the outputs.
+        if effect.valid && p.moved && p.mints[p.tx] is .Some(found) {
+            let auxiliary: Option<[u8]> = if found.auxiliary is .Some(data) { .Some(data.view_of()) } else { .None }
+            p.work.mint(history, block.kind, effect.id, found.mint.view_of(), auxiliary, mut batch)?
+        }
+        // Only a later transaction of the block can spend these outputs.
+        p.work.here.insert(TxId { bytes: effect.id }, p.tx)
+        while p.listed.pop_first() is .Some((asset, _)) {
+            p.work.list(history, block, p.tx, effect.id, asset, mut batch)?
+        }
+        p.tx += 1
+        p.coin = 0
+        p.moved = false
+    }
+    p.work.finish(history, mut batch, left)?
 }
 
 /// One asset in one output.
@@ -69,6 +129,8 @@ priv struct Work {
     holders: std.BTreeMap<Vec<u8>, Holder>
     /// The position in this block of each transaction so far.
     here: std.BTreeMap<TxId, u64>
+    /// The places of the transactions of earlier blocks whose outputs the block spends.
+    made: std.BTreeMap<TxId, bfrows.Location>
     /// The JSON that the CIP-25 entries of this block may still take, see [[MAX_BLOCK_JSON]].
     text_left: u64
 }
@@ -84,6 +146,7 @@ priv fn Work.new() -> Work {
         counts: std.BTreeMap.new(),
         holders: std.BTreeMap.new(),
         here: std.BTreeMap.new(),
+        made: std.BTreeMap.new(),
         text_left: MAX_BLOCK_JSON,
     }
 }
@@ -125,26 +188,6 @@ priv fn moved(coins: [bfrows.Coin], created: bool) -> Vec<Move> needs { headers.
     out
 }
 
-priv fn Work.apply(
-    mut w: Work, history: store.Store, block: bfrows.Block, position: u64, item: bfrows.Decoded, moves: Moves,
-    mut batch: bfrows.Batch,
-) needs { store.Native, headers.Native } fails { apitypes.Error } {
-    let id = block.effects[position].id
-    for i in 0..moves.spent.len() { w.spend(history, block.height, moves.spent[i], mut batch)? }
-    w.here.insert(TxId { bytes: id }, position)
-    if block.effects[position].valid && (!moves.spent.is_empty() || !moves.created.is_empty()) {
-        w.mint(history, block.kind, id, item, mut batch)?
-    }
-    let listed = std.BTreeMap.new<Vec<u8>, bool>()
-    for i in 0..moves.created.len() {
-        w.create(history, block, position, moves.created[i], mut batch)?
-        listed.insert(moves.created[i].asset.clone(), true)
-    }
-    while listed.pop_first() is .Some((asset, _)) {
-        w.list(history, block, position, id, asset, mut batch)?
-    }
-}
-
 priv fn holder_id(asset: [u8], holder: [u8]) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(asset.len() + holder.len())
     out.push_bytes(asset)
@@ -169,12 +212,19 @@ priv fn Work.take_holder(mut w: Work, id: Vec<u8>, m: Move) -> Holder {
 priv fn Work.spend(mut w: Work, history: store.Store, height: u64, m: Move, mut batch: bfrows.Batch)
     needs { store.Native } fails { apitypes.Error }
 {
-    // The output was made earlier in this block, or `bfrows` knows its transaction.
+    // The output was made earlier in this block, or `bfrows` knows its transaction, which one block
+    // reads once.
     let at = match w.here.get_cloned(TxId { bytes: m.id }) {
         .Some(position) => bfrows.Location { height, tx: position, index: m.index },
         .None => {
-            let .Some(made) = bfrows.transaction(history, m.id)? else {
-                fail internal("spent asset output has no creating transaction")
+            let made = if w.made.get_cloned(TxId { bytes: m.id }) is .Some(found) {
+                found
+            } else {
+                let .Some(found) = bfrows.transaction(history, m.id)? else {
+                    fail internal("spent asset output has no creating transaction")
+                }
+                w.made.insert(TxId { bytes: m.id }, found)
+                found
             }
             bfrows.Location { height: made.height, tx: made.tx, index: m.index }
         },
@@ -210,13 +260,13 @@ priv fn Work.record(w: Work, history: store.Store, asset: Vec<u8>) -> Option<Rec
 }
 
 priv fn Work.mint(
-    mut w: Work, history: store.Store, kind: u8, id: [u8; 32], item: bfrows.Decoded, mut batch: bfrows.Batch,
+    mut w: Work, history: store.Store, kind: u8, id: [u8; 32], mint: [u8], auxiliary: Option<[u8]>,
+    mut batch: bfrows.Batch,
 ) needs { store.Native } fails { apitypes.Error } {
-    let .Some(span) = item.body.mint else { return }
-    let changes = outputs.parse_mint(kind, span.of(item.tx.body)) catch {
+    let changes = outputs.parse_mint(kind, mint) catch {
         e => fail internal("invalid mint: $e"),
     }
-    let metadata = label721(kind, item.tx.auxiliary, changes.view_of())?
+    let metadata = label721(kind, auxiliary, changes.view_of())?
     for change in changes {
         let asset = asset_key(change.id.policy, change.id.name[..change.id.name_len.to_u64()])
         let burned = change.quantity < 0
@@ -313,17 +363,25 @@ priv fn Work.list(
     w.records.insert(asset.clone(), found)
 }
 
-priv fn Work.finish(move w: Work, history: store.Store, mut batch: bfrows.Batch)
+// Writes the records, list lengths and holders of the block, at most `limit` of them. True once all
+// are written.
+priv fn Work.finish(mut w: Work, history: store.Store, mut batch: bfrows.Batch, limit: u64) -> bool
     needs { store.Native } fails { apitypes.Error }
 {
-    let Work { records, counts, holders, .. } = move w
-    while records.pop_first() is .Some((asset, found)) {
-        batch.put(bfrows.key(ASSETS, asset.view_of()), found.encode())
+    let left = limit
+    while left > 0 {
+        if w.records.pop_first() is .Some((asset, found)) {
+            batch.put(bfrows.key(ASSETS, asset.view_of()), found.encode())
+        } else if w.counts.pop_first() is .Some((scope, number)) {
+            batch.put(bfrows.key(COUNTS, scope.view_of()), bfrows.number(number))
+        } else if w.holders.pop_first() is .Some((id, entry)) {
+            settle(history, id.view_of(), entry, mut batch)?
+        } else {
+            return true
+        }
+        left -= 1
     }
-    while counts.pop_first() is .Some((scope, number)) {
-        batch.put(bfrows.key(COUNTS, scope.view_of()), bfrows.number(number))
-    }
-    while holders.pop_first() is .Some((id, entry)) { settle(history, id.view_of(), entry, mut batch)? }
+    w.records.is_empty() && w.counts.is_empty() && w.holders.is_empty()
 }
 
 /// Writes a holder's new quantity and oldest unspent output, which orders the holders of an asset.
@@ -350,7 +408,7 @@ priv fn settle(history: store.Store, id: [u8], entry: Holder, mut batch: bfrows.
     }
     let oldest = match previous {
         .Some(at) if !entry.spent.contains(bfrows.location(at.height, at.tx, at.index)) => at,
-        _ => oldest_left(history, id, entry)?,
+        _ => oldest_left(history, id, previous, entry)?,
     }
     if previous != .Some(oldest) {
         if previous is .Some(at) {
@@ -362,15 +420,23 @@ priv fn settle(history: store.Store, id: [u8], entry: Holder, mut batch: bfrows.
     batch.put(bfrows.key(HOLDERS, id), holder_record(quantity, oldest))
 }
 
-/// The oldest unspent output of a holder whose previous oldest output is gone.
-priv fn oldest_left(history: store.Store, id: [u8], entry: Holder) -> bfrows.Location
-    needs { store.Native } fails { apitypes.Error }
+/// The oldest unspent output of a holder whose previous oldest output, at `previous`, is gone.
+/// `previous` is none for a holder that had nothing before the block.
+priv fn oldest_left(history: store.Store, id: [u8], previous: Option<bfrows.Location>, entry: Holder)
+    -> bfrows.Location needs { store.Native } fails { apitypes.Error }
 {
-    // Stored outputs are older than those of this block, and at most `spent` of them are gone.
-    let first = apitypes.Page { number: 1, count: entry.spent.len() + 1 }
-    for held in bfrows.page(history, bfrows.key(HELD, id).view_of(), first)? {
-        let at = bfrows.locate(held.key.view_of())?
-        if !entry.spent.contains(bfrows.location(at.height, at.tx, at.index)) { return at }
+    // Stored outputs are older than those of this block, at most `spent` of them are gone, and none
+    // is older than the previous oldest one: the search starts there, past the rows of outputs that
+    // were spent before.
+    if previous is .Some(oldest) {
+        let prefix = bfrows.key(HELD, id)
+        let from = bfrows.item(HELD, id, oldest.height, oldest.tx, oldest.index)
+        let first = apitypes.Page { number: 1, count: entry.spent.len() + 1 }
+        let end = bfrows.end_of(prefix.view_of())
+        for held in bfrows.rows(history, prefix.view_of(), from.view_of(), end.view_of(), first)? {
+            let at = bfrows.locate(held.key.view_of())?
+            if !entry.spent.contains(bfrows.location(at.height, at.tx, at.index)) { return at }
+        }
     }
     for at in entry.made {
         if !entry.spent.contains(bfrows.location(at.height, at.tx, at.index)) { return at }

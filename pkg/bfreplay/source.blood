@@ -10,6 +10,8 @@ priv const PAGE_BLOCKS: u64 = 8
 priv const PAGE_BYTES: u64 = 128 * 1024
 // A restore of a checkpoint must save at least these blocks of replay.
 priv const RESTORE_GAIN: u64 = 1024
+// A source that is freed gives back its outputs in groups of this many.
+priv const DISCARD: u64 = 1024
 
 /// A ledger of the blocks of the ledger database, apart from the live one. It never holds
 /// pending transactions.
@@ -25,8 +27,10 @@ pub struct Source {
     priv journals: std.VecDeque<ledger.Change> = std.VecDeque.new()
     // The block number of the newest block without a journal.
     priv base_number: u64 = 0
-    // A checkpoint of the ledger database on its way into `state`.
+    // A checkpoint on its way into `state`.
     priv loading: Option<Loading> = .None
+    // A checkpoint of the index did not load: this source takes none of them again.
+    priv ignore_saved: bool = false
     priv input: Input = Input {}
     priv turn: u64 = TURN_BLOCKS
     priv gain: u64 = RESTORE_GAIN
@@ -57,6 +61,8 @@ priv struct Loading {
     recovery: chainstore.Recovery
     // The height of the checkpoint.
     height: u64
+    // Whether the index saved it, and not the ledger database.
+    saved: bool
 }
 
 /// A source at origin. `seed` is local entropy for its maps.
@@ -69,15 +75,16 @@ pub fn Source.new(launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 
 /// One bounded turn towards the ledger right after the block at `height` of
 /// `db` with point `expected`. True once [[Source.state]], [[Source.block]]
 /// and [[Source.change]] show that block. If the request is stale, ask for
-/// a new one. For a long gap, start from the checkpoint of `db`.
-pub fn Source.prepare(mut s: Source, db: store.Store, height: u64, expected: wire.Point) -> bool
+/// a new one. For a long gap, start from a checkpoint: of `db`, or one that the
+/// index saved in `saved`, at a block of `db`.
+pub fn Source.prepare(mut s: Source, db: store.Store, saved: store.Store, height: u64, expected: wire.Point) -> bool
     needs { store.Native, headers.Native, plutus.Native } fails { apitypes.Error } {
     if height == 0 || point_at(db, height)? != .Some(expected) { return false }
-    if !s.load(db, height)? { return false }
+    if !s.load(db, saved, height)? { return false }
     // An unchanged ledger tip commits to the state we just replayed. On a new
     // branch or a rewind, reconcile the cursor before reusing any journal.
     if s.source_tip.take() != .Some(db.tip()) || height < s.state.height { s.reconcile(db, height)? }
-    if s.start_load(db, height)? { return false }
+    if s.start_load(db, saved, height)? { return false }
     let floor = db.immutable_height()
     let bytes: u64 = 0
     if s.state.height == height {
@@ -123,7 +130,7 @@ pub fn Source.current(s: Source, db: store.Store) -> bool {
 }
 
 /// Takes one step of a restore that is under way. True when none is left.
-priv fn Source.load(mut s: Source, db: store.Store, height: u64) -> bool
+priv fn Source.load(mut s: Source, db: store.Store, saved: store.Store, height: u64) -> bool
     needs { store.Native, headers.Native } fails { apitypes.Error } {
     let .Some(loading) = s.loading.take() else { return true }
     // A block at or below the checkpoint cannot come after it.
@@ -131,15 +138,21 @@ priv fn Source.load(mut s: Source, db: store.Store, height: u64) -> bool
         s.restart()?
         return true
     }
-    let done = loading.recovery.restore(db, mut s.state) catch {
+    let found = if loading.saved { try loading.recovery.restore(saved, mut s.state) }
+        else { try loading.recovery.restore(db, mut s.state) }
+    let done = match move found {
+        .Ok(done) => done,
         // A newer checkpoint took its slot.
-        chainstore.Error.Store { error: .SnapshotGone } => {
+        .Err(chainstore.Error.Store { error: .SnapshotGone }) => {
             s.restart()?
             return false
         },
-        e => {
+        .Err(e) => {
             s.restart()?
-            fail restore_failed(e)
+            // A checkpoint of the index that does not load is not used again.
+            if !loading.saved { fail restore_failed(e) }
+            s.ignore_saved = true
+            return false
         },
     }
     if !done {
@@ -150,23 +163,46 @@ priv fn Source.load(mut s: Source, db: store.Store, height: u64) -> bool
     true
 }
 
-/// Starts to restore the newest checkpoint of `db` below `height` when that saves enough replay.
-/// True when it did.
-priv fn Source.start_load(mut s: Source, db: store.Store, height: u64) -> bool
+/// Starts to restore the newest checkpoint below `height`, of `db` or of `saved`, when that saves
+/// enough replay. True when it did.
+priv fn Source.start_load(mut s: Source, db: store.Store, saved: store.Store, height: u64) -> bool
     needs { store.Native, headers.Native } fails { apitypes.Error } {
-    if height <= s.state.height + s.gain { return false }
+    let floor = s.state.height + s.gain
+    if height <= floor { return false }
+    let best: Option<u64> = .None
     let newest = db.latest_checkpoint() catch { e => fail database_failed(e) }
-    let .Some(found) = newest else { return false }
-    let at = found.height
-    if at >= height || at <= s.state.height + s.gain { return false }
+    if newest is .Some(found) && found.height < height && found.height > floor { best = .Some(found.height) }
+    // The index saves one of the ledger that it built, at a block that `db` may no longer hold.
+    let own: Option<u64> = .None
+    if !s.ignore_saved {
+        let newest = saved.latest_checkpoint() catch { e => fail database_failed(e) }
+        if newest is .Some(found) && found.height < height && found.height > std.num.max(floor, best ?? 0)
+            && point_at(db, found.height)? == .Some(found.tip.point) { own = .Some(found.height) }
+    }
+    let chosen = if own.is_some() { own } else { best }
+    let .Some(at) = chosen else { return false }
     s.restart()?
     let recovery = chainstore.Recovery.new(s.state, s.launch.parameters.security_param) catch {
         e => fail restore_failed(e)
     }
-    recovery.use_local(db) catch { e => fail restore_failed(e) }
+    if own.is_some() { recovery.use_local(saved) catch { e => fail restore_failed(e) } }
+    else { recovery.use_local(db) catch { e => fail restore_failed(e) } }
     // The start of this process checked the blocks below the checkpoint, or wrote them since.
     recovery.trust_clean()
-    s.loading = .Some(Loading { recovery, height: at })
+    s.loading = .Some(Loading { recovery, height: at, saved: own.is_some() })
+    true
+}
+
+/// Frees parts of a source that is no longer needed, until `deadline`: its ledger is as large as the
+/// live one. True once only small parts are left: drop the source then.
+pub fn Source.release(mut s: Source, deadline: u64) -> bool {
+    s.loading = .None
+    while s.journals.pop_front().is_some() {
+        if std.perf.now_ns() >= deadline { return false }
+    }
+    while !s.state.coins.discard(DISCARD) {
+        if std.perf.now_ns() >= deadline { return false }
+    }
     true
 }
 

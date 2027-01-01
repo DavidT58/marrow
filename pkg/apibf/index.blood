@@ -33,6 +33,7 @@ priv const SAVE_BACKLOG: u64 = 16 * 1024 * 1024
 pub linear struct Service {
     priv index: Option<bfhistory.Index>
     priv data: Context
+    priv disposal: Option<std.sync.Sink<Retired>> = .None
     priv pending: std.VecDeque<Pending> = std.VecDeque.new()
     // The index stopped after a failure and answers 503 until a restart.
     priv stopped: bool = false
@@ -112,6 +113,18 @@ priv struct Parts {
 priv const LEDGER_PARTS: u64 = 4
 priv const PARTS: u64 = 10
 
+// At the live tip or on the private replay ledger, a projection can wait for its page of
+// pool records. A rewind instead calls read_ledger directly and restores the ledger at once.
+priv fn Parts.read_step(mut p: Parts, mut index: bfhistory.Index, state: ledger.State, change: ledger.Change,
+    page: u64, deadline: u64) -> bool needs { store.Native } fails { apitypes.Error } {
+    if index.store().in_background() && p.epochs.needs_pools() {
+        let keys = p.epochs.pool_keys(state, page)
+        if index.read_page(keys)? is .Some(rows) { p.epochs.use_pools(move rows) }
+        return false
+    }
+    p.read_ledger(index.store(), state, change, page, deadline)?
+}
+
 // Builds the parts that read the ledger after the block, until `deadline`. True once all are built.
 priv fn Parts.read_ledger(mut p: Parts, history: store.Store, state: ledger.State, change: ledger.Change,
     page: u64, deadline: u64) -> bool needs { store.Native } fails { apitypes.Error } {
@@ -124,7 +137,13 @@ priv fn Parts.read_ledger(mut p: Parts, history: store.Store, state: ledger.Stat
             _ => p.governance.read(history, state, p.changes.found.accounts.view_of(), p.changes.found.pools.view_of(),
                 mut p.batch, page)?,
         }
-        if done { p.part += 1 } else if std.perf.now_ns() >= deadline { return false }
+        if done { p.part += 1 }
+        if !done && p.part == 2 && page != std.u64.MAX && history.in_background() && p.epochs.needs_pools() {
+            return false
+        }
+        // A completed part can use the whole slice too. A zero deadline lets a small
+        // block finish in one turn, but never starts a second page.
+        if (!done || deadline != 0) && std.perf.now_ns() >= deadline { return false }
     }
     true
 }
@@ -141,7 +160,8 @@ priv fn Parts.settle(mut p: Parts, history: store.Store, page: u64, deadline: u6
             8 => p.assets.step(history, p.block, mut p.batch, page)?,
             _ => p.batch.drain(mut p.writes, page.saturating_mul(16)),
         }
-        if done { p.part += 1 } else if std.perf.now_ns() >= deadline { return false }
+        if done { p.part += 1 }
+        if (!done || deadline != 0) && std.perf.now_ns() >= deadline { return false }
     }
     true
 }
@@ -224,8 +244,21 @@ priv fn close_index(move index: Option<bfhistory.Index>) needs { store.Native } 
 }
 
 pub fn Service.close(move s: Service) needs { store.Native } {
-    let Service { index, .. } = move s
+    let Service { index, disposal, .. } = move s
+    if move disposal is .Some(sender) { sender.release() }
     close_index(move index)
+}
+
+/// Private state that no reader can reach. The receiver only drops it.
+pub struct Retired { priv source: bfreplay.Source }
+
+/// Give retired ledgers to the caller to drop outside the relay loop. A tree can retain
+/// its node buffers even after the last entry is removed.
+pub fn Service.retirements(mut s: Service) -> std.sync.Channel<Retired> {
+    let queue = std.sync.Channel.new<Retired>(1)
+    let prior = std.mem.replace(mut s.disposal, .Some(queue.sink()))
+    if move prior is .Some(old) { old.release() }
+    queue
 }
 
 pub fn Service.indexed(s: Service) -> Option<wire.Tip> {
@@ -303,7 +336,7 @@ pub fn Service.advance(mut s: Service, db: store.Store, mut history: chainstore.
     mut pool: mempool.Pool, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> bool
     needs { store.Native, std.sys.Fs, headers.Native, plutus.Native } fails { apitypes.Error } {
     if s.unopened.take() is .Some(e) { fail e }
-    s.data.free()
+    if s.disposal is .Some(sender) { s.data.handoff(sender) } else { s.data.free() }
     let .Some(index) = s.index.take() else { return false }
     let result = step(mut index, mut s.data, db, mut history, mut live, mut pool, launch, profile, seed) catch {
         e => {
@@ -497,12 +530,12 @@ priv fn publish(mut index: bfhistory.Index, mut data: Context, db: store.Store, 
                     unpend(mut live, mut pool)?
                     if live.point().point != point { return .Continue { busy: true } }
                     let .Some(change) = history.change(staged.job.height) else { return .Continue { busy: true } }
-                    parts.read_ledger(index.store(), live, change, data.page, deadline)?
+                    parts.read_step(mut index, live, change, data.page, deadline)?
                 }
                 .Own => {
                     if data.source is .Some(source) && source.state().point().point == point &&
                         source.change() is .Some(change) {
-                        parts.read_ledger(index.store(), source.state(), change, data.page, deadline)?
+                        parts.read_step(mut index, source.state(), change, data.page, deadline)?
                     } else {
                         return .Continue { busy: true }
                     }
@@ -511,7 +544,7 @@ priv fn publish(mut index: bfhistory.Index, mut data: Context, db: store.Store, 
             if !done {
                 staged.parts = .Some(move parts)
                 data.staged = .Some(move staged)
-                return .Continue { busy: true }
+                return .Continue { busy: index.settled() }
             }
         }
         if !parts.settle(index.store(), data.page, deadline)? {
@@ -586,6 +619,18 @@ priv fn retire(mut data: Context, index: bfhistory.Index) needs { store.Native }
         index.discard_checkpoint(move write)
     }
     if data.source.take() is .Some(source) { data.retired.push(move source) }
+}
+
+// Never wait for a worker or drop a large map here if the queue is full.
+priv fn Context.handoff(mut data: Context, sender: std.sync.Sink<Retired>) {
+    let .Some(source) = data.retired.try_pop() else { return }
+    match sender.try_send(Retired { source }) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            let Retired { source: held } = move item
+            data.retired.push(move held)
+        },
+    }
 }
 
 // Frees a part of the private ledgers that are not needed anymore.

@@ -209,10 +209,10 @@ class Scores(unittest.TestCase):
     def test_cpu_pressure_in_a_rate_step_or_a_latency_run_prevents_a_pass(self):
         measured = report()
         step = measured["ladders"][0]["steps"][0]
-        step["foreign_cpu_fraction"] = 0.1
+        step["foreign_cpu_fraction"] = 0.05
         self.assertVerdict(measured, "pass")
-        step["foreign_cpu_fraction"] = 0.25
-        self.assertVerdict(measured, "unproven", "25.0% of the server CPUs")
+        step["foreign_cpu_fraction"] = 0.05001
+        self.assertVerdict(measured, "unproven", "server CPUs")
         step["foreign_cpu_fraction"] = 0
         measured["latency_runs"][1]["foreign_cpu_fraction"] = 0.21
         self.assertVerdict(measured, "unproven", "21.0% of the server CPUs")
@@ -648,7 +648,7 @@ class CommandLine(unittest.TestCase):
         manifest = json.loads(self.freeze(draft(), marrow).read_bytes())
         steps = 6  # per server: both latency runs and the one rate of the common ladder
         for shares, void, reason in (
-                ([0.1], 0, ""), ([0.5, 0.0], 1, ""),
+                ([0.05], 0, ""), ([0.05001, 0.0], 1, ""),
                 ([0.5], steps * workload.VOID_MOST, "other work used up to 50.0%")):
             with self.subTest(shares=shares):
                 real, sent = workload.drive, []

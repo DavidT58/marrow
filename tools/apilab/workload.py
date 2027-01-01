@@ -25,7 +25,7 @@ the due time if no connection was free). Then a search of the highest offered ra
 limits (the ladder, then bisection). The servers must stay at the point; run checks their tip
 before the load and after each part.
 For a speed verdict, use Vector mainnet data and give both server PIDs. The servers need
-the same CPUs, separate from the client, with at most 10% competing work. A step with more is
+the same CPUs, separate from the client, with at most 5% competing work. A step with more is
 void: run measures it again, up to four times, whatever its result was. The report keeps each
 void try, and a wrong answer in it still counts. A busy response can bound a rate. An
 incorrect response or a restart invalidates the comparison, even in a step above the
@@ -76,7 +76,7 @@ MIN_ROUNDS = 4  # and even, so that each server runs first equally often
 MIN_SAMPLES = 100  # below this a p99 is a single request
 RESOLUTION = 1.025  # default largest gap between the highest passing and the lowest failing rate
 BUSY_CLIENT = 0.8  # of one CPU for one load process, or of all of the driver's CPUs
-FOREIGN_WORK = 0.10  # fraction of a server's assigned CPUs used by other processes
+FOREIGN_WORK = 0.05  # fraction of a server's assigned CPUs used by other processes
 VOID_MOST = 4  # tries of one step that may be lost to such work
 EXIT = {"pass": 0, "fail": 1, "unproven": 2}
 FAILURES = (OSError, ValueError, ogmios.ClientError)  # ValueError: a malformed answer

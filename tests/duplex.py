@@ -22,9 +22,10 @@ On a P2P topology the root's hot valency then goes to 0 (SIGHUP) while the Block
 the headers after the first 100 wait. The target ends ChainSync, BlockFetch and TxSubmission2 only
 when their replies are in (MsgDone of TxSubmission2 only at a blocking request) and keeps the
 connection with KeepAlive and the reverse direction. With hot valency 1 again, it starts them
-anew on the same connection. A second connection from the target fails the test. serve, as
-Dingo, reads the 0 active target as unstated and makes the root hot again by itself. The stock
-control of a prime profile skips the demotion: its cardano-node 10.1.4 does not apply it.
+anew on the same connection. A second connection from the target fails the test. For serve, as
+for Dingo, a hot valency of 0 sets no limit, and a local root stays hot: there the target must
+end no protocol. The stock control of a prime profile skips the demotion: its cardano-node
+10.1.4 does not apply it.
 
 A target that offers InitiatorOnly fails at the handshake. With --initiator-only, or on a
 legacy topology profile, it has to offer InitiatorOnly, and the lab peer starts nothing in
@@ -65,7 +66,7 @@ import relay
 
 LAB_PORT = 24653
 PEER_PORT = 24655  # --stock-peer
-ESTABLISHED, SYN_SENT = '01', '02'
+ESTABLISHED, SYN_SENT, LISTEN = '01', '02', '0A'
 CHAIN_SYNC, BLOCK_FETCH, TX_SUBMISSION, KEEP_ALIVE, PEER_SHARING = 2, 3, 4, 8, 10
 NAMES = {0: 'handshake', CHAIN_SYNC: 'chainsync', BLOCK_FETCH: 'blockfetch',
          TX_SUBMISSION: 'txsubmission', KEEP_ALIVE: 'keepalive', PEER_SHARING: 'peersharing'}
@@ -372,31 +373,47 @@ def set_valency(topology, roots, hot, warm=1):
     topology.write_text(json.dumps(roots))
 
 
-def demote(lab, process, topology, roots, ended, done_timeout, warm=1):
+def no_hot(lab, process, topology, roots, warm=1):
     """The lab peer's hot valency goes to 0, and its warm valency to `warm`, while stock replies
-    wait here; they go on HOLD seconds after the SIGHUP. Waits for MsgDone of the `ended`
-    protocols of the target. Returns the replies that were due, the requests of the target until
-    their replies went on, and the seconds from then."""
+    wait here; they go on HOLD seconds after the SIGHUP. Returns the replies that were due and the
+    requests of the target until their replies went on."""
     due = lab.sessions.due
     lab.pump(lambda: lab.headers >= HEADERS and due[CHAIN_SYNC] and due[BLOCK_FETCH],
              'forward ChainSync and BlockFetch requests without their replies', process)
-    drains = lab.sessions.drains
     set_valency(topology, roots, 0, warm)
     process.send_signal(signal.SIGHUP)
     lab.quiet(HOLD, process)
     waiting, sent = collections.Counter(due), collections.Counter(lab.requests)
     lab.release()
+    return waiting, sent
+
+
+def demote(lab, process, topology, roots, ended, done_timeout, warm=1):
+    """no_hot(), then waits for MsgDone of the `ended` protocols of the target. Returns also the
+    seconds from the replies until then."""
+    drains = lab.sessions.drains
+    waiting, sent = no_hot(lab, process, topology, roots, warm)
     started = time.monotonic()
     lab.pump(lambda: lab.sessions.drains > drains and (warm or lab.sessions.ended >= ended),
              f'MsgDone of {", ".join(NAMES[p] for p in sorted(ended))}', process, done_timeout)
     return waiting, sent, time.monotonic() - started
 
 
-def demote_and_promote(lab, process, topology, roots, done_timeout, stays_warm):
+def stays_hot(lab, process, topology, roots):
+    """A hot valency of 0 is no limit of the group: the target goes on with every hot protocol."""
+    waiting, sent = no_hot(lab, process, topology, roots)
+    lab.quiet(QUIET, process)
+    ended = sorted(NAMES[protocol] for protocol in lab.sessions.ended)
+    assert not ended and not lab.sessions.drains, f'the target ended {ended or "its hot protocols"}'
+    assert lab.requests[BLOCK_FETCH, 0] > sent[BLOCK_FETCH, 0], 'the target asked for no more blocks'
+    print(f'kept its root hot with a hot valency of 0, as Dingo does, with {waiting[BLOCK_FETCH]} BlockFetch '
+          f'ranges and {waiting[CHAIN_SYNC]} ChainSync requests due', flush=True)
+
+
+def demote_and_promote(lab, process, topology, roots, done_timeout):
     """The lab peer's hot valency goes to 0 while stock replies wait here. The target ends its hot
     protocols only with their replies, keeps the connection with KeepAlive and the reverse
-    direction and, with hot valency 1 again, starts its hot protocols anew on it. `stays_warm`:
-    no other peers target makes the demoted root hot again before that."""
+    direction and, with hot valency 1 again, starts its hot protocols anew on it."""
     due, sent, drained = demote(lab, process, topology, roots, set(DONE), done_timeout)
     ranges, requests = due[BLOCK_FETCH], due[CHAIN_SYNC]
     intersects, inits = sent[CHAIN_SYNC, 4], sent[TX_SUBMISSION, 6]
@@ -409,11 +426,10 @@ def demote_and_promote(lab, process, topology, roots, done_timeout, stays_warm):
         if lab.shared:
             lab.ask(PEER_SHARING, [0, 8])
             assert (message := lab.reply(PEER_SHARING, process))[0] == 1, message
-    if stays_warm:
-        assert lab.sessions.ended.issuperset(DONE), 'the target made the root hot during demotion'
-        lab.quiet(QUIET, process)
-        assert hot() == before, 'the target started a hot protocol of the demoted peer again'
-        assert len(lab.answered) > pings, 'the target stopped its KeepAlive to the demoted peer'
+    assert lab.sessions.ended.issuperset(DONE), 'the target made the root hot during demotion'
+    lab.quiet(QUIET, process)
+    assert hot() == before, 'the target started a hot protocol of the demoted peer again'
+    assert len(lab.answered) > pings, 'the target stopped its KeepAlive to the demoted peer'
 
     set_valency(topology, roots, 1)
     process.send_signal(signal.SIGHUP)
@@ -684,16 +700,20 @@ def follow(args, work, config, topology, sock, env, info, chain, settings, timeo
     linked = lambda: {inode for local, remote, state, inode in sockets()
                       if state == ESTABLISHED and {local, remote} == {relay.RELAY_PORT, PEER_PORT}}
     write_roots(topology, [group(PEER_PORT)])
-    with stock_peer(folder, settings, [group(relay.RELAY_PORT)]) as peer, \
-            running(args, work, config, topology, sock, env) as process:
-        first = wait_for(lambda: linked() if len(linked()) == 2 else None,
-                         'connection with the follower', [peer, process], timeout)
-        wait_for(lambda: at_point(folder / 'node.socket', *chain), 'chain in the follower', [peer, process], timeout)
-        assert linked() == first, f'the connection with the follower changed: {first} became {linked()}'
-        # Beyond k blocks, the points of the target are all unknown to a follower at origin.
-        if not args.stock and info['tip']['block'] > 2160:
-            assert 'the connection stays' in (work / 'marrow.log').read_text(errors='replace'), \
-                'the target did not end its ChainSync with the follower'
+    with stock_peer(folder, settings, [group(relay.RELAY_PORT)]) as peer:
+        # The first dial of the target reaches the follower, which is still at origin.
+        wait_for(lambda: any(local == PEER_PORT and state == LISTEN for local, _, state, _ in sockets()),
+                 'listener of the follower', [peer], timeout)
+        with running(args, work, config, topology, sock, env) as process:
+            both = [peer, process]
+            first = wait_for(lambda: linked() if len(linked()) == 2 else None, 'connection with the follower', both,
+                             timeout)
+            wait_for(lambda: at_point(folder / 'node.socket', *chain), 'chain in the follower', both, timeout)
+            assert linked() == first, f'the connection with the follower changed: {first} became {linked()}'
+            # Beyond k blocks, the points of the target are all unknown to a follower at origin.
+            if not args.stock and info['tip']['block'] > 2160:
+                assert 'the connection stays' in (work / 'marrow.log').read_text(errors='replace'), \
+                    'the target did not end its ChainSync with the follower'
     print(f'{info["profile"]}: a stock node synced from origin to block {info["tip"]["block"]} from the target '
           f'over the one connection between them, which did not change', flush=True)
 
@@ -826,11 +846,10 @@ def exercise(args, work):
             # Both run-mode relays wait a minute before the first pull.
             done_timeout = max(args.timeout, 90)
             demote = None
-            if demotes:
-                # A group without hot peers is no local root. serve reads the 0 active target of
-                # the configuration as unstated, as Dingo does, so it makes that peer hot again.
-                demote = lambda: demote_and_promote(lab, process, topology, roots, done_timeout,
-                                                    args.mode != 'serve')
+            if demotes and args.mode == 'serve':
+                demote = lambda: stays_hot(lab, process, topology, roots)
+            elif demotes:
+                demote = lambda: demote_and_promote(lab, process, topology, roots, done_timeout)
             if reverse:
                 reverse_direction(lab, process, chain, info, done_timeout if args.mode == 'run' else args.timeout, demote)
             elif demote:

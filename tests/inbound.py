@@ -3,7 +3,9 @@ r"""A relay uses the connection that a local root behind a firewall opens to it,
 reference network.
 
     tools/reference/reference.py --network cardano-preprod --chunks 5 -- \
-        python3 tests/inbound.py .build/bin/marrow [--mode serve]
+        python3 tests/inbound.py .build/bin/marrow
+    tools/reference/reference.py --network cardano-preprod --chunks 5 -- \
+        python3 tests/inbound.py .build/bin/marrow --mode serve    # Dingo has no such root
     tools/reference/reference.py --network cardano-preprod --chunks 5 -- \
         python3 tests/inbound.py --stock    # control: the stock cardano-node as the relay
 
@@ -30,6 +32,9 @@ Checks, in this order:
   root's BlockFetch on it. With hot valency 1 again, it starts them anew on the same connection,
   reaches the stock tip and answers with the stock blocks and the stock local state.
 The target never dials the root.
+
+Dingo does not know behindFirewall. With --mode serve the test checks only that the target also
+dials such a root, and that its log names the key as one without an effect.
 """
 import argparse
 import collections
@@ -507,8 +512,16 @@ def exercise(args, work):
             lab.pump(lambda: lab.dials, 'dial of the local root without behindFirewall', process)
         while lab.select.select(0.2):  # dials that still wait at the listener, the only socket now
             lab.dialled()
-        lab.may_dial = False
         print(f'{name}: control: without behindFirewall, {target} dials its local root', flush=True)
+        if args.mode == 'serve':
+            lab.dials.clear()
+            with running(args, work, 'firewalled', config, name, True, env) as (process, _):
+                lab.pump(lambda: lab.dials, 'dial of the local root with behindFirewall', process)
+            log = (work / 'firewalled' / 'firewalled.log').read_text()
+            assert re.search(r'ignored keys that have no effect: .*localRoots\[\]\.behindFirewall', log), log
+            print(f'{name}: {target} dials a local root with behindFirewall too, as Dingo does, and names the key')
+            return
+        lab.may_dial = False
 
         with running(args, work, 'firewalled', config, name, True, env) as (process, sock):
             lab.pump(polled(lambda: at_genesis(local_point(sock, magic))), 'node socket at genesis', process)

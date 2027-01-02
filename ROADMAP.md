@@ -344,16 +344,16 @@ Require M1–M5, the sync gates below and an upgrade and rollback rehearsal. Rep
 
 Use identical, independently hosted, high-capacity peers serving a frozen chain. Start each candidate with an empty volume. Time from process start until the selected end block is durable, local state is queryable and a downstream can fetch it. Record the time of each event. Use a controlled clock or fixed-end readiness test so an old capture does not look like a stalled live node.
 
-Compare against the faster **eligible** result from the pinned `cardano-node` and Dingo releases. Match the profile, validation work, topology policy, index duties, CPU, memory, storage, cache state, link limits and end `(slot, hash)`. Verify final state and work by era. For [Dingo](https://github.com/blinklabs-io/dingo/blob/v0.103.3/internal/config/config.go#L2594-L2608), require historical and strict UTxO validation, no tip intersection and no Mithril. Publish both controls. Explain exclusions. With no comparable control the gate is unproven.
+Compare against both pinned releases, `cardano-node` and Dingo. Match the profile, validation work, topology policy, index duties, CPU, memory, storage, cache state, link limits and end `(slot, hash)`. Verify final state and work by era. For [Dingo](https://github.com/blinklabs-io/dingo/blob/v0.103.3/internal/config/config.go#L2594-L2608), require historical and strict UTxO validation, no tip intersection and no Mithril. Publish both controls. If either control has no complete run, Marrow cannot pass.
 
 | Workload | Required elapsed time versus the faster control |
 | --- | --- |
 | Vector mainnet peer sync | At most two thirds (1.5× rate). Aim for half (2×). |
-| Each other v1.0 network | No slower |
+| Each other v1.0 network | Faster than both controls. A tie does not pass. |
 
 Alternate run order. Compare medians of repeated clean runs and publish the spread. Check that the peers have spare capacity. Record CPU time, peak memory, bytes written, validation counts, queue stalls and restarts. Report ordinary network sync, outage recovery, local replay and any future snapshot restore separately. None can replace this test.
 
-With `--stop-slower`, each control must first complete a sync, restart and state comparison. A later run can stop if it still advances below the target after the slowest Marrow time so far. On Vector mainnet use 1.5 times that time. Round up to a whole second, with a minimum of 60 seconds. Publish only a lower bound for a stopped run. Do not count it as a restart or a state check. Use these bounds and the completed times to compute a lower bound on each control median. If the final Marrow median does not meet the target against that bound, repeat the comparison without early stops. Never stop Marrow early.
+With `--stop-slower`, each control must first complete a sync, restart and state comparison. A later run can stop if it still advances below the target after the slowest Marrow time so far. On Vector mainnet use 1.5 times that time. Round up to a whole second, with a minimum of 60 seconds. Publish only a lower bound for a stopped run. Do not count it as a restart or a state check. Use these bounds and the completed times to compute a lower bound on each control median. A stopped run took strictly longer than its bound. If the bounds do not prove the required advantage, repeat the comparison without early stops. Never stop Marrow early.
 
 Keep other work off both hosts. Separate cores are not enough, because processes share the cache, the memory bandwidth, the clock speed and the disk. A run does not count if other processes use more than 5% of its CPUs, 5% of all CPUs of either host or 20 MB/s of its disk. Measure it again at the same place in the order, whatever its result was. Publish the void tries.
 

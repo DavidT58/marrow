@@ -42,15 +42,17 @@ fetches the blocks at both ends of each chunk; then SIGINT.
 With --stop-slower, first complete a sync and all recovery checks for each control. On later
 runs, stop a control still making progress below the target after the slowest Marrow ready time
 so far (1.5 times that on Vector mainnet), rounded up to whole seconds, at least 60 s. Use only
-a lower bound for that run. A bound cannot show that a control finished or recovered. The final
-median comparison can still be unproven. Without the option, run every node to completion.
+a lower bound for that run. A bound cannot show that a control finished or recovered. The run took
+longer than its bound, so an equal median can still show that Marrow is faster. The final median
+comparison can also be unproven. Without the option, run every node to completion.
 
 Every node runs in a cgroup of its own (MemoryMax, no swap) on the same physical cores; the
 source and the harness use the others. The cgroup is a user systemd scope or, without a user
 bus, one that the harness makes under its own service: start that system service with
 -p Delegate=yes -p DelegateSubgroup=harness and no MemoryMax at or below --memory. Without
 either, the benchmark refuses to run. --runs orders the nodes in a Williams design. A node
-that exits before the end of its run fails it; nothing restarts it.
+that exits before the end of its run fails it; nothing restarts it. A failed sync still records the
+resources that can be read, as evidence only.
 
 Separate cores do not stop other work on a host from taking cache, memory bandwidth, clock
 speed and disk time. The report counts, for each sync, the CPU time and disk traffic of both
@@ -73,12 +75,13 @@ always runs Praos selection (its Genesis mode stalls with one private peer), sto
 core with APIs off, validateHistorical and strictUtxoValidation on, no tip intersection and
 no Mithril.
 
-The lab gate compares Marrow's median ready time with the faster eligible control: at most
-two thirds on Vector mainnet (aim: half), no slower elsewhere. It is unproven when anything
-is missing. The release gate is never awarded here. --report (default report.json in the
-work folder) is rewritten after every run. Exit status: 0 if each planned run gave a complete
-measurement or a requested time bound, 1 otherwise, 125 if the reference lab failed or no candidate can have
-a memory limit of its own.
+The lab gate asks that Marrow's median ready time is below that of both controls: on Vector
+mainnet at most two thirds of the faster one's (aim: half), elsewhere anything less than it, so a
+tie does not pass. It is unproven when anything is missing. Each control must run: if one has no
+complete run, Marrow cannot pass. The release gate is never awarded here. --report (default
+report.json in the work folder) is rewritten after every run. Exit status: 0 if each planned run
+gave a complete measurement or a requested time bound, 1 otherwise, 125 if the reference lab failed
+or no candidate can have a memory limit of its own.
 """
 
 import argparse
@@ -647,6 +650,21 @@ def stop_and_measure(lab, process, run, before):
     return out
 
 
+def keep_usage(lab, process, run, before, record):
+    """What a failed sync used, as far as it can still be read. The run stays failed, with the
+    error of the sync."""
+    exited = process.child.poll() is not None
+    try:
+        resources = stop_and_measure(lab, process, run, before)
+    except Exception as error:
+        record["resources_error"] = f"{type(error).__name__}: {error}"
+        return
+    if exited:  # its /proc files are gone, so these would read as zero
+        for key in ("rss_peak_bytes", "read_bytes", "written_bytes", "threads", "cpus_allowed"):
+            del resources[key]
+    record["resources"] = resources
+
+
 def run_once(lab, node, sequence, cutoff):
     """One sync from an empty volume. Only a control repeat can stop before recovery."""
     plan = lab.plan
@@ -667,7 +685,11 @@ def run_once(lab, node, sequence, cutoff):
         before = counters(lab)
         process = lab.start(argv, env, run, sequence, "sync")
         processes.append(process)
-        complete = sync(lab, process, run, record, cutoff)
+        try:
+            complete = sync(lab, process, run, record, cutoff)
+        except Exception:
+            keep_usage(lab, process, run, before, record)
+            raise
         record["resources"] = stop_and_measure(lab, process, run, before)
         if not complete:
             if process.child.returncode != -signal.SIGKILL or record["resources"]["oom_kills"]:

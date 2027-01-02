@@ -19,8 +19,8 @@ QUIET = {
     "foreign_disk_mb_s": (20, "{:.1f} MB/s of the candidate's disk"),
     "source_foreign_disk_mb_s": (20, "{:.1f} MB/s of the source's disk"),
 }
-# ROADMAP "Genesis sync": Marrow's median time over the faster eligible control's, at most
-# this; and the aim.
+# ROADMAP "Genesis sync": Marrow is faster than both controls on every network. On these, its
+# median time over the faster control's is also at most this; and the aim.
 THRESHOLDS = {"vector-mainnet": (2 / 3, 0.5)}
 RELEASE_GATE = ("not awarded: this lab runs the source peer on the same host over loopback; "
                 "ROADMAP M6 needs identical, independently hosted peers")
@@ -109,9 +109,15 @@ def summarize(name, runs):
     stopped = [r for r in own if "ready_lower_bound_s" in r]
     if stopped:
         # The median is monotone in each input. Never mix partial CPU, memory or write
-        # counts into the measurements of complete runs.
-        floor = [r["times"]["ready_s"] for r in done] + [r["ready_lower_bound_s"] for r in stopped]
-        out.update(stopped=len(stopped), median_lower_bound_s=statistics.median(floor))
+        # counts into the measurements of complete runs. A stopped run took longer than its
+        # bound, so the bound sorts after an equal full time. Where a bound is a middle value,
+        # the true median is above median_lower_bound_s, not only at it.
+        floor = sorted([(r["times"]["ready_s"], False) for r in done]
+                       + [(r["ready_lower_bound_s"], True) for r in stopped])
+        middle = floor[(len(floor) - 1) // 2:len(floor) // 2 + 1]
+        out.update(stopped=len(stopped),
+                   median_lower_bound_s=statistics.median(time for time, _ in floor),
+                   median_above_bound=any(bound for _, bound in middle))
     for metric, read in METRICS.items():
         if stopped and metric == "ready_s":
             continue
@@ -221,7 +227,7 @@ def lab_gate(report, summary, bounds_ok):
     elif report["state_check"] != "full":
         reasons.append("the UTxO set was not compared (--state light)")
 
-    controls = {}
+    controls, broken = {}, []
     for control in CONTROLS:
         if control not in names:
             reasons.append(f"control {control} was not run")
@@ -229,11 +235,13 @@ def lab_gate(report, summary, bounds_ok):
         why = shortfalls(control, runs)
         controls[control] = {"eligible": not why, "reasons": why}
         if "stopped" in summary[control]:
-            controls[control].update(stopped=summary[control]["stopped"],
-                                     median_lower_bound_s=summary[control]["median_lower_bound_s"])
-        # A control that never worked here is excluded; one that worked partly must be whole.
-        if why and any(measured(run) for run in runs if run["node"] == control):
-            reasons.append(f"control {control} is incomplete: {'; '.join(why)}")
+            controls[control].update({key: summary[control][key] for key in
+                                      ("stopped", "median_lower_bound_s", "median_above_bound")})
+        if why:
+            # A partly measured control spoils the whole comparison. With no measurement of one
+            # control, Marrow can still fail against the other, but never pass.
+            worked = any(measured(run) for run in runs if run["node"] == control)
+            (reasons if worked else broken).append(f"control {control} is incomplete: {'; '.join(why)}")
     eligible = [control for control, entry in controls.items() if entry["eligible"]]
 
     def floor(name):
@@ -261,13 +269,23 @@ def lab_gate(report, summary, bounds_ok):
             verdict, reasons = "fail", own
         elif own:
             reasons = own
-        elif ratio <= most:
-            verdict = "pass"
-        elif bounded:
+        elif ratio > most and bounded:
             reasons.append("the lower time bound does not prove the required ratio; repeat without --stop-slower")
-        else:
-            verdict = "fail"
-            reasons = [f"ratio {ratio:.3f} is above {most:.3f}"]
+        elif ratio > most:
+            verdict, reasons = "fail", [f"ratio {ratio:.3f} is above {most:.3f}"]
+        # A ratio of 1 leaves Marrow level with a control, which is not faster. It is faster
+        # when that control's median is above its bound.
+        elif level := [name for name in eligible if floor(name) <= summary["marrow"]["ready_s"]["median"]
+                       and not summary[name].get("median_above_bound")]:
+            if exact := [name for name in level if "stopped" not in summary[name]]:
+                verdict, reasons = "fail", [f"marrow is not faster than {' and '.join(exact)}: "
+                                            "the median ready time is the same"]
+            else:
+                reasons = [f"the lower time bound does not prove that marrow is faster than "
+                           f"{' and '.join(level)}; repeat without --stop-slower"]
+        elif not broken:
+            verdict = "pass"
+    reasons += broken
     return {"verdict": verdict, "reasons": reasons, "control": None if bounded else best,
             "controls": controls, "ratio": None if bounded else ratio,
             "ratio_upper_bound": ratio if bounded else None, "threshold": most, "aim": aim}
@@ -322,8 +340,8 @@ def render(report):
     for name, entry in report["summary"].items():
         tip_s = entry.get("tip_s", {}).get("median")
         cpu_s = entry.get("cpu_s", {}).get("median")
-        ready = (f">= {entry['median_lower_bound_s']}" if "stopped" in entry
-                 else seconds(entry.get("ready_s")))
+        ready = (f"{'>' if entry['median_above_bound'] else '>='} {entry['median_lower_bound_s']}"
+                 if "stopped" in entry else seconds(entry.get("ready_s")))
         lines.append(
             f"{name:<13} {entry['ok']:>5}/{entry['runs']:<3} "
             f"{ready:>27} "
@@ -342,13 +360,14 @@ def render(report):
         lines.append(f"void: {run['node']} {timing(run)}, measured again: "
                      f"{'; '.join(run['void'])}")
     for control, entry in gate["controls"].items():
-        why = "eligible" if entry["eligible"] else "excluded: " + "; ".join(entry["reasons"])
+        why = "eligible" if entry["eligible"] else "not eligible: " + "; ".join(entry["reasons"])
         lines.append(f"control {control}: {why}")
     ratio = "" if gate["ratio"] is None else f", marrow/{gate['control']} {gate['ratio']:.3f}"
     if gate["ratio_upper_bound"] is not None:
         ratio = f", marrow/faster control <= {gate['ratio_upper_bound']}"
     aim = "" if gate["aim"] is None else f", aim {gate['aim']:.3f}"
-    lines.append(f"lab gate (ratio <= {gate['threshold']:.3f}{aim}): {gate['verdict']}{ratio}")
+    relation = "<" if gate["threshold"] == 1 else "<="
+    lines.append(f"lab gate (ratio {relation} {gate['threshold']:.3f}{aim}): {gate['verdict']}{ratio}")
     lines += [f"  - {reason}" for reason in gate["reasons"]]
     lines.append(f"release gate: {report['release_gate']}")
     lines.append(f"complete: {'yes' if report['complete'] else 'NO'}")

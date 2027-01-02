@@ -450,7 +450,6 @@ def check_gate(findings, document):
         findings.failures += reasons
     elif gate["verdict"] == "unproven":
         findings.missing += reasons
-    # "controls" explains an exclusion (ROADMAP "Genesis sync").
     return {key: gate[key] for key in ("verdict", "control", "controls", "ratio", "ratio_upper_bound", "threshold")}
 
 

@@ -399,11 +399,11 @@ class Eligibility(unittest.TestCase):
         self.assertEqual(row["different"], ["chain dep state"])
         self.assertCountEqual(row["unavailable"], ["era history", "genesis config"])
 
-    def bound(self, run):
-        run.update(ok=False, ready_lower_bound_s=450, times={"n2c_s": 1}, checks={},
-                   progress=[[449, 320, 50], [450.1, 330, 51]], longest_stall_s=3,
+    def bound(self, run, cutoff=450):
+        run.update(ok=False, ready_lower_bound_s=cutoff, times={"n2c_s": 1}, checks={},
+                   progress=[[cutoff - 1, 320, 50], [cutoff + 0.1, 330, 51]], longest_stall_s=3,
                    stop={"status": -9})
-        run["resources"].update(window_s=450.2)
+        run["resources"].update(window_s=cutoff + 0.2)
 
     def test_control_bounds_do_not_claim_a_restart_or_an_exact_ratio(self):
         doc = self.reports["vector-mainnet"]
@@ -433,6 +433,34 @@ class Eligibility(unittest.TestCase):
         for index in (4, 6):
             doc["runs"][index]["times"].update(query_s=310, ready_s=310)
         self.assert_verdict(self.judge(), "sync vector-mainnet", "unproven", "lower time bound")
+
+    def test_marrow_must_finish_ahead_of_both_controls(self):
+        for control in report.CONTROLS:
+            with self.subTest(never_finished=control):
+                self.fresh()
+                doc = self.reports["vector-mainnet"]
+                doc["limits"].update(stop_slower=True, timeout_s=900, stall_s=30)
+                for run in doc["runs"]:
+                    if run["node"] == control:
+                        run.update(ok=False, failure="stalled", times={}, checks={}, resources={})
+                    elif run["round"] and run["node"] != "marrow":
+                        self.bound(run)
+                self.assert_verdict(self.judge(), "sync vector-mainnet", "unproven",
+                                    f"control {control} is incomplete")
+        self.fresh()
+        for run in self.reports["prime-testnet"]["runs"]:
+            if run["node"] == "marrow":
+                run["times"].update(tip_s=599.0, fetch_s=600.0, query_s=600.0, ready_s=600.0)
+        self.assert_verdict(self.judge(), "sync prime-testnet", "fail", "not faster than dingo")
+        # Dingo takes longer than its bound at Marrow's own time, so Marrow is still faster.
+        self.fresh()
+        doc = self.reports["prime-testnet"]
+        doc["limits"].update(stop_slower=True, timeout_s=900, stall_s=30)
+        for run in doc["runs"]:
+            if run["round"] and run["node"] == "dingo":
+                self.bound(run, 300)
+        result = self.judge()["checks"]["sync prime-testnet"]
+        self.assertEqual((result["verdict"], result["lab_gate"]["ratio_upper_bound"]), ("pass", 1.0), result)
 
     def test_a_stop_cannot_hide_a_failure_or_replace_a_full_comparison(self):
         for case, index, change, reason in (

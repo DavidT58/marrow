@@ -23,6 +23,15 @@ def run(node, ready, ok=True):
                           "source_foreign_disk_mb_s": 0.1}}
 
 
+def stopped(node, cutoff):
+    """A control run that the harness stopped just after `cutoff` seconds."""
+    value = run(node, cutoff)
+    value["resources"].update(window_s=cutoff + 0.2, oom_kills=0)
+    return {**value, "ok": False, "ready_lower_bound_s": cutoff, "checks": {}, "times": {"n2c_s": 1},
+            "progress": [[cutoff - 1, 1, 1], [cutoff + 0.1, 2, 2]], "longest_stall_s": 1,
+            "stop": {"status": -9}}
+
+
 def document(seconds, network="vector-mainnet", rounds=3, names=NODES):
     order = report.orders(list(names), rounds)
     return {"network": network, "order": order, "state_check": "full", "tracing": "quiet",
@@ -82,17 +91,72 @@ class Gate(unittest.TestCase):
         value["runs"][index] = run("marrow", 0, ok=False)
         self.assertEqual(gate(value)["verdict"], "fail")
 
-    def test_missing_control_is_unproven_and_a_broken_one_is_excluded(self):
-        names = ("cardano-node", "marrow")
-        self.assertEqual(gate(document(self.seconds, names=names, rounds=4))["verdict"],
-                         "unproven")
-        value = document(self.seconds)
-        value["runs"] = [run("dingo", 0, ok=False) if r["node"] == "dingo" else r
-                         for r in value["runs"]]
-        verdict = gate(value)
-        self.assertEqual((verdict["control"], verdict["controls"]["dingo"]["eligible"]),
-                         ("cardano-node", False))
-        self.assertEqual(verdict["verdict"], "pass")
+    def test_a_control_that_is_missing_or_never_finished_is_not_a_win(self):
+        for control in report.CONTROLS:
+            others = tuple(node for node in NODES if node != control)
+            absent = document(self.seconds, names=others, rounds=4)
+            broken = document(self.seconds)
+            broken["runs"] = [run(control, 0, ok=False) if r["node"] == control else r
+                              for r in broken["runs"]]
+            for value, reason in ((absent, "was not run"), (broken, "is incomplete")):
+                with self.subTest(control=control, reason=reason):
+                    verdict = gate(value)
+                    self.assertEqual(verdict["verdict"], "unproven")
+                    self.assertIn(f"control {control} {reason}", "\n".join(verdict["reasons"]))
+
+    def test_marrow_can_still_fail_against_the_one_control_that_works(self):
+        for marrow in (run("marrow", 1200.0), run("marrow", 0, ok=False)):
+            value = document(self.seconds)  # cardano-node takes 900 s, Dingo never finishes
+            value["runs"] = [run("dingo", 0, ok=False) if r["node"] == "dingo" else
+                             marrow if r["node"] == "marrow" else r for r in value["runs"]]
+            self.assertEqual(gate(value)["verdict"], "fail", marrow)
+
+    def test_a_tie_with_either_control_is_not_faster(self):
+        for control in report.CONTROLS:
+            seconds = {"cardano-node": 900.0, "dingo": 900.0, "marrow": 600.0, control: 600.0}
+            with self.subTest(control=control):
+                verdict = gate(document(seconds, "vector-testnet"))
+                self.assertEqual(verdict["verdict"], "fail")
+                self.assertIn(f"not faster than {control}", "\n".join(verdict["reasons"]))
+                seconds["marrow"] = 599.999
+                self.assertEqual(gate(document(seconds, "vector-testnet"))["verdict"], "pass")
+        # Exactly 1.5 times as fast meets the Vector mainnet target.
+        self.assertEqual(gate(document({**self.seconds, "marrow": 400.0}))["verdict"], "pass")
+        self.assertEqual(gate(document({**self.seconds, "marrow": 400.001}))["verdict"], "fail")
+
+    def early_stops(self, dingo):
+        """The gate on Prime testnet where Marrow needs 300 s, cardano-node 900 s and the runs
+        of Dingo end as `dingo`, in turn: a time, or None for a stop at 300 s."""
+        value = document({"cardano-node": 900.0, "dingo": 600.0, "marrow": 300.0}, "prime-testnet")
+        value["source"]["tip"].update(slot=100, block=100)
+        value["limits"].update(stop_slower=True, timeout_s=900, stall_s=30)
+        turns = iter(dingo)
+        for index, row in enumerate(value["runs"]):
+            if row["node"] == "dingo":
+                seconds = next(turns)
+                value["runs"][index] = stopped("dingo", 300) if seconds is None else run("dingo", seconds)
+        return gate(value)
+
+    def test_a_bound_above_marrow_shows_a_faster_marrow(self):
+        # Two of the three Dingo runs took longer than Marrow, so its median did too.
+        verdict = self.early_stops([600.0, None, None])
+        self.assertEqual((verdict["verdict"], verdict["ratio_upper_bound"]), ("pass", 1.0),
+                         verdict["reasons"])
+        # The median may be the full run that only equals Marrow.
+        verdict = self.early_stops([300.0, 200.0, None])
+        self.assertEqual(verdict["verdict"], "unproven")
+        self.assertIn("does not prove that marrow is faster than dingo", verdict["reasons"][0])
+
+    def test_a_median_is_above_its_bound_only_if_a_stopped_run_can_be_the_middle(self):
+        for full, bounds, above in (([600], [300, 300], True),
+                                    ([200, 300], [300], False),  # the stopped run may be slowest
+                                    ([200, 300], [300, 300], True),  # one of two middle runs
+                                    ([200, 300, 300], [300], False)):
+            with self.subTest(full=full, bounds=bounds):
+                runs = [run("dingo", t) for t in full] + [stopped("dingo", t) for t in bounds]
+                entry = report.summarize("dingo", runs)
+                self.assertEqual((entry["median_lower_bound_s"], entry["median_above_bound"]),
+                                 (300, above))
 
     def test_source_cores_on_another_machine_require_a_real_session(self):
         value = document(self.seconds)

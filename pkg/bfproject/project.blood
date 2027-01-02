@@ -64,8 +64,10 @@ pub fn read(raw: [u8], epoch_slots: u64) -> Source from { raw }
 }
 
 /// Stage the records of the next block and return the effects in transaction order.
-/// Its inputs must be in `history` or in `batch`. Discard the batch on failure.
-pub fn project(history: store.Store, source: Source, height: u64, time: eras.Timeline, mut batch: bfrows.Batch)
+/// With a Shelley or later journal, use its spent bytes now and call [[Spends.check]]
+/// before committing the batch. Without it, look up each input in the history now.
+pub fn project(history: store.Store, source: Source, height: u64, time: eras.Timeline, mut batch: bfrows.Batch,
+    journal: [utxo.Undo] = [])
     -> bfrows.Block needs { store.Native, headers.Native } fails { apitypes.Error } {
     let info = source.info
     let header = info.header
@@ -78,7 +80,11 @@ pub fn project(history: store.Store, source: Source, height: u64, time: eras.Tim
         kind: header.kind, pool: source.pool, effects: Vec.with_capacity(source.txs.len()),
     }
     if header.kind == blocks.BYRON_MAIN { byron(history, source.raw, mut block, mut batch)? }
-    for item in source.txs { effects(history, item, mut block, mut batch)? }
+    if !journal.is_empty() && journal.len() != source.txs.len() { fail internal("wrong transaction journal length") }
+    for i in 0..source.txs.len() {
+        let spent: Option<[utxo.Entry]> = if journal.is_empty() { .None } else { .Some(journal[i].spent.view_of()) }
+        effects(history, source.txs[i], mut block, mut batch, spent)?
+    }
 
     let position = bfrows.number(height)
     // A boundary block has the slot of the first block of its epoch and the number of the block
@@ -103,11 +109,12 @@ priv fn byron(history: store.Store, raw: [u8], mut block: bfrows.Block, mut batc
             let output = tx.outputs[index]
             created.push(bootstrap(tx.id, index, output.address.view_of(), output.lovelace))
         }
-        settle(history, mut block, mut batch, tx.id, true, tx.inputs.view_of(), move created)?
+        settle(history, mut block, mut batch, tx.id, true, tx.inputs.view_of(), move created, .None)?
     }
 }
 
-priv fn effects(history: store.Store, item: bfrows.Decoded, mut block: bfrows.Block, mut batch: bfrows.Batch)
+priv fn effects(history: store.Store, item: bfrows.Decoded, mut block: bfrows.Block, mut batch: bfrows.Batch,
+    spent: Option<[utxo.Entry]>)
     needs { store.Native, headers.Native } fails { apitypes.Error } {
     let tx = item.tx
     let body = item.body
@@ -123,7 +130,7 @@ priv fn effects(history: store.Store, item: bfrows.Decoded, mut block: bfrows.Bl
         created.push(produced(id, body.outputs.len(), block.kind, span.of(tx.body)))
     }
     let consumed = if tx.phase2_valid { body.inputs.view_of() } else { body.collateral.view_of() }
-    settle(history, mut block, mut batch, id, tx.phase2_valid, consumed, move created)?
+    settle(history, mut block, mut batch, id, tx.phase2_valid, consumed, move created, spent)?
 }
 
 /// The issuer key and the two commitments to the body of a Shelley-based header. Shelley to
@@ -166,17 +173,58 @@ priv fn retire(history: store.Store, forks: [utxo.Undo], height: u64, mut batch:
 // record, so that the transaction that spent it can show it.
 priv fn settle(
     history: store.Store, mut block: bfrows.Block, mut batch: bfrows.Batch, id: [u8; 32], valid: bool,
-    consumed: [transaction.Input], move created: Vec<bfrows.Coin>,
+    consumed: [transaction.Input], move created: Vec<bfrows.Coin>, journal: Option<[utxo.Entry]>,
 ) needs { store.Native } fails { apitypes.Error } {
     let spent = Vec.with_capacity<bfrows.Coin>(consumed.len())
-    for input in consumed {
-        let coin = held(history, batch, input)?
+    if journal is .Some(entries) && entries.len() != consumed.len() { fail internal("wrong spent input count") }
+    for i in 0..consumed.len() {
+        let input = consumed[i]
+        let coin = if journal is .Some(entries) {
+            // Utxo.replace records the inputs in body order, collateral instead
+            // of the ordinary inputs if validation of a script failed.
+            if entries[i].input != input { fail internal("wrong spent input in the journal") }
+            produced(input.id, input.index.to_u64(), entries[i].cell.kind, entries[i].cell.bytes())
+        } else { held(history, batch, input)? }
         batch.put(bfrows.key(bfrows.SPENT, bfrows.outref(coin.id, coin.index).view_of()), id.to_vec())
         spent.push(move coin)
     }
     for coin in created { put_output(mut batch, coin) }
     batch.put(bfrows.key(bfrows.TX, id), bfrows.location(block.height, block.effects.len(), 0))
     block.effects.push(bfrows.Effect { id, valid, spent, created })
+}
+
+/// Checks the journal against the parent history and outputs of this block.
+/// A cold lookup here must not hold the live ledger on the preceding block.
+pub struct Spends {
+    priv tx: u64 = 0
+    priv input: u64 = 0
+}
+
+pub fn Spends.new() -> Spends { Spends {} }
+
+pub fn Spends.check(mut s: Spends, history: store.Store, batch: bfrows.Batch, block: bfrows.Block, limit: u64)
+    -> bool needs { store.Native } fails { apitypes.Error } {
+    if block.kind < blocks.SHELLEY { return true }
+    let left = limit
+    while s.tx < block.effects.len() {
+        let spent = block.effects[s.tx].spent
+        while s.input < spent.len() {
+            if left == 0 { return false }
+            let coin = spent[s.input]
+            let reference = bfrows.outref(coin.id, coin.index)
+            let .Some(data) = batch.get(history, bfrows.key(bfrows.OUTPUT, reference.view_of()).view_of())? else {
+                fail internal("output ${std.enc.hex_32(coin.id)}#${coin.index} is not in the history")
+            }
+            if data.len() < 2 || data[0] != coin.kind || !std.bytes.eq(data.view_of()[1..], coin.raw.view_of()) {
+                fail internal("spent output differs from the ledger journal")
+            }
+            s.input += 1
+            left -= 1
+        }
+        s.tx += 1
+        s.input = 0
+    }
+    true
 }
 
 // An output that the history holds, from the blocks before or from this one.

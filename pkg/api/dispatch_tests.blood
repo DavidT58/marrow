@@ -1,5 +1,31 @@
 namespace api
 
+// The blocks of the Prime mainnet chain fixture.
+priv fn chain_blocks() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, cbor.Error } {
+    let chain = std.sys.Fs.read("fixtures/chainanswers/prime-mainnet.blocks")?
+    let d = cbor.Decoder.standard(chain)?
+    let blocks: Vec<Vec<u8>> = []
+    while d.at() < chain.len() {
+        let at = d.at()
+        d.skip(chain)?
+        blocks.push(chain[at..d.at()].to_vec())
+    }
+    blocks
+}
+
+// A Blockfrost POST of a transaction.
+priv fn post(move target: str, move body: Vec<u8>) -> Payload fails { apitypes.Error } {
+    let request = apitypes.Request {
+        id: 1, endpoint: .Blockfrost, method: "POST", target, content_type: "application/cbor", body,
+    }
+    let route = bfroute.parse(request)?
+    .Rest { request, route }
+}
+
+priv fn finished(mut pending: apitx.Pending) -> apitypes.Reply needs { plutus.Native } fails { apitypes.Error } {
+    loop { if pending.reply()? is .Some(reply) { return reply } }
+}
+
 // A submission moves the live ledger, from which the history index builds the rows of a new block.
 test "a submission waits while the history index has yet to take the newest block" {
     provide { std.sys.Host, store.Native, store.Ranges, headers.Native, plutus.Native, std.tasks.PoolTasks } {
@@ -9,14 +35,7 @@ test "a submission waits while the history index has yet to take the newest bloc
         let launch = genesis.load(manifest, "$cache/profiles/$name/configuration.yaml", .Some(name.clone()))?
         let profile = manifest.profiles[launch.profile].clone()
         let p = launch.parameters
-        let chain = std.sys.Fs.read("fixtures/chainanswers/prime-mainnet.blocks")?
-        let d = cbor.Decoder.standard(chain)?
-        let blocks: Vec<Vec<u8>> = []
-        while d.at() < chain.len() {
-            let at = d.at()
-            d.skip(chain)?
-            blocks.push(chain[at..d.at()].to_vec())
-        }
+        let blocks = chain_blocks()?
         let dir = std.test.TempDir.with_prefix("api-submission")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("db")?
@@ -62,5 +81,110 @@ test "a submission waits while the history index has yet to take the newest bloc
             profile, false)
         assert outcome is .Some(.Wait { reason: .Ledger })
         assert !state.has_pending()
+    }
+}
+
+test "a submission and an evaluation answer while blocks wait for their commit" {
+    provide { std.sys.Host, store.Native, store.Ranges, headers.Native, plutus.Native, std.tasks.PoolTasks } {
+        let name = "prime-testnet"
+        let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+        let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+        let launch = genesis.load(manifest, "$cache/profiles/$name/configuration.yaml", .Some(name.clone()))?
+        let profile = manifest.profiles[launch.profile].clone()
+        let p = launch.parameters
+        let dir = std.test.TempDir.with_prefix("api-offered")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        let identity = store.Identity { network: name, magic: p.network_magic, genesis: [p.hashes.byron], rollback_window: p.security_param }
+        let db = store.open(path, identity, true)?
+        defer db.close()
+        let seed: [u8; 16] = [1; 16]
+        let state = ledger.start(launch, profile, seed)?
+        let history = chainstore.Recovery.new(state, p.security_param)?.finish(db, state, { _ => true })?
+        // Two blocks that the store shows and has not written: one with its worker, one behind it.
+        // The ledger stays at the origin: neither request reads them.
+        db.commit_in_background()?
+        for n in 1..=2u64 {
+            let tip = db.tip()
+            let parent: [u8; 32] = if tip.point is .At { hash, .. } { hash } else { [0; 32] }
+            let block = store.Block { slot: n, number: n, hash: [n.to_u8(); 32], parent, bytes: [0x80], writes: [] }
+            let _ = db.commit_soon(tip.point, tip.point, [block])?
+        }
+        let pool = mempool.Pool.new(mempool.Base.from_tip(state.point().point), admit.capacity(state, .Blocks(.None)), seed)
+        // A payment from the genesis, then its evaluation: the payment spends its input by then.
+        let raw = std.sys.Fs.read("fixtures/admission/prime-testnet-584847.cbor")?
+        let submit = post("/api/v0/tx/submit", raw.clone())?
+        // The evaluation route takes base16 or base64 text.
+        let hex: str = std.enc.hex_str(raw.view_of())
+        let digits: [u8] = hex
+        let evaluate = post("/api/v0/utils/txs/evaluate", digits.to_vec())?
+        let first = post("/api/v0/tx/submit", move raw)?
+        let time = ledger.history(p)?
+        let bf = apibf.open(false, path, identity, launch, "test", bfgov.Documents.new())?
+        let s = Server {
+            io: .None, bf, network: .None, views: ogview.Sessions.new(), readers: Readers.new(), started: 0, seed,
+        }
+        defer s.close(mut db, mut pool)
+        assert s.clients.enqueue(1, false, Job { cost: 1, payload: move first })
+        let now = Now { mono_ms: 0, unix_ms: 0, start_ms: 0 }
+        // No `?` after the server took the index: a failure is an assertion.
+        let submitted: Option<Outcome> = try execute(mut s, 0, TX, submit, now, mut db, history, mut state, time,
+            mut pool, .Node10_1, launch, profile, false)
+        let .Some(.Reply { reply }) = move submitted else { assert false; return }
+        assert reply.status == 200 && pool.len() == 1
+        let evaluated: Option<Outcome> = try execute(mut s, 0, TX, evaluate, now, mut db, history, mut state, time,
+            mut pool, .Node10_1, launch, profile, false)
+        let .Some(.Evaluating { pending }) = move evaluated else { assert false; return }
+        let waiting = pending
+        let answer: Option<apitypes.Reply> = try finished(mut waiting)
+        assert answer is .Some(found) && found.body.contains("\"EvaluationResult\":{}")
+        assert db.height() == 2 && db.durable_height() == 0
+    }
+}
+
+test "a submission waits while the records of an offered block are built from the ledger" {
+    provide { std.sys.Host, store.Native, store.Ranges, headers.Native, plutus.Native, std.tasks.PoolTasks } {
+        let name = "prime-mainnet"
+        let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+        let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+        let launch = genesis.load(manifest, "$cache/profiles/$name/configuration.yaml", .Some(name.clone()))?
+        let profile = manifest.profiles[launch.profile].clone()
+        let p = launch.parameters
+        let blocks = chain_blocks()?
+        let dir = std.test.TempDir.with_prefix("api-rows")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        let identity = store.Identity { network: name, magic: p.network_magic, genesis: [p.hashes.byron], rollback_window: p.security_param }
+        let db = store.open(path, identity, true)?
+        defer db.close()
+        let seed: [u8; 16] = [1; 16]
+        let state = ledger.start(launch, profile, seed)?
+        let history = chainstore.Recovery.new(state, p.security_param)?.finish(db, state, { _ => true })?
+        assert history.adopt(mut db, mut state, db.tip(), .Origin, blocks.view_of()[..111])? is .Adopted { .. }
+        // The first Shelley block opens an epoch: in the background its records follow it.
+        db.commit_in_background()?
+        let tip = db.tip()
+        assert history.adopt(mut db, mut state, tip, tip.point, blocks.view_of()[111..112])? is .Adopted { applied: 1, .. }
+        assert history.builds_rows()
+        let pool = mempool.Pool.new(mempool.Base.from_tip(state.point().point), admit.capacity(state, .Blocks(.None)), seed)
+        let submit = post("/api/v0/tx/submit", [0x00])?
+        let first = post("/api/v0/tx/submit", [0x00])?
+        let time = ledger.history(p)?
+        let bf = apibf.open(false, path, identity, launch, "test", bfgov.Documents.new())?
+        let s = Server {
+            io: .None, bf, network: .None, views: ogview.Sessions.new(), readers: Readers.new(), started: 0, seed,
+        }
+        defer s.close(mut db, mut pool)
+        assert s.clients.enqueue(1, false, Job { cost: 1, payload: move first })
+        let now = Now { mono_ms: 0, unix_ms: 0, start_ms: 0 }
+        let held: Option<Outcome> = try execute(mut s, 0, TX, submit, now, mut db, history, mut state, time, mut pool,
+            .Node10_1, launch, profile, false)
+        assert held is .Some(.Wait { reason: .Ledger }) && !state.has_pending()
+        let built: Option<()> = try history.finish_rows(mut db, state)
+        assert built is .Some(())
+        // The records are built: the request is judged, whether or not the block is on disk.
+        let judged: Option<Outcome> = try execute(mut s, 0, TX, submit, now, mut db, history, mut state, time, mut pool,
+            .Node10_1, launch, profile, false)
+        assert judged is .Some(.Reply { .. })
     }
 }

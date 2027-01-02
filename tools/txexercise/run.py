@@ -837,10 +837,21 @@ class Exercise(cluster.Cluster):
             # Hold both requests until the two peers are ready, early in a one-second slot.
             # This consumes part of the same 150 s allowance, not an extra timeout.
             deadline = time.monotonic() + 150
+            # Local close alone does not tell us when the remote mux saw
+            # EOF. Keep both pools full until the servers close their ends.
+            closed = {}
+            for name, session in gone.items():
+                try:
+                    closed[name] = session.disconnect_pending(10)
+                except TimeoutError as exc:
+                    raise cluster.Failure(f"{name}: pending submission stayed open after EOF") from exc
+                finally:
+                    session.close()
+            disconnected_at = self.since_start()
             pulls = [self.taps[f"relay>{p}"] for p in self.producers]
             self.until("both producers request ids before release",
                        lambda: time.time() % 1 < 0.2 and all(link.waiting() for link in pulls),
-                       150)
+                       deadline - time.monotonic())
             poll()
             waiting = sorted(f"{name} {which}" for name in sessions for which in ("large", "small")
                              if (name, which) not in answers)
@@ -849,9 +860,6 @@ class Exercise(cluster.Cluster):
             asked = {p: self.taps[f"relay>{p}"].first_request() for p in self.producers}
             quiet = not self.announced()
             checked_at = self.since_start()
-            left_waiting = all(session.answer(0) is None for session in gone.values())
-            for session in gone.values():
-                session.close()
             for link in pulls:
                 link.release()
             try:
@@ -915,8 +923,9 @@ class Exercise(cluster.Cluster):
         self.check(
             "M5.20 a submission whose client disconnects while the pool is full leaves no "
             "transaction behind, as on the stock node",
-            left_waiting and not any(found.values()) and leaving.id not in self.positions(),
-            was_waiting=left_waiting, in_pool_later=found,
+            all(closed.values()) and not any(found.values()) and leaving.id not in self.positions(),
+            was_waiting=all(closed.values()), closed_without_reply=closed,
+            disconnected_at_s=disconnected_at, in_pool_later=found,
             in_a_block=leaving.id in self.positions())
 
     def inclusion(self):

@@ -128,6 +128,16 @@ class Sessions(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.path = Path(folder.name) / "node.socket"
 
+    def test_a_pending_client_distinguishes_server_close_from_a_late_reply(self):
+        for part in (b"", b"\x81", b"\x81\x01"):
+            with self.subTest(reply=part), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "node.socket"
+                node = fake_node(path, [[segment(SERVER | 6, part)] if part else []])
+                with wire.Submission(path, 42) as session:
+                    session.submit(b"\x80")
+                    self.assertEqual(session.disconnect_pending(5), not part)
+                node.join(5)
+
     def test_reads_a_snapshot_whose_transaction_spans_segments(self):
         tx = bytes([0x84]) + bytes(40)  # only the framing matters here
         message = b"\x82\x06" + wire.tx_item(wire.CONWAY, tx)

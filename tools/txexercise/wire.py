@@ -97,6 +97,13 @@ class Submission(Session):
         """MsgSubmitTx; the node answers once it judged and, if valid, took the transaction."""
         self.send(SUBMISSION, b"\x82\x00" + tx_item(self.era, tx))
 
+    def disconnect_pending(self, timeout):
+        """End the request stream and wait for the node to close its end.
+        An answer, even a partial one, is not a cancelled submission."""
+        self.sock.shutdown(socket.SHUT_WR)
+        self.sock.settimeout(timeout)
+        return not self.raw and not self.streams.get(SUBMISSION) and not self.sock.recv(1)
+
     def answer(self, timeout):
         """None, or (True, b"") for MsgAcceptTx, or (False, reason bytes) for MsgRejectTx."""
         message = self.message(SUBMISSION, timeout)

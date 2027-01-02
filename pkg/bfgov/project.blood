@@ -15,11 +15,15 @@ priv struct Place {
 
 /// The rows of one block that [[project]] did not add yet.
 pub struct Projection {
-    // Whether the block keeps pools, from Shelley, and vote delegations, from Conway.
-    priv shelley: bool = false
+    // A boundary gives all pools. Other blocks give just the changed ones.
+    priv collect_pools: bool = false
+    priv pools: Vec<[u8; 28]> = []
     priv conway: bool = false
-    priv pools_marked: bool = false
     priv height: u64 = 0
+    priv epoch: u64 = 0
+    priv decisions: Vec<(governance.ActionId, Decision)> = []
+    priv decided: u64 = 0
+    priv dissolve: bool = false
     // Where a delegation that no certificate of the block made goes.
     priv tx: u64 = 0
     // The accounts that a certificate or a DRep change delegated, besides those whose account the
@@ -47,19 +51,25 @@ pub fn project(
     if block.kind < blocks.SHELLEY { return Projection {} }
     // `/pools/{pool_id}/votes` is 404 for a pool that never registered. The genesis registers its
     // pools without a certificate, so the boundaries list them all again.
+    let rows = Projection { height: block.height, epoch: block.epoch, tx: block.effects.len() }
     if block.height == 1 || change.epoch_changed() {
-        for id in state.stake.pool_ids() { mark_pool(history, id, mut batch)? }
+        rows.pools = state.stake.pool_ids()
+    } else {
+        rows.collect_pools = true
     }
-    let rows = Projection { shelley: true, height: block.height, tx: block.effects.len() }
     if block.kind < blocks.CONWAY { return rows }
     rows.conway = true
     let first = change.first_conway()
     record_transactions(history, block, txs, mut batch)?
-    record_actions(history, block, state, change, mut batch)?
+    rows.record_actions(history, state, change, mut batch)?
     rows.extra = redelegated(change)
     if first { rows.genesis = .Some(Genesis.new(state)) }
     if first || change.committee_changed() {
-        record_committee(history, state.gov.committee(), state.gov.roots().committee, mut batch)?
+        if state.gov.committee() is .Some(committee) {
+            seat(committee, state.gov.roots().committee, mut batch)
+        } else {
+            rows.dissolve = true
+        }
     }
     if first || change.epoch_changed() {
         if state.gov.pulsed() is .Some(pulsed) { record_stake(block.epoch, pulsed.electorate.dreps.view_of(), mut batch) }
@@ -73,14 +83,13 @@ pub fn project(
 /// `accounts` are all the accounts that the block changed, in order and without repeats, and `pools`
 /// the pools. True once no row needs the ledger.
 pub fn Projection.read(
-    mut p: Projection, history: store.Store, state: ledger.State, accounts: [address.Credential], pools: [[u8; 28]],
-    mut batch: bfrows.Batch, limit: u64,
-) -> bool needs { store.Native } fails { apitypes.Error } {
-    if p.shelley && !p.pools_marked {
+    mut p: Projection, state: ledger.State, accounts: [address.Credential], pools: [[u8; 28]], limit: u64,
+) -> bool {
+    if p.collect_pools {
         for id in pools {
-            if state.stake.pool(id).is_some() { mark_pool(history, id, mut batch)? }
+            if state.stake.pool(id).is_some() { p.pools.push(id) }
         }
-        p.pools_marked = true
+        p.collect_pools = false
     }
     if !p.conway { return true }
     for _ in 0..limit {
@@ -135,6 +144,22 @@ pub fn Projection.read(
 /// once all are added. Call it after [[Projection.read]] returned true.
 pub fn Projection.settle(mut p: Projection, history: store.Store, mut batch: bfrows.Batch, limit: u64) -> bool
     needs { store.Native } fails { apitypes.Error } {
+    if p.dissolve {
+        dissolve(history, mut batch)?
+        p.dissolve = false
+    }
+    let until = std.num.min(p.decisions.len(), p.decided.saturating_add(limit))
+    while p.decided < until {
+        let (id, decision) = p.decisions[p.decided]
+        decide(history, p.epoch, id, decision, mut batch)?
+        p.decided += 1
+    }
+    if p.decided < p.decisions.len() { return false }
+    for _ in 0..std.num.min(limit, p.pools.len()) {
+        let .Some(id) = p.pools.try_pop() else { break }
+        mark_pool(history, id, mut batch)?
+    }
+    if !p.pools.is_empty() { return false }
     let end = std.num.min(p.accounts.len(), p.next.saturating_add(limit))
     while p.next < end {
         let i = p.next
@@ -335,25 +360,28 @@ priv fn record_vote(history: store.Store, epoch: u64, at: bfrows.Location, vote:
 
 // --- the ledger after the block ------------------------------------------------------------
 
-priv fn record_actions(
-    history: store.Store, block: bfrows.Block, state: ledger.State, change: ledger.Change,
-    mut batch: bfrows.Batch,
+// Keep the ledger decisions in order, not the proposal bodies or the
+// entire electorate. Only the history worker needs the parent proposals.
+@derive(Copy)
+priv enum Decision { Close { root: bool }, Ratified, Expired }
+
+priv fn Projection.record_actions(
+    mut p: Projection, history: store.Store, state: ledger.State, change: ledger.Change, mut batch: bfrows.Batch,
 ) needs { store.Native } fails { apitypes.Error } {
     // The ledger fixes the expiry of a new proposal.
     for id in change.proposed_actions() {
         let .Some(pending) = state.gov.proposal(id) else { fail internal("a new proposal is not pending") }
         set_expiration(history, id, pending.expires_after, mut batch)?
     }
-    // Only an epoch boundary removes proposals; the others that the block touched stay pending.
-    let removed: Vec<governance.ActionId> = []
+    if !change.epoch_changed() { return }
+    // Row updates for the boundary precede the decisions for the next one.
+    let roots = state.gov.roots()
     for id in change.governance_actions() {
-        if state.gov.proposal(id).is_none() { removed.push(id) }
+        if state.gov.proposal(id).is_none() { p.decisions.push((id, .Close { root: is_root(roots, id) })) }
     }
-    close_actions(history, block.epoch, removed.view_of(), state.gov.roots(), mut batch)?
-    if change.epoch_changed() {
-        let decided = state.gov.ratified()
-        decide(history, block.epoch, decided.enacted.view_of(), decided.expired.view_of(), mut batch)?
-    }
+    let decided = state.gov.ratified()
+    for id in decided.enacted { p.decisions.push((id, .Ratified)) }
+    for id in decided.expired { p.decisions.push((id, .Expired)) }
 }
 
 priv fn staged_proposal(history: store.Store, id: governance.ActionId, batch: bfrows.Batch) -> Proposal
@@ -377,46 +405,24 @@ priv fn set_expiration(history: store.Store, id: governance.ActionId, expires_af
     put_proposal(id, record, mut batch)
 }
 
-// The actions that left at the boundary into `epoch`: those that an earlier ratification took
-// are enacted, the others are dropped, the expired ones among them.
-priv fn close_actions(
-    history: store.Store, epoch: u64, ids: [governance.ActionId], roots: govstate.Roots, mut batch: bfrows.Batch,
-) needs { store.Native } fails { apitypes.Error } {
-    for id in ids {
-        let record = staged_proposal(history, id, batch)?
-        if record.enacted.is_none() && record.dropped.is_none() {
-            // A block that crosses empty epochs can ratify and enact in one step; the enacted
-            // action is then the root of its purpose.
-            if record.ratified.is_some() || is_root(roots, id) {
-                record.enacted = .Some(epoch)
-            } else {
-                record.dropped = .Some(epoch)
-            }
-        }
-        put_proposal(id, record, mut batch)
+// A block can cross empty epochs and enact an action in the same
+// step that ratifies it. That action is the new root of its purpose.
+priv fn decide(history: store.Store, epoch: u64, id: governance.ActionId, decision: Decision, mut batch: bfrows.Batch)
+    needs { store.Native } fails { apitypes.Error } {
+    let record = staged_proposal(history, id, batch)?
+    match decision {
+        .Close { root } => if record.enacted.is_none() && record.dropped.is_none() {
+            if record.ratified.is_some() || root { record.enacted = .Some(epoch) }
+            else { record.dropped = .Some(epoch) }
+        },
+        .Ratified => if record.ratified.is_none() { record.ratified = .Some(epoch) },
+        .Expired => if record.expired.is_none() { record.expired = .Some(epoch) },
     }
+    put_proposal(id, record, mut batch)
 }
-
 priv fn is_root(roots: govstate.Roots, id: governance.ActionId) -> bool {
     roots.parameter_change == .Some(id) || roots.hard_fork == .Some(id) || roots.committee == .Some(id) ||
         roots.constitution == .Some(id)
-}
-
-// What the ratification at the boundary into `epoch` decided for the next boundary.
-priv fn decide(
-    history: store.Store, epoch: u64, enacted: [governance.ActionId], expired: [governance.ActionId],
-    mut batch: bfrows.Batch,
-) needs { store.Native } fails { apitypes.Error } {
-    for id in enacted {
-        let record = staged_proposal(history, id, batch)?
-        if record.ratified.is_none() { record.ratified = .Some(epoch) }
-        put_proposal(id, record, mut batch)
-    }
-    for id in expired {
-        let record = staged_proposal(history, id, batch)?
-        if record.expired.is_none() { record.expired = .Some(epoch) }
-        put_proposal(id, record, mut batch)
-    }
 }
 
 // The DRep and reward balance of an account after the block.
@@ -531,26 +537,23 @@ priv fn record_stake(epoch: u64, dreps: [(certificates.DRep, u64)], mut batch: b
     for (drep, amount) in dreps { batch.put(bfrows.key(DREP_STAKE, drep_id(drep).view_of()), encode_stake(epoch, amount)) }
 }
 
-priv fn record_committee(
-    history: store.Store, current: Option<govstate.Committee>, action: Option<governance.ActionId>,
-    mut batch: bfrows.Batch,
-) needs { store.Native } fails { apitypes.Error } {
-    let slot = bfrows.key(COMMITTEE, [])
-    let seated = if current is .Some(committee) {
-        let members = Vec.with_capacity<(address.Credential, u64)>(committee.members.len())
-        for member in committee.members { members.push((member.cold, member.expires)) }
-        Seated {
-            dissolved: false, action, numerator: committee.threshold.num, denominator: committee.threshold.den,
-            members,
-        }
-    } else {
-        // A NoConfidence action removed the committee; the API still shows its last members.
-        let .Some(data) = batch.get(history, slot.view_of())? else { return }
-        let last = decode_seated(data.view_of())?
-        last.dissolved = true
-        last
+priv fn seat(committee: govstate.Committee, action: Option<governance.ActionId>, mut batch: bfrows.Batch) {
+    let members = Vec.with_capacity<(address.Credential, u64)>(committee.members.len())
+    for member in committee.members { members.push((member.cold, member.expires)) }
+    let seated = Seated {
+        dissolved: false, action, numerator: committee.threshold.num, denominator: committee.threshold.den,
+        members,
     }
-    batch.put(move slot, encode_seated(seated))
+    batch.put(bfrows.key(COMMITTEE, []), encode_seated(seated))
+}
+
+// A NoConfidence action removed the committee. The API still shows the last members.
+priv fn dissolve(history: store.Store, mut batch: bfrows.Batch) needs { store.Native } fails { apitypes.Error } {
+    let slot = bfrows.key(COMMITTEE, [])
+    let .Some(data) = batch.get(history, slot.view_of())? else { return }
+    let last = decode_seated(data.view_of())?
+    last.dissolved = true
+    batch.put(move slot, encode_seated(last))
 }
 
 // --- pools ---------------------------------------------------------------------------------

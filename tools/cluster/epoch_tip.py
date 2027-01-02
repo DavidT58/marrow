@@ -2,7 +2,7 @@
 """Block delay through a relay at the tip, over windows of a real chain such as an epoch boundary.
 
     epoch_tip.py --network cardano-preprod --upstream DIR --relay marrow --binary PATH
-        --database DIR --start-chunks 3685 --window 80006100:80007100 --work DIR [--apis]
+        --database DIR --start-chunks 3685 --window 80006100:80007100 --work DIR [--apis | --ogmios-only]
         [--mode serve] [--peers N] [--clients N] [--check-turns]
 
 A stock cardano-node serves the database --upstream: an ImmutableDB past the end of the relay's
@@ -19,8 +19,9 @@ poller reads both APIs all the time: each answer must name a block that the link
 --peers N adds N-1 downstream peers that follow during each window, and --clients N adds N API
 clients, in turn: an Ogmios chain follower, a reader of the newest block, one of accounts and one
 of addresses (from the blocks before the first window). With --apis the readers ask Blockfrost and
-Ogmios; for cardano-node they ask an external Ogmios on its node socket. All run in a process of
-their own. report.windows_s are the monotonic times when each window opened and ended, and
+Ogmios. With --ogmios-only they use the built-in Ogmios without a Blockfrost index. With
+cardano-node they ask an external Ogmios on its node socket. The clients run in a separate
+process. report.windows_s are the monotonic times when each window opened and ended, and
 --work/relay.pid names the relay, for a tracer. For Marrow, window_metrics holds cumulative
 samples before release and after the last paced block, before the next unpaced burst.
 --check-turns checks Marrow's 50 ms limit from launch through the final sample, including the
@@ -411,10 +412,11 @@ def ogmios_call(session, method, params=None, seen=None):
 
 def reader(kind, turn, apis, targets, seen):
     """(the Ogmios session or None, the calls) of one API client of `kind`. With --apis it asks
-    Blockfrost and Ogmios in turn, else the Ogmios of the stock node."""
-    connection = http.client.HTTPConnection("127.0.0.1", BLOCKFROST, timeout=30)
-    if kind == "latest" and apis:
-        return None, [blockfrost_call(connection, "/api/v0/blocks/latest", seen)]
+    Blockfrost and Ogmios in turn, else only Ogmios."""
+    if apis:
+        connection = http.client.HTTPConnection("127.0.0.1", BLOCKFROST, timeout=30)
+        if kind == "latest":
+            return None, [blockfrost_call(connection, "/api/v0/blocks/latest", seen)]
     session = ogmios.Session(OGMIOS, 120)
     if kind == "latest":
         return session, [ogmios_call(session, "queryNetwork/tip", seen=seen)]
@@ -619,15 +621,18 @@ def relay_command(args, run, config, topology):
                    "--topology", topology, "--bind-addr", "127.0.0.1", "--port", RELAY,
                    "--socket-path", run / "relay.socket", "--peer-sharing=false",
                    "--metrics-port", METRICS, "--health-port", 0]
+        if args.apis or args.ogmios_only:
+            command += ["--ogmios-port", OGMIOS]
         if args.apis:
-            command += ["--storage-mode", "api", "--ogmios-port", OGMIOS, "--blockfrost-port", BLOCKFROST]
+            command += ["--storage-mode", "api", "--blockfrost-port", BLOCKFROST]
         return command
     command = [args.binary, "run", "--config", config, "--topology", topology,
                "--database-path", args.database, "--socket-path", run / "relay.socket",
                "--host-addr", "127.0.0.1", "--port", RELAY]
+    if args.apis or args.ogmios_only:
+        command += ["--ogmios-host", "127.0.0.1", "--ogmios-port", OGMIOS]
     if args.apis:
-        command += ["--ogmios-host", "127.0.0.1", "--ogmios-port", OGMIOS,
-                    "--blockfrost-host", "127.0.0.1", "--blockfrost-port", BLOCKFROST]
+        command += ["--blockfrost-host", "127.0.0.1", "--blockfrost-port", BLOCKFROST]
     return command
 
 
@@ -829,6 +834,7 @@ def measure(args):
     (run / "link.json").write_text(json.dumps(nodes.topology(peers_kind, LINK)))
     processes = []
     report = {"network": args.network, "relay": args.relay, "mode": args.mode, "apis": args.apis,
+              "ogmios_only": args.ogmios_only,
               "downstream": args.peers, "clients": args.clients, "interval": args.interval,
               "binary": reference.sha256(args.binary), "start": [start[0], start[1].hex()]}
     # Before any thread starts: the crowd is a fork of this process.
@@ -985,7 +991,9 @@ def main(argv):
     parser.add_argument("--drip", type=float, default=5.0)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--mode", choices=("run", "serve"), default="run", help="marrow only: its launch mode")
-    parser.add_argument("--apis", action="store_true", help="marrow only: Ogmios and Blockfrost on")
+    api = parser.add_mutually_exclusive_group()
+    api.add_argument("--apis", action="store_true", help="marrow only: Ogmios and Blockfrost on")
+    api.add_argument("--ogmios-only", action="store_true", help="use Marrow's Ogmios without Blockfrost")
     parser.add_argument("--peers", type=int, default=1, help="downstream peers, the measuring one included")
     parser.add_argument("--clients", type=int, default=0, help="API clients during each window")
     parser.add_argument("--check-turns", action="store_true", help="require Marrow tip turns of at most 50 ms")
@@ -999,8 +1007,10 @@ def main(argv):
         parser.error("--apis needs --relay marrow")
     if args.mode == "serve" and args.relay != "marrow":
         parser.error("--mode serve needs --relay marrow")
-    if args.clients and not (args.apis or args.relay == "cardano-node"):
-        parser.error("--clients needs --apis, or --relay cardano-node")
+    if args.ogmios_only and (args.relay != "marrow" or args.clients < 1):
+        parser.error("--ogmios-only needs --relay marrow and at least one client")
+    if args.clients and not (args.apis or args.ogmios_only or args.relay == "cardano-node"):
+        parser.error("--clients needs --apis, --ogmios-only or --relay cardano-node")
     if args.peers < 1:
         parser.error("--peers counts the measuring downstream peer")
     if NETNS_MARK not in os.environ:

@@ -5,6 +5,7 @@ import hashlib
 import http.server
 import itertools
 import json
+import math
 import os
 from pathlib import Path
 import socketserver
@@ -21,19 +22,26 @@ import workload
 CLI = Path(__file__).resolve().parent / "workload.py"
 HASH = "ab" * 32
 POINT = {"slot": 1000, "id": HASH, "height": 7}
+QUIET = {"foreign_cpu_fraction": 0.01, "host_foreign_cpu_fraction": 0.01, "foreign_disk_mb_s": 0.2}
+# Each kind of other work: its limit, a value just above it, how that reads, what lacks.
+LIMITS = (
+    ("foreign_cpu_fraction", 0.05, 0.051, "5.1% of the server CPUs", "competing CPU use"),
+    ("host_foreign_cpu_fraction", 0.05, 0.051, "5.1% of all CPUs of the host",
+     "other CPU use on the host"),
+    ("foreign_disk_mb_s", 20, 20.1, "20.1 MB/s of the server's disk", "other disk work"))
 
 
 def run_of(name, turn, target, latency, **changes):
     ok = sum(value >= 0 for value in latency)
     return {"workload": name, "round": turn, "target": target, "rate": 100, "count": len(latency),
             "latency_us": latency, "outcomes": {"ok": ok}, "lag_p99_ms": 0.1, "client_cpu": 0.1,
-            "cpu_s": None, "process_lost": False, "foreign_cpu_fraction": 0.01, **changes}
+            "cpu_s": None, "process_lost": False, **QUIET, **changes}
 
 
 def limit_of(name, turn, target, highest, lowest):
     return {"workload": name, "round": turn, "target": target, "highest_pass": highest,
             "lowest_fail": lowest, "sustained_rps": float(highest or 0),
-            "steps": [{"count": 1000, "outcomes": {"ok": 1000}, "foreign_cpu_fraction": 0.01}]}
+            "steps": [{"count": 1000, "outcomes": {"ok": 1000}, **QUIET}]}
 
 
 def report(marrow=1000, dingo=2000, marrow_limit=(300, 320), dingo_limit=(200, 210), rounds=4):
@@ -206,16 +214,22 @@ class Scores(unittest.TestCase):
         self.assertIn("no ratio for b", workload.render({**measured,
                                                          "grade": workload.grade(measured)}))
 
-    def test_cpu_pressure_in_a_rate_step_or_a_latency_run_prevents_a_pass(self):
-        measured = report()
-        step = measured["ladders"][0]["steps"][0]
-        step["foreign_cpu_fraction"] = 0.05
-        self.assertVerdict(measured, "pass")
-        step["foreign_cpu_fraction"] = 0.05001
-        self.assertVerdict(measured, "unproven", "server CPUs")
-        step["foreign_cpu_fraction"] = 0
-        measured["latency_runs"][1]["foreign_cpu_fraction"] = 0.21
-        self.assertVerdict(measured, "unproven", "21.0% of the server CPUs")
+    def test_other_work_in_a_rate_step_or_a_latency_run_prevents_a_pass(self):
+        for key, limit, above, reason, lacking in LIMITS:
+            for window in ("latency run", "rate step"):
+                measured = report()
+                run = (measured["latency_runs"][1] if window == "latency run"
+                       else measured["ladders"][0]["steps"][0])
+                missing = f"missing measurements of {lacking}"
+                for value, verdict, text in (
+                        (limit, "pass", ""), (above, "unproven", reason),
+                        (None, "unproven", missing), (math.nan, "unproven", missing),
+                        (-0.5, "unproven", missing), ("absent", "unproven", missing)):
+                    with self.subTest(key=key, window=window, value=value):
+                        run[key] = value
+                        if value == "absent":
+                            del run[key]
+                        self.assertVerdict(measured, verdict, text)
         measured["preflight"]["b"]["marrow"]["outcome"] = "wrong"
         self.assertVerdict(measured, "fail", "marrow answers b wrongly")
 
@@ -232,7 +246,8 @@ class Scores(unittest.TestCase):
         self.assertVerdict(measured, "fail", "exited or restarted")
 
     def test_unfair_timings_cannot_establish_a_speed_failure_either(self):
-        for fault in ("shared", "unequal", "unknown", "missing", "contention", "testnet"):
+        for fault in ("shared", "unequal", "unknown", "missing", "contention", "host", "disk",
+                      "testnet"):
             with self.subTest(fault=fault):
                 measured = report(marrow=1700, marrow_limit=(220, 230))
                 if fault == "shared":
@@ -247,6 +262,12 @@ class Scores(unittest.TestCase):
                 elif fault == "contention":
                     for search in measured["ladders"]:
                         search["steps"][0]["foreign_cpu_fraction"] = 0.30
+                elif fault == "host":
+                    for run in measured["latency_runs"]:
+                        run["host_foreign_cpu_fraction"] = 0.30
+                elif fault == "disk":
+                    for search in measured["ladders"]:
+                        search["steps"][0]["foreign_disk_mb_s"] = None
                 else:
                     measured["manifest"]["network"] = "vector-testnet"
                 grade = self.assertVerdict(measured, "unproven")
@@ -462,6 +483,29 @@ class Load(unittest.TestCase):
         self.assertEqual(workload.process_times([child.pid]), {child.pid: None})
         self.assertIsNone(workload.cpu_seconds({child.pid: (1, 1)}, {child.pid: None}))
 
+    def test_other_work_is_what_the_lab_did_not_use(self):
+        start = (100.0, 50.0, 1000.0, 5e6)  # time, server CPUs busy, other host CPU, disk bytes
+        stop = (110.0, 61.0, 1000.0 + 0.05 * 10 * os.cpu_count(), 205e6)
+        found = workload.foreign_work(start, stop, 10.0, [0, 1])
+        self.assertAlmostEqual(found["foreign_cpu_fraction"], 0.05)  # 1 s of 2 CPUs in 10 s
+        self.assertAlmostEqual(found["host_foreign_cpu_fraction"], 0.05)  # of all host CPUs
+        self.assertAlmostEqual(found["foreign_disk_mb_s"], 20.0)
+        # An unreadable counter proves nothing; a rounding below zero is no work.
+        found = workload.foreign_work(start, (110.0, 59.0, math.nan, math.nan), 10.0, [0, 1])
+        self.assertEqual(found, {"foreign_cpu_fraction": 0.0, "host_foreign_cpu_fraction": None,
+                                 "foreign_disk_mb_s": None})
+
+    def test_the_lab_holds_the_driver_and_every_server(self):
+        unit = workload.nodes.CGROUPS / "system.slice/lab.service"
+        outside = workload.nodes.CGROUPS / "user.slice/user-1000.slice"
+        cgroups = {"self": unit / "harness", 1: unit / "marrow", 2: unit / "dingo",
+                   3: outside / "user@1000.service/app.slice/run-5.scope"}
+        with mock.patch.object(workload.nodes, "cgroup_of", cgroups.__getitem__):
+            self.assertEqual(workload.lab_of([1, 2]), unit)
+            self.assertIsNone(workload.lab_of([1, 3]))  # its work would count as other work
+            cgroups["self"] = outside / "session-2.scope"
+            self.assertIsNone(workload.lab_of([1, 2]))
+
 
 def answer(value, status=200):
     return status, json.dumps(value).encode()
@@ -642,20 +686,30 @@ class CommandLine(unittest.TestCase):
         self.assertGreater(run["outcomes"]["ok"], 0)
         self.assertEqual(sum(value < 0 for value in run["latency_us"]), run["outcomes"]["wrong"])
 
-    def test_only_other_work_on_the_server_cpus_repeats_a_step(self):
+    def test_only_other_work_repeats_a_step(self):
         _, marrow = self.blockfrost(blockfrost_routes())
         _, dingo = self.blockfrost(blockfrost_routes())
         manifest = json.loads(self.freeze(draft(), marrow).read_bytes())
         steps = 6  # per server: both latency runs and the one rate of the common ladder
-        for shares, void, reason in (
-                ([0.05], 0, ""), ([0.05001, 0.0], 1, ""),
-                ([0.5], steps * workload.VOID_MOST, "other work used up to 50.0%")):
-            with self.subTest(shares=shares):
+        most = steps * workload.VOID_MOST
+        at_limit = {key: limit for key, limit, *_ in LIMITS}
+        for tries, void, reason in (
+                ([{}], 0, ""),
+                ([{"foreign_cpu_fraction": 0.05001}, {}], 1, ""),
+                ([{"host_foreign_cpu_fraction": 0.051}, {"foreign_disk_mb_s": 20.1}, {}], 2, ""),
+                ([{"foreign_cpu_fraction": 0.5}], most, "up to 50.0% of the server CPUs"),
+                ([{"foreign_disk_mb_s": 30}], most, "up to 30.0 MB/s"),
+                ([{"host_foreign_cpu_fraction": None}], 0, "of other CPU use on the host"),
+                ([{"foreign_disk_mb_s": None, "host_foreign_cpu_fraction": 0.5}], most,
+                 "missing measurements of other disk work"),
+                ([{"process_lost": True, "foreign_disk_mb_s": 30}], 0, "exited or restarted")):
+            with self.subTest(tries=tries):
                 real, sent = workload.drive, []
 
                 def drive(*args):
                     run = real(*args)
-                    run["foreign_cpu_fraction"] = shares[min(len(sent), len(shares) - 1)]
+                    run.update(at_limit)
+                    run.update(tries[min(len(sent), len(tries) - 1)])
                     run["latency_us"] = [9_000_000] * run["count"]  # slow is no reason
                     sent.append(run["rate"])
                     return run
@@ -665,11 +719,16 @@ class CommandLine(unittest.TestCase):
                         manifest, "0" * 64, {"marrow": marrow, "dingo": dingo},
                         {"marrow": [], "dingo": []})
                 self.assertEqual((len(sent), len(measured["void"])), (steps + void, void))
+                last = at_limit | tries[-1]
                 kept = [*measured["latency_runs"],
                         *(step for entry in measured["ladders"] for step in entry["steps"])]
-                self.assertEqual({run["foreign_cpu_fraction"] for run in kept}, {shares[-1]})
-                self.assertEqual("other work" in str(measured["grade"]["reasons"]), bool(reason))
-                self.assertIn(reason, str(measured["grade"]["reasons"]))
+                self.assertEqual([[run[key] for key in at_limit] for run in kept],
+                                 [[last[key] for key in at_limit]] * len(kept))
+                reasons = str(measured["grade"]["reasons"])
+                self.assertEqual(any(text in reasons for text in
+                                     ("used up to", "missing measurements", "exited")),
+                                 bool(reason))
+                self.assertIn(reason, reasons)
 
     def test_no_load_when_a_server_is_at_another_point(self):
         _, marrow = self.blockfrost(blockfrost_routes())

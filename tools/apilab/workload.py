@@ -3,7 +3,8 @@
 
     workload.py freeze DRAFT MANIFEST [--oracle URL] [--source TEXT]
     workload.py run MANIFEST REPORT --marrow URL --dingo URL
-        [--marrow-pid PID]... [--dingo-pid PID]... [--probe]
+        [--marrow-pid PID]... [--dingo-pid PID]... [--marrow-data DIR] [--dingo-data DIR]
+        [--probe]
     workload.py grade REPORT
 
 Servers and oracle listen on the private loopback: http://127.0.0.1:PORT[/PREFIX] (Blockfrost
@@ -24,12 +25,16 @@ load processes, each with one connection and one request in flight; the latency 
 the due time if no connection was free). Then a search of the highest offered rate within the
 limits (the ladder, then bisection). The servers must stay at the point; run checks their tip
 before the load and after each part.
-For a speed verdict, use Vector mainnet data and give both server PIDs. The servers need
-the same CPUs, separate from the client, with at most 5% competing work. A step with more is
-void: run measures it again, up to four times, whatever its result was. The report keeps each
-void try, and a wrong answer in it still counts. A busy response can bound a rate. An
-incorrect response or a restart invalidates the comparison, even in a step above the
-sustained rate.
+For a speed verdict, use Vector mainnet data and give both server PIDs and data folders. The
+servers need the same CPUs, separate from the client. In each step, work outside the lab may
+use at most 5% of the server CPUs, 5% of all CPUs of the host and 20 MB/s of the disk of
+the server's data, the limits of the sync benchmark (tools/sync/report.py). The lab is the
+unit of nodes.lab_unit that holds this driver and both servers: a delegated system service, as
+paired.py needs. A step with more is void: run measures it again, up to four times, whatever
+its result was. The report keeps each void try, and a wrong answer in it still counts. A
+step without one of these measurements makes the verdict unproven; the answers are still
+checked. A busy response can bound a rate. An incorrect response or a restart invalidates
+the comparison, even in a step above the sustained rate.
 
 The grade follows ROADMAP "Data APIs", for common and for large reads: median p95 at most 80%
 of Dingo's, sustained correct responses per second at least 120%, no p99 regression. A wrong,
@@ -63,6 +68,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools" / name) for name in ("clients", "reference", "sync")]
 import nodes  # noqa: E402
 import ogmios  # noqa: E402
+import report as sync_report  # noqa: E402
 
 DRAFT_SCHEMA = "marrow-api-draft/1"
 MANIFEST_SCHEMA = "marrow-api-manifest/1"
@@ -76,7 +82,12 @@ MIN_ROUNDS = 4  # and even, so that each server runs first equally often
 MIN_SAMPLES = 100  # below this a p99 is a single request
 RESOLUTION = 1.025  # default largest gap between the highest passing and the lowest failing rate
 BUSY_CLIENT = 0.8  # of one CPU for one load process, or of all of the driver's CPUs
-FOREIGN_WORK = 0.05  # fraction of a server's assigned CPUs used by other processes
+# What work outside the lab may use in one step (the sync benchmark's limits), how more
+# reads in a report, and what a missing value lacks.
+QUIET = {key: (sync_report.QUIET[key][0], used, lacking) for key, used, lacking in (
+    ("foreign_cpu_fraction", "{:.1%} of the server CPUs", "competing CPU use"),
+    ("host_foreign_cpu_fraction", "{:.1%} of all CPUs of the host", "other CPU use on the host"),
+    ("foreign_disk_mb_s", "{:.1f} MB/s of the server's disk", "other disk work"))}
 VOID_MOST = 4  # tries of one step that may be lost to such work
 EXIT = {"pass": 0, "fail": 1, "unproven": 2}
 FAILURES = (OSError, ValueError, ogmios.ClientError)  # ValueError: a malformed answer
@@ -547,6 +558,40 @@ def cpu_set(pids):
     return sorted(set().union(*(os.sched_getaffinity(pid) for pid in pids)))
 
 
+def lab_of(pids):
+    """The unit that holds this driver, the processes `pids` and nothing else (nodes.lab_unit),
+    so that all other use of the host is other work. None without one: in a login session, or
+    with a server outside the unit."""
+    try:
+        unit = nodes.lab_unit(nodes.cgroup_of("self"))
+        if unit is not None and all(nodes.cgroup_of(pid).is_relative_to(unit) for pid in pids):
+            return unit
+    except (OSError, IndexError):  # no cgroup version 2 to read
+        pass
+    return None
+
+
+def counters(cpus, lab, disk):
+    """Running totals around a step: the time, the busy time of the server CPUs, and the CPU
+    time of the host and the bytes on the disk outside the lab (NaN without a proof)."""
+    return (time.monotonic(), nodes.busy_seconds(cpus), nodes.other_cpu_seconds(lab),
+            nodes.other_disk_bytes(lab, disk))
+
+
+def foreign_work(before, after, used, cpus):
+    """The QUIET values of the step between two counters(); None without a proof. `used` is
+    the CPU time of the target's processes on the server `cpus`."""
+    window, busy, others, traffic = (stop - start for start, stop in zip(before, after))
+
+    def share(amount, capacity):
+        return None if math.isnan(amount) else max(0, amount) / window / capacity
+
+    return {"foreign_cpu_fraction": share(busy - used, len(cpus)) if cpus and used is not None
+            else None,
+            "host_foreign_cpu_fraction": share(others, os.cpu_count()),
+            "foreign_disk_mb_s": share(traffic, 1e6)}
+
+
 def percentile(latency_us, percent):
     """The nearest-rank percentile in ms; a request without a correct answer is infinitely slow."""
     ordered = sorted(math.inf if value < 0 else value for value in latency_us)
@@ -598,7 +643,8 @@ def load_worker(pipe, inherited, connect, counter, order, requests):
     session.close()
 
 
-def drive(connect, workers, order, requests, rate, timeout, judge_one, warmup=0, pids=(), cpus=()):
+def drive(connect, workers, order, requests, rate, timeout, judge_one, warmup=0, pids=(), cpus=(),
+          lab=None, disk=None):
     """Send order[n] at the offered rate from `workers` processes, each with one connection and
     one request in flight. The first `warmup` requests are not measured.
 
@@ -632,15 +678,11 @@ def drive(connect, workers, order, requests, rate, timeout, judge_one, warmup=0,
             pipe.recv()  # connected
         if warmup:
             phase(0, warmup)
-        if cpus:
-            busy, started = nodes.busy_seconds(cpus), time.monotonic()
+        start = counters(cpus, lab, disk)
         before = process_times(pids)
         begin, answers = phase(warmup, len(order))
         used = cpu_seconds(before, process_times(pids))
-        competing = None
-        if cpus and used is not None:
-            other = nodes.busy_seconds(cpus) - busy - used
-            competing = max(0, other) / ((time.monotonic() - started) * len(cpus))
+        foreign = foreign_work(start, counters(cpus, lab, disk), used, cpus)
         for pipe in pipes:
             pipe.send(None)
     except (EOFError, BrokenPipeError) as error:  # not a verdict on a server
@@ -684,8 +726,7 @@ def drive(connect, workers, order, requests, rate, timeout, judge_one, warmup=0,
         # The busiest load process, or all of them on the driver's CPUs if that is higher.
         "client_cpu": round(max(max(spent), sum(spent) / len(os.sched_getaffinity(0)))
                             / seconds, 3),
-        "cpu_s": used if pids else None, "process_lost": bool(pids) and used is None,
-        "foreign_cpu_fraction": competing,
+        "cpu_s": used if pids else None, "process_lost": bool(pids) and used is None, **foreign,
     }
 
 
@@ -755,15 +796,21 @@ def ask(session, name, request, judge_one):
     return answer
 
 
-def run_benchmark(manifest, manifest_sha256, urls, pids, probe=False, log=lambda text: None):
-    """Measure both servers with one frozen manifest; the report holds the grade."""
+def run_benchmark(manifest, manifest_sha256, urls, pids, probe=False, log=lambda text: None,
+                  data=None):
+    """Measure both servers with one frozen manifest; the report holds the grade. `data` maps
+    each server to its data folder, whose disk other work must leave alone."""
     api, point, requests = manifest["api"], manifest["point"], manifest["requests"]
     load = {"acquire": False, "settle_s": 1.0, "max_lag_ms": 5.0, **manifest["load"]}
     bases = {target: loopback(urls[target], f"--{target}") for target in TARGETS}
     require(bases["marrow"][0] != bases["dingo"][0], "marrow and dingo need their own ports")
+    data = {target: (data or {}).get(target) for target in TARGETS}
     for target in TARGETS:
         require(None not in process_times(pids[target]).values(),
                 f"a --{target}-pid process does not run")
+        require(data[target] is None or os.path.isdir(data[target]),
+                f"--{target}-data {data[target]} is not a folder")
+    lab = lab_of([pid for target in TARGETS for pid in pids[target]]) if all(pids.values()) else None
     wire = {name: request_of(api, name, entry) for name, entry in requests.items()}
     checked = {}  # (server, request, status) -> (body, judge() of it)
     report = {
@@ -775,9 +822,12 @@ def run_benchmark(manifest, manifest_sha256, urls, pids, probe=False, log=lambda
         "workloads": {name: {"resolution": RESOLUTION, "ladder": [], **spec,
                              "limits": {"error_ratio": 0.0, **spec["limits"]}}
                       for name, spec in manifest["workloads"].items()},
-        "targets": {target: {"url": urls[target], "pids": pids[target], "cpus": cpu_set(pids[target])}
+        "targets": {target: {"url": urls[target], "pids": pids[target],
+                             "cpus": cpu_set(pids[target]),
+                             "disk": nodes.disk_of(data[target]) if data[target] else None}
                     for target in TARGETS},
-        "host": {"platform": platform.platform(), "cpus": sorted(os.sched_getaffinity(0))},
+        "host": {"platform": platform.platform(), "cpus": sorted(os.sched_getaffinity(0)),
+                 "lab": str(lab) if lab else None},
         "point_mismatches": [], "preflight": {}, "excluded": {}, "latency_runs": [],
         "ladders": [], "void": [],
     }
@@ -808,12 +858,13 @@ def run_benchmark(manifest, manifest_sha256, urls, pids, probe=False, log=lambda
         for left in range(VOID_MOST, -1, -1):
             run = drive(lambda: session(target), load["concurrency"], order, wire, rate,
                         load["timeout_ms"] / 1000, judge_for(target), warmup, pids[target],
-                        report["targets"][target]["cpus"])
-            foreign = run["foreign_cpu_fraction"]
-            if not left or foreign is None or foreign <= FOREIGN_WORK:
+                        report["targets"][target]["cpus"], lab, report["targets"][target]["disk"])
+            noisy = any(run[key] is not None and run[key] > most
+                        for key, (most, _, _) in QUIET.items())
+            if not left or run["process_lost"] or not noisy:
                 return run
             report["void"].append({**part, "target": target, **{key: run[key] for key in (
-                "rate", "count", "outcomes", "statuses", "process_lost", "foreign_cpu_fraction")}})
+                "rate", "count", "outcomes", "statuses", "process_lost", *QUIET)}})
             time.sleep(load["settle_s"])
 
     def rate_step(part, target, spec, rate):
@@ -895,12 +946,15 @@ def grade_workload(report, name, spec, comparable):
     ladders = [entry for entry in report["ladders"] if entry["workload"] == name]
     void = [entry for entry in report.get("void", []) if entry["workload"] == name]
     windows = [*runs, *(step for entry in ladders for step in entry["steps"])]
-    worst = max((run["foreign_cpu_fraction"] for run in windows
-                 if run.get("foreign_cpu_fraction") is not None), default=None)
-    if worst is not None and worst > FOREIGN_WORK:
-        unproven.append(f"other work used up to {worst:.1%} of the server CPUs")
-    if any(run.get("foreign_cpu_fraction") is None for run in windows):
-        unproven.append("missing measurements of competing CPU use")
+    worst = {}
+    for key, (most, used, lacking) in QUIET.items():
+        known = [value for run in windows
+                 if isinstance(value := run.get(key), (int, float)) and 0 <= value < math.inf]
+        worst[key] = max(known, default=None)
+        if worst[key] is not None and worst[key] > most:
+            unproven.append(f"other work used up to {used.format(worst[key])}")
+        if len(known) < len(windows):
+            unproven.append(f"missing measurements of {lacking}")
     fair = comparable and not unproven
 
     # The failing step is evidence too: a server that returns bad data
@@ -951,7 +1005,7 @@ def grade_workload(report, name, spec, comparable):
                 f"{where}: {errors} of {run['count']} requests had no correct answer")
         reference_failed |= not marrow and lost
     result = {"mix": len(spec["mix"]), "replayed": sum(item in replayed for item in spec["mix"])}
-    result.update(max_foreign_cpu_fraction=worst, void_tries=len(void))
+    result.update({f"max_{key}": value for key, value in worst.items()}, void_tries=len(void))
     percentiles = {
         percent: {target: [percentile(run["latency_us"], percent)
                            for run in runs if run["target"] == target] for target in TARGETS}
@@ -1122,7 +1176,7 @@ def render(report):
         if entry["slower"]:
             lines.append(f"  marrow p95 slower for: {', '.join(entry['slower'])}")
         if entry["void_tries"]:
-            lines.append(f"  {entry['void_tries']} tries measured again: other work on the server CPUs")
+            lines.append(f"  {entry['void_tries']} tries measured again: other work on the host")
     lines += ["", f"verdict: {result['verdict']}"]
     lines += [f"  - {reason}" for reason in result["reasons"]]
     return "\n".join(lines)
@@ -1203,6 +1257,8 @@ def main(argv=None):
         command.add_argument(f"--{target}", required=True, metavar="URL")
         command.add_argument(f"--{target}-pid", type=int, action="append", default=[],
                              help="a server process for CPU accounting; repeatable")
+        command.add_argument(f"--{target}-data", type=Path,
+                             help="its data folder; other work on that disk is measured")
     command.add_argument("--probe", action="store_true",
                          help="check the point and each request, without load")
     command = commands.add_parser("grade", help="grade a saved report again")
@@ -1224,7 +1280,8 @@ def main(argv=None):
                 manifest, hashlib.sha256(data).hexdigest(),
                 {target: getattr(args, target) for target in TARGETS},
                 {target: getattr(args, f"{target}_pid") for target in TARGETS},
-                args.probe, lambda text: print(text, file=sys.stderr, flush=True))
+                args.probe, lambda text: print(text, file=sys.stderr, flush=True),
+                {target: getattr(args, f"{target}_data") for target in TARGETS})
             with args.report.open("x") as out:
                 json.dump(report, out, indent=1, allow_nan=False)
         else:

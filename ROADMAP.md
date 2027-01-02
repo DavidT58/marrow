@@ -368,7 +368,7 @@ Use the same Vector mainnet data, point, hardware, payloads, connection reuse an
 
 Compare latency at the same offered load and throughput at the same latency and error limits. No p99 regression in either workload. No regression in relay propagation under load. Report CPU per correct response, index delay and individual slow endpoints. Wrong, stale or failed answers never count as fast successes. If Dingo lacks a route or returns incorrect data, publish that separately. Do not claim a speed ratio for it.
 
-Use the [quiet host limits](#genesis-sync) for these measurements too. Measure other CPU use on the server cores in each step. Repeat a step above 5% at the same position in the sequence. Keep the result of every attempt. An incorrect answer still counts as a failure.
+Use the [quiet host limits](#genesis-sync) for these measurements too. In each step, measure other work on the server cores, on all host CPUs and on the data disk. Repeat a step above any limit at the same position in the sequence. Keep the result of every attempt. An incorrect answer still counts as a failure. Without all three measurements the speed result is unproven.
 
 ## Optional APIs and block production
 

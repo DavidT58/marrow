@@ -36,7 +36,11 @@ loopback only; each manifest must be at the last block of that prefix. Then:
    REFERENCE_* variables of reference.py (stock node socket, CLI and ImmutableDB copy), for
    expected values that come from neither server.
 4. For each --manifest, both servers must first be idle (no syncing or indexing left); then
-   `workload.py run` compares the two (--probe: answers, no load).
+   `workload.py run` compares the two (--probe: answers, no load). A step of the load counts
+   only if work outside the lab stays within the quiet limits (workload.py). Only a delegated
+   system service can show that (a user service has no I/O accounting): start paired.py with
+   -p Delegate=yes -p DelegateSubgroup=harness, as for tools/sync/bench.py. Otherwise the
+   answers still count, but no workload passes.
 5. Both must still hold the point. Then they stop and their data folders go (--keep).
 
 With --marrow-db and --dingo-db (both or neither) there is no sync. Each DIR is the --data-dir
@@ -220,7 +224,11 @@ def copy_database(source, target):
 
 def prepare(args):
     """Check every input, then run inside the reference lab that serves the prefix."""
-    nodes.isolation(args.memory << 30)  # refuse before any work: a server needs its own limit
+    unit = nodes.isolation(args.memory << 30)  # refuse before any work: a server needs its limit
+    measured = unit is not None and (unit / "io.stat").is_file()  # CPU and disk accounting
+    if args.manifest and not args.probe and not measured:
+        say("not a delegated system service: work outside the lab is not measured, "
+            "so no workload can pass")
     databases = database_sources(args)
     source = args.source.resolve()
     immutable = source / "immutable" if (source / "immutable").is_dir() else source
@@ -474,7 +482,8 @@ def benchmark(plan, index, path, processes):
     result = Path(plan["work"]) / f"report-{index}-{api}.json"
     argv = [sys.executable, str(HERE / "workload.py"), "run", path, str(result)]
     for name in SERVERS:
-        argv += [f"--{name}", url(name, api), f"--{name}-pid", str(processes[name].child.pid)]
+        argv += [f"--{name}", url(name, api), f"--{name}-pid", str(processes[name].child.pid),
+                 f"--{name}-data", str(Path(plan["work"]) / name / "db")]
     if plan["probe"]:
         argv.append("--probe")
     run = run_client(plan, argv)

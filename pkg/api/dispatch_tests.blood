@@ -26,6 +26,70 @@ priv fn finished(mut pending: apitx.Pending) -> apitypes.Reply needs { plutus.Na
     loop { if pending.reply()? is .Some(reply) { return reply } }
 }
 
+// Payment `n` of a Shelley block without metadata, as a client submits it: `[body, witnesses,
+// null]`.
+priv fn shelley_payment(block: [u8], n: u64) -> Vec<u8> fails { cbor.Error } {
+    let d = cbor.Decoder.standard(block)?
+    let _ = d.array(block)?
+    d.skip(block)?
+    let _ = d.array(block)?
+    d.skip(block)?
+    // Past the header: the bodies of the block, then their witness sets.
+    let payment: Vec<u8> = [0x83]
+    for _ in 0..2 {
+        let .Some(count) = d.array(block)? else { break }
+        for i in 0..count {
+            let at = d.at()
+            d.skip(block)?
+            if i == n { payment.push_bytes(block[at..d.at()]) }
+        }
+    }
+    payment.push(0xf6)
+    payment
+}
+
+// The bytes that the pool retains for a Shelley payment.
+priv fn retained(raw: [u8]) -> u64 fails { cbor.Error } {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(txwire.Era.Shelley.index())
+    e.tag(cbor.TAG_ENCODED_CBOR)
+    e.bytes(raw)
+    let item = e.finish()
+    let tx = txwire.Tx.parse(item.view_of())?
+    mempool.Effects.from_tx(tx, true)?.retained(tx.payload.len())
+}
+
+// The next turn of the first client's held submission, as [[serve]] runs it: `.None` while it
+// waits.
+priv fn turn(mut s: Server, mut db: store.Store, history: chainstore.History, mut state: ledger.State,
+    time: eras.Timeline, mut pool: mempool.Pool, launch: genesis.Launch, profile: profiles.Profile) -> Option<Outcome>
+    needs { headers.Native, plutus.Native, store.Native }
+{
+    if !s.clients.list[0].lines[TX].ready(db.tip(), pool, s.readers, 0, false, false, false) { return .None }
+    let .Some(job) = take_job(mut s.clients.list[0], TX) else { return .None }
+    let outcome: Outcome = execute(mut s, 0, TX, job.payload, Now { mono_ms: 0, unix_ms: 0, start_ms: 0 }, mut db,
+        history, mut state, time, mut pool, .Node10_1, launch, profile, true) catch {
+        admit.Error { reason } => Outcome.Reply { reply: bfroute.refusal(500, reason) },
+        headers.NativeFault { call, code } => Outcome.Reply { reply: bfroute.refusal(500, "native call $call: $code") },
+        e => Outcome.Reply { reply: failure(job.payload, e) },
+    }
+    if outcome is .Wait { reason } {
+        s.clients.list[0].lines[TX].wait = reason
+        s.clients.list[0].lines[TX].first = .Some(move job)
+    } else {
+        s.clients.complete(0, TX, job.cost, mut pool)
+    }
+    .Some(move outcome)
+}
+
+// Validates the queued payments of the pool again, as the node's loop does.
+priv fn revalidate(mut state: ledger.State, mut pool: mempool.Pool, mut server: respond.Responder)
+    needs { headers.Native, plutus.Native }
+{
+    try { while admit.process(mut state, mut pool, mut server, .Node10_1)? {} } catch { _ => assert false }
+}
+
 // A submission moves the live ledger, from which the history index builds the rows of a new block.
 test "a submission waits while the history index has yet to take the newest block" {
     provide { std.sys.Host, store.Native, store.Ranges, headers.Native, plutus.Native, std.tasks.PoolTasks } {
@@ -186,5 +250,98 @@ test "a submission waits while the records of an offered block are built from th
         let judged: Option<Outcome> = try execute(mut s, 0, TX, submit, now, mut db, history, mut state, time, mut pool,
             .Node10_1, launch, profile, false)
         assert judged is .Some(.Reply { .. })
+    }
+}
+
+// A trial that evicts for a submission and still finds no room restores the pool, to be validated
+// again. That changes the pool's revision but not its room: the submission waits for room or for
+// another base, so that it cannot start one trial after another.
+test "a submission that no eviction can fit waits for room or another base" {
+    provide { std.sys.Host, store.Native, store.Ranges, headers.Native, plutus.Native, std.tasks.PoolTasks } {
+        let name = "prime-mainnet"
+        let manifest = profiles.load(std.sys.Fs.read_text("fixtures/profiles/manifest.json")?)?
+        let cache = std.sys.Env.var_non_empty("MARROW_CACHE") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.cache/marrow/m0"
+        let launch = genesis.load(manifest, "$cache/profiles/$name/configuration.yaml", .Some(name.clone()))?
+        let profile = manifest.profiles[launch.profile].clone()
+        let p = launch.parameters
+        let blocks = chain_blocks()?
+        let dir = std.test.TempDir.with_prefix("api-room")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db")?
+        let identity = store.Identity { network: name, magic: p.network_magic, genesis: [p.hashes.byron], rollback_window: p.security_param }
+        let db = store.open(path, identity, true)?
+        defer db.close()
+        let seed: [u8; 16] = [1; 16]
+        let state = ledger.start(launch, profile, seed)?
+        let history = chainstore.Recovery.new(state, p.security_param)?.finish(db, state, { _ => true })?
+        // Block 113 has payments on this ledger: the first two spend outputs of it, and the third
+        // spends the second.
+        assert history.adopt(mut db, mut state, db.tip(), .Origin, blocks.view_of()[..113])? is .Adopted { .. }
+        let first = shelley_payment(blocks[113].view_of(), 0)?
+        let second = shelley_payment(blocks[113].view_of(), 1)?
+        let third = shelley_payment(blocks[113].view_of(), 2)?
+        let base = mempool.Base.from_tip(state.point().point)
+        let wide = admit.capacity(state, .Retained(1_048_576))
+        // With a payment in, no validation time is left: the second one keeps the third out.
+        let narrow = mempool.Cost { validation_micros: 0, ..wide }
+        // Only the third crosses the mark, and its eviction removes the first, which it does not
+        // spend.
+        let mark = retained(second.view_of())? + retained(third.view_of())?
+        let pool = mempool.Pool.new(base, wide, seed, mempool.Watermarks { evict: .Some(mark) })
+        let hex: str = std.enc.hex_str(third.view_of())
+        let message: str = "{\"jsonrpc\":\"2.0\",\"method\":\"submitTransaction\",\"params\":{\"transaction\":{\"cbor\":\"$hex\"}},\"id\":1}"
+        let text: [u8] = message
+        let submit = Payload.Rpc { call: ogrpc.parse(text)? }
+        let one = post("/api/v0/tx/submit", move first)?
+        let two = post("/api/v0/tx/submit", move second)?
+        let never = post("/api/v0/tx/submit", [0x00])?
+        let time = ledger.history(p)?
+        let server = respond.Responder.new(respond.Config { epoch_slots: p.byron.per_epoch, sharing_seed: 0 })
+        let bf = apibf.open(false, path, identity, launch, "test", bfgov.Documents.new())?
+        let s = Server {
+            io: .None, bf, network: .None, views: ogview.Sessions.new(), readers: Readers.new(), started: 0, seed,
+        }
+        defer s.close(mut db, mut pool)
+        assert s.clients.enqueue(1, false, Job { cost: 1, payload: move one })
+        assert turn(mut s, mut db, history, mut state, time, mut pool, launch, profile) is .Some(.Reply { .. })
+        assert s.clients.enqueue(1, false, Job { cost: 1, payload: move two })
+        assert turn(mut s, mut db, history, mut state, time, mut pool, launch, profile) is .Some(.Reply { .. })
+        assert pool.len() == 2
+        // A capacity change alone keeps the pool.
+        let _ = pool.rebase(base, narrow, [], [])
+        assert s.clients.enqueue(1, false, Job { cost: 1, payload: move submit })
+        let restarts = pool.generation()
+        assert turn(mut s, mut db, history, mut state, time, mut pool, launch, profile)
+            is .Some(.Wait { reason: .Room { cost: .Some(_), .. } })
+        // The trial evicted the first payment and restored it. Validating the two again does not
+        // start another one.
+        assert pool.generation() == restarts + 2 && pool.backlog() == 2
+        assert turn(mut s, mut db, history, mut state, time, mut pool, launch, profile) is .None
+        let revision = pool.revision()
+        revalidate(mut state, mut pool, mut server)
+        assert pool.len() == 2 && pool.revision() != revision
+        assert turn(mut s, mut db, history, mut state, time, mut pool, launch, profile) is .None
+        // Another base wakes it, for the ledger to judge it anew: here it still does not fit.
+        try { state.clear_pending()? } catch { _ => assert false }
+        let later = mempool.Base { slot: base.slot + 1, ..base }
+        let _ = pool.rebase(later, narrow, [], [])
+        revalidate(mut state, mut pool, mut server)
+        let restarts = pool.generation()
+        assert turn(mut s, mut db, history, mut state, time, mut pool, launch, profile)
+            is .Some(.Wait { reason: .Room { .. } })
+        assert pool.generation() == restarts + 2
+        revalidate(mut state, mut pool, mut server)
+        assert turn(mut s, mut db, history, mut state, time, mut pool, launch, profile) is .None
+        // Room wakes it: the trial evicts the first payment, and the third one enters.
+        let _ = pool.rebase(later, wide, [], [])
+        assert turn(mut s, mut db, history, mut state, time, mut pool, launch, profile) is .Some(.Json { .. })
+        assert pool.len() == 2 && pool.trial_owner().is_none()
+        // Without a measure, room does not wake a submission, only another base does.
+        let unmeasured = Line { first: .Some(Job { cost: 1, payload: move never }), wait: .Room { base: later, cost: .None } }
+        assert !unmeasured.ready(db.tip(), pool, s.readers, 0, false, false, false)
+        try { state.clear_pending()? } catch { _ => assert false }
+        let _ = pool.rebase(base, wide, [], [])
+        revalidate(mut state, mut pool, mut server)
+        assert unmeasured.ready(db.tip(), pool, s.readers, 0, false, false, false)
     }
 }

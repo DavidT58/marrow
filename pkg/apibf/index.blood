@@ -71,7 +71,7 @@ priv struct Context {
     // Whether the index follows the live ledger: it is near the tip of the ledger database. None
     // before the first step.
     follows: Option<bool> = .None
-    // Whether it follows and is behind: reads wait until it is current again.
+    // It follows but has not reached the selected tip. A read waits for the block it saw.
     lagging: bool = false
     // What an operator must see, until [[Service.take_warning]].
     warning: Option<str> = .None
@@ -276,6 +276,14 @@ pub fn Service.indexed(s: Service) -> Option<wire.Tip> {
 /// rows of a large block, as at an epoch boundary, or waits for a commit.
 pub fn Service.publishing(s: Service) -> bool { s.data.lagging }
 
+/// The height through which waiting history queries can run. When publication ends, wake
+/// everyone: a rollback may have shortened the chain, or the index may have stopped.
+pub fn Service.read_through(s: Service, db: store.Store) -> u64 {
+    if !s.publishing() { return std.u64.MAX }
+    if s.index is .Some(index) && index.readable(db, true) { return db.durable_height() }
+    0
+}
+
 /// Whether the index waits for its worker or for the checkpoint file.
 pub fn Service.committing(s: Service) -> bool {
     if s.data.save_blocked() { return true }
@@ -396,9 +404,8 @@ priv enum Progress { Rebuild, Continue { busy: bool } }
 priv fn step(mut index: bfhistory.Index, mut data: Context, db: store.Store, mut history: chainstore.History,
     mut live: ledger.State, mut pool: mempool.Pool, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16])
     -> Progress needs { store.Native, headers.Native, plutus.Native } fails { apitypes.Error } {
-    // In the node's loop the ledger store commits on a worker thread: then the index does too. Its
-    // rows of a new block go in once the ledger store holds the block, or once a newer block
-    // follows it, and it builds the next rows once its own are written.
+    // Build the rows as soon as the ledger holds a block. The index worker publishes them only
+    // after the block is durable, without waiting for the rest of the primary queue.
     if db.in_background() { index.commit_in_background()? }
     index.pump()?
     let height = index.store().height()
@@ -453,9 +460,8 @@ priv fn step(mut index: bfhistory.Index, mut data: Context, db: store.Store, mut
         retire(mut data, index)
         from_live(index, data, db, mut history, mut live, move job, parent, launch)?
     } else {
-        // A private replay waits for the ledger database, as the rows do. It can take many turns:
-        // reads do not wait for it.
-        if !db.settled() { return .Continue { busy: false } }
+        // Replay only durable blocks. Let the live ledger and the primary writer move on.
+        if job.height > db.durable_height() { return .Continue { busy: false } }
         data.follows = .Some(false)
         let found = from_source(mut index, mut data, db, move job, parent, launch, profile, seed)?
         let .Some(built) = move found else { return .Continue { busy: !data.save_blocked() } }
@@ -478,20 +484,22 @@ priv fn from_live(index: bfhistory.Index, data: Context, db: store.Store, mut hi
         return Staged { job, reading: .Live, parts: .Some(move parts), supply }
     }
     let rewound = history.rewind(db, mut live, job.height) catch { e => fail history_failed(e) }
-    let built = try below(index.store(), db, history, live, job, launch)
+    let built = try below(index.store(), db, history, live, job, launch, data.selected, parent)
     history.redo(mut live, move rewound) catch { e => fail history_failed(e) }
-    Staged { job, reading: .Live, parts: .Some(built?), supply: .None }
+    let (parts, supply) = built?
+    Staged { job, reading: .Live, parts: .Some(move parts), supply }
 }
 
 // The rows of a block below the tip, with all that reads the ledger after it.
 priv fn below(history: store.Store, db: store.Store, chain: chainstore.History, state: ledger.State,
-    job: bfhistory.Job, launch: genesis.Launch) -> Parts
+    job: bfhistory.Job, launch: genesis.Launch, selected: Option<(wire.Tip, bfnetwork.Supply)>, parent: wire.Tip)
+    -> (Parts, Option<(wire.Tip, bfnetwork.Supply)>)
     needs { store.Native, headers.Native } fails { apitypes.Error } {
     let .Some(change) = chain.change(job.height) else { fail .Internal { reason: "no journal of the block" } }
     let raw = job.block(db)?
-    let (parts, _) = start(history, job, raw.view_of(), state, change, launch)?
+    let (parts, withdrawn) = start(history, job, raw.view_of(), state, change, launch)?
     let _ = parts.read_ledger(history, state, change, std.u64.MAX, std.u64.MAX)?
-    parts
+    (parts, capture(selected, parent, db, job.height, state, withdrawn)?)
 }
 
 // Builds the rows of the block of `job` from the private ledger, which replays towards it in bounded
@@ -524,8 +532,7 @@ priv fn from_source(mut index: bfhistory.Index, mut data: Context, db: store.Sto
 }
 
 // Builds the rows of `staged` until `deadline`, and once they are whole writes them; many rows go
-// into the index in slices until the deadline, too. The rows of the tip wait until the ledger
-// database holds it; those of an earlier block go without that wait.
+// into the index in slices too. A later block cannot make this block durable.
 priv fn publish(mut index: bfhistory.Index, mut data: Context, db: store.Store, history: chainstore.History,
     mut live: ledger.State, mut pool: mempool.Pool, move staged: Staged, deadline: u64) -> Progress
     needs { store.Native, headers.Native } fails { apitypes.Error } {
@@ -562,8 +569,7 @@ priv fn publish(mut index: bfhistory.Index, mut data: Context, db: store.Store, 
         }
         staged.writes = .Some(parts.into_writes())
     }
-    let tip = staged.job.height == db.height()
-    let waits = tip && !db.settled()
+    let waits = staged.job.height > db.durable_height()
     if staged.writes.take() is .Some(rows) {
         if rows.len() > SLICED_ROWS {
             staged.append = .Some(index.stage(db, staged.job, move rows)?)
@@ -717,16 +723,15 @@ priv fn Context.save(mut data: Context, mut index: bfhistory.Index, deadline: u6
     index.discard_checkpoint(move write)
 }
 
-// The supply at the block of `height`, when it is the tip of `db`, taken now: the ledger moves on
-// while its rows are staged.
+// A block can become the durable tip even after the live ledger has moved on.
 priv fn capture(selected: Option<(wire.Tip, bfnetwork.Supply)>, parent: wire.Tip, db: store.Store, height: u64,
     state: ledger.State, withdrawn: Option<u64>) -> Option<(wire.Tip, bfnetwork.Supply)> fails { apitypes.Error } {
-    if height != db.height() { return .None }
+    if height < db.durable_height() { return .None }
     let update: Option<(bfnetwork.Supply, u64)> =
         if withdrawn is .Some(amount) && selected is .Some((at, prior)) && at == parent {
             .Some((prior, amount))
         } else { .None }
-    .Some((db.tip(), totals(state, update)?))
+    .Some((state.point(), totals(state, update)?))
 }
 
 // A fully indexed tip is seen before mempool admission or with a private

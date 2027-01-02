@@ -222,7 +222,9 @@ Each listener takes up to 128 connections at once. One more gets HTTP 503, unles
 
 `/health` on the Ogmios port counts sessions and messages as Ogmios 7.0.0 does. Marrow computes the sync value at each request. When the chain stalls, the value falls and the status changes from 200 to 202. Ogmios 7.0.0 keeps the value of the last tip.
 
-Blockfrost builds its history under `blockfrost/` in the Marrow database. It follows the blocks that the relay commits. A new index format starts a separate history and keeps the old one. Allow space for both. The first build can take longer than sync. A history request waits while the index takes the newest blocks. It returns HTTP 503 while the index is more than 16 blocks behind. The relay can still serve peers. Check the log if the index stops.
+Blockfrost builds its history under `blockfrost/` in the Marrow database. It follows the blocks that the relay commits. A new index format starts a separate history and keeps the old one. Allow space for both. The first build can take longer than sync.
+
+A history request waits for the block height that the relay selected when it took the request. The reply uses the newest committed tip that the index matches. A later block in the write queue does not delay that reply. After a rollback, the new branch applies. A mempool request also waits for the pool and the index to agree on the selected tip. History requests return HTTP 503 while the index is more than 16 blocks behind. The relay can still serve peers. Check the log if the index stops.
 
 Format 5 includes Byron boundary blocks in epoch counts, times and block lists. A boundary block has a hash but no slot or block number in Blockfrost. Before Alonzo, epoch parameters have `cost_models: null` and no `cost_models_raw` field.
 

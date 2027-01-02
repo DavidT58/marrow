@@ -98,6 +98,19 @@ pub fn CloseReason.name(why: CloseReason) -> str {
     }
 }
 
+/// What failed on a `.Failed` connection: see [[Reactor.failure]].
+@derive(Copy, Eq, Show)
+pub enum Failure {
+    /// The peer closed it: a read or a write met a reset or a broken pipe (`ECONNRESET`, `EPIPE`).
+    PeerClosed,
+    /// A read failed otherwise, for example on a connection that timed out.
+    Read,
+    /// A write failed otherwise.
+    Write,
+    /// The socket could not be watched.
+    Watch,
+}
+
 /// A change to one connection, named by its id.
 @derive(Copy)
 pub enum Event {
@@ -238,6 +251,8 @@ pub linear struct Reactor {
     priv budget: u64 = 0,
     /// The connections whose buffered input waits, in order.
     priv later: Vec<u64> = [],
+    /// The `.Failed` connections since the last turn began.
+    priv failures: Map<u64, Failure> = Map.new(),
 }
 
 pub fn Reactor.open(limits: Limits) -> Reactor
@@ -582,6 +597,12 @@ pub fn Reactor.stats(r: Reactor) -> Stats {
     r.stats
 }
 
+/// What failed on `conn`, which closed as `.Failed` since the last [[Reactor.turn]] began, in that
+/// turn or after it.
+pub fn Reactor.failure(r: Reactor, conn: u64) -> Option<Failure> {
+    r.failures.lookup(conn)
+}
+
 /// The `listen_tcp` or `listen_unix` call that accepted `conn`, counted from 0 in call order.
 /// `None` for an adopted or a closed connection.
 pub fn Reactor.listener(r: Reactor, conn: u64) -> Option<u64> {
@@ -624,6 +645,7 @@ pub fn Reactor.turn(
     on_input: (u64, [u8], mut std.bytes.Bytes) -> Step,
 ) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     r.filled = false
+    r.failures.clear()
     r.budget = r.limits.turn_in
     // Input that waited for this turn goes first.
     for slot in std.mem.replace(mut r.later, []) {
@@ -650,7 +672,12 @@ pub fn Reactor.turn(
             let slot = tag & SLOT
             if r.peers[slot].held && (ready.hangup || ready.error) && r.peers[slot].pending() == 0 {
                 // Nothing is read from it, so no read would end it.
-                r.close(slot, if ready.error { .Failed } else { .Eof }, mut events)
+                if ready.error {
+                    let failure = r.broken(slot)
+                    r.close_failed(slot, failure, mut events)
+                } else {
+                    r.close(slot, .Eof, mut events)
+                }
             } else {
                 r.service(slot, ready.readable, mut events, on_input)
             }
@@ -933,7 +960,7 @@ priv fn Reactor.read(
             r.process(slot, mut events, on_input)
         },
         .Err(e) => if !(e.kind is .WouldBlock) {
-            r.close(slot, .Failed, mut events)
+            r.close_failed(slot, failure_of(e.kind, .Read), mut events)
         },
     }
 }
@@ -1008,7 +1035,7 @@ priv fn Reactor.flush(mut r: Reactor, slot: u64, mut events: Vec<Event>) needs {
             }
         },
         .Err(e) => if !(e.kind is .WouldBlock) {
-            r.close(slot, .Failed, mut events)
+            r.close_failed(slot, failure_of(e.kind, .Write), mut events)
         },
     }
 }
@@ -1024,7 +1051,7 @@ priv fn Reactor.settle(mut r: Reactor, slot: u64, mut events: Vec<Event>)
     if r.peers[slot].closing is .Some(why) && r.peers[slot].pending() == 0 {
         r.close(slot, why, mut events)
     } else if (try r.watch(slot)) is .Err(_) {
-        r.close(slot, .Failed, mut events)
+        r.close_failed(slot, .Watch, mut events)
     }
 }
 
@@ -1043,6 +1070,33 @@ priv fn Reactor.watch(mut r: Reactor, slot: u64) needs { std.sys.Poll } fails { 
         std.sys.Poll.modify_fd(mut r.poller, fd.borrow(), std.sys.Token { raw: r.peers[slot].id }, want)?
         r.peers[slot].watch = want
     }
+}
+
+priv fn failure_of(kind: std.sys.IoKind, otherwise: Failure) -> Failure {
+    match kind {
+        .BrokenPipe => .PeerClosed,
+        .Other { code } if code == std.os.ECONNRESET || code == std.os.EPIPE => .PeerClosed,
+        _ => otherwise,
+    }
+}
+
+// A held connection with a poll error is about to close. Check SO_ERROR
+// without draining the receive queue or charging data to the read budget.
+priv fn Reactor.broken(r: Reactor, slot: u64) -> Failure needs { std.sys.Net } {
+    let .Some(fd) = r.fds[slot] else { return .Watch }
+    // connect_finish reads SO_ERROR before applying TCP options.
+    match try std.sys.Net.connect_finish(fd) {
+        .Err(e) => failure_of(e.kind, .Read),
+        .Ok(_) => .Watch,
+    }
+}
+
+/// Closes a connection as `.Failed` and keeps why for [[Reactor.failure]].
+priv fn Reactor.close_failed(mut r: Reactor, slot: u64, failure: Failure, mut events: Vec<Event>)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    r.failures.insert(r.peers[slot].id, failure)
+    r.close(slot, .Failed, mut events)
 }
 
 priv fn Reactor.close(mut r: Reactor, slot: u64, why: CloseReason, mut events: Vec<Event>)

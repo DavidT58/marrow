@@ -65,13 +65,16 @@ pub enum Verdict {
     Reject,
 }
 
-/// The bytes of the SDUs of the mini-protocols since the start, SDU headers included and without
-/// the handshake: by protocol number (up to 10) and by the side of this node in the protocol, `[0]`
-/// its initiator and `[1]` its responder.
+/// The mux counters of node 11 since the start: the bytes of the SDUs of the mini-protocols, SDU
+/// headers included and without the handshake, by protocol number (up to 10) and by the side of
+/// this node in the protocol, `[0]` its initiator and `[1]` its responder, and how the muxes
+/// failed, those of node-to-node connections apart from those of node-to-client ones.
 @derive(Copy)
 pub struct Traffic {
     pub sent: [[u64; 2]; 11] = [[0; 2]; 11],
     pub received: [[u64; 2]; 11] = [[0; 2]; 11],
+    pub peer_failures: Failures = Failures {},
+    pub local_failures: Failures = Failures {},
 }
 
 /// The sum of the counts of `a` and `b`.
@@ -83,7 +86,50 @@ pub fn Traffic.plus(a: Traffic, b: Traffic) -> Traffic {
             out.received[number][side] += b.received[number][side]
         }
     }
+    out.peer_failures = a.peer_failures.plus(b.peer_failures)
+    out.local_failures = a.local_failures.plus(b.local_failures)
     out
+}
+
+/// How muxes failed, as network-mux counts them (`Failures`): each connection once, for what ended
+/// it. Only a connection with an accepted handshake runs a mux. A close that this side chose, or a
+/// shutdown, counts nothing.
+@derive(Copy, Eq, Show)
+pub struct Failures {
+    /// The peer took no output in time.
+    pub write_timeouts: u64 = 0,
+    /// A write failed, but not because the peer closed.
+    pub write_errors: u64 = 0,
+    /// An SDU that started to arrive did not come whole in time.
+    pub read_timeouts: u64 = 0,
+    /// Input above the limit of a mini-protocol or of the connection.
+    pub overruns: u64 = 0,
+    /// An SDU that the mux cannot take: an empty one, protocol 0 again, or a mini-protocol or a
+    /// direction that the connection does not run.
+    pub protocol_errors: u64 = 0,
+    /// A read failed, but not because the peer closed.
+    pub read_errors: u64 = 0,
+    /// The peer closed: its end of stream while a mini-protocol ran, or a reset or a broken pipe.
+    pub peer_closed: u64 = 0,
+    /// Any other end, for example a socket that could not be watched.
+    pub other_errors: u64 = 0,
+    /// A mini-protocol ended the connection: a message that is not well-formed or that the caller
+    /// refused, its time limit, or a KeepAlive answer that was not asked for.
+    pub mini_protocols: u64 = 0,
+}
+
+priv fn Failures.plus(a: Failures, b: Failures) -> Failures {
+    Failures {
+        write_timeouts: a.write_timeouts + b.write_timeouts,
+        write_errors: a.write_errors + b.write_errors,
+        read_timeouts: a.read_timeouts + b.read_timeouts,
+        overruns: a.overruns + b.overruns,
+        protocol_errors: a.protocol_errors + b.protocol_errors,
+        read_errors: a.read_errors + b.read_errors,
+        peer_closed: a.peer_closed + b.peer_closed,
+        other_errors: a.other_errors + b.other_errors,
+        mini_protocols: a.mini_protocols + b.mini_protocols,
+    }
 }
 
 // Counts `bytes` of `protocol` for the side of this node: `ours` as in [[Protocol]].
@@ -110,6 +156,23 @@ pub enum Fault {
     Caller { protocol: u16 },
 }
 
+/// How a connection ended, for the [[Failures]] of [[Traffic]]: see [[Ingress.closed]].
+@derive(Copy)
+pub enum Ending {
+    /// This side closed it, or shut down.
+    Chosen,
+    /// The socket ended for `why`; for `.Failed`, with what [[transport.Reactor.failure]] says.
+    Socket { why: transport.CloseReason, failure: Option<transport.Failure> },
+    /// The mux or the caller refused its input.
+    Fault(Fault),
+    /// A mini-protocol did not answer in time, or answered what was not asked for.
+    MiniProtocol,
+    /// An SDU did not come whole in time.
+    ReadTimeout,
+    /// The peer took no output in time.
+    WriteTimeout,
+}
+
 @derive(Copy)
 priv enum Phase {
     Proposing,
@@ -127,6 +190,8 @@ priv struct Channel {
     buffered: u64 = 0,
     /// When the unfinished message started, while `buffered > 0`.
     since: u64 = 0,
+    /// A message passed since the last MsgDone: the mini-protocol runs.
+    running: bool = false,
 }
 
 /// The SDU whose messages are being delivered. Its payload stays in the reactor's input until each
@@ -159,6 +224,8 @@ priv struct Conn {
     /// Since when the caller has not read this connection: the clocks of its unfinished input stop.
     held_since: Option<u64>,
     fault: Option<Fault>,
+    /// This side ends it in order: nothing that happens to it counts as a failure.
+    left: bool = false,
 }
 
 /// The mux state of the connections of one reactor.
@@ -288,7 +355,24 @@ pub fn Ingress.event(mut g: Ingress, event: transport.Event, now_ns: u64) -> Opt
             }
             .None
         },
-        .Closed { conn, .. } => g.forget(conn),
+        .Closed { conn, why } => g.closed(conn, .Socket { why, failure: .None }),
+    }
+}
+
+/// Forgets `conn`, which ended as `ending` says, counts how its mux failed and answers why the
+/// ingress rejected it. [[Ingress.event]] does this for `.Closed`, without what the reactor knows
+/// of a `.Failed` one.
+pub fn Ingress.closed(mut g: Ingress, conn: u64, ending: Ending) -> Option<Fault> {
+    if g.index.lookup(conn) is .Some(i) {
+        g.count_end(i, ending)
+    }
+    g.forget(conn)
+}
+
+/// This side ends `conn` in order: what happens to it from now on counts no failure.
+pub fn Ingress.leave(mut g: Ingress, conn: u64) {
+    if g.index.lookup(conn) is .Some(i) {
+        g.conns[i].left = true
     }
 }
 
@@ -354,9 +438,17 @@ pub fn Ingress.held(g: Ingress, conn: u64) -> u64 {
 
 pub fn Ingress.traffic(g: Ingress) -> Traffic { g.traffic }
 
-/// Counts a message of `length` bytes that this side cut into SDUs on `protocol`, `ours` as in
+/// Counts `message`, which this side cut into SDUs on `protocol` of `conn`, `ours` as in
 /// [[Protocol]].
-pub fn Ingress.sent(mut g: Ingress, protocol: u16, ours: bool, length: u64) {
+pub fn Ingress.sent(mut g: Ingress, conn: u64, protocol: u16, ours: bool, message: [u8]) {
+    g.framed(protocol, ours, message.len())
+    if g.index.lookup(conn) is .Some(i) && g.channel(i, protocol, ours) is .Some(c) {
+        g.conns[i].channels[c].running = !is_done(protocol, message)
+    }
+}
+
+// Counts a message of `length` bytes with the headers of its SDUs.
+priv fn Ingress.framed(mut g: Ingress, protocol: u16, ours: bool, length: u64) {
     let headers = wire.PREFIX * ((length + SDU - 1) / SDU)
     count(mut g.traffic.sent, protocol, ours, length + headers)
 }
@@ -375,7 +467,7 @@ pub fn Ingress.take_finished(mut g: Ingress) -> Vec<u64> {
 pub fn Ingress.deadline(g: Ingress) -> Option<u64> {
     let best: Option<u64> = .None
     for conn in g.conns {
-        if conn.deadline(g.limits) is .Some(at) {
+        if conn.deadline(g.limits) is .Some((at, _)) {
             best = sooner(best, at)
         }
     }
@@ -383,12 +475,13 @@ pub fn Ingress.deadline(g: Ingress) -> Option<u64> {
 }
 
 /// The connections past a deadline at `now_ns`. Drop each one with
-/// [[transport.Reactor.drop_conn]]. The ingress forgets them now.
+/// [[transport.Reactor.drop_conn]]. The ingress counts why and forgets them now.
 pub fn Ingress.expired(mut g: Ingress, now_ns: u64) -> Vec<u64> {
     let ids: Vec<u64> = []
-    for conn in g.conns {
-        if conn.deadline(g.limits) is .Some(at) && at <= now_ns {
-            ids.push(conn.id)
+    for i in 0..g.conns.len() {
+        if g.conns[i].deadline(g.limits) is .Some((at, ending)) && at <= now_ns {
+            ids.push(g.conns[i].id)
+            g.count_end(i, ending)
         }
     }
     for id in ids {
@@ -562,6 +655,7 @@ priv fn Ingress.drain(
     }
     let size: u64 = bytes.len()
     let used: u64 = size - sdu.carried
+    let ended: bool = is_done(protocol, bytes)
     g.reply.clear()
     let verdict: Verdict = deliver(Message { conn: g.conns[i].id, protocol, ours: spec.ours, version: sdu.version, bytes }, mut g.reply)
     if verdict == .Reject {
@@ -570,7 +664,9 @@ priv fn Ingress.drain(
     if (try segments(mut out, now_ns, protocol, spec.ours, g.reply.view_of())) is .Err(_) {
         fail .Framing
     }
-    g.sent(protocol, spec.ours, g.reply.len())
+    g.framed(protocol, spec.ours, g.reply.len())
+    // MsgDone ends the mini-protocol, from the peer or in the reply.
+    g.conns[i].channels[c].running = if g.reply.is_empty() { !ended } else { !is_done(protocol, g.reply.view_of()) }
     g.conns[i].channels[c].buffered -= size
     // A delivery is progress: what is still unfinished gets a new stall clock.
     g.conns[i].channels[c].since = now_ns
@@ -615,24 +711,26 @@ priv fn Ingress.forget(mut g: Ingress, conn: u64) -> Option<Fault> {
     }
 }
 
-priv fn Conn.deadline(c: Conn, limits: Limits) -> Option<u64> {
-    let best: Option<u64> = .None
+/// The earliest deadline of `c` and how the connection ends at it.
+priv fn Conn.deadline(c: Conn, limits: Limits) -> Option<(u64, Ending)> {
+    let best: Option<(u64, Ending)> = .None
     if !(c.phase is .Ready { .. }) {
-        best = sooner(best, c.opened.saturating_add(limits.handshake_ns))
+        best = earlier(best, c.opened.saturating_add(limits.handshake_ns), .Chosen)
     }
     if c.paused_since is .Some(t) {
-        best = sooner(best, t.saturating_add(limits.stall_ns))
+        best = earlier(best, t.saturating_add(limits.stall_ns), .WriteTimeout)
     }
     // While the caller does not read, unfinished input cannot go on.
     if c.held_since is .Some(_) {
         return best
     }
     if c.sdu_since is .Some(t) {
-        best = sooner(best, t.saturating_add(limits.stall_ns))
+        best = earlier(best, t.saturating_add(limits.stall_ns), .ReadTimeout)
     }
+    // An unfinished message is its mini-protocol's time limit.
     for channel in c.channels {
         if channel.buffered > 0 {
-            best = sooner(best, channel.since.saturating_add(limits.stall_ns))
+            best = earlier(best, channel.since.saturating_add(limits.stall_ns), .MiniProtocol)
         }
     }
     best
@@ -643,4 +741,82 @@ priv fn sooner(best: Option<u64>, at: u64) -> Option<u64> {
         .Some(b) if b <= at => .Some(b),
         _ => .Some(at),
     }
+}
+
+priv fn earlier(best: Option<(u64, Ending)>, at: u64, ending: Ending) -> Option<(u64, Ending)> {
+    match best {
+        .Some((b, _)) if b <= at => best,
+        _ => .Some((at, ending)),
+    }
+}
+
+/// Counts what ended the mux of connection `i`, if it runs one that this side did not leave.
+priv fn Ingress.count_end(mut g: Ingress, i: u64, ending: Ending) {
+    if !(g.conns[i].phase is .Ready { .. }) || g.conns[i].left {
+        return
+    }
+    // The reactor closed a connection whose input the ingress refused.
+    let cause: Ending = match ending {
+        .Socket { .. } => if g.conns[i].fault is .Some(fault) { .Fault(fault) } else { ending },
+        _ => ending,
+    }
+    let running: bool = g.conns[i].channels.any({ channel => channel.running || channel.buffered > 0 })
+    if is_local(g.profiles[g.conns[i].profile]) {
+        tally(mut g.traffic.local_failures, cause, running)
+    } else {
+        tally(mut g.traffic.peer_failures, cause, running)
+    }
+}
+
+// As network-mux `muxerFailure`, `demuxerFailure` and `countMiniProtocolFailure`. `running`: a
+// mini-protocol ran or input was unfinished.
+priv fn tally(mut f: Failures, cause: Ending, running: bool) {
+    match cause {
+        .Chosen => {},
+        .Socket { why, failure } => match why {
+            // An end of stream after every mini-protocol ended stops the mux in order.
+            .Eof => if running { f.peer_closed += 1 },
+            .Truncated => { f.peer_closed += 1 },
+            .Failed => match failure {
+                .Some(.PeerClosed) => { f.peer_closed += 1 },
+                .Some(.Read) => { f.read_errors += 1 },
+                .Some(.Write) => { f.write_errors += 1 },
+                .Some(.Watch) | .None => { f.other_errors += 1 },
+            },
+            // Refused input without a fault of the ingress: a frame above `max_in`.
+            .Rejected => { f.protocol_errors += 1 },
+            .Dropped | .Shutdown | .Deadline => {},
+        },
+        .Fault(fault) => match fault {
+            .Handshake | .Framing | .Disabled { .. } => { f.protocol_errors += 1 },
+            .Overflow { .. } => { f.overruns += 1 },
+            .Malformed { .. } | .Caller { .. } => { f.mini_protocols += 1 },
+        },
+        .MiniProtocol => { f.mini_protocols += 1 },
+        .ReadTimeout => { f.read_timeouts += 1 },
+        .WriteTimeout => { f.write_timeouts += 1 },
+    }
+}
+
+// Node-to-client connections run local chain sync (5), local tx submission (6), local state query
+// (7) or local tx monitor (9); node-to-node ones run none of these.
+priv fn is_local(profile: Profile) -> bool {
+    profile.protocols.any({ spec => spec.number == 5 || spec.number == 6 || spec.number == 7 || spec.number == 9 })
+}
+
+// Whether `message` is MsgDone, which ends mini-protocol `protocol`: an array of its tag alone.
+priv fn is_done(protocol: u16, message: [u8]) -> bool {
+    if message.len() != 2 || message[0] != 0x81 {
+        return false
+    }
+    let tag: u8 = match protocol {
+        2 | 5 | 7 => 7,
+        3 => 1,
+        4 => 4,
+        6 => 3,
+        8 | 10 => 2,
+        9 => 0,
+        _ => return false,
+    }
+    message[1] == tag
 }

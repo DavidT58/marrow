@@ -250,6 +250,8 @@ test "each connection is announced, opened before its messages and closed once, 
             .Closed { conn: local_id, cause: .Socket(.Eof) },
         ]
         assert history(notes, local_id) == expected
+        // The client closed while its state query and its monitor ran.
+        assert h.traffic().local_failures == ingress.Failures { peer_closed: 1 }
 
         // This side starts keep alive on a duplex peer, but not on an initiator-only one.
         assert h.send(peer_id, 8, true, b"\x82\x00\x19\x00\x01")?
@@ -320,6 +322,9 @@ test "version queries and refusals are answered on both listeners, without a ses
             let seen = history(notes, id)
             assert seen.len() == 2 && seen[0] is .Accepted { .. }
         }
+        // No mux runs before an accepted handshake.
+        assert h.traffic().local_failures == ingress.Failures {}
+        assert h.traffic().peer_failures == ingress.Failures {}
         let _ = h.shutdown(0, { _, _ => .Continue })
     }
 }
@@ -372,6 +377,7 @@ test "clients that do not read are dropped, and each turn still answers the othe
             assert cause_of(notes, id) == .Some(.Expired)
         }
         assert rounds > 10 && cause_of(notes, fast_id) == .None
+        assert h.traffic().local_failures == ingress.Failures { write_timeouts: 3 }
         let drain = h.shutdown(0, { _, _ => .Continue })
         assert drain.stats.peak_out <= 32_768 + 16_000 + 2 * wire.PREFIX
     }
@@ -424,6 +430,7 @@ test "output that makes progress is not stalled, however long it stays above out
         }
         assert total == block.len() && std.perf.now_ns() - started > 1_000_000_000
         assert closing(mut h, id, mut notes)? == .Local
+        assert h.traffic().local_failures == ingress.Failures {}
         let _ = h.shutdown(0, { _, _ => .Continue })
     }
 }
@@ -479,6 +486,7 @@ test "a paused connection keeps its unread requests while its reply drains, and 
         }
         assert total == 2 * block.len() && std.perf.now_ns() - started > 1_000_000_000
         assert cause_of(notes, silent_id) == .Some(.Expired)
+        assert h.traffic().local_failures == ingress.Failures { write_timeouts: 1 }
         let drain = h.shutdown(0, { _, _ => .Continue })
         assert drain.stats.pauses >= 2
     }
@@ -582,6 +590,7 @@ test "a deadline ends the wait of an idle hub" {
             }?
         }
         assert cause_of(notes, last_accepted(notes)) == .Some(.Expired)
+        assert h.traffic().peer_failures == ingress.Failures {}
         assert std.perf.now_ns() - started >= 200_000_000
         let _ = h.shutdown(0, { _, _ => .Continue })
     }
@@ -651,6 +660,9 @@ test "faults and refusals by the caller end only their connection, a full listen
         }
         assert got.is_empty() && last_accepted(notes) == first_id
         assert h.session(kept_id) is .Some(_) && h.session(first_id) is .Some(_)
+        // The wrong protocol and the refused message; the listener's own refusals are no failure.
+        assert h.traffic().local_failures == ingress.Failures { protocol_errors: 1, mini_protocols: 1 }
+        assert h.traffic().peer_failures == ingress.Failures {}
         let _ = h.shutdown(0, { _, _ => .Continue })
     }
 }
@@ -717,6 +729,7 @@ test "finish sends the output first, and drop_conn discards it" {
         assert !pull(gone, mut rest) && rest.is_empty()
         assert h.stats().sent_bytes == flushed.sent_bytes
 
+        assert h.traffic().local_failures == ingress.Failures {}
         let drain: transport.Drain = h.shutdown(0, { notice, _ =>
             record(notice, mut notes)
             .Continue
@@ -942,6 +955,64 @@ test "pending shows the queued output, and only a whole SDU moves last_segment_n
             assert pull(fd, mut got)
         }
         assert h.pending(id + 1000) == 0 && h.last_segment_ns(id + 1000) == 0
+        let _ = h.shutdown(0, { _, _ => .Continue })
+    }
+}
+
+@timeout(ms: 20000)
+test "a close after MsgDone, and our own closes, are no failure; other closes count once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "mt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = tmp.join("s")?
+        let notes: Vec<Note> = []
+        let h = Hub.open(profiles()?, Limits {})?
+        errdefer { let _ = h.shutdown(0, { _, _ => .Continue }) }
+        h.listen_unix(path, 384, 0, 8)?
+        let port: u16 = h.listen_tcp(std.sys.SocketAddr.localhost(0), 1, 8)?
+        let deadline: u64 = std.perf.now_ns() + 10 * SECOND
+
+        // MsgAcquire, then MsgDone or nothing, then the client closes. Nothing replies, so its
+        // close ends the stream with nothing unread.
+        let cases: Vec<(Vec<u8>, u64)> = [(b"\x81\x08\x81\x07", 2), (b"\x81\x08", 1)]
+        for case in cases {
+            let id: u64 = {
+                let fd = dial_unix(path)?
+                defer std.sys.Net.close_quiet(move fd)
+                let id: u64 = connect(mut h, fd, local_proposal().view_of(), mut notes)?
+                write_all(fd, sdu(7, false, case.0.view_of())?)?
+                while history(notes, id).len() < 2 + case.1 {
+                    assert std.perf.now_ns() < deadline
+                    h.turn(.Some(1_000_000)) { notice, _ =>
+                        record(notice, mut notes)
+                        .Continue
+                    }?
+                }
+                id
+            }
+            assert closing(mut h, id, mut notes)? == .Socket(.Eof)
+        }
+        assert h.traffic().local_failures == ingress.Failures { peer_closed: 1 }
+
+        let dropped = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move dropped)
+        let dropped_id: u64 = connect(mut h, dropped, local_proposal().view_of(), mut notes)?
+        assert h.drop_conn(dropped_id)
+        assert closing(mut h, dropped_id, mut notes)? == .Local
+        let finished = dial_unix(path)?
+        defer std.sys.Net.close_quiet(move finished)
+        let finished_id: u64 = connect(mut h, finished, local_proposal().view_of(), mut notes)?
+        assert h.finish(finished_id)
+        assert closing(mut h, finished_id, mut notes)? == .Local
+
+        // A node-to-node peer that resets its connection.
+        let peer = dial_tcp(port)?
+        defer std.sys.Net.close_quiet(move peer)
+        let peer_id: u64 = connect(mut h, peer, peer_proposal().view_of(), mut notes)?
+        reset(peer)?
+        assert closing(mut h, peer_id, mut notes)? == .Socket(.Failed)
+        assert h.traffic().peer_failures == ingress.Failures { peer_closed: 1 }
+        assert h.traffic().local_failures == ingress.Failures { peer_closed: 1 }
         let _ = h.shutdown(0, { _, _ => .Continue })
     }
 }

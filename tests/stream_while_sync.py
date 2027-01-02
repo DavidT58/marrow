@@ -26,10 +26,11 @@ Compare both complete JSON results with the respective stock node socket results
 
 With --saturate (which implies --api), the run then fills every scan reader of Marrow: four
 WebSocket clients acquire one point and take the whole set slowly, and a fifth sends the same
-query, which must wait. While the four are open, unrelated clients read an output of a new block,
-and the stock reader gets that block. Then one of the four drops its connection: the fifth takes
-its reader and reads the stock answer at the point, while the other three stay open. One of them
-then reads all, one closes with the WebSocket handshake and one drops. The closing client must
+query, which must wait. While the four are open, unrelated clients read by reference and by
+address at a new block, and the stock reader gets that block. Then one of the four drops its
+connection: the fifth takes its reader and reads the stock answer at the point, while the other
+three stay open. One of them then reads all, one closes with the WebSocket handshake and one
+drops. The closing client must
 free its reader and snapshot before it drains the bytes that precede the close echo.
 
 
@@ -246,14 +247,14 @@ class HeldReply(cluster.Cluster):
         made = {(bytes.fromhex(tx.id), i) for tx in txs for i in range(len(tx.outputs))}
         return txs, spent, made
 
-    def spend(self, label, k):
+    def spend(self, label, k, change=None):
         """A transaction of the payer of [[spending]] that spends SPENT genesis outputs all over
         the UTxO set, and those outputs. Each `k` below len(funds) // SPENT gives others."""
         key = self.run / 'testnet/utxo-keys/utxo1/utxo.skey'
         refs = sorted(self.funds)  # the order of the ledger's UTxO set
         chosen = refs[k::len(refs) // SPENT][:SPENT]
         inputs = [wallet.Output(f'{ref.hex()}#0', FUND, key) for ref in chosen]
-        return self.payer.build(label, inputs, [FUND] * MADE), chosen
+        return self.payer.build(label, inputs, [FUND] * MADE, change=change), chosen
 
     def scenario(self):
         txs, spent, made = self.spending()
@@ -366,7 +367,9 @@ class HeldReply(cluster.Cluster):
         import builtin_api as api
         # Each session of the checks above is closed: no reader or snapshot of theirs remains.
         self.until('the store frees every snapshot', lambda: relay.sync_metrics()['snapshots'] == 0, 30)
-        tx, _ = self.spend('saturate', TXS)  # other genesis outputs than those of the checks above
+        # The payer has more than one page. The change address has just one output.
+        change = self.payer.address_of(self.payer.other)
+        tx, _ = self.spend('saturate', TXS, change)
         refs = [{'transaction': {'id': tx.id}, 'index': 0}]
         with self.session('relay') as node:
             acquire(node, [8])
@@ -417,7 +420,16 @@ class HeldReply(cluster.Cluster):
             assert new_number > number, f'the tip is still block {new_number}'
             with self.session('producer1', new) as stock:
                 found = stock.result(governance.CONWAY, [15, frozenset([(bytes.fromhex(tx.id), 0)])])
-            assert rows == api.ogmios_utxo(api.decode_utxo(found)), rows
+                outputs = api.decode_utxo(found)
+                address = outputs[tx.id, 0].address
+                by_address = stock.result(governance.CONWAY, [6, frozenset([address])])
+                returned = stock.result(governance.CONWAY, [15, frozenset([(bytes.fromhex(tx.id), MADE)])])
+            assert rows == api.ogmios_utxo(outputs), rows
+            change_rows = small('change_http_s', lambda: api.http_result(api_stream.METHOD, {'addresses': [change]}))
+            assert change_rows == api.ogmios_utxo(api.decode_utxo(returned)) and len(change_rows) == 1, change_rows
+            params = {'addresses': [api.address_text(address)]}
+            actual = small('address_http_s', lambda: api.http_result(api_stream.METHOD, params))
+            assert actual == api.ogmios_utxo(api.decode_utxo(by_address)) and len(actual) > 128, actual
             self.until('the stock reader holds the new tip', lambda: self.holds('reader', new), 60)
             still = gauges(api_stream.READERS, True)
             assert still, f'the scans no longer hold every reader: {relay.sync_metrics()}'

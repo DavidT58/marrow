@@ -5,11 +5,12 @@
 /// close and the PeerSharing and KeepAlive responses to this side.
 ///
 /// `.Active` asks the caller to run the hot protocols on a session; the peer counts as hot from
-/// then on, and a caller that cannot start them drops the connection. A demotion to warm keeps the
-/// connection: after `.Quiesce` the caller ends its hot protocols in order and calls
-/// [[Manager.quiesced]]; KeepAlive, PeerSharing and the peer's own protocols go on, and `peers`
-/// sees the peer warm from then on. The caller does the same without `.Quiesce` when the hot
-/// protocols end by themselves, after [[Manager.exited]].
+/// then on, and a caller that cannot start them drops the connection. It comes once the connection
+/// [[admits]] the caller's first message. A demotion to warm keeps the connection: after `.Quiesce`
+/// the caller ends its hot protocols in order and calls [[Manager.quiesced]]; KeepAlive,
+/// PeerSharing and the peer's own protocols go on, and `peers` sees the peer warm from then on. The
+/// caller does the same without `.Quiesce` when the hot protocols end by themselves, after
+/// [[Manager.exited]].
 ///
 /// A duplex incoming connection takes the place of a dial when `peers` connects its exact address,
 /// so a local root behind a firewall connects only this way. Nothing goes out on it before that.
@@ -27,11 +28,11 @@ pub const INCOMING: u64 = 1u64 << 63
 /// not in the uplink's poller.
 priv const RESOLVE_STEP: u64 = 20
 /// The uplink's KeepAlive defaults, for the incoming connections that the manager takes: from a
-/// response to the next ping, the longest wait for a response, and after how long a ping that did
-/// not fit in the output queue goes again.
+/// response to the next ping and the longest wait for a response.
 priv const KEEP_ALIVE_MS: u64 = 10_000
 priv const KEEP_ALIVE_LIMIT_MS: u64 = 60_000
-priv const KEEP_ALIVE_RETRY_MS: u64 = 100
+/// After how long a ping or an `.Active` that found no room in the output queue is tried again.
+priv const ROOM_RETRY_MS: u64 = 100
 /// The reference `deactivateTimeout`: how long the hot protocols that `.Quiesce` ends get.
 priv const DEACTIVATE_MS: u64 = 300_000
 /// The addresses of the host's interfaces are read again after this time: they change while the
@@ -44,7 +45,8 @@ priv const RELEASED_IDLE_MS: u64 = 97_000
 /// What the caller does or reads.
 @derive(Copy, Eq)
 pub enum Event {
-    /// Start ChainSync and TxSubmission2 (its `Init` is due) on this session.
+    /// Start ChainSync and TxSubmission2 (its `Init` is due) on this session. The connection
+    /// admits the `Init` when [[Manager.poll]] gives this.
     Active { peer: uplink.Peer }
     /// End the hot protocols on this connection, which stays open: send no new request, take each
     /// reply that is due (after AwaitReply, the RollForward or RollBackward), answer TxSubmission2
@@ -87,6 +89,8 @@ priv struct Link {
     open: bool = false
     /// The negotiated peer sharing of this connection.
     sharing: bool = false
+    /// `peers` wants the hot protocols, and `.Active` waits for room ([[Manager.activate]]).
+    starting: bool = false
     /// The caller runs the hot protocols.
     active: bool = false
     /// The deadline of [[Manager.quiesced]] after `.Quiesce`.
@@ -395,8 +399,9 @@ pub fn Manager.rtt(m: Manager, links: uplink.Uplink, id: u64) -> Option<u64> {
     m.links[i].ping.rtt_ns
 }
 
-/// Reads the resolver, closes what the caller's turn ended, takes the decisions of `peers` and
-/// pings the incoming connections.
+/// Reads the resolver, closes what the caller's turn ended, takes the decisions of `peers`, pings
+/// the incoming connections and then gives `.Active` for those that have room for the caller's
+/// first message.
 pub fn Manager.poll(mut m: Manager, mut dns: resolver.Resolver, mut links: uplink.Uplink, mut h: hub.Hub, now: u64)
     -> Vec<Event>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc }
@@ -450,8 +455,11 @@ pub fn Manager.poll(mut m: Manager, mut dns: resolver.Resolver, mut links: uplin
         }
     }
     m.expire_released(mut links, mut h, now)
-    if m.dirty || m.timer is .Some(at) && at <= now { m.decide(mut dns, mut links, mut h, now) }
+    let due = m.dirty || m.timer is .Some(at) && at <= now
+    if due { m.decide(mut dns, mut links, mut h, now) }
     m.keep_alive(mut links, mut h, now)
+    // After the last message that this poll sends, so that the room stays for the caller's.
+    if m.activate(links, h, now) || due { m.report() }
     m.dns_at = if m.lookups > 0 { dns.wakeup() } else { .None }
     std.mem.take(mut m.events)
 }
@@ -464,6 +472,7 @@ pub fn Manager.wakeup(m: Manager) -> Option<u64> {
         if link.asked is .Some(request) { next = sooner(next, request.1 + sharing.REPLY_TIMEOUT_MILLIS) }
         if link.ping_at() is .Some(at) { next = sooner(next, at) }
         if link.quiesce_by is .Some(at) { next = sooner(next, at) }
+        if link.starting { next = sooner(next, m.now + ROOM_RETRY_MS) }
     }
     for r in m.released { next = sooner(next, r.since + RELEASED_IDLE_MS) }
     if m.lookups > 0 { next = sooner(next, std.num.min(m.dns_at ?? m.now, m.now + RESOLVE_STEP)) }
@@ -524,7 +533,7 @@ priv fn Manager.reach(m: Manager, mut links: uplink.Uplink, address: std.sys.Soc
     .Some((id, .None))
 }
 
-/// Asks `peers` until it has nothing more to do, then reports the changes.
+/// Asks `peers` until it has nothing more to do.
 priv fn Manager.decide(mut m: Manager, mut dns: resolver.Resolver, mut links: uplink.Uplink, mut h: hub.Hub, now: u64)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc }
 {
@@ -540,7 +549,6 @@ priv fn Manager.decide(mut m: Manager, mut dns: resolver.Resolver, mut links: up
         }
     }
     m.timer = m.peers.wakeup()
-    m.report()
 }
 
 /// Takes the peer's own duplex connection of `address`, or dials it. `true` when it gave `peers` a
@@ -580,15 +588,14 @@ priv fn Manager.act(
         },
         .Connect { address, initiator_only, .. } => m.connect(mut links, mut h, address, initiator_only, now),
         .Activate { address, .. } => {
-            // A warm peer has an open link.
+            // A warm peer has an open link. [[Manager.activate]] answers at the end of the poll.
             if m.find(address) is .Some(i) && m.links[i].open && m.links[i].close == .No {
-                m.links[i].active = true
-                m.events.push(.Active { peer: uplink.Peer { id: m.links[i].id, address } })
-                m.peers.handle(now, .Activated { address })
+                m.links[i].starting = true
+                false
             } else {
                 m.peers.handle(now, .ActivateFailed { address })
+                true
             }
-            true
         },
         .Deactivate { address } => {
             let .Some(i) = m.find(address) else {
@@ -769,7 +776,7 @@ priv fn Manager.keep_alive(mut m: Manager, mut links: uplink.Uplink, mut h: hub.
         if at > now { continue }
         // While its output is full, a connection is not read and its response waits too.
         if !admits(links, h, id) {
-            m.links[i].ping.at = now + KEEP_ALIVE_RETRY_MS
+            m.links[i].ping.at = now + ROOM_RETRY_MS
             m.links[i].ping.late = false
         } else if m.links[i].ping.state == .Idle {
             let cookie = m.links[i].ping.cookie
@@ -782,7 +789,7 @@ priv fn Manager.keep_alive(mut m: Manager, mut links: uplink.Uplink, mut h: hub.
                     sent_ns: std.perf.now_ns(), rtt_ns: m.links[i].ping.rtt_ns,
                 }
             } else {
-                m.links[i].ping.at = now + KEEP_ALIVE_RETRY_MS
+                m.links[i].ping.at = now + ROOM_RETRY_MS
             }
         } else if m.links[i].ping.late {
             // The caller's turn after the last poll read no response either.
@@ -792,6 +799,25 @@ priv fn Manager.keep_alive(mut m: Manager, mut links: uplink.Uplink, mut h: hub.
             m.links[i].ping.late = true
         }
     }
+}
+
+/// Gives `.Active` for each link that waits for it and whose connection has room for the caller's
+/// first message. `true` when it gave one.
+priv fn Manager.activate(mut m: Manager, links: uplink.Uplink, h: hub.Hub, now: u64) -> bool {
+    let gave = false
+    for i in 0..m.links.len() {
+        let id = m.links[i].id
+        if !m.links[i].starting || !admits(links, h, id) { continue }
+        m.links[i].starting = false
+        m.links[i].active = true
+        let address = m.links[i].address
+        m.events.push(.Active { peer: uplink.Peer { id, address } })
+        m.peers.handle(now, .Activated { address })
+        gave = true
+    }
+    // `peers` decides again.
+    if gave { m.dirty = true }
+    gave
 }
 
 priv fn Manager.status_of(m: Manager, i: u64, id: u64) -> selector.Status {

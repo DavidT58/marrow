@@ -1,0 +1,241 @@
+/// The replies on a connection that both sides use leave room for this node's own messages, while
+/// the peer reads nothing and asks for more blocks than the connection and its sockets hold: on a
+/// connection that the peer dialed and on one that the node dialed.
+namespace serve
+
+/// A server at the origin of a devnet with a listener for peers, and its store.
+priv linear struct Relay {
+    s: Server
+    h: hub.Hub
+    db: store.Store
+    pool: mempool.Pool
+    state: ledger.State
+    magic: u32
+    dir: std.test.TempDir
+}
+
+priv fn Relay.open() -> Relay
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc, store.Native, headers.Native }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, profiles.Invalid, genesis.Error, ledger.Error,
+        headers.NativeFault, operator.Refused, store.Error, Error } {
+    let devnet = "fixtures/rejecttx/devnet-10.1.4-pv10"
+    let manifest = profiles.load(std.sys.Fs.read_text("$devnet/manifest.json")?)?
+    let launch = genesis.load(manifest, "$devnet/config.json", .Some("reject-devnet"))?
+    let state = ledger.start(launch, manifest.profiles[launch.profile], [7; 16])?
+    let dir = std.test.TempDir.new_in("/tmp", "du")?
+    errdefer std.test.TempDir.close_quiet(move dir)
+    let command = operator.parse(.CardanoNode, ["run", "--config", "$devnet/config.json", "--topology",
+        "$devnet/topology.json", "--database-path", dir.join("db")?, "--socket-path", dir.join("s")?])?
+    let .Run(settings) = move command else { fail Error { reason: "not a run command" } }
+    settings.relay = .Some(operator.Listen { hosts: ["127.0.0.1"], port: 0 })
+    let p = launch.parameters
+    let config = Config {
+        magic: p.network_magic, system_start_s: p.system_start, epoch_slots: p.byron.per_epoch,
+        local_version: state.local_version(), modern_clients: false, max_major: state.node.max_major,
+        sharing: false, sharing_seed: 1,
+    }
+    let s = Server.new(settings, config, manifest.profiles[launch.profile], launch, state)?
+    let db = store.open(dir.join("db")?, store.Identity {
+        network: "duplex", magic: p.network_magic, genesis: [p.hashes.byron], rollback_window: p.security_param,
+    }, true)?
+    errdefer db.close()
+    let h = listen_all(settings, config)?
+    let pool = mempool.Pool.new(mempool.Base.from_tip(.Origin),
+        mempool.Cost { bytes: 0, ex_memory: 0, ex_steps: 0, ref_script_bytes: 0, validation_micros: 0 }, [0; 16])
+    Relay { s, h, db, pool, state, magic: p.network_magic, dir }
+}
+
+priv fn Relay.close(move r: Relay) needs { store.Native, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let Relay { s, h, db, pool, dir, .. } = move r
+    let _ = s.shutdown(move h, mut db, mut pool, 0)
+    db.close()
+    std.test.TempDir.close_quiet(move dir)
+}
+
+/// One turn of the hub, delivering every notice to the server as the node does. Its closure
+/// captures whole variables, so this takes the parts of a [[Relay]] apart.
+priv fn turn_hub(mut h: hub.Hub, mut s: Server, mut db: store.Store, mut pool: mempool.Pool, time: eras.Timeline)
+    needs { headers.Native, store.Native, std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    h.turn(.Some(1_000_000)) { notice, mut reply =>
+        s.deliver(mut db, mut pool, time, notice, mut reply, { _ => false })
+    }?
+}
+
+priv fn Relay.turn(mut r: Relay)
+    needs { headers.Native, store.Native, std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    turn_hub(mut r.h, mut r.s, mut r.db, mut r.pool, r.state.time)?
+}
+
+/// Stores 16 blocks of 90,000 bytes, about the largest mainnet block, as the chain, and frames 16
+/// requests of the peer for all of them: 23 MB.
+priv fn Relay.ask_blocks(mut r: Relay, mut tx: std.bytes.Bytes) needs { store.Native } fails { store.Error, cbor.Error } {
+    let batch: Vec<store.Block> = []
+    for n in 1..=16u64 {
+        batch.push(store.Block {
+            slot: n, number: n, hash: [n.to_u8(); 32], parent: [(n - 1).to_u8(); 32], bytes: Vec.filled(90_000, 0u8),
+            writes: [],
+        })
+    }
+    let tip = r.db.tip().point
+    let _ = r.db.commit(tip, tip, batch)?
+    let e = cbor.Encoder.new()
+    let range: exchange.BlockFetch.Request = .RequestRange {
+        first: .At { slot: 1, hash: [1; 32] }, last: .At { slot: 16, hash: [16; 32] },
+    }
+    range.put(mut e)
+    let message = e.finish()
+    for _ in 0..16 { wire.frame(mut tx, 0, uplink.BLOCK_FETCH, false, message.view_of())? }
+}
+
+/// A scripted peer that listens. It keeps what it gets, but no block.
+priv linear struct Asker {
+    reactor: transport.Reactor,
+    events: Vec<transport.Event>,
+    got: Vec<(u64, u16, Vec<u8>)>,
+}
+
+priv fn Asker.open() -> (Asker, u16) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+    let events: Vec<transport.Event> = []
+    let reactor = transport.Reactor.open(transport.Limits { max_in: 1 << 20 })?
+    errdefer { let _ = reactor.shutdown(0, mut events) }
+    let port = reactor.listen_tcp(std.sys.SocketAddr.localhost(0))?
+    (Asker { reactor, events: [], got: [] }, port)
+}
+
+priv fn Asker.close(move a: Asker) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let Asker { reactor, events, .. } = move a
+    let unused = events.clone()
+    let _ = reactor.shutdown(0, mut unused)
+}
+
+priv fn Asker.turn(mut a: Asker) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let got: Vec<(u64, u16, Vec<u8>)> = []
+    a.reactor.turn(.Some(0), mut a.events) { conn, input, mut _out =>
+        match (try wire.segment(input)) {
+            .Ok(.Some(header)) => {
+                let end: u64 = wire.PREFIX + header.length
+                if header.protocol != uplink.BLOCK_FETCH {
+                    got.push((conn, header.protocol, input[wire.PREFIX..end].to_vec()))
+                }
+                .Took(end)
+            },
+            .Ok(.None) => .More,
+            .Err(_) => .Reject,
+        }
+    }?
+    for entry in move got { a.got.push(entry) }
+    a.events.clear()
+}
+
+/// The uplink's notices as the node gives them to the server, counting the peer's requests.
+priv fn dialled(mut s: Server, mut requests: u64, notice: uplink.Notice) -> ingress.Verdict needs { headers.Native } {
+    match notice {
+        .Opened(session) => if !s.open_reverse(session) { return .Reject },
+        .Request { session, protocol, bytes } => {
+            requests += 1
+            return s.reverse_request(session.peer.id, protocol, bytes)
+        },
+        .Message { .. } | .Closed { .. } => {},
+    }
+    .Continue
+}
+
+@timeout(ms: 60000)
+test "replies to a peer that dialed and reads nothing leave room for the messages of this node" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.os.Libc, std.sys.Env.Test,
+        store.Native, headers.Native } {
+        let r = Relay.open()?
+        defer r.close()
+        let links = uplink.Uplink.open(uplink.Config { magic: r.magic })?
+        defer { let _ = links.shutdown(0) { _, _ => .Continue } }
+        let fd = std.sys.Net.connect(peer_addresses(r.h)[0], .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let tx = std.bytes.Bytes.new()
+        let offer = handshake.Offer.peer([14, 15], r.magic, false)?
+        wire.frame(mut tx, 0, 0, false, offer.propose(false).view_of())?
+        r.ask_blocks(mut tx)?
+        let at: u64 = 0
+        while at < tx.len() { at += std.sys.Net.send_from(fd, tx, at)? }
+        let deadline = std.perf.now_ns() + 10_000_000_000
+        while r.s.two_way.is_empty() {
+            assert std.perf.now_ns() < deadline
+            r.turn()?
+        }
+        let id = r.s.two_way[0]
+
+        for round in 0..200u16 {
+            r.turn()?
+            let _ = r.s.flush(mut r.h, mut links, mut r.db, mut r.pool, r.state)?
+            // A KeepAlive ping of the governor goes into the queue, however many blocks wait.
+            let ping = cbor.Encoder.new()
+            exchange.KeepAlive.Request.Ping { cookie: round }.put(mut ping)
+            assert r.h.send(id, uplink.KEEP_ALIVE, true, ping.finish().view_of())?
+        }
+        // The replies still wait for the peer. The first message of a promotion goes in as well,
+        // and the connection stays.
+        assert !r.h.admits_reply(id) && r.h.send(id, uplink.TX_SUBMISSION, true, b"\x81\x06")?
+        r.turn()?
+        assert r.h.session(id) is .Some(_)
+    }
+}
+
+@timeout(ms: 60000)
+test "replies to a dialled peer that reads nothing leave room for KeepAlive and the messages of this node" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.os.Libc, std.sys.Env.Test,
+        store.Native, headers.Native } {
+        let r = Relay.open()?
+        defer r.close()
+        let (peer, port) = Asker.open()?
+        defer peer.close()
+        // The next ping is due right after each response.
+        let links = uplink.Uplink.open(uplink.Config { magic: r.magic, duplex: true, keepalive_ns: 1 })?
+        defer { let _ = links.shutdown(0) { _, _ => .Continue } }
+        let .Some(id) = links.connect(std.sys.SocketAddr.localhost(port))? else { assert false }
+        let requests: u64 = 0
+        let deadline = std.perf.now_ns() + 10_000_000_000
+        while peer.got.is_empty() {
+            assert std.perf.now_ns() < deadline
+            links.turn(.Some(1_000_000)) { notice, _ => dialled(mut r.s, mut requests, notice) }?
+            peer.turn()?
+        }
+        // The peer accepts duplex and asks for the blocks in the same write.
+        let conn = peer.got[0].0
+        let offer = handshake.Offer.peer([14, 15], r.magic, false)?
+        let tx = std.bytes.Bytes.new()
+        wire.frame(mut tx, 0, 0, true, offer.respond(peer.got[0].2.view_of())?.message.view_of())?
+        r.ask_blocks(mut tx)?
+        assert peer.reactor.send(conn, tx.view_of())?
+        while requests < 16 || !peer.got.any({ m => m.1 == uplink.KEEP_ALIVE }) {
+            assert std.perf.now_ns() < deadline
+            links.turn(.Some(1_000_000)) { notice, _ => dialled(mut r.s, mut requests, notice) }?
+            peer.turn()?
+        }
+
+        // The peer reads nothing now. It answers the first ping once the replies wait.
+        let _ = r.s.flush(mut r.h, mut links, mut r.db, mut r.pool, r.state)?
+        let .Some(first) = peer.got.find_index({ m => m.1 == uplink.KEEP_ALIVE }) else { assert false }
+        let .Ping { cookie } = exchange.KeepAlive.Request.decode(peer.got[first].2.view_of())? else { assert false }
+        let pong = cbor.Encoder.new()
+        exchange.KeepAlive.Reply.Response { cookie }.put(mut pong)
+        let answer = std.bytes.Bytes.new()
+        wire.frame(mut answer, 0, uplink.KEEP_ALIVE, true, pong.finish().view_of())?
+        assert peer.reactor.send(conn, answer.view_of())?
+        peer.reactor.write_now(conn, mut peer.events)
+        for _ in 0..200 {
+            links.turn(.Some(1_000_000)) { notice, _ => dialled(mut r.s, mut requests, notice) }?
+            let _ = r.s.flush(mut r.h, mut links, mut r.db, mut r.pool, r.state)?
+            assert links.send(id, uplink.CHAIN_SYNC, b"\x81\x00")?
+        }
+        // The replies still wait for the peer. The first message of a promotion goes in as well.
+        assert !links.admits_reply(id) && links.send(id, uplink.TX_SUBMISSION, b"\x81\x06")?
+        // The peer reads again and gets the second ping, which went into the full queue, and the
+        // start of TxSubmission2 on the same connection.
+        while peer.got.count({ m => m.1 == uplink.KEEP_ALIVE }) < 2 || !peer.got.any({ m => m.1 == uplink.TX_SUBMISSION }) {
+            assert std.perf.now_ns() < deadline
+            links.turn(.Some(1_000_000)) { notice, _ => dialled(mut r.s, mut requests, notice) }?
+            peer.turn()?
+        }
+        assert links.session(id) is .Some(_)
+    }
+}

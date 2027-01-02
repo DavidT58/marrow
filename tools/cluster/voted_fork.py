@@ -225,30 +225,25 @@ class VotedFork(cluster.Cluster):
         return chain, branch, [port for port, _ in recorders]
 
     def partition(self, recorders):
-        """Cut the producers off each other near the point of no return and stop the producer of
-        the shorter branch once it has 2 to k-2 blocks and the other more, so that the switch
-        to the longer branch drops counted blocks. Returns (winner, loser) of `recorders`."""
-        observers = [observer for _, observer in recorders]
-        if not self.wait(lambda: (c := observers[0].snapshot()) and c[-1]["slot"] >= self.cutoff - 2,
-                         self.start + self.cutoff + 30 - time.time()):
-            raise cluster.Failure("the chain did not reach the point of no return in time")
+        """Stop the first producer with k//2 counted blocks. The other continues into Conway."""
+        # A gap in production can run past the cutoff. Cut in the last one-second slot before
+        # it, not on the arrival of a block that can already count on both branches.
+        self.pause(max(0, self.start + self.cutoff - 0.2 - time.time()))
         for link in self.cut_links:
             link.down()
 
-        def shorter():
-            chains = [observer.snapshot() for observer in observers]
-            common = cluster.common_prefix(*chains)
-            i = int(len(chains[1]) < len(chains[0]))
-            depth = len(chains[i]) - common
-            switched = chains[1 - i][:common + depth + 1]
-            if (2 <= depth <= self.args.k - 2 and len(switched) == common + depth + 1
-                    and self.past(switched) < self.args.k
-                    <= self.past(switched) + self.past(chains[i][common:])):
-                return (i,)
+        # Do not wait for the other side to lead. Two producers can tie at every admissible
+        # depth, or the slower one can win the next slot. With d = k//2, the replay switches
+        # from d counted blocks to d+1: d+1 < k <= d + (d+1), for every supported k.
+        def enough():
+            for i, (_, observer) in enumerate(recorders):
+                if self.past(observer.snapshot()) >= self.args.k // 2:
+                    return i,
             return None
-        if not (found := self.wait(shorter, self.start + self.fork_slot - 20 - time.time())):
-            raise cluster.Failure("the partition did not make branches that fit the case")
-        i = found[0]
+
+        if not (found := self.wait(enough, self.start + self.fork_slot - 20 - time.time())):
+            raise cluster.Failure("neither branch reached the required rollback depth")
+        i, = found
         self.nodes.pop(self.producers[i]).stop()
         time.sleep(1)  # its last block reaches its recording node
         name = f"source{i + 1}"  # it keeps the shorter branch for the replay
@@ -436,7 +431,7 @@ class VotedFork(cluster.Cluster):
         if branch:
             switch = next(s for s in steps if s.get("on") == "switch")
             # A count that the rollback does not restore would show Conway too early.
-            if not (switch["past"] < self.args.k
+            if not (2 <= switch["dropped"] <= self.args.k - 2 and switch["past"] < self.args.k
                     <= switch["past"] + switch["dropped_past_no_return"]):
                 raise cluster.Failure("the branches do not fit the case: the switch does not drop "
                                       "counted blocks")

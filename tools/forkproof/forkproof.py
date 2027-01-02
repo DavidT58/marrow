@@ -53,7 +53,6 @@ import ctypes
 import http.server
 import json
 import os
-import random
 import shutil
 import signal
 import socket
@@ -122,20 +121,10 @@ def shape_holds(near, far, cut, depth, limit, horizon):
             and len(other) > depth and other[depth] < fork + horizon)
 
 
-def best_cut(near, far, odds, first, end, depth, limit, horizon):
-    """(chance, cut) of the best cut from slot `first` before `limit`, earliest first. The
-    schedule `near`, `far` is known before slot `end`; later slots are drawn with the `odds`
-    that each side leads one."""
-    rng = random.Random(0)
-
-    def drawn(p):
-        return [s for s in range(end, end + 2 * horizon) if rng.random() < p]
-
-    samples = [(near + drawn(odds[0]), far + drawn(odds[1])) for _ in range(300)]
-    found = [(sum(shape_holds(*sample, cut, depth, limit, horizon) for sample in samples)
-              / len(samples), -cut) for cut in range(first, limit)]
-    chance, cut = max(found, default=(0, 0))
-    return chance, -cut
+def best_cut(near, far, first, depth, limit, horizon):
+    """The earliest empty slot that gives both branches the required shape, if any."""
+    return next((cut for cut in range(first, limit)
+                 if shape_holds(near, far, cut, depth, limit, horizon)), None)
 
 
 def ledger_summary(document):
@@ -653,31 +642,35 @@ class Fork(cluster.Cluster):
     def plan_cut(self):
         """(cut slot, spanned slot) from the leader schedule, so that the chain takes the
         scenario's shape: see shape_holds. A node cannot forecast beyond 3k/f slots, so it
-        refuses a sparser other branch whatever k is (CandidateTooSparse). Waits for a later
-        epoch when the current one gives a poor chance."""
+        refuses a sparser other branch whatever k is (CandidateTooSparse). At a boundary
+        use the actual next schedule once the stock CLI can calculate it."""
         k, f, epoch = self.args.k, self.args.f, self.args.epoch
-        odds = [1 - (1 - f) ** (len(side) / len(self.producers)) for side in (self.near, self.far)]
-        chances = {}
+        horizon = round(3 * k / f)
+        boundary = self.args.span == "boundary"
         for fork_epoch in range(FORK_EPOCH, FORK_EPOCH + FORK_EPOCHS):
             end = (fork_epoch + 1) * epoch
-            limit = end if self.args.span == "boundary" else end - round(4 * k / f)
-            # The current epoch of the schedule query is that of the tip.
-            self.wait(lambda: self.chain("control")[-1]["slot"] >= fork_epoch * epoch,
-                      fork_epoch * epoch + 60 - (time.time() - self.start))
+            limit = end if boundary else end - round(4 * k / f)
+            # The CLI uses the epoch at the control's tip. Before the nonce window,
+            # the whole forecast fits in this epoch. At a boundary, wait for --next.
+            ready = end - horizon + 2 if boundary else fork_epoch * epoch
+            if not self.wait(lambda: self.chain("control")[-1]["slot"] >= ready,
+                             self.start + limit - 5 - time.time()):
+                continue
             slots = self.leader_slots("current")
+            if boundary:
+                for name, leaders in self.leader_slots("next").items():
+                    slots[name].extend(leaders)
             near = sorted({s for name in self.near for s in slots[name]})
             far = sorted({s for name in self.far for s in slots[name]})
-            chance, cut = best_cut(near, far, odds, int(time.time() - self.start) + 5, end,
-                                   self.depth, limit, round(3 * k / f))
-            chances[fork_epoch] = round(chance, 2)
-            last = fork_epoch == FORK_EPOCH + FORK_EPOCHS - 1
-            if chance >= (0.3 if last else 0.75):
+            first = int(time.time() - self.start) + 5
+            cut = best_cut(near, far, first, self.depth, limit, horizon)
+            if cut is not None:
                 self.results["schedule"] = {
-                    "chances": chances, "cut": cut, "limit": limit,
+                    "epoch": fork_epoch, "cut": cut, "limit": limit,
                     "relays_side": [s for s in near if s > cut][:self.depth],
                     "other_side": [s for s in far if s > cut][:self.depth + 1]}
                 return cut, limit
-        self.shape("the leader schedule allows the scenario", False, chances)
+        self.shape("the leader schedule allows the scenario", False, {"epochs": FORK_EPOCHS})
 
     def diverge(self):
         self.register_proposer()

@@ -14,13 +14,16 @@ priv const LONG_TURN_MS: u64 = 1_000
 /// The stakers that one turn adds to the reward update of the epoch, in a few milliseconds.
 priv const PREPARED_STAKERS: u64 = 32_768
 
-// At a large payout, prepare the accounts and snapshot in small groups. Start on idle
-// turns near the boundary. New transactions can still use the old ledger until a body arrives.
+// At a large payout, prepare the accounts and snapshot in small groups, from idle turns near the
+// boundary on. Pending transactions give way to it once on each tip until it is ready; a pool tick
+// within the epoch then keeps it (ledger.State.begin_pending).
 priv const PAYOUT_PAGE: u64 = 8_192
 priv const PAYOUT_LEAD_MS: u64 = 20_000
 
-priv fn payout_slot(n: Node, ready: Option<u64>) -> Option<u64> {
-    if n.bulk || ready == .Some(n.ledger.revision()) { return .None }
+// The first slot of the next epoch, while its large payout is still to be prepared. `ended` is the
+// revision of the ledger for which the preparation last ended.
+priv fn payout_slot(n: Node, ended: Option<u64>) -> Option<u64> {
+    if n.bulk || n.ledger.boundary_ready() || ended == .Some(n.ledger.revision()) { return .None }
     let .Some(update) = n.ledger.account.reward_update() else { return .None }
     if update.rewards.len() < PAYOUT_PAGE { return .None }
     (try n.sync.timeline().first_slot(n.ledger.account.epoch() + 1)).ok()
@@ -196,7 +199,10 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
     let _ = evaluate(mut n, opening)?
     n.network.chain(opening.mono_ms, immutable_slot(n), n.gsm == .CaughtUp, n.bulk)
     let read_ms = opening.mono_ms
-    let payout_ready: Option<u64> = .None
+    // Where the preparation of a payout last ended: the revision of the ledger, and its tip, on
+    // which pending transactions do not give way again.
+    let payout_ended: Option<u64> = .None
+    let payout_tip: Option<wire.Point> = .None
     loop {
         let started = std.perf.now_ns()
         let now = clock()
@@ -255,8 +261,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
         n.sync.hold(db.full() || n.history.builds_rows() || indexing || n.bulk && n.history.reads_ledger()
             || n.front.holds_ledger(), db.worker_busy())
         let selected = clock()
-        let payout = payout_slot(n, payout_ready)
-        let step = evaluate(mut n, selected, payout)?
+        let step = evaluate(mut n, selected, payout_slot(n, payout_ended))?
         end_hot(mut n, selected.mono_ms)
         for id in step.close {
             if n.sync.refusal(id) is .Some(reason) {
@@ -269,14 +274,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
         }
         let next = step.deadline_ms
         // Do not take a trial across turns: another message could change its peer.
-        // While a ready extension waits, return to the committed ledger once. A fork
-        // or a block before the boundary can still win the next selection.
         let waiting = step.preparing
-        if waiting && !n.ledger.is_committed() {
-            n.ledger.clear_pending() catch { e => fail Error { reason: "pending ledger: $e" } }
-            let _ = n.pool.restart()
-            n.front.responder.pool_changed()
-        }
         let mutating = step.trial.is_some()
         if move step.trial is .Some(trial) {
             // Diffusion pipelining: the header goes out before the block is judged.
@@ -297,6 +295,20 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
         }
         let chosen = std.perf.now_ns()
         let after = clock()
+        // Near a boundary with a large payout, and while its block waits (a fork or a block before
+        // the boundary can still win the next selection), pending transactions give way: the payout
+        // is prepared from the committed ledger. Before the block waits, they do so once on each
+        // tip, and only while the pool ticks before the boundary: a tick across it drops the payout.
+        let payout = payout_slot(n, payout_ended)
+        let due = payout is .Some(first) && (try n.sync.timeline().time_of(first)) is .Ok(at) &&
+            at <= after.unix_ms.saturating_add(PAYOUT_LEAD_MS)
+        let holding = waiting || (due && payout is .Some(boundary) && n.pool.base().slot < boundary &&
+            payout_tip != .Some(n.ledger.point().point))
+        if holding && !n.ledger.is_committed() {
+            n.ledger.clear_pending() catch { e => fail Error { reason: "pending ledger: $e" } }
+            let _ = n.pool.restart()
+            n.front.responder.pool_changed()
+        }
         n.network.chain(after.mono_ms, immutable_slot(n), n.gsm == .CaughtUp, n.bulk)
         // An adopted block and the replies to the last input leave before the index and the
         // inspections of this turn.
@@ -310,7 +322,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
         let published = std.perf.now_ns()
         let before = n.pool.revision()
         let api_work = data.turn(mut db, mut n.history, mut n.ledger, n.sync.timeline(), mut n.pool, n.release,
-            launch, profile, after.mono_ms, after.unix_ms, waiting || n.front.holds_ledger()) catch {
+            launch, profile, after.mono_ms, after.unix_ms, holding || n.front.holds_ledger()) catch {
             admit.Error { reason } => fail Error { reason },
             _ => ?,
         }
@@ -325,7 +337,7 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
         // Not before the history index took the newest block from the ledger (apibf), nor while the
         // records of that block, a checkpoint or a whole-state answer read the ledger.
         let more = if data.awaits_ledger(db) || n.history.builds_rows() || n.history.reads_ledger()
-            || waiting || n.front.holds_ledger() { false } else {
+            || holding || n.front.holds_ledger() { false } else {
             admit.process(mut n.ledger, mut n.pool, mut n.front.responder, n.release, admit_until) catch {
                 admit.Error { reason } => fail Error { reason },
                 _ => ?,
@@ -357,13 +369,15 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
         let released = n.ledger.account.release_payout(payouts)
         // The reward update of the epoch takes only turns without other work: after the block that
         // opens an epoch, the next blocks wait for the index records.
-        let preparing = !n.bulk && !busy && !waiting && n.ledger.prepare_reward(PREPARED_STAKERS)
-        if waiting || !busy && !preparing && n.ledger.is_committed() && payout is .Some(first) &&
-            (try n.sync.timeline().time_of(first)) is .Ok(at) && at <= after.unix_ms.saturating_add(PAYOUT_LEAD_MS) {
+        let preparing = !n.bulk && !busy && !holding && n.ledger.prepare_reward(PREPARED_STAKERS)
+        if holding || !busy && !preparing && n.ledger.is_committed() && due {
             preparing = !released || n.ledger.prepare_boundary(PAYOUT_PAGE)
-            if !preparing { payout_ready = .Some(n.ledger.revision()) }
-            // Retry immediately even after the last page, or if the ordinary tick must do the work.
-            if waiting { preparing = true }
+            if !preparing {
+                payout_ended = .Some(n.ledger.revision())
+                payout_tip = .Some(n.ledger.point().point)
+            }
+            // Go on at once, also after the last page: the pool or the waiting block proceeds.
+            if holding { preparing = true }
         }
         let end = clock()
         forward_turn(mut forward, mut n.log)

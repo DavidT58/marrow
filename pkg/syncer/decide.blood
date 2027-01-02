@@ -9,8 +9,9 @@
 // delivery and 500 ms.
 //
 // Dingo 0.103.3 (`ledger/chainsync.go`, `chainsync/blockfetch_select.go`): one peer, the one that
-// delivers fastest, and one shadow from the peers that already announced the short range when
-// it was requested. A silent one loses the range after 5 s, doubled for each miss up to 30 s.
+// delivers fastest, and at most one shadow. A late header alone does not start a race. Here a
+// pause of the transfer can also start one before Dingo's 5 s timeout, which still applies
+// even to a peer that keeps sending small fragments.
 namespace syncer
 
 /// The reference behaviour that a node stands in for.
@@ -197,7 +198,7 @@ priv fn estimate(release: Release, p: Remote) -> u64 {
     p.rtt_ns ?? UNKNOWN_NS
 }
 
-// How long the peer at `i` may be silent after a request before another peer is asked. `misses`
+// How long a request holds the block before another request can replace it. `misses`
 // counts the late peers that already hold the block.
 fn Coordinator.patience(c: Coordinator, i: u64, misses: u64) -> u64 {
     if c.rules.release == .Dingo {
@@ -228,22 +229,57 @@ priv fn Coordinator.contender(c: Coordinator, i: u64, block: pipeline.Marker, no
     }
 }
 
-// Reserve one second supplier at dispatch, not on every subsequent turn.
-// When the reply is late the ordinary timeout makes the range available again.
-priv fn Coordinator.backup(c: Coordinator, i: u64, me: u64, misses: u64) -> Option<u64> {
-    let primary = c.contenders[me]
-    if c.rules.release != .Dingo || misses != 0 || primary.busy || c.contenders.len() < 2 { return .None }
+// Reserve at most one other supplier, already on the same branch and free to send.
+priv fn Coordinator.backup(c: Coordinator, primary: u64) -> Option<u64> {
     let best: Option<Contender> = .None
     for p in c.contenders {
+        if p.id == primary { continue }
         if p.holds { return .None }
-        if p.id == primary.id || p.busy || !p.can { continue }
+        if p.busy || !p.can { continue }
         if best is .Some(old) && !faster(c.rules, p, old) { continue }
         best = .Some(p)
     }
     let .Some(other) = best else { return .None }
-    if c.peers[i].pipe.endpoint(DINGO_SHADOW_HEADERS + 1).is_some() { return .None }
-    if c.peers[i].delivery_ns is .Some(ns) && ns < shadow_cutoff(c.peers) { return .None }
     .Some(other.id)
+}
+
+priv fn Coordinator.candidates(mut c: Coordinator, i: u64, block: pipeline.Marker, now: u64) -> u64 {
+    c.contenders.clear()
+    let me: u64 = 0
+    for j in 0..c.peers.len() {
+        if c.peers[j].failed { continue }
+        if j == i { me = c.contenders.len() }
+        let peer = c.contender(j, block, now)
+        c.contenders.push(peer)
+    }
+    me
+}
+
+priv fn Coordinator.at_dispatch(c: Coordinator, i: u64, misses: u64) -> Option<u64> {
+    if c.rules.release != .Dingo || misses != 0 || c.peers[i].pipe.busy() || c.contenders.len() < 2 { return .None }
+    if c.peers[i].pipe.endpoint(DINGO_SHADOW_HEADERS + 1).is_some() { return .None }
+    let .Some(other) = c.backup(c.peers[i].id) else { return .None }
+    if c.peers[i].delivery_ns is .Some(ns) && ns < shadow_cutoff(c.peers) { return .None }
+    .Some(other)
+}
+
+/// Before dispatch, give a stalled short range one backup. Wait two round
+/// trips and a margin since the last BlockFetch bytes, not just the header.
+/// Neither a live transfer nor KeepAlive traffic can change the hard timeout.
+pub fn Coordinator.cover(mut c: Coordinator, now: u64, last_ms: (u64) -> u64) {
+    if c.bulk || c.held || c.rules.release != .Dingo || c.peers.len() < 2 { return }
+    for i in 0..c.peers.len() {
+        if c.peers[i].failed || c.peers[i].shadow.is_some() || !c.peers[i].pipe.busy() { continue }
+        let delay = SLACK_MS + (c.peers[i].rtt_ns ?? c.peers[i].delivery_ns ?? DINGO_SLOW_NS) / 500_000
+        let .Some(head) = c.peers[i].pipe.quiet_first(now, delay, DINGO_SHADOW_HEADERS) else { continue }
+        let id = c.peers[i].id
+        if now.saturating_sub(last_ms(id)) < delay { continue }
+        // Even after the first timeout never turn the retry into a second race.
+        if c.peers.any({ p => p.id != id && !p.failed && p.pipe.requested(head) }) { continue }
+        let _ = c.candidates(i, head, now)
+        let other = c.backup(id)
+        c.peers[i].shadow = other
+    }
 }
 
 // The entries of the candidate of the peer at `i` that it may ask for now, near the tip, and the
@@ -258,14 +294,7 @@ fn Coordinator.fetch_bound(mut c: Coordinator, i: u64, now: u64) -> (u64, u64, O
     let from: u64 = 0
     let shadow: Option<u64> = .None
     while c.peers[i].pipe.next_missing(from) is .Some((at, block)) {
-        c.contenders.clear()
-        let me: u64 = 0
-        for j in 0..c.peers.len() {
-            if c.peers[j].failed { continue }
-            if j == i { me = c.contenders.len() }
-            let peer = c.contender(j, block, now)
-            c.contenders.push(peer)
-        }
+        let me = c.candidates(i, block, now)
         match choose(c.rules, c.contenders.view_of(), me) {
             .Ask => {},
             .Held => return (at, c.patience(i, misses), shadow),
@@ -274,7 +303,7 @@ fn Coordinator.fetch_bound(mut c: Coordinator, i: u64, now: u64) -> (u64, u64, O
                 return (at, c.patience(i, misses), shadow)
             },
         }
-        if from == 0 { shadow = c.backup(i, me, misses) }
+        if from == 0 { shadow = c.at_dispatch(i, misses) }
         from = at + 1
     }
     (std.u64.MAX, c.patience(i, misses), shadow)

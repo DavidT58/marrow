@@ -103,6 +103,8 @@ The second example uses the Vector testnet profile. `serve` uses Dingo launch se
 
 `serve` listens on the relay port (3001 by default). It gives Prometheus metrics on port 12798 of the loopback address, and `/health` and `/readyz` on port 12799 of the relay address. `/health` answers while the node loop runs. `/readyz` also needs a tip at most 1,000 slots behind the clock and no block without a verdict. Change these with `metricsBindAddr`, `metricsPort`, `healthPort` and `healthReadyGapSlots`. In a container, set `DINGO_METRICS_BIND_ADDR=0.0.0.0` to scrape the metrics from outside.
 
+Near the tip, `serve` can ask a second peer for a range of up to four blocks. It can do this at the first request if the supplier is slow or its speed is unknown. It can also do it after a pause of two round trips plus 500 ms. Only BlockFetch data counts as progress. A header or a KeepAlive reply does not reset this wait.
+
 The launch mode also selects the rollback policy. `run` checks pending transactions again. It does not submit the contents of removed blocks. `serve` first checks the pending list. It then tries transactions from removed blocks in their original order. A local acceptance is not a confirmation.
 
 In `serve` mode, `plugins.mempool.config.evictionWatermark` and `rejectionWatermark` are fractions of the retained byte limit. Above the eviction threshold, the relay removes the oldest transactions and any invalid dependents. Above an explicit rejection threshold, it refuses a new submission immediately. With no rejection threshold, a full pool waits for space.
@@ -214,6 +216,8 @@ curl -sS http://127.0.0.1:3030/api/v0/blocks/latest
 
 Use `ws://127.0.0.1:1337/` for Ogmios chain sync, acquired ledger states and mempool snapshots. An HTTP request has no previous session. Use HTTP/1.1 or WebSocket for a large UTxO result. A closed stream without a complete JSON reply is not a result.
 
+With two or more threads, Ogmios chain sync and the peer and local sockets share a reader for older blocks. With one thread, a slow read can delay other requests.
+
 On a ledger before Conway, such as that of Prime, Ogmios 7.0.0 refuses each submission with error 3005 and each evaluation with error 3003. Marrow submits and evaluates the transaction there in the era of the ledger.
 
 An acquired Ogmios state lasts until the client releases it, acquires another or closes the connection. Marrow releases it earlier only to bound the old data that it keeps for acquired states: after the relay committed 4 GiB of changes since the acquisition, or when the state is older than 10 minutes and a newer acquisition of a past point needs its room. The next query of the connection then gets error 2003. A streamed reply keeps its state until its end, within the same bounds.
@@ -240,7 +244,7 @@ For `POST /api/v0/utils/txs/evaluate/utxos`, use one value format per output. Ma
 
 The Blockfrost listener can hold four long history reads at once. Another long read can get HTTP 429. Wait for a reader to finish before you try again. A scan reads one snapshot, even if a new block arrives. A later HTTP request, including a request for the next page, can read another point.
 
-With two or more worker threads, the server can keep 16 Blockfrost page requests in progress on a separate reader. This limit applies to address, account, asset, script and metadata requests. More requests wait for a slot. A full queue does not stop a tip query. If the node rebuilds the index, retry the request after the index catches up.
+With two or more worker threads, the server can keep 16 Blockfrost requests in progress on a separate reader. These include address, account, asset, script and metadata pages and the first `/network` read at a tip. More requests wait for a slot. A full queue does not stop a tip query or a cached `/network` reply at the same point. If the node rebuilds the index, retry the request after the index catches up.
 
 These experimental interfaces target [Ogmios v7 and Blockfrost v0](ROADMAP.md#optional-apis-and-block-production). They do not provide the Ogmios dashboard, server-side file dumps, wallet key derivation or hosted services. Use the [contract checker](tools/apilab/contracts.py) to distinguish tested answers from untested routes.
 
@@ -350,6 +354,8 @@ python3 tools/cluster/clients_flow.py --marrow .build/bin/marrow
 python3 tools/cluster/clients_flow.py --marrow .build/bin/marrow --mode serve --ogmios 6.15.0
 python3 tools/cluster/clients_flow.py --marrow .build/bin/marrow --reference-spend
 python3 tools/cluster/share_follow.py --marrow .build/bin/marrow --role seed --mode serve
+python3 tools/multisource/probe.py --mode serve --peers 4 --delay-ms 17 --blocks 24 \
+  --scenarios near-tip,near-tip-stall --stall-every 5 --stall-seconds 8 .build/bin/marrow
 python3 tools/cluster/dormancy.py --marrow .build/bin/marrow
 python3 tools/cluster/cluster.py --relay marrow --marrow .build/bin/marrow --scenario bad-body
 ```

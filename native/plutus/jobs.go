@@ -76,6 +76,7 @@ type job struct {
 	raw    []byte            // the batch of a block job, until its worker reads it
 	batch
 	full   int64 // the full budgets that the scripts may take together
+	taken  int64 // sum of the fractions charged by run, in 1/1024 of a budget
 	ctx    context.Context
 	cancel context.CancelFunc
 	// What the runs made of the parts of the batch, which they share: a run writes to no term
@@ -116,6 +117,7 @@ var jobs struct {
 // keptBatch is what a later job with the same batch takes.
 type keptBatch struct {
 	results []verdict
+	taken   int64
 	micros  int64
 }
 
@@ -146,15 +148,6 @@ func startJob(raw []byte, full uint64, queue, quick uint32) uint64 {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	j := &job{queue: queue, full: int64(min(full, 1<<32)), ctx: ctx, cancel: cancel, done: make(chan struct{})}
-	if queue == blockQueue {
-		j.raw = raw
-	} else {
-		var ok bool
-		if j.batch, ok = readBatch(raw); !ok {
-			cancel()
-			return 0
-		}
-	}
 	jobs.Lock()
 	startWorkers()
 	// Before the first pending transaction, as in a sync, no block has a kept verdict.
@@ -170,13 +163,28 @@ func startJob(raw []byte, full uint64, queue, quick uint32) uint64 {
 	}
 	switch {
 	case kept:
-		j.results, j.micros, j.batch = known.results, known.micros, batch{}
+		// The limit belongs to the caller, not to the serialized batch.
+		// A cache hit needs neither a copy of the verdicts nor a new decode.
+		j.micros, j.taken = known.micros, known.taken
+		j.over = j.taken > j.full*1024
+		if !j.over {
+			j.results = known.results
+		}
 		close(j.done)
-	case queue == pendingQueue && quick == inCall:
-		j.runInCall()
-		close(j.done)
-	case queue == pendingQueue && quick > 0 && j.quickly(time.Duration(quick)*time.Millisecond):
-		close(j.done)
+	case queue == blockQueue:
+		j.raw = raw
+	default:
+		var ok bool
+		if j.batch, ok = readBatch(raw); !ok {
+			cancel()
+			return 0
+		}
+		if queue == pendingQueue && quick == inCall {
+			j.runInCall()
+			close(j.done)
+		} else if queue == pendingQueue && quick > 0 && j.quickly(time.Duration(quick)*time.Millisecond) {
+			close(j.done)
+		}
 	}
 	jobs.Lock()
 	defer jobs.Unlock()
@@ -200,7 +208,7 @@ func (j *job) runInCall() {
 	began := time.Now()
 	j.run()
 	if !j.over {
-		keep(j.digest, keptBatch{j.results, time.Since(began).Microseconds()})
+		keep(j.digest, keptBatch{j.results, j.taken, time.Since(began).Microseconds()})
 	}
 	j.forget()
 }
@@ -218,9 +226,9 @@ func (j *job) quickly(limit time.Duration) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	j.results, j.over = try.results, try.over
+	j.results, j.taken, j.over = try.results, try.taken, try.over
 	if !j.over {
-		keep(j.digest, keptBatch{j.results, time.Since(began).Microseconds()})
+		keep(j.digest, keptBatch{j.results, j.taken, time.Since(began).Microseconds()})
 	}
 	j.forget()
 	return true
@@ -265,7 +273,7 @@ func (j *job) execute() {
 	j.micros = time.Since(began).Microseconds()
 	j.forget()
 	if j.queue == pendingQueue && j.ctx.Err() == nil && !j.over {
-		keep(j.digest, keptBatch{j.results, j.micros})
+		keep(j.digest, keptBatch{j.results, j.taken, j.micros})
 	}
 	close(j.done)
 }
@@ -308,7 +316,10 @@ func keep(digest [sha256.Size]byte, batch keptBatch) {
 // run evaluates the scripts in order, until the job is canceled or the scripts take more than
 // j.full times the budget of one.
 func (j *job) run() {
-	var taken int64 // in 1/1024 of a full budget, which cannot overflow
+	j.results = make([]verdict, 0, len(j.runs))
+	if j.queue == estimateQueue {
+		j.reports = make([][]byte, 0, len(j.runs))
+	}
 	for _, r := range j.runs {
 		if j.ctx.Err() != nil {
 			return
@@ -318,8 +329,8 @@ func (j *job) run() {
 		if j.queue == estimateQueue {
 			j.reports = append(j.reports, j.encode(why))
 		}
-		taken += min(max(res.used.Cpu/(max(r.budget.Cpu, 0)/1024+1), res.used.Mem/(max(r.budget.Mem, 0)/1024+1)), 1024)
-		if taken > j.full*1024 {
+		j.taken += min(max(res.used.Cpu/(max(r.budget.Cpu, 0)/1024+1), res.used.Mem/(max(r.budget.Mem, 0)/1024+1)), 1024)
+		if j.taken > j.full*1024 {
 			j.over = true
 			return
 		}
@@ -355,6 +366,9 @@ func (j *job) program(r jobRun, rules rules) program {
 	}
 	if j.decodeLimit > 0 && p.decoded {
 		j.decodeLimit = max(j.decodeLimit-p.held, 1)
+	}
+	if len(j.runs) == 1 {
+		return p
 	}
 	if j.decoded == nil {
 		j.decoded = map[partProgram]program{}

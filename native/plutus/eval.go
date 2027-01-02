@@ -268,7 +268,8 @@ func modelFor(language, protocolMajor uint32, costs []byte) (*cachedModel, bool)
 	if err != nil {
 		return nil, false
 	}
-	model := &cachedModel{protocolMajor: protocolMajor, costs: costs, context: evalContext}
+	// A part can be a small slice of a large batch. Keep only the cost bytes.
+	model := &cachedModel{protocolMajor: protocolMajor, costs: bytes.Clone(costs), context: evalContext}
 	slot.Store(model)
 	return model, true
 }

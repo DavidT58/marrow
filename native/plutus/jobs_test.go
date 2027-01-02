@@ -116,6 +116,26 @@ func TestBlockJobTakesPendingVerdicts(t *testing.T) {
 	}
 }
 
+func TestPendingVerdictsRespectTheNextCallersBound(t *testing.T) {
+	run := endlessRun(t, 1_234_567)
+	raw := batchOf(t, run, run, run)
+	for _, queue := range []uint32{pendingQueue, blockQueue} {
+		for _, limit := range []uint64{3, 1, 3} {
+			id := startJob(raw, limit, queue, inCall)
+			got := pollJob(id, true)
+			last, found := jobResult(id, 2)
+			endJob(id)
+			if limit == 1 {
+				if got != jobOver || found {
+					t.Fatalf("queue %d reused the third verdict past the limit: %d, %+v", queue, got, last)
+				}
+			} else if got != jobDone || !found || last.status != statusBudgetExhausted {
+				t.Fatalf("queue %d lost the full result: %d, %+v", queue, got, last)
+			}
+		}
+	}
+}
+
 // A job gives the verdicts of its scripts in order, and stops when they take too much.
 func TestJobRunsScriptsUpToItsBound(t *testing.T) {
 	v := loadVectors(t)

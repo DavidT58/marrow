@@ -4,7 +4,9 @@ segments and the measurements. `python3 -m unittest discover -s tools/cluster -p
 import socket
 import struct
 import threading
+import types
 import unittest
+from pathlib import Path
 
 import crowd
 import peers
@@ -190,7 +192,40 @@ class DeadPeers(unittest.TestCase):
     def test_the_time_that_each_peer_takes_to_close_a_node_that_vanished(self):
         links = {1: [0, 10, "A", "B"], 2: [0, None, "B", "C"], 3: [6, 8, "D", "B"],
                  4: [0, 3, "E", "B"]}
-        self.assertEqual(dict(crowd.dead_drops(links, [(5, "B")])), {"A": [5], "C": [None]})
+        active = {ip: [(0, None)] for ip in "ABCDE"}
+        self.assertEqual(dict(crowd.dead_drops(links, [(5, "B")], active)), {"A": [5], "C": [None]})
+        active["A"] = [(0, 5.1)]
+        self.assertEqual(dict(crowd.dead_drops(links, [(5, "B")], active)), {"C": [None]})
+
+
+class Recovery(unittest.TestCase):
+    def test_a_restarted_relay_needs_new_chain_data_even_if_it_kept_the_tip(self):
+        lab = object.__new__(crowd.Crowd)
+        lab.start, lab.pending, lab.reached, lab.next_progress = 0, {}, [], float("inf")
+        point = {"block": 4, "hash": "old", "slot": 0}
+        lab.reference_tip = lambda: point
+        member = crowd.Member(types.SimpleNamespace(name="r01"), 1, Path("."))
+        member.follower = types.SimpleNamespace(tip=lambda: point, caught_up=True)
+        lab.members = {"r01": member}
+        lab.start_member = lambda m: setattr(m, "up", True)
+        member.node = types.SimpleNamespace(process=types.SimpleNamespace(poll=lambda: None))
+        lab.event_back([member])
+        lab.tick()
+        self.assertEqual(lab.reached, [])
+        point.update(block=5, hash="new", slot=lab.pending["r01"][2] + 1)
+        lab.tick()
+        self.assertEqual([(event, name) for event, _, name, _ in lab.reached], [("restart", "r01")])
+
+    def test_a_planned_departure_cannot_erase_an_unfinished_recovery(self):
+        lab = object.__new__(crowd.Crowd)
+        lab.start, lab.pending, lab.reached = 100, {"r": ("restart", 104, None)}, []
+        member = crowd.Member(types.SimpleNamespace(name="r"), 1, Path("."))
+        member.up = True
+        member.follower = types.SimpleNamespace(stop=lambda: None)
+        member.node = types.SimpleNamespace(process=types.SimpleNamespace(
+            send_signal=lambda _: None, wait=lambda timeout: 0))
+        lab.stop_members([member])
+        self.assertEqual(lab.reached, [["restart", 4, "r", None]])
 
 
 class PeerFaults(unittest.TestCase):
@@ -287,6 +322,26 @@ class Report(unittest.TestCase):
         self.assertFalse(checks["every accepted payment reached a block"])
         self.assertTrue(checks["marrow-run: every relay reached the tip after each event"])
         self.assertIn("marrow-run", crowd.table(report))
+
+        # A slow link is not a sample of a normal link. Only the first
+        # relay was up for both blocks. The second was still catching up.
+        slow = node("r02", "marrow-run", "community", "S", [["producer1", True]])
+        slow.update(slow=True, ran=[[1035, None]], synced=[[1036, None]])
+        record["nodes"].append(slow)
+        record["reached"].append(["heal", 35, "r02", None])
+        record["payments"] = []
+        events.extend([["a", 1047, "S", "h2"], ["a", 1046, "R", "h2"],
+                       ["n", 1045, [["R", "rx", 3, 2048], ["S", "rx", 3, 2048]]]])
+        samples.append({**samples[0], "node": "r02", "t": 1035.5, "peers": []})
+        report, checks = crowd.report_of(record, samples, crowd.Trace(events))
+        kind = report["kinds"]["marrow-run"]
+        self.assertFalse(checks["at least one payment was accepted"])
+        self.assertFalse(checks["marrow-run: every relay reached the tip after each event"])
+        self.assertIn("r02", kind["local_roots_lost"])
+        self.assertEqual(kind["delay_ms"]["max"], 6000)
+        self.assertEqual(kind["delay_ms_slow"]["max"], 7000)
+        self.assertEqual(kind["late_steady_normal"], ["r01"])
+        self.assertEqual(kind["kb_per_block_slow"]["p50"], 2)
 
 
 if __name__ == "__main__":

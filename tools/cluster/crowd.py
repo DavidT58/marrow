@@ -29,6 +29,10 @@ stop of all producers for 25 minutes, and epoch changes. Payments with metadata 
 relays through their node sockets all the time. --small: 12 relays and 15 minutes, with shorter
 events. --cycles N: repeat the events of each hour N times.
 
+The tip check runs 150 s after a heal or producer restart (45 s with --small).
+The table gives the header delay in steady periods on normal links. The JSON
+also counts slow links, late announcements and blocks outside each tip interval.
+
 stdout: one JSON report. stderr: progress and a table by node kind. --keep DIR: the
 configurations, topologies, node logs, captured events, samples and the report (never keys).
 Exit status: 0 all checks pass, 1 a check fails, 125 the harness fails.
@@ -1268,7 +1272,7 @@ class Crowd(cluster.Cluster):
         running = [m for m in members if m.up]
         for member in running:
             member.down(now)
-            self.pending.pop(member.spec.name, None)
+            self.interrupt_recovery(member.spec.name)
             member.node.process.send_signal(signal.SIGINT)
         deadline = time.time() + 60
         for member in running:
@@ -1281,12 +1285,15 @@ class Crowd(cluster.Cluster):
                 member.node.process.kill()
                 member.node.process.wait()
 
+    def interrupt_recovery(self, name):
+        if old := self.pending.pop(name, None):
+            self.reached.append([old[0], old[1] - self.start, name, None])
+
     def expect(self, members, event, min_slot=None):
         """The relays must reach the tip after `event`."""
         now = time.time()
         for member in members:
-            if old := self.pending.pop(member.spec.name, None):
-                self.reached.append([old[0], old[1] - self.start, member.spec.name, None])
+            self.interrupt_recovery(member.spec.name)
             member.unsync(now)
             self.pending[member.spec.name] = event, now, min_slot
 
@@ -1418,7 +1425,9 @@ class Crowd(cluster.Cluster):
         self.later(10, "back", chosen)
 
     def event_back(self, members):
-        self.expect(members, "restart")
+        # A restarted follower starts with the old chain. It must show a
+        # block that it could not have learned before the stop.
+        self.expect(members, "restart", min_slot=int(time.time() - self.start))
         for member in members:
             self.start_member(member)
 
@@ -1457,8 +1466,7 @@ class Crowd(cluster.Cluster):
         for member in self.relays():
             if member.spec.side == 2:
                 member.unsync(now)
-                if old := self.pending.pop(member.spec.name, None):
-                    self.reached.append([old[0], old[1] - self.start, member.spec.name, None])
+                self.interrupt_recovery(member.spec.name)
 
     def event_heal(self):
         sh("iptables", "-F", "FORWARD")
@@ -1528,6 +1536,7 @@ class Crowd(cluster.Cluster):
         for attempt in range(3):
             self.quiet(3)
             tip = self.reference_tip()
+            out["sample_s"] = round(time.time() - self.start, 2)
             running = [m for m in self.relays() if m.up]
             tips = {m.spec.name: (m.spec.kind, m.follower.tip()) for m in running}
             out["behind"] = {name: [kind, mine and mine["block"]]
@@ -1595,9 +1604,8 @@ class Crowd(cluster.Cluster):
         self.drive()
         self.agreements.append(self.agree("at the end"))
         chain = self.reference_producer().follower.snapshot()
-        for name, (event, since, _) in self.pending.items():
-            self.reached.append([event, since - self.start, name, None])
-        self.pending.clear()
+        for name in list(self.pending):
+            self.interrupt_recovery(name)
         self.load.stopping.set()
         self.load.join(30)
         return chain
@@ -1808,15 +1816,18 @@ def phases(timeline, settle):
     return out
 
 
-def dead_drops(links, unplugs):
+def dead_drops(links, unplugs, running):
     """{peer address: [seconds from the unplugging of a node until that peer closed its
     connection to it, or None]}."""
     out = collections.defaultdict(list)
     for at, ip in unplugs:
         for opened, closed, client, server in links.values():
             if ip in (client, server) and opened <= at and (closed is None or closed > at):
-                out[server if client == ip else client].append(
-                    None if closed is None else closed - at)
+                peer = server if client == ip else client
+                # A planned stop of the observer is not detection of peer loss.
+                if peer in running and within(running[peer], at) and (
+                        closed is None or within(running[peer], closed)):
+                    out[peer].append(None if closed is None else closed - at)
     return out
 
 
@@ -1934,14 +1945,16 @@ def report_of(record, samples, trace):
 
     # Bytes received in steady spans, and the blocks of the chain in them.
     received = collections.defaultdict(collections.Counter)  # ip: protocol: bytes
+    running = {m.spec.ip: m.ran for m in relays}
     spans = []
     for t, rows in trace.bytes:
         if steady(t - 10) and steady(t):
             spans.append((t - 10, t))
             for ip, direction, protocol, size in rows:
-                if direction == "rx":
+                if direction == "rx" and ip in running and within(running[ip], t):
                     received[ip][PROTOCOL_NAMES.get(protocol, protocol)] += size
-    steady_blocks = sum(any(a < start + b["slot"] <= t for a, t in spans) for b in chain)
+    steady_slots = [start + b["slot"] for b in chain if any(a < start + b["slot"] <= t for a, t in spans)]
+    steady_blocks = {ip: sum(within(periods, t) for t in steady_slots) for ip, periods in running.items()}
 
     # Peers and resources, by node and incarnation.
     by_node = collections.defaultdict(list)
@@ -1951,8 +1964,7 @@ def report_of(record, samples, trace):
     for member in relays + forgers:
         spec = member.spec
         rows = by_node.get(spec.name, [])
-        calm = [r for r in rows if steady(r["t"])
-                and (spec.role == "producer" or within(member.synced, r["t"]))]
+        calm = [r for r in rows if steady(r["t"]) and within(member.ran, r["t"])]
         targets = {**STOCK_TARGETS, **record["targets"][spec.style]}
         node = {"targets": targets,
                 "hot": [peers_at(hot.get(spec.ip, []), r["t"]) for r in calm],
@@ -2023,7 +2035,7 @@ def report_of(record, samples, trace):
 
     kind_of = {ip: spec.kind for ip, spec in specs.items()}
     dead = collections.defaultdict(list)  # kind of the peer: seconds until it closed
-    for ip, times in dead_drops(trace.links, record["unplugs"]).items():
+    for ip, times in dead_drops(trace.links, record["unplugs"], running).items():
         if ip in kind_of:
             dead[kind_of[ip]] += times
     dead_peers = {kind: {"connections": len(times), "still_open": times.count(None),
@@ -2041,7 +2053,7 @@ def report_of(record, samples, trace):
     # Payments.
     payments = record["payments"]
     accepted = [p for p in payments if p["status"] == "accepted"]
-    missing = [p for p in accepted if p["id"] not in anywhere and p["t"] < end - start - 120]
+    missing = [p for p in accepted if p["id"] not in anywhere]
     paid = {"submitted": len(payments), "accepted": len(accepted),
             "refused": [p for p in payments if p["status"] != "accepted"][:20],
             "refused_by_kind": dict(collections.Counter(
@@ -2052,12 +2064,11 @@ def report_of(record, samples, trace):
             "in_no_block": len(missing), "missing": missing[:20],
             "in_no_block_by_kind": dict(collections.Counter(p["kind"] for p in missing))}
 
-    # Time to the tip, by event and kind; the split's heal counts the smaller side only.
+    # Time from the event, including the wait for a block after the producers
+    # restart. A relay on either side of a split can lose all its roots.
     reach = collections.defaultdict(lambda: collections.defaultdict(list))
     for event, at, name, seconds in record["reached"]:
         spec = members[name].spec
-        if event == "heal" and spec.side == 1:
-            continue
         reach[event][spec.kind].append((seconds, name, round(at)))
     to_tip = {event: {kind: {
         "n": len(values), "never": [f"{name} @{at}" for s, name, at in values if s is None][:12],
@@ -2068,7 +2079,12 @@ def report_of(record, samples, trace):
     for kind in KINDS:
         chosen = [m for m in relays if m.spec.kind == kind]
         rows = [row for m in chosen for row in blocks.get(m.spec.ip, [])]
-        delay = [d for born, d, _ in rows if d is not None and steady(born)]
+        regular = [m for m in chosen if not m.spec.slow]
+        delay = [d for m in regular for born, d, _ in blocks.get(m.spec.ip, [])
+                 if d is not None and steady(born)]
+        late = {m.spec.name: [born for born, d, _ in blocks.get(m.spec.ip, [])
+                              if d is not None and d > LAG_GOAL] for m in chosen}
+        late_steady = [m.spec.name for m in regular if any(map(steady, late[m.spec.name]))]
         slow = [row for m in chosen if m.spec.slow for row in blocks.get(m.spec.ip, [])]
         nodes_ = [per_node[m.spec.name] for m in chosen]
 
@@ -2079,8 +2095,9 @@ def report_of(record, samples, trace):
 
         held = [n["local"] for n in nodes_ if n["local"][1]]
         growth = [g for n in nodes_ for g in n["growth"]]
+        counted = [m for m in chosen if steady_blocks[m.spec.ip]]
         kilobytes = {m.spec.name: round(sum(received[m.spec.ip].values()) / 1024
-                                        / max(1, steady_blocks), 1) for m in chosen}
+                                        / steady_blocks[m.spec.ip], 1) for m in counted}
         summary[kind] = {
             "relays": len(chosen),
             "slow": [m.spec.name for m in chosen if m.spec.slow],
@@ -2090,6 +2107,11 @@ def report_of(record, samples, trace):
             "delay_ms_slow": spread([1000 * d for _, d, _ in slow if d is not None]),
             "blocks_missed": sum(d is None for _, d, _ in rows),
             "blocks_later_than_5s": sum(d is not None and d > LAG_GOAL for _, d, _ in rows),
+            "late_at_s": {name: [round(t - start, 2) for t in times] for name, times in late.items() if times},
+            "late_steady_normal": late_steady,
+            "relay_blocks_at_tip": len(rows),
+            "relay_blocks_while_running": sum(within(m.ran, start + b["slot"])
+                                              for m in chosen for b in chain if start + b["slot"] < end - 15),
             "body_copies": spread([c for _, d, c in rows if d is not None], 1),
             "body_copies_slow": spread([c for _, d, c in slow if d is not None], 1),
             "kb_per_block": spread([v for name, v in kilobytes.items()
@@ -2097,8 +2119,8 @@ def report_of(record, samples, trace):
             "kb_per_block_slow": spread([v for name, v in kilobytes.items()
                                          if members[name].spec.slow], 1),
             "kb_per_block_by_protocol": {
-                name: round(sum(received[m.spec.ip][name] for m in chosen) / 1024
-                            / max(1, steady_blocks) / max(1, len(chosen)), 1)
+                name: round(sum(received[m.spec.ip][name] / steady_blocks[m.spec.ip] for m in counted)
+                            / len(counted) / 1024, 1) if counted else None
                 for name in PROTOCOL_NAMES.values()},
             "share_requests": sum(trace.requests[m.spec.ip] for m in chosen),
             "hot_over_target": ratio("hot", "TargetNumberOfActivePeers"),
@@ -2143,6 +2165,7 @@ def report_of(record, samples, trace):
             all(not a["behind"] for a in record["agreements"]),
         "five random relays give the same tip and stake distribution":
             all(a["equal"] for a in record["agreements"]),
+        "at least one payment was accepted": bool(accepted),
         "every accepted payment reached a block": not missing,
         "no relay sent a transaction twice on one connection": not same,
         "every shared address can be dialed": not bad_shared,
@@ -2154,6 +2177,7 @@ def report_of(record, samples, trace):
         checks[f"{kind}: every relay reached the tip after each event"] = not any(
             entry[kind]["never"] for entry in to_tip.values() if kind in entry)
         checks[f"{kind}: every relay got every block while at the tip"] = not values["blocks_missed"]
+        checks[f"{kind}: steady header delays on normal links stayed within {LAG_GOAL:g} s"] = not values["late_steady_normal"]
         checks[f"{kind}: local roots stayed connected"] = not values["local_roots_lost"]
         if values["grew"] is not None:
             checks[f"{kind}: memory, descriptors and connections did not grow"] = not values["grew"]
@@ -2206,7 +2230,7 @@ def report_of(record, samples, trace):
 def table(report):
     """A short table by node kind."""
     rows = [("kind", "n", "tip s: start/restart/join/heal/resume (p50|max, !never)",
-             "delay ms p50/p95/max", "miss", "copies mean/max", "KB/blk", "hot/tgt",
+             "normal delay ms p50/p95/max", "miss", "copies mean/max", "KB/blk", "hot/tgt",
              "est/tgt", "local", "conns", "RSS early>late/max", "fds", "cpu%")]
     for kind, v in report["kinds"].items():
         if not v["relays"]:

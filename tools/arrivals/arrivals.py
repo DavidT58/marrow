@@ -15,7 +15,7 @@ exchanged between the two roots of the relay.
 B is the block that the Praos tie-break prefers (the lower VRF output), A the other one. The
 relay and its reader must end on B, as with the stock relay.
 
-worse-first: A, then, once adopted, B.
+worse-first: A, then, once adopted, B. Marrow must serve B while the switch commits.
 better-first: B, then, once adopted, A, which must not displace it.
 better-overtakes-slow-body: A's body is held in flight; B's header comes; the relay must take
     B while A's body is still held; then A's body comes.
@@ -296,10 +296,25 @@ class Trial:
 
 
 def worse_first(t):
+    t.arm()
     t.announce("A")
+    if t.hold:
+        # Do not let the sync of A take the hold meant for the switch.
+        t.committing("A")
+        t.hold.release()
+        t.checks["the first write resumed"] = bool(t.network.wait(
+            lambda: not t.hold.mark.exists(), DECIDE))
     t.adopts("A")
+    t.arm()
     t.announce("B")
+    t.committing("B")
     t.adopts("B")
+    if t.hold:
+        t.checks["a worker commits the switch"] = bool(
+            t.commit and t.commit["of"] == "B" and t.commit["thread"] == "other")
+        t.checks["the reader took B before its sync ended"] = bool(
+            t.hold.holder() and t.tip(t.reader) == t.hash["B"])
+        t.commit_ends()
 
 
 def better_first(t):

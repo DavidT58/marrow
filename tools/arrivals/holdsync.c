@@ -29,6 +29,7 @@ static void hold(int fd) {
     }
     const struct timespec step = {0, 5000000};
     for (int i = 0; i < 4000 && access(gate, F_OK) == 0; i++) nanosleep(&step, NULL);
+    if (out >= 0) unlink(mark);  // Let the test arm the next sync only after this one resumes.
 }
 
 int fdatasync(int fd) {

@@ -43,10 +43,10 @@ pub fn Store.commit_in_foreground(mut s: Store) needs { Native } fails { Error }
     }
 }
 
-/// Like [[Store.commit]], but once [[Store.commit_in_background]] started the worker, an extension
-/// of the tip returns before it is durable: its blocks are offered. See [[Store.settle]].
+/// Like [[Store.commit]], but with a worker the store offers the blocks of a ledger change
+/// before they are durable. A branch switch waits for the preceding commit, not its own.
 ///
-/// With `later`, which needs such an extension, the writes of the last block come after it: the
+/// With `later`, which needs an extension, the writes of the last block come after it: the
 /// chain shows the block at once, and [[Store.write_staged]] starts its commit. Until then the
 /// store takes extensions only, which commit after it.
 ///
@@ -61,10 +61,16 @@ pub fn Store.commit_soon(mut s: Store, base: wire.Point, rollback_to: wire.Point
     if s.unusable { fail .Unusable }
     if base != s.tip().point { fail .StaleTip }
     if rollback_to != base {
-        s.withdraw(rollback_to, blocks.view_of())?
+        let fork = s.withdraw(rollback_to, blocks.view_of())?
         if s.tip().point != rollback_to {
             if later { fail waits_for_extension() }
-            return s.commit(s.tip().point, rollback_to, blocks)?
+            if s.derived { return s.commit(s.tip().point, rollback_to, blocks)? }
+            s.settle()?
+            let .Some(worker) = s.worker else { fail .Unusable }
+            // Read the undo records on the old branch. Send both the rollback and the new
+            // branch in one batch. Nothing on disk changes if preparation fails.
+            s.write_flying(worker, Fetched {}, 0, true, .None, 0, .Some(fork), move blocks)?
+            return s.tip()
         }
     }
     if later && s.waiting != 0 { fail .Foreign { reason: "a block waits for its writes" } }
@@ -86,10 +92,11 @@ priv fn waits_for_extension() -> Error {
 
 // Drops the offered blocks above `point` that the worker does not have: nothing of them is on the
 // disk. `blocks`, which the switch puts after `point`, must link to it.
-priv fn Store.withdraw(mut s: Store, point: wire.Point, blocks: [Block]) needs { Native } fails { Error } {
+priv fn Store.withdraw(mut s: Store, point: wire.Point, blocks: [Block]) -> wire.Tip needs { Native } fails { Error } {
     let .Some(height) = s.height_of(point)? else { fail .UnknownPoint }
     if height < s.immutable { fail .BeyondRollback }
-    let tip = s.tip_at_height(height)?
+    let fork = s.tip_at_height(height)?
+    let tip = fork
     for i in 0..blocks.len() {
         check_link(tip, blocks[i], height + i + 1)?
         tip = block_tip(blocks[i])
@@ -102,6 +109,7 @@ priv fn Store.withdraw(mut s: Store, point: wire.Point, blocks: [Block]) needs {
         let _ = Native.staging_begin(s.staging)
     }
     s.queued.truncate(kept)
+    fork
 }
 
 /// Whether [[Store.commit_in_background]] started the worker.
@@ -196,6 +204,9 @@ pub fn StatePage.value(page: StatePage, s: Store, i: u64) -> Option<Vec<u8>> nee
 
 // Whether the worker reads for a commit or writes it.
 priv fn Store.commits_on_worker(s: Store) -> bool { s.flight is .Some(.Reads { .. }) || s.commit_flies() }
+
+/// The relay can queue extensions now, but must leave a switch for a later turn.
+pub fn Store.worker_busy(s: Store) -> bool { s.flight.is_some() }
 
 /// Whether the state at the tip must wait: a commit runs on the worker, or a block waits for its
 /// writes.
@@ -433,20 +444,30 @@ priv fn Store.request_old(s: Store, worker: WorkerRef, immutable: u64) -> Fetche
 // The worker has read the old values: builds the batch of the flying blocks and gives the worker the
 // commit.
 priv fn Store.write_flying(mut s: Store, worker: WorkerRef, fetched: Fetched, parent_immutable: u64, sync: bool,
-    head: Option<Head>, prepared_ns: u64) needs { Native } fails { Error } {
+    head: Option<Head>, prepared_ns: u64, fork: Option<wire.Tip> = .None, move replacement: Vec<Block> = [])
+    needs { Native } fails { Error } {
     let started = std.perf.now_ns()
     Native.worker_begin(worker)
     let batch = Native.batch_create()
     errdefer Native.batch_destroy(batch)
     let files = s.files(.Some(worker))
     defer Files.close(mut files)
-    let change = prepare(s, batch, mut files, s.tip.point, s.tip.point, s.flying.view_of(), parent_immutable,
+    let parent = fork ?? s.tip
+    let blocks = if fork.is_some() { replacement.view_of() } else { s.flying.view_of() }
+    let change = prepare(s, batch, mut files, s.tip.point, parent.point, blocks, parent_immutable,
         head, fetched) catch {
         e => {
-            // The offered blocks cannot become durable.
-            s.unusable = true
+            // An extension was already offered. A switch is still private.
+            if fork.is_none() { s.unusable = true }
             fail e
         },
+    }
+    if fork.is_some() {
+        // Only the common prefix is durable on the selected branch. A reader above the
+        // fork must use the offered blocks or a snapshot, even just before publication.
+        s.height = change.height - replacement.len()
+        s.tip = parent
+        s.flying = move replacement
     }
     if head is .Some(_) { Native.worker_staged(worker, s.staging) }
     let synced: u8 = if sync { 1 } else { 0 }

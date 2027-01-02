@@ -418,9 +418,10 @@ def crash_at_every_call(h, base, change, reopen, states):
     return f"{total} kill points, " + ", ".join(f"{count} reopened {name}" for name, count in seen.items())
 
 
-def crash_during_switch(h, switch):
+def crash_during_switch(h, switch, background=False):
     states = {"old": switch.before, "new": switch.after}
-    return crash_at_every_call(h, switch.base, switch.change, h.dump, states)
+    change = f"--soon {switch.change}" if background else switch.change
+    return crash_at_every_call(h, switch.base, change, h.dump, states)
 
 
 def crash_during_creation(h):
@@ -776,6 +777,7 @@ def main():
         step("segment fdatasync EIO", injected_failure, switch, "segsync", errno.EIO, "Input/output error")
         step("segment write ENOSPC", injected_failure, switch, "segwrite", errno.ENOSPC, "No space left")
         step("crash at every file-changing call of a branch switch", crash_during_switch, switch)
+        step("crash at every file-changing call of a background branch switch", crash_during_switch, switch, True)
         step("crash at every file-changing call of database creation", crash_during_creation)
         step("real full disk", on_small_volume, fill_and_recover,
              "ENOSPC from a 16 MiB tmpfs, recovered after space was freed")

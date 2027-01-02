@@ -180,6 +180,23 @@ def block(number, bodies):
 
 
 class Views(unittest.TestCase):
+    def test_timeout_reports_the_lost_block_without_reading_transactions_from_headers(self):
+        exercise = run.Exercise.__new__(run.Exercise)
+        local = exercise.local = run.LocalView("local", "/nonexistent", 42)
+        control = peers.Observer("reference", "/nonexistent", 42)
+        remote = peers.Observer("producer1", ("127.0.0.1", 3001), 42)
+        exercise.observers = {run.CONTROL: control, "producer1": remote}
+        body = block(1, [[7]])
+        local.forward(["tag", 24, body])
+        header = peers.block_parts(body)[1][0]
+        remote.forward([7, ["tag", 24, header]])
+        local.backward([])
+        control.forward(["tag", 24, block(2, [])])
+        tx_id = peers.blake2b(peers.encode([7])).hex()
+        self.assertEqual(exercise.positions(), {})
+        self.assertEqual(exercise.seen_blocks(tx_id), {
+            "relay": [peers.blake2b(header).hex()], run.CONTROL: []})
+
     def test_a_transaction_is_on_the_chain_until_its_block_is_rolled_back(self):
         view = run.LocalView("test", "/nonexistent", 42)
         first, second = block(1, []), block(2, [[1]])

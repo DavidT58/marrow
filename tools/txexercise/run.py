@@ -408,6 +408,15 @@ class Exercise(cluster.Cluster):
                 found.setdefault(tx_id, []).append((height, index, block["hash"]))
         return found
 
+    def seen_blocks(self, tx_id):
+        """Blocks with the transaction, including abandoned ones. Only socket readers see bodies."""
+        views = {"relay": self.local, CONTROL: self.observers[CONTROL]}
+        found = {}
+        for name, view in views.items():
+            with view.lock:
+                found[name] = [block["hash"] for block in view.blocks.values() if tx_id in block["txs"]]
+        return found
+
     def included(self, ids, limit, buried=2, resubmit=True):
         """Wait until every id is on the relay's chain, with `buried` blocks after it. With
         `resubmit`, give a producer again what a fork took from it."""
@@ -823,6 +832,16 @@ class Exercise(cluster.Cluster):
                 return time.monotonic() - began >= 4 and all(
                     self.slot(name) > slot for name, slot in slots.items())
             self.until("blocks pass while both wait", blocks_passed, 30, 0.05)
+            # The two stock peers start their one-minute TxSubmission2 timers independently.
+            # If just one asks, the fan-out can land on only the losing side of a slot battle.
+            # Hold both requests until the two peers are ready, early in a one-second slot.
+            # This consumes part of the same 150 s allowance, not an extra timeout.
+            deadline = time.monotonic() + 150
+            pulls = [self.taps[f"relay>{p}"] for p in self.producers]
+            self.until("both producers request ids before release",
+                       lambda: time.time() % 1 < 0.2 and all(link.waiting() for link in pulls),
+                       150)
+            poll()
             waiting = sorted(f"{name} {which}" for name in sessions for which in ("large", "small")
                              if (name, which) not in answers)
             absent = {name: not any(self.has(name, [over.id, small.id])[1]) for name in sessions}
@@ -833,10 +852,10 @@ class Exercise(cluster.Cluster):
             left_waiting = all(session.answer(0) is None for session in gone.values())
             for session in gone.values():
                 session.close()
-            for producer in self.producers:  # now the producers get the relay's transactions
-                self.taps[f"relay>{producer}"].release()
+            for link in pulls:
+                link.release()
             try:
-                self.until("blocks make room for both", lambda: len(poll()) == 4, 150, 0.05)
+                self.until("blocks make room for both", lambda: len(poll()) == 4, deadline - time.monotonic(), 0.05)
             except cluster.Failure:
                 # A rollback can remove the fan-out and leave the control's
                 # full pool intact. Keep the evidence before inclusion() can
@@ -849,9 +868,7 @@ class Exercise(cluster.Cluster):
                                        for tx in ids] for name, ids in pools.items()},
                     "fan_out_sent": {p: [self.since_start(at) for at, tx in self.taps[f"relay>{p}"].delivered()
                                          if tx == self.fan.id] for p in self.producers},
-                    "fan_out_blocks": {name: [b["hash"] for b in list(leader.blocks.values())
-                                              if self.fan.id in b["txs"]]
-                                       for name, leader in self.observers.items()},
+                    "fan_out_blocks": self.seen_blocks(self.fan.id),
                     "fan_out_on_chain": self.fan.id in self.positions()}
                 raise
         finally:

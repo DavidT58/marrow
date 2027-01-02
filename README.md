@@ -220,6 +220,8 @@ Use `ws://127.0.0.1:1337/` for Ogmios chain sync, acquired ledger states and mem
 
 With two or more threads, Ogmios chain sync and the peer and local sockets share a reader for older blocks. With one thread, a slow read can delay other requests.
 
+`queryNetwork/tip` can show a validated block before its database commit. A new ledger query waits for the commit. At an epoch boundary that wait can take several seconds even when peers receive blocks promptly. An acquired view continues to use its own point.
+
 On a ledger before Conway, such as that of Prime, Ogmios 7.0.0 refuses each submission with error 3005 and each evaluation with error 3003. Marrow submits and evaluates the transaction there in the era of the ledger.
 
 An acquired Ogmios state lasts until the client releases it, acquires another or closes the connection. Marrow releases it earlier only to bound the old data that it keeps for acquired states: after the relay committed 4 GiB of changes since the acquisition, or when the state is older than 10 minutes and a newer acquisition of a past point needs its room. The next query of the connection then gets error 2003. A streamed reply keeps its state until its end, within the same bounds.

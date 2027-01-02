@@ -12,9 +12,10 @@ the final comparisons, the stock CLI mints a token under a PlutusV3 policy that 
 - With one CPU unit less than that budget, both nodes refuse the mint with the same phase 2
   failure. Its text has the V3 context, the protocol version 11 and the overspent budget, so
   each node ran the script under the new rules.
-- The target admits the mint and passes it on. The stock chain takes it as a valid script
-  transaction in a block at or after the activation slot. k blocks follow it, the target serves
-  them byte for byte, and both nodes hold the token and the unspent collateral.
+- Submit before a slot with one eligible pool. The target admits the mint and passes it on.
+  The stock chain takes it as a valid script transaction at or after the activation slot.
+  Compare an immutable range with at least k blocks after the mint. Both nodes must hold
+  the token and the unspent collateral.
 
 vote_cycle.py's final comparisons and its restart with no peer then cover the state with the
 mint: the ledger state, rewards and deposits of both nodes, before and after.
@@ -26,11 +27,14 @@ import json
 import signal
 import subprocess
 import sys
+import time
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vote_cycle  # noqa: E402  the network, keys, transactions, comparisons and report
 import cluster  # noqa: E402
+import n2c  # noqa: E402
 import peers  # noqa: E402
 import reference  # noqa: E402
 
@@ -83,6 +87,35 @@ class ScriptAfterFork(vote_cycle.Lifecycle):
         with reference.Client(self.port(name), MAGIC) as client:
             client.find_intersect(first)
             return list(client.fetch(first, last))
+
+    def immutable(self):
+        """A range endpoint and its chain length at one immutable point of the stock node."""
+        with n2c.Client(self.socket("reference"), MAGIC, timeout=10) as node:
+            node.send(n2c.STATE_QUERY, [11])  # MsgReAcquireImmutableTip
+            if n2c.decode(node.receive(n2c.STATE_QUERY)) != [1]:
+                raise cluster.Failure("the reference did not acquire its immutable tip")
+            return n2c.decode(node.query([3])), n2c.decode(node.query([2]))[1] + 1
+
+    def mint_window(self):
+        """Allow two empty slots for both relay hops before a single pool leads.
+
+        The stock producer runs all three pools. In a slot battle it can remove a mint
+        from its mempool with the first block and then replace that block.
+        """
+        leaders = Counter()
+        for index in range(1, self.args.producers + 1):
+            pool = f"pool{index}"
+            schedule = self.on("reference", "query", "leadership-schedule", "--current",
+                               "--genesis", self.genesis["shelley"][0], "--stake-pool-id",
+                               self.hash(pool), "--vrf-signing-key-file",
+                               self.run / f"testnet/pools-keys/{pool}/vrf.skey", "--output-json")
+            leaders.update(row["slotNumber"] for row in json.loads(schedule))
+        now = (time.time() - self.start) / self.slot
+        for slot in sorted(leaders):
+            if slot - 2 > now and leaders[slot] == 1 and not leaders[slot - 1] and not leaders[slot - 2]:
+                self.pause((slot - 2 - now) * self.slot)
+                return slot
+        raise cluster.Failure("no remaining single-leader slot after two empty slots for the mint")
 
     def mint_after_fork(self):
         self.new_key("minter", "address", "key-gen")
@@ -148,22 +181,31 @@ class ScriptAfterFork(vote_cycle.Lifecycle):
         txid = self.cli("conway", "transaction", "txid", "--tx-file", signed,
                         "--output-text").strip()
         txid = json.loads(txid)["txhash"] if txid.startswith("{") else txid
-        before = self.tip("reference")[0]
+        before, _ = self.immutable()
+        self.mint["planned_slot"] = self.mint_window()
         self.submit("mint-11", signed, txid, "relay")
         self.expect("mint: it is submitted to the target",
                     self.transactions[-1]["through"] == "relay")
         included = self.tip("reference")[1]
-        if not self.wait(lambda: (tip := self.tip("reference")) and tip[1] >= included
-                         + self.args.k, 60):
-            raise cluster.Failure("the chain has no k blocks after the mint")
-        end = self.caught_up()
+
+        def confirmed():
+            point, height = self.immutable()
+            return point if height >= included + self.args.k else None
+
+        end = self.wait(confirmed, 60)
+        if not end:
+            raise cluster.Failure("the chain has no immutable range with k blocks after the mint")
+        self.caught_up()
         chain = self.fetched("reference", before, end)
-        holding = [block for block in chain if txid in peers.block_info(block)["txs"]]
-        info = peers.block_info(holding[0]) if holding else {}
-        self.mint.update(id=txid, block={k: info.get(k) for k in ("slot", "block", "hash")})
+        holding = [i for i, block in enumerate(chain) if txid in peers.block_info(block)["txs"]]
+        info = peers.block_info(chain[holding[0]]) if holding else {}
+        self.mint.update(id=txid, block={k: info.get(k) for k in ("slot", "block", "hash")},
+                         successors=len(chain) - holding[0] - 1 if holding else 0)
         self.check("mint: the stock chain holds it as a valid script transaction of protocol 11",
                    len(holding) == 1 and info["slot"] >= ACTIVATION
-                   and peers.decode(peers.block_parts(holding[0])[1][4])[0] == [], self.mint)
+                   and peers.decode(peers.block_parts(chain[holding[0]])[1][4])[0] == [], self.mint)
+        self.check("mint: at least k blocks follow the mint in the immutable range",
+                   self.mint["successors"] >= self.args.k, self.mint)
         try:
             served = self.fetched("relay", before, end)
         except (OSError, reference.Failure) as error:

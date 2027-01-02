@@ -15,6 +15,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -438,6 +439,9 @@ struct marrow_store_worker {
     uint32_t segment[2];
     // Owned by the caller of worker_wait. Only the writer touches fd[] while a job runs.
     int reader;
+    // One reactor may wait for a completion. Only the worker owns the
+    // descriptor. Under lock: arm, signal once, drain on taking the job.
+    int notice, armed;
     uint32_t readable;
     int quit;
     // The result of the last job: a negated errno, or the message of RocksDB.
@@ -534,6 +538,14 @@ static void *worker_run(void *arg) {
         w->failed = failed;
         w->error = error;
         w->job = IDLE;
+        if (w->armed) {
+            int rc;
+            do rc = eventfd_write(w->notice, 1); while (rc && errno == EINTR);
+            if (rc) {
+                if (!failed && !error) w->failed = -errno;
+                w->armed = 0;
+            }
+        }
         (void)pthread_cond_broadcast(&w->turn);
     }
     (void)pthread_mutex_unlock(&w->lock);
@@ -543,6 +555,7 @@ static void *worker_run(void *arg) {
 static void worker_free(struct marrow_store_worker *w) {
     for (int i = 0; i < 2; i++) close_file(&w->fd[i]);
     close_file(&w->reader);
+    close_file(&w->notice);
     rocksdb_writeoptions_destroy(w->write);
     rocksdb_writeoptions_destroy(w->unsynced);
     rocksdb_readoptions_destroy(w->read);
@@ -559,7 +572,7 @@ struct marrow_store_worker *marrow_store_worker_start(rocksdb_t *db) {
     struct marrow_store_worker *w = calloc(1, sizeof *w);
     if (w == NULL) return NULL;
     w->db = db;
-    w->fd[0] = w->fd[1] = w->reader = -1;
+    w->fd[0] = w->fd[1] = w->reader = w->notice = -1;
     w->write = rocksdb_writeoptions_create();
     rocksdb_writeoptions_set_sync(w->write, 1);
     w->unsynced = rocksdb_writeoptions_create();
@@ -640,11 +653,37 @@ uint8_t marrow_store_worker_busy(struct marrow_store_worker *w) {
     return busy;
 }
 
+// A job that ended between the last poll and this call needs no signal.
+// Otherwise a completion before epoll registration leaves the fd readable.
+// Return 1 for a completed job, 0 to wait, or a negated errno. Give back
+// the fd only on creation. Closing the worker removes its registration.
+int64_t marrow_store_worker_arm(struct marrow_store_worker *w, int32_t *opened) {
+    (void)pthread_mutex_lock(&w->lock);
+    int64_t result = w->job == IDLE;
+    if (!result && !w->armed) {
+        if (w->notice < 0) {
+            w->notice = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+            if (w->notice < 0) result = -errno;
+            else *opened = w->notice;
+        }
+        w->armed = w->notice >= 0;
+    }
+    (void)pthread_mutex_unlock(&w->lock);
+    return result;
+}
+
 // Waits for the job to end. Returns 0 or a negated errno; *error takes the message of RocksDB, to
 // free with marrow_store_error_take.
 int64_t marrow_store_worker_wait(struct marrow_store_worker *w, char **error) {
     (void)pthread_mutex_lock(&w->lock);
     while (w->job != IDLE) (void)pthread_cond_wait(&w->turn, &w->lock);
+    if (w->armed) {
+        eventfd_t count;
+        int rc;
+        do rc = eventfd_read(w->notice, &count); while (rc && errno == EINTR);
+        if (rc && !w->failed && !w->error) w->failed = -errno;
+        w->armed = 0;
+    }
     // The next job can rotate the writer's descriptor at any time. Duplicate
     // it once per block segment, while idle. Without a spare descriptor a
     // read opens its file by name, as it does for an older segment.

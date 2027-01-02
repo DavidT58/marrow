@@ -121,13 +121,13 @@ class Record:
 
     def __init__(self, every, seconds):
         self.every, self.seconds = every, seconds
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
         self.headers = {}  # hash: (block number, slot, when a link first sent its header on)
         self.asked = Counter()  # hash: requests that named it
         self.sent = Counter()  # hash: bodies sent on in full
         self.bytes = Counter()  # hash: bytes of those bodies
         self.stopped = {}  # hash: the link that stops in the middle of it
-        self.held = set()  # blocks whose second half actually entered the delay
+        self.held = set()  # blocks whose delayed second half finished its wait
 
     def header(self, info, at):
         with self.lock:
@@ -147,10 +147,22 @@ class Record:
         with self.lock:
             return self.stopped.get(block) is link
 
-    def body(self, block, size):
+    def body(self, unit):
         with self.lock:
-            self.sent[block] += 1
-            self.bytes[block] += size
+            self.sent[unit.block] += 1
+            self.bytes[unit.block] += unit.size
+            if unit.seconds:
+                self.held.add(unit.block)
+                self.lock.notify()
+
+    def drain(self, last, deadline):
+        # Another link may have delivered the whole range while this one still holds
+        # the first half-block. Each later hold starts only after the preceding one.
+        with self.lock:
+            wanted = {h for h in self.stopped if self.headers[h][0] <= last}
+            if not self.lock.wait_for(lambda: wanted <= self.held, deadline - time.monotonic()):
+                missing = sorted(self.headers[h][0] for h in wanted - self.held)
+                raise Failure(f"delayed replies did not finish for blocks {missing}")
 
 
 class Header:
@@ -214,12 +226,10 @@ class TipLink(links.Closing, peers.Link):
             return super().verdict(stream, unit, from_target)
         if unit.seconds and unit.until is None:
             unit.until = time.monotonic() + unit.seconds
-            with self.record.lock:
-                self.record.held.add(unit.block)
             threading.Timer(unit.seconds + 0.01, self.release).start()
         if unit.until and time.monotonic() < unit.until:
             return peers.HOLD
-        self.record.body(unit.block, unit.size)
+        self.record.body(unit)
         return unit.data
 
 
@@ -233,7 +243,9 @@ def follow(args, network, record, observer):
             height = chain[-1]["block"] if chain else 0
             raise Failure(f"block {height} after {args.timeout:g} s, not {last}")
         time.sleep(0.2)
-    time.sleep(record.seconds if record.every else 1)  # the held halves arrive too
+    if record.every:
+        record.drain(last, deadline)
+    time.sleep(1)  # allow undelayed copies behind the last hold to arrive, too
 
 
 def facts_of(args, record, observer):

@@ -44,6 +44,132 @@ priv fn all(db: Store) -> str needs { Native } fails { Error } {
     out
 }
 
+/// `len` bytes of `tag`.
+priv fn value_of(len: u64, tag: u64) -> Vec<u8> { Vec.filled(len, tag.to_u8()) }
+
+priv fn key_of(kind: str, i: u64) -> Vec<u8> { std.bytes.of_str("$kind${i + 10}") }
+
+/// `keys` rows with values of `len` bytes.
+priv fn rotation_base(keys: u64, len: u64) -> Vec<Write> {
+    let writes: Vec<Write> = []
+    for i in 0..keys { writes.push(.Put { key: key_of("k", i), value: value_of(len, i) }) }
+    writes
+}
+
+/// Write `r` of key `n`, in key order, of [[rotation]].
+priv fn rotation_write(keys: u64, len: u64, n: u64, r: u64) -> Option<Write> {
+    if n == keys + keys / 3 {
+        let key = std.bytes.of_str("x")
+        return .Some(if r == 0 { .Create { key, value: value_of(len, 200) } } else { .Delete { key } })
+    }
+    if n >= keys {
+        // The new key of a row that moves: made with the old value, then written.
+        let i = 3 * (n - keys) + 2
+        let key = key_of("r", i)
+        return .Some(if r == 0 {
+            .Create { key, value: value_of(len, i) }
+        } else {
+            .Put { key, value: value_of(len, 100 + i) }
+        })
+    }
+    let key = key_of("k", n)
+    match n % 3 {
+        0 => .Some(.Put { key, value: value_of(len, 50 + 50 * r + n) }),
+        1 => .Some(if r == 0 { .Delete { key } } else { .Put { key, value: value_of(len, 100 + n) } }),
+        _ => if r == 0 { .Some(.Remove { key, old: value_of(len, n) }) } else { .None },
+    }
+}
+
+/// The writes of a block over [[rotation_base]]: a third of the keys is written twice, a third is
+/// deleted and written again, and a third moves to a new key, as stake snapshots rotate. One key is
+/// made and removed again. `grouped` gives the writes in key order, else the first writes of all
+/// keys backwards, then the second ones.
+priv fn rotation(keys: u64, len: u64, grouped: bool) -> Vec<Write> {
+    let count = keys + keys / 3 + 1
+    let writes: Vec<Write> = []
+    for i in 0..count * 2 {
+        let (n, r) = if grouped { (i / 2, i % 2) } else { (count - 1 - i % count, i / count) }
+        if rotation_write(keys, len, n, r) is .Some(write) { writes.push(move write) }
+    }
+    writes
+}
+
+priv fn same_rows(a: Store, b: Store) -> bool needs { Native } fails { Error } {
+    let (x, y) = (a.state_scan([], 1_000)?, b.state_scan([], 1_000)?)
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if !std.bytes.eq(x[i].key.view_of(), y[i].key.view_of()) { return false }
+        if !std.bytes.eq(x[i].value.view_of(), y[i].value.view_of()) { return false }
+    }
+    true
+}
+
+/// The undo record of the second block of a history store.
+priv fn undo_of(db: Store) -> Vec<u8> needs { Native } fails { Error } {
+    let .Some(record) = db_get(db.db, db.read, height_key(KIND_UNDO, 2))? else { fail corrupt("no undo record") }
+    record
+}
+
+test "a page of large values is staged in bounded steps, as one append, and reverts" {
+    provide { std.sys.Host, Native } {
+        // Values above 100 KiB, then values that each fill a step.
+        for (keys, len) in [(36u64, 204_800u64), (3u64, STEP_BYTES)] {
+            for worker in [false, true] {
+                let dir = std.test.TempDir.with_prefix("staged-large")?
+                defer std.test.TempDir.close_quiet(move dir)
+                let chain = Identity { network: "history/lab", magic: 1, genesis: [[7; 32]], rollback_window: 4 }
+                let plain = open(dir.join("plain")?, chain, true)?
+                defer plain.close()
+                let staged = open(dir.join("staged")?, chain, true)?
+                defer staged.close()
+                plain.append_history(.Origin, history_block(1, rotation_base(keys, len)), 0, true)?
+                staged.append_history(.Origin, history_block(1, rotation_base(keys, len)), 0, true)?
+                let first = plain.tip().point
+                plain.append_history(first, history_block(2, rotation(keys, len, true)), 0, true)?
+                if worker { staged.commit_in_background()? }
+                let st = staged.stage_history(history_block(2, rotation(keys, len, false)), 0)?
+                let (steps, put) = (0u64, 0u64)
+                loop {
+                    let done = st.step(mut staged, 2_048)?
+                    let now = Native.staging_rows_len(staged.staging) + Native.staging_record_len(staged.staging)
+                    // One write adds at most the row before it, its undo entry and, last, its own row.
+                    assert now - put <= STEP_BYTES + 3 * (len + 64)
+                    if now > put { steps += 1 }
+                    put = now
+                    if done { break }
+                }
+                assert steps >= 4
+                staged.append_staged(move st)?
+                staged.settle()?
+                assert same_rows(staged, plain)? && std.bytes.eq(undo_of(staged)?.view_of(), undo_of(plain)?.view_of())
+                let _ = plain.commit(plain.tip().point, first, [])?
+                let _ = staged.commit(staged.tip().point, first, [])?
+                assert same_rows(staged, plain)?
+                assert staged.state(key_of("k", 2).view_of())? == .Some(value_of(len, 2))
+                assert staged.state(key_of("r", 2).view_of())?.is_none()
+            }
+        }
+    }
+}
+
+test "a partly staged page is stale once the worker reads for another job" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("staged-stale-page")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let chain = Identity { network: "history/lab", magic: 1, genesis: [[7; 32]], rollback_window: 4 }
+        let db = open(dir.join("db")?, chain, true)?
+        defer db.close()
+        db.append_history(.Origin, history_block(1, rotation_base(3, STEP_BYTES)), 0, true)?
+        db.commit_in_background()?
+        let st = db.stage_history(history_block(2, rotation(3, STEP_BYTES, true)), 0)?
+        // The first write of the page fills the step: the rest waits for the next one.
+        while Native.staging_record_len(db.staging) == 0 { assert !st.step(mut db, 2_048)? }
+        let .Some(_) = db.read_page([key_of("k", 0)])? else { assert false; return }
+        assert (try st.step(mut db, 2_048)) is .Err(.StaleTip)
+        db.settle()?
+    }
+}
+
 test "a history block taken in slices gives the rows and the undo of one append" {
     provide { std.sys.Host, Native } {
         let dir = std.test.TempDir.with_prefix("staged")?

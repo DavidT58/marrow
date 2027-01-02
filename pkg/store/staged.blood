@@ -10,6 +10,11 @@ namespace store
 // The writes whose keys one step sorts, and the writes that one step drops at the end.
 priv const SORT_PIECE: u64 = 4_096
 priv const DROP_PIECE: u64 = 65_536
+// A step takes no further write once it put this much into the buffers, as rows and undo entries:
+// it copies the old and the new values on the loop. It passes this by at most what one write adds,
+// which is the row of the key before, its undo entry and, for the last write of the block, its own
+// row.
+priv const STEP_BYTES: u64 = 4_194_304
 
 /// The writes of one block on the way into a store: see [[Store.stage_history]] and
 /// [[Store.stage_writes]].
@@ -31,8 +36,8 @@ pub struct Staging {
     // The key of a row, with its kind byte.
     priv key: Vec<u8> = []
     // Write positions in key order and, for a first write that needs the old value, its position
-    // in the read job. No pointer into a write goes to the worker.
-    priv page: Vec<(u64, Option<u64>)> = []
+    // in the read job. No pointer into a write goes to the worker. Steps take them from the front.
+    priv page: std.VecDeque<(u64, Option<u64>)> = std.VecDeque.new()
     priv read_job: u64 = 0
     // The undo entries of one step, on their way into the record.
     priv entries: std.bytes.Bytes
@@ -68,8 +73,9 @@ pub fn Store.stage_history(s: Store, move block: Block, parent_immutable: u64) -
 }
 
 /// The next part of the block: first the order of its keys, then the rows of about `limit` of its
-/// writes. With a worker a step can start a page of reads and a later step consumes it. True once
-/// all rows are staged. The durable chain must not change meanwhile.
+/// writes, or of fewer once their values fill a step. With a worker a step can start a page of reads
+/// and later steps consume it. True once all rows are staged. The durable chain must not change
+/// meanwhile.
 pub fn Staging.step(mut st: Staging, mut s: Store, limit: u64) -> bool needs { Native } fails { Error } {
     if s.unusable { fail .Unusable }
     if st.instance != s.instance || st.base != s.tip || !s.flying.is_empty() { fail .StaleTip }
@@ -88,26 +94,31 @@ pub fn Staging.step(mut st: Staging, mut s: Store, limit: u64) -> bool needs { N
     }
     if st.done { return true }
     if !st.order.sort(st.block[0].writes.view_of()) { return false }
+    let rows = Native.staging_rows_len(s.staging)
     if st.kept && s.worker is .Some(worker) {
-        if st.page.is_empty() && st.request(worker, limit)? {
-            s.read_job += 1
+        if st.page.is_empty() {
+            if st.request(worker, limit)? {
+                s.read_job += 1
+                st.read_job = s.read_job
+                Native.worker_fetch(worker)
+                s.flight = .Some(.Page)
+                return false
+            }
+            // The page takes no value, but a later job still makes it stale.
             st.read_job = s.read_job
-            Native.worker_fetch(worker)
-            s.flight = .Some(.Page)
-            return false
         }
-        for i in 0..st.page.len() {
-            let (at, old) = st.page[i]
+        while st.page.pop_front() is .Some((at, old)) {
             st.stage(s, at, old)?
+            if st.full(s, rows) { break }
         }
-        st.page.clear()
     } else {
         for _ in 0..limit {
             let .Some(at) = st.order.next(st.block[0].writes.view_of()) else { break }
             st.stage(s, at, .None)?
+            if st.full(s, rows) { break }
         }
     }
-    if st.order.rest.is_empty() {
+    if st.page.is_empty() && st.order.rest.is_empty() {
         st.emit(s)?
         st.release()
     }
@@ -133,7 +144,7 @@ priv fn Staging.request(mut st: Staging, worker: WorkerRef, limit: u64) -> bool 
             old = .Some(reads)
             reads += 1
         }
-        st.page.push((at, old))
+        st.page.push_back((at, old))
         previous = .Some(at)
     }
     reads != 0
@@ -142,6 +153,11 @@ priv fn Staging.request(mut st: Staging, worker: WorkerRef, limit: u64) -> bool 
 priv fn Staging.same_key(st: Staging, previous: Option<u64>, at: u64) -> bool {
     let .Some(before) = previous else { return false }
     std.bytes.eq(st.block[0].writes[before].key(), st.block[0].writes[at].key())
+}
+
+// Whether this step put [[STEP_BYTES]] into the buffers: the rows past `rows` and its undo entries.
+priv fn Staging.full(st: Staging, s: Store, rows: u64) -> bool needs { Native } {
+    Native.staging_rows_len(s.staging) - rows + st.entries.len() >= STEP_BYTES
 }
 
 // Takes write `at`, the next in key order: the row of the key before once this one differs, and its

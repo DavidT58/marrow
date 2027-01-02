@@ -107,6 +107,8 @@ Near the tip, `serve` can ask a second peer for a range of up to four blocks. It
 
 The launch mode also selects the rollback policy. `run` checks pending transactions again. It does not submit the contents of removed blocks. `serve` first checks the pending list. It then tries transactions from removed blocks in their original order. A local acceptance is not a confirmation.
 
+If two peers offer the same next transaction, `serve` can wait up to 500 ms for the first peer to supply it. It keeps the other offer until it can request the transaction or the pool has it. This wait does not apply to local submissions.
+
 In `serve` mode, `plugins.mempool.config.evictionWatermark` and `rejectionWatermark` are fractions of the retained byte limit. Above the eviction threshold, the relay removes the oldest transactions and any invalid dependents. Above an explicit rejection threshold, it refuses a new submission immediately. With no rejection threshold, a full pool waits for space.
 
 In `serve` mode, `localStateQueryViewMaxLifetime` limits each database view. The default is five minutes. A later query can reopen the same block only while it is available. The node never substitutes its current tip. At origin or after the block leaves the acquisition window, use an explicit reacquisition instead.
@@ -377,6 +379,8 @@ Run `python3 tools/release/evidence.py record --out DIR` on each of two Linux bu
 For a full check, add `--report FILE` for each [two-host sync](tools/sync/bench.py), `--qualification DIR` for each [client test directory](tools/qualification/qualify.py) and `--migration FILE` for each [rollback rehearsal](tools/migration/rehearse.py). Use the packaged build in every case. Each network needs a full sync comparison and both launch modes for the client and migration checks. A passing report does not authorize deployment.
 
 To save time on repeated control runs, give `--stop-slower` to the [sync benchmark](tools/sync/bench.py). It verifies each control in full first. A later run that still advances below the target can give a lower time bound instead of a completion time. See the [comparison rules](ROADMAP.md#genesis-sync). A bound does not prove recovery or state agreement.
+
+The load limits cover sync, not the restart. The report lists every attempt that it discards because of other work on either host. A clean repeat cannot clear a failure in the later recovery or state check.
 
 Use the same test revision on both sync hosts and for the release check. The receiver compares the hashes of the test files with those of the source before the run. The release check also checks the hashes of the migration tools. Missing hashes leave a check unproven. A different test revision fails the check.
 

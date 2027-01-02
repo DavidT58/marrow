@@ -9,8 +9,8 @@
 // delivery and 500 ms.
 //
 // Dingo 0.103.3 (`ledger/chainsync.go`, `chainsync/blockfetch_select.go`): one peer, the one that
-// delivers fastest, and a second one ("shadow") when that one is slow; a silent one loses the
-// range after 5 s, doubled for each miss up to 30 s.
+// delivers fastest, and one shadow from the peers that already announced the short range when
+// it was requested. A silent one loses the range after 5 s, doubled for each miss up to 30 s.
 namespace syncer
 
 /// The reference behaviour that a node stands in for.
@@ -50,6 +50,7 @@ priv const SLACK_MS: u64 = 500
 priv const DINGO_FIRST_MS: u64 = 5_000
 priv const DINGO_LAST_MS: u64 = 30_000
 priv const DINGO_SLOW_NS: u64 = 250_000_000
+priv const DINGO_SHADOW_HEADERS: u64 = 4
 // The longest round trip that the smoothing takes. A pause of the process or of its machine can
 // make one of days, which would overflow the product below.
 priv const LONGEST_RTT_NS: u64 = 3_600_000_000_000
@@ -80,8 +81,8 @@ struct Contender {
     holds: bool
     /// Would ask for the block at its next turn.
     can: bool
-    /// Dingo: delivers fast enough that no second peer is asked.
-    fast: bool
+    /// Dingo: only this peer can race the holder. A later header cannot start another download.
+    shadow: Option<u64> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -96,7 +97,7 @@ enum Choice {
 // Whether the peer at `me` asks for the block now.
 fn choose(rules: Rules, peers: [Contender], me: u64) -> Choice {
     let holders: u64 = 0
-    let fast = false
+    let shadow = false
     let better: u64 = 0
     let served = false
     for i in 0..peers.len() {
@@ -105,7 +106,7 @@ fn choose(rules: Rules, peers: [Contender], me: u64) -> Choice {
         if p.holds {
             holders += 1
             served = true
-            if p.fast { fast = true }
+            if p.shadow == .Some(peers[me].id) { shadow = true }
         } else if p.can {
             served = true
             if faster(rules, p, peers[me]) { better += 1 }
@@ -114,9 +115,10 @@ fn choose(rules: Rules, peers: [Contender], me: u64) -> Choice {
     // The next body of a late peer waits behind the one that it still owes. It asks only for a
     // block that no other peer holds or can ask for, and after a turn.
     if !peers[me].live { return if served { .Held } else { .Leave } }
-    let limit: u64 = if rules.release != .Dingo { rules.deadline_peers }
-        else if holders > 0 && !fast { 2 }
-        else { 1 }
+    if rules.release == .Dingo && holders > 0 {
+        return if holders == 1 && shadow && !peers[me].busy { .Ask } else { .Held }
+    }
+    let limit: u64 = if rules.release == .Dingo { 1 } else { rules.deadline_peers }
     if holders + better < limit || holders > 0 && preferred(rules, peers, me) { return .Ask }
     if holders < limit { .Leave } else { .Held }
 }
@@ -181,12 +183,13 @@ fn deliver_sample(mut p: Remote, ms: u64) {
 
 // Dingo asks a second peer unless the first delivers faster than 1.5 times the median of at least
 // three peers, else 250 ms.
-fn shadow_cutoff(peers: [Remote]) -> u64 {
+priv fn shadow_cutoff(peers: [Remote]) -> u64 {
     let samples: Vec<u64> = []
     for p in peers { if p.delivery_ns is .Some(ns) { samples.push(ns) } }
     if samples.len() < 3 { return DINGO_SLOW_NS }
     samples.sort()
-    samples[samples.len() / 2] / 2 * 3
+    let median = samples[samples.len() / 2]
+    if median == 0 { DINGO_SLOW_NS } else { median / 2 * 3 }
 }
 
 priv fn estimate(release: Release, p: Remote) -> u64 {
@@ -221,36 +224,58 @@ priv fn Coordinator.contender(c: Coordinator, i: u64, block: pipeline.Marker, no
         live,
         holds: p.pipe.holds(block, now, c.patience(i, 0)),
         can: live && p.pipe.can_fetch(block) && !c.ties_lost(i),
-        fast: p.delivery_ns is .Some(ns) && ns < c.cutoff_ns,
+        shadow: if p.shadow.is_some() && p.pipe.requested(block) { p.shadow } else { .None },
     }
 }
 
+// Reserve one second supplier at dispatch, not on every subsequent turn.
+// When the reply is late the ordinary timeout makes the range available again.
+priv fn Coordinator.backup(c: Coordinator, i: u64, me: u64, misses: u64) -> Option<u64> {
+    let primary = c.contenders[me]
+    if c.rules.release != .Dingo || misses != 0 || primary.busy || c.contenders.len() < 2 { return .None }
+    let best: Option<Contender> = .None
+    for p in c.contenders {
+        if p.holds { return .None }
+        if p.id == primary.id || p.busy || !p.can { continue }
+        if best is .Some(old) && !faster(c.rules, p, old) { continue }
+        best = .Some(p)
+    }
+    let .Some(other) = best else { return .None }
+    if c.peers[i].pipe.endpoint(DINGO_SHADOW_HEADERS + 1).is_some() { return .None }
+    if c.peers[i].delivery_ns is .Some(ns) && ns < shadow_cutoff(c.peers) { return .None }
+    .Some(other.id)
+}
+
 // The entries of the candidate of the peer at `i` that it may ask for now, near the tip, and the
-// patience for them.
-fn Coordinator.fetch_bound(mut c: Coordinator, i: u64, now: u64) -> (u64, u64) {
-    let .Some((_, head)) = c.peers[i].pipe.next_missing(0) else { return (std.u64.MAX, c.patience(i, 0)) }
+// patience for them and the optional backup peer.
+fn Coordinator.fetch_bound(mut c: Coordinator, i: u64, now: u64) -> (u64, u64, Option<u64>) {
+    if c.bulk { return (std.u64.MAX, c.patience(i, 0), .None) }
+    let .Some((_, head)) = c.peers[i].pipe.next_missing(0) else { return (std.u64.MAX, c.patience(i, 0), .None) }
     let misses: u64 = 0
     if c.rules.release == .Dingo {
         for p in c.peers { if p.pipe.late(now) && p.pipe.requested(head) { misses += 1 } }
     }
     let from: u64 = 0
+    let shadow: Option<u64> = .None
     while c.peers[i].pipe.next_missing(from) is .Some((at, block)) {
-        let others: Vec<Contender> = []
+        c.contenders.clear()
         let me: u64 = 0
         for j in 0..c.peers.len() {
             if c.peers[j].failed { continue }
-            if j == i { me = others.len() }
-            others.push(c.contender(j, block, now))
+            if j == i { me = c.contenders.len() }
+            let peer = c.contender(j, block, now)
+            c.contenders.push(peer)
         }
-        match choose(c.rules, others.view_of(), me) {
+        match choose(c.rules, c.contenders.view_of(), me) {
             .Ask => {},
-            .Held => return (at, c.patience(i, misses)),
+            .Held => return (at, c.patience(i, misses), shadow),
             .Leave => if !(c.peers[i].deferred is .Some((point, turn)) && point == block.point && turn < c.turn) {
                 c.peers[i].deferred = .Some((block.point, c.turn))
-                return (at, c.patience(i, misses))
+                return (at, c.patience(i, misses), shadow)
             },
         }
+        if from == 0 { shadow = c.backup(i, me, misses) }
         from = at + 1
     }
-    (std.u64.MAX, c.patience(i, misses))
+    (std.u64.MAX, c.patience(i, misses), shadow)
 }

@@ -8,7 +8,19 @@ priv const PHASE_TIMEOUTS: [u64; 12] = [
     300_000, 60_000, 121_000, 60_000, 80_000, 60_000, 300_000, 60_000, 121_000, 60_000, 80_000, 60_000,
 ]
 
+/// Last observations, not totals since startup. Each phase gives the
+/// signed change in the peer count and the last successful time in ms.
+/// A timeout changes only the count. The rows of scores are the ordinary
+/// and big ledger peer decisions, in that order.
+pub struct ChurnReport {
+    pub phases: [Option<(i64, Option<u64>)>; 12] = [.None; 12]
+    pub scores: [Option<[i64; 9]>; 2] = [.None; 2]
+}
+
+pub fn Peers.churn_report(p: Peers) -> view ChurnReport from { p } { p.churn.report }
+
 priv struct Churn {
+    report: ChurnReport = ChurnReport {}
     /// The targets of the governor outside a quiesce. The phases change them.
     targets: Targets
     /// 0: between cycles; 1 to 12: the phase that runs.
@@ -21,6 +33,12 @@ priv struct Churn {
     started: u64 = 0
     /// The counter of the phase at its start.
     before: u64 = 0
+    // The reference compares a nonnegative count with a signed target.
+    // A target of -1 can only finish by timeout.
+    negative: bool = false
+    // Node 10.1 samples the regime and the local hot target once per cycle.
+    cycle_regime: Regime = .Default
+    cycle_local: u64 = 0
     // What the lowering phases achieved.
     lost_active_big: u64 = 0
     lost_established_big: u64 = 0
@@ -79,7 +97,7 @@ priv fn start_churn(mut p: Peers, now: u64) {
     if start == .Node11 && regime(p) == .BootstrapSync {
         lower_active(p, mut targets)
         targets.active_big = std.num.min(1, targets.active_big)
-    } else if start != .Node10_4 && p.config.consensus == .Praos {
+    } else if !(start is .Node10_1 | .Node10_4) && p.config.consensus == .Praos {
         targets.root = 0
     }
     p.churn.targets = targets
@@ -91,7 +109,7 @@ priv fn end_head_start(mut p: Peers) {
     let regime = regime(p)
     if p.config.churn_start == .Node11 && regime == .BootstrapSync { return }
     let targets = base_targets(p)
-    if p.config.churn_start == .Node10_4 {
+    if p.config.churn_start is .Node10_1 | .Node10_4 {
         // 10.1 and 10.4 lower the hot and warm targets only now, the big ledger ones not at all.
         // `Churn.hs` sets the warm target first, so it follows the full hot target.
         if regime == .BootstrapSync {
@@ -115,6 +133,7 @@ priv fn counter(t: Tally, phase: u64) -> u64 {
 }
 
 priv fn reached(p: Peers, t: Tally) -> bool {
+    if p.churn.negative { return false }
     let c = counter(t, p.churn.phase)
     let goal = p.churn.targets
     match p.churn.phase {
@@ -138,19 +157,23 @@ priv fn enter(mut p: Peers, phase: u64, now: u64, t: Tally) {
     p.churn.before = counter(t, phase)
     p.churn.deadline = now + PHASE_TIMEOUTS[phase - 1]
     let base = base_targets(p)
-    let regime = regime(p)
-    let local = local_hot(p)
+    let start = p.config.churn_start
+    let old = start is .Node10_1 | .Node10_4
+    let regime = if start == .Node10_1 { p.churn.cycle_regime } else { regime(p) }
+    let local = if start == .Node10_1 { p.churn.cycle_local } else { local_hot(p) }
     let sync = regime != .Default
+    p.churn.negative = phase == 7 && sync && base.active == 0 ||
+        phase == 9 && regime == .BootstrapSync && base.established == 0
     let goal = p.churn.targets
     match phase {
         1 => { goal.active_big = if sync { std.num.min(1, base.active_big) } else { lower(base.active_big, 1) } },
         2 => { goal.active_big = if sync { std.num.min(1, base.active_big) } else { base.active_big } },
         3 => {
-            goal.established_big = lower(base.established_big - base.active_big, p.churn.lost_active_big)
+            goal.established_big = lower(base.established_big - base.active_big, if old { 1 } else { p.churn.lost_active_big })
                 + base.active_big
         },
         4 => {
-            goal.known_big = lower(base.known_big - base.established_big, p.churn.lost_established_big)
+            goal.known_big = lower(base.known_big - base.established_big, if old { 1 } else { p.churn.lost_established_big })
                 + base.established_big
         },
         5 => { goal.known_big = base.known_big },
@@ -167,12 +190,13 @@ priv fn enter(mut p: Peers, phase: u64, now: u64, t: Tally) {
             goal.established = if regime == .BootstrapSync {
                 std.num.min(goal.active, base.established.saturating_sub(1))
             } else {
-                lower(base.established - base.active, p.churn.lost_active) + base.active
+                lower(base.established - base.active, if old { 1 } else { p.churn.lost_active }) + base.active
             }
         },
         10 => {
-            goal.root = std.num.min(base.root, lower(base.root.saturating_sub(base.established), 1) + base.established)
-            goal.known = lower(base.known - base.established, p.churn.lost_established) + base.established
+            let root = lower(base.root.saturating_sub(base.established), 1) + base.established
+            goal.root = if old { root } else { std.num.min(base.root, root) }
+            goal.known = lower(base.known - base.established, if old { 1 } else { p.churn.lost_established }) + base.established
         },
         11 => {
             goal.root = base.root
@@ -189,6 +213,16 @@ priv fn enter(mut p: Peers, phase: u64, now: u64, t: Tally) {
     p.churn.targets = goal
 }
 
+// Phase numbers also index the reports. In network 0.17 the order is
+// 7, 8, 1, 2, 9, 3, 10, 11, 4, 5, 12, 6. Both orders start and end at 0.
+priv const NEXT_10_1: [u64; 13] = [7, 2, 9, 10, 5, 12, 0, 8, 1, 3, 11, 4, 6]
+
+priv fn next_phase(p: Peers) -> u64 {
+    if p.config.churn_start == .Node10_1 { NEXT_10_1[p.churn.phase] }
+    else if p.churn.phase == 12 { 0 }
+    else { p.churn.phase + 1 }
+}
+
 priv fn churn_step(mut p: Peers, now: u64) {
     if p.churn.head_start is .Some(until) {
         if now < until { return }
@@ -196,14 +230,27 @@ priv fn churn_step(mut p: Peers, now: u64) {
         end_head_start(mut p)
         p.churn.next_at = until + interval(mut p) - HEAD_START
     }
+    if p.churn.phase == 0 && now < p.churn.next_at { return }
     let t = tally(p.table)
     if p.churn.phase == 0 {
-        if now < p.churn.next_at { return }
         p.churn.started = now
-        enter(mut p, 1, now, t)
+        if p.config.churn_start == .Node10_1 {
+            p.churn.cycle_regime = regime(p)
+            p.churn.cycle_local = local_hot(p)
+        }
+        let first = next_phase(p)
+        enter(mut p, first, now, t)
     }
-    while p.churn.phase != 0 && (now >= p.churn.deadline || reached(p, t)) {
+    while p.churn.phase != 0 {
+        let success = reached(p, t)
+        if !success && now < p.churn.deadline { break }
+        let index = p.churn.phase - 1
         let now_count = counter(t, p.churn.phase)
+        let delta = now_count.to_i64() - p.churn.before.to_i64()
+        let duration: Option<u64> = if success {
+            .Some(now.saturating_sub(p.churn.deadline - PHASE_TIMEOUTS[index]))
+        } else if p.churn.report.phases[index] is .Some((_, prior)) { prior } else { .None }
+        p.churn.report.phases[index] = .Some((delta, duration))
         let lost = if now_count > p.churn.before { now_count - p.churn.before } else { p.churn.before - now_count }
         match p.churn.phase {
             1 => { p.churn.lost_active_big = lost },
@@ -212,11 +259,12 @@ priv fn churn_step(mut p: Peers, now: u64) {
             9 => { p.churn.lost_established = lost },
             _ => {},
         }
-        if p.churn.phase == 12 {
+        let next = next_phase(p)
+        if next == 0 {
             p.churn.phase = 0
             p.churn.next_at = now + interval(mut p).saturating_sub(now - p.churn.started)
         } else {
-            enter(mut p, p.churn.phase + 1, now, t)
+            enter(mut p, next, now, t)
         }
     }
 }

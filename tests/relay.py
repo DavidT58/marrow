@@ -295,6 +295,14 @@ def exercise(args, work):
             assert 0 < sync['commit_batches_total'] <= sync['committed_blocks_total'], sync
             for phase in ('validation', 'commit'):
                 assert 0 < sync[f'max_{phase}_seconds'] <= sync[f'{phase}_seconds_total'], sync
+            stages = ('input', 'selection', 'publication', 'api', 'clients', 'maintenance')
+            assert sync['bulk_turns_total'] + sync['tip_turns_total'] > 0, sync
+            for mode in ('bulk', 'tip'):
+                peak = sync[f'max_{mode}_turn_seconds']
+                parts = [sync[f'max_{mode}_turn_{stage}_seconds'] for stage in stages]
+                assert abs(sum(parts) - peak) < 1e-8, (parts, peak)
+                assert all(t <= sync[f'{mode}_turn_{k}_seconds_total'] for k, t in zip(stages, parts)), sync
+                assert (peak > 0.05) == (sync[f'{mode}_turns_over_50ms_total'] > 0), sync
             assert 0 < sync['disk_available_bytes'] <= sync['disk_capacity_bytes'], sync
             assert sync['connections_total'] >= 3 and min(sync['received_bytes_total'], sync['sent_bytes_total']) > 0, sync
             assert sync['state_queries_total'] > 0 and sync['state_query_seconds_total'] > 0, sync

@@ -636,7 +636,7 @@ def metrics():
     finally:
         connection.close()
     wanted = ("marrow_api_", "marrow_blockfrost_", "marrow_blockfetch_", "marrow_commit", "marrow_validat",
-              "marrow_max_")
+              "marrow_max_", "marrow_bulk_turn", "marrow_tip_turn")
     return {line.split()[0]: line.split()[1] for line in lines
             if line.startswith(wanted) and len(line.split()) == 2}
 

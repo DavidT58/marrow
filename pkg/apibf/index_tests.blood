@@ -8,6 +8,10 @@ priv fn end_requests(move requests: std.sync.Channel<Request>) {
     requests.close_drain { move job => job.cancel() }
 }
 
+priv fn end_projections(move jobs: std.sync.Channel<Projection>) {
+    jobs.close_drain { move job => let _ = job.cancel() }
+}
+
 // Block 113 of Prime has five transactions. Three spend outputs of the
 // same block. It is the third Shelley block after a long Byron prefix.
 test "history stays unavailable across a partial build and retracts the real transaction after a rewind" {
@@ -131,8 +135,33 @@ test "history stays unavailable across a partial build and retracts the real tra
         assert api.readers() == 0
         if api.index is .Some(index) { assert index.store().pin_stats().active == 0 }
         assert api.indexed() == .Some(height)
+        // A worker can finish the first spend after its branch has gone.
+        // Its writes must not escape into the index of the shorter chain.
+        let (jobs, completed) = api.projector()
+        defer end_projections(move jobs)
+        defer completed.release()
         assert replacement.adopt(mut db, mut prior, height, height.point, blocks.view_of()[113..])? is .Adopted { applied: 4, .. }
-        for _ in 0..4u64 { let _ = api.advance(db, mut replacement, mut prior, mut pool, launch, profile, seed)? }
+        let _ = api.advance(db, mut replacement, mut prior, mut pool, launch, profile, seed)?
+        assert api.committing() && api.indexed() == .Some(height)
+        let _ = db.commit(db.tip().point, height.point, [])?
+        let .Ok(delayed) = jobs.try_recv() else { assert false; return }
+        delayed.run(completed, launch)
+        let shorter = ledger.start(launch, profile, seed)?
+        let reset = chainstore.Recovery.new(shorter, p.security_param)?
+        while !reset.advance(db, mut shorter)? {}
+        let fork = reset.finish(db, shorter, { _ => true })?
+        let _ = api.advance(db, mut fork, mut shorter, mut pool, launch, profile, seed)?
+        assert !api.committing() && api.indexed() == .Some(height)
+        assert api.read(5, initial, mut db, shorter.time, mut pool, p, 0)?.get()? == held
+        assert (try api.read(5, tx, mut db, shorter.time, mut pool, p, 0)) is .Err(.Missing)
+        assert fork.adopt(mut db, mut shorter, height, height.point, blocks.view_of()[113..])? is .Adopted { applied: 4, .. }
+        for _ in 0..100 {
+            let _ = api.advance(db, mut fork, mut shorter, mut pool, launch, profile, seed)?
+            if jobs.try_recv() is .Ok(work) { work.run(completed, launch) }
+            if api.indexed() == .Some(db.tip()) { break }
+        }
+        assert api.indexed() == .Some(db.tip()) && !api.committing()
+        if api.index is .Some(index) { assert index.store().pin_stats().active == 0 }
         assert api.read(5, tx, mut db, prior.time, mut pool, p, 0)?.get()? == visible
         assert api.read(5, initial, mut db, prior.time, mut pool, p, 0)?.get()? == spent
         assert api.read(5, supply_path, mut db, prior.time, mut pool, p, 0)?.get()? == selected
@@ -447,10 +476,14 @@ test "the index follows the live ledger block by block and through a switch, in 
         // The same history, including the prior epoch of each pool, one row at
         // a time through the worker instead of synchronous reads of the database.
         fresh.data.page = 1
+        let (jobs, completed) = fresh.projector()
+        defer end_projections(move jobs)
+        defer completed.release()
         db.commit_in_background()?
         turns = 0
         while fresh.indexed() != .Some(db.tip()) {
             let _ = fresh.advance(db, mut history, mut state, mut pool, launch, profile, seed)?
+            if jobs.try_recv() is .Ok(job) { job.run(completed, launch) }
             if !fresh.committing() { turns += 1 }
             assert turns < 10_000
         }

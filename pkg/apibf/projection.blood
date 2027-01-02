@@ -1,0 +1,110 @@
+namespace apibf
+
+// Only the writer starts a projection. It waits for these rows before
+// advancing the index, not before accepting another block on the ledger.
+linear struct Projector {
+    send: std.sync.Sink<Projection>
+    completed: std.sync.Channel<Projected>
+}
+
+// During catch-up a worker can also do the first reads. It owns the
+// private ledger while it does so. The live ledger never leaves the loop.
+enum Project {
+    Replay { job: bfhistory.Job, source: bfreplay.Source }
+    Finish(Parts)
+}
+
+pub linear struct Projection {
+    priv reader: store.Reader
+    priv task: Project
+    priv page: u64
+}
+
+pub struct Projected {
+    priv at: store.Snapshot
+    priv source: Option<bfreplay.Source> = .None
+    priv result: Result<(Parts, Option<u64>), apitypes.Error>
+}
+
+/// The reader has the rows of the parent, not the mutable ledger or the
+/// primary block files. A cold read of an address can take a whole turn.
+pub fn Service.projector(mut s: Service) -> (std.sync.Channel<Projection>, std.sync.Sink<Projected>)
+    requires s.projector.is_none() {
+    let jobs = std.sync.Channel.new<Projection>(1)
+    let completed = std.sync.Channel.new<Projected>(1)
+    let replies = completed.sink()
+    close_projector(std.mem.replace(mut s.projector, .Some(Projector { send: jobs.sink(), completed })))
+    (jobs, replies)
+}
+
+fn close_projector(move worker: Option<Projector>) {
+    let .Some(queue) = move worker else { return }
+    let Projector { send, completed } = move queue
+    send.release()
+    completed.release()
+}
+
+/// Give back the view of a queued job. Closing the index releases all
+/// remaining snapshots, including a completed job not picked up at shutdown.
+pub fn Projection.cancel(move job: Projection) -> store.Snapshot {
+    let Projection { reader, .. } = move job
+    reader.finish()
+}
+
+/// Do one slice. Only the relay can publish the completed block.
+pub fn Projection.run(move job: Projection, replies: std.sync.Sink<Projected>, launch: genesis.Launch)
+    needs { store.Native, headers.Native } {
+    let Projection { reader, task, page } = move job
+    let end = std.perf.now_ns() + SLICE_NS
+    let reply = match move task {
+        .Replay { job: block, source } => {
+            let result = reader.with_rows({ history => try replay_rows(history, source, block, launch, page, end) })
+                ?? .Err(.NotReady)
+            Projected { at: reader.finish(), source: .Some(move source), result }
+        },
+        .Finish(parts) => {
+            let done = reader.with_rows({ history => try parts.settle(history, page, end) }) ?? .Err(.NotReady)
+            let result: Result<(Parts, Option<u64>), apitypes.Error> = try {
+                let _ = done?
+                (move parts, .None)
+            }
+            Projected { at: reader.finish(), result }
+        },
+    }
+    let _ = replies.try_send(move reply)
+}
+
+fn Projector.start(q: Projector, mut index: bfhistory.Index, move task: Project, page: u64)
+    needs { store.Native } fails { apitypes.Error } {
+    let work = Projection { reader: index.reader()?, task, page }
+    match q.send.try_send(move work) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            index.release(item.cancel())
+            fail .Internal { reason: "history projection worker unavailable" }
+        },
+    }
+}
+
+// The primary chain can have changed. Drop a late result before it can
+// add a row to the new branch. The ordinary publication path checks the
+// block again before committing it, even after a wait for durability.
+fn Projector.collect(q: Projector, mut data: Context, mut index: bfhistory.Index, db: store.Store) -> bool
+    needs { store.Native } fails { apitypes.Error } {
+    let .Ok(reply) = q.completed.try_recv() else { return false }
+    let Projected { at, source, result } = move reply
+    index.release(at)
+    data.projecting = false
+    if move source is .Some(ledger) { data.source = .Some(move ledger) }
+    let .Some(staged) = data.staged.take() else { fail .Internal { reason: "missing projection" } }
+    if index.extends(db, staged.job)? {
+        let (parts, withdrawn) = result?
+        if staged.reading == .Own && staged.supply.is_none() && data.source is .Some(ledger) {
+            staged.supply = capture(data.selected, at.tip, db, staged.job.height, ledger.state(), withdrawn)?
+        }
+        if parts.part == PARTS { staged.writes = .Some(parts.into_writes()) }
+        else { staged.parts = .Some(move parts) }
+        data.staged = .Some(move staged)
+    }
+    true
+}

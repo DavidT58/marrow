@@ -148,22 +148,85 @@ priv fn was_caught_up(database: str) -> bool needs { std.sys.Fs } fails { std.sy
     std.sys.Fs.exists("$database/$MARKER")?
 }
 
-/// Takes the state of the Genesis State Machine after a selection round: the one state that the
-/// selector, the fetch mode and the peer governor share. The marker follows it; a crash leaves it
-/// as before or after a change.
-priv fn record_state(mut n: Node, mode: density.Mode) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc }
-    fails { std.sys.IoError } {
-    let caught_up = mode == .CaughtUp
-    if caught_up != (n.gsm == .CaughtUp) {
-        let marker = "${n.database}/$MARKER"
-        if caught_up {
-            std.sys.Fs.write_durable(marker, [], .Stable)?
-            report_as(mut n.log, .CaughtUp, .Info, "caught up with the network")
+priv fn write_marker(database: str, caught_up: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$database/$MARKER"
+    if caught_up {
+        std.sys.Fs.write_durable(path, [], .Stable)?
+    } else {
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(database))?
+    }
+}
+
+// Flushing the file and its directory can each take a whole relay turn. Keep
+// the same atomic write and the same error, but wait only at a clean stop.
+priv struct MarkerWriter {
+    requests: std.sync.Channel<bool>
+    answers: std.sync.Channel<Result<(), std.sys.IoError>>
+}
+
+fn MarkerWriter.new() -> MarkerWriter {
+    MarkerWriter {
+        requests: std.sync.Channel.new<bool>(1),
+        answers: std.sync.Channel.new<Result<(), std.sys.IoError>>(1),
+    }
+}
+
+priv fn release_writer(move w: MarkerWriter) {
+    let MarkerWriter { requests, answers } = move w
+    requests.release()
+    answers.release()
+}
+
+priv fn write_markers(w: MarkerWriter, database: str) needs { std.sys.Fs } {
+    while (try w.requests.recv()) is .Ok(caught_up) {
+        let result = try write_marker(database, caught_up)
+        if w.answers.try_send(move result) is .Err(_) { break }
+    }
+}
+
+// One write at a time. If the selector changes its mind while a flush is
+// pending, the next write takes the latest state, never a stale queued one.
+priv struct Marker {
+    target: bool
+    writing: bool = false
+}
+
+priv fn advance_marker(mut m: Marker, database: str, writer: Option<view MarkerWriter>, caught_up: bool,
+    wait: bool) -> Option<bool> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(w) = writer else {
+        if m.target == caught_up { return .None }
+        write_marker(database, caught_up)?
+        m.target = caught_up
+        return .Some(caught_up)
+    }
+    if m.writing {
+        let result = if wait {
+            w.answers.recv() catch { _ => fail std.sys.IoError { path: MARKER, kind: .BrokenPipe } }
         } else {
-            std.sys.Fs.remove(marker)?
-            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(n.database))?
-            report_as(mut n.log, .LeftCaughtUp, .Info, "the tip is too old: not caught up")
+            let .Ok(done) = w.answers.try_recv() else { return .None }
+            done
+        }
+        result?
+        m.writing = false
+        return .Some(m.target)
+    }
+    if m.target != caught_up {
+        if w.requests.try_send(caught_up) is .Err(_) { fail std.sys.IoError { path: MARKER, kind: .BrokenPipe } }
+        m.writing = true
+        m.target = caught_up
+    }
+    .None
+}
+
+priv fn record_state(mut n: Node, mut marker: Marker, writer: Option<view MarkerWriter>, wait: bool = false)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let caught_up = n.gsm == .CaughtUp
+    while marker.writing || marker.target != caught_up {
+        match advance_marker(mut marker, n.database, writer, caught_up, wait)? {
+            .Some(true) => report_as(mut n.log, .CaughtUp, .Info, "caught up with the network"),
+            .Some(false) => report_as(mut n.log, .LeftCaughtUp, .Info, "the tip is too old: not caught up"),
+            .None => if !wait { break },
         }
     }
-    n.gsm = mode
 }

@@ -173,7 +173,8 @@ priv fn evaluate(mut n: Node, now: density.Now, pause_from: Option<u64> = .None)
 priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut inbound: hub.Hub,
     mut links: uplink.Uplink, mut dns: resolver.Resolver, mut metrics: monitor.Server, mut data: api.Server,
     mut forward: tracerforward.Forwarder, info: monitor.Info, source: str, dialect: topology.Dialect,
-    launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16], stop_at: Option<operator.StopAt>)
+    launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16], stop_at: Option<operator.StopAt>,
+    payouts: Option<view std.sync.Channel<Box<staking.RetiredPayout>>> = .None)
     needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio,
         store.Native, headers.Native, plutus.Native, std.os.Libc, lifecycle.Native, std.tasks.Tasks, transport.Sockets }
     fails { Error, std.sys.IoError, headers.NativeFault } {
@@ -331,12 +332,13 @@ priv fn work(mut n: Node, mut guard: lifecycle.Guard, mut db: store.Store, mut i
         } else { false }
         if n.history.take_warning() is .Some(line) { report(mut n.log, .Warn, line) }
         let busy = more || early || outputs || mutating || inspecting || writing || rows || api_work.busy
+        let released = n.ledger.account.release_payout(payouts)
         // The reward update of the epoch takes only turns without other work: after the block that
         // opens an epoch, the next blocks wait for the index records.
         let preparing = !n.bulk && !busy && !waiting && n.ledger.prepare_reward(PREPARED_STAKERS)
         if waiting || !busy && !preparing && n.ledger.is_committed() && payout is .Some(first) &&
             (try n.sync.timeline().time_of(first)) is .Ok(at) && at <= after.unix_ms.saturating_add(PAYOUT_LEAD_MS) {
-            preparing = n.ledger.prepare_boundary(PAYOUT_PAGE)
+            preparing = !released || n.ledger.prepare_boundary(PAYOUT_PAGE)
             if !preparing { payout_ready = .Some(n.ledger.revision()) }
             // Retry immediately even after the last page, or if the ordinary tick must do the work.
             if waiting { preparing = true }
@@ -621,29 +623,43 @@ pub fn run(mut guard: lifecycle.Guard, settings: operator.Settings, profile: pro
     errdefer guard.request_stop()
     // The loop offers a new block before it is durable (store/ahead.blood).
     db.commit_in_background() catch { e => fail Error { reason: e.describe() } }
-    if settings.blockfrost.is_some() && std.tasks.Tasks.width() > 1 {
-        let wake = links.waker()?
-        defer wake.release()
-        let retired = data.retirements()
-        defer retired.release()
-        let (requests, answers) = data.history_worker()
-        defer api.abandon_reads(move requests)
-        defer answers.release()
+    if std.tasks.Tasks.width() > 1 {
+        // A block just before the boundary can invalidate a full payout.
+        // The relay has no more use for it. Do not free its maps here.
+        let payouts = std.sync.Channel.new<Box<staking.RetiredPayout>>(1)
+        defer payouts.release()
         scope {
-            let disposal = fork { while (try retired.recv()) is .Ok(_) {} }
-            defer disposal.join_ok()
-            defer retired.close()
-            let reader = fork {
-                while (try requests.recv()) is .Ok(job) {
-                    if !job.run(answers) { break }
-                    wake.wake()
+            let freeing = fork { while (try payouts.recv()) is .Ok(_) {} }
+            defer freeing.join_ok()
+            defer payouts.close()
+            if settings.blockfrost.is_some() {
+                let wake = links.waker()?
+                defer wake.release()
+                let retired = data.retirements()
+                defer retired.release()
+                let (requests, answers) = data.history_worker()
+                defer api.abandon_reads(move requests)
+                defer answers.release()
+                scope {
+                    let disposal = fork { while (try retired.recv()) is .Ok(_) {} }
+                    defer disposal.join_ok()
+                    defer retired.close()
+                    let reader = fork {
+                        while (try requests.recv()) is .Ok(job) {
+                            if !job.run(answers) { break }
+                            wake.wake()
+                        }
+                    }
+                    defer reader.join_ok()
+                    defer requests.close()
+                    defer answers.close()
+                    work(mut n, mut guard, mut db, mut inbound, mut links, mut dns, mut metrics, mut data, mut forward, info,
+                        source, dialect, launch, profile, pool_seed, settings.stop_at, .Some(payouts))?
                 }
+            } else {
+                work(mut n, mut guard, mut db, mut inbound, mut links, mut dns, mut metrics, mut data, mut forward, info,
+                    source, dialect, launch, profile, pool_seed, settings.stop_at, .Some(payouts))?
             }
-            defer reader.join_ok()
-            defer requests.close()
-            defer answers.close()
-            work(mut n, mut guard, mut db, mut inbound, mut links, mut dns, mut metrics, mut data, mut forward, info,
-                source, dialect, launch, profile, pool_seed, settings.stop_at)?
         }
     } else {
         work(mut n, mut guard, mut db, mut inbound, mut links, mut dns, mut metrics, mut data, mut forward, info,

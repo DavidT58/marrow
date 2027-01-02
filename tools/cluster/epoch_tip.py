@@ -3,7 +3,7 @@
 
     epoch_tip.py --network cardano-preprod --upstream DIR --relay marrow --binary PATH
         --database DIR --start-chunks 3685 --window 80006100:80007100 --work DIR [--apis]
-        [--mode serve] [--peers N] [--clients N]
+        [--mode serve] [--peers N] [--clients N] [--check-turns]
 
 A stock cardano-node serves the database --upstream: an ImmutableDB past the end of the relay's
 database and a ledger state below its tip. The relay under test starts from --database, whose
@@ -23,12 +23,16 @@ Ogmios; for cardano-node they ask an external Ogmios on its node socket. All run
 their own. report.windows_s are the monotonic times when each window opened and ended, and
 --work/relay.pid names the relay, for a tracer. For Marrow, window_metrics holds cumulative
 samples before release and after the last paced block, before the next unpaced burst.
+--check-turns checks Marrow's 50 ms limit from launch through the final sample, including the
+lead and the unpaced bursts. Only turns in tip mode count. Socket poll sleep does not count.
+The window counts include the wait for the last block to reach the readers. A peer or chain
+follower must receive every paced block. Polling clients can miss intermediate tips.
 
 Everything runs in a private network namespace; nothing reaches a public peer. The relay and the
 stock node write into --database and --upstream: give each run copies.
 
-stdout: one JSON report. Exit status: 0 done; 1 an answer named a block that the link had not
-released; 125 a block did not arrive or the harness failed.
+stdout: one JSON report. Exit status: 0 done; 1 a wrong API answer, or with --check-turns a slow
+turn, failed follower, client error or abnormal relay exit; 125 incomplete measurements or a lab failure.
 """
 import argparse
 import asyncio
@@ -759,6 +763,43 @@ def delays_of(ranges, windows, spans, link, follower, crowds, timeline):
     return out
 
 
+def tip_turns(windows, final):
+    """Check the cumulative counters. A quiet window cannot hide a slow turn outside it."""
+    previous = (0, 0, 0.0)
+    labels = None
+
+    def sample(values):
+        nonlocal previous, labels
+        # `run` has bare names. `serve` adds the chain and network. Require
+        # the same single series throughout; keep the raw labels in the report.
+        name = "marrow_tip_turns_total"
+        series = [key[len(name):] for key in values if key.partition("{")[0] == name]
+        if len(series) != 1 or labels is not None and labels != series[0]:
+            raise reference.Failure("missing or changed tip turn series")
+        labels = series[0]
+        count = int(values[name + labels])
+        slow = int(values["marrow_tip_turns_over_50ms_total" + labels])
+        peak = float(values["marrow_max_tip_turn_seconds" + labels])
+        seen, over, high = previous
+        if not (count >= seen and 0 <= slow - over <= count - seen and high <= peak < float("inf")
+                and (count > seen or peak == high)
+                and (count > 0) == (peak > 0) and (slow > 0) == (peak > 0.05)):
+            raise reference.Failure("inconsistent tip turn counters")
+        previous = count, slow, peak
+        return count, slow
+
+    spans = []
+    for i, window in enumerate(windows):
+        start, before = sample(window["before"])
+        end, after = sample(window["after"])
+        if end == start:
+            raise reference.Failure(f"no measured tip turns in window {i}")
+        spans.append({"turns": end - start, "over_50ms": after - before})
+    count, slow = sample(final)
+    return {"turns": count, "over_50ms": slow, "windows": spans,
+            "outside_over_50ms": slow - sum(s["over_50ms"] for s in spans)}
+
+
 def measure(args):
     reference.activate_loopback()
     root = Path(os.environ.get("MARROW_CACHE") or Path.home() / ".cache/marrow/m0")
@@ -894,7 +935,17 @@ def measure(args):
         report["rollbacks"] = follower.rollbacks
         report["follower_failures"] = follower.failures[:5]
         follower.stop()
-        status = 1 if report["api"] and report["api"]["wrong"] else 0
+        failed = bool(report["api"] and report["api"]["wrong"])
+        if args.check_turns:
+            report["tip_turns"] = tip_turns(report["window_metrics"], report["metrics"])
+            failed |= bool(report["tip_turns"]["over_50ms"] or report["follower_failures"])
+            if crowds:
+                missing = report["crowd_missing"]
+                failed |= bool(report["crowd_closed"] or report["api_clients"]["failed"]
+                               or missing["peer_headers"] or missing["peer_bodies"] or missing["followed"])
+                if not set(KINDS[1:args.clients]).issubset(report["api_clients"]["requests"]):
+                    raise reference.Failure("no measured request for an API reader type")
+        status = int(failed)
     finally:
         if group:
             group.stop()
@@ -908,6 +959,8 @@ def measure(args):
                 process.kill()
                 process.wait()
         report["relay_exit"] = next((p.returncode for n, p in processes if n == "the relay"), None)
+        if args.check_turns and status == 0 and report["relay_exit"] != 0:
+            status = 1
         report["status"] = status
         print(json.dumps(report, indent=1), flush=True)
     return status
@@ -935,10 +988,13 @@ def main(argv):
     parser.add_argument("--apis", action="store_true", help="marrow only: Ogmios and Blockfrost on")
     parser.add_argument("--peers", type=int, default=1, help="downstream peers, the measuring one included")
     parser.add_argument("--clients", type=int, default=0, help="API clients during each window")
+    parser.add_argument("--check-turns", action="store_true", help="require Marrow tip turns of at most 50 ms")
     parser.add_argument("--upstream-timeout", type=float, default=3600)
     parser.add_argument("--ready-timeout", type=float, default=1800)
     args = parser.parse_args(argv)
     args.window.sort()
+    if args.check_turns and args.relay != "marrow":
+        parser.error("--check-turns needs --relay marrow")
     if args.apis and args.relay != "marrow":
         parser.error("--apis needs --relay marrow")
     if args.mode == "serve" and args.relay != "marrow":

@@ -21,7 +21,8 @@ clients, in turn: an Ogmios chain follower, a reader of the newest block, one of
 of addresses (from the blocks before the first window). With --apis the readers ask Blockfrost and
 Ogmios; for cardano-node they ask an external Ogmios on its node socket. All run in a process of
 their own. report.windows_s are the monotonic times when each window opened and ended, and
---work/relay.pid names the relay, for a tracer.
+--work/relay.pid names the relay, for a tracer. For Marrow, window_metrics holds cumulative
+samples before release and after the last paced block, before the next unpaced burst.
 
 Everything runs in a private network namespace; nothing reaches a public peer. The relay and the
 stock node write into --database and --upstream: give each run copies.
@@ -860,6 +861,8 @@ def measure(args):
             if group:
                 tip = follower.snapshot()[-1]
                 group.ask(("join", [tip["slot"], bytes.fromhex(tip["hash"])]))
+            if args.relay == "marrow":
+                report.setdefault("window_metrics", []).append({"before": metrics()})
             report.setdefault("opened_s", []).append(round(time.monotonic() - began, 1))
             print(f"window {index}: open after {report['opened_s'][-1]} s", file=sys.stderr, flush=True)
             opened = time.monotonic()
@@ -875,6 +878,8 @@ def measure(args):
             time.sleep(args.interval)  # for the last block to reach each peer and client
             if group:
                 crowds.append(group.ask(("leave",)))
+            if args.relay == "marrow":
+                report["window_metrics"][-1]["after"] = metrics()
             schedule.close(index)
         time.sleep(3 * args.interval)
         if poller:

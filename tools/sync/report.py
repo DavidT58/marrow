@@ -119,7 +119,9 @@ def summarize(name, runs):
                    median_lower_bound_s=statistics.median(time for time, _ in floor),
                    median_above_bound=any(bound for _, bound in middle))
     for metric, read in METRICS.items():
-        if stopped and metric == "ready_s":
+        # A stopped run reached neither its tip nor its end. The cutoff decides which runs are
+        # full, so their times alone are no sample of the node: only the bound above describes it.
+        if stopped and metric in ("ready_s", "tip_s"):
             continue
         values = [value for value in map(read, done) if value is not None]
         if values:
@@ -166,11 +168,12 @@ def other_work(runs):
 
 
 def settled(once, retries, keep):
-    """The run of once() that counts. Other work on the hosts voids a try: keep(run, why) gets it
-    and once() runs again, up to `retries` times. No result voids a try, and a failure counts."""
+    """The run of once() that counts. Other work on the hosts voids a try, whatever its result:
+    keep(run, why) gets it and once() runs again, up to `retries` times. Only measured work
+    voids a try, so a failure without those readings counts."""
     while True:
         run = once()
-        why = disturbance(run) if measured(run) else []
+        why = disturbance(run)
         if not why or not retries:
             return run
         keep(run, why)
@@ -219,9 +222,13 @@ def lab_gate(report, summary, bounds_ok):
     if any(run["resources"].get(key) is None or not math.isfinite(run["resources"][key])
            for run in done for key in QUIET):
         reasons.append("no measurement of other work on the hosts: run the lab as a delegated service")
-    if shared := [why for why in map(disturbance, done) if why]:
-        reasons.append(f"{len(shared)} of {len(done)} runs did not have quiet hosts: "
+    if shared := [why for why in map(disturbance, runs) if why]:
+        reasons.append(f"{len(shared)} of {len(runs)} runs did not have quiet hosts: "
                        f"{'; '.join(shared[0])}")
+    # The load sample ends at readiness. It cannot explain a later failure.
+    for attempt in report["void"]:
+        if not measured(attempt) and "ready_s" in attempt["times"]:
+            reasons.append(f"{attempt['node']} failed after sync on a void try: {attempt['failure'][:300]}")
     if report["source"]["tip"]["era"] == "Byron":
         reasons.append("the prefix ends in Byron: no ledger state to compare")
     elif report["state_check"] != "full":
@@ -234,9 +241,9 @@ def lab_gate(report, summary, bounds_ok):
             continue
         why = shortfalls(control, runs)
         controls[control] = {"eligible": not why, "reasons": why}
-        if "stopped" in summary[control]:
-            controls[control].update({key: summary[control][key] for key in
-                                      ("stopped", "median_lower_bound_s", "median_above_bound")})
+        if "stopped" in summary[control]:  # the counts show how few runs were full
+            controls[control].update({key: summary[control][key] for key in (
+                "runs", "ok", "stopped", "median_lower_bound_s", "median_above_bound")})
         if why:
             # A partly measured control spoils the whole comparison. With no measurement of one
             # control, Marrow can still fail against the other, but never pass.
@@ -315,8 +322,11 @@ def mebibytes(entry):
 
 
 def timing(run):
+    """The result of one run as text. A failed run has no time that counts."""
     if "ready_lower_bound_s" in run:
         return f"not ready after {run['ready_lower_bound_s']} s; stopped before recovery"
+    if not run["ok"]:
+        return f"failed: {run['failure'].splitlines()[0][:300]}"
     return f"ready in {run['times']['ready_s']:.2f} s, recovered in {run['times']['recovered_s']:.2f} s"
 
 
@@ -342,20 +352,23 @@ def render(report):
         cpu_s = entry.get("cpu_s", {}).get("median")
         ready = (f"{'>' if entry['median_above_bound'] else '>='} {entry['median_lower_bound_s']}"
                  if "stopped" in entry else seconds(entry.get("ready_s")))
+        mark = "*" if "stopped" in entry else ""  # figures of only some of the runs
         lines.append(
             f"{name:<13} {entry['ok']:>5}/{entry['runs']:<3} "
             f"{ready:>27} "
             f"{'-' if tip_s is None else f'{tip_s:.2f}':>8} "
-            f"{'-' if cpu_s is None else f'{cpu_s:.1f}':>8} "
-            f"{mebibytes(entry.get('rss_peak_bytes')):>12} "
-            f"{mebibytes(entry.get('written_bytes')):>11}")
+            f"{('-' if cpu_s is None else f'{cpu_s:.1f}') + mark:>8} "
+            f"{mebibytes(entry.get('rss_peak_bytes')) + mark:>12} "
+            f"{mebibytes(entry.get('written_bytes')) + mark:>11}")
+    if any("stopped" in entry for entry in report["summary"].values()):
+        lines.append("* from the full runs only; a stopped run gives only a lower bound of its ready time")
     for run in report["runs"]:
         if "ready_lower_bound_s" in run:
             lines.append(f"bound: run {run['sequence']} {run['node']} {timing(run)}")
-        elif not run["ok"]:
-            lines.append(f"failed: run {run['sequence']} {run['node']}: "
-                         f"{run['failure'].splitlines()[0][:300]}")
-    lines += ["", f"other work, at most: {other_work([run for run in report['runs'] if measured(run)])}"]
+        elif not run["ok"]:  # the last try counts, also after other work on the hosts: say so
+            lines.append("; ".join([f"failed: run {run['sequence']} {run['node']}: "
+                                    f"{run['failure'].splitlines()[0][:300]}", *disturbance(run)]))
+    lines += ["", f"other work during sync, at most: {other_work([run for run in report['runs'] if measured(run)])}"]
     for run in report["void"]:
         lines.append(f"void: {run['node']} {timing(run)}, measured again: "
                      f"{'; '.join(run['void'])}")

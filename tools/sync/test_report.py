@@ -35,10 +35,12 @@ def stopped(node, cutoff):
 def document(seconds, network="vector-mainnet", rounds=3, names=NODES):
     order = report.orders(list(names), rounds)
     return {"network": network, "order": order, "state_check": "full", "tracing": "quiet",
-            "nodes": dict.fromkeys(names, {}), "source": {"tip": {"era": "Conway"}},
+            "nodes": dict.fromkeys(names, {}),
+            "source": {"tip": {"era": "Conway", "slot": 100, "block": 100}},
             "limits": {"candidate_cpus": [0], "source_cpus": [1], "filesystem": "ext4",
                        "memory_bytes": 16 << 30},
-            "runs": [run(node, seconds[node]) for row in order for node in row]}
+            "runs": [run(node, seconds[node]) for row in order for node in row],
+            "chunks": 1, "work": {}, "void": [], "notes": []}  # for report.render
 
 
 def gate(value, planned=None):
@@ -125,25 +127,24 @@ class Gate(unittest.TestCase):
         self.assertEqual(gate(document({**self.seconds, "marrow": 400.001}))["verdict"], "fail")
 
     def early_stops(self, dingo):
-        """The gate on Prime testnet where Marrow needs 300 s, cardano-node 900 s and the runs
-        of Dingo end as `dingo`, in turn: a time, or None for a stop at 300 s."""
+        """Prime testnet where Marrow needs 300 s, cardano-node 900 s and the runs of Dingo end
+        as `dingo`, in turn: a time, or None for a stop at 300 s."""
         value = document({"cardano-node": 900.0, "dingo": 600.0, "marrow": 300.0}, "prime-testnet")
-        value["source"]["tip"].update(slot=100, block=100)
         value["limits"].update(stop_slower=True, timeout_s=900, stall_s=30)
         turns = iter(dingo)
         for index, row in enumerate(value["runs"]):
             if row["node"] == "dingo":
                 seconds = next(turns)
                 value["runs"][index] = stopped("dingo", 300) if seconds is None else run("dingo", seconds)
-        return gate(value)
+        return value
 
     def test_a_bound_above_marrow_shows_a_faster_marrow(self):
         # Two of the three Dingo runs took longer than Marrow, so its median did too.
-        verdict = self.early_stops([600.0, None, None])
+        verdict = gate(self.early_stops([600.0, None, None]))
         self.assertEqual((verdict["verdict"], verdict["ratio_upper_bound"]), ("pass", 1.0),
                          verdict["reasons"])
         # The median may be the full run that only equals Marrow.
-        verdict = self.early_stops([300.0, 200.0, None])
+        verdict = gate(self.early_stops([300.0, 200.0, None]))
         self.assertEqual(verdict["verdict"], "unproven")
         self.assertIn("does not prove that marrow is faster than dingo", verdict["reasons"][0])
 
@@ -157,6 +158,47 @@ class Gate(unittest.TestCase):
                 entry = report.summarize("dingo", runs)
                 self.assertEqual((entry["median_lower_bound_s"], entry["median_above_bound"]),
                                  (300, above))
+
+    def test_a_node_with_stopped_runs_has_no_tip_or_ready_median(self):
+        value = self.early_stops([600.0, None, None])  # one full run of Dingo
+        control = gate(value)["controls"]["dingo"]
+        entry = value["summary"]["dingo"]
+        for counted in (entry, control):
+            self.assertEqual([counted[key] for key in ("runs", "ok", "stopped")], [3, 1, 2])
+        self.assertFalse({"ready_s", "tip_s"} & entry.keys(), entry)
+        self.assertEqual(entry["cpu_s"]["values"], [1.0])  # of the full run only
+        row = next(line for line in report.render(value).splitlines() if line.startswith("dingo "))
+        self.assertNotIn("600.00", row)  # the tip time of one full run is not that of Dingo
+
+    def test_failed_runs_show_their_failure_and_no_time(self):
+        value = document(self.seconds)
+        index = next(i for i, r in enumerate(value["runs"]) if r["node"] == "marrow")
+        value["runs"][index] = run("marrow", 0, ok=False)  # no times at all
+        value["runs"][index]["resources"] = {"host_foreign_cpu_fraction": 0.4}
+        late = {**run("marrow", 300.0), "ok": False, "failure": "state differs"}  # after a full sync
+        late["times"]["recovered_s"] = 1.0
+        value["void"] = [{**failed, "void": ["busy"]} for failed in (run("marrow", 0, ok=False), late)]
+        gate(value)
+        lines = report.render(value).splitlines()
+        [failure] = [line for line in lines if line.startswith("failed:")]
+        self.assertIn("other work used", failure)  # the try that counts was not on quiet hosts
+        voids = [line for line in lines if line.startswith("void:")]
+        self.assertEqual(len(voids), 2)
+        self.assertNotIn("ready in", " ".join(voids))
+
+    def test_a_busy_last_try_or_a_failed_state_check_cannot_prove_a_speed_result(self):
+        value = document(self.seconds)
+        busy = next(r for r in value["runs"] if r["node"] == "marrow")
+        busy.update(ok=False, failure="stalled", times={})
+        busy["resources"]["foreign_cpu_fraction"] = 0.8
+        self.assertEqual(gate(value)["verdict"], "unproven")
+        repeat = document(self.seconds)
+        repeat["void"] = [{**busy, "void": report.disturbance(busy)}]
+        self.assertEqual(gate(repeat)["verdict"], "pass")
+        repeat["void"][0].update(times={"ready_s": 100, "recovered_s": 1}, failure="state differs")
+        verdict = gate(repeat)
+        self.assertEqual(verdict["verdict"], "unproven")
+        self.assertIn("state differs", " ".join(verdict["reasons"]))
 
     def test_source_cores_on_another_machine_require_a_real_session(self):
         value = document(self.seconds)
@@ -251,8 +293,16 @@ class Void(unittest.TestCase):
         self.assertEqual(self.measure([stopped, full], 1), (full, [stopped]))
 
     def test_a_slow_or_failed_run_on_quiet_hosts_counts(self):
-        for first in (run("marrow", 9000.0), run("marrow", 0, ok=False)):
+        failed = {**run("marrow", 300.0), "ok": False, "failure": "stalled"}
+        for first in (run("marrow", 9000.0), failed, run("marrow", 0, ok=False)):  # last: no readings
             self.assertEqual(self.measure([first, run("marrow", 300.0)], 3), (first, []))
+
+    def test_a_disturbed_failure_is_measured_again_and_kept(self):
+        first, last = ({**self.shared(ready), "ok": False, "failure": "stalled"}
+                       for ready in (100.0, 200.0))
+        quiet = run("marrow", 300.0)
+        self.assertEqual(self.measure([first, quiet], 3), (quiet, [first]))
+        self.assertEqual(self.measure([first, last], 1), (last, [first]))  # the last try counts
 
     def test_the_last_try_counts_and_still_shows_its_disturbance(self):
         tries = [self.shared(seconds) for seconds in (100.0, 200.0, 300.0)]

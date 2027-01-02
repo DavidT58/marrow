@@ -51,15 +51,16 @@ source and the harness use the others. The cgroup is a user systemd scope or, wi
 bus, one that the harness makes under its own service: start that system service with
 -p Delegate=yes -p DelegateSubgroup=harness and no MemoryMax at or below --memory. Without
 either, the benchmark refuses to run. --runs orders the nodes in a Williams design. A node
-that exits before the end of its run fails it; nothing restarts it. A failed sync still records the
-resources that can be read, as evidence only.
+that exits before the end of its run fails it. A failed sync still records the resources that
+can be read. The load measurements cover sync, not the separate restart and state comparison.
 
 Separate cores do not stop other work on a host from taking cache, memory bandwidth, clock
 speed and disk time. The report counts, for each sync, the CPU time and disk traffic of both
 hosts outside the lab's own service. A run with more than the small limits of report.py does
 not count for the gate. --retries N measures such a run again at the same place in the order,
-up to N times, whatever its result was; the report keeps each void try, and a failure counts.
-So the gate needs quiet hosts and the delegated service.
+up to N times, even on failure. Keep each void try. A failure without these readings counts.
+A retry cannot clear a failed recovery or state check. The gate needs quiet hosts and the
+delegated service.
 
 The Cardano profiles run Genesis selection, in which a node drops a peer that idles at a tip
 older than 36 h before it has all blocks. There the source serves 7 chunks past the end
@@ -427,6 +428,7 @@ class Lab:
         if source is None:
             self.info, target, self.source_pid = local_source(plan)
             self.source_cpus, self.source_host = plan["source_cpus"], plan["host"]
+            self.source_disk = nodes.disk_of(os.environ["REFERENCE_IMMUTABLE"])
         else:
             self.info, target = source.record["info"], source.record["target"]
             self.info["port"] = SOURCE_PORT
@@ -614,7 +616,7 @@ def counters(lab):
     else:  # the same host
         source, relay, streams = nodes.cpu_seconds(lab.source_pid), 0, 0
         source_busy, source_others = nodes.busy_seconds(lab.source_cpus), others
-        source_disk = disk
+        source_disk = disk if lab.source_disk == lab.disk else nodes.other_disk_bytes(lab.unit, lab.source_disk)
     return {"source": source, "relay": relay, "source_busy": source_busy, "streams": streams,
             "source_others": source_others, "others": others, "lo": loopback_bytes(),
             "busy": nodes.busy_seconds(lab.plan["cpus"]),
@@ -796,7 +798,7 @@ def inside(plan, source=None):
                 record = report.settled(once, plan["retries"], keep)
                 if report.measured(record):
                     say(f"run {sequence + 1}/{planned}: {node} {report.timing(record)}; "
-                        f"other work: {report.other_work([record])}")
+                        f"other work during sync: {report.other_work([record])}")
                 else:
                     say(f"run {sequence + 1}/{planned}: {node} FAILED: "
                         f"{record['failure'][:2000]}")

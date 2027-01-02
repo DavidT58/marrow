@@ -245,6 +245,9 @@ def other_disk_bytes(unit, disk):
         major, minor, _, *counts = line.split()
         if f"{major}:{minor}" == disk:
             total = (int(counts[2]) + int(counts[6])) * 512  # sectors read, sectors written
+            break
+    else:
+        return math.nan  # no reading is not an idle disk
     for line in (unit / "io.stat").read_text().splitlines():
         name, *pairs = line.split()
         if name == disk:

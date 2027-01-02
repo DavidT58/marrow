@@ -22,6 +22,9 @@ SCHEMA = "marrow-frozen-peer/5"
 MAX_RECORD = 256 << 20
 MAX_CHANNELS = 4
 CONNECT_SECONDS = 15
+# A controller host or link that is gone sends no end of stream. These probes find it in about
+# six minutes, longer than the default stall limit; an idle controller's kernel answers them.
+KEEPALIVE = ((socket.TCP_KEEPIDLE, 60), (socket.TCP_KEEPINTVL, 30), (socket.TCP_KEEPCNT, 10))
 STATS = struct.Struct("!dddddQ")  # four CPU times, bytes of other disk traffic, streams
 
 
@@ -120,6 +123,15 @@ class Streams:
         self.active = keep
 
 
+def next_request(control, timeout):
+    """The next request byte, or b"" once the controller closed the channel. Only this wait has
+    no time limit: the controller says nothing for a whole sync or recovery."""
+    control.settimeout(None)
+    command = control.recv(1)
+    control.settimeout(timeout)  # for the reply
+    return command
+
+
 def publish(path, plan, info, target, source_pid):
     """Service exactly one client. A dropped control channel ends the lab."""
     streams = Streams()
@@ -132,8 +144,11 @@ def publish(path, plan, info, target, source_pid):
         send_record(control, {"schema": SCHEMA, "identity": identity(plan), "info": metadata,
                               "target": target, "host": plan["host"], "cpus": cpus,
                               "available_chunks": plan["available_chunks"]})
+        control.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for option, value in KEEPALIVE:
+            control.setsockopt(socket.IPPROTO_TCP, option, value)
         try:
-            while command := control.recv(1):
+            while command := next_request(control, plan["timeout"]):
                 if command == b"S":
                     control.sendall(STATS.pack(nodes.cpu_seconds(source_pid), time.process_time(),
                                                nodes.busy_seconds(cpus), nodes.other_cpu_seconds(unit),

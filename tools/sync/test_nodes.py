@@ -1,6 +1,8 @@
 """A candidate's memory limit must be its own, never a cap that it shares:
 python3 -m unittest discover -s tools/sync"""
 
+import math
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -48,6 +50,19 @@ class DelegatedUnit(unittest.TestCase):
         for own, unit in ((self.harness, self.unit), (self.unit, self.unit),
                           (self.slice / "session-4.scope", None)):
             self.assertEqual(nodes.lab_unit(own), unit)
+
+
+    def test_a_missing_disk_sample_is_not_zero(self):
+        (self.unit / "io.stat").write_text("")
+        self.assertTrue(math.isnan(nodes.other_disk_bytes(self.unit, "no-such-disk")))
+
+    def test_the_source_can_share_the_host_but_not_the_disk(self):
+        lab = SimpleNamespace(unit=None, disk="8:0", source_disk="8:16", source_pid=os.getpid(),
+                              remote=None, source_cpus=[0], plan={"cpus": [0]})
+        sizes = {"8:0": 0, "8:16": 31000000}
+        with patch.object(nodes, "other_disk_bytes", side_effect=lambda _, disk: sizes[disk]):
+            values = bench.counters(lab)
+        self.assertEqual((values["disk"], values["source_disk"]), (0, 31000000))
 
 
 class TimedControl(unittest.TestCase):

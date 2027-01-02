@@ -67,6 +67,8 @@ pub struct ChainWindow {
     priv field_at: Option<wire.Point>
     /// The buffer for the first bytes of a stored block.
     priv prefix: std.bytes.Bytes
+    // Shared across cursors. Never retain a page per connection.
+    priv older: Older = Older {}
 }
 
 pub fn ChainWindow.new() -> ChainWindow {
@@ -75,6 +77,57 @@ pub fn ChainWindow.new() -> ChainWindow {
         version: 0, reported: 0, forks: [], forgotten: 0,
         field: cbor.Encoder.new(), field_at: .None, prefix: std.bytes.Bytes.zeroed(HEADER_PREFIX),
     }
+}
+
+// The owner queues one seek for all cursors at the same height. A slow
+// reader does not pin a page: it can ask for that height again later.
+struct Older {
+    enabled: bool = false
+    // The first `sent` are on the worker, in that order.
+    pending: Vec<u64> = []
+    sent: u64 = 0
+    ready: Vec<(u64, store.HistoryPage)> = []
+}
+
+fn Older.get(o: Older, height: u64) -> Option<(wire.Point, [u8])> from { o } {
+    for i in 0..o.ready.len() {
+        let j = o.ready.len() - i - 1
+        let first = o.ready[j].0
+        if height >= first && height - first < o.ready[j].1.len() {
+            let at = height - first
+            return .Some((o.ready[j].1.tip(at).point, o.ready[j].1.block(at)))
+        }
+    }
+    .None
+}
+
+fn Older.wait(mut o: Older, height: u64) -> bool {
+    if !o.enabled || o.get(height).is_some() { return false }
+    if o.pending.len() >= store.ARCHIVE_SLOTS { return true }
+    for at in o.pending { if at == height { return true } }
+    o.pending.push(height)
+    true
+}
+
+/// Exchange pages with the one archive reader. True if a waiting cursor
+/// can run. The owner calls this even if there was no socket input.
+pub fn ChainWindow.pump(mut w: ChainWindow, db: store.Store, archive: store.Archive) -> bool fails { store.Error } {
+    w.older.enabled = true
+    let received = false
+    while w.older.sent > 0 {
+        let .Some((first, page)) = archive.collect()? else { break }
+        if w.older.pending[0] != first { fail store.Error.Unusable }
+        w.older.pending.drop_front(1)
+        w.older.sent -= 1
+        if w.older.ready.len() == 2 * store.ARCHIVE_SLOTS { w.older.ready.drop_front(1) }
+        w.older.ready.push((first, move page))
+        received = true
+    }
+    while w.older.sent < w.older.pending.len() {
+        archive.request(db, w.older.pending[w.older.sent])?
+        w.older.sent += 1
+    }
+    received
 }
 
 /// Keeps a copy of `block` at `point`, on top of `parent`, the tip of the store, for the
@@ -123,6 +176,13 @@ priv fn ChainWindow.read_header(
 ) needs { store.Native, headers.Native } fails { Error, store.Error, headers.NativeFault } {
     let .At { hash, .. } = point else { fail .Diverged }
     w.field_at = .None
+    if w.older.get(height) is .Some((_, bytes)) {
+        if !cut_header(mut w.field, bytes, bytes.len(), hash, epoch_slots)? {
+            fail store.Error.Corrupt { reason: "the header of a stored block does not have the hash of its point" }
+        }
+        w.field_at = .Some(point)
+        return
+    }
     let .Some((count, len)) = s.block_start(height, mut w.prefix.slice_mut(0, HEADER_PREFIX))? else { fail .Diverged }
     if !cut_header(mut w.field, w.prefix.view_range(0, count), len, hash, epoch_slots)? {
         // The first bytes do not hold the header, or the file is damaged: the whole block tells,

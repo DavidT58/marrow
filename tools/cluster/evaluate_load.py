@@ -20,6 +20,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import signal
 import sys
 import tempfile
@@ -74,11 +75,36 @@ def request():
     return {"transaction": {"cbor": transaction.hex()}, "additionalUtxo": outputs}
 
 
+BUDGET = re.compile(r"overspending the budget\.\nThe budget when the machine terminated was:\n"
+                    r"\(\{cpu: (-?\d+)\n\| mem: (-?\d+)\}\)")
+
+
 def expected(answer):
-    """Each of the 16 scripts needs more than the budget of a transaction."""
-    failures = answer.get("error", {}).get("data", [])
-    return (answer.get("error", {}).get("code") == 3010 and len(failures) == SCRIPTS
-            and all("maximum execution units" in f["error"]["data"]["validationError"] for f in failures))
+    """Ogmios 7 reports one 3012 for each spend, with the remaining CPU and memory."""
+    error = answer.get("error")
+    if not isinstance(error, dict) or error.get("code") != 3010:
+        return False
+    failures = error.get("data")
+    if not isinstance(failures, list) or len(failures) != SCRIPTS:
+        return False
+    seen = set()
+    for failure in failures:
+        if not isinstance(failure, dict):
+            return False
+        validator, cause = failure.get("validator"), failure.get("error")
+        if not isinstance(validator, dict) or validator.get("purpose") != "spend":
+            return False
+        if not isinstance(cause, dict) or cause.get("code") != 3012:
+            return False
+        index, data = validator.get("index"), cause.get("data")
+        if type(index) is not int or not isinstance(data, dict):
+            return False
+        detail = data.get("validationError")
+        left = isinstance(detail, str) and BUDGET.search(detail)
+        if not left or min(map(int, left.groups())) >= 0:
+            return False
+        seen.add(index)
+    return seen == set(range(SCRIPTS))
 
 
 class Clients:
@@ -110,15 +136,18 @@ class Clients:
             thread.join(60)
 
 
-def estimate_after_leave(count, port):
+def estimate_after_leave(count, port, wrong):
     """The time of one estimate alone, and of one after `count` clients left theirs."""
     params = request()
 
     def timed():
         with ogmios.Session(port, timeout=60) as session:
             sent = time.monotonic()
-            session.call("evaluateTransaction", params)
-            return time.monotonic() - sent
+            answer = session.call("evaluateTransaction", params)
+            elapsed = time.monotonic() - sent
+            if not expected(answer):
+                wrong.append(json.dumps(answer)[:1000])
+            return elapsed
 
     alone = sorted(timed() for _ in range(3))[1]
     sessions = [ogmios.Session(port, timeout=60) for _ in range(count)]
@@ -151,7 +180,8 @@ class EvaluateLoad(api_load.ApiLoad):
         self.pause(api_load.SETTLE)
 
     def report(self):
-        alone, after_leave = estimate_after_leave(self.options.clients, api_load.PORTS["ogmios"])
+        timed_errors = []
+        alone, after_leave = estimate_after_leave(self.options.clients, api_load.PORTS["ogmios"], timed_errors)
         # The stop of the relay while the clients send.
         clients = Clients(self.options.clients, api_load.PORTS["ogmios"])
         time.sleep(3)
@@ -187,6 +217,7 @@ class EvaluateLoad(api_load.ApiLoad):
                 "max_ms": round(delays[-1], 1) if delays else None,
             }
             if condition == "evaluate":
+                wrong.extend(timed_errors)
                 took.sort()
                 summary[condition].update(
                     answers=len(took), wrong=wrong[:5],

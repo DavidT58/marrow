@@ -5,10 +5,12 @@
 
 DIR is a ledger database with a blockfrost index behind its tip. Each binary gets a copy of it
 (tables as hard links) and runs without peers, with Blockfrost, until its index is at the tip.
-Then the rows of both indexes are compared, key by key. Everything runs in private network
-namespaces. Exit status: 0 the rows are equal; 1 they differ; 125 a binary or the harness failed.
+Compare the rows of the indexes the nodes actually opened, key by key. Each node runs in a
+private network namespace. Exit status: 0 the rows are equal; 1 they differ; 125 a binary or
+the harness failed, including an incomplete scan.
 """
 import argparse
+import contextlib
 import ctypes
 import json
 import os
@@ -36,8 +38,24 @@ def copy_database(source, target):
     shutil.copytree(source, target, copy_function=place)
 
 
+def active_index(pid, database):
+    """RocksDB holds LOCK for the life of the writer. Older formats can still be on disk."""
+    root = (database / "blockfrost").resolve()
+    indexes = set()
+    for fd in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            path = Path(os.readlink(fd))
+        except FileNotFoundError:  # another descriptor closed during the listing
+            continue
+        if path.name == "LOCK" and path.parent.parent == root and path.parent.name.startswith("history-v"):
+            indexes.add(path.parent.name)
+    if len(indexes) != 1:
+        raise reference.Failure(f"{root}: expected one active index, found {sorted(indexes)}")
+    return indexes.pop()
+
+
 def build(args, binary, run):
-    """Run BINARY on its copy until its index is at the tip; the slot of the index."""
+    """Run BINARY on its copy until its index is at the tip. Require a clean stop."""
     reference.activate_loopback()
     root = Path(os.environ.get("MARROW_CACHE") or Path.home() / ".cache/marrow/m0")
     manifest = json.loads(reference.MANIFEST.read_bytes())
@@ -59,12 +77,15 @@ def build(args, binary, run):
                 raise reference.Failure(f"{binary} exited with {node.returncode}")
             found = epoch_tip.metrics()
             if found.get("marrow_blockfrost_current") == "1":
-                return int(found["marrow_blockfrost_slot"]), round(time.monotonic() - began, 1)
+                return {"slot": int(found["marrow_blockfrost_slot"]),
+                        "seconds": round(time.monotonic() - began, 1),
+                        "index": active_index(node.pid, run / "db")}
             time.sleep(2)
         raise reference.Failure(f"{binary}: the index is not current after {args.timeout} s")
     finally:
         node.send_signal(signal.SIGINT)
-        node.wait(timeout=600)
+        if node.wait(timeout=600):
+            raise reference.Failure(f"{binary} exited with {node.returncode}")
 
 
 class Rows:
@@ -74,10 +95,17 @@ class Rows:
         lib = ctypes.CDLL(library)
         for name, result, arguments in (
                 ("rocksdb_options_create", ctypes.c_void_p, []),
+                ("rocksdb_options_destroy", None, [ctypes.c_void_p]),
+                ("rocksdb_close", None, [ctypes.c_void_p]),
+                ("rocksdb_free", None, [ctypes.c_void_p]),
                 ("rocksdb_open_for_read_only", ctypes.c_void_p,
                  [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_ubyte, ctypes.POINTER(ctypes.c_char_p)]),
                 ("rocksdb_readoptions_create", ctypes.c_void_p, []),
+                ("rocksdb_readoptions_destroy", None, [ctypes.c_void_p]),
+                ("rocksdb_readoptions_set_verify_checksums", None, [ctypes.c_void_p, ctypes.c_ubyte]),
                 ("rocksdb_create_iterator", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_void_p]),
+                ("rocksdb_iter_destroy", None, [ctypes.c_void_p]),
+                ("rocksdb_iter_get_error", None, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p)]),
                 ("rocksdb_iter_seek", None, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]),
                 ("rocksdb_iter_valid", ctypes.c_ubyte, [ctypes.c_void_p]),
                 ("rocksdb_iter_next", None, [ctypes.c_void_p]),
@@ -86,27 +114,47 @@ class Rows:
             function = getattr(lib, name)
             function.restype, function.argtypes = result, arguments
         self.lib = lib
-        error = ctypes.c_char_p()
-        self.db = lib.rocksdb_open_for_read_only(lib.rocksdb_options_create(), os.fsencode(path), 0,
-                                                 ctypes.byref(error))
-        if error.value:
-            raise reference.Failure(f"{path}: {error.value.decode()}")
+        self.path = path
+
+    def check(self, error):
+        if error:
+            message = error.value.decode(errors="replace")
+            self.lib.rocksdb_free(error)
+            raise reference.Failure(f"{self.path}: {message}")
 
     def __iter__(self):
         lib, size = self.lib, ctypes.c_size_t()
-        cursor = lib.rocksdb_create_iterator(self.db, lib.rocksdb_readoptions_create())
-        lib.rocksdb_iter_seek(cursor, b"s", 1)
-        while lib.rocksdb_iter_valid(cursor):
-            key = ctypes.string_at(lib.rocksdb_iter_key(cursor, ctypes.byref(size)), size.value)
-            if not key.startswith(b"s"):
-                return
-            yield key, ctypes.string_at(lib.rocksdb_iter_value(cursor, ctypes.byref(size)), size.value)
-            lib.rocksdb_iter_next(cursor)
+        error = ctypes.c_char_p()
+        with contextlib.ExitStack() as close:
+            options = lib.rocksdb_options_create()
+            close.callback(lib.rocksdb_options_destroy, options)
+            db = lib.rocksdb_open_for_read_only(options, os.fsencode(self.path), 0, ctypes.byref(error))
+            self.check(error)
+            close.callback(lib.rocksdb_close, db)
+            read = lib.rocksdb_readoptions_create()
+            close.callback(lib.rocksdb_readoptions_destroy, read)
+            lib.rocksdb_readoptions_set_verify_checksums(read, 1)
+            cursor = lib.rocksdb_create_iterator(db, read)
+            close.callback(lib.rocksdb_iter_destroy, cursor)
+            lib.rocksdb_iter_seek(cursor, b"s", 1)
+            while lib.rocksdb_iter_valid(cursor):
+                key = ctypes.string_at(lib.rocksdb_iter_key(cursor, ctypes.byref(size)), size.value)
+                if not key.startswith(b"s"):
+                    break
+                yield key, ctypes.string_at(lib.rocksdb_iter_value(cursor, ctypes.byref(size)), size.value)
+                lib.rocksdb_iter_next(cursor)
+            # An invalid iterator can mean either end of data or an I/O failure.
+            lib.rocksdb_iter_get_error(cursor, ctypes.byref(error))
+            self.check(error)
 
 
 def compare(library, old, new):
-    """(rows of the old index, keys that differ) of two index directories."""
-    a, b = iter(Rows(library, old)), iter(Rows(library, new))
+    """Return the number of keys examined and the first differences."""
+    with contextlib.closing(iter(Rows(library, old))) as a, contextlib.closing(iter(Rows(library, new))) as b:
+        return compare_rows(a, b)
+
+
+def compare_rows(a, b):
     count, differ = 0, []
     x, y = next(a, None), next(b, None)
     while x or y:
@@ -142,8 +190,8 @@ def main(argv):
         os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *argv],
                   {**os.environ, "LD_LIBRARY_PATH": libs})
     if args.build:
-        slot, seconds = build(args, getattr(args, args.build), args.work / args.build)
-        (args.work / f"{args.build}.json").write_text(json.dumps({"slot": slot, "seconds": seconds}))
+        result = build(args, getattr(args, args.build), args.work / args.build)
+        (args.work / f"{args.build}.json").write_text(json.dumps(result))
         return 0
     builds = []
     for which in ("old", "new"):
@@ -154,9 +202,13 @@ def main(argv):
     if any([child.wait() for child in builds]):
         return 125
     library = f"{libs}/librocksdb.so.8.9"
-    index = lambda which: max((args.work / which / "db/blockfrost").glob("history-v*"))
-    count, differ = compare(library, index("old"), index("new"))
+    def index(which):
+        return args.work / which / "db/blockfrost" / report[which]["index"]
+
     report = {which: json.loads((args.work / f"{which}.json").read_bytes()) for which in ("old", "new")}
+    count, differ = compare(library, index("old"), index("new"))
+    if count == 0:
+        raise reference.Failure("no history rows to compare")
     report.update(rows=count, differ=differ, equal=not differ and report["old"]["slot"] == report["new"]["slot"])
     print(json.dumps(report), flush=True)
     return 0 if report["equal"] else 1

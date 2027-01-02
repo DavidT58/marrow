@@ -115,7 +115,7 @@ In `serve` mode, `--active-peers-topology-quota`, `--active-peers-gossip-quota` 
 
 Health checks can run before the ledger is ready. The peer and node socket listeners open only after recovery ends. If the clock is before the genesis start time, `run` waits for that time before it opens these listeners or connects to peers.
 
-The log goes to standard output. Each line starts with its UTC time, for example `2026-12-31T12:34:56.789Z marrow info: ...`. With `logging.format: json`, `serve` writes JSON lines. Launch errors, launch notes and usage go to standard error. With `TurnOnLogging: False`, `run` writes no log.
+The log goes to standard output. Each line starts with its UTC time, for example `2026-12-31T12:34:56.789Z marrow info: ...`. With `logging.format: json`, `serve` writes JSON lines. Launch errors, launch notes and usage go to standard error. If the relay stops because of a failure during recovery or operation, it writes the cause to the log and to standard error. With `TurnOnLogging: False`, `run` writes only the message on standard error.
 
 Use the `marrow_` metrics on the Prometheus listener to check sync:
 

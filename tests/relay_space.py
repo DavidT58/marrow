@@ -106,13 +106,15 @@ def fill(volume):
 def started(command, work, label):
     """A relay whose exit the test checks itself. Kill it when the test stops early."""
     path = work / f'{label}.log'
-    with path.open('wb') as log:
-        process = subprocess.Popen(command, stdout=log, stderr=log)
+    diagnostic = work / f'{label}.err'
+    with path.open('wb') as log, diagnostic.open('wb') as errors:
+        process = subprocess.Popen(command, stdout=log, stderr=errors)
     try:
         yield process
     except BaseException:
         print(f'{label}: {command}', file=sys.stderr)
         print(path.read_text(errors='replace')[-4500:], file=sys.stderr)
+        print(diagnostic.read_text(errors='replace')[-4500:], file=sys.stderr)
         raise
     finally:
         if process.poll() is None:
@@ -140,8 +142,15 @@ def fails_closed(process, work, label, sock, serve, served, timeout):
         time.sleep(0.02)
     log = (work / f'{label}.log').read_text(errors='replace')
     assert process.returncode == 1, f'{label}: exit status {process.returncode}\n{log[-4500:]}'
-    assert 'store I/O failure' in log and 'No space left on device' in log, \
-        f'{label}: the log does not name the full volume\n{log[-4500:]}'
+    errors = (work / f'{label}.err').read_text(errors='replace')
+    cause = errors.splitlines()[-1].removeprefix('marrow: ')
+    assert 'store I/O failure' in cause and 'No space left on device' in cause, errors
+    if serve:
+        lines = [json.loads(line) for line in log.splitlines()]
+        assert any(line['level'] == 'error' and line['time'].endswith('Z') and line['msg'] == cause
+                   for line in lines), log[-4500:]
+    else:
+        assert f'Z marrow error: {cause}\n' in log, log[-4500:]
     check_closed(sock, serve)
 
 
@@ -168,7 +177,7 @@ def exercise(args, work, volume):
     command = [args.binary, 'run', '--config', config, '--host-addr', '127.0.0.1', '--database-path', db]
     if serve:
         command = [args.binary, 'serve', '--cardano-config', config, '--bind-addr', '127.0.0.1', '--data-dir', db,
-                   '--peer-sharing=false', '--storage-mode', 'core',
+                   '--peer-sharing=false', '--storage-mode', 'core', '--logging-format', 'json',
                    # The stock history is old. Without a wide gap the relay is never ready.
                    '--health-ready-gap-slots', str(10**12)]
     command += ['--topology', upstream, '--socket-path', sock, '--port', str(relay.RELAY_PORT)]

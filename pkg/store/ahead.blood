@@ -27,11 +27,65 @@ priv enum Job {
     Record
 }
 
-/// Starts the worker of [[Store.commit_soon]].
-pub fn Store.commit_in_background(mut s: Store) needs { Native } fails { Error } {
+// The relay still needs the last bodies after publication: a peer requests
+// the announced block, a client follows, or the history revisits the tip.
+// Move, do not copy, their buffers out of the completed commit. Keep at
+// most one rollback window and at most the byte budget of a write queue.
+priv struct Body {
+    tip: wire.Tip
+    bytes: Vec<u8>
+}
+
+struct Recent {
+    limit: u64 = 0
+    through: u64 = 0
+    bytes: u64 = 0
+    blocks: std.VecDeque<Body> = std.VecDeque.new()
+}
+
+priv fn Recent.keep(mut r: Recent, height: u64, mut blocks: Vec<Block>) {
+    if r.limit == 0 { return }
+    if r.through != height - blocks.len() {
+        // A switch or an intervening synchronous commit broke the sequence.
+        r.blocks.clear()
+        r.bytes = 0
+    }
+    for i in blocks.len().saturating_sub(r.limit)..blocks.len() {
+        let size = blocks[i].bytes.cap()
+        while !r.blocks.is_empty() && (r.blocks.len() >= r.limit || size > QUEUE_BYTES - r.bytes) {
+            if r.blocks.pop_front() is .Some(old) { r.bytes -= old.bytes.cap() }
+        }
+        if size > QUEUE_BYTES { continue }
+        let tip = block_tip(blocks[i])
+        r.blocks.push_back(Body { tip, bytes: std.mem.take(mut blocks[i].bytes) })
+        r.bytes += size
+    }
+    r.through = height
+}
+
+// A snapshot can name a different branch at this height. Always use the
+// chain record of the requested view. Store.verify reads the files directly.
+fn Recent.get(r: Recent, height: u64, entry: ChainEntry) -> Option<[u8]> from { r }
+    needs { Native } fails { Error } {
+    if height > r.through || r.through - height >= r.blocks.len() { return .None }
+    let .Some(held) = r.blocks.get(r.blocks.len() - (r.through - height) - 1) else { return .None }
+    if held.tip.number != entry.number || held.tip.point != (wire.Point.At { slot: entry.slot, hash: entry.hash }) {
+        return .None
+    }
+    let bytes = held.bytes.view_of()
+    if bytes.len() != entry.place.len.to_u64() || Native.crc32c(bytes) != entry.crc {
+        fail corrupt("recent block differs from its chain record")
+    }
+    .Some(bytes)
+}
+
+/// Starts the worker of [[Store.commit_soon]]. The relay keeps recent
+/// bodies for serving. Imports and history stores do not need them.
+pub fn Store.commit_in_background(mut s: Store, serve: bool = false) needs { Native } fails { Error } {
     if s.worker.is_some() { return }
     let .Some(worker) = Native.worker_start(s.db) else { fail .Io { op: "commit", message: "no worker thread" } }
     s.worker = .Some(worker)
+    if serve && !s.derived { s.recent.limit = std.num.min(s.window, 4096u64) }
 }
 
 /// Ends the worker once the blocks that it has are durable: commits wait for the disk again.
@@ -40,6 +94,7 @@ pub fn Store.commit_in_foreground(mut s: Store) needs { Native } fails { Error }
     if s.worker.take() is .Some(worker) {
         s.read_job += 1
         Native.worker_stop(worker)
+        s.recent = Recent {}
     }
 }
 
@@ -385,6 +440,7 @@ fn Store.land(mut s: Store, worker: WorkerRef) needs { Native } fails { Error } 
             }
             if sync { s.commits.add(prepared_ns + Native.worker_ns(worker)) }
             s.publish(change)
+            s.recent.keep(s.height, mut s.flying)
             s.flying = []
         },
         .Record => if code != 0 || error != 0 {

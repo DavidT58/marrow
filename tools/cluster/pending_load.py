@@ -22,8 +22,9 @@ takes no room), and it also passes only if the block delay producer to relay is 
 probe never waits more than 50 ms. With --relay stock the stock node runs in the relay's place,
 the control: the harness reports its numbers and gates nothing.
 
-With --ordinary, one client submits N transactions of each of two ordinary scripts, one at a
-time, and the harness reports how long each took.
+The relay and producer request transactions without the initial one-minute wait. With
+--ordinary, one client submits N transactions of each of two ordinary scripts, one at a
+time. Measure admission only. Wait for a block to confirm each batch before the next one.
 """
 
 import argparse
@@ -272,11 +273,16 @@ class PendingLoad(api_load.ApiLoad):
         if marrow:
             self.prepare_marrow()
         self.plan()
-        path = self.config / "relay.json"
-        # Else the relay takes no transaction from a new peer for its first minute.
-        changes = {"TxSubmissionInitDelay": 0}
+        # The producer also takes a minute to ask for the relay's transactions by default.
+        # Until it asks, the relay cannot make room for the next batch.
+        for name in ("producer1", "relay"):
+            path = self.config / f"{name}.json"
+            settings = json.loads(path.read_bytes())
+            settings["TxSubmissionInitDelay"] = 0
+            if name == "relay" and self.options.empty_blocks:
+                settings["MempoolCapacityBytesOverride"] = 100_000_000
+            path.write_text(json.dumps(settings, indent=1) + "\n")
         if self.options.empty_blocks:
-            changes["MempoolCapacityBytesOverride"] = 100_000_000
             self.proxies = [NoOffers(TO_PRODUCER, api_load.PRODUCER, False), NoOffers(TO_RELAY, api_load.RELAY, True)]
             for name, port, through in (("relay", api_load.PRODUCER, TO_PRODUCER), ("producer1", api_load.RELAY, TO_RELAY)):
                 topology = self.config / f"{name}-topology.json"
@@ -285,7 +291,6 @@ class PendingLoad(api_load.ApiLoad):
                     if point["port"] == port:
                         point["port"] = through
                 topology.write_text(json.dumps(roots, indent=1) + "\n")
-        path.write_text(json.dumps({**json.loads(path.read_bytes()), **changes}, indent=1) + "\n")
         if marrow:
             self.write_manifest()
             checked = self.check_config()
@@ -477,24 +482,32 @@ class PendingLoad(api_load.ApiLoad):
         kinds = ["small"] * count + ["ordinary"] * count
         txs = self.build(kinds, units)
         report = {}
+
+        def confirmed(batch):
+            included = self.on_chain()
+            return all(included.get(tx.txid) is False for tx in batch)
+
         for name in ("small", "ordinary"):
             times, mine = [], [tx for tx in txs if tx.kind == name]
             for at in range(0, len(mine), 20):
                 before = len(self.hashes("relay"))
                 self.require("a new block", self.wait(lambda: len(self.hashes("relay")) > before, 120))
                 stopping = threading.Event()
-                client = Client(str(self.socket("relay")), mine[at:at + 20], stopping)
+                batch = mine[at:at + 20]
+                client = Client(str(self.socket("relay")), batch, stopping)
                 client.start()
                 client.join(60)
                 stopping.set()
                 self.require(f"the relay accepts {name} transactions",
-                             all(accepted for _, accepted, _ in client.answers) and len(client.answers) == len(mine[at:at + 20]),
+                             all(accepted for _, accepted, _ in client.answers) and len(client.answers) == len(batch),
                              client.failure)
                 times += [1000 * took for _, _, took in client.answers]
+                self.require(f"the producer confirms the {name} transactions as valid",
+                             self.wait(lambda: confirmed(batch), 120))
             times.sort()
             report[name] = {"count": len(times), "median_ms": round(statistics.median(times), 2),
                             "p90_ms": round(times[len(times) * 9 // 10], 2), "max_ms": round(times[-1], 1),
-                            # The sum without the slowest tenth, which waits for blocks.
+                            # Trim the slowest tenth only for this sum. Keep the maximum above.
                             "bulk_ms": round(sum(times[:len(times) * 9 // 10]), 1)}
         return {"verdict": "pass", **report}
 
@@ -545,10 +558,13 @@ def main(argv):
     parser.add_argument("--peers", type=int, default=20)
     parser.add_argument("--clients", type=int, default=5)
     parser.add_argument("--per-source", type=int, default=30, help="transactions of each peer and client")
-    parser.add_argument("--empty-blocks", action="store_true")
-    parser.add_argument("--ordinary", type=int, default=0)
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--empty-blocks", action="store_true")
+    workload.add_argument("--ordinary", type=int)
     parser.add_argument("--keep", type=Path)
     args = parser.parse_args(argv)
+    if args.ordinary is not None and args.ordinary < 1:
+        parser.error("--ordinary needs a positive transaction count")
     args.marrow = args.binary.resolve()
     args.binary = args.marrow
     args.window, args.rounds, args.reconnecting, args.rate, args.late_ms = 0, 0, 0, 1.0, 1000

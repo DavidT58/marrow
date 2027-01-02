@@ -30,8 +30,10 @@ priv const BULK_TURN_NS: u64 = 10_000_000
 // disk then takes them more slowly than the ledger gives them.
 priv const BACKLOG_BYTES: u64 = 4_194_304
 // The relay's schedule starts a checkpoint no sooner than this after the last one, and no sooner
-// than COST_SHARE times the time that one took, so that a sync spends at most 3% on them. A
-// restart reapplies what a sync validated in half of the spacing on average, about 60 s.
+// than COST_SHARE times the loop time that one took, so that a sync spends at most 3% on them. A
+// restart reapplies what a sync validated in half of the spacing on average. A fast sync that is
+// Recorder.apart blocks past the last one before this time is over waits only COST_SHARE times
+// the whole time of that one, disk included. A slow disk or a large ledger keeps this floor.
 priv const SPACING_NS: u64 = 120_000_000_000
 priv const COST_SHARE: u64 = 33
 
@@ -70,13 +72,16 @@ pub struct Recorder {
     priv next: u64
     priv writing: Option<store.CheckpointWrite> = .None
     priv paged: Option<Paged> = .None
-    // The relay's schedule: k, the height of the last checkpoint, whether one is due, when the
-    // last one of this run began (0 for none) and what it cost, and when the one under way began.
+    // The relay's schedule: k, the height of the last checkpoint and the unspent outputs there,
+    // whether one is due, when the last one of this run began (0 for none), what it cost the loop,
+    // how long it took until done (MAX while unknown), and when the one under way began.
     priv k: u64
     priv last: u64 = 0
+    priv outputs: u64 = 0
     priv due: bool = false
     priv started_ns: u64 = 0
     priv cost_ns: u64 = 0
+    priv took_ns: u64 = std.u64.MAX
     priv began_ns: u64 = 0
     // The largest record that a capture builds: what the store keeps.
     priv limit: u64 = store.MAX_CHECKPOINT_BYTES
@@ -183,12 +188,17 @@ pub fn Recorder.capture(mut s: Recorder, db: store.Store, state: ledger.State)
     s.stage(db, state)?
 }
 
+// The blocks from one checkpoint of a ledger with `outputs` unspent ones to the next: the
+// interval, but more for millions of outputs, whose checkpoint is a large write.
+priv fn Recorder.apart(s: Recorder, outputs: u64) -> u64 {
+    std.num.max(s.interval, std.num.min(262_144u64, outputs / 8))
+}
+
 /// The caller has reached a committed point, either the writer's tip or the immutable point
 /// on local recovery. The store checks the point again when each part is written.
 fn Recorder.stage(mut s: Recorder, db: store.Store, state: ledger.State)
     needs { headers.Native, store.Native } fails { Error } {
-    let distance = std.num.max(s.interval, std.num.min(262_144u64, state.coins.len() / 8))
-    s.next = state.height.saturating_add(distance)
+    s.next = state.height.saturating_add(s.apart(state.coins.len()))
     if !(db.checkpoint_due() catch { error => fail Error.Store { error } }) { return }
     let w = checkpoint.Writer.bounded(s.limit, state.coins.len().saturating_mul(128))
     w.fixed([0; 32])
@@ -205,15 +215,22 @@ fn Recorder.stage(mut s: Recorder, db: store.Store, state: ledger.State)
     s.last = state.height
 }
 
-/// The relay's schedule, after each adoption: a checkpoint each k blocks at most, but spaced by
-/// SPACING_NS and COST_SHARE; the first one of a run is due as soon as k blocks follow the last
-/// checkpoint. [[Recorder.write_part]] starts it once the blocks are durable, so that no turn
-/// waits for a commit, and writes it over later turns, so that blocks go on meanwhile.
+/// The relay's schedule, after each adoption: a checkpoint each k blocks at most, spaced in time
+/// as [[Recorder.due_at]] says. [[Recorder.write_part]] starts it once the blocks are durable, so
+/// that no turn waits for a commit, and writes it over later turns, so that blocks go on meanwhile.
 fn Recorder.schedule_paged(mut s: Recorder, height: u64) {
-    if s.writing.is_some() || height < s.last.saturating_add(s.k) { return }
-    let spacing = std.num.max(SPACING_NS, s.cost_ns.saturating_mul(COST_SHARE))
-    if s.started_ns != 0 && std.perf.now_ns().saturating_sub(s.started_ns) < spacing { return }
-    s.due = true
+    if s.due_at(height, std.perf.now_ns()) { s.due = true }
+}
+
+// Whether a checkpoint is due after block `height` at `now_ns`. The first one of a run is due as
+// soon as k blocks follow the last checkpoint. A later one also waits SPACING_NS, or less in a
+// fast sync, and in each case COST_SHARE times the loop time of the last one.
+fn Recorder.due_at(s: Recorder, height: u64, now_ns: u64) -> bool {
+    if s.writing.is_some() || height < s.last.saturating_add(s.k) { return false }
+    if s.started_ns == 0 { return true }
+    let fast = height >= s.last.saturating_add(s.apart(s.outputs))
+    let floor = if fast { std.num.min(SPACING_NS, s.took_ns.saturating_mul(COST_SHARE)) } else { SPACING_NS }
+    now_ns.saturating_sub(s.started_ns) >= std.num.max(floor, s.cost_ns.saturating_mul(COST_SHARE))
 }
 
 // Starts a due capture at the tip: the view of the index for its outputs and the first bytes of
@@ -239,8 +256,10 @@ priv fn Recorder.start_paged(mut s: Recorder, mut db: store.Store, state: ledger
     paged.block.push_bytes(s.prefix)
     s.writing = .Some(move pending)
     s.paged = .Some(move paged)
+    s.outputs = state.coins.len()
     s.began_ns = std.perf.now_ns()
     s.cost_ns = 0
+    s.took_ns = std.u64.MAX
 }
 
 priv fn chain_digest(chain: [u8; 32], block: [u8]) -> [u8; 32] needs { headers.Native } fails { Error } {
@@ -407,6 +426,7 @@ priv fn Recorder.write_step(mut s: Recorder, mut db: store.Store, state: ledger.
     let blocked = pending.blocked()
     let backlog = pending.backlog()
     if done {
+        s.took_ns = std.perf.now_ns().saturating_sub(s.began_ns)
         // The chain replaced the block, or a later write took over.
         if s.paged.take() is .Some(paged) { db.release(paged.view) }
     } else {

@@ -426,6 +426,7 @@ struct marrow_store_worker {
     struct buffer in;
     // The values of a read job, in the order of its keys: `values` holds a struct value for each.
     struct buffer out, values;
+    uint8_t ordered;
     enum job job;
     // A write job: its batch, the database folder (-1 for a record without appends), synced or not.
     rocksdb_writebatch_t *batch;
@@ -457,24 +458,60 @@ static uint64_t monotonic_ns(void) {
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
 
+// Staging gives the first write of each key in byte order. Keep the
+// cursor on the first key at or above the requested one, even on a miss.
+// A sparse gap costs at most six steps before the next seek.
+static int walk_to(rocksdb_iterator_t *it, const char *key, size_t len) {
+    for (unsigned steps = 0; rocksdb_iter_valid(it); ++steps) {
+        size_t n;
+        const char *at = rocksdb_iter_key(it, &n);
+        int order = memcmp(at, key, n < len ? n : len);
+        if (order > 0) return 0;
+        if (order == 0 && n >= len) return n == len;
+        if (steps < 6) rocksdb_iter_next(it);
+        else rocksdb_iter_seek(it, key, len);
+    }
+    return 0;
+}
+
 static int64_t job_read(struct marrow_store_worker *w, char **error) {
+    rocksdb_iterator_t *it = NULL;
+    int64_t failed = 0;
     for (size_t at = 0; at < w->in.len;) {
         uint32_t len;
         memcpy(&len, w->in.data + at, sizeof len);
         at += sizeof len;
-        rocksdb_pinnableslice_t *slice = rocksdb_get_pinned(w->db, w->read, (const char *)w->in.data + at, len, error);
+        const char *key = (const char *)w->in.data + at;
         at += len;
-        if (*error != NULL) return 0;
-        struct value v = {w->out.len, 0, slice != NULL};
-        int kept = 1;
-        if (slice != NULL) {
-            const char *data = rocksdb_pinnableslice_value(slice, &v.len);
-            kept = buffer_put(&w->out, data, v.len);
-            rocksdb_pinnableslice_destroy(slice);
+        struct value v = {w->out.len, 0, 0};
+        const char *data = NULL;
+        rocksdb_pinnableslice_t *slice = NULL;
+        if (w->ordered) {
+            if (it == NULL) {
+                it = rocksdb_create_iterator(w->db, w->read);
+                if (it == NULL) return -ENOMEM;
+                rocksdb_iter_seek(it, key, len);
+            }
+            v.found = walk_to(it, key, len);
+            if (v.found) data = rocksdb_iter_value(it, &v.len);
+        } else {
+            slice = rocksdb_get_pinned(w->db, w->read, key, len, error);
+            if (*error != NULL) return 0;
+            v.found = slice != NULL;
+            if (v.found) data = rocksdb_pinnableslice_value(slice, &v.len);
         }
-        if (!kept || !buffer_put(&w->values, &v, sizeof v)) return -ENOMEM;
+        int kept = buffer_put(&w->out, data, v.len);
+        if (slice != NULL) rocksdb_pinnableslice_destroy(slice);
+        if (!kept || !buffer_put(&w->values, &v, sizeof v)) {
+            failed = -ENOMEM;
+            break;
+        }
     }
-    return 0;
+    if (it != NULL) {
+        rocksdb_iter_get_error(it, error);
+        rocksdb_iter_destroy(it);
+    }
+    return failed;
 }
 
 static int64_t sync_file(int fd) { return fdatasync(fd) ? -errno : 0; }
@@ -635,7 +672,8 @@ void marrow_store_worker_give(struct marrow_store_worker *w, rocksdb_writebatch_
 }
 
 // Gives the idle worker the reads of the keys.
-void marrow_store_worker_fetch(struct marrow_store_worker *w) {
+void marrow_store_worker_fetch(struct marrow_store_worker *w, uint8_t ordered) {
+    w->ordered = ordered;
     buffer_reset(&w->out);
     buffer_reset(&w->values);
     give(w, READ);

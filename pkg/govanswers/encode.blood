@@ -178,6 +178,30 @@ priv fn Split.vote(mut split: Split, mut out: cbor.Encoder) {
     split.remaining = VOTES_PER_PAGE
 }
 
+// Ends a walk of [[visit_votes]] whose votes are used up.
+@derive(Copy)
+priv struct Stopped {}
+
+// Calls `visit` on the votes of `map` after `after`, in their order, at most `votes` of them, which take
+// one each from `votes`. True once none is left, else `after` is the last one visited.
+priv fn visit_votes<K: std.Copy + std.Ord>(map: std.BTreeMap<K, governance.Vote>, mut after: Option<K>,
+    mut votes: u64, visit: (K, governance.Vote) -> ()) -> bool
+{
+    if votes == 0 { return false }
+    let lower: std.Bound<K> = if after is .Some(voter) { .Excluded { value: voter } } else { .Unbounded }
+    try {
+        map.for_each_range(lower, .Unbounded) { voter, vote =>
+            visit(voter, vote)
+            votes -= 1
+            if votes == 0 {
+                after = .Some(voter)
+                fail Stopped {}
+            }
+        }
+        true
+    } catch { Stopped {} => false }
+}
+
 priv fn write_credential_votes(votes: std.BTreeMap<address.Credential, governance.Vote>,
     mut out: cbor.Encoder, mut split: Split) {
     open_map(votes.len(), mut out)
@@ -198,6 +222,68 @@ priv fn write_pool_votes(votes: std.BTreeMap<govstate.PoolId, governance.Vote>,
         split.vote(mut out)
     }
     close(votes.len(), mut out)
+}
+
+// The next entries of a vote map, at most `votes` of them: the header of the map before the first and
+// its end after the last. True once the map is whole. A map that leaves some of `votes` is written
+// whole, which costs no cursor.
+priv fn credential_votes_part(map: std.BTreeMap<address.Credential, governance.Vote>,
+    mut after: Option<address.Credential>, mut votes: u64, mut out: cbor.Encoder, mut split: Split) -> bool
+{
+    if after is .None {
+        if votes > map.len() {
+            write_credential_votes(map, mut out, mut split)
+            votes -= map.len()
+            return true
+        }
+        open_map(map.len(), mut out)
+    }
+    let whole = visit_votes(map, mut after, mut votes) { credential, vote =>
+        write_credential(credential, mut out)
+        out.u64(vote_word(vote))
+        split.vote(mut out)
+    }
+    if whole { close(map.len(), mut out) }
+    whole
+}
+
+priv fn pool_votes_part(map: std.BTreeMap<govstate.PoolId, governance.Vote>, mut after: Option<govstate.PoolId>,
+    mut votes: u64, mut out: cbor.Encoder, mut split: Split) -> bool
+{
+    if after is .None {
+        if votes > map.len() {
+            write_pool_votes(map, mut out, mut split)
+            votes -= map.len()
+            return true
+        }
+        open_map(map.len(), mut out)
+    }
+    let whole = visit_votes(map, mut after, mut votes) { pool, vote =>
+        out.bytes(pool.hash)
+        out.u64(vote_word(vote))
+        split.vote(mut out)
+    }
+    if whole { close(map.len(), mut out) }
+    whole
+}
+
+// Whether the next voters of `new` after `after` and of `old` after `behind` are the same, with the same
+// votes; .None while some are left. The maps have equal sizes, and equal parts leave the cursors equal. A
+// part of each map is cheaper than a lookup of each voter, and a whole map is cheaper still.
+priv fn same_votes<K: std.Copy + std.Ord + std.Eq>(new: std.BTreeMap<K, governance.Vote>,
+    old: std.BTreeMap<K, governance.Vote>, mut after: Option<K>, mut behind: Option<K>, mut votes: u64,
+    voter_of: (K) -> (u8, [u8; 28])) -> Option<bool>
+{
+    if after is .None && votes > new.len() {
+        votes -= new.len()
+        return .Some(new == old)
+    }
+    let expected: Vec<((u8, [u8; 28]), governance.Vote)> = []
+    let found: Vec<((u8, [u8; 28]), governance.Vote)> = []
+    let left = votes
+    let _ = visit_votes(old, mut behind, mut left) { voter, vote => expected.push((voter_of(voter), vote)) }
+    let whole = visit_votes(new, mut after, mut votes) { voter, vote => found.push((voter_of(voter), vote)) }
+    if found != expected { .Some(false) } else if whole { .Some(true) } else { .None }
 }
 
 pub fn write_ratio(r: updates.Ratio, mut out: cbor.Encoder) {
@@ -272,8 +358,9 @@ priv fn write_action(action: governance.Action, mut out: cbor.Encoder) {
 /// One `GovActionState`, the item of tag 31: `[id, committee votes, DRep votes, pool votes,
 /// proposal, proposed in, expires after]`.
 pub fn write_action_state(pending: govstate.Pending, mut out: cbor.Encoder) fails { Error } {
-    let whole = Split {}
-    put_action_state(pending, mut out, mut whole)?
+    let walk = ActionWalk {}
+    let votes = std.u64.MAX
+    let _ = walk.write(pending, mut out, mut votes)?
 }
 
 /// The final page always contains the proposal, even for exact multiples.
@@ -283,20 +370,110 @@ pub fn action_page_count(p: govstate.Pending) -> u64 {
 
 /// `write_action_state` in parts, without allocating one large value first.
 pub fn action_pages(p: govstate.Pending) -> Vec<Vec<u8>> fails { Error } {
-    let split = Split { remaining: VOTES_PER_PAGE }
-    let out = cbor.Encoder.new()
-    put_action_state(p, mut out, mut split)?
-    split.pages.push(out.finish())
-    split.pages
+    let parts = ActionPages {}
+    let pages: Vec<Vec<u8>> = []
+    let votes = std.u64.MAX
+    let _ = parts.step(p, mut pages, mut votes)?
+    pages
 }
 
-priv fn put_action_state(pending: govstate.Pending, mut out: cbor.Encoder, mut split: Split) fails { Error } {
-    out.array(7)
-    write_id(pending.id, mut out)
-    write_credential_votes(pending.committee_votes, mut out, mut split)
-    write_credential_votes(pending.drep_votes, mut out, mut split)
-    write_pool_votes(pending.pool_votes, mut out, mut split)
+/// [[action_pages]] a bounded number of votes at a time.
+pub struct ActionPages {
+    priv walk: ActionWalk = ActionWalk {}
+    priv split: Split = Split { remaining: VOTES_PER_PAGE }
+    // The page under way.
+    priv page: cbor.Encoder = cbor.Encoder.new()
+}
+
+pub fn ActionPages.new() -> ActionPages { ActionPages {} }
+
+/// Writes at most `votes` more votes of `pending`, which take one each from `votes`, and appends the pages
+/// that they fill to `pages`; after the last vote also the page with the proposal, and then true.
+pub fn ActionPages.step(mut a: ActionPages, pending: govstate.Pending, mut pages: Vec<Vec<u8>>, mut votes: u64)
+    -> bool fails { Error }
+{
+    let whole = a.walk.put(pending, mut a.page, mut a.split, mut votes)?
+    pages.append_move(std.mem.replace(mut a.split.pages, []))
+    if whole { pages.push(std.mem.replace(mut a.page, cbor.Encoder.new()).finish()) }
+    whole
+}
+
+/// How far a walk through the vote maps of a proposal is, so that a large one is written or compared in
+/// parts. The proposal stays as it is from the first part to the last; a walk keeps only voters of it.
+@derive(Copy)
+pub struct ActionWalk {
+    // The map under way (0 committee, 1 DRep, 2 pool) and the last voter passed in it.
+    priv map: u8 = 0
+    priv credential: Option<address.Credential> = .None
+    priv pool: Option<govstate.PoolId> = .None
+}
+
+pub fn ActionWalk.new() -> ActionWalk { ActionWalk {} }
+
+/// [[write_action_state]] in parts: writes at most `votes` more votes of `pending`, which take one each
+/// from `votes`, with the head before the first and the proposal after the last. True once it is whole.
+pub fn ActionWalk.write(mut w: ActionWalk, pending: govstate.Pending, mut out: cbor.Encoder, mut votes: u64)
+    -> bool fails { Error }
+{
+    let whole = Split {}
+    w.put(pending, mut out, mut whole, mut votes)?
+}
+
+priv fn ActionWalk.put(mut w: ActionWalk, pending: govstate.Pending, mut out: cbor.Encoder, mut split: Split,
+    mut votes: u64) -> bool fails { Error }
+{
+    // A map starts only with votes left, so that its header is written once.
+    if votes == 0 { return false }
+    if w.map == 0 {
+        if w.credential is .None {
+            out.array(7)
+            write_id(pending.id, mut out)
+        }
+        if !credential_votes_part(pending.committee_votes, mut w.credential, mut votes, mut out, mut split) {
+            return false
+        }
+        w.map = 1
+        w.credential = .None
+    }
+    if w.map == 1 {
+        if !credential_votes_part(pending.drep_votes, mut w.credential, mut votes, mut out, mut split) { return false }
+        w.map = 2
+    }
+    if !pool_votes_part(pending.pool_votes, mut w.pool, mut votes, mut out, mut split) { return false }
     write_proposal(pending, mut out)?
+    true
+}
+
+/// Whether the state of `old` has the bytes of that of `new`, found in parts: at most `votes` more votes
+/// of `new`, which take one each from `votes`. .None while some are left.
+pub fn ActionWalk.compare(mut w: ActionWalk, new: govstate.Pending, old: govstate.Pending, mut votes: u64)
+    -> Option<bool>
+{
+    if votes == 0 { return .None }
+    if w.map == 0 {
+        if w.credential is .None && !same_besides_votes(new, old) { return .Some(false) }
+        let behind = w.credential
+        let found = same_votes(new.committee_votes, old.committee_votes, mut w.credential, mut behind, mut votes, rank)
+        if found != .Some(true) { return found }
+        w.map = 1
+        w.credential = .None
+    }
+    if w.map == 1 {
+        let behind = w.credential
+        let found = same_votes(new.drep_votes, old.drep_votes, mut w.credential, mut behind, mut votes, rank)
+        if found != .Some(true) { return found }
+        w.map = 2
+    }
+    let behind = w.pool
+    same_votes(new.pool_votes, old.pool_votes, mut w.pool, mut behind, mut votes) { pool => (0u8, pool.hash) }
+}
+
+// Whether the bytes of the two states can differ only in the votes of voters: the fields that the encoding
+// reads are equal, and the maps have equal sizes.
+priv fn same_besides_votes(a: govstate.Pending, b: govstate.Pending) -> bool {
+    a.id == b.id && a.proposed_in == b.proposed_in && a.expires_after == b.expires_after &&
+        std.bytes.eq(a.raw.view_of(), b.raw.view_of()) && a.committee_votes.len() == b.committee_votes.len() &&
+        a.drep_votes.len() == b.drep_votes.len() && a.pool_votes.len() == b.pool_votes.len()
 }
 
 /// The last three elements of a `GovActionState`: `proposal, proposed in, expires after`. They

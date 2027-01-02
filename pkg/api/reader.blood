@@ -7,6 +7,7 @@ const READERS: u64 = 4
 
 linear struct Readers {
     slots: Vec<Reader>
+    wallets: Wallets
     next: u64 = 0
     parameters: ogparams.Cache = ogparams.Cache.new()
     outputs: ogutxo.Cache = ogutxo.Cache.new()
@@ -69,14 +70,17 @@ priv fn page(move scan: Pages, db: store.Store, pin: store.Pin, live: ledger.Sta
 
 priv enum Answer {
     Json { value: str }
+    Wallet { rows: ogutxo.Scan }
     Deferred { work: Read }
     Busy
 }
 
-fn Readers.new() -> Readers { Readers { slots: Vec.new_linear<Reader>() } }
+fn Readers.new() -> Readers {
+    Readers { slots: Vec.new_linear<Reader>(), wallets: Wallets { clients: Vec.new_linear<WalletClient>() } }
+}
 
 fn Readers.active(r: Readers) -> u64 {
-    let count: u64 = 0
+    let count = r.wallets.running
     for i in 0..r.slots.len_linear() {
         if r.slots[i].id.is_some() { count += 1 }
     }
@@ -87,7 +91,7 @@ fn Readers.contains(r: Readers, id: u64) -> bool {
     for i in 0..r.slots.len_linear() {
         if r.slots[i].id == .Some(id) { return true }
     }
-    false
+    r.wallets.contains(id)
 }
 
 fn Readers.available(r: Readers, inspection: bool) -> bool {
@@ -100,12 +104,14 @@ fn Readers.available(r: Readers, inspection: bool) -> bool {
 }
 
 fn Readers.close(move r: Readers, mut views: ogview.Sessions, mut db: store.Store) needs { store.Native } {
-    let Readers { slots, .. } = move r
+    let Readers { slots, wallets, .. } = move r
+    wallets.close(mut views, mut db)
     Vec.drain_with<Reader>(move slots) { move item => item.close(mut views, mut db) }
 }
 
 fn Readers.disconnect(mut r: Readers, id: u64, mut views: ogview.Sessions, mut db: store.Store)
     needs { store.Native } {
+    r.wallets.disconnect(id, mut views, mut db)
     for i in 0..r.slots.len_linear() {
         if r.slots[i].id == .Some(id) {
             r.slots[i].clear(mut views, mut db)
@@ -317,9 +323,19 @@ priv fn ledger_answer(mut r: Readers, mut views: ogview.Sessions, id: u64, webso
     }
     let inspection = call.method == "queryLedgerState/rewardsProvenance"
     let available = r.available(inspection)
+    let threaded = r.wallets.ports.is_some() && call.method == "queryLedgerState/utxo" && db.can_lend(lease.pin())
     let result = resolve(call, lease, db, mut live, mut pool, history, launch, profile, seed, available,
-        mut r.parameters, mut r.outputs)?
+        mut r.parameters, mut r.outputs, threaded)?
     match move result {
+        .Wallet { rows } => {
+            if r.wallets.running == WALLETS {
+                views.done(mut db, move lease)
+                return .Wait { reason: .Wallet }
+            }
+            let slot = r.wallets.enqueue(id, call, move rows, lease.pin(), mut db)?
+            give_back(std.mem.replace(mut r.wallets.clients[slot].lease, .Some(lease)), mut views, mut db)
+            .Started
+        },
         .Deferred { work } => {
             // The view lasts until the reply ends, however slowly the client reads it.
             db.keep(lease.pin().snapshot())
@@ -334,7 +350,7 @@ priv fn ledger_answer(mut r: Readers, mut views: ogview.Sessions, id: u64, webso
 priv fn resolve(call: apitypes.Call, lease: ogview.Lease, db: store.Store, mut live: ledger.State,
     mut pool: mempool.Pool, history: chainstore.History, launch: genesis.Launch,
     profile: profiles.Profile, seed: [u8; 16], available: bool, mut parameters: ogparams.Cache,
-    mut outputs: ogutxo.Cache) -> Answer
+    mut outputs: ogutxo.Cache, threaded: bool) -> Answer
     needs { store.Native, headers.Native } fails { apitypes.Error } {
     let pin = lease.pin()
     let tip = pin.tip()
@@ -349,7 +365,15 @@ priv fn resolve(call: apitypes.Call, lease: ogview.Lease, db: store.Store, mut l
         return initial(genesis_state, era, call, fraction)?
     }
     let pages: Option<Pages> = match method {
-        "queryLedgerState/utxo" => .Some(.Outputs(ogutxo.open(db, pin, era, params)?)),
+        "queryLedgerState/utxo" => {
+            let rows = ogutxo.open(db, pin, era, params)?
+            if threaded {
+                let current = !live.has_pending() && (live.point() == tip ||
+                    live.height > pin.height() && history.head() == live.point() && history.same_outputs(tip.point))
+                if rows.disk_ranges(if current { .Some(live) } else { .None }) { return .Wallet { rows } }
+            }
+            .Some(.Outputs(rows))
+        },
         "queryLedgerState/governanceProposals" => .Some(.Proposals(oggov.proposals(db, pin, era, params)?)),
         "queryLedgerState/delegateRepresentatives" => .Some(.Representatives(oggov.representatives(db, pin, era, params)?)),
         _ => match move ogstake.pages(db, pin, era, method, params)? {

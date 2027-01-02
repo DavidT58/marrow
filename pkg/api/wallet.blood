@@ -1,0 +1,214 @@
+namespace api
+
+// A slow address seek must not wait for a whole-ledger stream, or the reverse.
+// Each slot has one page, on one channel, at the worker or ready for its socket.
+const WALLETS: u64 = 4
+
+linear struct WalletPorts {
+    send: std.sync.Sink<WalletJob>
+    pages: std.sync.Channel<WalletPage>
+}
+
+linear struct Wallets {
+    ports: Option<WalletPorts> = .None
+    clients: Vec<WalletClient>
+    running: u64 = 0
+    next: u64 = 0
+}
+
+linear struct WalletClient {
+    // Keep the slot until its page returns. A disconnect gives back only the
+    // session lease: a later connection can already have the same id.
+    id: Option<u64> = .None
+    lease: Option<ogview.Lease> = .None
+    ready: Option<WalletPage> = .None
+}
+
+pub linear struct WalletJob {
+    priv slot: u64
+    priv reader: store.Reader
+    priv rows: ogutxo.Scan
+    priv frame: Frame
+}
+
+priv enum Frame {
+    First(apitypes.Call)
+    More { suffix: str }
+}
+
+pub linear struct WalletPage {
+    priv job: WalletJob
+    priv result: Result<(str, bool), apitypes.Error>
+}
+
+/// The worker uses only the address index and output records of its snapshot.
+/// No pointer to the live ledger, its address cache or the client crosses over.
+pub fn Server.wallet_worker(mut s: Server) -> (std.sync.Channel<WalletJob>, std.sync.Sink<WalletPage>)
+    requires s.readers.wallets.ports.is_none() {
+    let jobs = std.sync.Channel.new<WalletJob>(WALLETS)
+    let pages = std.sync.Channel.new<WalletPage>(WALLETS)
+    let replies = pages.sink()
+    for _ in 0..WALLETS { s.readers.wallets.clients.push_linear(WalletClient {}) }
+    let ports = WalletPorts { send: jobs.sink(), pages }
+    close_ports(std.mem.replace(mut s.readers.wallets.ports, .Some(move ports)))
+    (jobs, replies)
+}
+
+pub fn Server.has_ogmios(s: Server) -> bool { s.network.is_some() }
+
+priv fn WalletJob.finish(move item: WalletJob) -> store.Snapshot {
+    let WalletJob { reader, .. } = move item
+    reader.finish()
+}
+
+pub fn abandon_wallets(move jobs: std.sync.Channel<WalletJob>) {
+    jobs.close_drain { move job => let _ = job.finish() }
+}
+
+priv fn WalletPage.finish(move p: WalletPage) -> store.Snapshot {
+    let WalletPage { job, .. } = move p
+    job.finish()
+}
+
+pub fn WalletJob.run(move job: WalletJob, replies: std.sync.Sink<WalletPage>) -> bool needs { store.Native } {
+    let WalletJob { slot, reader, rows, frame } = move job
+    let value = ""
+    let cache = ogutxo.Cache.new()
+    let done = reader.with_pin({ db, pin => try rows.next(db, pin, mut value, mut cache) }) ?? .Err(.NotReady)
+    let result: Result<(str, bool), apitypes.Error> = try { let last = done?; (move value, last) }
+    let page = WalletPage { job: WalletJob { slot, reader, rows, frame }, result }
+    match replies.try_send(move page) {
+        .Ok(_) => true,
+        .Err(.Full { item }) | .Err(.Closed { item }) => { let _ = item.finish(); false },
+    }
+}
+
+fn Wallets.contains(q: Wallets, id: u64) -> bool {
+    if q.running == 0 { return false }
+    for i in 0..WALLETS {
+        if q.clients[i].id == .Some(id) && q.clients[i].lease.is_some() { return true }
+    }
+    false
+}
+
+fn Wallets.disconnect(mut q: Wallets, id: u64, mut views: ogview.Sessions, mut db: store.Store) needs { store.Native } {
+    if q.running == 0 { return }
+    for i in 0..WALLETS {
+        if q.clients[i].id == .Some(id) { q.clients[i].release(mut views, mut db) }
+    }
+}
+
+fn WalletClient.release(mut c: WalletClient, mut views: ogview.Sessions, mut db: store.Store) needs { store.Native } {
+    if move std.mem.replace(mut c.lease, .None) is .Some(lease) { views.done(mut db, move lease) }
+}
+
+fn Wallets.close(move q: Wallets, mut views: ogview.Sessions, mut db: store.Store) needs { store.Native } {
+    let Wallets { clients, ports, .. } = move q
+    close_ports(move ports)
+    Vec.drain_with<WalletClient>(move clients) { move client =>
+        let WalletClient { lease, ready, .. } = move client
+        if move ready is .Some(page) { db.release(page.finish()) }
+        if move lease is .Some(taken) { views.done(mut db, move taken) }
+    }
+}
+
+// The store closes any unclaimed worker views on shutdown.
+priv fn close_ports(move ports: Option<WalletPorts>) {
+    let .Some(queue) = move ports else { return }
+    let WalletPorts { send, pages } = move queue
+    send.release()
+    pages.close_drain { move page => let _ = page.finish() }
+}
+
+priv fn submit(send: std.sync.Sink<WalletJob>, move job: WalletJob, mut db: store.Store) -> bool needs { store.Native } {
+    match send.try_send(move job) {
+        .Ok(_) => true,
+        .Err(.Full { item }) | .Err(.Closed { item }) => { db.release(item.finish()); false },
+    }
+}
+
+fn Wallets.enqueue(mut q: Wallets, id: u64, call: apitypes.Call, move rows: ogutxo.Scan, pin: store.Pin,
+    mut db: store.Store) -> u64 needs { store.Native } fails { apitypes.Error } {
+    let .Some(ports) = q.ports else { fail .NotReady }
+    let slot: u64 = 0
+    while slot < WALLETS && q.clients[slot].id.is_some() { slot += 1 }
+    if slot == WALLETS { fail .NotReady }
+    let reader = db.tip_reader(pin) catch {
+        store.Error.SnapshotLimit | store.Error.SnapshotGone => fail .NotReady,
+        e => fail .Internal { reason: e.describe() },
+    }
+    let frame = Frame.First(apitypes.Call { method: call.method.clone(), id: call.id.clone() })
+    if !submit(ports.send, WalletJob { slot, reader, rows, frame }, mut db) { fail .NotReady }
+    db.keep(pin.snapshot())
+    q.clients[slot].id = .Some(id)
+    q.running += 1
+    slot
+}
+
+// One ready page per turn, in rotation. Backpressure on one connection must
+// not delay the others. Recheck the original lease even on the final page.
+fn Wallets.more(mut q: Wallets, mut views: ogview.Sessions, mut db: store.Store, mut io: apisocket.Server,
+    mut warning: Option<str>) -> bool needs { std.sys.Net, std.sys.Poll, store.Native } {
+    if q.running == 0 { return false }
+    let .Some(ports) = q.ports else { return false }
+    if ports.pages.try_recv() is .Ok(page) {
+        let i = page.job.slot
+        if move std.mem.replace(mut q.clients[i].ready, .Some(page)) is .Some(old) { db.release(old.finish()) }
+    }
+    for _ in 0..WALLETS {
+        let i = q.next
+        q.next = (i + 1) % WALLETS
+        if q.clients[i].ready.is_none() { continue }
+        let .Some(id) = q.clients[i].id else { continue }
+        let connected = q.clients[i].lease.is_some()
+        let valid = q.clients[i].lease is .Some(lease) && lease.pin().active(db)
+        if valid && !io.may_send(id) { continue }
+        let .Some(page) = move std.mem.replace(mut q.clients[i].ready, .None) else { continue }
+        if !connected { db.release(page.finish()) }
+        else if page.send(id, valid, ports.send, mut io, mut db, mut warning) { return true }
+        q.clients[i].release(mut views, mut db)
+        q.clients[i].id = .None
+        q.running -= 1
+        return true
+    }
+    false
+}
+
+priv fn WalletPage.send(move page: WalletPage, id: u64, valid: bool, send: std.sync.Sink<WalletJob>,
+    mut io: apisocket.Server, mut db: store.Store, mut warning: Option<str>) -> bool
+    needs { std.sys.Net, std.sys.Poll, store.Native } {
+    let WalletPage { job, result } = move page
+    let reply: Result<(str, bool), apitypes.Error> = if valid { move result } else { .Err(.NotReady) }
+    let (value, last) = match move reply {
+        .Ok(part) => part,
+        .Err(e) => {
+            if e is .Internal { reason } { warning = .Some("Ogmios address query failed: $reason") }
+            if job.frame is .First(call) { io.respond(id, json(400, ogrpc.refuse(call, e))) }
+            else { io.abort(id) }
+            db.release(job.finish())
+            return false
+        },
+    }
+    if job.frame is .First(call) {
+        if last {
+            io.respond(id, json(200, ogrpc.success(call, value)))
+            db.release(job.finish())
+            return false
+        }
+        let (prefix, suffix) = ogrpc.success_parts(call)
+        prefix.push(value)
+        value = move prefix
+        job.frame = .More { suffix }
+        if !io.start(id, 200, ogrpc.MEDIA_TYPE) { db.release(job.finish()); return false }
+    }
+    if last && job.frame is .More { suffix } { value.push(suffix) }
+    if !value.is_empty() && !io.append(id, move value) {
+        io.abort(id)
+        db.release(job.finish())
+        return false
+    }
+    if last { io.finish(id); db.release(job.finish()); return false }
+    if submit(send, move job, mut db) { return true }
+    io.abort(id)
+    false
+}

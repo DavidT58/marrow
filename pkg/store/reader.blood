@@ -34,8 +34,8 @@ priv fn leave(access: std.sync.Shared<Access>) {
     }
 }
 
-/// A single read-only loan of the tip of a derived index. It can go to another
-/// thread. Only [[Reader.finish]] gives back the token that releases its view.
+/// A read-only loan of a durable set of rows. It can go to another thread.
+/// Only [[Reader.finish]] gives back the token that releases its view.
 pub linear struct Reader {
     priv rows: Store
     priv token: Snapshot
@@ -47,17 +47,45 @@ pub linear struct Reader {
 pub fn Store.reader(mut s: Store) -> Reader needs { Native } fails { Error } {
     if s.unusable { fail .Unusable }
     if !s.derived || !s.settled() { fail .StaleTip }
+    lend(mut s)?
+}
+
+/// Only an exact durable tip needs no overlay, and a commit can already
+/// have changed the database before the owner sees its completion.
+pub fn Store.can_lend(s: Store, pin: Pin) -> bool {
+    !s.derived && !s.commit_runs() && pin.height() == s.height && pin.tip() == s.tip && pin.active(s)
+}
+
+/// Give a worker its own snapshot. The caller may release its pin even
+/// before the worker starts. Never substitute a newer point.
+pub fn Store.tip_reader(mut s: Store, pin: Pin) -> Reader needs { Native } fails { Error } {
+    if s.unusable { fail .Unusable }
+    if !s.can_lend(pin) { fail .SnapshotGone }
+    lend(mut s)?
+}
+
+priv fn lend(mut s: Store) -> Reader needs { Native } fails { Error } {
     let slot = reserve(mut s)?
     let token = register(mut s, slot, [], 0, 0)
-    let .Some(pinned) = s.views[slot].take() else { fail corrupt("lost a new history snapshot") }
+    let .Some(pinned) = s.views[slot].take() else { fail corrupt("lost a new reader snapshot") }
     let read = pinned.read
+    // The pin inside the worker cannot name a view of the writer, even if
+    // its value escapes the callback. Only the owner frees the handles.
+    let instance = if s.derived { s.instance } else { Native.next_instance() }
+    let views: Vec<Option<Pinned>> = []
+    if !s.derived {
+        views.push(.Some(Pinned {
+            generation: pinned.generation, height: s.height, native: pinned.native, read,
+            taken_ns: pinned.taken_ns, written: 0, parts: [], exempt: 0, kept: true, bounded: false,
+        }))
+    }
     s.views[slot] = .Some(Pinned { kept: true, bounded: false, ..pinned })
     // Both point reads and iterators must use the snapshot. The handles of the
     // opening stay private: the only access to this store is a read borrow.
     let rows = Store {
-        db: s.db, read, states: read, write: s.write, identity: s.identity.clone(), derived: true,
+        db: s.db, read, states: read, write: s.write, identity: s.identity.clone(), derived: s.derived,
         window: s.window, height: s.height, immutable: s.immutable, tip: s.tip, unusable: false,
-        instance: s.instance, limits: s.limits, views: [], taken: 0, writer: 0, clean: s.clean,
+        instance, limits: s.limits, views, taken: 0, writer: 0, clean: s.clean,
         marked: s.marked, dir: s.dir, segments: s.segments, blocks_tail: s.blocks_tail, undo_tail: s.undo_tail,
         undo_first: s.undo_first, worker: .None, flight: .None, flying: [], queued: [], writing_thread: .None,
         staging: s.staging, scan: .None, waits: false, held: false, waiting: 0, index: PinIndex.new(),
@@ -77,6 +105,17 @@ pub fn Reader.with_rows<T>(r: Reader, read: |Store| -> T from { read }) -> Optio
     defer leave(r.rows.access)
     if !allowed { return .None }
     .Some(read(r.rows))
+}
+
+/// A ledger reader has one private pin for state reads, never an overlay.
+@inline
+pub fn Reader.with_pin<T>(r: Reader, read: |Store, Pin| -> T from { read }) -> Option<T> {
+    let allowed = enter(r.rows.access)
+    defer leave(r.rows.access)
+    if !allowed || r.rows.derived { return .None }
+    let at = Snapshot { instance: r.rows.instance, slot: 0, ..r.token }
+    let pin = Pin { view: at, tip: at.tip, height: at.height }
+    .Some(read(r.rows, pin))
 }
 
 /// Give this token to [[Store.release]]. The owner, not a reader, closes

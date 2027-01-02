@@ -42,13 +42,15 @@ pub fn writes(s: ledger.State, change: ledger.Change, mut out: Vec<store.Write>)
 }
 
 /// [[writes]] in parts, so that a loop can do other work between the parts of a boundary, which
-/// encodes the changed proposals of the snapshot. The ledger must not change until [[Writer.step]]
-/// ends.
+/// encodes the changed proposals of the snapshot and deletes the records of those that left. The
+/// ledger must not change until [[Writer.step]] ends.
 pub struct Writer {
     // The RatifyState under way, then the boundary records with the proposal pages among them.
     priv ratify: RatifyWriter = RatifyWriter {}
     priv records: Option<Vec<(Vec<u8>, Vec<u8>)>> = .None
     priv pages: SnapshotPages = SnapshotPages {}
+    // Then the actions of the block, while their records take more than one part.
+    priv actions: Option<BlockActions> = .None
 }
 
 pub fn Writer.new() -> Writer { Writer {} }
@@ -58,61 +60,100 @@ pub fn Writer.step(mut w: Writer, s: ledger.State, change: ledger.Change, mut ou
     fails { Error }
 {
     if !conway(s) { return true }
-    let first = s.height == 1
-    if first || change.epoch_changed() {
-        let records = if w.records.take() is .Some(held) { move held } else {
-            let .Some(ratify) = w.ratify.step(s, VOTES_PER_STEP)? else { return false }
-            boundary_records(s, .Some(ratify))?
-        }
-        let (old, same) = change.replaced_proposals(s)
-        if !w.pages.step(s.gov.frozen().view_of(), mut records, old.view_of(), same.view_of())? {
-            w.records = .Some(move records)
-            return false
-        }
-        records.push(([LIVE], order_record(s.gov.proposals())))
-        delete_tail(old.view_of(), w.pages.page, mut out)
-        for record in move records {
-            let (key, value) = move record
-            out.push(.Put { key, value })
-        }
-    } else if change.parameters_changed() {
-        // The future parameters become definite at the point of no return of the epoch.
-        out.push(.Put { key: [FUTURE], value: future_record(s)? })
-    }
-    if first {
-        let records: Vec<(Vec<u8>, Vec<u8>)> = []
-        for p in s.gov.proposals() { proposal_records(p, mut records)? }
-        for record in move records {
-            let (key, value) = move record
-            out.push(.Put { key, value })
-        }
-        return true
-    }
-    let proposed = change.proposed_actions()
-    let votes = change.governance_votes()
-    for id in change.governance_actions() {
-        if s.gov.proposal(id) is .Some(p) {
-            if proposed.contains(id) { out.push(.Put { key: live_key(id), value: proposal_record(p)? }) }
-            write_pages(p, votes.view_of(), mut out)
-        } else {
-            // It left at the boundary, before the ballots of this block.
-            let .Some(p) = change.removed_action(s, id) else {
-                fail .Ledger { reason: "a proposal left without its record" }
+    let actions = if w.actions.take() is .Some(held) { move held } else {
+        let first = s.height == 1
+        if first || change.epoch_changed() {
+            let records = if w.records.take() is .Some(held) { move held } else {
+                let .Some(ratify) = w.ratify.step(s, VOTES_PER_STEP)? else { return false }
+                boundary_records(s, .Some(ratify))?
             }
-            delete_records(p, mut out)
+            let (old, same) = change.replaced_proposals(s)
+            if !w.pages.step(s.gov.frozen().view_of(), mut records, old.view_of(), same.view_of())? {
+                w.records = .Some(move records)
+                return false
+            }
+            records.push(([LIVE], order_record(s.gov.proposals())))
+            delete_tail(old.view_of(), w.pages.page, mut out)
+            for record in move records {
+                let (key, value) = move record
+                out.push(.Put { key, value })
+            }
+        } else if change.parameters_changed() {
+            // The future parameters become definite at the point of no return of the epoch.
+            out.push(.Put { key: [FUTURE], value: future_record(s)? })
         }
+        if first {
+            let records: Vec<(Vec<u8>, Vec<u8>)> = []
+            for p in s.gov.proposals() { proposal_records(p, mut records)? }
+            for record in move records {
+                let (key, value) = move record
+                out.push(.Put { key, value })
+            }
+            return true
+        }
+        BlockActions {
+            ids: change.governance_actions(), proposed: change.proposed_actions(), votes: change.governance_votes(),
+        }
+    }
+    if !actions.step(s, change, mut out)? {
+        w.actions = .Some(move actions)
+        return false
     }
     // The order changes with new proposals only; at a boundary, the boundary records hold it.
-    if !proposed.is_empty() && !change.epoch_changed() {
+    if !actions.proposed.is_empty() && !change.epoch_changed() {
         out.push(.Put { key: [LIVE], value: order_record(s.gov.proposals()) })
     }
     true
 }
 
-// Every record of the proposal `p`, which left the live set.
-priv fn delete_records(p: govstate.Pending, mut out: Vec<store.Write>) {
-    out.push(.Delete { key: live_key(p.id) })
-    for at in pages(p) { out.push(.Delete { key: page_key(p.id, at) }) }
+// The actions of a block, those from ids[at] on without their records. A proposal that left has a
+// delete for each page of its votes, too many for one part: `walk` is how far those of ids[at] are,
+// .None before the delete of its record.
+priv struct BlockActions {
+    ids: Vec<governance.ActionId>
+    proposed: Vec<governance.ActionId>
+    // The ballot keys of the block.
+    votes: Vec<(governance.ActionId, governance.Voter)>
+    at: u64 = 0
+    walk: Option<PageWalk> = .None
+}
+
+// Appends the records of the next actions. True once all are in.
+priv fn BlockActions.step(mut a: BlockActions, s: ledger.State, change: ledger.Change, mut out: Vec<store.Write>)
+    -> bool fails { Error }
+{
+    let left = VOTES_PER_STEP
+    while a.at < a.ids.len() {
+        let id = a.ids[a.at]
+        if s.gov.proposal(id) is .Some(p) {
+            if a.proposed.contains(id) { out.push(.Put { key: live_key(id), value: proposal_record(p)? }) }
+            write_pages(p, a.votes.view_of(), mut out)
+        } else {
+            // It left at the boundary, before the ballots of this block.
+            let .Some(p) = change.removed_action(s, id) else {
+                fail .Ledger { reason: "a proposal left without its record" }
+            }
+            if !delete_records(p, mut a.walk, mut left, mut out) { return false }
+        }
+        a.at += 1
+    }
+    true
+}
+
+// Deletes the records of the proposal `p`, which left the live set: its record, then the pages of its
+// votes, through at most `votes` more of them. True once all are; else `walk` is where the next part
+// goes on, with the same `p`.
+priv fn delete_records(p: govstate.Pending, mut walk: Option<PageWalk>, mut votes: u64, mut out: Vec<store.Write>)
+    -> bool
+{
+    let at = if walk.take() is .Some(held) { held } else {
+        out.push(.Delete { key: live_key(p.id) })
+        votes = votes.saturating_sub(1)
+        PageWalk {}
+    }
+    let whole = at.visit(p, mut votes) { page => out.push(.Delete { key: page_key(p.id, page) }) }
+    if !whole { walk = .Some(at) }
+    whole
 }
 
 // The pages of `p` that the ballots `votes`, in action and voter order, changed.

@@ -16,9 +16,6 @@ priv const SLICED_ROWS: u64 = 4096
 // for a block below the tip of the ledger, it takes the blocks above back, and applies them again
 // after it built its rows. Further behind, it replays on a ledger of its own.
 priv const REWIND_BLOCKS: u64 = 16
-// The first block of an epoch holds the next one while the index reads the ledger after it, and so do
-// the blocks this many slots before it: the index then takes no block back across the boundary.
-priv const EPOCH_END_SLOTS: u64 = 200
 // The time in a turn to free a private ledger that the index does not need anymore.
 priv const FREE_NS: u64 = 5_000_000
 // While it replays on its own ledger, the index saves that ledger, from which it goes on after a
@@ -33,7 +30,7 @@ priv const SAVE_BACKLOG: u64 = 16 * 1024 * 1024
 pub linear struct Service {
     priv index: Option<bfhistory.Index>
     priv data: Context
-    priv disposal: Option<std.sync.Sink<Retired>> = .None
+    priv replay: Option<Replay> = .None
     priv queue: Option<Queue> = .None
     priv clients: [ReadSlot; 16] = [ReadSlot {}; 16]
     priv running: u64 = 0
@@ -57,6 +54,8 @@ priv struct Context {
     mempool: apipool.Addresses = apipool.Addresses.new()
     // The private ledger, only while the index replays blocks that the live one cannot give.
     source: Option<bfreplay.Source> = .None
+    // The worker owns the source until the next checkpoint part returns.
+    decoding: bool = false
     // Private ledgers that are not needed anymore, freed in parts.
     retired: Vec<bfreplay.Source> = []
     // The checkpoint of the private ledger that is written, and the last one.
@@ -250,22 +249,53 @@ priv fn close_index(move index: Option<bfhistory.Index>) needs { store.Native } 
 }
 
 pub fn Service.close(move s: Service) needs { store.Native } {
-    let Service { index, disposal, queue, .. } = move s
+    let Service { index, replay, queue, .. } = move s
     close_queue(move queue)
-    if move disposal is .Some(sender) { sender.release() }
+    close_replay(move replay)
     close_index(move index)
 }
 
-/// Private state that no reader can reach. The receiver only drops it.
-pub struct Retired { priv source: bfreplay.Source }
+priv fn close_replay(move replay: Option<Replay>) {
+    if move replay is .Some(worker) {
+        let Replay { send, results } = move worker
+        send.release()
+        results.release()
+    }
+}
 
-/// Give retired ledgers to the caller to drop outside the relay loop. A tree can retain
-/// its node buffers even after the last entry is removed.
-pub fn Service.retirements(mut s: Service) -> std.sync.Channel<Retired> {
-    let queue = std.sync.Channel.new<Retired>(1)
-    let prior = std.mem.replace(mut s.disposal, .Some(queue.sink()))
-    if move prior is .Some(old) { old.release() }
-    queue
+// A worker frees old ledgers and restores checkpoints. At most one decode
+// can be outstanding. Only that job sends a result.
+priv linear struct Replay {
+    send: std.sync.Sink<LedgerJob>
+    results: std.sync.Channel<Decoded>
+}
+
+pub struct LedgerJob { priv source: bfreplay.Source, priv decode: bool }
+pub struct Decoded { priv result: Result<bfreplay.Source, apitypes.Error> }
+
+/// Drop a retired ledger or check and load part of a buffered checkpoint.
+/// Large vote sets are decoded here. Return between pages for shutdown.
+pub fn LedgerJob.run(move job: LedgerJob, results: std.sync.Sink<Decoded>) needs { headers.Native } {
+    let LedgerJob { source, decode } = move job
+    if !decode { return }
+    let result: Result<bfreplay.Source, apitypes.Error> = try {
+        let end = std.perf.now_ns() + SLICE_NS
+        loop {
+            source.decode()?
+            if !source.buffered() || std.perf.now_ns() >= end { break }
+        }
+        move source
+    }
+    let _ = results.try_send(Decoded { result })
+}
+
+pub fn Service.replay_worker(mut s: Service) -> (std.sync.Channel<LedgerJob>, std.sync.Sink<Decoded>)
+    requires s.replay.is_none() {
+    let jobs = std.sync.Channel.new<LedgerJob>(1)
+    let results = std.sync.Channel.new<Decoded>(1)
+    let sender = results.sink()
+    close_replay(std.mem.replace(mut s.replay, .Some(Replay { send: jobs.sink(), results })))
+    (jobs, sender)
 }
 
 pub fn Service.indexed(s: Service) -> Option<wire.Tip> {
@@ -286,7 +316,7 @@ pub fn Service.read_through(s: Service, db: store.Store) -> u64 {
 
 /// Whether the index waits for its worker or for the checkpoint file.
 pub fn Service.committing(s: Service) -> bool {
-    if s.data.save_blocked() { return true }
+    if s.data.decoding || s.data.save_blocked() { return true }
     if s.index is .Some(index) { !index.settled() } else { false }
 }
 
@@ -307,21 +337,21 @@ pub fn Service.awaits_ledger(s: Service, db: store.Store) -> bool {
     index.handed() != tip
 }
 
-/// Whether the node must take no block now: the index reads the live ledger, or it has yet to take
-/// the newest block while blocks follow each other quickly, as in bulk sync, or at an epoch boundary.
-pub fn Service.holds_blocks(s: Service, db: store.Store, history: chainstore.History, time: eras.Timeline, bulk: bool)
-    -> bool {
-    if s.data.staged is .Some(staged) && staged.reads_live() && s.follows_live() { return true }
-    s.awaits_ledger(db) && (bulk || history.change(db.height()) is .Some(change) && change.epoch_changed()
-        || ends_epoch(time, db.tip()))
-}
+/// The changes the live index cannot yet follow. Within an epoch the
+/// index can revisit a few recent blocks without a second ledger.
+pub enum BlockHold { None, Epoch, All }
 
-// Whether the epoch of the block at `tip` ends soon.
-priv fn ends_epoch(time: eras.Timeline, tip: wire.Tip) -> bool {
-    let .At { slot, .. } = tip.point else { return false }
-    let .Ok(now) = try time.epoch_of(slot) else { return false }
-    let .Ok(soon) = try time.epoch_of(slot.saturating_add(EPOCH_END_SLOTS)) else { return false }
-    now.epoch != soon.epoch
+pub fn Service.block_hold(s: Service, db: store.Store, history: chainstore.History) -> BlockHold {
+    if !s.follows_live() { return .None }
+    if s.data.staged is .Some(staged) && staged.reads_live() { return .All }
+    if !s.awaits_ledger(db) { return .None }
+    // Read the boundary itself in place. Stop before the next extension
+    // could force a live index into a replay from an older checkpoint.
+    if history.change(db.height()) is .Some(change) && change.epoch_changed() { return .All }
+    if s.index is .Some(index) && db.height().saturating_sub(index.store().height()) >= s.data.rewind {
+        return .All
+    }
+    .Epoch
 }
 
 priv fn Staged.reads_live(s: Staged) -> bool {
@@ -347,14 +377,20 @@ pub fn Service.take_warning(mut s: Service) -> Option<str> { s.data.warning.take
 /// The index builds the rows of a block from the live ledger right after it, before pending
 /// transactions move that ledger. A few blocks below the tip, it takes the ledger back for the turn
 /// and applies the blocks again. The rows of a large block take several turns, during which
-/// [[Service.waits]] holds the reads and [[Service.holds_blocks]] the next block.
+/// [[Service.waits]] holds the reads and [[Service.block_hold]] protects the ledger.
 pub fn Service.advance(mut s: Service, db: store.Store, mut history: chainstore.History, mut live: ledger.State,
     mut pool: mempool.Pool, launch: genesis.Launch, profile: profiles.Profile, seed: [u8; 16]) -> bool
     needs { store.Native, std.sys.Fs, headers.Native, plutus.Native } fails { apitypes.Error } {
     if s.unopened.take() is .Some(e) { fail e }
-    if s.disposal is .Some(sender) { s.data.handoff(sender) } else { s.data.free() }
+    if s.replay is .Some(worker) { s.data.handoff(worker.send) } else { s.data.free() }
     let .Some(index) = s.index.take() else { return false }
-    let result = step(mut index, mut s.data, db, mut history, mut live, mut pool, launch, profile, seed) catch {
+    let result = try {
+        if s.replay is .Some(worker) && s.data.checkpoint_step(worker)? {
+            Progress.Continue { busy: false }
+        } else {
+            step(mut index, mut s.data, db, mut history, mut live, mut pool, launch, profile, seed)?
+        }
+    } catch {
         e => {
             retire(mut s.data, index)
             index.close()
@@ -637,15 +673,37 @@ priv fn retire(mut data: Context, index: bfhistory.Index) needs { store.Native }
 }
 
 // Never wait for a worker or drop a large map here if the queue is full.
-priv fn Context.handoff(mut data: Context, sender: std.sync.Sink<Retired>) {
+priv fn Context.handoff(mut data: Context, sender: std.sync.Sink<LedgerJob>) {
     let .Some(source) = data.retired.try_pop() else { return }
-    match sender.try_send(Retired { source }) {
+    match sender.try_send(LedgerJob { source, decode: false }) {
         .Ok(_) => {},
         .Err(.Full { item }) | .Err(.Closed { item }) => {
-            let Retired { source: held } = move item
+            let LedgerJob { source: held, .. } = move item
             data.retired.push(move held)
         },
     }
+}
+
+// True while waiting for a private restore. Only the owner chooses the
+// checkpoint file and later decides which block to project from this state.
+priv fn Context.checkpoint_step(mut data: Context, worker: Replay) -> bool fails { apitypes.Error } {
+    if data.decoding {
+        let .Ok(reply) = worker.results.try_recv() else { return true }
+        data.decoding = false
+        let Decoded { result } = move reply
+        data.source = .Some(result?)
+    }
+    if !(data.source is .Some(source) && source.buffered()) { return false }
+    let .Some(source) = data.source.take() else { return false }
+    match worker.send.try_send(LedgerJob { source, decode: true }) {
+        .Ok(_) => data.decoding = true,
+        .Err(.Full { item }) => {
+            let LedgerJob { source: held, .. } = move item
+            data.source = .Some(move held)
+        },
+        .Err(.Closed { .. }) => fail .Internal { reason: "history worker closed" },
+    }
+    true
 }
 
 // Frees a part of the private ledgers that are not needed anymore.

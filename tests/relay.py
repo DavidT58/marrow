@@ -307,6 +307,18 @@ def exercise(args, work):
             assert sync['connections_total'] >= 3 and min(sync['received_bytes_total'], sync['sent_bytes_total']) > 0, sync
             assert sync['state_queries_total'] > 0 and sync['state_query_seconds_total'] > 0, sync
             assert sync['mempool_capacity_bytes'] == 1_048_576 and sync['mempool_revalidation_queue'] == 0, sync
+            # The SIGHUP that added the upstream peer is one reload. A reload that fails counts only
+            # as a failure. This clock is right, so no header is ahead of it.
+            assert sync['topology_reloads_total'] == 1 and sync['topology_reload_failures_total'] == 0, sync
+            assert sync['future_headers_total'] == 0, sync
+            upstream.write_text('{')
+            relay.send_signal(signal.SIGHUP)
+            until = time.monotonic() + 10
+            while not (counted := sync_metrics()).get('topology_reload_failures_total'):
+                check_running(relay)
+                assert time.monotonic() < until, ('the failed reload was not counted', counted)
+                time.sleep(0.05)
+            assert counted['topology_reloads_total'] == 1 and counted['topology_reload_failures_total'] == 1, counted
             with n2c.Client(sock, magic, version=version) as held:
                 assert point(held) == wanted
                 during = sync_metrics()

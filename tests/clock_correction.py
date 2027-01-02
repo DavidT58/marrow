@@ -11,7 +11,8 @@ Both launch modes:
 - catching up with the wall clock in a pause of the chain, the relay adopts blocks up to its
   clock and none whose slot has not started, and it reaches the recorded tip after the
   correction (Ouroboros Consensus InFutureCheck: ChainSync holds a near-future header until
-  its slot and disconnects for one more than 2 s ahead);
+  its slot and disconnects for one more than 2 s ahead); serve mode counts that disconnection
+  and warns, while its tip never leads its clock;
 - a step in either direction, while it follows its upstream or across a restart, keeps the
   recorded tip and serves its stock blocks (the ChainDB does not judge stored block times).
 Only serve mode has readiness (cardano-node has none). It follows Dingo 0.103.3
@@ -176,6 +177,16 @@ def exercise(binary, mode, info, work):
                 adopted = point
             time.sleep(0.1)
         assert adopted, 'no block up to the wall clock was adopted'
+        # The tip does not lead this clock: only the counter and the warning show the clock error.
+        if mode == 'serve':
+            until = time.monotonic() + 30
+            while not (counted := relay.sync_metrics()).get('future_headers_total'):
+                relay.check_running(process)
+                assert time.monotonic() < until, ('no peer left for a header ahead of the clock', counted)
+                time.sleep(0.1)
+            assert counted['tip_ahead_slots'] == 0, counted
+            log = (work / f'{mode}-follow.log').read_text(errors='replace')
+            assert any('warn' in line and 'Reason.FarFutureHeader' in line for line in log.splitlines()), log[-2000:]
         assert clock.now() < when(future[0]) - SKEW, 'the observation outlived the pause'
         not_served(magic, future)
         print(f'{name} {mode}: clock after slot {due[0]}, adopted to slot {adopted[0]}, '

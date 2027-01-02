@@ -67,6 +67,13 @@ def namespaced(argv, version):
         os.rmdir(mount)
 
 
+def serve_argv(binary, config, topology, db, socket, port, links):
+    # All independent lab paths share the loopback address.
+    return [binary, "serve", "--cardano-config", config, "--topology", topology,
+            "--data-dir", db, "--socket-path", socket, "--bind-addr", "127.0.0.1", "--port", str(port),
+            "--storage-mode", "core", "--peer-sharing=false", "--max-connections-per-ip", str(links + 1)]
+
+
 class Network(cluster.Cluster):
     """A stock producer with all the stake, and the system under test as `relay` behind links."""
 
@@ -89,7 +96,7 @@ class Network(cluster.Cluster):
             document["releases"].append(self.system_release)
         return document
 
-    def nodes_behind(self, ports):
+    def nodes_behind(self, ports, mode):
         keys = self.run / "testnet/pools-keys/pool1"
         self.stock_node("producer1", PRODUCER_PORT, [],
                         ["--shelley-kes-key", keys / "kes.skey",
@@ -97,7 +104,11 @@ class Network(cluster.Cluster):
                          "--shelley-operational-certificate", keys / "opcert.cert"])
         if self.args.marrow:
             config, topology = self.write_node("relay", ports)
-            argv = self.run_argv(self.marrow_bin, "relay", cluster.RELAY_PORT, config, topology)
+            if mode == "serve":
+                argv = serve_argv(self.marrow_bin, config, topology, self.run / "relay/db",
+                                  self.socket("relay"), cluster.RELAY_PORT, len(ports))
+            else:
+                argv = self.run_argv(self.marrow_bin, "relay", cluster.RELAY_PORT, config, topology)
             self.nodes["relay"] = cluster.Node("relay", self.run / "relay", argv, self.marrow_env)
             self.write_manifest()
         else:
@@ -116,6 +127,7 @@ class Record:
         self.sent = Counter()  # hash: bodies sent on in full
         self.bytes = Counter()  # hash: bytes of those bodies
         self.stopped = {}  # hash: the link that stops in the middle of it
+        self.held = set()  # blocks whose second half actually entered the delay
 
     def header(self, info, at):
         with self.lock:
@@ -202,6 +214,8 @@ class TipLink(links.Closing, peers.Link):
             return super().verdict(stream, unit, from_target)
         if unit.seconds and unit.until is None:
             unit.until = time.monotonic() + unit.seconds
+            with self.record.lock:
+                self.record.held.add(unit.block)
             threading.Timer(unit.seconds + 0.01, self.release).start()
         if unit.until and time.monotonic() < unit.until:
             return peers.HOLD
@@ -231,8 +245,8 @@ def facts_of(args, record, observer):
             missing += 1
             continue
         sample = 1000 * (adopted[0] - sent), slot
-        (stalled if block in record.stopped else clean).append(sample)
-    plain = [block for block in measured if block not in record.stopped]
+        (stalled if block in record.held else clean).append(sample)
+    plain = [block for block in measured if block not in record.held]
     return {
         "blocks": len(measured), "missing": missing,
         "asked_per_block": round(sum(record.asked[b] for b in plain) / max(1, len(plain)), 3),
@@ -251,14 +265,14 @@ def run(args, scenario, stall, system, work):
                       args.stock_release)
     record = Record(args.stall_every if stall else 0, args.stall_seconds)
     paths = [TipLink(args.delay * (1 + i / 5), record) for i in range(args.peers)]
-    facts = {"scenario": scenario, "system": system.name}
+    facts = {"scenario": scenario, "system": system.name, "mode": system.mode}
     observer = None
     problems = []
     try:
         network.make_genesis()
         if network.args.marrow:
             network.prepare_marrow()
-        network.nodes_behind([link.port for link in paths])
+        network.nodes_behind([link.port for link in paths], system.mode)
         network.nodes["producer1"].start()
         network.listening("producer1", PRODUCER_PORT)
         network.nodes["relay"].start()
@@ -276,6 +290,12 @@ def run(args, scenario, stall, system, work):
             link.close()
     if observer:
         facts.update(facts_of(args, record, observer))
+        if facts["blocks"] != args.blocks:
+            problems.append(f"measured {facts['blocks']} blocks, expected {args.blocks}")
+        if stall:
+            expected = (WARMUP + args.blocks) // record.every - WARMUP // record.every
+            if facts["stalled"] != expected:
+                problems.append(f"observed {facts['stalled']} stalled blocks, expected {expected}")
         if facts["missing"]:
             problems.append(f"{facts['missing']} blocks that the system never announced")
     log = folder / "relay/node.log"

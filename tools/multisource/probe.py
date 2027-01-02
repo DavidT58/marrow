@@ -7,7 +7,8 @@ the first peer asked fails.
         --profile-release -- python3 tools/multisource/probe.py [NAME=]BINARY... [stock]
 
 BINARY is a `marrow` release (`bin/marrow`; a sibling `lib/` goes first in its library path);
-`stock` is the pinned cardano-node. For each scenario the systems run one after another against
+`stock` is the pinned cardano-node. Use --mode serve to test Marrow's other launch mode.
+For each scenario the systems run one after another against
 the same stock peer, each with --peers links of its own as its topology. A link sends on only
 what the stock peer sent: it delays each segment by --delay-ms, paces, holds or closes.
 
@@ -101,11 +102,12 @@ class Stalled(Exception):
 
 
 class System:
-    def __init__(self, spec):
+    def __init__(self, spec, mode):
         name, equals, path = spec.partition("=")
         if not equals:
             name, path = "stock" if spec == "stock" else "marrow", spec
         self.name, self.stock = name, path == "stock"
+        self.mode = "run" if self.stock else mode
         self.env = dict(os.environ)
         if self.stock:
             cli = os.environ.get("REFERENCE_CLI")  # near the tip, tip.py picks the release
@@ -131,10 +133,14 @@ def topology(ports):
 def node(system, folder, ports, env):
     """The system under test with peers at `ports`. Its log goes to folder/node.log."""
     (folder / "topology.json").write_text(json.dumps(topology(ports)))
-    command = [system.binary, "run", "--config", os.environ["REFERENCE_CONFIG"],
-               "--topology", folder / "topology.json", "--database-path", folder / "db",
-               "--socket-path", folder / "node.socket", "--host-addr", "127.0.0.1",
-               "--port", str(relay.RELAY_PORT)]
+    if system.mode == "serve":
+        command = neartip.serve_argv(system.binary, os.environ["REFERENCE_CONFIG"], folder / "topology.json",
+                                     folder / "db", folder / "node.socket", relay.RELAY_PORT, len(ports))
+    else:
+        command = [system.binary, "run", "--config", os.environ["REFERENCE_CONFIG"],
+                   "--topology", folder / "topology.json", "--database-path", folder / "db",
+                   "--socket-path", folder / "node.socket", "--host-addr", "127.0.0.1",
+                   "--port", str(relay.RELAY_PORT)]
     if not system.stock:
         with relay.running(command, folder, "node", signal.SIGTERM, env=env) as process:
             yield process
@@ -321,6 +327,7 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("systems", nargs="+", metavar="[NAME=]BINARY|stock")
+    parser.add_argument("--mode", choices=("run", "serve"), default="run", help="Marrow launch mode")
     parser.add_argument("--scenarios", default=",".join(n for n, s in SCENARIOS.items()
                                                         if n != "control" and not s.live))
     parser.add_argument("--peers", type=int, help="links (default 3, near the tip 12)")
@@ -353,13 +360,21 @@ def parse_args(argv):
     live = {SCENARIOS[name].live for name in args.scenarios}
     if len(live) > 1:
         parser.error("the near-tip scenarios run alone: they need no tools/reference")
-    args.peers = args.peers or (12 if True in live else 3)
+    if True in live and args.blocks < 1:
+        parser.error("--blocks must be positive")
+    if "near-tip-stall" in args.scenarios:
+        if args.stall_every < 1 or not 0 < args.stall_seconds < float("inf"):
+            parser.error("--stall-every and --stall-seconds must be positive and finite")
+        if neartip.WARMUP % args.stall_every + args.blocks < args.stall_every:
+            parser.error("no measured block would stall; increase --blocks or reduce --stall-every")
+    if args.peers is None:
+        args.peers = 12 if True in live else 3
     if args.peers < 2 or args.tail < 1:
         parser.error("--peers must be at least 2 and --tail at least 1")
     if args.require_max_slowdown is not None and "clean" not in args.scenarios:
         parser.error("--require-max-slowdown needs the clean scenario")
     args.delay = args.delay_ms / 1000
-    args.systems = [System(spec) for spec in args.systems]
+    args.systems = [System(spec, args.mode) for spec in args.systems]
     if len({system.name for system in args.systems}) != len(args.systems):
         parser.error("each system needs its own name: NAME=BINARY")
     return args

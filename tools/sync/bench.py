@@ -2,7 +2,7 @@
 """Time a sync from origin to a fixed block against a frozen, private reference peer, for
 Marrow, cardano-node and Dingo v0.103.3 (ROADMAP M6, "Genesis sync").
 
-    bench.py --network NAME [--source DIR] [--chunks N] [--node NODE]...
+    bench.py --network NAME [--source DIR] [--source-overlay] [--chunks N] [--node NODE]...
              [--runs R] [--tracing quiet|pinned] [--state full|light] [--cores N]
              [--memory GIB] [--timeout S] [--stall S] [--source-timeout S] [--retries N] [--work DIR]
              [--report FILE] [--env NODE:NAME=VALUE]... [--keep] [--stop-slower]
@@ -145,6 +145,8 @@ def parse_args(argv):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--network", required=True, choices=sorted(reference.NODE_RELEASES))
     parser.add_argument("--source", type=Path, help="closed ImmutableDB (see reference.py)")
+    parser.add_argument("--source-overlay", action="store_true",
+                        help="use a private copy-on-write view of the closed source (see reference.py)")
     parser.add_argument("--chunks", type=int, help="chunks of the prefix")
     parser.add_argument("--node", type=node_spec, action="append", default=[])
     role = parser.add_mutually_exclusive_group()
@@ -176,7 +178,7 @@ def parse_args(argv):
     kinds = [kind for kind, _ in args.node]
     if bool(args.token_file) != bool(args.publish or args.connect):
         parser.error("--token-file is required only with --connect or --publish")
-    if args.connect and args.source:
+    if args.connect and (args.source or args.source_overlay):
         parser.error("the chain directory belongs on the publisher, not on the candidate")
     if bool(args.publish) == bool(kinds):
         parser.error("--publish runs no candidate; all other runs need at least one --node")
@@ -316,6 +318,8 @@ def prepare(args):
                    "--timeout", str(args.source_timeout)]
         if args.source:
             command += ["--source", str(args.source)]
+        if args.source_overlay:
+            command.append("--source-overlay")
         return [*command, "--", sys.executable, str(Path(__file__).resolve()), mode,
                 str(plan_file)]
 
@@ -428,7 +432,7 @@ class Lab:
         if source is None:
             self.info, target, self.source_pid = local_source(plan)
             self.source_cpus, self.source_host = plan["source_cpus"], plan["host"]
-            self.source_disk = nodes.disk_of(os.environ["REFERENCE_IMMUTABLE"])
+            self.source_disk = nodes.source_disk()
         else:
             self.info, target = source.record["info"], source.record["target"]
             self.info["port"] = SOURCE_PORT

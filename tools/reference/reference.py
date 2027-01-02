@@ -4,7 +4,7 @@ of the network (10.5.3 for Vector, 10.1.4 for Prime, 11.2.4 for Cardano), or Din
 0.103.3 with --node dingo (Vector only).
 
     reference.py --network NAME [--source DIR] [--node NODE] [--chunks N] [--port P]
-                 [--profile-release] [--keep] -- COMMAND [ARG]...
+                 [--profile-release] [--keep | --source-overlay] -- COMMAND [ARG]...
     reference.py --fetch
 
 With --profile-release use the exact release in the network's launch files.
@@ -17,7 +17,13 @@ network uses its pinned public prefix (prefixes.json). cardano-node opens a copy
 chunks; Dingo imports the copy with `dingo load`. For Cardano, the stock db-analyser first
 validates every block of the copy from genesis. COMMAND runs in the private network
 namespace of the peer: loopback only, no route to another host. It starts after the peer
-serves the last block of the prefix over node-to-client and node-to-node, with:
+serves the last block of the prefix over node-to-client and node-to-node.
+
+With --source-overlay, cardano-node uses a private Linux OverlayFS copy on the same
+volume instead of copying all the bytes. Keep the source closed and unchanged for the
+whole run. Only regular files are allowed in the source ImmutableDB.
+
+The command receives these variables:
 
     REFERENCE_HOST REFERENCE_PORT      node-to-node listener (TCP on 127.0.0.1)
     REFERENCE_SOCKET REFERENCE_CLI     node-to-client socket and a cardano-cli for it
@@ -420,6 +426,38 @@ def copy_chunks(immutable, target, chunks):
             shutil.copyfile(immutable / name, target / name)
 
 
+def _overlay_chunks(immutable, target, chunks):
+    """Present just this prefix. Writes and the names we hide go to the private upper layer."""
+    if immutable.stat().st_dev != target.parent.parent.stat().st_dev:
+        raise Failure("the source and the reference lab must share one file system for --source-overlay")
+    if any(c in str(path) for path in (immutable, target) for c in ":,\\"):
+        raise Failure("an overlay path cannot contain a colon, comma or backslash")
+    upper, work = target.parent / "upper", target.parent / "work"
+    target.mkdir(parents=True)
+    upper.mkdir()
+    work.mkdir()
+    # Make the mount private even if the caller already entered a network namespace.
+    os.unshare(os.CLONE_NEWNS)
+    libc = ctypes.CDLL(None, use_errno=True)
+    private = 1 << 18 | 1 << 14  # MS_PRIVATE | MS_REC
+    if libc.mount(None, b"/", None, ctypes.c_ulong(private), None):
+        raise Failure(f"private mounts: {os.strerror(ctypes.get_errno())}")
+    options = f"userxattr,lowerdir={immutable},upperdir={upper},workdir={work}"
+    if libc.mount(b"overlay", os.fsencode(target), b"overlay", ctypes.c_ulong(0), os.fsencode(options)):
+        raise Failure(f"mount source overlay: {os.strerror(ctypes.get_errno())}")
+    # A symlink could redirect a write outside the disposable layer.
+    with os.scandir(target) as entries:
+        hidden = []
+        for entry in entries:
+            if not entry.is_file(follow_symlinks=False):
+                raise Failure(f"not a regular immutable file: {entry.name}")
+            match = re.fullmatch(r"([0-9]{5})\.(chunk|primary|secondary)", entry.name)
+            if not match or int(match[1]) >= chunks:
+                hidden.append(entry.path)
+    for path in hidden:
+        os.unlink(path)
+
+
 def without_keys(text, replaced):
     """The flat YAML `text` without the top-level keys of `replaced` and their values."""
     out, skip = [], False
@@ -748,6 +786,7 @@ class CardanoNode(Peer):
     logs = ("validate.log", "node.log")
     ipc = None
     ready = False
+    source_overlay = False
 
     def __init__(self, root, *args):
         super().__init__(*args)
@@ -762,7 +801,10 @@ class CardanoNode(Peer):
     def prepare(self, immutable):
         """The database of the run, a copy of the chunks, and its configuration."""
         database = self.run / "db"
-        copy_chunks(immutable, self.immutable, self.chunks)
+        if self.source_overlay:
+            _overlay_chunks(immutable, self.immutable, self.chunks)
+        else:
+            copy_chunks(immutable, self.immutable, self.chunks)
         (database / "protocolMagicId").write_text(str(self.magic))
         self.copy_config()
         self.config.write_text(lab_config(self.config.read_text()))
@@ -1002,11 +1044,14 @@ def serve(args, root, profile, tools, files):
         if len(os.fsencode(run / "node.socket")) > 107:
             raise Failure(f"{root} is too long for a Unix socket path")
         peer = PEERS[args.node](root, run, tools, args.port, profile, files, args.chunks, tip)
+        if args.source_overlay:
+            peer.source_overlay = True
         started = time.monotonic()
         local, version, facts = peer.start(immutable, args.timeout)
         facts = {
             "node": peer.name, "profile": args.network, "magic": peer.magic,
             "chunks": args.chunks, "host": "127.0.0.1", "port": args.port,
+            "source_overlay": args.source_overlay,
             "socket": str(peer.socket),
             "tip": {key: local[key] for key in ("slot", "hash", "block", "era")},
             "node_to_node_version": version, **facts,
@@ -1046,6 +1091,10 @@ def serve(args, root, profile, tools, files):
             if peer:
                 peer.stop()
         finally:
+            if args.source_overlay and peer and peer.immutable.is_mount():
+                libc = ctypes.CDLL(None, use_errno=True)
+                if libc.umount2(os.fsencode(peer.immutable), 2):  # MNT_DETACH
+                    raise Failure(f"detach source overlay: {os.strerror(ctypes.get_errno())}")
             if args.keep:
                 log(f"kept {run}")
             else:
@@ -1071,11 +1120,16 @@ def parse_args(argv):
     parser.add_argument("--port", type=int, default=3001)
     parser.add_argument("--timeout", type=float, default=120,
                         help="seconds for the Dingo import and for readiness")
-    parser.add_argument("--keep", action="store_true", help="keep the run directory")
+    storage = parser.add_mutually_exclusive_group()
+    storage.add_argument("--keep", action="store_true", help="keep the run directory")
+    storage.add_argument("--source-overlay", action="store_true",
+                         help="use a private copy-on-write view of the stopped source on the cache volume")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     if args.command[:1] == ["--"]:
         args.command = args.command[1:]
+    if args.source_overlay and (args.fetch or args.node != "cardano-node"):
+        parser.error("--source-overlay requires a cardano-node run")
     if args.profile_release and (args.node != "cardano-node" or args.fetch):
         parser.error("--profile-release requires a cardano-node run")
     if args.fetch and args.chunks is not None:
@@ -1123,7 +1177,13 @@ def main(argv):
                                    os.path.abspath(__file__), *argv],
                        dict(os.environ, **{NETNS_MARK: "1"}))
         del os.environ[NETNS_MARK]
+        lock_source = args.source_overlay and args.source is None
         args.source = source.resolve()
+        if lock_source:
+            # A concurrent --fetch must not extend the lower layer while it is mounted.
+            with open(args.source / "lock", "rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH)
+                return serve(args, root, profiles[args.network], tools, files)
         return serve(args, root, profiles[args.network], tools, files)
     except (Failure, OSError, subprocess.SubprocessError, KeyError, ValueError,
             tarfile.TarError) as error:

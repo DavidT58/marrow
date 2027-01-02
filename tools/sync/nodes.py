@@ -236,6 +236,12 @@ def disk_of(folder):
     return (block / "dev").read_text().strip() if (block / "dev").is_file() else None
 
 
+def source_disk():
+    """The disposable copy lives in the reference database. Its overlay, if any,
+    has a virtual device number, but both layers must be on the database volume."""
+    return disk_of(Path(os.environ["REFERENCE_IMMUTABLE"]).parent)
+
+
 def other_disk_bytes(unit, disk):
     """Bytes read and written on `disk` outside the lab's `unit` so far; NaN if unknown."""
     if unit is None or disk is None or not (unit / "io.stat").is_file():

@@ -364,6 +364,8 @@ python3 tools/cluster/cluster.py --relay marrow --marrow .build/bin/marrow --sce
 
 The lab copies an immutable prefix and leaves the source unchanged. `--profile-release` selects the exact node release in the profile. Without it the lab uses 10.5.3 for both Vector networks. Add `--node dingo` before `--` to use Dingo as the source peer for a Vector follower check. The private cluster creates disposable identities in memory. No public node participates.
 
+To avoid a second full copy, add `--source-overlay` to `reference.py` or to the source side of `tools/sync/bench.py`. Keep the source stopped and unchanged until the run ends. The source and the lab cache must be on the same file system. The option needs Linux OverlayFS in a private user namespace. It applies only to the stock source. Each receiver still starts with an empty database.
+
 For the [wallet comparison](tools/cluster/cardano_wallet.py), use `--node 11.2.4 --binary "$WALLET"` with the pinned `cardano-wallet` executable from 2026-12-29. The stable 2026-10-07 wallet does not offer local version 23. The [Kupo comparison](tools/cluster/kupo.py) checks both the node socket and built-in Ogmios. It uses stock servers as controls.
 
 ```sh

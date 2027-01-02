@@ -136,7 +136,7 @@ def publish(path, plan, info, target, source_pid):
     """Service exactly one client. A dropped control channel ends the lab."""
     streams = Streams()
     cpus, unit = plan["source_cpus"], nodes.lab_unit(nodes.cgroup_of("self"))
-    disk = nodes.disk_of(os.environ["REFERENCE_IMMUTABLE"])
+    disk = nodes.source_disk()
     metadata = {key: info[key] for key in ("node", "profile", "magic", "chunks", "tip")}
     print("sync: frozen source ready for a private benchmark", flush=True)
     with bridge.accept(path, plan["source_timeout"]) as control:

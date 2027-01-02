@@ -164,13 +164,17 @@ static void file_name(char name[32], uint8_t kind, uint32_t number) {
         snprintf(name, 32, "%s-%06u.seg", kind == 0 ? "blocks" : "undo", number);
 }
 
-// Mode 0 reads, mode 1 writes into an existing file, mode 2 creates an empty one.
-int64_t marrow_store_file_open(int32_t dir, uint8_t kind, uint32_t number, uint8_t mode) {
+static int64_t open_segment(int32_t dir, uint8_t kind, uint32_t number, int flags) {
     char name[32];
     file_name(name, kind, number);
-    int flags = mode == 0 ? O_RDONLY : mode == 1 ? O_WRONLY : O_WRONLY | O_CREAT | O_TRUNC;
     int fd = openat(dir, name, flags | O_CLOEXEC, 0644);
     return fd < 0 ? -errno : fd;
+}
+
+// Mode 0 reads, mode 1 writes into an existing file, mode 2 creates an empty one.
+int64_t marrow_store_file_open(int32_t dir, uint8_t kind, uint32_t number, uint8_t mode) {
+    int flags = mode == 0 ? O_RDONLY : mode == 1 ? O_WRONLY : O_WRONLY | O_CREAT | O_TRUNC;
+    return open_segment(dir, kind, number, flags);
 }
 
 int64_t marrow_store_file_write(int32_t fd, uint64_t offset, const uint8_t *data, size_t len) {
@@ -432,6 +436,9 @@ struct marrow_store_worker {
     // descriptor, unless it begins a segment.
     int fd[2];
     uint32_t segment[2];
+    // Owned by the caller of worker_wait. Only the writer touches fd[] while a job runs.
+    int reader;
+    uint32_t readable;
     int quit;
     // The result of the last job: a negated errno, or the message of RocksDB.
     int64_t failed;
@@ -488,7 +495,9 @@ static int64_t job_write(struct marrow_store_worker *w, char **error) {
             appended[a.kind] = 0;
         }
         if (failed == 0 && *fd < 0) {
-            int64_t opened = marrow_store_file_open(w->dir, a.kind, a.segment, a.create ? 2 : 1);
+            int flags = a.kind == 0 ? O_RDWR : O_WRONLY;
+            if (a.create) flags |= O_CREAT | O_TRUNC;
+            int64_t opened = open_segment(w->dir, a.kind, a.segment, flags);
             if (opened < 0) failed = opened;
             else *fd = (int)opened, w->segment[a.kind] = a.segment;
             created |= a.create;
@@ -533,6 +542,7 @@ static void *worker_run(void *arg) {
 
 static void worker_free(struct marrow_store_worker *w) {
     for (int i = 0; i < 2; i++) close_file(&w->fd[i]);
+    close_file(&w->reader);
     rocksdb_writeoptions_destroy(w->write);
     rocksdb_writeoptions_destroy(w->unsynced);
     rocksdb_readoptions_destroy(w->read);
@@ -549,7 +559,7 @@ struct marrow_store_worker *marrow_store_worker_start(rocksdb_t *db) {
     struct marrow_store_worker *w = calloc(1, sizeof *w);
     if (w == NULL) return NULL;
     w->db = db;
-    w->fd[0] = w->fd[1] = -1;
+    w->fd[0] = w->fd[1] = w->reader = -1;
     w->write = rocksdb_writeoptions_create();
     rocksdb_writeoptions_set_sync(w->write, 1);
     w->unsynced = rocksdb_writeoptions_create();
@@ -635,12 +645,28 @@ uint8_t marrow_store_worker_busy(struct marrow_store_worker *w) {
 int64_t marrow_store_worker_wait(struct marrow_store_worker *w, char **error) {
     (void)pthread_mutex_lock(&w->lock);
     while (w->job != IDLE) (void)pthread_cond_wait(&w->turn, &w->lock);
+    // The next job can rotate the writer's descriptor at any time. Duplicate
+    // it once per block segment, while idle. Without a spare descriptor a
+    // read opens its file by name, as it does for an older segment.
+    if (w->fd[0] >= 0 && (w->reader < 0 || w->readable != w->segment[0])) {
+        close_file(&w->reader);
+        w->reader = fcntl(w->fd[0], F_DUPFD_CLOEXEC, 0);
+        w->readable = w->segment[0];
+    }
     int64_t failed = w->failed;
     *error = w->error;
     w->failed = 0;
     w->error = NULL;
     (void)pthread_mutex_unlock(&w->lock);
     return failed;
+}
+
+// Borrow only for pread, until the next worker_wait or worker_stop. A
+// removed block segment must still give the normal missing-file error.
+int32_t marrow_store_worker_block_fd(const struct marrow_store_worker *w, uint32_t segment) {
+    if (w->reader < 0 || w->readable != segment) return -1;
+    struct stat st;
+    return fstat(w->reader, &st) == 0 && st.st_nlink != 0 ? w->reader : -1;
 }
 
 // After marrow_store_worker_wait: the time of the job that it took, from the give to its end.
